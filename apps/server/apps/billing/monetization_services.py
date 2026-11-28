@@ -36,6 +36,10 @@ ADMIN_CONNECT_ROLES = frozenset({"org_owner", "org_admin"})
 DAC7_EXPORT_ROLES = frozenset({"org_owner", "org_billing"})
 
 
+def configured_payments_provider() -> Any:
+    return payments_pkg.configured_provider()
+
+
 def _resolve_workspace_or_not_found(organisation_id: UUID) -> UUID:
     ws_id = workspace_id_for(organisation_id=organisation_id)
     if ws_id is None:

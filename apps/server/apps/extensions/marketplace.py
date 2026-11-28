@@ -836,7 +836,7 @@ def checkout_marketplace_listing(
             active_provider = (
                 provider
                 if provider is not None
-                else monetization_services.payments_pkg.configured_provider()
+                else monetization_services.configured_payments_provider()
             )
             for session_ref in session_refs:
                 with contextlib.suppress(Exception):

@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 from django.apps import apps as django_apps
 from django.conf import settings
-from django.core.management.base import BaseCommand, CommandError
+from django.core.management.base import BaseCommand, CommandError, CommandParser
 from django.db import connection, transaction
 from django.db.models import Q
 
@@ -25,7 +26,7 @@ from apps.billing.models import (
     WorkspaceBoostGrant,
 )
 from apps.billing.payments import configured_provider
-from apps.billing.payments.port import ProviderRefusedError
+from apps.billing.payments.port import ConnectAccountSnapshot, ProviderRefusedError
 from apps.billing.vip_connect import derive_connect_onboarding_state
 from apps.orgs.models import Organisation, PrivacyErasure
 from core.db.ids import new_uuid7
@@ -76,7 +77,7 @@ class Command(BaseCommand):
         "livemode differs from an explicit target binding (dry-run by default)."
     )
 
-    def add_arguments(self, parser) -> None:
+    def add_arguments(self, parser: CommandParser) -> None:
         parser.add_argument(
             "--target-platform-account-id",
             required=True,
@@ -131,7 +132,7 @@ class Command(BaseCommand):
             ),
         )
 
-    def handle(self, *args, **options) -> None:
+    def handle(self, *args: Any, **options: Any) -> None:
         target_platform, target_livemode = _validate_target_binding(
             options.get("target_platform_account_id"),
             options.get("target_livemode"),
@@ -188,7 +189,7 @@ class Command(BaseCommand):
         backfilled_checkouts = 0
         revoked_unbound_pending = 0
 
-        verified_snapshots = {}
+        verified_snapshots: dict[Any, ConnectAccountSnapshot] = {}
         if rebind_connected:
             runtime_platform = getattr(settings, "KODERA_STRIPE_PLATFORM_ACCOUNT_ID", None)
             runtime_livemode = getattr(settings, "KODERA_STRIPE_EXPECTED_LIVEMODE", None)
@@ -364,25 +365,29 @@ class Command(BaseCommand):
                         )
 
             for acct in candidates:
-                snap = verified_snapshots.get(acct.id) if rebind_connected else None
+                verified_snap = verified_snapshots.get(acct.id) if rebind_connected else None
                 if (
-                    snap is not None
+                    verified_snap is not None
                     and acct.stripe_connect_account_id is not None
-                    and snap.account_id == str(acct.stripe_connect_account_id)
-                    and snap.metadata.get("kodera_workspace_id") == str(acct.workspace_id)
+                    and verified_snap.account_id == str(acct.stripe_connect_account_id)
+                    and verified_snap.metadata.get("kodera_workspace_id") == str(acct.workspace_id)
                 ):
                     rebound_connected += 1
                     if apply:
                         derived = (
                             "disabled"
                             if acct.onboarding_state == "disabled"
-                            else derive_connect_onboarding_state(snap)
+                            else derive_connect_onboarding_state(verified_snap)
                         )
                         acct.stripe_platform_account_id = target_platform
                         acct.stripe_livemode = target_livemode
-                        acct.charges_enabled = snap.charges_enabled and derived != "disabled"
-                        acct.payouts_enabled = snap.payouts_enabled and derived != "disabled"
-                        acct.details_submitted = snap.details_submitted
+                        acct.charges_enabled = (
+                            verified_snap.charges_enabled and derived != "disabled"
+                        )
+                        acct.payouts_enabled = (
+                            verified_snap.payouts_enabled and derived != "disabled"
+                        )
+                        acct.details_submitted = verified_snap.details_submitted
                         acct.onboarding_state = derived
                         acct.last_operation_error = (
                             _strip_cutover_reason(acct.last_operation_error)

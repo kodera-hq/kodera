@@ -127,6 +127,30 @@ def link_matches_runtime_binding(link: PaymentLink) -> bool:
     return direct_checkout_binding_matches_runtime(link.stripe_account_id, link.stripe_livemode)
 
 
+def replayed_link_matches_runtime_binding(
+    *,
+    organisation_id: UUID,
+    invoice_id: UUID,
+    cached_url: str | None,
+) -> bool:
+    expected_binding = expected_stripe_binding()
+    row = (
+        PaymentLink.objects.filter(
+            organisation_id=organisation_id,
+            invoice_id=invoice_id,
+            url=cached_url,
+        )
+        .only("provider", "state", "stripe_account_id", "stripe_livemode")
+        .order_by("-created_at")
+        .first()
+        if isinstance(cached_url, str) and cached_url
+        else None
+    )
+    if row is not None and not link_matches_runtime_binding(row):
+        return False
+    return not (row is None and expected_binding != (None, None))
+
+
 _link_matches_runtime_binding = link_matches_runtime_binding
 
 

@@ -2526,11 +2526,13 @@ def test_vip_checkout_in_flight_blocks_cutover_reset_and_revalidates_seller_bind
         def cancel_link(self, provider_ref: str) -> None:
             cancelled_refs.append(provider_ref)
 
-    now_iso = timezone.now().isoformat().replace("+00:00", "Z")
+    now_ts = timezone.now()
     with override_settings(
         KODERA_STRIPE_PLATFORM_ACCOUNT_ID="acct_1UgN9jRu1W0izUsy",
         KODERA_STRIPE_EXPECTED_LIVEMODE=False,
     ):
+        from typing import cast
+
         with pytest.raises(vip_connect.ConnectPlatformMismatchError):
             vip_connect.create_vip_pass_checkout(
                 organisation_id=org.id,
@@ -2543,10 +2545,10 @@ def test_vip_checkout_in_flight_blocks_cutover_reset_and_revalidates_seller_bind
                 return_url="https://app.localhost/vip/return",
                 locale="fr",
                 withdrawal_waiver_accepted=True,
-                withdrawal_waiver_at=timezone.datetime.fromisoformat(now_iso),
+                withdrawal_waiver_at=now_ts,
                 withdrawal_waiver_statement=WAIVER_STATEMENT,
                 idempotency_key="0000000000000012",
-                provider=_PausingProvider(),
+                provider=cast(vip_connect.ConnectProviderPort, _PausingProvider()),
             )
 
     acct.refresh_from_db()

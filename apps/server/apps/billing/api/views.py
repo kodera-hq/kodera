@@ -833,26 +833,10 @@ def _create_link(request: HttpRequest, invoice_id: UUID, request_id: str) -> Htt
             except ValueError:
                 payload = None
             cached_url = payload.get("url") if isinstance(payload, dict) else None
-            from apps.billing.payments.services import (
-                expected_stripe_binding,
-                link_matches_runtime_binding,
-            )
-
-            expected_binding = expected_stripe_binding()
-            row = (
-                payments.PaymentLink.objects.filter(
-                    organisation_id=organisation_id,
-                    invoice_id=invoice_id,
-                    url=cached_url,
-                )
-                .only("provider", "state", "stripe_account_id", "stripe_livemode")
-                .order_by("-created_at")
-                .first()
-                if isinstance(cached_url, str) and cached_url
-                else None
-            )
-            if (row is not None and not link_matches_runtime_binding(row)) or (
-                row is None and expected_binding != (None, None)
+            if not payments.replayed_link_matches_runtime_binding(
+                organisation_id=organisation_id,
+                invoice_id=invoice_id,
+                cached_url=cached_url if isinstance(cached_url, str) else None,
             ):
                 conflict_body = {
                     "type": PROBLEM_BASE + "conflict",

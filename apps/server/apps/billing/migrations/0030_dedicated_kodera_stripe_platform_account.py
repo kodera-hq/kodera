@@ -1,5 +1,7 @@
 """Bind Stripe account and livemode on PaymentLink, WorkspaceBoostGrant, and CreatorConnectAccount."""
 
+from typing import Any
+
 from django.db import migrations, models
 from django.db.models import Q
 
@@ -386,7 +388,7 @@ def _append_cutover_reason(existing: str | None) -> str:
     return f"{existing};{CUTOVER_ERROR_REASON}"
 
 
-def _fence_retired_platform_connect_accounts(apps_registry, schema_editor):
+def _fence_retired_platform_connect_accounts(apps_registry: Any, schema_editor: Any) -> None:
     db = schema_editor.connection.alias
     CreatorConnectAccount = apps_registry.get_model("billing", "CreatorConnectAccount")
     VipTierOffer = apps_registry.get_model("billing", "VipTierOffer")

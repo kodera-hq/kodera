@@ -112,6 +112,8 @@ class ConnectProviderPort(Protocol):
 
     def create_link(self, request: LinkRequest) -> ProviderLink: ...
 
+    def cancel_link(self, provider_ref: str) -> None: ...
+
 
 def _platform_account_id() -> str:
     try:
