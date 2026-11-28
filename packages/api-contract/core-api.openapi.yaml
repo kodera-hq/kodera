@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Kodera Core API
-  version: 0.63.0
+  version: 0.64.0
   summary: Control plane of kodera.io, consumed by kodera-web and by staff operators.
   description: |
     The Core API is the only backend of `kodera-web` (console ADR-0003) and the system of
@@ -18095,6 +18095,10 @@ components:
               state: { $ref: '#/components/schemas/MembershipState' }
               identity_id: { type: string, format: uuid, description: 'Which identity signs the person into this organisation.' }
               joined_at: { type: [string, 'null'], format: date-time }
+              is_default_community: { type: boolean, description: 'True for the canonical public Community workspace.' }
+              realm: { type: string, description: 'OIDC realm used to enter this workspace.' }
+              hosting_mode: { type: string, enum: [shared, dedicated] }
+              destination_url: { type: string, format: uri-reference, description: 'Canonical workspace web destination: an HTTPS URL when a public origin is configured, otherwise an absolute path.' }
               shared_realm: { type: boolean, description: 'True when the organisation authenticates on the shared OIDC realm rather than a dedicated organisation realm.' }
               plan_tier:
                 type: string
@@ -18123,6 +18127,12 @@ components:
               state: active
               identity_id: 3a7c9e1b-2d4f-4a6b-8c0d-1e2f3a4b5c6d
               joined_at: '2026-11-04T14:02:00Z'
+              shared_realm: false
+              is_default_community: false
+              plan_tier: sovereign
+              realm: acme-sa
+              hosting_mode: dedicated
+              destination_url: https://app.kodera.io/acme-sa/workspace
 
     DiscoveryOrganisationSummary:
       type: object
@@ -20808,6 +20818,8 @@ components:
         apps: { type: array, items: { $ref: '#/components/schemas/AppCode' } }
         region: { type: string, enum: [fr-par], description: 'Hosting in the European Union is a product promise, not a setting; `fr-par` is the only region until a provider decision adds one (ADR-0017).' }
         realm: { type: [string, 'null'], maxLength: 64 }
+        hosting_mode: { type: string, enum: [shared, dedicated] }
+        destination_url: { type: string, format: uri-reference, description: 'Canonical workspace web destination: an HTTPS URL when a public origin is configured, otherwise an absolute path.' }
         profile_ref: { type: [string, 'null'], maxLength: 100, description: 'Tenant profile as app/version.' }
         profile_commit: { type: [string, 'null'], pattern: '^[0-9a-f]{40}$', description: 'The commit SHA the profile was vendored from. The example is deliberately non-random; a real value is a full commit SHA.' }
         instance_id: { type: [string, 'null'], format: uuid, description: 'The VM the agent runs on; the id used by the instance log endpoint.' }
@@ -20831,6 +20843,8 @@ components:
           apps: [visio, docs]
           region: fr-par
           realm: acme-sa
+          hosting_mode: dedicated
+          destination_url: /acme-sa/workspace
           profile_ref: visio-docs/1.4
           profile_commit: 000000000000000000000000000000000000c0de
           instance_id: 7e8f9a0b-1c2d-4e3f-8a5b-6c7d8e9f0a1b
@@ -24476,6 +24490,11 @@ components:
           type: object
           additionalProperties:
             type: string
+        shared_realm: { type: boolean }
+        plan_tier: { type: string, enum: [community, freemium_pme, cloud_collaborative, sovereign, enterprise] }
+        is_default_community: { type: boolean, description: 'True for the canonical public Community workspace.' }
+        hosting_mode: { type: string, enum: [shared, dedicated] }
+        destination_url: { type: string, format: uri-reference, description: 'Canonical workspace web destination: an HTTPS URL when a public origin is configured, otherwise an absolute path.' }
         active:
           type: boolean
       examples:
@@ -24489,6 +24508,11 @@ components:
         workspace_id: 019467a3-0f9d-7eb5-b9e4-3bc6a04ab787
         default_urls: {}
         active: true
+        shared_realm: false
+        is_default_community: false
+        plan_tier: sovereign
+        hosting_mode: dedicated
+        destination_url: https://app.kodera.io/acme-org/workspace
     PassportWorkspaceDirectory:
       type: object
       additionalProperties: false

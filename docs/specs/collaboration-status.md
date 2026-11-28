@@ -16,7 +16,7 @@ The hosted Community tenant is live: active tenant promotion, release evidence a
 
 ## Wave 10 client capabilities
 
-Status: In progress; OpenAPI 0.63.0, cardless SMB self-serve (`<= 5` seats), client primitives, SFrame v1 confidential media framing, KDE1 encrypted collaboration relay admission, operator-gated server KVKB1 key-backup publication, and client-local encrypted full-text search implemented.
+Status: In progress; OpenAPI 0.64.0, cardless SMB self-serve (`<= 5` seats), client primitives, SFrame v1 confidential media framing, KDE1 encrypted collaboration relay admission, operator-gated server KVKB1 key-backup publication, and client-local encrypted full-text search implemented.
 
 Merged work in #169, #177, #180, #182, #183 and OpenAPI 0.60.0 implements refusal of plaintext fallback and
 room quarantine, worker-isolated attachment encryption, confidential Pages updates/snapshots,
@@ -56,3 +56,5 @@ The executable acceptance lives beside the implementation: Synapse policy tests 
 ## Remaining scope
 
 Status: Multi-device MLS group integration, physical radio qualification, remaining operator activation and universal encryption roadmap. Live Matrix homeserver/push provider qualification, live WebRTC native media SDK adapters, unmangled C-ABI dynamic Rust linking (held while `#![forbid(unsafe_code)]` is enforced), durable multi-device browser/native MLS group integration, operator activation of server discovery/epoch, cross-signing and key-backup publication, interoperable LiveKit media qualification, signed-installer desktop OS login-keychain qualification, background iOS PushKit provisioning, two-device physical `mDNS + QUIC` / `BLE GATT` radio qualification, OS-notarised desktop installers, App Store / Google Play publication, live production backup/restore cutover drills, live payment activation and managed-fleet provisioning remain open; universal zero-knowledge end-to-end encryption by default across all rooms, documents, attachments and calls is planned in Track 7 of [`ROADMAP.md`](../../ROADMAP.md). The repository issues and GitHub Project remain the authoritative backlog.
+
+Status: Implemented — Core API 0.64.0 adds optional workspace destination metadata to Passport, Me memberships and Tenant reads. Web workspace menus discover verified sibling realms asynchronously, clean up organisation state on committed `OrgLayout` route teardown, validate cross-origin destinations, and use the existing realm-discovery/OIDC guard for same-origin realm changes.

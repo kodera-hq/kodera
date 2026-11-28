@@ -77,7 +77,8 @@ def test_tenant_and_order_domains_remain_byte_semantically_unchanged(contract):
     digest = hashlib.sha256(
         json.dumps(values, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    assert digest == "dce9efd45bd78bfdccebf1e99734c1ff77b74302c9f60c6d3562f1526378a335"
+    # Re-pinned at 0.64.0: optional Tenant hosting_mode and canonical destination_url.
+    assert digest == "70a93cefd354e07968f1db989e945ede1fd10cea30c6d5f707f9943b5f3f16d5"
 
 
 def test_decommissioning_keeps_only_the_bounded_recovery_export_lane(contract):
@@ -1145,7 +1146,8 @@ N4_PATH = "/organisations/{organisation_id}/bootstrap"
 # Rebound at 0.61.0: cardless freemium PME self-serve workspace creation and shared_realm/plan_tier Me projection; N4 assurance guards unchanged.
 # Rebound at 0.62.0: conditional document subteam grants; N4 assurance guards unchanged.
 # Rebound at 0.63.0: receiveStripeWebhook api_version enum gains 2025-02-24.acacia; N4 assurance guards unchanged.
-N4_VERSION = "0.63.0"
+# Rebound at 0.64.0: additive workspace destinations; N4 assurance guards unchanged.
+N4_VERSION = "0.64.0"
 # Rebound at 0.19.0 (2026-10-21, on top of 0.18.1): the notice-contacts delta and the Plan example's EU hosting.
 # Rebound at 0.22.0: the ten structure operations, their schemas and Problem.reason's first value;
 # then room_state on WorkspaceChannel, the starter's lounge (template version 2) and AppCode messaging;
@@ -1208,7 +1210,8 @@ N4_VERSION = "0.63.0"
 # Rebound at 0.61.0: cardless freemium PME self-serve workspace creation and shared_realm/plan_tier Me projection; N4 assurance guards unchanged.
 # Rebound at 0.62.0: conditional document subteam grants; N4 assurance guards unchanged.
 # Rebound at 0.63.0: receiveStripeWebhook api_version enum gains 2025-02-24.acacia; N4 assurance guards unchanged.
-N4_OLD_CONTRACT = "c65aa22c9430bd1d420da22998b5432359724480021438d1fc87e5054544325d"
+# Rebound at 0.64.0: additive workspace destinations; N4 assurance guards unchanged.
+N4_OLD_CONTRACT = "d304af48df2545d2c246be6cdf5195b015d3053127d9ff93347ba257fecb0684"
 # Rebound at 0.20.0 (2026-10-22): CONVENTIONS.md §6 gains the order-in-progress and invoice-issued rows and a changelog line.
 # Rebound at 0.24.0 (2026-10-22): CONVENTIONS.md §6's invoice-issued row narrowed, and a changelog line.
 # Rebound at 0.28.0: CONVENTIONS.md §6 gains the identity-unknown row and a changelog line.

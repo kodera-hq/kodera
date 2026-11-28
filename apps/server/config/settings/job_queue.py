@@ -35,6 +35,7 @@ from config.environment import (
     app_origin,
     auth_trust,
     billing_enabled,
+    community_origin,
     ee_audit_signing_seed,
     intake_admitted,
     legal_text_origin,
@@ -102,6 +103,7 @@ KODERA_CONTACT_SEAL_KEY = sealing_key_from_environment(os.environ, "KODERA_CONTA
 # it (§5.5 step 3.3). A loopback issuer is refused unless this profile is selected as
 # config.settings.e2e_operator.
 KODERA_APP_ORIGIN = app_origin(os.environ)
+KODERA_COMMUNITY_ORIGIN = community_origin(os.environ)
 KODERA_AUTH_TRUST = auth_trust(os.environ, loopback_issuers=KODERA_LOOPBACK_ISSUERS)
 
 # Required only when issuing or reissuing, never at existing command/profile startup.

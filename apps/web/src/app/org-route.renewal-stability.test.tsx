@@ -23,6 +23,14 @@ import { concealsProtectedSurface, orgRoute } from './org-route'
 import { queryClient } from './queryClient'
 import { rootRoute } from './root-route'
 
+// Passport discovery has its own request lifecycle, covered by the directory hook tests.
+vi.mock('../features/passport/passportClient', () => ({
+  listPassportWorkspaces: vi.fn().mockResolvedValue({
+    user: { id: '11111111-2222-4333-8444-555555555555' },
+    workspaces: [],
+  }),
+}))
+
 const get = vi.hoisted(() => vi.fn())
 vi.mock('../api/client', async (importOriginal) => {
   const actual = await importOriginal<typeof ApiClient>()

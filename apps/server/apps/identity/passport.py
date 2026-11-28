@@ -28,9 +28,10 @@ from apps.orgs.selectors import (
     organisation_slug_or_none,
     passport_memberships,
 )
-from apps.tenancy.selectors import organisation_tenant_urls
+from apps.tenancy.selectors import organisation_tenant_profiles, organisation_tenant_urls
 from apps.workspaces.selectors import passport_unrestricted_workspaces
 from core.db.ids import new_uuid7
+from core.links import workspace_destination_url, workspace_hosting_mode
 from core.passport import (
     MAGIC_LINK_TTL_SECONDS,
     PASSPORT_SESSION_TTL_SECONDS,
@@ -158,6 +159,10 @@ class PassportWorkspaceEntry:
     workspace_id: UUID | None
     default_urls: dict[str, str]
     active: bool
+    shared_realm: bool
+    is_default_community: bool
+    plan_tier: str
+    hosting_mode: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -171,6 +176,13 @@ class PassportWorkspaceEntry:
             "workspace_id": None if self.workspace_id is None else str(self.workspace_id),
             "default_urls": dict(self.default_urls),
             "active": self.active,
+            "shared_realm": self.shared_realm,
+            "is_default_community": self.is_default_community,
+            "plan_tier": self.plan_tier,
+            **({"hosting_mode": self.hosting_mode} if self.hosting_mode is not None else {}),
+            "destination_url": workspace_destination_url(
+                slug=self.organisation_slug, is_default_community=self.is_default_community
+            ),
         }
 
 
@@ -696,10 +708,11 @@ def _acquire_passport_fence(
                 return None
             admitted_user_ids = sorted(valid_users.keys(), key=lambda u: u.hex)
 
-            orgs_by_id: dict[UUID, tuple[str, str, str, str, str, object]] = {}
+            orgs_by_id: dict[UUID, tuple[str, str, str, str, str, object, bool, bool, str]] = {}
             if candidate_org_ids:
                 cursor.execute(
-                    "SELECT id, slug, name, realm, issuer, state, deleted_at "
+                    "SELECT id, slug, name, realm, issuer, state, deleted_at, "
+                    "shared_realm, is_default_community, plan_tier "
                     "FROM orgs_organisation WHERE id = ANY(%s) ORDER BY id FOR SHARE NOWAIT",
                     [candidate_org_ids],
                 )
@@ -711,6 +724,9 @@ def _acquire_passport_fence(
                     o_issuer,
                     o_state,
                     o_deleted_at,
+                    o_shared_realm,
+                    o_is_default_community,
+                    o_plan_tier,
                 ) in cursor.fetchall():
                     orgs_by_id[UUID(str(o_id))] = (
                         str(o_slug),
@@ -719,6 +735,9 @@ def _acquire_passport_fence(
                         str(o_issuer),
                         str(o_state),
                         o_deleted_at,
+                        bool(o_shared_realm),
+                        bool(o_is_default_community),
+                        str(o_plan_tier),
                     )
 
             cursor.execute(
@@ -806,7 +825,17 @@ def _acquire_passport_fence(
         org_info = orgs_by_id.get(m_org_id)
         if org_info is None:
             continue
-        o_slug, o_name, o_realm, o_issuer, o_state, o_deleted_at = org_info
+        (
+            o_slug,
+            o_name,
+            o_realm,
+            o_issuer,
+            o_state,
+            o_deleted_at,
+            o_shared_realm,
+            o_is_default_community,
+            o_plan_tier,
+        ) = org_info
         if (
             o_state != "active"
             or o_deleted_at is not None
@@ -834,6 +863,9 @@ def _acquire_passport_fence(
                 organisation_id=m_org_id,
                 organisation_slug=o_slug,
                 organisation_name=o_name,
+                shared_realm=o_shared_realm,
+                is_default_community=o_is_default_community,
+                plan_tier=o_plan_tier,
                 realm=o_realm,
                 issuer=o_issuer,
                 role=str(m_role),
@@ -899,6 +931,7 @@ def _build_directory(
         memberships=tuple((m.organisation_id, m.membership_id) for m in memberships)
     )
     urls_by_org = organisation_tenant_urls(organisation_ids=org_ids)
+    profiles_by_org = organisation_tenant_profiles(organisation_ids=org_ids)
 
     stored = PassportWorkspaceContext.objects.filter(user_id=person.id).first()
     eligible_org_ids = {m.organisation_id for m in memberships}
@@ -934,6 +967,16 @@ def _build_directory(
             organisation_id=m.organisation_id,
             organisation_slug=m.organisation_slug,
             organisation_name=m.organisation_name,
+            shared_realm=m.shared_realm,
+            is_default_community=m.is_default_community,
+            plan_tier=m.plan_tier,
+            hosting_mode=None
+            if profiles_by_org is None
+            else workspace_hosting_mode(
+                shared_realm=m.shared_realm,
+                profile_ref=profiles_by_org.get(m.organisation_id),
+                is_default_community=m.is_default_community,
+            ),
             realm=m.realm,
             issuer=m.issuer,
             membership_id=m.membership_id,

@@ -54,7 +54,7 @@ config/settings/deploy_worker.py
 !core/logs.py
 # Inert named fault points the intake reaches; arming them is refused outside the test profile.
 !core/faults.py
-# A link's origin: createPaymentLink's return URL is held to the console's (core/links.py).
+# Link origins and canonical workspace destinations shared by Passport, Me and Tenant reads.
 !core/links.py
 !core/passport/__init__.py
 !core/passport/outbox.py

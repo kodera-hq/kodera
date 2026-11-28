@@ -8,7 +8,7 @@ import type { AdminSection } from '../features/workspace/admin/sections'
 import type { OrgSwitcherMembership } from './OrgSwitcher'
 
 export interface OrganisationSwitch {
-  /** Every organisation the signed-in identity belongs to, from `GET /me`, the current one marked. */
+  /** Every organisation the signed-in identity belongs to, from `GET /me` and Passport, the current one marked. */
   readonly memberships: readonly OrgSwitcherMembership[]
   /** Opens the chosen organisation; `OrgLayout` keeps the area and handles a different realm. */
   readonly onSwitch: (slug: string) => void

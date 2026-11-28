@@ -21,6 +21,7 @@ class OrganisationSnapshot:
     realm: str
     shared_realm: bool = False
     plan_tier: str = "sovereign"
+    is_default_community: bool = False
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -159,6 +160,7 @@ def person_memberships(*, user_id: UUID) -> tuple[MembershipSnapshot, ...]:
                     organisation.realm,
                     organisation.shared_realm,
                     organisation.plan_tier,
+                    organisation.is_default_community,
                 ),
                 membership.role,
                 membership.state,
@@ -316,6 +318,10 @@ class PassportMembershipRow:
     issuer: str
     role: str
 
+    shared_realm: bool
+    is_default_community: bool
+    plan_tier: str
+
 
 def passport_memberships(*, user_id: UUID) -> tuple[PassportMembershipRow, ...]:
     """Eligible active memberships of a person across organisations (one realm per organisation).
@@ -353,6 +359,9 @@ def passport_memberships(*, user_id: UUID) -> tuple[PassportMembershipRow, ...]:
             organisation_id=row.organisation_id,
             organisation_slug=row.organisation.slug,
             organisation_name=row.organisation.name,
+            shared_realm=row.organisation.shared_realm,
+            is_default_community=row.organisation.is_default_community,
+            plan_tier=row.organisation.plan_tier,
             realm=row.organisation.realm,
             issuer=row.organisation.issuer,
             role=row.role,

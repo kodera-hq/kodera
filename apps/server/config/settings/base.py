@@ -41,6 +41,7 @@ KODERA_MUTATION_RATE_PER_MINUTE = 60
 # None: no browser origin. A serving profile reads KODERA_CONSOLE_ORIGINS.
 KODERA_CONSOLE_ORIGINS: str | None = None
 KODERA_APP_ORIGIN: str | None = None
+KODERA_COMMUNITY_ORIGIN: str | None = None
 KODERA_SELF_SERVE_DISPOSABLE_DOMAINS: frozenset[str] = frozenset()
 USE_TZ = True
 TIME_ZONE = "UTC"

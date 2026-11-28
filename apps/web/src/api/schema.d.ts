@@ -7212,7 +7212,13 @@ export interface components {
          *           "role": "org_admin",
          *           "state": "active",
          *           "identity_id": "3a7c9e1b-2d4f-4a6b-8c0d-1e2f3a4b5c6d",
-         *           "joined_at": "2026-11-04T14:02:00Z"
+         *           "joined_at": "2026-11-04T14:02:00Z",
+         *           "shared_realm": false,
+         *           "is_default_community": false,
+         *           "plan_tier": "sovereign",
+         *           "realm": "acme-sa",
+         *           "hosting_mode": "dedicated",
+         *           "destination_url": "https://app.kodera.io/acme-sa/workspace"
          *         }
          *       ]
          *     }
@@ -7252,6 +7258,17 @@ export interface components {
                 identity_id?: string;
                 /** Format: date-time */
                 joined_at?: string | null;
+                /** @description True for the canonical public Community workspace. */
+                is_default_community?: boolean;
+                /** @description OIDC realm used to enter this workspace. */
+                realm?: string;
+                /** @enum {string} */
+                hosting_mode?: "shared" | "dedicated";
+                /**
+                 * Format: uri-reference
+                 * @description Canonical workspace web destination: an HTTPS URL when a public origin is configured, otherwise an absolute path.
+                 */
+                destination_url?: string;
                 /** @description True when the organisation authenticates on the shared OIDC realm rather than a dedicated organisation realm. */
                 shared_realm?: boolean;
                 /**
@@ -10090,6 +10107,8 @@ export interface components {
          *       ],
          *       "region": "fr-par",
          *       "realm": "acme-sa",
+         *       "hosting_mode": "dedicated",
+         *       "destination_url": "/acme-sa/workspace",
          *       "profile_ref": "visio-docs/1.4",
          *       "profile_commit": "000000000000000000000000000000000000c0de",
          *       "instance_id": "7e8f9a0b-1c2d-4e3f-8a5b-6c7d8e9f0a1b",
@@ -10135,6 +10154,13 @@ export interface components {
              */
             region: "fr-par";
             realm?: string | null;
+            /** @enum {string} */
+            hosting_mode?: "shared" | "dedicated";
+            /**
+             * Format: uri-reference
+             * @description Canonical workspace web destination: an HTTPS URL when a public origin is configured, otherwise an absolute path.
+             */
+            destination_url?: string;
             /** @description Tenant profile as app/version. */
             profile_ref?: string | null;
             /** @description The commit SHA the profile was vendored from. The example is deliberately non-random; a real value is a full commit SHA. */
@@ -13296,7 +13322,12 @@ export interface components {
          *       "role": "org_owner",
          *       "workspace_id": "019467a3-0f9d-7eb5-b9e4-3bc6a04ab787",
          *       "default_urls": {},
-         *       "active": true
+         *       "active": true,
+         *       "shared_realm": false,
+         *       "is_default_community": false,
+         *       "plan_tier": "sovereign",
+         *       "hosting_mode": "dedicated",
+         *       "destination_url": "https://app.kodera.io/acme-org/workspace"
          *     }
          */
         PassportWorkspaceEntry: {
@@ -13315,6 +13346,18 @@ export interface components {
             default_urls: {
                 [key: string]: string;
             };
+            shared_realm?: boolean;
+            /** @enum {string} */
+            plan_tier?: "community" | "freemium_pme" | "cloud_collaborative" | "sovereign" | "enterprise";
+            /** @description True for the canonical public Community workspace. */
+            is_default_community?: boolean;
+            /** @enum {string} */
+            hosting_mode?: "shared" | "dedicated";
+            /**
+             * Format: uri-reference
+             * @description Canonical workspace web destination: an HTTPS URL when a public origin is configured, otherwise an absolute path.
+             */
+            destination_url?: string;
             active: boolean;
         };
         /**

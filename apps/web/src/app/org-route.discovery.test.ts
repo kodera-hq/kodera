@@ -422,3 +422,143 @@ it('aborts an authenticated speculative preload when /me reveals an upgraded wor
   expect(sessionStorage.getItem('kodera.web.auth.returnTo')).toBeNull()
   expect(hints.isKnownSharedRealmSlug('acme-sa')).toBe(true)
 })
+
+it.each(['different-member', 'missing', 'different-org', 'matching'])(
+  'verifies the selected membership before opening a destination with %s SSO membership',
+  async (kind) => {
+    const { prepareWorkspaceSwitch } = await import('./workspaceSwitchIntent')
+    prepareWorkspaceSwitch(
+      {
+        id: 'expected-org',
+        slug: 'acme-sa',
+        name: 'Acme',
+        realm: 'acme-sa',
+        membershipId: 'expected-member',
+        hostingMode: 'dedicated',
+        destinationUrl: undefined,
+      },
+      Object.assign(new URL('https://app.kodera.io/acme-sa/workspace'), { sameOrigin: true }),
+      'community'
+    )
+    const snapshot = { ...auth.getSnapshot(), status: 'ready' as const, user: { realm: 'acme-sa' } }
+    vi.spyOn(auth, 'getSnapshot').mockReturnValue(snapshot)
+    vi.spyOn(auth, 'getAccessToken').mockReturnValue('credential')
+    loadCurrentUser.mockResolvedValue({
+      me: {
+        organisations:
+          kind === 'missing'
+            ? []
+            : [
+                {
+                  organisation: {
+                    id: kind === 'different-org' ? 'other-org' : 'expected-org',
+                    slug: 'acme-sa',
+                  },
+                  membership_id: kind === 'different-member' ? 'other-member' : 'expected-member',
+                  state: 'active',
+                },
+              ],
+      },
+      generation: snapshot.generation,
+      credentialGeneration: snapshot.credentialGeneration,
+    })
+    const { orgRoute } = await import('./org-route')
+    const loader = orgRoute.options.loader as unknown as (args: {
+      params: { org: string }
+      location: { href: string }
+      context: { holdExpiredRoute: boolean }
+      abortController: AbortController
+    }) => Promise<unknown>
+    const loading = loader({
+      params: { org: 'acme-sa' },
+      location: { href: '/acme-sa/workspace' },
+      context: { holdExpiredRoute: false },
+      abortController: new AbortController(),
+    })
+    if (kind === 'matching') {
+      await expect(loading).resolves.toMatchObject({
+        membership: { membership_id: 'expected-member' },
+      })
+      expect(auth.signIn).not.toHaveBeenCalled()
+    } else {
+      expect(isRedirect(await loading.catch((error: unknown) => error))).toBe(true)
+      expect(auth.signIn).toHaveBeenCalledExactlyOnceWith('acme-sa', { prompt: 'login' })
+    }
+    expect(sessionStorage.getItem('kodera.web.workspaceSwitch') === null).toBe(kind === 'matching')
+  }
+)
+
+it.each([false, true])(
+  'retains the selected member through a stale shared hint, dedicated hop and login callbacks (missing source membership=%s)',
+  async (missing) => {
+    const { prepareWorkspaceSwitch } = await import('./workspaceSwitchIntent')
+    prepareWorkspaceSwitch(
+      {
+        id: 'expected-org',
+        slug: 'acme-sa',
+        name: 'Acme',
+        realm: 'community',
+        membershipId: 'expected-member',
+        hostingMode: 'shared',
+        destinationUrl: undefined,
+      },
+      { href: 'https://app.kodera.io/acme-sa/workspace', sameOrigin: true },
+      'other-realm'
+    )
+    hints.rememberSharedRealmSlug('acme-sa')
+    let realm = 'community'
+    const snapshot = { ...auth.getSnapshot(), status: 'ready' as const }
+    vi.spyOn(auth, 'getSnapshot').mockImplementation(() => ({ ...snapshot, user: { realm } }))
+    vi.spyOn(auth, 'getUser').mockImplementation(() => ({ realm }))
+    vi.spyOn(auth, 'getAccessToken').mockReturnValue('credential')
+    const membership = {
+      organisation: { id: 'expected-org', slug: 'acme-sa', realm: 'acme-sa' },
+      membership_id: 'expected-member',
+      state: 'active',
+      shared_realm: false,
+    }
+    const respond = (organisations: unknown[]) =>
+      loadCurrentUser.mockResolvedValue({
+        me: { organisations },
+        generation: snapshot.generation,
+        credentialGeneration: snapshot.credentialGeneration,
+      })
+    respond(missing ? [] : [membership])
+    discover.mockResolvedValue({
+      realm: 'acme-sa',
+      organisation: { slug: 'acme-sa', realm: 'acme-sa' },
+    })
+    vi.mocked(auth.signIn).mockImplementationOnce(async () => {
+      realm = 'acme-sa'
+    })
+    const { orgRoute } = await import('./org-route')
+    const loader = orgRoute.options.loader as unknown as (args: {
+      params: { org: string }
+      location: { href: string }
+      context: { holdExpiredRoute: boolean }
+      abortController: AbortController
+    }) => Promise<unknown>
+    const run = () =>
+      loader({
+        params: { org: 'acme-sa' },
+        location: { href: '/acme-sa/workspace' },
+        context: { holdExpiredRoute: false },
+        abortController: new AbortController(),
+      })
+    const bound = sessionStorage.getItem('kodera.web.workspaceSwitch')
+    expect(isRedirect(await run().catch((error: unknown) => error))).toBe(true)
+    expect(auth.signIn).toHaveBeenCalledExactlyOnceWith('acme-sa')
+    expect(sessionStorage.getItem('kodera.web.workspaceSwitch')).toBe(bound)
+    // The dedicated SSO cookie and a subsequent interactive callback can both use the wrong account.
+    respond([{ ...membership, membership_id: 'wrong-member' }])
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      expect(isRedirect(await run().catch((error: unknown) => error))).toBe(true)
+      expect(auth.signIn).toHaveBeenLastCalledWith('acme-sa', { prompt: 'login' })
+      expect(sessionStorage.getItem('kodera.web.workspaceSwitch')).toBe(bound)
+    }
+    respond([membership])
+    await expect(run()).resolves.toMatchObject({ membership: { membership_id: 'expected-member' } })
+    expect(sessionStorage.getItem('kodera.web.workspaceSwitch')).toBeNull()
+    expect(auth.signIn).toHaveBeenCalledTimes(3)
+  }
+)

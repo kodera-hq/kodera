@@ -370,7 +370,13 @@ export const EXAMPLES = {
           "role": "org_admin",
           "state": "active",
           "identity_id": "3a7c9e1b-2d4f-4a6b-8c0d-1e2f3a4b5c6d",
-          "joined_at": "2026-11-04T14:02:00Z"
+          "joined_at": "2026-11-04T14:02:00Z",
+          "shared_realm": false,
+          "is_default_community": false,
+          "plan_tier": "sovereign",
+          "realm": "acme-sa",
+          "hosting_mode": "dedicated",
+          "destination_url": "https://app.kodera.io/acme-sa/workspace"
         }
       ]
     },
@@ -418,7 +424,13 @@ export const EXAMPLES = {
           "role": "org_admin",
           "state": "active",
           "identity_id": "3a7c9e1b-2d4f-4a6b-8c0d-1e2f3a4b5c6d",
-          "joined_at": "2026-11-04T14:02:00Z"
+          "joined_at": "2026-11-04T14:02:00Z",
+          "shared_realm": false,
+          "is_default_community": false,
+          "plan_tier": "sovereign",
+          "realm": "acme-sa",
+          "hosting_mode": "dedicated",
+          "destination_url": "https://app.kodera.io/acme-sa/workspace"
         }
       ]
     },
@@ -2784,6 +2796,8 @@ export const EXAMPLES = {
           ],
           "region": "fr-par",
           "realm": "acme-sa",
+          "hosting_mode": "dedicated",
+          "destination_url": "/acme-sa/workspace",
           "profile_ref": "visio-docs/1.4",
           "profile_commit": "000000000000000000000000000000000000c0de",
           "instance_id": "7e8f9a0b-1c2d-4e3f-8a5b-6c7d8e9f0a1b",
@@ -2876,6 +2890,8 @@ export const EXAMPLES = {
       ],
       "region": "fr-par",
       "realm": "acme-sa",
+      "hosting_mode": "dedicated",
+      "destination_url": "/acme-sa/workspace",
       "profile_ref": "visio-docs/1.4",
       "profile_commit": "000000000000000000000000000000000000c0de",
       "instance_id": "7e8f9a0b-1c2d-4e3f-8a5b-6c7d8e9f0a1b",

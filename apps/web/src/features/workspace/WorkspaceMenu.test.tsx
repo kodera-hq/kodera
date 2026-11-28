@@ -130,3 +130,31 @@ it.each([
     await i18n.changeLanguage('fr')
   }
 })
+
+it('offers every discovered realm and announces its hosting type', async () => {
+  const user = userEvent.setup()
+  const onSwitch = vi.fn()
+  render(
+    <OrganisationSwitchContext.Provider
+      value={{
+        onSwitch,
+        memberships: [
+          { name: 'Community', slug: 'community', current: false, hostingMode: 'shared' },
+          { name: 'Small Team', slug: 'small-team', current: true, hostingMode: 'shared' },
+          {
+            name: 'Sovereign Team',
+            slug: 'sovereign-team',
+            current: false,
+            hostingMode: 'dedicated',
+          },
+        ],
+      }}
+    >
+      <WorkspaceMenu name="Small Team" slug="small-team" trigger={<button>Workspace</button>} />
+    </OrganisationSwitchContext.Provider>
+  )
+  await user.click(screen.getByRole('button', { name: 'Workspace' }))
+  expect(screen.getAllByRole('menuitemradio')).toHaveLength(3)
+  await user.click(screen.getByRole('menuitemradio', { name: /Sovereign Team.*Hébergement dédié/ }))
+  expect(onSwitch).toHaveBeenCalledWith('sovereign-team')
+})

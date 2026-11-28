@@ -208,8 +208,14 @@ export interface WorkspaceTenant {
 }
 
 const hostingModeSchema = z
-  .enum(['community', 'cloud-shared', 'cloud-dedicated', 'cloud_dedicated'])
-  .transform((mode) => (mode === 'cloud_dedicated' ? ('cloud-dedicated' as const) : mode))
+  .enum(['community', 'cloud-shared', 'cloud-dedicated', 'cloud_dedicated', 'shared', 'dedicated'])
+  .transform((mode) =>
+    mode === 'shared'
+      ? ('cloud-shared' as const)
+      : mode === 'dedicated' || mode === 'cloud_dedicated'
+        ? ('cloud-dedicated' as const)
+        : mode
+  )
 
 const tenantSchema = z.object({
   telemetryEnabled: z.boolean().optional(),

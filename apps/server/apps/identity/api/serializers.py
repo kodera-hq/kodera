@@ -5,6 +5,7 @@ from datetime import UTC
 from typing import Any
 
 from apps.identity.services import CustomerRead
+from core.links import workspace_destination_url, workspace_hosting_mode
 
 
 def serialize_customer(value: CustomerRead) -> bytes:
@@ -34,10 +35,25 @@ def serialize_customer(value: CustomerRead) -> bytes:
             "state": member.state,
             "shared_realm": organisation.shared_realm,
             "plan_tier": organisation.plan_tier,
+            "is_default_community": organisation.is_default_community,
+            "realm": organisation.realm,
+            "destination_url": workspace_destination_url(
+                slug=organisation.slug, is_default_community=organisation.is_default_community
+            ),
             "joined_at": member.accepted_at.astimezone(UTC).isoformat().replace("+00:00", "Z")
             if member.accepted_at is not None
             else None,
         }
+        if (
+            value.tenant_profiles is not None
+            or organisation.shared_realm
+            or organisation.is_default_community
+        ):
+            entry["hosting_mode"] = workspace_hosting_mode(
+                shared_realm=organisation.shared_realm,
+                profile_ref=(value.tenant_profiles or {}).get(organisation.id),
+                is_default_community=organisation.is_default_community,
+            )
         if organisation.slug == "community" and current_realm != organisation.realm:
             entry["identity_id"] = str(value.current_identity_id)
         elif organisation.id in identity_ids:

@@ -23,6 +23,7 @@ from config.environment import (
     app_origin,
     auth_trust,
     billing_enabled,
+    community_origin,
     ee_audit_signing_seed,
     intake_admitted,
     matrix_replay_transport_factory,
@@ -82,6 +83,7 @@ INSTALLED_APPS = [
 
 KODERA_LOOPBACK_ISSUERS = False
 KODERA_APP_ORIGIN = app_origin(os.environ)
+KODERA_COMMUNITY_ORIGIN = community_origin(os.environ)
 KODERA_AUTH_TRUST = auth_trust(os.environ)
 KODERA_STAFF_ISSUER = staff_issuer(os.environ)
 KODERA_INTAKE_ADMITTED = intake_admitted(os.environ)

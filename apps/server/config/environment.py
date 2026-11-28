@@ -230,6 +230,11 @@ def legal_text_origin(environment: Mapping[str, str]) -> str | None:
     return _https_origin(environment, "KODERA_LEGAL_TEXT_ORIGIN")
 
 
+def community_origin(environment: Mapping[str, str]) -> str | None:
+    """Optional public Community web origin; unset deployments use the app origin."""
+    return _https_origin(environment, "KODERA_COMMUNITY_ORIGIN")
+
+
 def app_origin(environment: Mapping[str, str]) -> str | None:
     """Canonical browser origin for shared-realm customer workspaces in split deployments."""
     from services.identity.discovery_input import allowed_origins

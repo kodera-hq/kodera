@@ -25,6 +25,10 @@ Each environment module imports `base` and overrides; none of them declares a se
 - Naming: `KODERA_<AREA>_<NAME>`, upper snake. Durations end in `_S`, sizes in `_BYTES`, booleans read as statements (`KODERA_API_REQUIRE_MFA_FOR_STAFF`).
 - Every setting appears in `.env.example` with a comment saying what it does and, for a secret, where the real value comes from. A test asserts that the declared settings and `.env.example` agree.
 
+`KODERA_COMMUNITY_ORIGIN` optionally sets the public Community HTTPS origin used by workspace
+destinations. Unset, Community links use `KODERA_APP_ORIGIN` (or a relative path when both are
+unset). Split deployments forward it to the server independently of the app origin.
+
 ## 2. What the API process may hold
 
 | Allowed | Why |
