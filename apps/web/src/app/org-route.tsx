@@ -1,3 +1,6 @@
+import { captureWorkspaceSwitch, verifyWorkspaceSwitch } from './workspaceSwitchIntent'
+import { useWorkspaceDestinations } from './useWorkspaceDestinations'
+import { switchWorkspaceDestination } from './workspaceDestinations'
 import { holdTelemetryForWorkspacePolicy } from '../analytics/telemetry/consent'
 import { isConfiguredEuTelemetry, isWorkspaceTelemetryAllowed } from '../analytics/telemetry/policy'
 import { fetchFirstTenant } from '../features/status/queries'
@@ -131,6 +134,7 @@ export const orgRoute = createRoute({
       }
       return { holdExpiredRoute: false }
     }
+    captureWorkspaceSwitch(location.href)
     const session = authAdapter.getSnapshot()
     const retained = matches.some(
       (match) => match.routeId === routeId && match.status === 'success'
@@ -324,22 +328,22 @@ export const orgRoute = createRoute({
           await holdExpiredRoute(abortController.signal)
         }
       }
-      throw notFound()
     }
     const coveredByMembership = sessionCoversOrganisation(
       current.user?.realm,
       params.org,
       import.meta.env.VITE_AUTH_MODE === 'oidc',
-      membership.shared_realm === true
+      membership?.shared_realm === true
     )
+    const targetRealm = membership?.shared_realm === true ? 'community' : params.org
     if (!coveredByMembership) {
       if (preload) throw new DOMException('Speculative preload requires sign-in.', 'AbortError')
+      if (membership === undefined) throw notFound()
       if (membership.shared_realm === true) {
         rememberSharedRealmSlug(membership.organisation.slug)
       } else {
         forgetSharedRealmSlug(membership.organisation.slug)
       }
-      const targetRealm = membership.shared_realm === true ? 'community' : params.org
       if (import.meta.env.VITE_AUTH_MODE === 'oidc' && targetRealm !== current.user?.realm) {
         rememberReturnTo(location.href)
         await authAdapter.signIn(targetRealm)
@@ -350,13 +354,20 @@ export const orgRoute = createRoute({
       }
       throw notFound()
     }
-    if (!preload) {
+    if (!preload && membership !== undefined) {
       if (membership.shared_realm === true) {
         rememberSharedRealmSlug(membership.organisation.slug)
       } else {
         forgetSharedRealmSlug(membership.organisation.slug)
       }
     }
+    if (!verifyWorkspaceSwitch(params.org, me.organisations, preload)) {
+      // Retain the binding through interactive sign-in and verify the callback's final session.
+      rememberReturnTo(`/${params.org}/workspace`)
+      await authAdapter.signIn(targetRealm, { prompt: 'login' })
+      throw redirect({ href: `/${params.org}/workspace`, replace: true })
+    }
+    if (membership === undefined) throw notFound()
     return { me, membership, meGeneration, meCredentialGeneration }
   },
   notFoundComponent: NotFoundOrganisation,
@@ -472,6 +483,7 @@ function OrgLayoutContent() {
   const authorityMismatch =
     auth.generation !== meGeneration || auth.credentialGeneration !== meCredentialGeneration
   const hasUsableToken = auth.status === 'ready' && lifetime.hasUsableCredential()
+  const destinations = useWorkspaceDestinations(me, auth, hasUsableToken && !authorityMismatch)
   const concealed = concealsProtectedSurface({
     authorityMismatch,
     sameGeneration: auth.generation === meGeneration,
@@ -497,7 +509,7 @@ function OrgLayoutContent() {
     const update = () => {
       type Policy = {
         hostingMode?: string
-        hosting_mode?: string
+        hosting_mode?: components['schemas']['Tenant']['hosting_mode']
         telemetryEnabled?: boolean
         telemetry_enabled?: boolean
       }
@@ -514,7 +526,10 @@ function OrgLayoutContent() {
           .every((tenant) =>
             isWorkspaceTelemetryAllowed({
               planTier: membership.plan_tier,
-              hostingMode: tenant?.hostingMode ?? tenant?.hosting_mode,
+              hostingMode:
+                tenant?.hosting_mode === 'dedicated'
+                  ? 'cloud-dedicated'
+                  : (tenant?.hostingMode ?? tenant?.hosting_mode),
               telemetryEnabled:
                 tenant?.telemetryEnabled ??
                 tenant?.telemetry_enabled ??
@@ -619,9 +634,19 @@ function OrgLayoutContent() {
   // right after the slug, or `home` for the bare `/{org}` path a switch
   // should never actually land on but a safe fallback all the same.
   function switchOrganisation(slug: string) {
-    trackOrganisationSwitched(me.organisations.length)
-    const area = slug === 'community' ? 'workspace' : (pathname.split('/')[2] ?? 'home')
-    void router.navigate({ href: `/${slug}/${area}` })
+    const target = destinations.find((entry) => entry.slug === slug)
+    if (!target || slug === org) return
+    if (
+      switchWorkspaceDestination(target, {
+        organisationId: membership.organisation.id,
+        realm: auth.user?.realm,
+        pathname,
+        navigate: (href) => {
+          void router.navigate({ href })
+        },
+      })
+    )
+      trackOrganisationSwitched(destinations.length)
   }
 
   // `SessionExpiryDialog` (§4.7) is mounted regardless of the branch below:
@@ -669,10 +694,11 @@ function OrgLayoutContent() {
     )
   }
 
-  const memberships = me.organisations.map((entry) => ({
-    slug: entry.organisation.slug,
-    name: entry.organisation.name,
-    current: entry.organisation.slug === org,
+  const memberships = destinations.map((entry) => ({
+    slug: entry.slug,
+    name: entry.name,
+    hostingMode: entry.hostingMode,
+    current: entry.slug === org,
   }))
 
   // `undefined` in every build a customer loads: no field of the Core

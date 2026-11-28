@@ -1,6 +1,8 @@
 const messages = {
   en: {
     workspaces: 'Workspaces',
+    shared: 'Shared hosting',
+    dedicated: 'Dedicated hosting',
     createPersonal: 'Create my workspace',
     communitySupport: 'Community & Support',
     create: '+ Create or configure a workspace',
@@ -17,6 +19,8 @@ const messages = {
   },
   fr: {
     workspaces: 'Espaces de travail',
+    shared: 'Hébergement partagé',
+    dedicated: 'Hébergement dédié',
     createPersonal: 'Créer mon espace',
     communitySupport: 'Communauté & Support',
     create: '+ Créer ou configurer un nouvel espace',

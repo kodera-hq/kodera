@@ -73,6 +73,7 @@ EXPECTED_PUBLIC_ENV_DEFAULTS = {
     "KODERA_CORE_AUTHORITY_ORIGIN": "",
     "KODERA_DOMAIN": "chat.example.org",
     "KODERA_APP_ORIGIN": "",
+    "KODERA_COMMUNITY_ORIGIN": "",
     "KODERA_ACME_EMAIL": "ops@example.org",
     "DJANGO_ALLOWED_HOSTS": "chat.example.org,127.0.0.1,server",
     "KODERA_OIDC_PROVIDER_ORIGIN": "https://id.example.org",
@@ -1296,6 +1297,8 @@ SPLIT_OVERRIDE_ENVIRONMENT: dict[str, dict[str, str]] = {
         "KODERA_APP_ORIGIN": "${KODERA_APP_ORIGIN:-}",
     },
     "server": {
+        # Compose :- uses the Community host when the override is unset OR empty.
+        "KODERA_COMMUNITY_ORIGIN": "${KODERA_COMMUNITY_ORIGIN:-https://${KODERA_DOMAIN}}",
         "KODERA_APP_ORIGIN": "${KODERA_APP_ORIGIN:-}",
         "KODERA_CONSOLE_ORIGINS": SPLIT_CONSOLE_ORIGINS_EXPRESSION,
         "KODERA_COLLAB_PUBLIC_URL": "wss://api.${KODERA_MATRIX_DOMAIN:?Set KODERA_MATRIX_DOMAIN to the tenant base domain}/documents/collab",
@@ -2631,7 +2634,7 @@ def preflight_env(env_example_text: str, env_text: str, *, shell_environment=Non
     synapse_issuer = actual.get(SYNAPSE_OIDC_ISSUER_ENV_NAME, "").strip("'\"")
     synapse_secret = actual.get(SYNAPSE_OIDC_ENV_NAME, "").strip("'\"")
     for key in example:
-        if key in ("KODERA_CORE_AUTHORITY_ORIGIN", "KODERA_CHANNEL_GOVERNANCE_ENABLED", "KODERA_GOVERNANCE_AUTHORITY_CONFIGURED", "KODERA_STAFF_ISSUER", FEDERATION_ENV_NAME, FEDERATION_MODE_ENV_NAME, "KODERA_MATRIX_PARTNER_CHANNELS", SYNAPSE_OIDC_ISSUER_ENV_NAME, TOPOLOGY_ENV_NAME, "KODERA_APP_ORIGIN", "KODERA_CONSOLE_CLIENT_ID", "KODERA_IOS_APP_IDS", "KODERA_ANDROID_ASSETLINKS_SHA256", "KODERA_MEDIA_SECRETS_SOURCE", "KODERA_ATTACHMENT_BASE", "KODERA_API_INGRESS_SUBNET", "KODERA_CADDY_API_ADDRESS", "KODERA_SERVER_API_ADDRESS", "KODERA_ADMISSION_API_ADDRESS") and not actual.get(key, "").strip("'\""):
+        if key in ("KODERA_CORE_AUTHORITY_ORIGIN", "KODERA_CHANNEL_GOVERNANCE_ENABLED", "KODERA_GOVERNANCE_AUTHORITY_CONFIGURED", "KODERA_STAFF_ISSUER", FEDERATION_ENV_NAME, FEDERATION_MODE_ENV_NAME, "KODERA_MATRIX_PARTNER_CHANNELS", SYNAPSE_OIDC_ISSUER_ENV_NAME, TOPOLOGY_ENV_NAME, "KODERA_APP_ORIGIN", "KODERA_COMMUNITY_ORIGIN", "KODERA_CONSOLE_CLIENT_ID", "KODERA_IOS_APP_IDS", "KODERA_ANDROID_ASSETLINKS_SHA256", "KODERA_MEDIA_SECRETS_SOURCE", "KODERA_ATTACHMENT_BASE", "KODERA_API_INGRESS_SUBNET", "KODERA_CADDY_API_ADDRESS", "KODERA_SERVER_API_ADDRESS", "KODERA_ADMISSION_API_ADDRESS") and not actual.get(key, "").strip("'\""):
             continue  # Empty optional configuration retains the reviewed Compose defaults.
         if key in AGENT_ENV_NAMES and actual.get("KODERA_CORE_AUTHORITY_ORIGIN", "").strip("'\""):
             pass  # Isolated governed deployments also enroll an organisation agent.
@@ -3757,7 +3760,7 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
         f"{key}='{trust}'" if key == "KODERA_AUTH_TRUST"
         else f"{key}=https://id.example.net" if key == "KODERA_OIDC_PROVIDER_ORIGIN"
         else f"{key}=" if key in ("KODERA_CORE_AUTHORITY_ORIGIN", "KODERA_CHANNEL_GOVERNANCE_ENABLED", "KODERA_GOVERNANCE_AUTHORITY_CONFIGURED", "KODERA_STAFF_ISSUER", FEDERATION_ENV_NAME, FEDERATION_MODE_ENV_NAME, "KODERA_MATRIX_PARTNER_CHANNELS", SYNAPSE_OIDC_ISSUER_ENV_NAME)
-        else f"{key}=" if key in ("KODERA_APP_ORIGIN", "KODERA_CONSOLE_CLIENT_ID", "KODERA_IOS_APP_IDS", "KODERA_ANDROID_ASSETLINKS_SHA256", "KODERA_ATTACHMENT_BASE")
+        else f"{key}=" if key in ("KODERA_APP_ORIGIN", "KODERA_COMMUNITY_ORIGIN", "KODERA_CONSOLE_CLIENT_ID", "KODERA_IOS_APP_IDS", "KODERA_ANDROID_ASSETLINKS_SHA256", "KODERA_ATTACHMENT_BASE")
         else f"{key}=console" if key == "KODERA_OIDC_CLIENT_ID"
         else f"{key}=media_secrets" if key == "KODERA_MEDIA_SECRETS_SOURCE"
         else f"{key}=172.30.240.0/28" if key == "KODERA_API_INGRESS_SUBNET"
@@ -4205,6 +4208,21 @@ SPLIT_MUTATIONS: tuple[SplitMutation, ...] = (
      "docker-compose.split.yml must set KODERA_CONSOLE_ORIGINS on service 'server' to https://${KODERA_DOMAIN:?"),
     ("room-access hands out the single-origin signalling URL", "override", _first("wss://livekit.${KODERA_DOMAIN", "wss://${KODERA_DOMAIN"),
      "docker-compose.split.yml must set LIVEKIT_WS_URL on service 'room-access' to wss://livekit.${KODERA_DOMAIN:?"),
+    ("Community origin falls back only when unset", "override",
+     _first("${KODERA_COMMUNITY_ORIGIN:-https://${KODERA_DOMAIN}}", "${KODERA_COMMUNITY_ORIGIN-https://${KODERA_DOMAIN}}"),
+     "docker-compose.split.yml must set KODERA_COMMUNITY_ORIGIN on service 'server'"),
+    ("Community origin requires a nonempty override", "override",
+     _first("${KODERA_COMMUNITY_ORIGIN:-https://${KODERA_DOMAIN}}", "${KODERA_COMMUNITY_ORIGIN:?Set Community origin}"),
+     "docker-compose.split.yml must set KODERA_COMMUNITY_ORIGIN on service 'server'"),
+    ("Community origin falls back to the app origin", "override",
+     _first("${KODERA_COMMUNITY_ORIGIN:-https://${KODERA_DOMAIN}}", "${KODERA_COMMUNITY_ORIGIN:-${KODERA_APP_ORIGIN}}"),
+     "docker-compose.split.yml must set KODERA_COMMUNITY_ORIGIN on service 'server'"),
+    ("Community origin has no Community host fallback", "override",
+     _first("${KODERA_COMMUNITY_ORIGIN:-https://${KODERA_DOMAIN}}", "${KODERA_COMMUNITY_ORIGIN:-}"),
+     "docker-compose.split.yml must set KODERA_COMMUNITY_ORIGIN on service 'server'"),
+    ("Community origin is not passed to Core", "override",
+     _first("      KODERA_COMMUNITY_ORIGIN: ${KODERA_COMMUNITY_ORIGIN:-https://${KODERA_DOMAIN}}\n", ""),
+     "docker-compose.split.yml must set KODERA_COMMUNITY_ORIGIN on service 'server'"),
     ("Synapse is not told it runs split", "override", _first(f"      {COMPOSE_TOPOLOGY_ENV_NAME}: split\n", ""),
      f"docker-compose.split.yml must set {COMPOSE_TOPOLOGY_ENV_NAME} on service 'synapse'"),
     ("a LiveKit secret reaches the server", "override",

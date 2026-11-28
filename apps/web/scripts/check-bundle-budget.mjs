@@ -551,7 +551,7 @@ async function main(argv) {
     const flag = argv[index]
     const value = argv[index + 1]
     if (
-      !['--profile', '--mutation', '--json', '--report-only'].includes(flag) ||
+      !['--profile', '--mode', '--mutation', '--json', '--report-only'].includes(flag) ||
       value === undefined
     ) {
       throw new BudgetError(
@@ -559,7 +559,7 @@ async function main(argv) {
       )
     }
     if (flag === '--report-only') reportOnly.push(value)
-    else options[flag.slice(2)] = value
+    else options[flag === '--mode' ? 'profile' : flag.slice(2)] = value
   }
   // Refuse a bad rule name before spending a build on it.
   triage([], reportOnly)

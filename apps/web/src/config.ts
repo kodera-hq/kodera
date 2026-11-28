@@ -48,8 +48,7 @@ export function isDesktopBundledOrigin(): boolean {
   if (!bridge || typeof bridge.invoke !== 'function') return false
   const { protocol, hostname } = window.location
   return (
-    protocol === 'kodera-asset:' ||
-    (protocol === 'https:' && hostname === 'kodera-asset.localhost')
+    protocol === 'kodera-asset:' || (protocol === 'https:' && hostname === 'kodera-asset.localhost')
   )
 }
 
@@ -66,6 +65,9 @@ export const sovereignLiveReady = (): boolean =>
 
 /** Optional second web origin on a split Community deployment. */
 export const appOrigin = (): string | undefined => read(import.meta.env.VITE_APP_ORIGIN)
+
+/** Optional Community console origin on a split deployment. */
+export const communityOrigin = (): string | undefined => read(import.meta.env.VITE_COMMUNITY_ORIGIN)
 
 /** Whether to serve the Core API from the generated mocks instead of the network. */
 export const mswEnabled = (): boolean => read(import.meta.env.VITE_ENABLE_MSW) === '1'

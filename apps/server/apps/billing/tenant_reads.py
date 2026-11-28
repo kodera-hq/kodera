@@ -18,6 +18,7 @@ from django.utils import timezone
 from apps.billing.switch import UNBILLED_PACK, billing_enabled
 from apps.engine_intents.selectors import last_heartbeat
 from apps.tenancy import selectors as tenancy
+from core.links import workspace_destination_url, workspace_hosting_mode
 
 from .pagination import ListQuery
 from .representations import instant
@@ -72,6 +73,15 @@ def _tenant(row: Any) -> JSON:
         "apps": list(row.apps),
         "region": row.region,
         "realm": row.realm,
+        "hosting_mode": workspace_hosting_mode(
+            shared_realm=row.organisation.shared_realm,
+            profile_ref=row.profile_ref,
+            is_default_community=row.organisation.is_default_community,
+        ),
+        "destination_url": workspace_destination_url(
+            slug=row.organisation.slug,
+            is_default_community=row.organisation.is_default_community,
+        ),
         "profile_ref": row.profile_ref,
         "default_urls": default_urls(row),
         "locale": row.locale,

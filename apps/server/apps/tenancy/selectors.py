@@ -10,6 +10,7 @@ from urllib.parse import urlsplit
 from uuid import UUID
 
 from django.conf import settings
+from django.db import connection
 from django.db.models import QuerySet
 
 from apps.orgs.selectors import organisation_is_default_community, organisation_plan_tier_state
@@ -36,12 +37,16 @@ def default_urls(row: Any) -> dict[str, str]:
 
 
 def tenants_of(organisation_id: UUID, *, status: str | None = None) -> QuerySet[Tenant]:
-    rows = Tenant.objects.filter(organisation_id=organisation_id)
+    rows = Tenant.objects.select_related("organisation").filter(organisation_id=organisation_id)
     return rows if status is None else rows.filter(status=status)
 
 
 def tenant_of(*, organisation_id: UUID, tenant_id: UUID) -> Tenant | None:
-    return Tenant.objects.filter(organisation_id=organisation_id, id=tenant_id).first()
+    return (
+        Tenant.objects.select_related("organisation")
+        .filter(organisation_id=organisation_id, id=tenant_id)
+        .first()
+    )
 
 
 def tenant_owner(tenant_id: UUID) -> UUID | None:
@@ -111,6 +116,40 @@ def organisation_tenant_urls(*, organisation_ids: tuple[UUID, ...]) -> dict[UUID
         if row.organisation_id not in result:
             result[row.organisation_id] = default_urls(row)
     return result
+
+
+def organisation_tenant_profiles(
+    *, organisation_ids: tuple[UUID, ...]
+) -> dict[UUID, str | None] | None:
+    """Newest live profile, or unknown when an identity-only reader cannot read tenants.
+
+    Qualification readers intentionally have no tenant grants. Check the exact columns
+    before querying, without broadening those grants or failing their `/me` projection.
+    """
+    if not organisation_ids:
+        return {}
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT count(*) = 5 AND COALESCE(bool_and(
+                has_column_privilege(current_user, attrelid, attnum, 'SELECT')
+            ), false)
+            FROM pg_attribute
+            WHERE attrelid = to_regclass('tenancy_tenant')
+              AND attname IN ('organisation_id', 'profile_ref', 'status', 'created_at', 'id')
+              AND NOT attisdropped
+            """
+        )
+        if not cursor.fetchone()[0]:
+            return None
+    rows = (
+        Tenant.objects.filter(organisation_id__in=organisation_ids)
+        .exclude(status="deleted")
+        .order_by("organisation_id", "-created_at", "-id")
+        .distinct("organisation_id")
+        .values_list("organisation_id", "profile_ref")
+    )
+    return dict(rows)
 
 
 def organisation_matrix_homeservers(*, organisation_id: UUID) -> frozenset[str]:

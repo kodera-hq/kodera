@@ -140,3 +140,28 @@ describe('OrgSwitcher', () => {
     expect(onSwitch).not.toHaveBeenCalled()
   })
 })
+
+it('shows Community, pooled and dedicated realms with hosting labels', async () => {
+  const user = userEvent.setup()
+  const onSwitch = vi.fn()
+  render(
+    <OrgSwitcher
+      organisation={{ name: 'Community', slug: 'community' }}
+      onSwitch={onSwitch}
+      memberships={[
+        { name: 'Community', slug: 'community', current: true, hostingMode: 'shared' },
+        { name: 'Small Team', slug: 'small-team', current: false, hostingMode: 'shared' },
+        {
+          name: 'Sovereign Team',
+          slug: 'sovereign-team',
+          current: false,
+          hostingMode: 'dedicated',
+        },
+      ]}
+    />
+  )
+  await user.click(screen.getByRole('combobox'))
+  expect(screen.getAllByRole('option')).toHaveLength(3)
+  await user.click(screen.getByRole('option', { name: /Sovereign Team.*Hébergement dédié/ }))
+  expect(onSwitch).toHaveBeenCalledWith('sovereign-team')
+})

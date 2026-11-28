@@ -155,7 +155,7 @@ if [ "$scanOnly" = 0 ]; then
   VITE_MATRIX_DOMAIN="kodera.invalid" \
   VITE_ESPACE_DEV_HOMESERVER="$DEV_HOMESERVER" \
   VITE_ESPACE_DEV_SERVER_NAME="$DEV_SERVER_NAME" \
-    npx --prefix "$root" --yes vite build --config "$root/vite.config.ts" --outDir "$outDir" --emptyOutDir >&2
+    npx --prefix "$root" --yes vite build "$root" --config "$root/vite.config.ts" --outDir "$outDir" --emptyOutDir >&2
 fi
 
 # The exact literals the review at 75deb37 grepped for. Each one is either

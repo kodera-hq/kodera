@@ -30,6 +30,7 @@ from config.environment import (
     app_origin,
     auth_trust,
     billing_enabled,
+    community_origin,
     console_client_id,
     edition,
     ee_audit_signing_seed,
@@ -103,6 +104,7 @@ KODERA_DISCOVERY_HMAC_KEY = os.environ.get("KODERA_DISCOVERY_HMAC_KEY")
 # configured origin or an explicit member of the list when multiple consoles share the API.
 KODERA_CONSOLE_ORIGINS = os.environ.get("KODERA_CONSOLE_ORIGINS")
 KODERA_APP_ORIGIN = app_origin(os.environ)
+KODERA_COMMUNITY_ORIGIN = community_origin(os.environ)
 # Where a support ticket is mailed (docs/specs/SUPPORT_TICKETS.md §5). Unset or malformed,
 # createSupportTicket answers 503 and stores nothing; the other operations are unaffected.
 KODERA_SUPPORT_MAILBOX = os.environ.get("KODERA_SUPPORT_MAILBOX") or None

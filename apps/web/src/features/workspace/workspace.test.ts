@@ -393,3 +393,12 @@ it.each(['hostingMode', 'hosting_mode'])(
     ).toBe(true)
   }
 )
+
+it.each([
+  ['shared', 'cloud-shared'],
+  ['dedicated', 'cloud-dedicated'],
+])('maps canonical %s hosting to the display vocabulary', (hosting_mode, expected) => {
+  expect(requireTenant({ slug: 'small-team', status: 'active', hosting_mode }).hostingMode).toBe(
+    expected
+  )
+})

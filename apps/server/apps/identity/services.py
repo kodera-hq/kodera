@@ -14,6 +14,7 @@ from apps.orgs.selectors import (
     person_memberships,
     visible_organisation_ids,
 )
+from apps.tenancy.selectors import organisation_tenant_profiles
 from services.identity.access_tokens import (
     COMMUNITY_MFA_METHODS,
     RegisteredFactorReason,
@@ -46,6 +47,7 @@ class CustomerRead:
     memberships: tuple[MembershipSnapshot, ...]
     current_identity_id: UUID
     mfa_enrolled: bool | None
+    tenant_profiles: dict[UUID, str | None] | None = None
 
 
 def read_customer(
@@ -104,12 +106,16 @@ def read_customer(
         )
         if factor.reason is RegisteredFactorReason.FUTURE_IAT:
             observe_registered_factor_reason(factor.reason)
+        memberships = person_memberships(user_id=person.id)
         return CustomerRead(
             person,
             tuple(candidate for candidate in candidates if candidate.organisation_id in visible),
-            person_memberships(user_id=person.id),
+            memberships,
             identity.id,
             factor.value,
+            organisation_tenant_profiles(
+                organisation_ids=tuple(member.organisation.id for member in memberships)
+            ),
         )
 
 
@@ -150,6 +156,7 @@ def read_staff_community(*, verified: VerifiedAccessToken) -> CustomerRead:
         ),
         principal.id,
         mfa_enrolled,
+        organisation_tenant_profiles(organisation_ids=(member.organisation_id,)),
     )
 
 

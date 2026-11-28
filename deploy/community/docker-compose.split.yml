@@ -24,6 +24,7 @@ services:
     environment:
       KODERA_APP_ORIGIN: ${KODERA_APP_ORIGIN:-}
       KODERA_CONSOLE_ORIGINS: https://${KODERA_DOMAIN:?Set KODERA_DOMAIN to the web client host}${KODERA_APP_ORIGIN:+,}${KODERA_APP_ORIGIN:-}
+      KODERA_COMMUNITY_ORIGIN: ${KODERA_COMMUNITY_ORIGIN:-https://${KODERA_DOMAIN}}
       KODERA_COLLAB_PUBLIC_URL: wss://api.${KODERA_MATRIX_DOMAIN:?Set KODERA_MATRIX_DOMAIN to the tenant base domain}/documents/collab
 
   yjs-collab:

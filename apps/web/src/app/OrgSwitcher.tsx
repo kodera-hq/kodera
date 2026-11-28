@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
+import { workspaceMenuCopy } from '../i18n/catalogues/workspaceMenuMessages'
 import { Card, CardBody } from '../ui/Card/Card'
 import { Combobox } from '../ui/Combobox/Combobox'
 
@@ -22,11 +23,12 @@ export interface OrgSwitcherMembership {
   readonly slug: string
   readonly name: string
   readonly current: boolean
+  readonly hostingMode?: 'shared' | 'dedicated' | undefined
 }
 
 export interface OrgSwitcherProps {
   organisation: OrgSwitcherOrganisation
-  /** Every organisation the signed-in identity belongs to, from `GET /me`.
+  /** Every workspace discovered through `GET /me` and Passport.
    * Omitted or a single entry: static text. Two or more: a real `Combobox`
    * menu. Desktop integrates the frame; narrow surfaces keep the card. */
   memberships?: readonly OrgSwitcherMembership[]
@@ -68,7 +70,8 @@ export function OrgSwitcher({
   mark,
   embedded = false,
 }: OrgSwitcherProps) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const copy = workspaceMenuCopy(i18n.resolvedLanguage)
 
   if (memberships === undefined || memberships.length <= 1) {
     return (
@@ -111,8 +114,8 @@ export function OrgSwitcher({
           options={memberships.map((entry) => ({
             value: entry.slug,
             label: entry.current
-              ? `${entry.name} · ${entry.slug} — ${t('console.shell.switcher.a11y-current')}`
-              : `${entry.name} · ${entry.slug}`,
+              ? `${entry.name} · ${entry.slug}${entry.hostingMode ? ` · ${copy[entry.hostingMode]}` : ''} — ${t('console.shell.switcher.a11y-current')}`
+              : `${entry.name} · ${entry.slug}${entry.hostingMode ? ` · ${copy[entry.hostingMode]}` : ''}`,
           }))}
           onValueChange={(slug) => {
             if (slug !== undefined && slug !== current?.slug) onSwitch?.(slug)

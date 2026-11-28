@@ -103,7 +103,8 @@ DISCOVERY_SCHEMAS = (
 # Rebound at 0.61.0: cardless freemium PME self-serve workspace creation and shared_realm/plan_tier Me projection; discovery unchanged.
 # Rebound at 0.62.0: conditional document subteam grants; discovery unchanged.
 # Rebound at 0.63.0: receiveStripeWebhook api_version enum gains 2025-02-24.acacia and samourai_project prose; discovery unchanged (APPROVED_SHA invariant; UNCHANGED_SHA hashes non-discovery surfaces).
-UNCHANGED_SHA = "6f694e22b59b44d35bf4215af559aeb57ab43701905cd9e74b58df314883e481"
+# Rebound at 0.64.0: additive workspace destinations; discovery schemas and operation unchanged.
+UNCHANGED_SHA = "4cba8d49f25e00a5e28d68b04dd75e7772c43fb903ef7a195c36a988a089131f"
 # Approved schema/key semantics; prose is removed before hashing.
 # Rebound at 0.26.0: discoverRealm declares 403 forbidden, a browser request refused from its
 # headers before any quota charge; the rest of the discovery wire is unchanged.

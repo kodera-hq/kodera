@@ -45,6 +45,7 @@ def validate(document: dict[str, Any]) -> None:
             "0.61.0",
             "0.62.0",
             "0.63.0",
+            "0.64.0",
         },
         "wave4 version",
     )
