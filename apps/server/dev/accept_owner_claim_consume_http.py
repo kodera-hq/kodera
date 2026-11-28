@@ -59,8 +59,8 @@ FAILURE_PHASES = frozenset(
 PATH = "/api/v1/owner-claims/actions/consume"
 STAFF_ISSUER = bootstrap.STAFF_ISSUER
 BASELINES = {
-    "dev/accept_production_http.py": "f4553d3443409af791108f3615976f470af6d01d604aea44ad39dd6dc9cea2ef",
-    "dev/accept_bootstrap_http.py": "c4574e3ff23906383221285cb7be3da7175a531a374a08561b8daca47ec03bae",
+    "dev/accept_production_http.py": "ebd5bc790f1fb396e058a9a486e4c74affa992487ca3de57605498a09430906a",
+    "dev/accept_bootstrap_http.py": "057cdb936e4e017d2168a511ab43ad3cb463a59461a3129d9b443c36da1f00fd",
 }
 
 

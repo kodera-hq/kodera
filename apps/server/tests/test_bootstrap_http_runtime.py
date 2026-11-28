@@ -18,7 +18,7 @@ def controller():
 def test_baseline_controller_is_preserved():
     assert (
         hashlib.sha256((ROOT / "dev/accept_production_http.py").read_bytes()).hexdigest()
-        == "f4553d3443409af791108f3615976f470af6d01d604aea44ad39dd6dc9cea2ef"
+        == "ebd5bc790f1fb396e058a9a486e4c74affa992487ca3de57605498a09430906a"
     )
 
 

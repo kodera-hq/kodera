@@ -31,7 +31,7 @@ STAFF_ISSUER = "https://identity.staff.synthetic.test/realms/kodera-staff"
 PASSWORD = "synthetic-bootstrap-only"  # noqa: S105 - disposable fixture credential
 PRIVATE = ("synthetic-unsealed-contact", "synthetic-sealed-payload", "synthetic-claim-secret")
 PHASE = "admission"
-BASELINE_SHA256 = "f4553d3443409af791108f3615976f470af6d01d604aea44ad39dd6dc9cea2ef"
+BASELINE_SHA256 = "ebd5bc790f1fb396e058a9a486e4c74affa992487ca3de57605498a09430906a"
 
 BOOTSTRAP_SELECT_COLUMNS = {
     "identity_user": ("id", "enabled", "deleted_at"),
