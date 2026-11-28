@@ -392,7 +392,7 @@ class Command(BaseCommand):
                         acct.last_operation_error = (
                             _strip_cutover_reason(acct.last_operation_error)
                             if derived == "disabled"
-                            else snap.restricted_reason
+                            else verified_snap.restricted_reason
                         )
                         acct.save(
                             update_fields=[

@@ -2820,3 +2820,116 @@ def test_revoke_unbound_pending_checkouts_retires_all_four_models_and_preserves_
     assert acct.reserved_recovery_minor == 0
     assert unb_mkt.state == "revoked"
     assert unb_mkt.checkout_url is None
+
+
+@pytest.mark.django_db(transaction=True)
+def test_rebind_connected_preserves_each_seller_restricted_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import io
+    import uuid as uuid_mod
+
+    from django.core.management import call_command
+    from test_customer_persistence_models import anchor, anchor_models
+
+    from apps.billing.management.commands import (
+        reconcile_connect_platform_cutover as cutover_cmd,
+    )
+    from apps.billing.models import CreatorConnectAccount
+    from apps.billing.payments.port import ConnectAccountSnapshot
+    from apps.workspaces.models import Workspace
+
+    models = anchor_models()
+    org1, _, _ = anchor(models, slug="rebnda-" + uuid_mod.uuid4().hex[:6])
+    ws1 = Workspace.objects.create(organisation=org1)
+    org2, _, _ = anchor(models, slug="rebndb-" + uuid_mod.uuid4().hex[:6])
+    ws2 = Workspace.objects.create(organisation=org2)
+
+    acct1 = CreatorConnectAccount.objects.create(
+        organisation=org1,
+        workspace=ws1,
+        stripe_platform_account_id="acct_1UgN9jRu1W0izUsy",
+        stripe_livemode=False,
+        stripe_connect_account_id="acct_1SellerRebindA01",
+        onboarding_state="restricted",
+        charges_enabled=False,
+        payouts_enabled=False,
+        details_submitted=True,
+        seller_legal_name="Seller A SAS",
+        tax_residence_country="FR",
+        last_operation_error="platform_account_cutover_reconciliation_required",
+    )
+    acct2 = CreatorConnectAccount.objects.create(
+        organisation=org2,
+        workspace=ws2,
+        stripe_platform_account_id="acct_1UgN9jRu1W0izUsy",
+        stripe_livemode=False,
+        stripe_connect_account_id="acct_1SellerRebindB02",
+        onboarding_state="restricted",
+        charges_enabled=False,
+        payouts_enabled=False,
+        details_submitted=True,
+        seller_legal_name="Seller B SAS",
+        tax_residence_country="FR",
+        last_operation_error="platform_account_cutover_reconciliation_required",
+    )
+
+    snapshots = {
+        "acct_1SellerRebindA01": ConnectAccountSnapshot(
+            account_id="acct_1SellerRebindA01",
+            charges_enabled=False,
+            payouts_enabled=False,
+            details_submitted=True,
+            restricted_reason="requirements.past_due",
+            metadata={"kodera_workspace_id": str(ws1.id)},
+        ),
+        "acct_1SellerRebindB02": ConnectAccountSnapshot(
+            account_id="acct_1SellerRebindB02",
+            charges_enabled=True,
+            payouts_enabled=True,
+            details_submitted=True,
+            restricted_reason=None,
+            metadata={"kodera_workspace_id": str(ws2.id)},
+        ),
+    }
+
+    class _RebindProvider:
+        name = "stripe"
+
+        def retrieve_connect_account(self, account_id: str) -> ConnectAccountSnapshot:
+            return snapshots[account_id]
+
+    monkeypatch.setattr(cutover_cmd, "configured_provider", lambda: _RebindProvider())
+
+    out = io.StringIO()
+    with override_settings(
+        KODERA_STRIPE_PLATFORM_ACCOUNT_ID="acct_1UgN9ORytJJnrEun",
+        KODERA_STRIPE_EXPECTED_LIVEMODE=True,
+    ):
+        call_command(
+            "reconcile_connect_platform_cutover",
+            "--target-platform-account-id",
+            "acct_1UgN9ORytJJnrEun",
+            "--target-livemode",
+            "true",
+            "--rebind-connected",
+            "--apply",
+            stdout=out,
+        )
+
+    payload = json.loads(out.getvalue())
+    assert payload["applied"] is True
+    assert payload["rebound_connected"] == 2
+
+    acct1.refresh_from_db()
+    acct2.refresh_from_db()
+    assert acct1.stripe_platform_account_id == "acct_1UgN9ORytJJnrEun"
+    assert acct1.stripe_livemode is True
+    assert acct1.onboarding_state == "restricted"
+    assert acct1.last_operation_error == "requirements.past_due"
+    assert acct2.stripe_platform_account_id == "acct_1UgN9ORytJJnrEun"
+    assert acct2.stripe_livemode is True
+    assert acct2.onboarding_state == "active"
+    assert acct2.charges_enabled is True
+    assert acct2.payouts_enabled is True
+    assert acct2.last_operation_error is None
