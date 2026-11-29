@@ -6,7 +6,7 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for reporting an issue! **Never report security vulnerabilities here** — use [Private Vulnerability Reporting](https://github.com/kodera-hq/kodera/security/advisories/new) or `support@kodera.io`.
+        Thanks for reporting an issue! **Never report security vulnerabilities here** — follow [`SECURITY.md`](https://github.com/kodera-hq/kodera/blob/main/SECURITY.md) and email `support@kodera.io`.
   - type: dropdown
     id: area
     attributes:
