@@ -7,7 +7,7 @@ describe('the Kodera Passport', () => {
     expect(
       passportOf({
         accent: 't3',
-        bio: '  Chef de chantier‮  ',
+        bio: '  Chef de chantier\u202e  ',
         tags: ['BTP', 'BTP', '', 7, 'Lyon', 'a', 'b', 'c'],
         onboarded: true,
       })

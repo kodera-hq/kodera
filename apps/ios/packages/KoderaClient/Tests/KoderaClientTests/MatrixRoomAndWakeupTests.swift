@@ -24,8 +24,80 @@ final class MatrixRoomAndWakeupTests: XCTestCase {
         )
     }
 
+    private func roomIdFixtures() throws -> [(valid: Bool, raw: String)] {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        return try String(contentsOf: root.appendingPathComponent("fixtures/matrix-room-ids.tsv"), encoding: .utf8)
+            .split(separator: "\n").filter { !$0.hasPrefix("# ") }.map {
+                let parts = $0.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+                return (parts[1] == "valid", String(parts[0]).replacingOccurrences(of: "\\u202E", with: "\u{202E}"))
+            }
+    }
+
+    func testSharedRoomIdsResolveJoinAndSyncWithoutChangingWireValues() async throws {
+        let requester = try makeRequester()
+        let client = MatrixRoomClient(coreRequester: requester, loopback: .refuse, protocolClass: URLProtocolFixture.self)
+        let origin = "https://atelier.matrix.kodera.io"
+        for (valid, raw) in try roomIdFixtures() {
+            let response = try JSONSerialization.data(withJSONObject: ["room_id": raw])
+            URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [response]))
+            if !valid {
+                do {
+                    try await client.joinRoom(homeserverOrigin: origin, matrixAccessToken: "token", roomId: raw)
+                    XCTFail("Expected invalid input: \(raw)")
+                } catch { XCTAssertEqual(error, .invalidInput) }
+                do {
+                    _ = try await client.sync(homeserverOrigin: origin, matrixAccessToken: "token", roomId: raw)
+                    XCTFail("Expected invalid sync input: \(raw)")
+                } catch { XCTAssertEqual(error, .invalidInput) }
+                XCTAssertTrue(URLProtocolFixture.requests.isEmpty)
+                do {
+                    _ = try await client.resolveChannelRoomId(homeserverOrigin: origin, matrixAccessToken: "token", channelId: Self.channelId, serverName: "atelier.matrix.kodera.io")
+                    XCTFail("Expected invalid directory response: \(raw)")
+                } catch { XCTAssertEqual(error, .protocolViolation) }
+                XCTAssertEqual(URLProtocolFixture.requests.count, 1)
+                continue
+            }
+            let resolved = try await client.resolveChannelRoomId(homeserverOrigin: origin, matrixAccessToken: "token", channelId: Self.channelId, serverName: "atelier.matrix.kodera.io")
+            XCTAssertEqual(resolved.rawValue, raw)
+            URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [response]))
+            try await client.joinRoom(homeserverOrigin: origin, matrixAccessToken: "token", roomId: resolved.rawValue)
+            XCTAssertEqual(URLProtocolFixture.requests.first?.url?.path, "/_matrix/client/v3/rooms/\(raw)/join")
+            let syncBody: [String: Any] = ["next_batch": "next", "rooms": ["join": [raw: ["state": ["events": []], "timeline": ["events": []]]]]]
+            URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [try JSONSerialization.data(withJSONObject: syncBody)]))
+            let batch = try await client.sync(homeserverOrigin: origin, matrixAccessToken: "token", roomId: raw)
+            XCTAssertNotNil(batch.roomDeltas[raw])
+            let request = try XCTUnwrap(URLProtocolFixture.requests.first?.url)
+            let filter = try XCTUnwrap(URLComponents(url: request, resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "filter" }?.value)
+            let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(filter.utf8)) as? [String: Any])
+            XCTAssertEqual((json["room"] as? [String: Any])?["rooms"] as? [String], [raw])
+        }
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))
+        do {
+            _ = try await client.resolveChannelRoomId(homeserverOrigin: origin, matrixAccessToken: "token", channelId: Self.channelId, serverName: "localhost")
+            XCTFail("Expected invalid alias server")
+        } catch { XCTAssertEqual(error, .invalidInput) }
+        XCTAssertTrue(URLProtocolFixture.requests.isEmpty)
+    }
+
+    func testSyncFilterSerializationRefusesNonJSONValuesWithTypedError() throws {
+        for value in [Double.nan, Double.infinity, -Double.infinity, Date()] as [Any] {
+            XCTAssertThrowsError(try MatrixRoomClient.serializeSyncFilter(["room": ["timeline": ["limit": value]]])) {
+                XCTAssertEqual($0 as? MatrixClientFailure, .invalidInput)
+            }
+        }
+        let valid: [String: Any] = ["z": ["limit": 25], "a": ["rooms": ["!opaque_v12"], "types": []]]
+        let expected = try JSONSerialization.data(withJSONObject: valid, options: [.sortedKeys])
+        XCTAssertEqual(Data(try MatrixRoomClient.serializeSyncFilter(valid).utf8), expected)
+        let golden = #"{"account_data":{"types":[]},"presence":{"types":[]},"room":{"account_data":{"types":[]},"ephemeral":{"types":[]},"rooms":["!opaque_v12"],"state":{"limit":16,"types":["m.room.encryption","io.kodera.room.security","io.kodera.room.confidential"]},"timeline":{"limit":25}}}"#
+        XCTAssertEqual(try MatrixRoomClient.boundedSyncFilterJSON(roomId: "!opaque_v12"), golden)
+    }
+
     func testTransportBootstrapUsesInjectedWorkspaceAndPreservesConfidentiality() async throws {
-        for confidentiality in [false, true, nil] as [Bool?] {
+        let cases = [Self.roomId, "!31hneApxJ_1o-63DmFrpeqnkFfWppnzWso1JvH3ogLM"].flatMap { room in
+            ([false, true, nil] as [Bool?]).map { (room, $0) }
+        }
+        for (roomId, confidentiality) in cases {
             let snapshot = WorkspaceSnapshot(
                 organisationId: Self.orgId, state: .initialised,
                 setup: WorkspaceSetup(state: .ready, reason: nil), canInitialise: false,
@@ -47,13 +119,13 @@ final class MatrixRoomAndWakeupTests: XCTestCase {
             )
             URLProtocolFixture.install(sequence: [
                 .body(status: 404, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
-                .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{\"room_id\":\"\(Self.roomId)\"}".utf8)]),
-                .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{\"room_id\":\"\(Self.roomId)\"}".utf8)]),
-                .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{\"next_batch\":\"s1\",\"rooms\":{\"join\":{\"\(Self.roomId)\":{\"state\":{\"events\":[]},\"timeline\":{\"events\":[]}}}}}".utf8)])
+                .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{\"room_id\":\"\(roomId)\"}".utf8)]),
+                .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{\"room_id\":\"\(roomId)\"}".utf8)]),
+                .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{\"next_batch\":\"s1\",\"rooms\":{\"join\":{\"\(roomId)\":{\"state\":{\"events\":[]},\"timeline\":{\"events\":[]}}}}}".utf8)])
             ])
             let boot = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId)
-            XCTAssertEqual(boot.roomId, Self.roomId)
-            XCTAssertEqual(boot.initialBatch.plaintextAllowedRooms.contains(Self.roomId), confidentiality == false)
+            XCTAssertEqual(boot.roomId, roomId)
+            XCTAssertEqual(boot.initialBatch.plaintextAllowedRooms.contains(roomId), confidentiality == false)
             XCTAssertEqual(URLProtocolFixture.requests.count, 4)
             XCTAssertFalse(URLProtocolFixture.requests.contains { $0.url?.host == "core.test" })
         }

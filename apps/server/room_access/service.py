@@ -19,7 +19,8 @@
 import logging
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, TypeGuard
 from uuid import UUID
@@ -207,6 +208,12 @@ class Stats:
 
 
 @dataclass
+class _RoomLock:
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    users: int = 0  # Includes waiters that already hold a reference.
+
+
+@dataclass
 class Service:
     matrix: Matrix
     livekit: LiveKit
@@ -218,7 +225,7 @@ class Service:
     stats: Stats = field(default_factory=Stats)
     _rooms: dict[str, str] = field(default_factory=dict)  # LiveKit room → Matrix room
     _published: dict[str, Any] = field(default_factory=dict)  # LiveKit room → occupancy written
-    _locks: dict[str, threading.Lock] = field(default_factory=dict)
+    _locks: dict[str, _RoomLock] = field(default_factory=dict)
     authority: Any = None
     # LiveKit room → (identity → the publish right that participant holds, as last set or seen).
     _rights: dict[str, dict[str, bool]] = field(default_factory=dict)
@@ -390,35 +397,48 @@ class Service:
                     organisation_id if isinstance(organisation_id, str) else "",
                 )
         name = livekit_room(room_id)
-        # Idempotent, and needed each time: LiveKit closes an empty room after its timeout.
-        self.livekit.create_room(name, room_id)
-        with self._guard:
-            self._rooms[name] = room_id
         listen_only = _muted(policy, user_id) or (
             bool(policy.get("listen_only")) and user_id not in policy.get("may_publish", [])
         )
-        token = self.livekit.token(
-            name, identity(user_id, device_id), can_publish=not listen_only, ttl_s=self.token_ttl_s
-        )
+        with self._room_lock(name):
+            # LiveKit closes empty rooms. Reopen under the same lock as retirement.
+            self.livekit.create_room(name, room_id)
+            with self._guard:
+                self._rooms[name] = room_id
+            token = self.livekit.token(
+                name,
+                identity(user_id, device_id),
+                can_publish=not listen_only,
+                ttl_s=self.token_ttl_s,
+            )
         return Grant(self.ws_url, token, listen_only, e2ee_required=e2ee_required)
 
     # -- guard and occupancy -----------------------------------------------------------------
 
-    def _lock(self, name: str) -> threading.Lock:
+    @contextmanager
+    def _room_lock(self, name: str) -> Iterator[None]:
         with self._guard:
-            return self._locks.setdefault(name, threading.Lock())
+            entry = self._locks.setdefault(name, _RoomLock())
+            entry.users += 1
+        try:
+            with entry.lock:
+                yield
+        finally:
+            with self._guard:
+                entry.users -= 1
+                if entry.users == 0 and name not in self._rooms:
+                    del self._locks[name]
 
     def refresh(self, name: str, room_id: str | None = None) -> None:
-        with self._guard:
-            if room_id is None:
-                room_id = self._rooms.get(name)
-            else:
-                self._rooms[name] = room_id
-            lock = self._locks.setdefault(name, threading.Lock())
-            rights = self._rights.setdefault(name, {})
-        if room_id is None:
-            return
-        with lock:
+        with self._room_lock(name):
+            with self._guard:
+                if room_id is None:
+                    room_id = self._rooms.get(name)
+                    if room_id is None:
+                        return
+                else:
+                    self._rooms[name] = room_id
+                rights = self._rights.setdefault(name, {})
             participants = self.livekit.participants(name)
             try:
                 policy = self._policy(room_id) or {}
@@ -507,7 +527,9 @@ class Service:
             occupancy = [seen[u] for u in sorted(seen)]
             self._publish(name, room_id, occupancy)
 
-    def _publish(self, name: str, room_id: str, occupancy: list[dict[str, Any]]) -> None:
+    def _publish(
+        self, name: str, room_id: str, occupancy: list[dict[str, Any]], *, final: bool = False
+    ) -> None:
         with self._guard:
             known = name in self._published
             previous = self._published.get(name)
@@ -517,7 +539,7 @@ class Service:
             previous = current.get("participants") if current else None
             with self._guard:
                 self._published[name] = previous
-        if previous == occupancy or (previous is None and not occupancy):
+        if previous == occupancy or (previous is None and not occupancy and not final):
             return
         self.matrix.put_state(
             room_id,
@@ -527,6 +549,19 @@ class Service:
         with self._guard:
             self._published[name] = occupancy
             self.stats.writes += 1
+
+    def _retire_if_absent(self, name: str) -> None:
+        with self._room_lock(name):
+            with self._guard:
+                room_id = self._rooms.get(name)
+            # A grant can recreate even an empty room after the reconciliation snapshot.
+            if room_id is None or self.livekit.rooms(name):
+                return
+            self._publish(name, room_id, [], final=True)
+            with self._guard:
+                del self._rooms[name]
+                self._rights.pop(name, None)
+                del self._published[name]
 
     def reconcile_once(self) -> None:
         started = time.monotonic()
@@ -548,10 +583,12 @@ class Service:
                     self._guarded(name, room_id)
             # A room LiveKit closed: whoever it showed has left.
             with self._guard:
-                published = list(self._published.items())
-            for name, shown in published:
-                if shown and name not in names:
-                    self._guarded(name, None)
+                absent = self._rooms.keys() - names
+            for name in absent:
+                try:
+                    self._retire_if_absent(name)
+                except UpstreamError:
+                    log.warning("room %s not retired; the next pass retries", name, exc_info=True)
         except UpstreamError:
             log.warning("reconciliation pass failed; the next one retries", exc_info=True)
         elapsed_ms = (time.monotonic() - started) * 1000

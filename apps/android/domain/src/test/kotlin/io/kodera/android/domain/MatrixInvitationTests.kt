@@ -7,6 +7,54 @@ import org.junit.Assert.fail
 import org.junit.Test
 
 class MatrixInvitationTests {
+    private fun roomIdFixtures(): List<Pair<Boolean, String>> {
+        val root = generateSequence(java.io.File(System.getProperty("user.dir"))) { it.parentFile }
+            .first { java.io.File(it, "apps/ios/fixtures/matrix-room-ids.tsv").isFile }
+        return java.io.File(root, "apps/ios/fixtures/matrix-room-ids.tsv").readLines()
+            .filter { !it.startsWith("# ") }.map {
+                val parts = it.split('\t', limit = 2)
+                (parts[1] == "valid") to parts[0].replace("\\u202E", "\u202E")
+            }
+    }
+
+    @Test
+    fun roomIdGrammarAndInvitationRoundTripsMatchSharedFixtures() {
+        for ((valid, raw) in roomIdFixtures()) {
+            if (valid) {
+                val id = MatrixRoomId.parse(raw)
+                assertEquals(raw, id.rawValue)
+                assertEquals(raw.drop(1), id.matrixUriPath)
+                assertEquals(if (':' in raw) raw.substringAfter(':') else null, id.serverName)
+                val invite = UniversalMatrixInvitation.parse(raw)
+                assertEquals(raw, invite.canonicalIdentifier)
+                assertEquals(invite, UniversalMatrixInvitation.parse(invite.matrixUriString))
+                assertEquals(invite, UniversalMatrixInvitation.parse(invite.matrixToUrlString))
+            } else {
+                org.junit.Assert.assertThrows(raw, MatrixInvitationFailure::class.java) { MatrixRoomId.parse(raw) }
+                if (raw.startsWith('!')) {
+                    org.junit.Assert.assertThrows(raw, MatrixInvitationFailure::class.java) { UniversalMatrixInvitation.parse(raw) }
+                }
+            }
+        }
+        for (raw in listOf("!a\n", "!a\r", "!a\t", "!a\u0000", "!a:kodera.test\n")) {
+            org.junit.Assert.assertThrows(MatrixInvitationFailure::class.java) { MatrixRoomId.parse(raw) }
+        }
+    }
+
+    @Test
+    fun domainlessRoomInvitationsStillValidateRoutingServers() {
+        val id = MatrixRoomId.parse("!opaque_v12")
+        org.junit.Assert.assertNull(id.serverName)
+        val server = MatrixServerName.parse("community.kodera.io")
+        val invite = UniversalMatrixInvitation.forRoom(id, null, "General", server)
+        assertEquals(id.rawValue, invite.canonicalIdentifier)
+        assertEquals(listOf(server), UniversalMatrixInvitation.parse(invite.matrixUriString).viaServers)
+        org.junit.Assert.assertThrows(MatrixInvitationFailure::class.java) {
+            UniversalMatrixInvitation.parse("matrix:roomid/opaque_v12?action=join&via=localhost")
+        }
+        org.junit.Assert.assertThrows(MatrixInvitationFailure::class.java) { MatrixRoomAlias.parse("#general") }
+    }
+
     @Test
     fun roomAliasInvitationsBuildAndRoundTripMatrixUriAndMatrixToLinks() {
         val primary = MatrixServerName.parse("community.kodera.io")

@@ -101,16 +101,21 @@ def judge_problems(script: str) -> tuple[str, ...]:
     problems = []
     for label, needs, accepted in cases:
         try:
-            result = subprocess.run(
-                ["bash", "-e", "-o", "pipefail", "-c", script],
-                env={**os.environ, "RESULTS": json.dumps(needs)},
-                capture_output=True, text=True, timeout=5, check=False,
+            result = subprocess.run(  # noqa: S603 - exercise the repository judge
+                ["/bin/bash", "-e", "-o", "pipefail", "-c", script],
+                env={"PATH": os.defpath, "RESULTS": json.dumps(needs)},
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
             )
         except subprocess.TimeoutExpired:
             problems.append(f"ci-ok judge timed out: {label}")
             continue
         if (result.returncode == 0) != accepted:
-            problems.append(f"ci-ok judge {'refused valid' if accepted else 'accepted invalid'} evidence: {label}")
+            problems.append(
+                f"ci-ok judge {'refused valid' if accepted else 'accepted invalid'} evidence: {label}"
+            )
     return tuple(problems)
 
 
@@ -124,8 +129,39 @@ def triggers(doc: dict) -> dict:
     return value or {}
 
 
+def bash_defaults(scope: object) -> bool:
+    if not isinstance(scope, dict):
+        return False
+    defaults = scope.get("defaults") or {}
+    if not isinstance(defaults, dict):
+        return False
+    run_defaults = defaults.get("run") or {}
+    return isinstance(run_defaults, dict) and run_defaults.get("shell", "bash") == "bash"
+
+
+def runs_with_bash(step: dict, job: dict, workflow: dict) -> bool:
+    # A proof must execute, without a startup file or shell options supplied by any enclosing scope.
+    for scope in (workflow, job, step):
+        env = scope.get("env") or {}
+        if (
+            not isinstance(env, dict)
+            or "BASH_ENV" in env
+            or "ENV" in env
+            or "SHELLOPTS" in env
+            or "BASHOPTS" in env
+        ):
+            return False
+    return bash_defaults(workflow) and bash_defaults(job) and step.get("shell", "bash") == "bash"
+
+
 def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> list[str]:
     problems: list[str] = []
+    for filename, workflow in {ORCHESTRATOR: orchestrator, **area_docs}.items():
+        if not bash_defaults(workflow):
+            problems.append(f"{filename} workflow defaults.run.shell must be bash")
+        for name, job in (workflow.get("jobs") or {}).items():
+            if not bash_defaults(job):
+                problems.append(f"{filename} job {name} defaults.run.shell must be bash")
     jobs: dict = orchestrator.get("jobs") or {}
     ok = jobs.get(AGGREGATE)
     if ok is None:
@@ -140,13 +176,18 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
     steps = ok.get("steps") or []
     script = "\n".join(str(step.get("run", "")) for step in steps)
     problems.extend(judge_problems(script))
+    if any("run" in step and not runs_with_bash(step, ok, orchestrator) for step in steps):
+        problems.append("ci-ok results judge requires bash without a startup environment")
     expected_jobs = {"plan", *JOB_SELECTORS}
     if set(jobs) - {AGGREGATE} != expected_jobs or set(needs) != expected_jobs:
         problems.append("ci-ok jobs and needs must include plan and every expected selected job")
     for name, selector in JOB_SELECTORS.items():
         job = jobs.get(name) or {}
         condition = str(job.get("if", "")).strip().removeprefix("${{").removesuffix("}}").strip()
-        if condition != f"needs.plan.outputs.{selector} == 'true'" or job.get("needs") not in ("plan", ["plan"]):
+        if condition != f"needs.plan.outputs.{selector} == 'true'" or job.get("needs") not in (
+            "plan",
+            ["plan"],
+        ):
             problems.append(f"job `{name}` must use its `{selector}` plan selector and need plan")
     for name, filename in JOB_WORKFLOWS.items():
         target = f"./{WORKFLOWS}/{filename}"
@@ -165,14 +206,20 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
             problems.append(f"{ORCHESTRATOR} must rerun label-sensitive gates on {event}")
 
     plan = jobs.get("plan") or {}
+    if any(
+        "run" in step and not runs_with_bash(step, plan, orchestrator)
+        for step in plan.get("steps", [])
+    ):
+        problems.append("plan proofs require bash without a startup environment")
     native_proofs = [
         "python3 scripts/ci/check-native-packaging.selftest.py",
         '"$RUNNER_TEMP/ci-tools/bin/python" scripts/ci/check-native-packaging-workflow.py --selftest',
         '"$RUNNER_TEMP/ci-tools/bin/python" scripts/ci/check-native-packaging-workflow.py',
     ]
     if not any(
-        set(step) == {"name", "run"}
-        and [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()] == native_proofs
+        set(step) - {"shell"} == {"name", "run"}
+        and [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
+        == native_proofs
         for step in plan.get("steps", [])
     ):
         problems.append("native packaging and workflow refusal proofs must be mandatory in plan")
@@ -181,8 +228,9 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
         "python3 scripts/ci/check-licenses.py",
     ]
     if not any(
-        set(step) == {"name", "run"}
-        and [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()] == license_proofs
+        set(step) - {"shell"} == {"name", "run"}
+        and [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
+        == license_proofs
         for step in plan.get("steps", [])
     ):
         problems.append("external npm dependency licence gate must be mandatory in plan")
@@ -217,7 +265,9 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
                 f"{filename} must trigger only on workflow_call (has {sorted(map(str, on))}): "
                 "run on its own, it is never aggregated"
             )
-    http_job = ((area_docs.get("ci-server.yml") or {}).get("jobs") or {}).get("http-image-acceptance")
+    server_workflow = area_docs.get("ci-server.yml") or {}
+    server_jobs = server_workflow.get("jobs") or {}
+    http_job = server_jobs.get("http-image-acceptance")
     if not isinstance(http_job, dict):
         problems.append("server HTTP image acceptance job is missing")
     else:
@@ -229,14 +279,16 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
             "uv run python dev/accept_enterprise_http.py",
         ]
         if not any(
-            step.get("working-directory") == "apps/server"
+            runs_with_bash(step, http_job, server_workflow)
+            and step.get("working-directory") == "apps/server"
             and "if" not in step
             and step.get("continue-on-error", False) is False
-            and [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()] == required
+            and [line.strip() for line in str(step.get("run", "")).splitlines() if line.strip()]
+            == required
             for step in http_job.get("steps", [])
         ):
             problems.append("server HTTP image acceptance must run all three unmasked proofs")
-    server_unit = ((area_docs.get("ci-server.yml") or {}).get("jobs") or {}).get("server-static-and-unit")
+    server_unit = server_jobs.get("server-static-and-unit")
     if not isinstance(server_unit, dict):
         problems.append("server-static-and-unit job is missing")
     else:
@@ -245,7 +297,8 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
         unit_lines = [
             line.strip()
             for step in server_unit.get("steps", [])
-            if step.get("working-directory") == "apps/server"
+            if runs_with_bash(step, server_unit, server_workflow)
+            and step.get("working-directory") == "apps/server"
             and "if" not in step
             and step.get("continue-on-error", False) is False
             for line in str(step.get("run", "")).splitlines()
@@ -270,7 +323,7 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
             problems.append("server-static-and-unit must run unmasked mypy across ee/")
         if ee_pytest_line not in unit_lines:
             problems.append("server-static-and-unit must run unmasked pytest across ee/")
-    server_shards = ((area_docs.get("ci-server.yml") or {}).get("jobs") or {}).get("server-unit-shards")
+    server_shards = server_jobs.get("server-unit-shards")
     if not isinstance(server_shards, dict):
         problems.append("server-unit-shards job is missing")
     else:
@@ -284,18 +337,21 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
             or set(matrix_obj) != {"shard"}
             or matrix_obj.get("shard") != [0, 1, 2, 3]
         ):
-            problems.append("server-unit-shards must run fail-fast: false across exact matrix shards [0, 1, 2, 3] without include/exclude")
+            problems.append(
+                "server-unit-shards must run fail-fast: false across exact matrix shards [0, 1, 2, 3] without include/exclude"
+            )
         shard_lines = [
             line.strip()
             for step in server_shards.get("steps", [])
-            if step.get("working-directory") == "apps/server"
+            if runs_with_bash(step, server_shards, server_workflow)
+            and step.get("working-directory") == "apps/server"
             and "if" not in step
             and step.get("continue-on-error", False) is False
             for line in str(step.get("run", "")).splitlines()
             if line.strip()
         ]
         shard_mapfile_line = (
-            'mapfile -t SHARD_TARGETS < <(uv run python scripts/ci/select_pytest_shard.py'
+            "mapfile -t SHARD_TARGETS < <(uv run python scripts/ci/select_pytest_shard.py"
             ' --shard "${{ matrix.shard }}" --total 4)'
         )
         shard_pytest_line = (
@@ -307,15 +363,20 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
             or shard_mapfile_line not in shard_lines
             or shard_pytest_line not in shard_lines
         ):
-            problems.append("server-unit-shards must run unmasked shard selftest, exact 4-shard mapfile selection, and pytest")
-    rust_job = ((area_docs.get("ci-rust-desktop.yml") or {}).get("jobs") or {}).get("rust-and-desktop")
+            problems.append(
+                "server-unit-shards must run unmasked shard selftest, exact 4-shard mapfile selection, and pytest"
+            )
+    rust_workflow = area_docs.get("ci-rust-desktop.yml") or {}
+    rust_job = (rust_workflow.get("jobs") or {}).get("rust-and-desktop")
     if not isinstance(rust_job, dict):
         problems.append("rust-and-desktop job is missing")
     else:
         rust_lines = [
             line.strip()
             for step in rust_job.get("steps", [])
-            if "if" not in step and step.get("continue-on-error", False) is False
+            if runs_with_bash(step, rust_job, rust_workflow)
+            and "if" not in step
+            and step.get("continue-on-error", False) is False
             for line in str(step.get("run", "")).splitlines()
             if line.strip()
         ]
@@ -323,18 +384,10 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
             "python3 scripts/ci/check-cargo-advisories.py --selftest" not in rust_lines
             or "python3 scripts/ci/check-cargo-advisories.py" not in rust_lines
         ):
-            problems.append("rust-and-desktop must run unmasked Cargo.lock advisory gate and selftest")
-    server_workflow = area_docs.get("ci-server.yml") or {}
-
-    def runs_with_bash(step, job):
-        # A proof's text is inert under syntax-only or no-op shells. Only the
-        # standard Actions bash runner (or its implicit default) is admitted.
-        shell = step.get("shell", job.get("defaults", {}).get("run", {}).get(
-            "shell", server_workflow.get("defaults", {}).get("run", {}).get("shell")
-        ))
-        return shell is None or shell == "bash"
-
-    coldstart = ((area_docs.get("ci-server.yml") or {}).get("jobs") or {}).get("community-coldstart")
+            problems.append(
+                "rust-and-desktop must run unmasked Cargo.lock advisory gate and selftest"
+            )
+    coldstart = server_jobs.get("community-coldstart")
     if not isinstance(coldstart, dict):
         problems.append("Community cold-start acceptance job is missing")
     else:
@@ -344,19 +397,29 @@ def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> 
             "uv run --no-project --python 3.12 python -m unittest discover -s deploy/community -p test_coldstart_acceptance.py",
             "uv run --no-project --python 3.12 python deploy/community/accept_coldstart.py",
         }
-        admitted = {step.get("run") for step in coldstart.get("steps", [])
-                    if "if" not in step and step.get("continue-on-error", False) is False
-                    and runs_with_bash(step, coldstart)}
+        admitted = {
+            step.get("run")
+            for step in coldstart.get("steps", [])
+            if "if" not in step
+            and step.get("continue-on-error", False) is False
+            and runs_with_bash(step, coldstart, server_workflow)
+        }
         if not required <= admitted:
-            problems.append("Community cold-start acceptance requires both unmasked controller proofs")
+            problems.append(
+                "Community cold-start acceptance requires both unmasked controller proofs"
+            )
     if isinstance(coldstart, dict):
         suites = sorted(path.name for path in (root / "deploy/community").glob("test_*.py"))
         if not suites:
             problems.append("Community regression discovery found no test_*.py suites")
-        admitted = {step.get("run") for step in coldstart.get("steps", [])
-                    if "if" not in step and step.get("continue-on-error", False) is False
-                    and step.get("working-directory", ".") == "."
-                    and runs_with_bash(step, coldstart)}
+        admitted = {
+            step.get("run")
+            for step in coldstart.get("steps", [])
+            if "if" not in step
+            and step.get("continue-on-error", False) is False
+            and step.get("working-directory", ".") == "."
+            and runs_with_bash(step, coldstart, server_workflow)
+        }
         for suite in suites:
             commands = {
                 f"{python} -m unittest discover -s deploy/community -p {suite}"
@@ -383,6 +446,13 @@ def selftest(root: Path) -> None:
     base_orch, base_areas = load(root)
     if check(base_orch, base_areas, root):
         sys.exit("check-ci-aggregate selftest: the unmodified tree must pass first")
+
+    nullable = copy.deepcopy(base_orch)
+    nullable["defaults"] = None
+    nullable["jobs"][AGGREGATE]["defaults"] = {"run": None}
+    nullable["env"] = None
+    if check(nullable, base_areas, root):
+        sys.exit("check-ci-aggregate selftest: null defaults and env must use bash defaults")
 
     def drop_need(o, a):
         o["jobs"][AGGREGATE]["needs"].remove("web")
@@ -435,7 +505,8 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
 
     def swapped_workflows(o, a):
         o["jobs"]["web"]["uses"], o["jobs"]["server"]["uses"] = (
-            o["jobs"]["server"]["uses"], o["jobs"]["web"]["uses"]
+            o["jobs"]["server"]["uses"],
+            o["jobs"]["web"]["uses"],
         )
 
     def no_sync(o, a):
@@ -451,7 +522,9 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
         a["ci-server.yml"]["jobs"].pop("http-image-acceptance")
 
     def missing_bootstrap_proof(o, a):
-        a["ci-server.yml"]["jobs"]["http-image-acceptance"]["steps"][-1]["run"] = "uv run python dev/accept_production_http.py"
+        a["ci-server.yml"]["jobs"]["http-image-acceptance"]["steps"][-1]["run"] = (
+            "uv run python dev/accept_production_http.py"
+        )
 
     def missing_enterprise_http_proof(o, a):
         step = a["ci-server.yml"]["jobs"]["http-image-acceptance"]["steps"][-1]
@@ -487,7 +560,9 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
         a["ci-server.yml"]["jobs"]["server-unit-shards"]["strategy"]["matrix"]["shard"] = [0, 1, 2]
 
     def excluded_server_shard_matrix(o, a):
-        a["ci-server.yml"]["jobs"]["server-unit-shards"]["strategy"]["matrix"]["exclude"] = [{"shard": 2}]
+        a["ci-server.yml"]["jobs"]["server-unit-shards"]["strategy"]["matrix"]["exclude"] = [
+            {"shard": 2}
+        ]
 
     def drifted_server_shard_total(o, a):
         step = a["ci-server.yml"]["jobs"]["server-unit-shards"]["steps"][-1]
@@ -537,16 +612,24 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
                 step["run"] = "echo omitted"
 
     def native_proof_step(o):
-        return next(step for step in o["jobs"]["plan"]["steps"]
-                    if "check-native-packaging.selftest.py" in str(step.get("run", "")))
+        return next(
+            step
+            for step in o["jobs"]["plan"]["steps"]
+            if "check-native-packaging.selftest.py" in str(step.get("run", ""))
+        )
 
     def missing_native_proof(o, a):
         step = native_proof_step(o)
-        step["run"] = step["run"].replace("python3 scripts/ci/check-native-packaging.selftest.py", "echo omitted")
+        step["run"] = step["run"].replace(
+            "python3 scripts/ci/check-native-packaging.selftest.py", "echo omitted"
+        )
 
     def masked_native_proof(o, a):
         step = native_proof_step(o)
-        step["run"] = step["run"].replace("python3 scripts/ci/check-native-packaging.selftest.py", "python3 scripts/ci/check-native-packaging.selftest.py || true")
+        step["run"] = step["run"].replace(
+            "python3 scripts/ci/check-native-packaging.selftest.py",
+            "python3 scripts/ci/check-native-packaging.selftest.py || true",
+        )
 
     def skipped_native_proof(o, a):
         native_proof_step(o)["if"] = "false"
@@ -565,10 +648,22 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
         a["ci-server.yml"]["defaults"] = {"run": {"shell": "bash -n {0}"}}
 
     cases = [
-        (syntax_only_coldstart, "Community cold-start acceptance requires both unmasked controller proofs"),
-        (syntax_only_job_defaults, "Community cold-start acceptance requires both unmasked controller proofs"),
-        (syntax_only_workflow_defaults, "Community cold-start acceptance requires both unmasked controller proofs"),
-        (missing_community_suite, "Community regression discovery requires unmasked suite test_federation_modes.py"),
+        (
+            syntax_only_coldstart,
+            "Community cold-start acceptance requires both unmasked controller proofs",
+        ),
+        (
+            syntax_only_job_defaults,
+            "Community cold-start acceptance requires both unmasked controller proofs",
+        ),
+        (
+            syntax_only_workflow_defaults,
+            "Community cold-start acceptance requires both unmasked controller proofs",
+        ),
+        (
+            missing_community_suite,
+            "Community regression discovery requires unmasked suite test_federation_modes.py",
+        ),
         (crosswired_output, "plan output `web` must be exactly"),
         (wrong_output_step, "plan output `web` must be exactly"),
         (swapped_workflows, "job `web` must call exactly ./.github/workflows/ci-web.yml"),
@@ -578,26 +673,56 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
         (missing_coldstart, "Community cold-start acceptance job is missing"),
         (soft_coldstart, "Community cold-start acceptance must be mandatory"),
         (skipped_coldstart, "Community cold-start acceptance must be mandatory"),
-        (masked_coldstart, "Community cold-start acceptance requires both unmasked controller proofs"),
+        (
+            masked_coldstart,
+            "Community cold-start acceptance requires both unmasked controller proofs",
+        ),
         (missing_native_proof, "native packaging and workflow refusal proofs must be mandatory"),
         (masked_native_proof, "native packaging and workflow refusal proofs must be mandatory"),
         (skipped_native_proof, "native packaging and workflow refusal proofs must be mandatory"),
         (missing_http_job, "server HTTP image acceptance job is missing"),
-        (missing_bootstrap_proof, "server HTTP image acceptance must run all three unmasked proofs"),
-        (missing_enterprise_http_proof, "server HTTP image acceptance must run all three unmasked proofs"),
+        (
+            missing_bootstrap_proof,
+            "server HTTP image acceptance must run all three unmasked proofs",
+        ),
+        (
+            missing_enterprise_http_proof,
+            "server HTTP image acceptance must run all three unmasked proofs",
+        ),
         (missing_ee_ruff, "server-static-and-unit must run unmasked ruff check across ee/"),
         (missing_ee_mypy, "server-static-and-unit must run unmasked mypy across ee/"),
         (missing_ee_pytest, "server-static-and-unit must run unmasked pytest across ee/"),
         (missing_server_shards, "server-unit-shards job is missing"),
         (soft_server_shards, "server-unit-shards must be mandatory"),
         (skipped_server_shards, "server-unit-shards must be mandatory"),
-        (incomplete_server_shard_matrix, "server-unit-shards must run fail-fast: false across exact matrix shards [0, 1, 2, 3] without include/exclude"),
-        (excluded_server_shard_matrix, "server-unit-shards must run fail-fast: false across exact matrix shards [0, 1, 2, 3] without include/exclude"),
-        (drifted_server_shard_total, "server-unit-shards must run unmasked shard selftest, exact 4-shard mapfile selection, and pytest"),
-        (pinned_single_server_shard, "server-unit-shards must run unmasked shard selftest, exact 4-shard mapfile selection, and pytest"),
-        (masked_server_shard_pytest, "server-unit-shards must run unmasked shard selftest, exact 4-shard mapfile selection, and pytest"),
-        (missing_plan_license_gate, "external npm dependency licence gate must be mandatory in plan"),
-        (missing_cargo_advisory_gate, "rust-and-desktop must run unmasked Cargo.lock advisory gate and selftest"),
+        (
+            incomplete_server_shard_matrix,
+            "server-unit-shards must run fail-fast: false across exact matrix shards [0, 1, 2, 3] without include/exclude",
+        ),
+        (
+            excluded_server_shard_matrix,
+            "server-unit-shards must run fail-fast: false across exact matrix shards [0, 1, 2, 3] without include/exclude",
+        ),
+        (
+            drifted_server_shard_total,
+            "server-unit-shards must run unmasked shard selftest, exact 4-shard mapfile selection, and pytest",
+        ),
+        (
+            pinned_single_server_shard,
+            "server-unit-shards must run unmasked shard selftest, exact 4-shard mapfile selection, and pytest",
+        ),
+        (
+            masked_server_shard_pytest,
+            "server-unit-shards must run unmasked shard selftest, exact 4-shard mapfile selection, and pytest",
+        ),
+        (
+            missing_plan_license_gate,
+            "external npm dependency licence gate must be mandatory in plan",
+        ),
+        (
+            missing_cargo_advisory_gate,
+            "rust-and-desktop must run unmasked Cargo.lock advisory gate and selftest",
+        ),
         (soft_http_failure, "server HTTP image acceptance must be mandatory"),
         (skipped_http_job, "server HTTP image acceptance must be mandatory"),
         (drop_need, "job `web` is not in `ci-ok` needs"),
@@ -644,27 +769,75 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
         proof_steps.append(proof)
         if check(base_orch, areas, fixture_root):
             failed.append("new Community suite with its proof must pass")
-        for key, value in (("if", "true"), ("continue-on-error", True),
-                           ("working-directory", "apps/server"), ("shell", "bash -n {0}"),
-                           ("shell", "true"), ("shell", ":")):
+        for key, value in (
+            ("if", "true"),
+            ("continue-on-error", True),
+            ("working-directory", "apps/server"),
+            ("shell", "bash -n {0}"),
+            ("shell", "true"),
+            ("shell", ":"),
+        ):
             proof[key] = value
             if expected not in check(base_orch, areas, fixture_root):
                 failed.append(f"new Community suite with {key} escaped refusal")
             del proof[key]
-    for scope in ("job", "workflow"):
-        areas = copy.deepcopy(base_areas)
-        workflow = areas["ci-server.yml"]
-        job = workflow["jobs"]["community-coldstart"]
-        target = job if scope == "job" else workflow
-        target["defaults"] = {"run": {"shell": "bash -n {0}"}}
-        for step in job["steps"]:
-            if "run" in step:
-                step["shell"] = "bash"
-        if check(base_orch, areas, root):
-            failed.append(f"explicit bash must override {scope} defaults")
+    proof_steps = (
+        (ORCHESTRATOR, "plan", "check-native-packaging.selftest.py"),
+        (ORCHESTRATOR, "plan", "scripts/ci/check-licenses.py"),
+        ("ci-server.yml", "http-image-acceptance", "accept_bootstrap_http.py"),
+        ("ci-server.yml", "server-static-and-unit", "ruff check --config ../../ee"),
+        ("ci-server.yml", "server-static-and-unit", "uv run mypy ../../ee"),
+        ("ci-server.yml", "server-static-and-unit", "../../ee/pytest.ini"),
+        ("ci-server.yml", "server-unit-shards", "select_pytest_shard.py"),
+        ("ci-rust-desktop.yml", "rust-and-desktop", "check-cargo-advisories.py"),
+        ("ci-server.yml", "community-coldstart", "accept_coldstart.py"),
+    )
+    shell_mutations = 0
+    for filename, job_name, marker in proof_steps:
+        for scope in ("step", "job", "workflow"):
+            for field, value in (
+                ("shell", "bash -n {0}"),
+                ("shell", "true {0}"),
+                ("BASH_ENV", "startup.sh"),
+                ("ENV", ""),
+                ("SHELLOPTS", "noexec"),
+                ("BASHOPTS", "extdebug"),
+            ):
+                orch, areas = copy.deepcopy(base_orch), copy.deepcopy(base_areas)
+                workflow = orch if filename == ORCHESTRATOR else areas[filename]
+                job = workflow["jobs"][job_name]
+                step = next(step for step in job["steps"] if marker in step.get("run", ""))
+                target = {"workflow": workflow, "job": job, "step": step}[scope]
+                if field == "shell":
+                    if scope != "step":
+                        target = target.setdefault("defaults", {}).setdefault("run", {})
+                    target[field] = value
+                else:
+                    target.setdefault("env", {})[field] = value
+                if not check(orch, areas, root):
+                    failed.append(f"{filename} {job_name} accepted {scope} {field}={value!r}")
+                shell_mutations += 1
+    for filename in (ORCHESTRATOR, *base_areas):
+        for scope in ("job", "workflow"):
+            orch, areas = copy.deepcopy(base_orch), copy.deepcopy(base_areas)
+            workflow = orch if filename == ORCHESTRATOR else areas[filename]
+            job = next(job for job in workflow["jobs"].values() if "steps" in job)
+            target = job if scope == "job" else workflow
+            target["defaults"] = {"run": {"shell": "true {0}"}}
+            for step in job["steps"]:
+                if "run" in step:
+                    step["shell"] = "bash"
+            if not check(orch, areas, root):
+                failed.append(f"{filename} accepted unsafe {scope} shell defaults")
+            target["defaults"]["run"]["shell"] = "bash"
+            if check(orch, areas, root):
+                failed.append(f"{filename} refused explicit bash at {scope}")
+            shell_mutations += 1
     if failed:
         sys.exit("check-ci-aggregate selftest FAILED:\n  " + "\n  ".join(failed))
-    print(f"OK: check-ci-aggregate refused {len(cases)} workflow mutations and dynamic Community discovery mutations, each by its own message")
+    print(
+        f"OK: check-ci-aggregate refused {len(cases)} wiring mutations, {shell_mutations} shell/environment mutations and dynamic Community discovery mutations"
+    )
 
 
 def main() -> None:

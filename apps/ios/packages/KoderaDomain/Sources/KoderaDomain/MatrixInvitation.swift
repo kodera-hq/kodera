@@ -154,33 +154,34 @@ public struct MatrixRoomAlias: Equatable, Hashable, Sendable {
     }
 }
 
-/// Validated Matrix room identifier (`!opaque:domain`), bounded to 255 UTF-8 bytes.
+/// Validated Matrix room identifier (`!opaque` or `!opaque:server`), bounded to 255 ASCII bytes.
 public struct MatrixRoomId: Equatable, Hashable, Sendable {
     public static let maximumBytes = 255
     public let opaqueId: String
-    public let serverName: MatrixServerName
+    /// Syntactic suffix only; room IDs are opaque identifiers, not trusted routing authorities.
+    public let serverName: String?
 
-    public var rawValue: String { "!\(opaqueId):\(serverName.rawValue)" }
-    public var matrixURIPath: String { "\(opaqueId):\(serverName.rawValue)" }
+    public var rawValue: String { "!" + matrixURIPath }
+    public var matrixURIPath: String { opaqueId + (serverName.map { ":" + $0 } ?? "") }
 
     public init(_ raw: String) throws {
         guard !raw.isEmpty else { throw MatrixInvitationError.emptyInput }
         guard raw.utf8.count <= Self.maximumBytes else { throw MatrixInvitationError.exceedsMaximumLength }
         guard MatrixServerName.isVisibleASCII(raw) else { throw MatrixInvitationError.invalidCharacter }
         guard raw.hasPrefix("!") else { throw MatrixInvitationError.missingSigil }
-        let remainder = raw.dropFirst()
-        guard let colon = remainder.firstIndex(of: ":") else {
-            throw MatrixInvitationError.invalidDomain
-        }
-        let opaque = String(remainder[..<colon])
-        let domain = String(remainder[remainder.index(after: colon)...])
-        guard !opaque.isEmpty, Self.isValidOpaqueId(opaque) else {
+        let parts = raw.dropFirst().split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
+        let opaque = String(parts[0])
+        guard !opaque.isEmpty, !raw.contains(".."), Self.isValidOpaqueId(opaque) else {
             throw MatrixInvitationError.invalidLocalpart
         }
-        let server = try MatrixServerName(domain)
-        let normalized = "!\(opaque):\(server.rawValue)"
-        guard normalized.utf8.count <= Self.maximumBytes else {
-            throw MatrixInvitationError.exceedsMaximumLength
+        let server = parts.count == 2 ? String(parts[1]) : nil
+        // Match Web ROOM_ID exactly, including bracketed literals and one-to-five port digits.
+        // Admission of homeservers, alias domains and via servers remains with MatrixServerName.
+        if let server {
+            let pattern = #"\A(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?\z"#
+            guard server.range(of: pattern, options: .regularExpression) != nil else {
+                throw MatrixInvitationError.invalidDomain
+            }
         }
         self.opaqueId = opaque
         self.serverName = server
@@ -298,6 +299,9 @@ public struct UniversalMatrixInvitation: Equatable, Sendable {
 
         if raw.hasPrefix("#") {
             return .forRoomAlias(try MatrixRoomAlias(raw))
+        }
+        if raw.hasPrefix("!") {
+            return Self(target: .roomID(try MatrixRoomId(raw), suggestedAlias: nil, via: []))
         }
         if raw.hasPrefix("@") {
             return .forDirectUser(try MatrixUserId(raw))

@@ -6,6 +6,7 @@ import { prosemirrorToYXmlFragment } from 'y-prosemirror'
 import * as encoding from 'lib0/encoding'
 import { randomBytes, randomUUID, createHmac } from 'node:crypto'
 import { apply, inspect, load, replace, Refused } from '../engine.mjs'
+import { transform } from '../transform.mjs'
 import { nfc, titleKey } from '../title-key.mjs'
 import { KEY_EXPANSION, MAX_KEY_LENGTH } from '../title-key-table.mjs'
 import { bind, verify, TicketRefused } from '../tickets.mjs'
@@ -274,4 +275,72 @@ test('signed confidential device bindings survive ticket verification and reject
   const changed = {...value, device: randomUUID()}
   const body = Buffer.from(JSON.stringify(changed)).toString('base64url')
   assert.throws(() => verify(body + '.' + ticket(value, key).split('.')[1], key, now), TicketRefused)
+})
+
+
+test('diagram admission caps raw source and line lengths before markdown serialization', () => {
+  const inspectDiagram = source => {
+    const doc = load()
+    try {
+      const block = new Y.XmlElement('diagramBlock')
+      block.setAttribute('source', source)
+      doc.getXmlFragment('content').insert(0, [block])
+      return inspect(doc)
+    } finally { doc.destroy() }
+  }
+  for (const source of ['a'.repeat(16_385), 'A --> B\n'.repeat(2200)]) {
+    assert.throws(() => inspectDiagram(source), /diagram source exceeds limit/)
+  }
+  for (const source of ['a'.repeat(513), 'flowchart TD\nA' + ' '.repeat(10_000), '%%' + ' '.repeat(513), 'sequenceDiagram\nA->>B: ' + 'x'.repeat(513)]) {
+    assert.throws(() => inspectDiagram(source), /diagram line exceeds limit/)
+  }
+  for (const source of ['a'.repeat(512), ('a'.repeat(511) + '\n').repeat(32), 'flowchart LR\nA -->|Yes| B']) {
+    assert.match(inspectDiagram(source).markdown, /```mermaid/)
+  }
+  for (const source of [null, 42, {}]) {
+    assert.throws(() => inspectDiagram(source), /diagram source exceeds limit/)
+  }
+})
+
+test('persisted diagrams can be opened, edited alongside other blocks, shrunk and deleted', () => {
+  const base = load()
+  const original = 'x'.repeat(600) + '\ny'
+  const diagram = source => {
+    const block = new Y.XmlElement('diagramBlock')
+    block.setAttribute('source', source)
+    return block
+  }
+  try {
+    replace(base, 'Original paragraph')
+    const fragment = base.getXmlFragment('content')
+    fragment.push([diagram(original)])
+    const request = {
+      nonce: randomUUID(), snapshot: Buffer.from(Y.encodeStateAsUpdate(base)).toString('base64'), updates: [],
+    }
+    const opened = transform({...request, operation: 'inspect-persisted'})
+    assert.match(opened.markdown, /Original paragraph/)
+    assert.ok(opened.markdown.includes(original))
+
+    const edit = change => {
+      const client = load(Buffer.from(opened.snapshot, 'base64'))
+      try {
+        const vector = Y.encodeStateVector(client)
+        const content = client.getXmlFragment('content')
+        change(content, content.get(1))
+        const update = Buffer.from(Y.encodeStateAsUpdate(client, vector)).toString('base64')
+        return transform({...request, operation: 'apply', update}).markdown
+      } finally { client.destroy() }
+    }
+    assert.match(edit(content => content.get(0).get(0).insert(0, 'Edited ')), /Edited Original paragraph/)
+    assert.ok(edit((_, block) => block.setAttribute('source', 'x'.repeat(550))).includes('x'.repeat(550)))
+    assert.doesNotMatch(edit(content => content.delete(1, 1)), /mermaid/)
+    for (const source of [original + 'z', 'x'.repeat(601)]) {
+      assert.throws(() => edit((_, block) => block.setAttribute('source', source)), Refused)
+    }
+    assert.throws(() => edit(content => content.push([diagram('x'.repeat(513))])), Refused)
+    assert.throws(() => edit(content => {
+      content.delete(1, 1)
+      content.push([diagram('x'.repeat(513))])
+    }), Refused)
+  } finally { base.destroy() }
 })

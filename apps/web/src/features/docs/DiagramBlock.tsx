@@ -11,6 +11,7 @@ export interface FlowchartNode {
 export interface FlowchartEdge {
   readonly from: string
   readonly to: string
+  readonly dashed: boolean
   readonly label?: string | undefined
 }
 
@@ -41,6 +42,16 @@ export interface ParsedSequenceDiagram {
 
 export type ParsedDiagram = ParsedFlowchart | ParsedSequenceDiagram
 
+export const MAX_DIAGRAM_SOURCE_LENGTH = 16_384
+export const MAX_DIAGRAM_LINE_LENGTH = 512
+
+export function isDiagramSourceWithinBounds(source: string): boolean {
+  return (
+    source.length <= MAX_DIAGRAM_SOURCE_LENGTH &&
+    !source.split('\n').some((line) => line.length > MAX_DIAGRAM_LINE_LENGTH)
+  )
+}
+
 const MAX_FLOW_NODES = 24
 const MAX_FLOW_EDGES = 40
 const MAX_SEQ_PARTICIPANTS = 8
@@ -57,24 +68,23 @@ function parseNodeToken(raw: string): FlowchartNode | null {
   const text = raw.trim()
   if (!text) return null
 
-  const diamond = /^([A-Za-z0-9_-]+)\s*\{([^}]+)\}$/.exec(text)
-  if (diamond?.[1] && diamond[2]) {
-    return { id: diamond[1], label: truncateLabel(diamond[2]), shape: 'diamond' }
-  }
+  let end = 0
+  while (end < text.length && /[A-Za-z0-9_-]/.test(text[end]!)) end += 1
+  if (end === 0) return null
+  const id = text.slice(0, end)
+  const suffix = text.slice(end).trim()
+  if (!suffix) return { id, label: truncateLabel(id), shape: 'rect' }
 
-  const round = /^([A-Za-z0-9_-]+)\s*\(([^)]+)\)$/.exec(text)
-  if (round?.[1] && round[2]) {
-    return { id: round[1], label: truncateLabel(round[2]), shape: 'round' }
-  }
-
-  const rect = /^([A-Za-z0-9_-]+)\s*\[([^\]]+)\]$/.exec(text)
-  if (rect?.[1] && rect[2]) {
-    return { id: rect[1], label: truncateLabel(rect[2]), shape: 'rect' }
-  }
-
-  const bare = /^([A-Za-z0-9_-]+)$/.exec(text)
-  if (bare?.[1]) {
-    return { id: bare[1], label: truncateLabel(bare[1]), shape: 'rect' }
+  const opener = suffix[0]
+  const closer = opener === '{' ? '}' : opener === '(' ? ')' : opener === '[' ? ']' : null
+  if (closer === null || suffix.indexOf(closer, 1) !== suffix.length - 1) return null
+  const label = suffix.slice(1, -1)
+  if (label.length > 0) {
+    return {
+      id,
+      label: truncateLabel(label),
+      shape: opener === '{' ? 'diamond' : opener === '(' ? 'round' : 'rect',
+    }
   }
 
   return null
@@ -85,6 +95,9 @@ function parseNodeToken(raw: string): FlowchartNode | null {
  * `sequenceDiagram` definitions. Emits zero HTML or CSS styles.
  */
 export function parseDiagramSource(source: string): ParsedDiagram {
+  // Reject persisted oversized input before trimming, token parsing, or rendering it.
+  const empty: ParsedFlowchart = { kind: 'flowchart', direction: 'TD', nodes: [], edges: [] }
+  if (!isDiagramSourceWithinBounds(source)) return empty
   const lines = source
     .split('\n')
     .map((line) => line.trim())
@@ -168,15 +181,26 @@ function parseFlowchart(direction: 'TD' | 'LR', lines: readonly string[]): Parse
   }
 
   for (const line of lines) {
-    const edgeMatch = /^(.+?)\s*(?:-->|->)\s*(?:\|([^|]+)\|\s*)?(.+)$/.exec(line)
-    if (edgeMatch?.[1] && edgeMatch[3]) {
-      const left = parseNodeToken(edgeMatch[1])
-      const right = parseNodeToken(edgeMatch[3])
+    const arrowEnd = line.indexOf('->')
+    if (arrowEnd >= 0) {
+      let arrowStart = arrowEnd
+      while (arrowStart > 0 && line[arrowStart - 1] === '-') arrowStart -= 1
+      const left = parseNodeToken(line.slice(0, arrowStart))
+      let target = line.slice(arrowEnd + 2).trim()
+      let label: string | undefined
+      if (target.startsWith('|')) {
+        const end = target.indexOf('|', 1)
+        if (end <= 1) continue
+        label = truncateLabel(target.slice(1, end), 24)
+        target = target.slice(end + 1).trim()
+      }
+      const right = parseNodeToken(target)
       if (left && right && upsertNode(left) && upsertNode(right) && edges.length < MAX_FLOW_EDGES) {
         edges.push({
+          dashed: arrowStart < arrowEnd,
           from: left.id,
           to: right.id,
-          ...(edgeMatch[2] ? { label: truncateLabel(edgeMatch[2], 24) } : {}),
+          ...(label ? { label } : {}),
         })
       }
       continue
@@ -454,6 +478,7 @@ export function createDiagramDomNode(
         x2,
         y2,
         'stroke-width': '1.75',
+        'stroke-dasharray': edge.dashed ? '5 3' : undefined,
         'marker-end': `url(#${markerId})`,
         class: 'stroke-c-accent-ink',
       })
@@ -722,6 +747,7 @@ export function DiagramSvgPreview({
               x2={x2}
               y2={y2}
               strokeWidth="1.75"
+              strokeDasharray={edge.dashed ? '5 3' : undefined}
               markerEnd={`url(#flow-arrow-${markerId})`}
               className="stroke-c-accent-ink"
             />

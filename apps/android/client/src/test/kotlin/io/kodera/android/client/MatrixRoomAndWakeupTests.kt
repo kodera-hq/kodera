@@ -6,6 +6,7 @@ import io.kodera.android.domain.KoderaMobileFfiBridge
 import io.kodera.android.domain.KoderaMobileFfiError
 import io.kodera.android.domain.KoderaMobileFfiFailure
 import io.kodera.android.domain.LoopbackPolicy
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Protocol
@@ -35,6 +36,68 @@ class MatrixRoomAndWakeupTests {
     private val txn2 = "01935651-787b-7102-8304-05060708090b"
     private val roomId = "!roomAlpha:atelier.matrix.kodera.io"
 
+    private fun roomIdFixtures(): List<Pair<Boolean, String>> {
+        val root = generateSequence(java.io.File(System.getProperty("user.dir"))) { it.parentFile }
+            .first { java.io.File(it, "apps/ios/fixtures/matrix-room-ids.tsv").isFile }
+        return java.io.File(root, "apps/ios/fixtures/matrix-room-ids.tsv").readLines()
+            .filter { !it.startsWith("# ") }.map {
+                val parts = it.split('\t', limit = 2)
+                (parts[1] == "valid") to parts[0].replace("\\u202E", "\u202E")
+            }
+    }
+
+    @Test
+    fun sharedRoomIdsResolveJoinAndSyncWithoutChangingWireValues() {
+        val origin = "https://atelier.matrix.kodera.io"
+        CoreRequester("https://core.test", LoopbackPolicy.REFUSE, FakeTokens()).use { requester ->
+            for ((valid, raw) in roomIdFixtures()) {
+                val requests = mutableListOf<MatrixHttpInspection>()
+                val response = com.google.gson.JsonObject().apply { addProperty("room_id", raw) }.toString()
+                val stub = MatrixHttpStub { request ->
+                    requests += request
+                    if (java.net.URI(request.url).path == "/_matrix/client/v3/sync") {
+                        val room = com.google.gson.JsonObject().apply {
+                            add("state", com.google.gson.JsonObject().apply { add("events", com.google.gson.JsonArray()) })
+                            add("timeline", com.google.gson.JsonObject().apply { add("events", com.google.gson.JsonArray()) })
+                        }
+                        val body = com.google.gson.JsonObject().apply {
+                            addProperty("next_batch", "next")
+                            add("rooms", com.google.gson.JsonObject().apply {
+                                add("join", com.google.gson.JsonObject().apply { add(raw, room) })
+                            })
+                        }
+                        MatrixHttpReply(200, body.toString().toByteArray())
+                    } else MatrixHttpReply(200, response.toByteArray())
+                }
+                MatrixRoomClient(requester, LoopbackPolicy.REFUSE, httpStub = stub).use { client ->
+                    if (!valid) {
+                        assertEquals(MatrixClientError.INVALID_INPUT, assertThrows(MatrixClientException::class.java) {
+                            client.joinRoom(origin, "token", raw)
+                        }.reason)
+                        assertEquals(MatrixClientError.INVALID_INPUT, assertThrows(MatrixClientException::class.java) {
+                            client.sync(origin, "token", roomId = raw)
+                        }.reason)
+                        assertTrue(requests.isEmpty())
+                        assertEquals(MatrixClientError.PROTOCOL_VIOLATION, assertThrows(MatrixClientException::class.java) {
+                            client.resolveChannelRoomId(origin, "token", channelId, "atelier.matrix.kodera.io")
+                        }.reason)
+                        assertEquals(1, requests.size)
+                    } else {
+                        val resolved = client.resolveChannelRoomId(origin, "token", channelId, "atelier.matrix.kodera.io")
+                        assertEquals(raw, resolved.rawValue)
+                        client.joinRoom(origin, "token", resolved.rawValue)
+                        assertEquals("/_matrix/client/v3/rooms/$raw/join", java.net.URI(requests[1].url).path)
+                        val batch = client.sync(origin, "token", roomId = raw)
+                        assertNotNull(batch.roomDeltas[raw])
+                        val filter = requests.last().url.toHttpUrl().queryParameter("filter")
+                        val json = com.google.gson.JsonParser.parseString(filter).asJsonObject
+                        assertEquals(raw, json.getAsJsonObject("room").getAsJsonArray("rooms").single().asString)
+                    }
+                }
+            }
+        }
+    }
+
     @Test
     fun timelineAttachmentSizesAreBoundedBeforeIntegerConversion() {
         val max = AttachmentMetadataRef.MAX_SIZE_BYTES.toLong()
@@ -60,7 +123,10 @@ class MatrixRoomAndWakeupTests {
     @Test
     fun transportBootstrapUsesInjectedWorkspaceAndPreservesConfidentiality() {
         CoreRequester("https://core.test", LoopbackPolicy.REFUSE, FakeTokens()).use { requester ->
-            for (confidentiality in listOf(false, true, null)) {
+            val cases = listOf(roomId, "!31hneApxJ_1o-63DmFrpeqnkFfWppnzWso1JvH3ogLM").flatMap { room ->
+                listOf(false, true, null).map { room to it }
+            }
+            for ((roomId, confidentiality) in cases) {
                 val channel = WorkspaceChannel(
                     channelId, io.kodera.android.domain.ChannelKind.TEXT, "general", null, "",
                     WorkspaceChannelLifecycle.ACTIVE, io.kodera.android.domain.ChannelRoomState.READY,

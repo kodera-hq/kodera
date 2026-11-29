@@ -11,6 +11,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 from email.message import Message
 from typing import Any
 from unittest.mock import patch
@@ -135,9 +136,13 @@ class FakeLiveKit(LiveKit):
             self.calls.setdefault(name, [])
             self.metadata[name] = room_id
 
-    def rooms(self):
+    def rooms(self, name=None):
         with self._lock:
-            return [{"name": n, "metadata": self.metadata[n]} for n in list(self.calls)]
+            return [
+                {"name": n, "metadata": self.metadata[n]}
+                for n in self.calls
+                if name is None or name == n
+            ]
 
     def participants(self, room):
         with self._lock:
@@ -424,6 +429,132 @@ def test_a_room_livekit_closed_shows_nobody(world):
     del livekit.calls[livekit_room(AUDIO)]
     service.reconcile_once()
     assert matrix.writes[-1]["participants"] == []
+
+
+@pytest.mark.parametrize("initial", ["occupied", "empty", "grant-only"])
+def test_closed_rooms_release_all_maps_after_clearing_matrix(world, initial):
+    matrix, livekit, service = world
+    active = "!active:acme.kodera.io"
+    matrix.rooms[active] = {"state": matrix.rooms[AUDIO]["state"].copy(), "joined": {BOB}}
+    livekit.join(active, f"{BOB}|B1")
+    service.grant("tok-alice", AUDIO)
+    if initial == "occupied":
+        livekit.join(AUDIO, f"{ALICE}|DEV1")
+    if initial != "grant-only":
+        service.reconcile_once()
+    del livekit.calls[livekit_room(AUDIO)]
+    service.reconcile_once()
+    assert matrix.state(AUDIO, OCCUPANCY)["participants"] == []
+    assert matrix.state(active, OCCUPANCY)["participants"][0]["user_id"] == BOB
+    for entries in (service._rooms, service._locks, service._rights, service._published):
+        assert set(entries) == {livekit_room(active)}
+    count = len(matrix.writes)
+    service.refresh(livekit_room(AUDIO))  # A delayed webhook without room metadata.
+    service.reconcile_once()
+    assert len(matrix.writes) == count
+    assert livekit_room(AUDIO) not in service._locks
+
+
+def test_failed_final_empty_write_is_retried_before_eviction(world, monkeypatch):
+    matrix, livekit, service = world
+    name = livekit_room(AUDIO)
+    livekit.join(AUDIO, f"{ALICE}|DEV1")
+    service.reconcile_once()
+    del livekit.calls[name]
+    with monkeypatch.context() as patcher:
+
+        def unavailable(*args):
+            raise UpstreamError("unavailable")
+
+        patcher.setattr(matrix, "put_state", unavailable)
+        service.reconcile_once()
+    assert name in service._rooms and service._published[name]
+    service.reconcile_once()
+    assert matrix.state(AUDIO, OCCUPANCY)["participants"] == []
+    assert name not in service._rooms
+
+
+def test_grant_after_absent_snapshot_preserves_even_an_empty_reopened_room(world, monkeypatch):
+    _, livekit, service = world
+    name = livekit_room(AUDIO)
+    livekit.join(AUDIO, f"{ALICE}|DEV1")
+    service.reconcile_once()
+    del livekit.calls[name]
+    listed, granted = threading.Event(), threading.Event()
+    rooms = livekit.rooms
+
+    def snapshot(*args):
+        result = rooms(*args)
+        if not listed.is_set():
+            listed.set()
+            assert granted.wait(5)
+        return result
+
+    monkeypatch.setattr(livekit, "rooms", snapshot)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reconcile = pool.submit(service.reconcile_once)
+        try:
+            assert listed.wait(5)
+            service.grant("tok-alice", AUDIO)
+        finally:
+            granted.set()
+        reconcile.result(timeout=5)
+    assert service._rooms[name] == AUDIO
+    assert name in service._locks
+
+
+def test_grant_serializes_with_final_occupancy_write(world, monkeypatch):
+    matrix, livekit, service = world
+    name = livekit_room(AUDIO)
+    livekit.join(AUDIO, f"{ALICE}|DEV1")
+    service.reconcile_once()
+    del livekit.calls[name]
+    writing, release = threading.Event(), threading.Event()
+    grant_waiting = threading.Event()
+    entry = service._locks[name]
+    mutex = entry.lock
+    put_state, create_room = matrix.put_state, livekit.create_room
+
+    class ObservedLock:
+        def __enter__(self):
+            if writing.is_set():
+                grant_waiting.set()
+            mutex.acquire()
+
+        def __exit__(self, *_):
+            mutex.release()
+
+    monkeypatch.setattr(entry, "lock", ObservedLock())
+
+    def blocked_write(*args):
+        writing.set()
+        assert release.wait(5)
+        put_state(*args)
+
+    def observe_create(*args):
+        assert service._locks[name] is entry
+        assert mutex.locked() and release.is_set()
+        create_room(*args)
+
+    monkeypatch.setattr(matrix, "put_state", blocked_write)
+    monkeypatch.setattr(livekit, "create_room", observe_create)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reconcile = pool.submit(service.reconcile_once)
+        assert writing.wait(5)
+        reopen = pool.submit(service.grant, "tok-alice", AUDIO)
+        try:
+            assert grant_waiting.wait(5)
+            assert name not in livekit.calls
+        finally:
+            release.set()
+        reconcile.result(timeout=5)
+        assert reopen.result(timeout=5).token
+    assert service._locks[name] is entry
+    monkeypatch.setattr(livekit, "create_room", create_room)
+    livekit.join(AUDIO, f"{BOB}|B1")
+    service.refresh(name)
+    assert service._rooms[name] == AUDIO
+    assert [p["user_id"] for p in matrix.state(AUDIO, OCCUPANCY)["participants"]] == [BOB]
 
 
 def test_a_restart_mid_call_writes_nothing_for_an_unchanged_call(world):

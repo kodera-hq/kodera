@@ -1,9 +1,9 @@
 /** Pure-state request schema, used in a bounded worker thread. */
 import * as Y from 'yjs'
-import { apply, inspect, load, readBytes, replace, Refused } from './engine.mjs'
+import { apply, collectLegacyDiagramAllowances, inspect, load, readBytes, replace, Refused } from './engine.mjs'
 const uuid = /^[a-f0-9]{8}-[a-f0-9]{4}-[1-8][a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/
 export function transform(request) {
-  if (!request || Array.isArray(request) || !['replace', 'apply', 'inspect'].includes(request.operation) ||
+  if (!request || Array.isArray(request) || !['replace', 'apply', 'inspect', 'inspect-persisted'].includes(request.operation) ||
       typeof request.nonce !== 'string' || !uuid.test(request.nonce) || !Array.isArray(request.updates)) throw new Refused()
   const extra = request.operation === 'replace' ? ['markdown'] : request.operation === 'apply' ? ['update'] : []
   const allowed = ['operation', 'snapshot', 'updates', 'nonce', ...extra].sort()
@@ -21,8 +21,12 @@ export function transform(request) {
     if (request.operation === 'replace') result = replace(doc, request.markdown)
     else {
       const vector = Y.encodeStateVector(doc)
+      // Store reads must be able to deliver legacy state before an editor can repair it.
+      const legacyDiagramAllowances = incoming || request.operation === 'inspect-persisted'
+        ? collectLegacyDiagramAllowances(doc)
+        : []
       if (incoming) apply(doc, incoming)
-      result = {...inspect(doc), update: Y.encodeStateAsUpdate(doc, vector)}
+      result = {...inspect(doc, { legacyDiagramAllowances }), update: Y.encodeStateAsUpdate(doc, vector)}
     }
     return {snapshot: Buffer.from(result.state).toString('base64'), update: Buffer.from(result.update).toString('base64'), markdown: result.markdown, links: result.links}
   } finally { doc.destroy() }

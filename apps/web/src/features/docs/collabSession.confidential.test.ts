@@ -24,22 +24,21 @@ class Socket implements WebSocketLike {
     this.readyState = 1
     this.onopen?.(new Event('open'))
   }
-  receive(data: Uint8Array) {
+  receive(data: Uint8Array | string) {
     this.onmessage?.({ data } as MessageEvent)
   }
-  close() {
+  close(code = 4403) {
     this.readyState = 3
-    this.onclose?.({ code: 4403 } as CloseEvent)
+    this.onclose?.({ code } as CloseEvent)
   }
 }
 const sessions: CollabSessionController[] = []
 afterEach(() => {
   for (const session of sessions.splice(0)) {
     session.destroy()
-    session.awareness.destroy()
-    session.ydoc.destroy()
   }
   vi.unstubAllGlobals()
+  vi.useRealTimers()
 })
 const context = { scopeKey: 'workspace-a', documentId: 'page-a', epoch: 7 }
 function fakeCipher(overrides: Partial<ConfidentialCollabCipher> = {}): ConfidentialCollabCipher {
@@ -662,7 +661,137 @@ describe('real encrypted Yjs peer transport', () => {
     await viewerSession.connect()
     viewerSocket.open()
     await settle()
+    expect(viewerSession.getSnapshot().status).toBe('connecting')
+    viewerSocket.onmessage?.({
+      data: JSON.stringify({ type: 'admitted', confidential: true, epoch: 7 }),
+    } as MessageEvent)
     expect(viewerSession.getSnapshot().status).toBe('synced')
     expect(sealCalls).toEqual([1])
+  })
+})
+
+describe('confidential admission and repeated ticket renewal', () => {
+  it.each(['empty', 'snapshot-only', 'snapshot-without-ack'] as const)(
+    'keeps a %s viewer admitted through more than three ticket lifetimes and receives a later edit',
+    async (mode) => {
+      vi.useFakeTimers()
+      const started = Date.now()
+      const source = new Y.Doc()
+      const sender = realCipher(909)
+      if (mode !== 'empty') source.getText('body').insert(0, 'Saved snapshot')
+      const encoder = encoding.createEncoder()
+      encoding.writeVarUint(encoder, 0)
+      sync.writeSyncStep2(encoder, source)
+      const checkpoint = await sender.seal(encoding.toUint8Array(encoder), {
+        checkpoint: true,
+        sequence: 1,
+      })
+      const sockets: Socket[] = []
+      const fetchSession = vi.fn(async () => ({
+        wsUrl: 'wss://relay.invalid/page',
+        token: 'renewable-ticket',
+        expiresAt: '',
+        role: 'viewer' as const,
+        confidential: true,
+        epoch: 7,
+      }))
+      const viewerDoc = new Y.Doc()
+      viewerDoc.clientID = 910
+      const viewer = new CollabSessionController({
+        ydoc: viewerDoc,
+        ...context,
+        user: { id: 'viewer', name: 'Viewer' },
+        confidential: { required: true, epoch: 7, cipher: realCipher(910) },
+        enableOfflineBuffer: false,
+        fetchSession,
+        webSocketFactory: () => {
+          const socket = new Socket()
+          sockets.push(socket)
+          return socket
+        },
+      })
+      sessions.push(viewer)
+      const admit = async () => {
+        const socket = sockets.at(-1)!
+        socket.open()
+        expect(viewer.getSnapshot().status).not.toBe('synced')
+        if (mode !== 'empty') socket.receive(checkpoint)
+        if (mode !== 'snapshot-without-ack') {
+          socket.receive(JSON.stringify({ type: 'admitted', confidential: true, epoch: 7 }))
+        }
+        await vi.waitFor(() => {
+          expect(viewer.getSnapshot().status).toBe('synced')
+          expect(viewer.ydoc.getText('body').toString()).toBe(source.getText('body').toString())
+        })
+        return socket
+      }
+      try {
+        await viewer.connect()
+        let socket = await admit()
+        for (let lifetime = 1; lifetime <= 3; lifetime += 1) {
+          setTimeout(() => socket.close(4401), 300_001)
+          await vi.advanceTimersByTimeAsync(300_001)
+          expect(fetchSession).toHaveBeenCalledTimes(lifetime + 1)
+          socket = await admit()
+        }
+        expect(Date.now() - started).toBeGreaterThan(900_000)
+        source.getText('body').insert(source.getText('body').length, ' Later authorized edit')
+        const edit = encoding.createEncoder()
+        encoding.writeVarUint(edit, 0)
+        sync.writeUpdate(edit, Y.encodeStateAsUpdate(source))
+        socket.receive(await sender.seal(encoding.toUint8Array(edit)))
+        await vi.waitFor(() =>
+          expect(viewer.ydoc.getText('body').toString()).toContain('Later authorized edit')
+        )
+        expect(viewer.getSnapshot().status).toBe('synced')
+      } finally {
+        source.destroy()
+        sender.close()
+      }
+    }
+  )
+
+  it.each([4401, 4403])('stops on a second refused ticket (%i) without admission', async (code) => {
+    vi.useFakeTimers()
+    const sockets: Socket[] = []
+    const fetchSession = vi.fn(async () => ({
+      wsUrl: 'wss://relay.invalid/page',
+      token: 'refused-ticket',
+      expiresAt: '',
+      role: 'viewer' as const,
+    }))
+    const viewerDoc = new Y.Doc()
+    viewerDoc.clientID = 911
+    const viewer = new CollabSessionController({
+      ydoc: viewerDoc,
+      ...context,
+      user: { id: 'viewer', name: 'Viewer' },
+      confidential: { required: true, epoch: 7, cipher: realCipher(911) },
+      fetchSession,
+      webSocketFactory: () => {
+        const socket = new Socket()
+        sockets.push(socket)
+        return socket
+      },
+    })
+    sessions.push(viewer)
+    await viewer.connect()
+    sockets[0]!.open()
+    sockets[0]!.close(4401)
+    await Promise.resolve()
+    sockets[1]!.open()
+    for (const data of [
+      '{',
+      JSON.stringify({ type: 'admitted', confidential: true, epoch: 8 }),
+      JSON.stringify({ type: 'admitted', confidential: false, epoch: 7 }),
+      JSON.stringify({ type: 'other', confidential: true, epoch: 7 }),
+    ])
+      sockets[1]!.receive(data)
+    // An acknowledgement on the retired socket also cannot restore authority.
+    sockets[0]!.receive(JSON.stringify({ type: 'admitted', confidential: true, epoch: 7 }))
+    sockets[1]!.close(code)
+    expect(viewer.getSnapshot().status).toBe('forbidden')
+    await vi.advanceTimersByTimeAsync(1_000_000)
+    expect(fetchSession).toHaveBeenCalledTimes(2)
   })
 })

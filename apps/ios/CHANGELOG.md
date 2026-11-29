@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Return a typed error when a Matrix sync filter cannot be serialized.
+
+- Accept domainless Matrix room version 12 IDs alongside legacy IDs without changing their wire values.
+
 - Arrivals now precedes every channel across translated labels and category positions; workspace profile additions remain compatible.
 
 - Preserve calls across overlapping UI and companion sync failures, and recover older call answers through bounded timeline backfill.

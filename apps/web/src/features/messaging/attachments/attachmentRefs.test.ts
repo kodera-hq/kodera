@@ -35,7 +35,7 @@ describe('attachment references in a message', () => {
   it('cleans a name and reads at most ten', () => {
     const many = Array.from({ length: 12 }, () => ({
       id: id(),
-      filename: '../‮fdp.exe',
+      filename: '../\u202efdp.exe',
       contentType: 'application/octet-stream',
       sizeBytes: 3,
     }))

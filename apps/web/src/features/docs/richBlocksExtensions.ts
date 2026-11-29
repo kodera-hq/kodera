@@ -1,5 +1,9 @@
 import { mergeAttributes, Node, type Editor } from '@tiptap/core'
-import { createDiagramDomNode } from './DiagramBlock'
+import {
+  createDiagramDomNode,
+  isDiagramSourceWithinBounds,
+  MAX_DIAGRAM_SOURCE_LENGTH,
+} from './DiagramBlock'
 
 /**
  * CSP-safe `TaskList` (`<ul data-type="taskList">`) and `TaskItem` (`<li data-type="taskItem">`).
@@ -279,6 +283,10 @@ export interface DiagramNodeOptions {
   }
 }
 
+function maxLineLen(source: string): number {
+  return source.split('\n').reduce((max, line) => Math.max(max, line.length), 0)
+}
+
 /**
  * CSP-safe Diagram block node (`diagramBlock`) rendering a live SVG flowchart or sequence diagram
  * without `<style>` tags or `style` attributes.
@@ -351,6 +359,7 @@ export const DiagramBlockNode = Node.create<DiagramNodeOptions>({
 
       const sourceArea = document.createElement('textarea')
       sourceArea.rows = 4
+      sourceArea.maxLength = MAX_DIAGRAM_SOURCE_LENGTH
       sourceArea.className =
         'hidden w-full rounded-sm border border-c-border-input bg-c-sunken p-2 font-mono text-xs text-c-ink focus-visible:ring focus-visible:outline-hidden'
 
@@ -394,7 +403,15 @@ export const DiagramBlockNode = Node.create<DiagramNodeOptions>({
         if (typeof pos === 'number') {
           editor.commands.command(({ tr }) => {
             const target = tr.doc.nodeAt(pos)
-            if (!target) return false
+            if (target?.type !== currentNode.type) return false
+            const currentSource = String(target.attrs['source'] ?? '')
+            if (
+              !isDiagramSourceWithinBounds(nextSource) &&
+              (isDiagramSourceWithinBounds(currentSource) ||
+                nextSource.length > currentSource.length ||
+                maxLineLen(nextSource) > maxLineLen(currentSource))
+            )
+              return false
             tr.setNodeMarkup(pos, undefined, { ...target.attrs, source: nextSource })
             return true
           })
