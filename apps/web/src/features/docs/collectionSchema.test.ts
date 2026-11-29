@@ -128,12 +128,12 @@ describe('collectionSchema validation, rollups, filtering, sorting, and Core 0.4
       cell: { kind: 'select', value: 'infra' },
     })
 
-    expect(
-      validateCollectionPropertyValue(byId.get('components')!, ['api', 'web', 'api'])
-    ).toEqual({
-      ok: true,
-      cell: { kind: 'multi_select', value: ['api', 'web'] },
-    })
+    expect(validateCollectionPropertyValue(byId.get('components')!, ['api', 'web', 'api'])).toEqual(
+      {
+        ok: true,
+        cell: { kind: 'multi_select', value: ['api', 'web'] },
+      }
+    )
 
     expect(validateCollectionPropertyValue(byId.get('priority')!, 'urgent')).toEqual({
       ok: true,

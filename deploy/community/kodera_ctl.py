@@ -766,11 +766,6 @@ def backend_writer_stop_order(topology: str, *, governance_enabled: bool) -> tup
     )
 
 
-def write_services_stop_order(topology: str, *, governance_enabled: bool) -> tuple[str, ...]:
-    """Reverse dependency order starting with `caddy` first so public ingress closes immediately."""
-    return ("caddy", *backend_writer_stop_order(topology, governance_enabled=governance_enabled))
-
-
 def probe_origins_for_context(
     ctx: StackContext,
     *,

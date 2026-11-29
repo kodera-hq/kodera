@@ -280,7 +280,13 @@ describe('SecurityPosturePanel', () => {
         checks: buildPosture().checks.map((c) =>
           c.id === 'confidential_room_readiness'
             ? { ...c, status: 'warn', earned_points: 0, fix_available: false, affected_count: 1 }
-            : { ...c, status: 'pass', earned_points: c.max_points, fix_available: false, affected_count: 0 }
+            : {
+                ...c,
+                status: 'pass',
+                earned_points: c.max_points,
+                fix_available: false,
+                affected_count: 0,
+              }
         ),
       })
     )

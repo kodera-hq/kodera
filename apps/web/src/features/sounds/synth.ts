@@ -170,7 +170,10 @@ function makePeaking(fc: number, Q: number, gainDb: number): (x: number) => numb
   return makeBiquad(1 + al * A, -2 * c, 1 - al * A, 1 + al / A, -2 * c, 1 - al / A)
 }
 
-export function measureBS1770LUFS(cL: Float64Array | Float32Array, cR: Float64Array | Float32Array): number {
+export function measureBS1770LUFS(
+  cL: Float64Array | Float32Array,
+  cR: Float64Array | Float32Array
+): number {
   const preL = makeBiquad(
     1.53512485958697,
     -2.69169618940638,
@@ -249,7 +252,16 @@ export function resolveScore(cue: CueSynthSpec, pack: AcousticPackId): ScoreNote
   let list: ScoreNoteEvent[]
   if (cue.stereoTest) {
     list = [
-      { f0: P.D4, onset: 0.0, dur: 0.24, atk: 0.006, gain: 0.92, pan: -0.88, cobaltHz: null, tier: 0 },
+      {
+        f0: P.D4,
+        onset: 0.0,
+        dur: 0.24,
+        atk: 0.006,
+        gain: 0.92,
+        pan: -0.88,
+        cobaltHz: null,
+        tier: 0,
+      },
       {
         f0: P.A4,
         onset: 0.3,
@@ -643,7 +655,8 @@ function synthNoteSouffle(
         Math.exp(-dt / 0.044)
     }
     if (ev.damper) vesselLP.set(Math.max(500, 1550 - 1000 * Math.min(1, t / noteDur)), 0.75)
-    mono[i] = vesselLP.step((cavity * 0.78 + whistle) * envAtk + breath).lp * dampClose * guard * ev.gain
+    mono[i] =
+      vesselLP.step((cavity * 0.78 + whistle) * envAtk + breath).lp * dampClose * guard * ev.gain
   }
   addPanned(rawL, rawR, s0, mono, ev.pan || 0)
 }
@@ -874,7 +887,8 @@ function synthNoteLuciole(
     delayLine[wIdx] = exc + apOut * palmFb
     wIdx = (wIdx + 1) % ringLen
     const wah = 1 + 0.12 * Math.sin(TWO_PI * 5.5 * t)
-    const gourd = (gourdAir.step(apOut + exc * 0.5).bp * 0.34 + gourdWood.step(apOut).bp * 0.22) * wah
+    const gourd =
+      (gourdAir.step(apOut + exc * 0.5).bp * 0.34 + gourdWood.step(apOut).bp * 0.22) * wah
     let drop = 0
     if (t < 0.044) {
       dropPh += (TWO_PI * (fDropBase * (1 + dropSlope * Math.min(1.4, t / 0.022)))) / SR
@@ -916,7 +930,8 @@ export function synthesizeCue(
   const cue: CueSynthSpec =
     resolved?.cue ??
     getCueSpecBySlug(triggerOrSlug) ??
-    (resolveSoundTrigger('voice_self_join') as NonNullable<ReturnType<typeof resolveSoundTrigger>>).cue
+    (resolveSoundTrigger('voice_self_join') as NonNullable<ReturnType<typeof resolveSoundTrigger>>)
+      .cue
 
   if (pack === 'silencieux' && !(options.allowSilencieuxSafetyFallback && cue.tier === 0)) {
     const cacheKey = `silencieux:${cue.slug}:silent`
@@ -1049,12 +1064,8 @@ export function synthesizeCue(
   for (let i = 0; i < N; i++) {
     const boundaryZero = i === 0 || i === N - 1
     const edgeWindow = i < 32 ? rcIn(i / 32) : i >= N - 32 ? rcOut((i - (N - 32)) / 31) : 1
-    const sL = boundaryZero
-      ? 0
-      : Math.max(-0.99, Math.min(0.99, (oL[i] ?? 0) * mg * edgeWindow))
-    const sR = boundaryZero
-      ? 0
-      : Math.max(-0.99, Math.min(0.99, (oR[i] ?? 0) * mg * edgeWindow))
+    const sL = boundaryZero ? 0 : Math.max(-0.99, Math.min(0.99, (oL[i] ?? 0) * mg * edgeWindow))
+    const sR = boundaryZero ? 0 : Math.max(-0.99, Math.min(0.99, (oR[i] ?? 0) * mg * edgeWindow))
     oL[i] = sL
     oR[i] = sR
     left[i] = sL

@@ -174,10 +174,7 @@ export function validateExternalDocsUrl(
     return { ok: false, reason: 'origin_mismatch' }
   }
 
-  if (
-    /(?:^|[\\/])(?:\.\.|%2e%2e|%252e%252e)(?:[\\/]|$)/i.test(rawUrl) ||
-    rawUrl.includes('\\')
-  ) {
+  if (/(?:^|[\\/])(?:\.\.|%2e%2e|%252e%252e)(?:[\\/]|$)/i.test(rawUrl) || rawUrl.includes('\\')) {
     return { ok: false, reason: 'path_traversal' }
   }
 
@@ -251,7 +248,10 @@ export function parseDocsPostMessageEvent(
   const record = event.data as Record<string, unknown>
   const type = record['type']
   const padId = record['padId']
-  if (typeof type !== 'string' || !ALLOWED_POST_MESSAGE_TYPES.has(type as DocsPostMessageEventType)) {
+  if (
+    typeof type !== 'string' ||
+    !ALLOWED_POST_MESSAGE_TYPES.has(type as DocsPostMessageEventType)
+  ) {
     return null
   }
   if (typeof padId !== 'string' || !/^[a-zA-Z0-9_-]{2,80}$/.test(padId)) {
@@ -259,7 +259,10 @@ export function parseDocsPostMessageEvent(
   }
 
   const title = record['title']
-  if (title !== undefined && (typeof title !== 'string' || title.trim().length === 0 || title.length > 200)) {
+  if (
+    title !== undefined &&
+    (typeof title !== 'string' || title.trim().length === 0 || title.length > 200)
+  ) {
     return null
   }
 

@@ -82,23 +82,21 @@ function makeTransport(
       listings: [FREE_LISTING, PAID_LISTING],
     })),
     publishListing: vi.fn(async () => FREE_LISTING),
-    checkoutListing: vi.fn(
-      async (): Promise<MarketplaceCheckoutResponse> => ({
-        entitlementId: '01950000-0000-7000-8000-000000000099',
-        listingId: PAID_LISTING.id,
-        pricingMode: 'one_time',
-        state: 'pending',
-        checkoutRequired: true,
-        checkoutSessionId: 'cs_test_123',
-        checkoutUrl: 'https://checkout.stripe.example.org/c/pay/cs_test_123',
-        grossExclVatMinor: 1900,
-        vatAmountMinor: 380,
-        totalInclVatMinor: 2280,
-        applicationFeeAmountMinor: 190,
-        currency: 'EUR',
-        replayed: false,
-      })
-    ),
+    checkoutListing: vi.fn(async (): Promise<MarketplaceCheckoutResponse> => ({
+      entitlementId: '01950000-0000-7000-8000-000000000099',
+      listingId: PAID_LISTING.id,
+      pricingMode: 'one_time',
+      state: 'pending',
+      checkoutRequired: true,
+      checkoutSessionId: 'cs_test_123',
+      checkoutUrl: 'https://checkout.stripe.example.org/c/pay/cs_test_123',
+      grossExclVatMinor: 1900,
+      vatAmountMinor: 380,
+      totalInclVatMinor: 2280,
+      applicationFeeAmountMinor: 190,
+      currency: 'EUR',
+      replayed: false,
+    })),
     installListing: vi.fn(async () => ({
       installationId: '01950000-0000-7000-8000-000000000077',
       entitlementId: '01950000-0000-7000-8000-000000000088',
@@ -109,24 +107,22 @@ function makeTransport(
       keyGeneration: '01950000-0000-7000-8000-000000000066',
       replayed: false,
     })),
-    invokeWidgetAction: vi.fn(
-      async (): Promise<WidgetActionResponse> => ({
-        receiptId: '01950000-0000-7000-8000-000000000055',
-        installationId: '01950000-0000-7000-8000-000000000077',
-        channelId: 'ch-deployments',
+    invokeWidgetAction: vi.fn(async (): Promise<WidgetActionResponse> => ({
+      receiptId: '01950000-0000-7000-8000-000000000055',
+      installationId: '01950000-0000-7000-8000-000000000077',
+      channelId: 'ch-deployments',
+      widgetId: 'deploy-status',
+      actionId: 'approve',
+      state: 'delivered',
+      responseStatus: 200,
+      card: {
+        schemaVersion: 'kodera.widget.v1',
         widgetId: 'deploy-status',
-        actionId: 'approve',
-        state: 'delivered',
-        responseStatus: 200,
-        card: {
-          schemaVersion: 'kodera.widget.v1',
-          widgetId: 'deploy-status',
-          title: 'Deploy Status',
-          blocks: [{ type: 'status_pill', label: 'Approved', state: 'success' }],
-        },
-        replayed: false,
-      })
-    ),
+        title: 'Deploy Status',
+        blocks: [{ type: 'status_pill', label: 'Approved', state: 'success' }],
+      },
+      replayed: false,
+    })),
     ...overrides,
   }
 }

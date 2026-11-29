@@ -815,7 +815,11 @@ export function CollaborativeBlockEditor({
                 stroke="currentColor"
                 strokeWidth="1.7"
               >
-                <path strokeLinecap="round" strokeLinejoin="round" d="M6.5 3h5M4.5 13h5M9.5 3l-3 10" />
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M6.5 3h5M4.5 13h5M9.5 3l-3 10"
+                />
               </svg>
             </RibbonIconButton>
 
@@ -889,7 +893,11 @@ export function CollaborativeBlockEditor({
                 stroke="currentColor"
                 strokeWidth="1.6"
               >
-                <path strokeLinecap="round" strokeLinejoin="round" d="M5.5 5 2.5 8l3 3m5-6 3 3-3 3" />
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M5.5 5 2.5 8l3 3m5-6 3 3-3 3"
+                />
               </svg>
             </RibbonIconButton>
 
@@ -971,7 +979,11 @@ export function CollaborativeBlockEditor({
                 strokeWidth="1.6"
               >
                 <path strokeLinecap="round" d="M6.5 4.5h6.5M6.5 8h6.5M6.5 11.5h6.5" />
-                <path strokeLinecap="round" strokeLinejoin="round" d="M2.8 3.8h.9v2M2.5 9h1.5M2.5 11.5h1.5" />
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M2.8 3.8h.9v2M2.5 9h1.5M2.5 11.5h1.5"
+                />
               </svg>
             </RibbonIconButton>
 
@@ -1007,7 +1019,11 @@ export function CollaborativeBlockEditor({
                 strokeWidth="1.6"
               >
                 <rect x="2.5" y="3" width="4" height="4" rx="0.8" />
-                <path strokeLinecap="round" strokeLinejoin="round" d="m3.3 5 1 1 1.6-1.8M8.5 5h5M8.5 11h5" />
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="m3.3 5 1 1 1.6-1.8M8.5 5h5M8.5 11h5"
+                />
                 <rect x="2.5" y="9" width="4" height="4" rx="0.8" />
               </svg>
             </RibbonIconButton>
@@ -1091,7 +1107,11 @@ export function CollaborativeBlockEditor({
                 strokeWidth="1.5"
               >
                 <rect x="2" y="2.5" width="12" height="11" rx="1.5" />
-                <path strokeLinecap="round" strokeLinejoin="round" d="M6 6.2 4.2 8 6 9.8m4-3.6L11.8 8 10 9.8" />
+                <path
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  d="M6 6.2 4.2 8 6 9.8m4-3.6L11.8 8 10 9.8"
+                />
               </svg>
             </RibbonIconButton>
 
@@ -1180,7 +1200,11 @@ export function CollaborativeBlockEditor({
                     strokeLinejoin="round"
                     d="M4 2.5h5L12.5 6v7.5a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1v-10a1 1 0 0 1 1-1Z"
                   />
-                  <path strokeLinecap="round" strokeLinejoin="round" d="M6 10.5 9.5 7m0 0H7m2.5 0v2.5" />
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    d="M6 10.5 9.5 7m0 0H7m2.5 0v2.5"
+                  />
                 </svg>
               </RibbonIconButton>
             ) : null}

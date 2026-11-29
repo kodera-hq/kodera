@@ -1,5 +1,6 @@
 package io.kodera.android.client
 
+import io.kodera.android.domain.AttachmentMetadataRef
 import io.kodera.android.domain.AttachmentMimeType
 import io.kodera.android.domain.KoderaMobileFfiBridge
 import io.kodera.android.domain.KoderaMobileFfiError
@@ -33,6 +34,28 @@ class MatrixRoomAndWakeupTests {
     private val txn1 = "01935651-787b-7102-8304-05060708090a"
     private val txn2 = "01935651-787b-7102-8304-05060708090b"
     private val roomId = "!roomAlpha:atelier.matrix.kodera.io"
+
+    @Test
+    fun timelineAttachmentSizesAreBoundedBeforeIntegerConversion() {
+        val max = AttachmentMetadataRef.MAX_SIZE_BYTES.toLong()
+        for (size in listOf(1L, max, 0L, -1L, max + 1, 4_294_967_297L, Long.MAX_VALUE, Long.MIN_VALUE)) {
+            val json = """{
+                "type": "m.room.message", "event_id": "${'$'}attachment-event",
+                "sender": "@member:atelier.matrix.kodera.io", "origin_server_ts": 1,
+                "content": {"msgtype": "m.text", "body": "Message retained",
+                    "${AttachmentMetadataRef.MATRIX_FIELD_NAME}": [{"id": "$attachmentId", "filename": "note.txt",
+                        "contentType": "text/plain", "sizeBytes": $size}]}
+            }""".trimIndent()
+            val event = MatrixRoomClient.decodeTimelineEvent(StrictJson.parse(json.toByteArray(), 16_384))
+            assertNotNull("Message must survive attachment refusal for size $size", event)
+            assertEquals("Message retained", event!!.body)
+            if (size in 1L..max) {
+                assertEquals(size.toInt(), event.attachments.single().sizeBytes)
+            } else {
+                assertTrue("Invalid attachment must be dropped for size $size", event.attachments.isEmpty())
+            }
+        }
+    }
 
     @Test
     fun transportBootstrapUsesInjectedWorkspaceAndPreservesConfidentiality() {

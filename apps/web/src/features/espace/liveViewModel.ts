@@ -124,11 +124,7 @@ export interface EspaceStoreLike {
   /** Opens, or starts, the direct conversation with these people; resolves to its room id. */
   openDirect?: (userIds: readonly string[]) => Promise<string>
   send: (roomId: string, body: string, options?: SendOptions) => Promise<void>
-  sendEvent?: (
-    roomId: string,
-    eventType: string,
-    content: Record<string, unknown>
-  ) => Promise<void>
+  sendEvent?: (roomId: string, eventType: string, content: Record<string, unknown>) => Promise<void>
   edit: (roomId: string, eventId: string, body: string, options?: EditOptions) => Promise<void>
   remove: (roomId: string, eventId: string) => Promise<void>
   toggleReaction: (roomId: string, eventId: string, key: string) => Promise<void>

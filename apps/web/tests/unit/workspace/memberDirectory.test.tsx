@@ -74,17 +74,15 @@ it('uses the SDK directory operation with a fixed limit and drops responses afte
     { cache: null }
   )
   const client = matrixClientForTests(store)
-  const search = vi
-    .spyOn(client, 'searchUserDirectory')
-    .mockResolvedValue({
-      limited: false,
-      results: [
-        { user_id: me, display_name: 'Self' },
-        { user_id: '@room-access:example.org', display_name: 'Service' },
-        { user_id: '@person:example.org', display_name: '\u202ePerson' },
-        { user_id: 'invalid' },
-      ],
-    })
+  const search = vi.spyOn(client, 'searchUserDirectory').mockResolvedValue({
+    limited: false,
+    results: [
+      { user_id: me, display_name: 'Self' },
+      { user_id: '@room-access:example.org', display_name: 'Service' },
+      { user_id: '@person:example.org', display_name: '\u202ePerson' },
+      { user_id: 'invalid' },
+    ],
+  })
   expect(await store.searchMembers('  person  ')).toEqual([
     { userId: '@person:example.org', name: 'Person' },
   ])

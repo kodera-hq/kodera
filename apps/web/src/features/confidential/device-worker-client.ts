@@ -6,8 +6,7 @@ import { parseDeviceControlReply } from './device-worker-protocol'
 import type { DeviceCommand, DeviceStatus, DeviceWorkerCode } from './device-worker-protocol'
 
 export type ConfidentialDeviceResult =
-  | Readonly<{ ok: true; status: DeviceStatus }>
-  | Readonly<{ ok: false; code: DeviceWorkerCode }>
+  Readonly<{ ok: true; status: DeviceStatus }> | Readonly<{ ok: false; code: DeviceWorkerCode }>
 export interface ConfidentialDeviceSnapshot {
   readonly phase: 'idle' | 'starting' | 'busy' | 'ready' | 'restore-required' | 'closed'
   readonly status: DeviceStatus | null
@@ -80,9 +79,14 @@ interface Controller {
 }
 const now = performance.now.bind(performance)
 const random = crypto.getRandomValues.bind(crypto)
-const refused = (code: DeviceWorkerCode): ConfidentialDeviceResult => Object.freeze({ ok: false, code })
+const refused = (code: DeviceWorkerCode): ConfidentialDeviceResult =>
+  Object.freeze({ ok: false, code })
 const contain = (action: () => void) => {
-  try { action() } catch { /* Retirement remains synchronous even if one cleanup step fails. */ }
+  try {
+    action()
+  } catch {
+    /* Retirement remains synchronous even if one cleanup step fails. */
+  }
 }
 
 // Not exported: only this hook constructs the actual Worker/ports/dispatcher binding.
@@ -90,8 +94,16 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
   let root: Root | undefined
   let permanent = false
   let restoreRequired = false
-  let snapshot: ConfidentialDeviceSnapshot = Object.freeze({ phase: 'closed', status: null, code: 'closed' })
-  const show = (phase: ConfidentialDeviceSnapshot['phase'], status: DeviceStatus | null, code: DeviceWorkerCode | null) => {
+  let snapshot: ConfidentialDeviceSnapshot = Object.freeze({
+    phase: 'closed',
+    status: null,
+    code: 'closed',
+  })
+  const show = (
+    phase: ConfidentialDeviceSnapshot['phase'],
+    status: DeviceStatus | null,
+    code: DeviceWorkerCode | null
+  ) => {
     snapshot = Object.freeze({ phase, status, code })
   }
   function authMatches(scope: Root): boolean {
@@ -100,18 +112,32 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
       const current = lifetime.getSnapshot()
       const usable = lifetime.hasUsableCredential()
       const stamp = lifetime.getRetirementStamp()
-      const user = current.user, identity = user?.identity
-      const matches = usable && stamp === scope.stamp &&
-        current.status === 'ready' && current.status === auth.status &&
-        Number.isSafeInteger(current.generation) && current.generation >= 0 &&
-        Number.isSafeInteger(current.credentialGeneration) && current.credentialGeneration >= 0 &&
-        current.generation === auth.generation && current.credentialGeneration === auth.credentialGeneration &&
-        typeof auth.realm === 'string' && auth.realm.length > 0 &&
-        typeof auth.issuer === 'string' && auth.issuer.length > 0 &&
-        typeof auth.subject === 'string' && auth.subject.length > 0 &&
-        user?.realm === auth.realm && identity?.issuer === auth.issuer && identity?.subject === auth.subject
+      const user = current.user,
+        identity = user?.identity
+      const matches =
+        usable &&
+        stamp === scope.stamp &&
+        current.status === 'ready' &&
+        current.status === auth.status &&
+        Number.isSafeInteger(current.generation) &&
+        current.generation >= 0 &&
+        Number.isSafeInteger(current.credentialGeneration) &&
+        current.credentialGeneration >= 0 &&
+        current.generation === auth.generation &&
+        current.credentialGeneration === auth.credentialGeneration &&
+        typeof auth.realm === 'string' &&
+        auth.realm.length > 0 &&
+        typeof auth.issuer === 'string' &&
+        auth.issuer.length > 0 &&
+        typeof auth.subject === 'string' &&
+        auth.subject.length > 0 &&
+        user?.realm === auth.realm &&
+        identity?.issuer === auth.issuer &&
+        identity?.subject === auth.subject
       return matches && !permanent && scope.active && root === scope
-    } catch { return false }
+    } catch {
+      return false
+    }
   }
   function currentRoot(scope: Root): boolean {
     if (authMatches(scope)) return true
@@ -124,7 +150,11 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
   function uncertain(controller: Controller): boolean {
     return controller.status !== null || controller.pending?.sent === true
   }
-  function retireController(controller: Controller, code: DeviceWorkerCode, ambiguous = uncertain(controller)): void {
+  function retireController(
+    controller: Controller,
+    code: DeviceWorkerCode,
+    ambiguous = uncertain(controller)
+  ): void {
     if (controller.closed) return
     const pending = controller.pending
     const binding = controller.binding
@@ -164,26 +194,48 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
   }
   function clock(controller: Controller): number {
     const value = now()
-    if (!Number.isFinite(value) || value < 0 || value > Number.MAX_SAFE_INTEGER || value < controller.lastClock) {
+    if (
+      !Number.isFinite(value) ||
+      value < 0 ||
+      value > Number.MAX_SAFE_INTEGER ||
+      value < controller.lastClock
+    ) {
       throw new Error('DEVICE_CLOCK')
     }
     controller.lastClock = value
     return value
   }
   function current(controller: Controller, pending?: Pending): boolean {
-    if (controller.closed || !currentRoot(controller.root) || controller.root.controller !== controller) return false
-    if (pending && (controller.pending !== pending || pending.identity.controller !== controller ||
-        pending.identity.nonce !== controller.nonce || pending.identity.organisationSlug !== slug ||
+    if (
+      controller.closed ||
+      !currentRoot(controller.root) ||
+      controller.root.controller !== controller
+    )
+      return false
+    if (
+      pending &&
+      (controller.pending !== pending ||
+        pending.identity.controller !== controller ||
+        pending.identity.nonce !== controller.nonce ||
+        pending.identity.organisationSlug !== slug ||
         pending.identity.worker !== controller.worker ||
-        pending.identity.transport !== controller.transport || pending.identity.root !== controller.root)) return false
+        pending.identity.transport !== controller.transport ||
+        pending.identity.root !== controller.root)
+    )
+      return false
     try {
       const value = clock(controller)
       if (pending && value - pending.started > pending.duration) {
         retireController(controller, pending.sent ? 'restore-required' : 'closed')
         return false
       }
-      return !controller.closed && root === controller.root && controller.root.active &&
-        controller.root.controller === controller && (!pending || controller.pending === pending)
+      return (
+        !controller.closed &&
+        root === controller.root &&
+        controller.root.active &&
+        controller.root.controller === controller &&
+        (!pending || controller.pending === pending)
+      )
     } catch {
       retireController(controller, 'restore-required')
       return false
@@ -202,9 +254,16 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
     pending.sent = true
     show('busy', controller.status, null)
     try {
-      controller.control.postMessage({ version: 1, nonce: controller.nonce, rpcId: pending.identity.id,
-        kind: 'command', command: pending.identity.command })
-    } catch { retireController(controller, 'restore-required') }
+      controller.control.postMessage({
+        version: 1,
+        nonce: controller.nonce,
+        rpcId: pending.identity.id,
+        kind: 'command',
+        command: pending.identity.command,
+      })
+    } catch {
+      retireController(controller, 'restore-required')
+    }
   }
   function control(controller: Controller, input: unknown): void {
     const pending = controller.pending
@@ -213,7 +272,12 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
       const reply = parseDeviceControlReply(input, controller.nonce)
       if (!current(controller, pending)) return
       if (reply.kind === 'ready') {
-        if (controller.ready || !controller.bootstrapped || !pending || clock(controller) - pending.started > 30000) {
+        if (
+          controller.ready ||
+          !controller.bootstrapped ||
+          !pending ||
+          clock(controller) - pending.started > 30000
+        ) {
           throw new Error('DEVICE_READY')
         }
         controller.ready = true
@@ -221,7 +285,8 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
         send(controller, pending)
         return
       }
-      if (!controller.ready || !pending?.sent || reply.rpcId !== pending.identity.id) throw new Error('DEVICE_RPC')
+      if (!controller.ready || !pending?.sent || reply.rpcId !== pending.identity.id)
+        throw new Error('DEVICE_RPC')
       if (reply.kind === 'refused') {
         // The worker closes accepted-command failures. Busy is unexpected with our one-RPC gate.
         retireController(controller, reply.code)
@@ -234,33 +299,52 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
       restoreRequired = false
       show('ready', status, null)
       pending.resolve(Object.freeze({ ok: true, status }))
-    } catch { retireController(controller, 'invalid-response') }
+    } catch {
+      retireController(controller, 'invalid-response')
+    }
   }
   function transport(controller: Controller, input: unknown): void {
     if (!current(controller, controller.pending)) return
     try {
       if (input === null || typeof input !== 'object') throw new Error('DEVICE_FRAME')
       const descriptors = Object.getOwnPropertyDescriptors(input)
-      const values = ['version','nonce','rpcId','kind'].map((key) => {
+      const values = ['version', 'nonce', 'rpcId', 'kind'].map((key) => {
         const item = descriptors[key]
         if (!item || !('value' in item)) throw new Error('DEVICE_FRAME')
         return item.value as unknown
       })
       const [version, nonce, rpcId, kind] = values
-      if (version !== 1 || nonce !== controller.nonce || typeof rpcId !== 'number' ||
-          !Number.isSafeInteger(rpcId) || rpcId <= 0 || typeof kind !== 'string' || !controller.ready) throw new Error('DEVICE_FRAME')
+      if (
+        version !== 1 ||
+        nonce !== controller.nonce ||
+        typeof rpcId !== 'number' ||
+        !Number.isSafeInteger(rpcId) ||
+        rpcId <= 0 ||
+        typeof kind !== 'string' ||
+        !controller.ready
+      )
+        throw new Error('DEVICE_FRAME')
       if (kind === 'retire-rpc') {
         // Cross-port delivery can put genuine cleanup after its control result.
-        if (rpcId > controller.nextId || Reflect.ownKeys(descriptors).length !== 4) throw new Error('DEVICE_FRAME')
+        if (rpcId > controller.nextId || Reflect.ownKeys(descriptors).length !== 4)
+          throw new Error('DEVICE_FRAME')
         frames(controller, 1)
       } else {
-        if (!['initialize-prepare','initialize-consume','attempt-prepare','attempt-send'].includes(kind) ||
-            !controller.pending?.sent || controller.pending.identity.id !== rpcId) throw new Error('DEVICE_FRAME')
+        if (
+          !['initialize-prepare', 'initialize-consume', 'attempt-prepare', 'attempt-send'].includes(
+            kind
+          ) ||
+          !controller.pending?.sent ||
+          controller.pending.identity.id !== rpcId
+        )
+          throw new Error('DEVICE_FRAME')
         // Reserve request + at most one dispatcher response BEFORE its actual listener runs.
         frames(controller, 2)
       }
       if (!current(controller, controller.pending)) return
-    } catch { retireController(controller, 'invalid-response') }
+    } catch {
+      retireController(controller, 'invalid-response')
+    }
   }
   function allocate(scope: Root): Controller | undefined {
     let worker: Worker | undefined
@@ -270,18 +354,40 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
       const randomBytes = new Uint8Array(16)
       random(randomBytes)
       const nonce = Array.from(randomBytes, (value) => value.toString(16).padStart(2, '0')).join('')
-      const command = new MessageChannel(); ports.push(command.port1, command.port2)
-      const wire = new MessageChannel(); ports.push(wire.port1, wire.port2)
-      worker = new Worker(new URL('./device.worker.ts', import.meta.url), { type: 'module', name: 'confidential-device' })
+      const command = new MessageChannel()
+      ports.push(command.port1, command.port2)
+      const wire = new MessageChannel()
+      ports.push(wire.port1, wire.port2)
+      worker = new Worker(new URL('./device.worker.ts', import.meta.url), {
+        type: 'module',
+        name: 'confidential-device',
+      })
       const actual = worker
       const value: Controller = {
-        root: scope, worker: actual, control: command.port1, transport: wire.port1,
-        workerControl: command.port2, workerTransport: wire.port2, ports, nonce,
+        root: scope,
+        worker: actual,
+        control: command.port1,
+        transport: wire.port1,
+        workerControl: command.port2,
+        workerTransport: wire.port2,
+        ports,
+        nonce,
         controlListener: (event) => control(value, event.data),
         transportListener: (event) => transport(value, event.data),
-        failed: (event) => { event.preventDefault(); retireController(value, uncertain(value) ? 'restore-required' : 'closed') },
-        binding: undefined, pending: undefined, startupTimer: undefined, ready: false, bootstrapped: false,
-        closed: false, nextId: 0, frames: 0, lastClock: 0, status: null,
+        failed: (event) => {
+          event.preventDefault()
+          retireController(value, uncertain(value) ? 'restore-required' : 'closed')
+        },
+        binding: undefined,
+        pending: undefined,
+        startupTimer: undefined,
+        ready: false,
+        bootstrapped: false,
+        closed: false,
+        nextId: 0,
+        frames: 0,
+        lastClock: 0,
+        status: null,
       }
       controller = value
       scope.controller = value
@@ -292,15 +398,31 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
       command.port1.addEventListener('messageerror', value.failed)
       wire.port1.addEventListener('messageerror', value.failed)
       // The guard listener precedes the binder; no over-budget request reaches HTTP.
-      const binding = bindConfidentialDeviceDispatch(lifetime, slug, actual, wire.port1, nonce, (rpcId) => {
-        const pending = value.pending
-        if (!pending?.sent || pending.identity.id !== rpcId || !current(value, pending)) return undefined
-        const identity = pending.identity
-        return Object.freeze({ isCurrent: () => value.pending === pending && pending.identity === identity && current(value, pending) })
-      })
-      if (!current(value)) { contain(() => binding.close()); retireController(value, 'ineligible'); return undefined }
+      const binding = bindConfidentialDeviceDispatch(
+        lifetime,
+        slug,
+        actual,
+        wire.port1,
+        nonce,
+        (rpcId) => {
+          const pending = value.pending
+          if (!pending?.sent || pending.identity.id !== rpcId || !current(value, pending))
+            return undefined
+          const identity = pending.identity
+          return Object.freeze({
+            isCurrent: () =>
+              value.pending === pending && pending.identity === identity && current(value, pending),
+          })
+        }
+      )
+      if (!current(value)) {
+        contain(() => binding.close())
+        retireController(value, 'ineligible')
+        return undefined
+      }
       value.binding = binding
-      command.port1.start(); wire.port1.start()
+      command.port1.start()
+      wire.port1.start()
       return value
     } catch {
       if (controller) retireController(controller, 'closed')
@@ -317,7 +439,8 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
     if (scope.controller?.pending) return Promise.resolve(refused('busy'))
     const initialize = command === 'create' || command === 'restore'
     if (command === 'create' && restoreRequired) return Promise.resolve(refused('restore-required'))
-    if (command === 'create' && scope.controller?.status) return Promise.resolve(refused('ineligible'))
+    if (command === 'create' && scope.controller?.status)
+      return Promise.resolve(refused('ineligible'))
     if (initialize && scope.controller) retireController(scope.controller, 'closed')
     const controller = initialize ? allocate(scope) : scope.controller
     if (!controller || (!initialize && (!controller.ready || !controller.status))) {
@@ -328,28 +451,50 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
       try {
         const id = controller.nextId + 1
         if (!Number.isSafeInteger(id) || id <= 0) throw new Error('DEVICE_CAPACITY')
-        const duration = command === 'create' || command === 'restore' || command === 'attempt' ? 60000 : 30000
+        const duration =
+          command === 'create' || command === 'restore' || command === 'attempt' ? 60000 : 30000
         const pending: Pending = {
-          identity: Object.freeze({ id, command, controller, worker: controller.worker, transport: controller.transport,
-            root: scope, nonce: controller.nonce, organisationSlug: slug }),
-          started: clock(controller), duration, resolve, sent: false, timer: undefined,
+          identity: Object.freeze({
+            id,
+            command,
+            controller,
+            worker: controller.worker,
+            transport: controller.transport,
+            root: scope,
+            nonce: controller.nonce,
+            organisationSlug: slug,
+          }),
+          started: clock(controller),
+          duration,
+          resolve,
+          sent: false,
+          timer: undefined,
         }
         controller.nextId = id
         controller.frames = 0
         controller.pending = pending
         pending.timer = setTimeout(() => {
-          if (controller.pending === pending) retireController(controller, pending.sent ? 'restore-required' : 'closed')
+          if (controller.pending === pending)
+            retireController(controller, pending.sent ? 'restore-required' : 'closed')
         }, duration)
         if (controller.ready) send(controller, pending)
         else {
           show('starting', null, null)
           controller.startupTimer = setTimeout(() => {
-            if (!controller.ready && controller.pending === pending) retireController(controller, 'closed')
+            if (!controller.ready && controller.pending === pending)
+              retireController(controller, 'closed')
           }, 30000)
           controller.bootstrapped = true
-          controller.worker.postMessage({ version: 1, kind: 'bootstrap', nonce: controller.nonce,
-            control: controller.workerControl, transport: controller.workerTransport },
-          [controller.workerControl, controller.workerTransport])
+          controller.worker.postMessage(
+            {
+              version: 1,
+              kind: 'bootstrap',
+              nonce: controller.nonce,
+              control: controller.workerControl,
+              transport: controller.workerTransport,
+            },
+            [controller.workerControl, controller.workerTransport]
+          )
         }
       } catch {
         const code = uncertain(controller) ? 'restore-required' : 'closed'
@@ -359,16 +504,27 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
     })
   }
   const facade: ConfidentialDeviceClient = Object.freeze({
-    create: () => run('create'), restore: () => run('restore'),
-    prepareRegistration: () => run('prepare-registration'), preparePublication: () => run('prepare-publication'),
+    create: () => run('create'),
+    restore: () => run('restore'),
+    prepareRegistration: () => run('prepare-registration'),
+    preparePublication: () => run('prepare-publication'),
     attempt: () => run('attempt'),
-    getSnapshot: () => { if (root) currentRoot(root); return snapshot },
-    close: () => { permanent = true; if (root) retireRoot(root, 'closed'); else show('closed', null, 'closed') },
+    getSnapshot: () => {
+      if (root) currentRoot(root)
+      return snapshot
+    },
+    close: () => {
+      permanent = true
+      if (root) retireRoot(root, 'closed')
+      else show('closed', null, 'closed')
+    },
   })
   function mount(): () => void {
     if (permanent) return () => {}
     if (typeof slug !== 'string' || !/^[a-z0-9][a-z0-9-]{3,18}[a-z0-9]$/.test(slug)) {
-      permanent = true; show('closed', null, 'invalid-input'); return () => {}
+      permanent = true
+      show('closed', null, 'invalid-input')
+      return () => {}
     }
     let scope: Root
     try {
@@ -376,18 +532,29 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
       if (stamp === null || typeof stamp !== 'object') throw new Error('DEVICE_AUTH')
       scope = { stamp, active: true, controller: undefined, unsubscribe: undefined }
       root = scope
-      const unsubscribe = lifetime.subscribe(() => { currentRoot(scope) })
-      if (!scope.active) { contain(unsubscribe); return () => {} }
+      const unsubscribe = lifetime.subscribe(() => {
+        currentRoot(scope)
+      })
+      if (!scope.active) {
+        contain(unsubscribe)
+        return () => {}
+      }
       scope.unsubscribe = unsubscribe
       if (!currentRoot(scope)) return () => {}
-      show(restoreRequired ? 'restore-required' : 'idle', null, restoreRequired ? 'restore-required' : null)
+      show(
+        restoreRequired ? 'restore-required' : 'idle',
+        null,
+        restoreRequired ? 'restore-required' : null
+      )
     } catch {
       permanent = true
       if (root) retireRoot(root, 'ineligible')
       else show('closed', null, 'ineligible')
       return () => {}
     }
-    return () => { retireRoot(scope, 'closed') }
+    return () => {
+      retireRoot(scope, 'closed')
+    }
   }
   return { facade, mount }
 }
@@ -396,11 +563,26 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
 export function useConfidentialDevice(organisationSlug: string): ConfidentialDeviceClient {
   const lifetime = useAuthLifetime()
   const auth = useAuth()
-  const realm = auth.user?.realm, issuer = auth.user?.identity?.issuer, subject = auth.user?.identity?.subject
+  const realm = auth.user?.realm,
+    issuer = auth.user?.identity?.issuer,
+    subject = auth.user?.identity?.subject
   const { status, generation, credentialGeneration } = auth
-  const client = useMemo(() => fixedClient(lifetime, organisationSlug, Object.freeze({
-    status, generation, credentialGeneration, realm, issuer, subject,
-  })), [lifetime, organisationSlug, status, generation, credentialGeneration, realm, issuer, subject])
+  const client = useMemo(
+    () =>
+      fixedClient(
+        lifetime,
+        organisationSlug,
+        Object.freeze({
+          status,
+          generation,
+          credentialGeneration,
+          realm,
+          issuer,
+          subject,
+        })
+      ),
+    [lifetime, organisationSlug, status, generation, credentialGeneration, realm, issuer, subject]
+  )
   useLayoutEffect(() => client.mount(), [client])
   return client.facade
 }

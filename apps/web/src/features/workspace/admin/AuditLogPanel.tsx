@@ -6,12 +6,7 @@ import { useInfiniteQuery, useQueryClient, type InfiniteData } from '@tanstack/r
 import { useMemo, useState } from 'react'
 import { Button } from '../../../ui/Button/Button'
 import { Select } from '../../../ui/Select/Select'
-import {
-  isIamUnsupported,
-  listWorkspaceAuditLogs,
-  type AuditEvent,
-  type Page,
-} from '../iamApi'
+import { isIamUnsupported, listWorkspaceAuditLogs, type AuditEvent, type Page } from '../iamApi'
 import { iamKeys, retryUnlessUnsupported } from './useIam'
 import { useDirectory } from './membersApi'
 import { memberName } from './WorkspaceMembersPanel'

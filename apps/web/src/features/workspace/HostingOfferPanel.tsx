@@ -35,8 +35,7 @@ const LazyVipMonetizationPanel = lazy(async () => {
   return { default: mod.VipMonetizationPanel }
 })
 
-const UUID_PATTERN =
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 
 export interface MigrationWorkspaceSummary {
   channels: readonly { name: string; kind: string }[]
@@ -117,8 +116,7 @@ export function HostingOfferPanel({
   const [overview, setOverview] = useState<WorkspaceMonetizationOverview | null>(null)
 
   const resolvedOrgId =
-    organisationId ??
-    (organisation && UUID_PATTERN.test(organisation) ? organisation : undefined)
+    organisationId ?? (organisation && UUID_PATTERN.test(organisation) ? organisation : undefined)
 
   useEffect(() => {
     if (!expanded || !monetizationOpen || !resolvedOrgId) return
@@ -197,8 +195,7 @@ export function HostingOfferPanel({
   const handleSaveVipTier = (draft: VipTierConfigDraft) => {
     if (!resolvedOrgId) return
     const roleId = defaultVipRoleId ?? overview?.vip_tiers[0]?.granted_workspace_role_id
-    const channelIds =
-      defaultVipChannelIds ?? overview?.vip_tiers[0]?.granted_channel_ids ?? []
+    const channelIds = defaultVipChannelIds ?? overview?.vip_tiers[0]?.granted_channel_ids ?? []
     if (!roleId || channelIds.length === 0) return
     const slugCode =
       draft.name

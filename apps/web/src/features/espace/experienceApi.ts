@@ -10,10 +10,7 @@ import {
 } from '../../auth/localSession'
 
 export type LabsFlagKey =
-  | 'send_later'
-  | 'custom_emojis'
-  | 'personal_reminders'
-  | 'waiting_room_ambience'
+  'send_later' | 'custom_emojis' | 'personal_reminders' | 'waiting_room_ambience'
 
 export type LabsFlags = Record<LabsFlagKey, boolean>
 
@@ -46,7 +43,8 @@ export interface ScheduledMessageItem {
   readonly deliverAt: string
   readonly matrixTxnId: string
   readonly matrixEventId: string | null
-  readonly state: 'pending' | 'in_flight' | 'delivered' | 'cancelled' | 'refused_policy' | 'obsolete'
+  readonly state:
+    'pending' | 'in_flight' | 'delivered' | 'cancelled' | 'refused_policy' | 'obsolete'
   readonly failureReason: string | null
   readonly createdAt: string | null
   readonly updatedAt: string | null
@@ -60,13 +58,7 @@ export interface PersonalReminderItem {
   readonly note: string
   readonly remindAt: string
   readonly state:
-    | 'pending'
-    | 'in_flight'
-    | 'fired'
-    | 'snoozed'
-    | 'completed'
-    | 'cancelled'
-    | 'obsolete'
+    'pending' | 'in_flight' | 'fired' | 'snoozed' | 'completed' | 'cancelled' | 'obsolete'
   readonly notificationId: string | null
   readonly createdAt: string | null
   readonly updatedAt: string | null

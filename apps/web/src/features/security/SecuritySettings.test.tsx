@@ -229,12 +229,14 @@ describe('local security settings', () => {
     const remoteBytes = new Uint8Array(48)
     remoteBytes.set([0x4b, 0x56, 0x4b, 0x42, 0x31])
     mocks.getRemote.mockResolvedValueOnce({ status: 'absent', nextBackupEpoch: 1 })
-    const signer = vi.fn(async ({ backupEpoch, capsule }: { backupEpoch: number; capsule: string }) => ({
-      deviceId: '01950000-0000-7000-8000-000000000001',
-      backupEpoch,
-      capsule,
-      signature: 'B'.repeat(88),
-    }))
+    const signer = vi.fn(
+      async ({ backupEpoch, capsule }: { backupEpoch: number; capsule: string }) => ({
+        deviceId: '01950000-0000-7000-8000-000000000001',
+        backupEpoch,
+        capsule,
+        signature: 'B'.repeat(88),
+      })
+    )
     const { unmount } = render(<SecuritySettings {...props} deviceSigner={signer} />)
     const user = await start()
     await user.click(screen.getByRole('button', { name: 'Create encrypted archive' }))
@@ -242,12 +244,18 @@ describe('local security settings', () => {
     await user.click(screen.getByRole('button', { name: 'Publish sealed backup to server' }))
     expect(signer).toHaveBeenCalledWith(expect.objectContaining({ backupEpoch: 1 }))
     expect(mocks.publishRemote).toHaveBeenCalledTimes(1)
-    expect(await screen.findByText(/Encrypted key backup archive published to server at epoch 1/)).toBeInTheDocument()
+    expect(
+      await screen.findByText(/Encrypted key backup archive published to server at epoch 1/)
+    ).toBeInTheDocument()
     expect(mocks.advanceEpoch).toHaveBeenCalledWith(2)
 
     await user.click(screen.getByRole('button', { name: 'Discard server backup' }))
     expect(mocks.discardRemote).toHaveBeenCalledWith('org-test')
-    expect(await screen.findByText(/Server key backup discarded\. Future publications will advance to epoch 2/)).toBeInTheDocument()
+    expect(
+      await screen.findByText(
+        /Server key backup discarded\. Future publications will advance to epoch 2/
+      )
+    ).toBeInTheDocument()
     unmount()
 
     // Fresh device with empty vault restores directly from remote server backup.
@@ -267,7 +275,9 @@ describe('local security settings', () => {
     })
     render(<SecuritySettings {...props} />)
     const freshUser = await start()
-    expect(screen.getByText(/Opaque server backup stored \(epoch 2, recovery-key\)/)).toBeInTheDocument()
+    expect(
+      screen.getByText(/Opaque server backup stored \(epoch 2, recovery-key\)/)
+    ).toBeInTheDocument()
     await freshUser.type(
       screen.getByLabelText('Archive recovery key, including checksum'),
       'saved-recovery-key'

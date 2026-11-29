@@ -97,9 +97,15 @@ export function parseDevicePrincipal(
       const membershipId = id(membership.membership_id)
       const candidateSlug = slug(organisation.slug)
       text(organisation.name, 800)
-      if (organisation.realm !== undefined && organisation.realm !== null) text(organisation.realm, 64)
-      if (typeof membership.role !== 'string' || !ROLES.includes(membership.role) ||
-          typeof membership.state !== 'string' || !STATES.includes(membership.state)) fail()
+      if (organisation.realm !== undefined && organisation.realm !== null)
+        text(organisation.realm, 64)
+      if (
+        typeof membership.role !== 'string' ||
+        !ROLES.includes(membership.role) ||
+        typeof membership.state !== 'string' ||
+        !STATES.includes(membership.state)
+      )
+        fail()
       const candidateIdentityId =
         membership.identity_id !== undefined ? id(membership.identity_id) : undefined
       if (membershipIds.has(membershipId)) fail('ineligible')
@@ -124,13 +130,24 @@ export function parseDevicePrincipal(
       }
     }
     if (selected === undefined) fail('ineligible')
-    const principal = Object.freeze({ ownerId, ...selected, issuer, subject: sdkSubject, organisationSlug })
-    if (expected !== undefined && (
-      principal.ownerId !== expected.ownerId || principal.identityId !== expected.identityId ||
-      principal.organisationId !== expected.organisationId || principal.membershipId !== expected.membershipId ||
-      principal.issuer !== expected.issuer || principal.subject !== expected.subject ||
-      principal.organisationSlug !== expected.organisationSlug
-    )) fail('ineligible')
+    const principal = Object.freeze({
+      ownerId,
+      ...selected,
+      issuer,
+      subject: sdkSubject,
+      organisationSlug,
+    })
+    if (
+      expected !== undefined &&
+      (principal.ownerId !== expected.ownerId ||
+        principal.identityId !== expected.identityId ||
+        principal.organisationId !== expected.organisationId ||
+        principal.membershipId !== expected.membershipId ||
+        principal.issuer !== expected.issuer ||
+        principal.subject !== expected.subject ||
+        principal.organisationSlug !== expected.organisationSlug)
+    )
+      fail('ineligible')
     return principal
   } catch (error) {
     if (error instanceof DevicePrincipalError) throw error

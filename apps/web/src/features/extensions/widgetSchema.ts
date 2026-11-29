@@ -224,7 +224,9 @@ function parseBlock(rawBlock: unknown): WidgetBlock {
       const title = readPrintableText(block.title, 160)
       const subtitle =
         block.subtitle !== undefined ? readPrintableText(block.subtitle, 240) : undefined
-      return subtitle !== undefined ? { type: 'header', title, subtitle } : { type: 'header', title }
+      return subtitle !== undefined
+        ? { type: 'header', title, subtitle }
+        : { type: 'header', title }
     }
     case 'text': {
       assertClosedKeys(block, ['type', 'body', 'tone'])

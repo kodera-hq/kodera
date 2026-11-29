@@ -116,7 +116,8 @@ export function tokenizeSearchText(
   const out: string[] = []
   for (const part of parts) {
     if (part.length < MIN_SEARCH_TOKEN_LENGTH) continue
-    const token = part.length > MAX_SEARCH_TOKEN_LENGTH ? part.slice(0, MAX_SEARCH_TOKEN_LENGTH) : part
+    const token =
+      part.length > MAX_SEARCH_TOKEN_LENGTH ? part.slice(0, MAX_SEARCH_TOKEN_LENGTH) : part
     if (seen.has(token)) continue
     seen.add(token)
     out.push(token)
@@ -140,7 +141,11 @@ function computeTimelineDigest(
   const first = messages[0]
   const last = messages[messages.length - 1]
   let redactedCount = 0
-  for (let i = Math.max(0, messages.length - MAX_INDEXED_MESSAGES_PER_SHARD); i < messages.length; i += 1) {
+  for (
+    let i = Math.max(0, messages.length - MAX_INDEXED_MESSAGES_PER_SHARD);
+    i < messages.length;
+    i += 1
+  ) {
     if (messages[i]?.redacted) redactedCount += 1
   }
   return `${boundaryTag}:${epoch}:${messages.length}:${first?.eventId ?? ''}:${first?.body?.length ?? 0}:${last?.eventId ?? ''}:${last?.body?.length ?? 0}:${redactedCount}`
@@ -275,7 +280,11 @@ export class LocalEncryptedSearchEngine {
 
   #extractBoundedDocs(messages: readonly MessageView[]): RamIndexedDoc[] {
     const kept: RamIndexedDoc[] = []
-    for (let i = messages.length - 1; i >= 0 && kept.length < MAX_INDEXED_MESSAGES_PER_SHARD; i -= 1) {
+    for (
+      let i = messages.length - 1;
+      i >= 0 && kept.length < MAX_INDEXED_MESSAGES_PER_SHARD;
+      i -= 1
+    ) {
       const msg = messages[i]
       if (
         msg === undefined ||
@@ -407,7 +416,9 @@ export class LocalEncryptedSearchEngine {
     let keptDocs = docs
     const vault = input.vault ?? null
 
-    const buildStateAndPersist = async (subset: RamIndexedDoc[]): Promise<{
+    const buildStateAndPersist = async (
+      subset: RamIndexedDoc[]
+    ): Promise<{
       docsByEventId: Map<string, RamIndexedDoc>
       tokenPostings: Map<string, Set<string>>
       blindPostings: Map<string, Set<string>>
@@ -470,7 +481,8 @@ export class LocalEncryptedSearchEngine {
     let built = await buildStateAndPersist(keptDocs)
     while (
       built.shardPayload !== null &&
-      new TextEncoder().encode(JSON.stringify(built.shardPayload)).byteLength > MAX_SEARCH_SHARD_BYTES &&
+      new TextEncoder().encode(JSON.stringify(built.shardPayload)).byteLength >
+        MAX_SEARCH_SHARD_BYTES &&
       keptDocs.length > 1
     ) {
       keptDocs = keptDocs.slice(0, Math.max(1, Math.floor(keptDocs.length * 0.75)))
@@ -553,9 +565,7 @@ export class LocalEncryptedSearchEngine {
       return false
     }
 
-    if (
-      !isValidShardPayload(loaded.payload, input.roomId, resolved.boundaryTag, resolved.epoch)
-    ) {
+    if (!isValidShardPayload(loaded.payload, input.roomId, resolved.boundaryTag, resolved.epoch)) {
       await input.vault.deleteSearchIndexShard(input.roomId).catch(() => undefined)
       return false
     }

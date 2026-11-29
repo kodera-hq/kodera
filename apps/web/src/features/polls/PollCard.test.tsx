@@ -75,7 +75,9 @@ describe('Localized PollCard, /poll composer integration, and live call poll ove
   })
 
   it('parses both quoted /poll commands and multiline /poll drafts', () => {
-    expect(parsePollCommand('/poll "Architecture ?" "Monorepo" "Polyrepo" --multiple', 'fr')).toEqual({
+    expect(
+      parsePollCommand('/poll "Architecture ?" "Monorepo" "Polyrepo" --multiple', 'fr')
+    ).toEqual({
       ok: true,
       question: 'Architecture ?',
       options: ['Monorepo', 'Polyrepo'],

@@ -81,10 +81,7 @@ export interface InvoiceDetailScreenProps {
   initialVatStatus?: BillingVatStatus | null | undefined
 }
 
-function InvoiceDetailContent({
-  initialCreditNote,
-  initialVatStatus,
-}: InvoiceDetailScreenProps) {
+function InvoiceDetailContent({ initialCreditNote, initialVatStatus }: InvoiceDetailScreenProps) {
   const { t, i18n } = useTranslation()
   const locale = useLocale()
   const copy = billingCopy(i18n.resolvedLanguage)
@@ -141,8 +138,7 @@ function InvoiceDetailContent({
     }
   }, [currentRegime, initialVatStatus, membership.organisation.id])
 
-  const vatStatus =
-    initialVatStatus !== undefined ? initialVatStatus : fetchedVatStatus
+  const vatStatus = initialVatStatus !== undefined ? initialVatStatus : fetchedVatStatus
 
   async function handlePayOnline() {
     const isCurrent = beginAction()
@@ -509,9 +505,7 @@ function InvoiceDetailContent({
                   ? [
                       {
                         term: copy.facturxFilenameLabel,
-                        description: (
-                          <span className="font-mono text-xs">{invoiceFilename}</span>
-                        ),
+                        description: <span className="font-mono text-xs">{invoiceFilename}</span>,
                       },
                     ]
                   : []),

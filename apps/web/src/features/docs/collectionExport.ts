@@ -168,9 +168,7 @@ export function exportCollectionToJson(input: CollectionExportInput): string {
       id: prop.id,
       name: prop.name,
       kind: prop.kind,
-      ...(prop.options
-        ? { options: prop.options.map((o) => ({ id: o.id, label: o.label })) }
-        : {}),
+      ...(prop.options ? { options: prop.options.map((o) => ({ id: o.id, label: o.label })) } : {}),
     })),
     rows: input.rows.map((row) => {
       const propValues: Record<string, string | number | boolean | readonly string[] | null> = {}

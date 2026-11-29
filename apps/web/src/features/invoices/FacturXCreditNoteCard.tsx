@@ -12,11 +12,7 @@ import { InlineAlert } from '../../ui/InlineAlert/InlineAlert'
 import { StatusPill } from '../../ui/StatusPill/StatusPill'
 import { useToast } from '../../ui/Toast/Toast'
 import { billingCopy, resolveBillingLocale } from '../billing/billingMessages'
-import {
-  fetchCreditNote,
-  fetchCreditNoteDownloadLink,
-  type CreditNote,
-} from './facturxApi'
+import { fetchCreditNote, fetchCreditNoteDownloadLink, type CreditNote } from './facturxApi'
 
 export interface FacturXCreditNoteCardProps {
   creditNoteId: string
@@ -64,8 +60,7 @@ export function FacturXCreditNoteCard({
     }
   }, [creditNoteId, initialCreditNote, invoiceId, organisationId])
 
-  const creditNote =
-    initialCreditNote !== undefined ? initialCreditNote : fetchedCreditNote
+  const creditNote = initialCreditNote !== undefined ? initialCreditNote : fetchedCreditNote
 
   async function handleDownload(format: 'pdf' | 'xml') {
     if (!creditNote || downloadingFormat !== null) return
@@ -95,8 +90,7 @@ export function FacturXCreditNoteCard({
 
   const digest = creditNote.artifacts?.pdf?.sha256 ?? creditNote.snapshot_sha256
   const filename = creditNote.artifacts?.pdf?.filename
-  const xmlAvailable =
-    creditNote.xml_available === true || creditNote.artifacts?.xml !== undefined
+  const xmlAvailable = creditNote.xml_available === true || creditNote.artifacts?.xml !== undefined
   const vatRateBp = creditNote.lines[0]?.vat_rate_bp ?? 0
 
   return (
@@ -143,9 +137,7 @@ export function FacturXCreditNoteCard({
               ? [
                   {
                     term: copy.facturxSha256Label,
-                    description: (
-                      <span className="font-mono text-xs break-all">{digest}</span>
-                    ),
+                    description: <span className="font-mono text-xs break-all">{digest}</span>,
                   },
                 ]
               : []),

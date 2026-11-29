@@ -40,10 +40,7 @@ import {
   WORKSPACE_CALENDAR_DEMO_ROUTES,
   workspaceCalendarDemoHandlers,
 } from '../demo/workspaceCalendar'
-import {
-  HORIZON4_DEMO_ROUTES,
-  horizon4DemoHandlers,
-} from '../demo/horizon4AndSelfServe'
+import { HORIZON4_DEMO_ROUTES, horizon4DemoHandlers } from '../demo/horizon4AndSelfServe'
 // The walkable demo (docs/dev/DEMO.md): one scenario overlay that answers
 // EVERY route the built areas call, from the one seed in `src/mocks/demo/seed.ts`.
 //

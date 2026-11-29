@@ -270,273 +270,279 @@ export function ExtensionsCatalogPanel({
           ) : (
             <>
               <div className="flex flex-col gap-1">
-            <label htmlFor={searchInputId} className="text-xs font-medium text-c-ink-2">
-              {copy.searchLabel}
-            </label>
-            <input
-              id={searchInputId}
-              type="search"
-              value={term}
-              onChange={(event) => setTerm(event.target.value)}
-              className="h-10 rounded-md border border-c-border-input bg-c-surface px-3 text-sm text-c-ink placeholder:text-c-placeholder focus-visible:border-c-accent-ink focus-visible:ring focus-visible:outline-hidden"
-            />
-          </div>
-
-          <div
-            role="group"
-            aria-label={copy.filterGroupLabel}
-            className="flex flex-wrap items-center gap-2"
-          >
-            {EXTENSION_CATEGORY_FILTERS.map((filter) => {
-              const isActive = selectedCategory === filter.id
-              return (
-                <button
-                  key={filter.id}
-                  type="button"
-                  aria-pressed={isActive}
-                  data-testid={`extension-category-${filter.id}`}
-                  onClick={() => handleSelectCategory(filter.id)}
-                  className={
-                    isActive
-                      ? 'rounded-full border border-c-accent-ink bg-c-accent-soft px-3 py-1 text-xs font-semibold text-c-accent-ink focus-visible:ring focus-visible:outline-hidden'
-                      : 'rounded-full border border-c-border-soft bg-c-surface px-3 py-1 text-xs font-medium text-c-ink-2 hover:bg-c-muted focus-visible:ring focus-visible:outline-hidden'
-                  }
-                >
-                  {isEn ? filter.labelEn : filter.label}
-                </button>
-              )
-            })}
-          </div>
-
-          <ul
-            aria-label={t('console.onboarding.extensions.list-label')}
-            className="grid grid-cols-1 gap-3 md:grid-cols-2"
-          >
-            {filteredExtensions.map((ext) => {
-              const isSelected = ext.id === selectedExtension?.id
-              const displayName = isEn ? ext.nameEn : ext.name
-              const displayDescription =
-                ext.slug === 'frameio-review-bridge'
-                  ? t('console.onboarding.studio.frameio')
-                  : isEn
-                    ? ext.descriptionEn
-                    : ext.description
-              return (
-                <li key={ext.id}>
-                  <button
-                    type="button"
-                    aria-pressed={isSelected}
-                    aria-label={`${displayName} — ${copy.connect}`}
-                    onClick={() => handleSelect(ext)}
-                    className={
-                      isSelected
-                        ? 'flex w-full flex-col items-start gap-2 rounded-md border border-c-accent-ink bg-c-accent-soft p-3 text-left focus-visible:ring focus-visible:outline-hidden'
-                        : 'flex w-full flex-col items-start gap-2 rounded-md border border-c-border-soft bg-c-surface p-3 text-left hover:bg-c-muted focus-visible:ring focus-visible:outline-hidden'
-                    }
-                  >
-                    <span className="flex w-full flex-wrap items-center justify-between gap-2">
-                      <BrandIcon name={EXTENSION_BRANDS[ext.id]} decorative />
-                      <span
-                        className={
-                          isSelected
-                            ? 'text-sm font-semibold text-c-accent-ink'
-                            : 'text-sm font-semibold text-c-ink'
-                        }
-                      >
-                        {displayName}
-                      </span>
-                      <span className="rounded-sm bg-c-muted px-2 py-1 font-mono text-xs font-semibold text-c-ink">
-                        {ext.slashCommand}
-                      </span>
-                    </span>
-
-                    {/* What it does, before what it is made of: the manifest id and the scopes it
-                        asks for are in « Détails techniques & sécurité » below. */}
-                    <p className="text-sm font-regular text-c-ink-2">{displayDescription}</p>
-
-                    <span className="flex w-full flex-wrap items-center justify-between gap-2">
-                      <span
-                        className={
-                          isSelected
-                            ? 'text-xs font-semibold text-c-accent-ink'
-                            : 'text-xs font-semibold text-c-ink-2'
-                        }
-                      >
-                        {isSelected ? copy.connected : copy.connect}
-                      </span>
-                    </span>
-                  </button>
-                </li>
-              )
-            })}
-          </ul>
-          {filteredExtensions.length === 0 ? (
-            <p role="status" className="text-sm text-c-ink-3">
-              {copy.searchEmpty}
-            </p>
-          ) : null}
-
-          {/* The setup of the connector the member chose, and nothing before they choose one. */}
-          {selectedExtension === undefined ? (
-            <p className="rounded-md border border-c-border-soft bg-c-sunken p-4 text-sm text-c-ink-2">
-              {copy.nothingChosen}
-            </p>
-          ) : (
-            <div
-              role="region"
-              aria-label={copy.inspectorRegionLabel}
-              className="flex flex-col gap-3 rounded-md border border-c-border bg-c-sunken p-4"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <BrandIcon name={EXTENSION_BRANDS[selectedExtension.id]} decorative />
-                <div className="flex flex-col gap-1">
-                  <span className="text-md font-semibold text-c-ink">
-                    {copy.setupHeading} {isEn ? selectedExtension.nameEn : selectedExtension.name}
-                  </span>
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <StatusPill state="info">{selectedExtension.slashCommand}</StatusPill>
-                </div>
-              </div>
-
-              <div className="flex flex-col gap-2">
-                <label htmlFor={channelInputId} className="text-sm font-medium text-c-ink">
-                  {copy.targetChannel}
+                <label htmlFor={searchInputId} className="text-xs font-medium text-c-ink-2">
+                  {copy.searchLabel}
                 </label>
-                <select
-                  id={channelInputId}
-                  value={channels.some((channel) => channel.id === channelId) ? channelId : ''}
-                  onChange={(event) => setChannelId(event.target.value)}
-                  disabled={channels.length === 0}
-                  className="min-h-10 rounded-md border border-c-border-input bg-c-surface px-3 text-sm text-c-ink focus-visible:ring focus-visible:outline-hidden"
-                >
-                  <option value="">{copy.chooseChannel}</option>
-                  {channels.map((channel) => (
-                    <option key={channel.id} value={channel.id}>
-                      #{channel.label}
-                    </option>
-                  ))}
-                </select>
-                <p className="text-xs text-c-ink-3">
-                  {channels.length === 0 ? copy.noChannels : copy.channelHint}
-                </p>
+                <input
+                  id={searchInputId}
+                  type="search"
+                  value={term}
+                  onChange={(event) => setTerm(event.target.value)}
+                  className="h-10 rounded-md border border-c-border-input bg-c-surface px-3 text-sm text-c-ink placeholder:text-c-placeholder focus-visible:border-c-accent-ink focus-visible:ring focus-visible:outline-hidden"
+                />
               </div>
 
-              <details className="border-t border-c-border-soft pt-3">
-                <summary className="cursor-pointer rounded-sm text-sm font-medium text-c-ink-2 focus-visible:ring focus-visible:outline-hidden">
-                  {copy.technical}
-                </summary>
-                <div className="flex flex-col gap-3 pt-3">
-                  {/* The three steps, in the order the member carries them out. */}
-                  <ol className="flex flex-col gap-1 text-sm text-c-ink-2">
-                    <li>{copy.setupStep1}</li>
-                    <li>{copy.setupStep2}</li>
-                    <li>{copy.setupStep3}</li>
-                  </ol>
+              <div
+                role="group"
+                aria-label={copy.filterGroupLabel}
+                className="flex flex-wrap items-center gap-2"
+              >
+                {EXTENSION_CATEGORY_FILTERS.map((filter) => {
+                  const isActive = selectedCategory === filter.id
+                  return (
+                    <button
+                      key={filter.id}
+                      type="button"
+                      aria-pressed={isActive}
+                      data-testid={`extension-category-${filter.id}`}
+                      onClick={() => handleSelectCategory(filter.id)}
+                      className={
+                        isActive
+                          ? 'rounded-full border border-c-accent-ink bg-c-accent-soft px-3 py-1 text-xs font-semibold text-c-accent-ink focus-visible:ring focus-visible:outline-hidden'
+                          : 'rounded-full border border-c-border-soft bg-c-surface px-3 py-1 text-xs font-medium text-c-ink-2 hover:bg-c-muted focus-visible:ring focus-visible:outline-hidden'
+                      }
+                    >
+                      {isEn ? filter.labelEn : filter.label}
+                    </button>
+                  )
+                })}
+              </div>
 
-                  <div className="flex flex-col gap-2 border-t border-c-border-soft pt-3">
-                    <div className="flex flex-col gap-1">
-                      <label htmlFor={webhookInputId} className="text-xs font-medium text-c-ink-2">
-                        {copy.webhookLabel}
-                      </label>
-                      <div className="flex flex-wrap items-center gap-2">
-                        <input
-                          id={webhookInputId}
-                          type="url"
-                          value={webhookUrlInput}
-                          onChange={(event) => {
-                            setWebhookUrlInput(event.target.value)
-                            setValidationResult(null)
-                          }}
-                          placeholder={selectedExtension.defaultWebhookExample}
-                          className="h-8 flex-1 rounded-md border border-c-border-input bg-c-surface px-3 font-mono text-sm text-c-ink placeholder:text-c-placeholder focus-visible:border-c-accent-ink focus-visible:ring focus-visible:outline-hidden"
-                        />
-                        <Button size="sm" variant="primary" onClick={handleValidateWebhook}>
-                          {copy.verifyWebhookButton}
-                        </Button>
-                      </div>
-                    </div>
-
-                    {validationResult !== null && !validationResult.ok ? (
-                      <div
-                        role="alert"
-                        data-testid="extension-webhook-error"
-                        className="flex flex-col gap-1 rounded-md border border-c-bad bg-c-bad-soft px-3 py-2 text-xs font-medium text-c-bad-ink"
+              <ul
+                aria-label={t('console.onboarding.extensions.list-label')}
+                className="grid grid-cols-1 gap-3 md:grid-cols-2"
+              >
+                {filteredExtensions.map((ext) => {
+                  const isSelected = ext.id === selectedExtension?.id
+                  const displayName = isEn ? ext.nameEn : ext.name
+                  const displayDescription =
+                    ext.slug === 'frameio-review-bridge'
+                      ? t('console.onboarding.studio.frameio')
+                      : isEn
+                        ? ext.descriptionEn
+                        : ext.description
+                  return (
+                    <li key={ext.id}>
+                      <button
+                        type="button"
+                        aria-pressed={isSelected}
+                        aria-label={`${displayName} — ${copy.connect}`}
+                        onClick={() => handleSelect(ext)}
+                        className={
+                          isSelected
+                            ? 'flex w-full flex-col items-start gap-2 rounded-md border border-c-accent-ink bg-c-accent-soft p-3 text-left focus-visible:ring focus-visible:outline-hidden'
+                            : 'flex w-full flex-col items-start gap-2 rounded-md border border-c-border-soft bg-c-surface p-3 text-left hover:bg-c-muted focus-visible:ring focus-visible:outline-hidden'
+                        }
                       >
-                        <span>
-                          {copy.rejectedUrl} ({validationResult.code}) :{' '}
-                          {copy.errors[validationResult.code]}
-                        </span>
-                      </div>
-                    ) : null}
-
-                    {validationResult !== null && validationResult.ok ? (
-                      <div
-                        role="status"
-                        aria-live="polite"
-                        data-testid="extension-webhook-valid"
-                        className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-c-ok-border bg-c-ok-soft px-3 py-2 text-xs font-medium text-c-ok-ink"
-                      >
-                        <span>{copy.allowedEndpoint}</span>
-                        <span className="font-mono text-c-ok-ink">
-                          {validationResult.normalizedUrl}
-                        </span>
-                      </div>
-                    ) : null}
-                  </div>
-                  <div className="flex flex-col gap-3 pt-3">
-                    {selectedExtension.verifiedManifest ? (
-                      <StatusPill state="success">
-                        <span data-testid={`extension-verified-${selectedExtension.slug}`}>
-                          {copy.verifiedBadge}
-                        </span>
-                      </StatusPill>
-                    ) : null}
-                    <p className="text-sm font-regular text-c-ink-2">
-                      {copy.schemaLabel}{' '}
-                      <span className="font-mono font-medium text-c-ink">
-                        {EXTENSION_SCHEMA_VERSION}
-                      </span>{' '}
-                      {copy.schemaSuffix}
-                    </p>
-                    <span className="font-mono text-xs text-c-ink-3">
-                      {selectedExtension.id} • v{selectedExtension.version}
-                    </span>
-                    <div className="flex flex-col gap-1">
-                      <span className="text-xs font-semibold text-c-ink-2">
-                        {copy.registeredCommands}
-                      </span>
-                      {selectedExtension.commands.map((cmd) => (
-                        <div
-                          key={cmd.name}
-                          className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-c-border-soft bg-c-surface px-3 py-2 text-xs"
-                        >
-                          <span className="font-mono font-semibold text-c-ink">{cmd.usage}</span>
-                          <span className="text-c-ink-2">
-                            {isEn ? cmd.descriptionEn : cmd.description}
+                        <span className="flex w-full flex-wrap items-center justify-between gap-2">
+                          <BrandIcon name={EXTENSION_BRANDS[ext.id]} decorative />
+                          <span
+                            className={
+                              isSelected
+                                ? 'text-sm font-semibold text-c-accent-ink'
+                                : 'text-sm font-semibold text-c-ink'
+                            }
+                          >
+                            {displayName}
                           </span>
-                        </div>
-                      ))}
-                    </div>
-                    <div className="flex flex-wrap items-center gap-1">
-                      {selectedExtension.scopes.map((scope) => (
-                        <span
-                          key={`${selectedExtension.id}-${scope}`}
-                          className="rounded-sm border border-c-border-soft bg-c-surface px-2 py-1 font-mono text-xs text-c-ink-2"
-                        >
-                          {scope}
+                          <span className="rounded-sm bg-c-muted px-2 py-1 font-mono text-xs font-semibold text-c-ink">
+                            {ext.slashCommand}
+                          </span>
                         </span>
-                      ))}
+
+                        {/* What it does, before what it is made of: the manifest id and the scopes it
+                        asks for are in « Détails techniques & sécurité » below. */}
+                        <p className="text-sm font-regular text-c-ink-2">{displayDescription}</p>
+
+                        <span className="flex w-full flex-wrap items-center justify-between gap-2">
+                          <span
+                            className={
+                              isSelected
+                                ? 'text-xs font-semibold text-c-accent-ink'
+                                : 'text-xs font-semibold text-c-ink-2'
+                            }
+                          >
+                            {isSelected ? copy.connected : copy.connect}
+                          </span>
+                        </span>
+                      </button>
+                    </li>
+                  )
+                })}
+              </ul>
+              {filteredExtensions.length === 0 ? (
+                <p role="status" className="text-sm text-c-ink-3">
+                  {copy.searchEmpty}
+                </p>
+              ) : null}
+
+              {/* The setup of the connector the member chose, and nothing before they choose one. */}
+              {selectedExtension === undefined ? (
+                <p className="rounded-md border border-c-border-soft bg-c-sunken p-4 text-sm text-c-ink-2">
+                  {copy.nothingChosen}
+                </p>
+              ) : (
+                <div
+                  role="region"
+                  aria-label={copy.inspectorRegionLabel}
+                  className="flex flex-col gap-3 rounded-md border border-c-border bg-c-sunken p-4"
+                >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <BrandIcon name={EXTENSION_BRANDS[selectedExtension.id]} decorative />
+                    <div className="flex flex-col gap-1">
+                      <span className="text-md font-semibold text-c-ink">
+                        {copy.setupHeading}{' '}
+                        {isEn ? selectedExtension.nameEn : selectedExtension.name}
+                      </span>
                     </div>
-                    <WebhookSignatureTester
-                      key={selectedExtension.id}
-                      extensionId={selectedExtension.id}
-                    />
+                    <div className="flex flex-wrap items-center gap-2">
+                      <StatusPill state="info">{selectedExtension.slashCommand}</StatusPill>
+                    </div>
                   </div>
+
+                  <div className="flex flex-col gap-2">
+                    <label htmlFor={channelInputId} className="text-sm font-medium text-c-ink">
+                      {copy.targetChannel}
+                    </label>
+                    <select
+                      id={channelInputId}
+                      value={channels.some((channel) => channel.id === channelId) ? channelId : ''}
+                      onChange={(event) => setChannelId(event.target.value)}
+                      disabled={channels.length === 0}
+                      className="min-h-10 rounded-md border border-c-border-input bg-c-surface px-3 text-sm text-c-ink focus-visible:ring focus-visible:outline-hidden"
+                    >
+                      <option value="">{copy.chooseChannel}</option>
+                      {channels.map((channel) => (
+                        <option key={channel.id} value={channel.id}>
+                          #{channel.label}
+                        </option>
+                      ))}
+                    </select>
+                    <p className="text-xs text-c-ink-3">
+                      {channels.length === 0 ? copy.noChannels : copy.channelHint}
+                    </p>
+                  </div>
+
+                  <details className="border-t border-c-border-soft pt-3">
+                    <summary className="cursor-pointer rounded-sm text-sm font-medium text-c-ink-2 focus-visible:ring focus-visible:outline-hidden">
+                      {copy.technical}
+                    </summary>
+                    <div className="flex flex-col gap-3 pt-3">
+                      {/* The three steps, in the order the member carries them out. */}
+                      <ol className="flex flex-col gap-1 text-sm text-c-ink-2">
+                        <li>{copy.setupStep1}</li>
+                        <li>{copy.setupStep2}</li>
+                        <li>{copy.setupStep3}</li>
+                      </ol>
+
+                      <div className="flex flex-col gap-2 border-t border-c-border-soft pt-3">
+                        <div className="flex flex-col gap-1">
+                          <label
+                            htmlFor={webhookInputId}
+                            className="text-xs font-medium text-c-ink-2"
+                          >
+                            {copy.webhookLabel}
+                          </label>
+                          <div className="flex flex-wrap items-center gap-2">
+                            <input
+                              id={webhookInputId}
+                              type="url"
+                              value={webhookUrlInput}
+                              onChange={(event) => {
+                                setWebhookUrlInput(event.target.value)
+                                setValidationResult(null)
+                              }}
+                              placeholder={selectedExtension.defaultWebhookExample}
+                              className="h-8 flex-1 rounded-md border border-c-border-input bg-c-surface px-3 font-mono text-sm text-c-ink placeholder:text-c-placeholder focus-visible:border-c-accent-ink focus-visible:ring focus-visible:outline-hidden"
+                            />
+                            <Button size="sm" variant="primary" onClick={handleValidateWebhook}>
+                              {copy.verifyWebhookButton}
+                            </Button>
+                          </div>
+                        </div>
+
+                        {validationResult !== null && !validationResult.ok ? (
+                          <div
+                            role="alert"
+                            data-testid="extension-webhook-error"
+                            className="flex flex-col gap-1 rounded-md border border-c-bad bg-c-bad-soft px-3 py-2 text-xs font-medium text-c-bad-ink"
+                          >
+                            <span>
+                              {copy.rejectedUrl} ({validationResult.code}) :{' '}
+                              {copy.errors[validationResult.code]}
+                            </span>
+                          </div>
+                        ) : null}
+
+                        {validationResult !== null && validationResult.ok ? (
+                          <div
+                            role="status"
+                            aria-live="polite"
+                            data-testid="extension-webhook-valid"
+                            className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-c-ok-border bg-c-ok-soft px-3 py-2 text-xs font-medium text-c-ok-ink"
+                          >
+                            <span>{copy.allowedEndpoint}</span>
+                            <span className="font-mono text-c-ok-ink">
+                              {validationResult.normalizedUrl}
+                            </span>
+                          </div>
+                        ) : null}
+                      </div>
+                      <div className="flex flex-col gap-3 pt-3">
+                        {selectedExtension.verifiedManifest ? (
+                          <StatusPill state="success">
+                            <span data-testid={`extension-verified-${selectedExtension.slug}`}>
+                              {copy.verifiedBadge}
+                            </span>
+                          </StatusPill>
+                        ) : null}
+                        <p className="text-sm font-regular text-c-ink-2">
+                          {copy.schemaLabel}{' '}
+                          <span className="font-mono font-medium text-c-ink">
+                            {EXTENSION_SCHEMA_VERSION}
+                          </span>{' '}
+                          {copy.schemaSuffix}
+                        </p>
+                        <span className="font-mono text-xs text-c-ink-3">
+                          {selectedExtension.id} • v{selectedExtension.version}
+                        </span>
+                        <div className="flex flex-col gap-1">
+                          <span className="text-xs font-semibold text-c-ink-2">
+                            {copy.registeredCommands}
+                          </span>
+                          {selectedExtension.commands.map((cmd) => (
+                            <div
+                              key={cmd.name}
+                              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-c-border-soft bg-c-surface px-3 py-2 text-xs"
+                            >
+                              <span className="font-mono font-semibold text-c-ink">
+                                {cmd.usage}
+                              </span>
+                              <span className="text-c-ink-2">
+                                {isEn ? cmd.descriptionEn : cmd.description}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1">
+                          {selectedExtension.scopes.map((scope) => (
+                            <span
+                              key={`${selectedExtension.id}-${scope}`}
+                              className="rounded-sm border border-c-border-soft bg-c-surface px-2 py-1 font-mono text-xs text-c-ink-2"
+                            >
+                              {scope}
+                            </span>
+                          ))}
+                        </div>
+                        <WebhookSignatureTester
+                          key={selectedExtension.id}
+                          extensionId={selectedExtension.id}
+                        />
+                      </div>
+                    </div>
+                  </details>
                 </div>
-              </details>
-            </div>
-          )}
+              )}
             </>
           )}
 
@@ -555,9 +561,7 @@ export function ExtensionsCatalogPanel({
             </div>
             {migratorOpen ? (
               <Suspense
-                fallback={
-                  <p className="text-xs text-c-ink-3">{migratorCopy.loadingPanel}</p>
-                }
+                fallback={<p className="text-xs text-c-ink-3">{migratorCopy.loadingPanel}</p>}
               >
                 <LazyWorkspaceMigratorPanel
                   organisationId={organisationId}

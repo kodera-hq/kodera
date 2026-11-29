@@ -68,9 +68,7 @@ describe('requestRoomToken', () => {
   })
 
   it('reads a listen-only grant and parses boolean e2ee_required while rejecting non-boolean e2ee_required', async () => {
-    const { fetchImpl } = serving(
-      answer(200, { ...GRANT, listen_only: true, e2ee_required: true })
-    )
+    const { fetchImpl } = serving(answer(200, { ...GRANT, listen_only: true, e2ee_required: true }))
     await expect(requestRoomToken(HS, 't', ROOM, SERVER, fetchImpl)).resolves.toMatchObject({
       listenOnly: true,
       e2eeRequired: true,

@@ -82,9 +82,7 @@ describe('mutation dispatch policy', () => {
     )
     vi.stubGlobal('fetch', native)
     const { coreApi, NetworkError, setTokenProvider } = await import('./client')
-    const { uploadAttachment } = await import(
-      '../features/messaging/attachments/uploadAttachment'
-    )
+    const { uploadAttachment } = await import('../features/messaging/attachments/uploadAttachment')
     let token = 'expired-token'
     setTokenProvider(() => token)
 

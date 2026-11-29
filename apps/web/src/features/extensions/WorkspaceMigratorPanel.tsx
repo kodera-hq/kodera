@@ -57,9 +57,9 @@ export function WorkspaceMigratorPanel({
   const [attachmentId, setAttachmentId] = useState<string>('')
   const [externalChannelKey, setExternalChannelKey] = useState<string>('general')
   const [mappedChannelId, setMappedChannelId] = useState<string>('')
-  const [archiveError, setArchiveError] = useState<ArchiveValidationErrorCode | 'ATTACHMENT' | 'API' | null>(
-    null
-  )
+  const [archiveError, setArchiveError] = useState<
+    ArchiveValidationErrorCode | 'ATTACHMENT' | 'API' | null
+  >(null)
   const [dryRunReport, setDryRunReport] = useState<WorkspaceImportDryRunReport | null>(null)
   const [executionReport, setExecutionReport] = useState<WorkspaceImportResponse | null>(null)
   const [importBusy, setImportBusy] = useState<boolean>(false)
@@ -379,7 +379,7 @@ export function WorkspaceMigratorPanel({
                 className="rounded-md border border-c-border-input bg-c-surface px-3 py-2 text-sm text-c-ink focus-visible:ring focus-visible:outline-hidden"
               />
               {selectedFileName ? (
-                <span className="break-all font-mono text-xs text-c-ink-3">{selectedFileName}</span>
+                <span className="font-mono text-xs break-all text-c-ink-3">{selectedFileName}</span>
               ) : null}
             </div>
           ) : (
@@ -487,7 +487,7 @@ export function WorkspaceMigratorPanel({
                 <span className="text-sm font-semibold text-c-ink">{copy.dryRunTitle}</span>
                 <StatusPill state="info">{dryRunReport.source}</StatusPill>
               </div>
-              <p className="break-all font-mono text-xs text-c-ink-3">
+              <p className="font-mono text-xs break-all text-c-ink-3">
                 {copy.shaLabel} {dryRunReport.archive_sha256}
               </p>
 
@@ -545,13 +545,11 @@ export function WorkspaceMigratorPanel({
                       >
                         <span className="font-medium text-c-ink">
                           {mapping.display_name}{' '}
-                          <span className="break-all font-mono text-c-ink-3">
+                          <span className="font-mono break-all text-c-ink-3">
                             ({mapping.external_id})
                           </span>
                         </span>
-                        <StatusPill
-                          state={mapping.matched_membership_id ? 'success' : 'neutral'}
-                        >
+                        <StatusPill state={mapping.matched_membership_id ? 'success' : 'neutral'}>
                           {mapping.matched_membership_id
                             ? copy.memberMatched
                             : copy.memberUnmatched}
@@ -778,10 +776,10 @@ export function WorkspaceMigratorPanel({
                     className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-c-border-soft bg-c-surface px-3 py-2 text-xs"
                   >
                     <div className="flex min-w-0 flex-col gap-1">
-                      <span className="break-all font-mono font-semibold text-c-ink">
+                      <span className="font-mono font-semibold break-all text-c-ink">
                         {bridge.source} • {bridge.externalWorkspaceId}/{bridge.externalChannelId}
                       </span>
-                      <span className="break-all font-mono text-c-ink-3">
+                      <span className="font-mono break-all text-c-ink-3">
                         {bridge.outboundEndpoint}
                       </span>
                     </div>

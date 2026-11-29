@@ -131,7 +131,7 @@ export function MessageTranslationBlock({
     <div
       data-testid="message-translation-block"
       aria-live="polite"
-      className="mt-2 flex max-w-[600px] flex-col gap-2 rounded-md border border-c-border-soft border-l-2 border-l-c-accent-ink bg-c-sunken px-3 py-2 text-xs text-c-ink-2"
+      className="mt-2 flex max-w-[600px] flex-col gap-2 rounded-md border border-l-2 border-c-border-soft border-l-c-accent-ink bg-c-sunken px-3 py-2 text-xs text-c-ink-2"
     >
       <div className="flex flex-wrap items-center justify-between gap-2">
         <button
@@ -189,7 +189,7 @@ export function MessageTranslationBlock({
         <p
           data-testid="message-translation-text"
           lang={targetLanguage}
-          className="whitespace-pre-wrap break-words text-sm text-c-ink"
+          className="text-sm break-words whitespace-pre-wrap text-c-ink"
         >
           {currentOutcome.translatedText}
         </p>

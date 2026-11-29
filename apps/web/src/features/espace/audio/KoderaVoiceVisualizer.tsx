@@ -47,9 +47,8 @@ function readPaletteTokens(canvas: HTMLCanvasElement, surface: 'inverse' | 'ligh
     style.getPropertyValue(surface === 'inverse' ? '--c-on-inverse' : '--c-accent-ink').trim() ||
     accent
   const hairline =
-    style
-      .getPropertyValue(surface === 'inverse' ? '--c-on-inverse-dim' : '--c-border')
-      .trim() || accent
+    style.getPropertyValue(surface === 'inverse' ? '--c-on-inverse-dim' : '--c-border').trim() ||
+    accent
   return { accent, peak, hairline }
 }
 
@@ -106,9 +105,7 @@ export function KoderaVoiceVisualizer({
   // Pre-allocated buffers reused across all animation frames with zero per-frame allocations.
   const barsRef = useRef<Float32Array>(new Float32Array(VISUALIZER_BAR_COUNT))
   const workletBinsRef = useRef<Float32Array>(new Float32Array(VISUALIZER_BAR_COUNT))
-  const timeDomainRef = useRef<Uint8Array<ArrayBuffer>>(
-    new Uint8Array(new ArrayBuffer(256))
-  )
+  const timeDomainRef = useRef<Uint8Array<ArrayBuffer>>(new Uint8Array(new ArrayBuffer(256)))
 
   useEffect(() => {
     const canvas = canvasRef.current

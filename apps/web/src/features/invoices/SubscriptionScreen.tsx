@@ -15,11 +15,7 @@ import { InlineAlert } from '../../ui/InlineAlert/InlineAlert'
 import { Skeleton } from '../../ui/Skeleton/Skeleton'
 import { orgRoute } from '../../app/org-route'
 import { WorkspacePackSummaryCard } from '../billing/WorkspacePackSummaryCard'
-import {
-  fetchSubscriptionCatalogueContext,
-  type CapacityTier,
-  type Pack,
-} from './facturxApi'
+import { fetchSubscriptionCatalogueContext, type CapacityTier, type Pack } from './facturxApi'
 import { InvoicesAreaGuard } from './InvoicesAreaGuard'
 import { useActiveSubscriptionQuery } from './queries'
 import { invoicesSubscriptionRoute } from './routes'
@@ -32,10 +28,7 @@ export interface SubscriptionScreenProps {
   initialCapacityTier?: CapacityTier | null | undefined
 }
 
-function SubscriptionContent({
-  initialPack,
-  initialCapacityTier,
-}: SubscriptionScreenProps) {
+function SubscriptionContent({ initialPack, initialCapacityTier }: SubscriptionScreenProps) {
   const { t } = useTranslation()
   const locale = useLocale()
   const { org } = invoicesSubscriptionRoute.useParams()
@@ -72,8 +65,7 @@ function SubscriptionContent({
   }, [capacityTierCode, initialCapacityTier, initialPack, packCode])
 
   const pack = initialPack !== undefined ? initialPack : fetchedPack
-  const capacityTier =
-    initialCapacityTier !== undefined ? initialCapacityTier : fetchedCapacityTier
+  const capacityTier = initialCapacityTier !== undefined ? initialCapacityTier : fetchedCapacityTier
 
   return (
     <div className="flex flex-1 flex-col gap-6">

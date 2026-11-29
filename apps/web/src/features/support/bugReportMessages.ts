@@ -53,7 +53,8 @@ const messages = {
       other: 'Other',
     } satisfies Record<BugComponent, string>,
     errorGeneric: 'The diagnostic report could not be sent. Please try again.',
-    errorRateLimited: 'Too many diagnostic reports were sent recently. Please wait before retrying.',
+    errorRateLimited:
+      'Too many diagnostic reports were sent recently. Please wait before retrying.',
     errorUnavailable: 'The diagnostic triage queue is temporarily full. Please retry shortly.',
     receiptTitle: 'Diagnostic report recorded',
     receiptDeduplicated: 'Matched an existing recent report (occurrence count incremented).',
@@ -81,8 +82,7 @@ const messages = {
     noteLabel: 'Note diagnostique facultative (500 caractères max.)',
     notePlaceholder:
       'Décrivez le symptôme technique sans URL, jeton d’accès ni donnée personnelle…',
-    noteScrubbedHint:
-      'Les identifiants détectés sont automatiquement masqués avant tout envoi.',
+    noteScrubbedHint: 'Les identifiants détectés sont automatiquement masqués avant tout envoi.',
     noteTooLong: 'La note diagnostique ne peut pas dépasser 500 caractères.',
     screenshotLabel:
       'Capture floutée facultative (floutage local blur(12px), sans métadonnées, 256 Kio max.)',

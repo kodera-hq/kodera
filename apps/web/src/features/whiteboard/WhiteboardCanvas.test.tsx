@@ -275,8 +275,9 @@ describe('WhiteboardCanvas', () => {
   it('produces Yjs binary updates accepted 1:1 by server yjs_collab/engine.mjs across all 6 element kinds', async () => {
     const { resolve } = await import('node:path')
     const { pathToFileURL } = await import('node:url')
-    const engineModuleUrl = pathToFileURL(resolve(process.cwd(), '../server/yjs_collab/engine.mjs'))
-      .href
+    const engineModuleUrl = pathToFileURL(
+      resolve(process.cwd(), '../server/yjs_collab/engine.mjs')
+    ).href
     const engine = (await import(/* @vite-ignore */ engineModuleUrl)) as {
       load: (snapshot?: Uint8Array, updates?: Uint8Array[]) => Y.Doc
       inspect: (doc: Y.Doc) => { markdown: string; state: Uint8Array; links: string[] }

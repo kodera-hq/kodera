@@ -35,11 +35,7 @@ import { computeLocalBacklinks, resolveWikilinkTarget } from './wikilinks'
 
 const LazyCollaborativeBlockEditor = lazy(() => import('./CollaborativeBlockEditor'))
 
-export type ChannelDocTemplateChoice =
-  | 'blank'
-  | 'meeting'
-  | 'decision'
-  | WorkspaceCoreTemplateKey
+export type ChannelDocTemplateChoice = 'blank' | 'meeting' | 'decision' | WorkspaceCoreTemplateKey
 
 export interface ChannelDoc {
   readonly id: string
@@ -118,8 +114,7 @@ export function ChannelDocsEditor({
   )
   const treeNodes = useMemo(() => buildDocumentTree(docs), [docs])
   const selectedId = workspace.selectedByChannel[channelId]
-  const currentNode =
-    treeNodes.find((node) => node.doc.id === selectedId) ?? treeNodes[0]
+  const currentNode = treeNodes.find((node) => node.doc.id === selectedId) ?? treeNodes[0]
   const current = currentNode?.doc
   const currentRole: DocumentAccessRole =
     protectedBoundary || current?.role === 'viewer' ? 'viewer' : 'editor'
@@ -314,7 +309,7 @@ export function ChannelDocsEditor({
                       setStatus(null)
                     }}
                     className={cx(
-                      'min-h-10 rounded-md border pr-3 py-2 text-sm focus-visible:ring',
+                      'min-h-10 rounded-md border py-2 pr-3 text-sm focus-visible:ring',
                       padClass,
                       node.doc.id === current.id
                         ? 'border-c-border bg-c-accent-soft font-bold text-c-accent-ink'
@@ -335,7 +330,7 @@ export function ChannelDocsEditor({
                 maxLength={120}
                 readOnly={currentRole === 'viewer'}
                 onChange={(event) => update({ title: event.target.value })}
-                className="h-10 rounded-md border border-c-border-input bg-c-surface px-3 text-c-ink focus-visible:ring read-only:bg-c-sunken"
+                className="h-10 rounded-md border border-c-border-input bg-c-surface px-3 text-c-ink read-only:bg-c-sunken focus-visible:ring"
               />
             </label>
 

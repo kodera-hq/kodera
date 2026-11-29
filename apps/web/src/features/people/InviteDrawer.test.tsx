@@ -1141,10 +1141,7 @@ describe('invitation stage and receipt contract', () => {
     'HTTP%s carrying quota type cannot use the exact409 quota branch',
     async (status) => {
       const fixture = invitationReplyLoss(() =>
-        HttpResponse.json(
-          { type: 'https://kodera.io/problems/quota-exceeded', status },
-          { status }
-        )
+        HttpResponse.json({ type: 'https://kodera.io/problems/quota-exceeded', status }, { status })
       )
       const { onSent } = renderDrawer(fixture.overlays)
       paste('quota-type@example.test')

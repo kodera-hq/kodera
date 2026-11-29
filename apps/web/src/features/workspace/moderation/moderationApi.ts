@@ -122,7 +122,12 @@ function patchReport(
   )
 }
 
-type ModerationRequest = { membershipId: string; action: ModerationAction; reason: string; days?: number }
+type ModerationRequest = {
+  membershipId: string
+  action: ModerationAction
+  reason: string
+  days?: number
+}
 
 /** The wire body. Only a mute lasts: Core refuses `expiresAt` on kick, ban and unban with 422. */
 export function moderationBody(request: ModerationRequest, now = new Date()) {
@@ -136,7 +141,10 @@ export function moderationBody(request: ModerationRequest, now = new Date()) {
   }
 }
 
-export async function moderateMember(organisationId: string, request: ModerationRequest): Promise<void> {
+export async function moderateMember(
+  organisationId: string,
+  request: ModerationRequest
+): Promise<void> {
   await mutate(
     { method: 'post', path: '/organisations/{organisation_id}/workspace/moderation' },
     {

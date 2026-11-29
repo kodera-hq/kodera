@@ -29,7 +29,12 @@ export const COMMUNITY_CATEGORIES = [
       { id: 'dev', name: 'dev', description: 'engineering', voice: false },
       { id: 'strategy', name: 'strategy', description: 'strategy', voice: false },
       { id: 'ops-oncall', name: 'ops-oncall', description: 'operations', voice: false },
-      { id: 'kodera-git-tracker', name: 'kodera-git-tracker', description: 'gitTracker', voice: false },
+      {
+        id: 'kodera-git-tracker',
+        name: 'kodera-git-tracker',
+        description: 'gitTracker',
+        voice: false,
+      },
     ],
   },
   {

@@ -10,9 +10,7 @@ describe('CSP-safe SVG diagram renderer', () => {
       '  Gate -->|Yes| Ship(Release)',
     ].join('\n')
 
-    const { container } = render(
-      <DiagramSvgPreview source={source} ariaLabel="Release workflow" />
-    )
+    const { container } = render(<DiagramSvgPreview source={source} ariaLabel="Release workflow" />)
 
     const svg = screen.getByRole('img', { name: 'Release workflow' })
     expect(svg.tagName.toLowerCase()).toBe('svg')
@@ -33,9 +31,7 @@ describe('CSP-safe SVG diagram renderer', () => {
       '  Core-->>Web: Short-lived ticket',
     ].join('\n')
 
-    const { container } = render(
-      <DiagramSvgPreview source={source} ariaLabel="Collab handshake" />
-    )
+    const { container } = render(<DiagramSvgPreview source={source} ariaLabel="Collab handshake" />)
     expect(screen.getByRole('img', { name: 'Collab handshake' })).toHaveTextContent(
       'POST collab-session'
     )

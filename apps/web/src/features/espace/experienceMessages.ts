@@ -19,7 +19,8 @@ const fr = {
     errShortcodeInvalid:
       'Utilisez 2 à 32 lettres minuscules, chiffres ou tirets bas (le préfixe kodera_ est réservé).',
     errShortcodeConflict: 'Ce nom court est déjà utilisé dans cet espace.',
-    errImageInvalid: 'Choisissez une image PNG, JPEG, WebP ou GIF valide (max 256 Ko après réduction).',
+    errImageInvalid:
+      'Choisissez une image PNG, JPEG, WebP ou GIF valide (max 256 Ko après réduction).',
     errGeneric: 'L’opération sur l’émoji n’a pas abouti. Réessayez dans un instant.',
   },
   sendLater: {

@@ -88,7 +88,8 @@ const FR: WhiteboardCopy = {
   textInputPlaceholder: 'Saisir une note concise (512 caractères max.)…',
   defaultStickyText: 'Idée clé',
   defaultLabelText: 'Annotation',
-  shortcutsHint: 'Raccourcis : V sélection, P crayon, R rectangle, O ellipse, A flèche, S note, E gomme',
+  shortcutsHint:
+    'Raccourcis : V sélection, P crayon, R rectangle, O ellipse, A flèche, S note, E gomme',
 }
 
 const EN: WhiteboardCopy = {

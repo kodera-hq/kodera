@@ -14,7 +14,13 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
+import os
+import shlex
+import subprocess
 import sys
+import tempfile
+from functools import lru_cache
 from pathlib import Path
 
 import yaml
@@ -24,7 +30,88 @@ WORKFLOWS = ".github/workflows"
 ORCHESTRATOR = "ci.yml"
 AGGREGATE = "ci-ok"
 # The plan's outputs must match these areas (scripts/ci/ci-plan.py AREAS).
-AREAS = {"server", "web", "rust", "mobile"}
+JOB_SELECTORS = {
+    "server": "server",
+    "web": "web",
+    "rust-desktop": "rust",
+    "wasm-browser-check": "rust",
+    "mobile": "mobile",
+}
+AREAS = set(JOB_SELECTORS.values())
+JOB_WORKFLOWS = {
+    "server": "ci-server.yml",
+    "web": "ci-web.yml",
+    "rust-desktop": "ci-rust-desktop.yml",
+    "mobile": "ci-mobile.yml",
+}
+
+
+@lru_cache(maxsize=32)
+def judge_problems(script: str) -> tuple[str, ...]:
+    """Run the committed shell judge against success and refusal evidence, not text tokens."""
+    try:
+        tokens = shlex.split(script)
+        if tokens[:5] != ["echo", "$RESULTS", "|", "python3", "-c"] or len(tokens) != 6:
+            return ("ci-ok must execute its Python results judge directly",)
+        compile(tokens[5], "<ci-ok>", "exec")
+    except (ValueError, SyntaxError):
+        return ("ci-ok results judge is malformed",)
+    base = {"plan": {"result": "success", "outputs": dict.fromkeys(AREAS, "true")}}
+    base.update({name: {"result": "success"} for name in JOB_SELECTORS})
+    cases = [("all selected jobs succeeded", base, True)]
+    skipped = copy.deepcopy(base)
+    skipped["plan"]["outputs"] = dict.fromkeys(AREAS, "false")
+    for name in JOB_SELECTORS:
+        skipped[name]["result"] = "skipped"
+    cases.append(("all skips were planned", skipped, True))
+    for area in sorted(AREAS):
+        mixed = copy.deepcopy(base)
+        mixed["plan"]["outputs"][area] = "false"
+        for name, selector in JOB_SELECTORS.items():
+            if selector == area:
+                mixed[name]["result"] = "skipped"
+        cases.append((f"planned {area} skip", mixed, True))
+        for value in (None, "", "TRUE", True, "yes"):
+            invalid = copy.deepcopy(base)
+            if value is None:
+                invalid["plan"]["outputs"].pop(area)
+            else:
+                invalid["plan"]["outputs"][area] = value
+            cases.append((f"invalid {area} selector {value!r}", invalid, False))
+    for name in ["plan", *JOB_SELECTORS]:
+        missing = copy.deepcopy(base)
+        missing.pop(name)
+        cases.append((f"missing job {name}", missing, False))
+        for result in ("skipped", "failure", "cancelled", ""):
+            invalid = copy.deepcopy(base)
+            invalid[name]["result"] = result
+            cases.append((f"selected {name} returned {result!r}", invalid, False))
+        missing_result = copy.deepcopy(base)
+        missing_result[name].pop("result")
+        cases.append((f"missing {name} result", missing_result, False))
+    no_outputs = copy.deepcopy(base)
+    no_outputs["plan"].pop("outputs")
+    cases.append(("missing plan outputs", no_outputs, False))
+    # A false selector admits only success or skipped, never failure/cancellation.
+    for name in JOB_SELECTORS:
+        for result in ("failure", "cancelled"):
+            invalid = copy.deepcopy(skipped)
+            invalid[name]["result"] = result
+            cases.append((f"unselected {name} returned {result}", invalid, False))
+    problems = []
+    for label, needs, accepted in cases:
+        try:
+            result = subprocess.run(
+                ["bash", "-e", "-o", "pipefail", "-c", script],
+                env={**os.environ, "RESULTS": json.dumps(needs)},
+                capture_output=True, text=True, timeout=5, check=False,
+            )
+        except subprocess.TimeoutExpired:
+            problems.append(f"ci-ok judge timed out: {label}")
+            continue
+        if (result.returncode == 0) != accepted:
+            problems.append(f"ci-ok judge {'refused valid' if accepted else 'accepted invalid'} evidence: {label}")
+    return tuple(problems)
 
 
 def triggers(doc: dict) -> dict:
@@ -37,7 +124,7 @@ def triggers(doc: dict) -> dict:
     return value or {}
 
 
-def check(orchestrator: dict, area_docs: dict[str, dict]) -> list[str]:
+def check(orchestrator: dict, area_docs: dict[str, dict], root: Path = ROOT) -> list[str]:
     problems: list[str] = []
     jobs: dict = orchestrator.get("jobs") or {}
     ok = jobs.get(AGGREGATE)
@@ -52,9 +139,21 @@ def check(orchestrator: dict, area_docs: dict[str, dict]) -> list[str]:
             problems.append(f"job `{name}` is not in `{AGGREGATE}` needs")
     steps = ok.get("steps") or []
     script = "\n".join(str(step.get("run", "")) for step in steps)
-    for needle in ('"success", "skipped"', "sys.exit"):
-        if needle not in script:
-            problems.append(f"`{AGGREGATE}` no longer judges every result ({needle!r} missing)")
+    problems.extend(judge_problems(script))
+    expected_jobs = {"plan", *JOB_SELECTORS}
+    if set(jobs) - {AGGREGATE} != expected_jobs or set(needs) != expected_jobs:
+        problems.append("ci-ok jobs and needs must include plan and every expected selected job")
+    for name, selector in JOB_SELECTORS.items():
+        job = jobs.get(name) or {}
+        condition = str(job.get("if", "")).strip().removeprefix("${{").removesuffix("}}").strip()
+        if condition != f"needs.plan.outputs.{selector} == 'true'" or job.get("needs") not in ("plan", ["plan"]):
+            problems.append(f"job `{name}` must use its `{selector}` plan selector and need plan")
+    for name, filename in JOB_WORKFLOWS.items():
+        target = f"./{WORKFLOWS}/{filename}"
+        if (jobs.get(name) or {}).get("uses") != target:
+            problems.append(f"job `{name}` must call exactly {target}")
+    if any("if" in step or step.get("continue-on-error", False) is not False for step in steps):
+        problems.append("ci-ok results judge must be mandatory")
     if "toJSON(needs)" not in str((steps[0] if steps else {}).get("env", {})):
         problems.append(f"`{AGGREGATE}` does not read the results of its needs")
     pull_request = triggers(orchestrator).get("pull_request") or {}
@@ -87,9 +186,15 @@ def check(orchestrator: dict, area_docs: dict[str, dict]) -> list[str]:
         for step in plan.get("steps", [])
     ):
         problems.append("external npm dependency licence gate must be mandatory in plan")
-    outputs = set((plan.get("outputs") or {}).keys())
+    plan_outputs = plan.get("outputs") or {}
+    outputs = set(plan_outputs)
     if outputs != AREAS:
         problems.append(f"plan outputs {sorted(outputs)} differ from the areas {sorted(AREAS)}")
+
+    for area in sorted(AREAS):
+        expression = "${{ steps.plan.outputs." + area + " }}"
+        if plan_outputs.get(area) != expression:
+            problems.append(f"plan output `{area}` must be exactly {expression}")
 
     called: set[str] = set()
     for name, job in jobs.items():
@@ -219,6 +324,16 @@ def check(orchestrator: dict, area_docs: dict[str, dict]) -> list[str]:
             or "python3 scripts/ci/check-cargo-advisories.py" not in rust_lines
         ):
             problems.append("rust-and-desktop must run unmasked Cargo.lock advisory gate and selftest")
+    server_workflow = area_docs.get("ci-server.yml") or {}
+
+    def runs_with_bash(step, job):
+        # A proof's text is inert under syntax-only or no-op shells. Only the
+        # standard Actions bash runner (or its implicit default) is admitted.
+        shell = step.get("shell", job.get("defaults", {}).get("run", {}).get(
+            "shell", server_workflow.get("defaults", {}).get("run", {}).get("shell")
+        ))
+        return shell is None or shell == "bash"
+
     coldstart = ((area_docs.get("ci-server.yml") or {}).get("jobs") or {}).get("community-coldstart")
     if not isinstance(coldstart, dict):
         problems.append("Community cold-start acceptance job is missing")
@@ -230,9 +345,28 @@ def check(orchestrator: dict, area_docs: dict[str, dict]) -> list[str]:
             "uv run --no-project --python 3.12 python deploy/community/accept_coldstart.py",
         }
         admitted = {step.get("run") for step in coldstart.get("steps", [])
-                    if "if" not in step and step.get("continue-on-error", False) is False}
+                    if "if" not in step and step.get("continue-on-error", False) is False
+                    and runs_with_bash(step, coldstart)}
         if not required <= admitted:
             problems.append("Community cold-start acceptance requires both unmasked controller proofs")
+    if isinstance(coldstart, dict):
+        suites = sorted(path.name for path in (root / "deploy/community").glob("test_*.py"))
+        if not suites:
+            problems.append("Community regression discovery found no test_*.py suites")
+        admitted = {step.get("run") for step in coldstart.get("steps", [])
+                    if "if" not in step and step.get("continue-on-error", False) is False
+                    and step.get("working-directory", ".") == "."
+                    and runs_with_bash(step, coldstart)}
+        for suite in suites:
+            commands = {
+                f"{python} -m unittest discover -s deploy/community -p {suite}"
+                for python in (
+                    "apps/server/.venv/bin/python",
+                    "uv run --no-project --python 3.12 python",
+                )
+            }
+            if not commands & admitted:
+                problems.append(f"Community regression discovery requires unmasked suite {suite}")
     return problems
 
 
@@ -247,7 +381,7 @@ def load(root: Path) -> tuple[dict, dict[str, dict]]:
 
 def selftest(root: Path) -> None:
     base_orch, base_areas = load(root)
-    if check(base_orch, base_areas):
+    if check(base_orch, base_areas, root):
         sys.exit("check-ci-aggregate selftest: the unmodified tree must pass first")
 
     def drop_need(o, a):
@@ -276,8 +410,33 @@ def selftest(root: Path) -> None:
     def lax_judge(o, a):
         o["jobs"][AGGREGATE]["steps"][0]["run"] = "echo ok"
 
+    def wrong_selector(o, a):
+        o["jobs"]["web"]["if"] = "needs.plan.outputs.server == 'true'"
+
+    def missing_wasm(o, a):
+        o["jobs"].pop("wasm-browser-check")
+        o["jobs"][AGGREGATE]["needs"].remove("wasm-browser-check")
+
+    def permissive_judge(o, a):
+        o["jobs"][AGGREGATE]["steps"][0]["run"] = """echo "$RESULTS" | python3 -c '
+import json, sys
+needs = json.load(sys.stdin)
+sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.values()) else 1)
+'"""
+
     def plan_output(o, a):
         o["jobs"]["plan"]["outputs"].pop("rust")
+
+    def crosswired_output(o, a):
+        o["jobs"]["plan"]["outputs"]["web"] = "${{ steps.plan.outputs.server }}"
+
+    def wrong_output_step(o, a):
+        o["jobs"]["plan"]["outputs"]["web"] = "${{ steps.other.outputs.web }}"
+
+    def swapped_workflows(o, a):
+        o["jobs"]["web"]["uses"], o["jobs"]["server"]["uses"] = (
+            o["jobs"]["server"]["uses"], o["jobs"]["web"]["uses"]
+        )
 
     def no_sync(o, a):
         triggers(o)["pull_request"]["types"] = ["opened"]
@@ -372,6 +531,11 @@ def selftest(root: Path) -> None:
     def masked_coldstart(o, a):
         a["ci-server.yml"]["jobs"]["community-coldstart"]["steps"][-1]["run"] += " || true"
 
+    def missing_community_suite(o, a):
+        for step in a["ci-server.yml"]["jobs"]["community-coldstart"]["steps"]:
+            if "test_federation_modes.py" in str(step.get("run", "")):
+                step["run"] = "echo omitted"
+
     def native_proof_step(o):
         return next(step for step in o["jobs"]["plan"]["steps"]
                     if "check-native-packaging.selftest.py" in str(step.get("run", "")))
@@ -387,7 +551,30 @@ def selftest(root: Path) -> None:
     def skipped_native_proof(o, a):
         native_proof_step(o)["if"] = "false"
 
+    def syntax_only_coldstart(o, a):
+        for step in a["ci-server.yml"]["jobs"]["community-coldstart"]["steps"]:
+            if "run" in step:
+                step["shell"] = "bash -n {0}"
+
+    def syntax_only_job_defaults(o, a):
+        a["ci-server.yml"]["jobs"]["community-coldstart"]["defaults"] = {
+            "run": {"shell": "bash -n {0}"}
+        }
+
+    def syntax_only_workflow_defaults(o, a):
+        a["ci-server.yml"]["defaults"] = {"run": {"shell": "bash -n {0}"}}
+
     cases = [
+        (syntax_only_coldstart, "Community cold-start acceptance requires both unmasked controller proofs"),
+        (syntax_only_job_defaults, "Community cold-start acceptance requires both unmasked controller proofs"),
+        (syntax_only_workflow_defaults, "Community cold-start acceptance requires both unmasked controller proofs"),
+        (missing_community_suite, "Community regression discovery requires unmasked suite test_federation_modes.py"),
+        (crosswired_output, "plan output `web` must be exactly"),
+        (wrong_output_step, "plan output `web` must be exactly"),
+        (swapped_workflows, "job `web` must call exactly ./.github/workflows/ci-web.yml"),
+        (wrong_selector, "job `web` must use its `web` plan selector"),
+        (missing_wasm, "ci-ok jobs and needs must include plan and every expected selected job"),
+        (permissive_judge, "ci-ok judge accepted invalid evidence"),
         (missing_coldstart, "Community cold-start acceptance job is missing"),
         (soft_coldstart, "Community cold-start acceptance must be mandatory"),
         (skipped_coldstart, "Community cold-start acceptance must be mandatory"),
@@ -420,7 +607,7 @@ def selftest(root: Path) -> None:
         (uncalled, "ci-mobile.yml is a CI area that ci.yml never calls"),
         (missing_target, "calls ./.github/workflows/ci-webz.yml, which does not exist"),
         (ungated, "job `server` is not gated by the plan"),
-        (lax_judge, "no longer judges every result"),
+        (lax_judge, "ci-ok must execute its Python results judge directly"),
         (plan_output, "plan outputs"),
         (no_sync, "must run on every push to a pull request"),
         (no_label, "must rerun label-sensitive gates on labeled"),
@@ -430,12 +617,54 @@ def selftest(root: Path) -> None:
     for mutate, expected in cases:
         orch, areas = copy.deepcopy(base_orch), copy.deepcopy(base_areas)
         mutate(orch, areas)
-        problems = check(orch, areas)
+        problems = check(orch, areas, root)
         if not any(expected in p for p in problems):
             failed.append(f"{mutate.__name__}: expected {expected!r}, got {problems}")
+    # Discover a future suite from an independent on-disk tree: a fixed filename list
+    # would accept this missing proof, and --root must control discovery as well as YAML.
+    with tempfile.TemporaryDirectory() as folder:
+        fixture_root = Path(folder)
+        community = fixture_root / "deploy/community"
+        community.mkdir(parents=True)
+        for path in (root / "deploy/community").glob("test_*.py"):
+            (community / path.name).touch()
+        if check(base_orch, base_areas, fixture_root):
+            failed.append("Community fixture baseline must pass")
+        future = community / "test_future_regression.py"
+        future.touch()
+        expected = f"Community regression discovery requires unmasked suite {future.name}"
+        if expected not in check(base_orch, base_areas, fixture_root):
+            failed.append("new on-disk Community suite escaped discovery")
+        areas = copy.deepcopy(base_areas)
+        proof = {
+            "run": "uv run --no-project --python 3.12 python -m unittest discover"
+            f" -s deploy/community -p {future.name}",
+        }
+        proof_steps = areas["ci-server.yml"]["jobs"]["community-coldstart"]["steps"]
+        proof_steps.append(proof)
+        if check(base_orch, areas, fixture_root):
+            failed.append("new Community suite with its proof must pass")
+        for key, value in (("if", "true"), ("continue-on-error", True),
+                           ("working-directory", "apps/server"), ("shell", "bash -n {0}"),
+                           ("shell", "true"), ("shell", ":")):
+            proof[key] = value
+            if expected not in check(base_orch, areas, fixture_root):
+                failed.append(f"new Community suite with {key} escaped refusal")
+            del proof[key]
+    for scope in ("job", "workflow"):
+        areas = copy.deepcopy(base_areas)
+        workflow = areas["ci-server.yml"]
+        job = workflow["jobs"]["community-coldstart"]
+        target = job if scope == "job" else workflow
+        target["defaults"] = {"run": {"shell": "bash -n {0}"}}
+        for step in job["steps"]:
+            if "run" in step:
+                step["shell"] = "bash"
+        if check(base_orch, areas, root):
+            failed.append(f"explicit bash must override {scope} defaults")
     if failed:
         sys.exit("check-ci-aggregate selftest FAILED:\n  " + "\n  ".join(failed))
-    print(f"OK: check-ci-aggregate refused {len(cases)} mutations, each by its own message")
+    print(f"OK: check-ci-aggregate refused {len(cases)} workflow mutations and dynamic Community discovery mutations, each by its own message")
 
 
 def main() -> None:
@@ -446,7 +675,7 @@ def main() -> None:
     if args.selftest:
         selftest(args.root)
         return
-    problems = check(*load(args.root))
+    problems = check(*load(args.root), root=args.root)
     if problems:
         sys.exit("check-ci-aggregate:\n  " + "\n  ".join(problems))
     print("OK: every CI job is aggregated by ci-ok, and every area runs only through ci.yml")

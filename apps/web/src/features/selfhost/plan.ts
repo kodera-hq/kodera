@@ -60,23 +60,21 @@ const ERROR_MESSAGES_FR: Readonly<Record<SelfHostValidationErrorCode, string>> =
     'Domaine public invalide. Indiquez un FQDN public valide (hors localhost, .local, .internal et adresses IP brutes).',
   InvalidAdminEmail:
     "Adresse e-mail ACME invalide. Indiquez une adresse d'administrateur sur un domaine public valide.",
-  InvalidRegion:
-    'Région fournisseur invalide (1 à 32 caractères ASCII alphanumériques ou tirets).',
+  InvalidRegion: 'Région fournisseur invalide (1 à 32 caractères ASCII alphanumériques ou tirets).',
   TokenTooShort: 'Le jeton API fournisseur doit comporter au moins 16 caractères ASCII.',
-  TokenContainsWhitespace: 'Le jeton API fournisseur ne doit contenir aucun espace ou retour chariot.',
+  TokenContainsWhitespace:
+    'Le jeton API fournisseur ne doit contenir aucun espace ou retour chariot.',
   TokenInvalidCharacters:
     'Le jeton API fournisseur contient des caractères invalides ou dépasse 512 caractères.',
 })
 
 const ERROR_MESSAGES_EN: Readonly<Record<SelfHostValidationErrorCode, string>> = Object.freeze({
-  InvalidProvider:
-    'Unsupported cloud provider. Choose Scaleway, Hetzner, Hostinger, or OVHcloud.',
+  InvalidProvider: 'Unsupported cloud provider. Choose Scaleway, Hetzner, Hostinger, or OVHcloud.',
   InvalidDomain:
     'Invalid public domain. Enter a valid public FQDN (excluding localhost, .local, .internal, and raw IP addresses).',
   InvalidAdminEmail:
     'Invalid ACME email address. Enter an administrator address on a valid public domain.',
-  InvalidRegion:
-    'Invalid provider region (1 to 32 ASCII alphanumeric characters or hyphens).',
+  InvalidRegion: 'Invalid provider region (1 to 32 ASCII alphanumeric characters or hyphens).',
   TokenTooShort: 'The provider API token must contain at least 16 ASCII characters.',
   TokenContainsWhitespace: 'The provider API token must not contain spaces or line breaks.',
   TokenInvalidCharacters:
@@ -102,10 +100,7 @@ export class SelfHostValidationError extends Error {
 
 export function isValidCloudProvider(value: string): value is SelfHostCloudProvider {
   return (
-    value === 'scaleway' ||
-    value === 'hetzner' ||
-    value === 'hostinger' ||
-    value === 'ovhcloud'
+    value === 'scaleway' || value === 'hetzner' || value === 'hostinger' || value === 'ovhcloud'
   )
 }
 
@@ -240,10 +235,7 @@ export function buildSelfHostDnsRecords(fqdn: string): readonly SelfHostDnsRecor
   return Object.freeze(records)
 }
 
-export function buildComposeEnvPreview(
-  fqdn: string,
-  acmeEmail: string
-): SelfHostComposeEnvPreview {
+export function buildComposeEnvPreview(fqdn: string, acmeEmail: string): SelfHostComposeEnvPreview {
   const normalizedFqdn = fqdn.trim().toLowerCase()
   const normalizedEmail = acmeEmail.trim()
   return Object.freeze({

@@ -135,7 +135,9 @@ it('refuses unseen paginated historical polls when correlated by clientPollId or
     redacted: false,
     poll: { ...payload, clientPollId: 'local-poll-other' },
   }
-  const beforeEcho = pollStore.derivePolls('r', [paginatedHistorical, wrongCorrelation], '', { sink })
+  const beforeEcho = pollStore.derivePolls('r', [paginatedHistorical, wrongCorrelation], '', {
+    sink,
+  })
   expect(beforeEcho).toHaveLength(3)
   expect(beforeEcho.find((p) => p.id === '$old-backfilled')?.closed).toBe(false)
   expect(sink.sendEvent).not.toHaveBeenCalled()
@@ -156,7 +158,10 @@ it('refuses unseen paginated historical polls when correlated by clientPollId or
   )
   expect(afterEcho).toHaveLength(3)
   expect(afterEcho.find((p) => p.id === '$new-echo')?.closed).toBe(true)
-  expect(sink.sendEvent.mock.calls.map((call) => call[2].pollId)).toEqual(['$new-echo', '$new-echo'])
+  expect(sink.sendEvent.mock.calls.map((call) => call[2].pollId)).toEqual([
+    '$new-echo',
+    '$new-echo',
+  ])
 
   // Also verify the timestamp fallback directly on an uncorrelated local poll (`requireClientPollId` omitted):
   pollStore.clearAll()

@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { performance } from 'node:perf_hooks';
 import {
   ExtensionSdkError,
   WebhookVerificationError,
@@ -142,4 +143,52 @@ test('supports /release-notes slash command invocation with flag parsing', async
   assert.ok(res.result.text.includes('kodera-hq/kodera@v2.0.0-rc.1'));
   assert.equal(validateReleaseTag('2.1.0'), 'v2.1.0');
   assert.equal(sanitizeReleaseNotes('<iframe src="evil"></iframe>Clean note'), 'Clean note');
+});
+
+test('release tags enforce core, prerelease and build SemVer identifiers', () => {
+  for (const tag of [
+    '01.2.3', '1.02.3', '1.2.03', '1.2.3-rc..1', '1.2.3-02', '1.2.3-rc.02',
+    '1.2.3-', '1.2.3-.rc', '1.2.3-rc.', '1.2.3+', '1.2.3+build..1',
+    '1.2.3+build.', '1.2.3+méta', '1.2.3.4', 'V1.2.3',
+    '1.2.3+build+other', '1.2.3-rc+build+other', '1.2.3-rc_1',
+    '1.2.3-rc.01+build', '1.2.3-rc..1+build', '1.2.3+build.-.é',
+    '', 'v', '1.2', '1.2.3-α', '1.2.3-rc\n.1', '1.2.3\n-rc', '1.2.3-rc\n+build', '1.2.3+meta\n.1',
+  ]) {
+    assert.throws(() => validateReleaseTag(tag),
+      (err) => err instanceof ExtensionSdkError && err.code === 'INVALID_RELEASE_TAG', tag);
+  }
+  for (const tag of [
+    '0.0.0', '1.2.3', '1.2.3-0', '1.2.3-rc.1', '1.2.3-02a', '1.2.3-x-y-z.--',
+    '1.2.3+001', '1.2.3-rc.1+build.002.sha-abc',
+    '1.2.3-000a', '1.2.3-0a0', '1.2.3+-', '1.2.3-0-0+00.---',
+    '999999999999999999999.2.3',
+  ]) {
+    assert.equal(validateReleaseTag(tag), `v${tag}`);
+    assert.equal(validateReleaseTag(`v${tag}`), `v${tag}`);
+  }
+});
+
+test('bounds release tags and preserves trimmed input normalization', () => {
+  for (const tag of [null, undefined, 123, {}, '1.2.3-' + 'a'.repeat(65_536)]) {
+    assert.throws(() => validateReleaseTag(tag),
+      (err) => err instanceof ExtensionSdkError && err.code === 'INVALID_RELEASE_TAG');
+  }
+  assert.equal(validateReleaseTag('  v1.2.3-rc.1+build.001  '), 'v1.2.3-rc.1+build.001');
+  const atLimit = '1.2.3-' + 'a'.repeat(65_536 - 6);
+  assert.equal(validateReleaseTag(atLimit), `v${atLimit}`);
+  assert.throws(() => validateReleaseTag(atLimit + 'a'),
+    (err) => err instanceof ExtensionSdkError && err.code === 'INVALID_RELEASE_TAG');
+});
+
+test('rejects a 50,000-character malformed prerelease in under 50ms', () => {
+  // Both inputs are below the length bound and force identifier validation. The
+  // first exercises the old overlapping numeric/alphanumeric prerelease runs.
+  for (const identifier of ['0'.repeat(50_000), 'a'.repeat(49_999) + '!']) {
+    const tag = `1.2.3-${identifier}`;
+    const started = performance.now();
+    assert.throws(() => validateReleaseTag(tag),
+      (err) => err instanceof ExtensionSdkError && err.code === 'INVALID_RELEASE_TAG');
+    const elapsed = performance.now() - started;
+    assert.ok(elapsed < 50, `Malformed prerelease took ${elapsed.toFixed(2)}ms`);
+  }
 });

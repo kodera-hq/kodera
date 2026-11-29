@@ -28,11 +28,11 @@ const MARKETPLACE_COPY = {
   fr: {
     heading: "Marketplace d'extensions Web",
     subtitle:
-      "Installez des connecteurs gratuits en un clic ou réglez les extensions payantes sur le Web via Stripe Connect.",
+      'Installez des connecteurs gratuits en un clic ou réglez les extensions payantes sur le Web via Stripe Connect.',
     webOnlyBadge: 'Règlement Web uniquement',
     billingDisabledNotice:
       "La facturation payante est désactivée sur cette instance. Les extensions gratuites restent disponibles à l'installation immédiate.",
-    emptyState: "Aucune extension publiée dans la marketplace de cet espace pour le moment.",
+    emptyState: 'Aucune extension publiée dans la marketplace de cet espace pour le moment.',
     loading: 'Chargement des offres de la marketplace…',
     loadError: 'Impossible de charger les offres de la marketplace.',
     actionError: "L'opération sur la marketplace a été refusée.",
@@ -520,9 +520,7 @@ export function ExtensionMarketplacePanel({
                               key={widget.id}
                               card={activeCard}
                               pendingActionId={pendingWidgetAction}
-                              disabled={
-                                !listing.installed || !organisationId || !selectedChannelId
-                              }
+                              disabled={!listing.installed || !organisationId || !selectedChannelId}
                               onAction={(inv) => void handleWidgetAction(listing, inv)}
                             />
                           )

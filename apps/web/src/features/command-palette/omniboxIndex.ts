@@ -16,8 +16,7 @@ export interface RoomBoundaryReader {
   readonly getRoomBoundary?: ((roomId: string) => RoomBoundary) | undefined
   readonly isRoomQuarantined?: ((roomId: string) => boolean) | undefined
   readonly getUnlockedEncryptedRoomSearchAuthority?:
-    | ((roomId: string) => UnlockedEncryptedRoomAuthority | null)
-    | undefined
+    ((roomId: string) => UnlockedEncryptedRoomAuthority | null) | undefined
 }
 
 export interface ConfidentialChannelFlags {

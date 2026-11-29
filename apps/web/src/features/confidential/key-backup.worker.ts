@@ -296,18 +296,14 @@ export function createBackupVaultBridge(port: MessagePort, scope: BackupContext)
     }
   }
   port.start()
-  const currentScope = (): BackupContext =>
-    Object.freeze({ ...base, backupEpoch: currentEpoch })
+  const currentScope = (): BackupContext => Object.freeze({ ...base, backupEpoch: currentEpoch })
   const exchange = (kind: 'read' | 'write', bytes: Uint8Array<ArrayBuffer> | null) =>
     new Promise<Uint8Array<ArrayBuffer> | null>((resolve, reject) => {
       need(active && !waiting)
       const id = ++nextId
       waiting = { id, resolve, reject, timer: setTimeout(close, 10_000) }
       try {
-        port.postMessage(
-          { kind, id, context: currentScope(), bytes },
-          bytes ? [bytes.buffer] : []
-        )
+        port.postMessage({ kind, id, context: currentScope(), bytes }, bytes ? [bytes.buffer] : [])
       } catch {
         close()
       }
@@ -338,7 +334,10 @@ export function createBackupVaultBridge(port: MessagePort, scope: BackupContext)
         input !== null &&
         typeof input === 'object' &&
         Object.prototype.hasOwnProperty.call(input, 'backupEpoch')
-      const v = fields(input, hasEpoch ? ['capsule', 'options', 'backupEpoch'] : ['capsule', 'options'])
+      const v = fields(
+        input,
+        hasEpoch ? ['capsule', 'options', 'backupEpoch'] : ['capsule', 'options']
+      )
       let restoreScope: BackupContext
       if (hasEpoch) {
         integer(v.backupEpoch)

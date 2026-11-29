@@ -40,9 +40,7 @@ function startOfUtcWeek(anchor: Date): Date {
 }
 
 function addUtcDays(base: Date, days: number): Date {
-  return new Date(
-    Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate() + days)
-  )
+  return new Date(Date.UTC(base.getUTCFullYear(), base.getUTCMonth(), base.getUTCDate() + days))
 }
 
 function formatDayIso(d: Date): string {

@@ -19,10 +19,7 @@ import { Card, CardBody } from '../../ui/Card/Card'
 import { DefinitionList } from '../../ui/DefinitionList/DefinitionList'
 import { LinkButton } from '../../ui/LinkButton/LinkButton'
 import { Skeleton } from '../../ui/Skeleton/Skeleton'
-import {
-  isAllowedCheckoutRedirectUrl,
-  isSafePresignedDownloadUrl,
-} from '../billing/checkoutUrl'
+import { isAllowedCheckoutRedirectUrl, isSafePresignedDownloadUrl } from '../billing/checkoutUrl'
 import { useInvoiceQuery, useOrderQuery } from './api'
 import { useCreatePaymentLinkMutation } from './mutations'
 import { HelpLink } from '../support/HelpLink'

@@ -184,7 +184,7 @@ export function SecurityPosturePanel({ organisationId }: { organisationId: strin
             ref={cssProperty('width', `${posture.score}%`)}
             data-testid="posture-gauge-fill"
             className={cx(
-              'h-full rounded-full transition-all duration-normal ease-out',
+              'duration-normal h-full rounded-full transition-all ease-out',
               tone.barClass
             )}
           />

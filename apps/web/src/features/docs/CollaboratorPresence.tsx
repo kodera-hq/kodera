@@ -2,11 +2,7 @@ import { useTranslation } from 'react-i18next'
 import { Avatar } from '@/ui/Avatar/Avatar'
 import { StatusPill, type StatusPillState } from '@/ui/StatusPill/StatusPill'
 import { cx } from '@/ui/cx'
-import type {
-  CollabConnectionStatus,
-  CollaboratorPeer,
-  CursorPaletteSlot,
-} from './collabSession'
+import type { CollabConnectionStatus, CollaboratorPeer, CursorPaletteSlot } from './collabSession'
 import type { DocumentAccessRole } from './pageTree'
 
 export const CURSOR_RING_BY_SLOT: Readonly<Record<CursorPaletteSlot, string>> = {
@@ -53,10 +49,7 @@ export function CollaboratorPresence({
   const pill = statusMeta()
 
   return (
-    <div
-      data-testid="docs-collaborator-presence"
-      className="flex flex-wrap items-center gap-2"
-    >
+    <div data-testid="docs-collaborator-presence" className="flex flex-wrap items-center gap-2">
       <StatusPill state={pill.state} data-testid="docs-collab-status-pill">
         {pill.label}
       </StatusPill>

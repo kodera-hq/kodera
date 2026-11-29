@@ -115,7 +115,8 @@ export interface CalendarCopy {
 
 const FR: CalendarCopy = {
   surfaceTitle: 'Agenda souverain',
-  surfaceSubtitle: 'Synchronisation CalDAV La Suite Numérique, export RFC 5545 et pages de réservation sans fuite de données.',
+  surfaceSubtitle:
+    'Synchronisation CalDAV La Suite Numérique, export RFC 5545 et pages de réservation sans fuite de données.',
   views: {
     week: 'Semaine',
     month: 'Mois',
@@ -157,7 +158,8 @@ const FR: CalendarCopy = {
   },
   caldav: {
     heading: 'Connecteurs CalDAV souverains',
-    subtitle: 'Identifiants chiffrés par organisation (HKDF-AEAD) et synchronisation HTTPS sans redirection.',
+    subtitle:
+      'Identifiants chiffrés par organisation (HKDF-AEAD) et synchronisation HTTPS sans redirection.',
     providerLabel: 'Fournisseur CalDAV',
     providers: {
       lasuite: 'DINUM La Suite Numérique',
@@ -182,7 +184,8 @@ const FR: CalendarCopy = {
   },
   bookingBuilder: {
     heading: 'Pages de réservation souveraines',
-    subtitle: 'Publiez vos créneaux disponibles sans exposer aucun titre ni participant de votre agenda.',
+    subtitle:
+      'Publiez vos créneaux disponibles sans exposer aucun titre ni participant de votre agenda.',
     slugLabel: 'Identifiant public (slug)',
     slugPlaceholder: 'point-architecture-kodera',
     titleLabel: 'Titre public de la page',
@@ -200,7 +203,8 @@ const FR: CalendarCopy = {
   },
   publicBooking: {
     regionLabel: 'Page publique de réservation souveraine',
-    subtitleZeroPii: 'Seules les plages libres sont publiées. Aucune information privée du calendrier hôte n’est transmise.',
+    subtitleZeroPii:
+      'Seules les plages libres sont publiées. Aucune information privée du calendrier hôte n’est transmise.',
     durationBadge: (minutes) => `${String(minutes)} min`,
     visioIncluded: 'Visio Kodera incluse',
     availableSlotsHeading: 'Créneaux disponibles',
@@ -231,7 +235,8 @@ const FR: CalendarCopy = {
 
 const EN: CalendarCopy = {
   surfaceTitle: 'Sovereign Calendar',
-  surfaceSubtitle: 'La Suite Numerique CalDAV sync, RFC 5545 .ics export, and zero-PII booking pages.',
+  surfaceSubtitle:
+    'La Suite Numerique CalDAV sync, RFC 5545 .ics export, and zero-PII booking pages.',
   views: {
     week: 'Week',
     month: 'Month',
@@ -316,7 +321,8 @@ const EN: CalendarCopy = {
   },
   publicBooking: {
     regionLabel: 'Public sovereign booking page',
-    subtitleZeroPii: 'Only free intervals are published. Zero private calendar metadata is exposed.',
+    subtitleZeroPii:
+      'Only free intervals are published. Zero private calendar metadata is exposed.',
     durationBadge: (minutes) => `${String(minutes)} min`,
     visioIncluded: 'Kodera Visio included',
     availableSlotsHeading: 'Available slots',

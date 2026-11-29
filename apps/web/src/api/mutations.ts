@@ -121,7 +121,9 @@ export async function mutate<M extends MutationMethod, P extends PathsWith<M>>(
   // `concurrency` is this module's own field, not one openapi-fetch's `request()` knows —
   // spreading the rest of `init` straight into it would otherwise carry it along as a
   // stray property on the fetch init object.
-  const { concurrency, dispatchGuard, ...rest } = init as MutateInit<M, P> & { concurrency?: string }
+  const { concurrency, dispatchGuard, ...rest } = init as MutateInit<M, P> & {
+    concurrency?: string
+  }
 
   const headers: Record<string, string> = {}
   const contentType = mediaType(op.method)

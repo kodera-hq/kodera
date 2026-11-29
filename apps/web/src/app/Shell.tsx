@@ -53,7 +53,11 @@ function AdminAccess({
 }) {
   const client = useContext(QueryClientContext)
   if (client === undefined || base === undefined)
-    return <OrganisationSwitchContext.Provider value={base}>{children}</OrganisationSwitchContext.Provider>
+    return (
+      <OrganisationSwitchContext.Provider value={base}>
+        {children}
+      </OrganisationSwitchContext.Provider>
+    )
   return (
     <AdminAccessWithQueries
       base={base}
@@ -89,7 +93,11 @@ function AdminAccessWithQueries({
     () => ({ ...base, canAdminister: adminSections.length > 0, adminSections }),
     [base, adminSections]
   )
-  return <OrganisationSwitchContext.Provider value={value}>{children}</OrganisationSwitchContext.Provider>
+  return (
+    <OrganisationSwitchContext.Provider value={value}>
+      {children}
+    </OrganisationSwitchContext.Provider>
+  )
 }
 
 /** Focus explicitly so repeated fragment activation also reaches the landmark. */

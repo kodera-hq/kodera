@@ -4,16 +4,12 @@
 import { coreApi } from '../../api/client'
 import type { components } from '../../api/schema'
 
-export type WorkspaceMonetizationOverview =
-  components['schemas']['WorkspaceMonetizationOverview']
-export type WorkspaceBoostCheckoutRequest =
-  components['schemas']['WorkspaceBoostCheckoutRequest']
-export type WorkspaceBoostCheckoutResult =
-  components['schemas']['WorkspaceBoostCheckoutResult']
+export type WorkspaceMonetizationOverview = components['schemas']['WorkspaceMonetizationOverview']
+export type WorkspaceBoostCheckoutRequest = components['schemas']['WorkspaceBoostCheckoutRequest']
+export type WorkspaceBoostCheckoutResult = components['schemas']['WorkspaceBoostCheckoutResult']
 export type CreatorConnectOnboardingRequest =
   components['schemas']['CreatorConnectOnboardingRequest']
-export type CreatorConnectOnboardingResult =
-  components['schemas']['CreatorConnectOnboardingResult']
+export type CreatorConnectOnboardingResult = components['schemas']['CreatorConnectOnboardingResult']
 export type VipTierOfferCreateRequest = components['schemas']['VipTierOfferCreateRequest']
 export type VipTierOfferItem = components['schemas']['VipTierOfferItem']
 export type VipPassCheckoutRequest = components['schemas']['VipPassCheckoutRequest']
@@ -23,12 +19,9 @@ export type Dac7ExportDocument = components['schemas']['Dac7ExportDocument']
 export async function fetchWorkspaceMonetization(
   organisationId: string
 ): Promise<WorkspaceMonetizationOverview> {
-  const { data } = await coreApi().GET(
-    '/organisations/{organisation_id}/workspace/monetization',
-    {
-      params: { path: { organisation_id: organisationId } },
-    }
-  )
+  const { data } = await coreApi().GET('/organisations/{organisation_id}/workspace/monetization', {
+    params: { path: { organisation_id: organisationId } },
+  })
   if (!data) throw new Error('missing workspace monetization payload')
   return data
 }

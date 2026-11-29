@@ -128,13 +128,7 @@ describe('workspace document page tree', () => {
 
   it('provides all 4 Core 0.43.0 starter templates plus blank in French and English', () => {
     expect(CORE_STARTER_TEMPLATE_KEYS).toEqual(['spec', 'adr', 'meeting_notes', 'runbook'])
-    expect(ALL_STARTER_TEMPLATE_KEYS).toEqual([
-      'blank',
-      'spec',
-      'adr',
-      'meeting_notes',
-      'runbook',
-    ])
+    expect(ALL_STARTER_TEMPLATE_KEYS).toEqual(['blank', 'spec', 'adr', 'meeting_notes', 'runbook'])
 
     for (const key of ALL_STARTER_TEMPLATE_KEYS) {
       const fr = getDocumentStarterTemplate(key, 'fr')

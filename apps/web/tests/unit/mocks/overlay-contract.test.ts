@@ -437,7 +437,11 @@ describe('the monetization demo responses', () => {
     for (const handler of handlers) {
       const declared = handlerRoute(handler)!
       const route = contract.route(declared.method, declared.path)!
-      const response = (await runHandler(handler, route.method, contract.url(route, declared.path)))!
+      const response = (await runHandler(
+        handler,
+        route.method,
+        contract.url(route, declared.path)
+      ))!
       expect(response.headers.get('X-Request-Id')).toMatch(/^[0-9a-f-]{36}$/)
       if (route.method === 'post') {
         expect(response.status).toBe(403)
@@ -453,7 +457,11 @@ describe('the monetization demo responses', () => {
     const handler = handlers.find((entry) => entry.info.header.endsWith('/dac7-report'))!
     const url = 'https://core.test/api/v1/organisations/demo/workspace/monetization/dac7-report'
     const json = (await runHandler(handler, 'get', `${url}?format=json&year=2025`))!
-    expect(await json.json()).toEqual({ directive: '2021/514/EU', reporting_year: 2025, sellers: [] })
+    expect(await json.json()).toEqual({
+      directive: '2021/514/EU',
+      reporting_year: 2025,
+      sellers: [],
+    })
     const xml = (await runHandler(handler, 'get', `${url}?format=xml&year=2025`))!
     expect(xml.status).toBe(200)
     expect(xml.headers.get('Content-Type')).toBe('application/xml')

@@ -169,9 +169,7 @@ describe('BugReportDialog', () => {
       ['Failed with access_token=', 'syt_', 'YWxpY2U_sample and //evil.example/exfil'].join('')
     )
 
-    expect(screen.getByRole('alert')).toHaveTextContent(
-      /API key or secret token.*URL or deep link/
-    )
+    expect(screen.getByRole('alert')).toHaveTextContent(/API key or secret token.*URL or deep link/)
 
     const consentBox = screen.getByRole('checkbox', {
       name: /I explicitly consent to sending the scrubbed note/,
@@ -245,7 +243,9 @@ describe('BugReportDialog', () => {
   it('reuses the same Idempotency-Key across unchanged 429 and 503 retries', async () => {
     const user = userEvent.setup()
     vi.mocked(submitBugReport)
-      .mockRejectedValueOnce(new ApiProblem({ type: null, status: 429, title: 'Too Many Requests' }))
+      .mockRejectedValueOnce(
+        new ApiProblem({ type: null, status: 429, title: 'Too Many Requests' })
+      )
       .mockRejectedValueOnce(
         new ApiProblem({ type: null, status: 503, title: 'Service Unavailable' })
       )

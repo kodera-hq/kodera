@@ -1692,8 +1692,9 @@ class MatrixRoomClient private constructor(
                     val id = (refObj["id"] as? JsonValue.StringValue)?.value ?: continue
                     val fname = (refObj["filename"] as? JsonValue.StringValue)?.value ?: continue
                     val mime = (refObj["contentType"] as? JsonValue.StringValue)?.value?.let(AttachmentMimeType::fromWire) ?: continue
-                    val size = try { refObj["sizeBytes"]?.integerValue()?.toInt() } catch (_: Exception) { null } ?: continue
-                    val validated = runCatching { AttachmentMetadataRef.create(id, fname, mime, size) }.getOrNull() ?: continue
+                    val size = try { refObj["sizeBytes"]?.integerValue() } catch (_: Exception) { null } ?: continue
+                    if (size !in 1L..AttachmentMetadataRef.MAX_SIZE_BYTES.toLong()) continue
+                    val validated = runCatching { AttachmentMetadataRef.create(id, fname, mime, size.toInt()) }.getOrNull() ?: continue
                     attachments.add(validated)
                 }
             }

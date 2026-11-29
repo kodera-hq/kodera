@@ -164,7 +164,9 @@ describe('Docs 820px Paper Canvas, Icon-Only Ribbon, and Google Drive Explorer (
     // Interactive editor breadcrumb returns directly to the parent Drive folder ("Ingénierie")
     await user.click(screen.getByTestId('docs-breadcrumb-folder-folder-eng'))
     expect(screen.getByTestId('docs-drive-explorer')).toBeInTheDocument()
-    expect(within(screen.getByTestId('drive-breadcrumbs')).getByText('Ingénierie')).toBeInTheDocument()
+    expect(
+      within(screen.getByTestId('drive-breadcrumbs')).getByText('Ingénierie')
+    ).toBeInTheDocument()
 
     expect(container.querySelectorAll('[style]')).toHaveLength(0)
   })
@@ -278,8 +280,9 @@ describe('Docs 820px Paper Canvas, Icon-Only Ribbon, and Google Drive Explorer (
       etag: '"etag-folder-v1"',
     })
 
-    const updateSpy = vi.spyOn(docsApi, 'updateWorkspaceDocument').mockImplementation(
-      async (_org, id, _etag, patch) => ({
+    const updateSpy = vi
+      .spyOn(docsApi, 'updateWorkspaceDocument')
+      .mockImplementation(async (_org, id, _etag, patch) => ({
         document: {
           id,
           parentId: null,
@@ -289,8 +292,7 @@ describe('Docs 820px Paper Canvas, Icon-Only Ribbon, and Google Drive Explorer (
           updatedAt: '2026-11-19T14:01:00.000Z',
         },
         etag: '"etag-folder-v2"',
-      })
-    )
+      }))
 
     render(<WorkspaceCollaborativeDocs organisationId="org-vercelli" />)
 
@@ -304,9 +306,14 @@ describe('Docs 820px Paper Canvas, Icon-Only Ribbon, and Google Drive Explorer (
 
     await waitFor(() => expect(createSpy).toHaveBeenCalledTimes(1))
     await waitFor(() =>
-      expect(updateSpy).toHaveBeenCalledWith('org-vercelli', 'folder-remote-1', '"etag-folder-v1"', {
-        markdown: expect.stringContaining(FOLDER_MARKDOWN_MARKER),
-      })
+      expect(updateSpy).toHaveBeenCalledWith(
+        'org-vercelli',
+        'folder-remote-1',
+        '"etag-folder-v1"',
+        {
+          markdown: expect.stringContaining(FOLDER_MARKDOWN_MARKER),
+        }
+      )
     )
 
     // Open the folder's index note in the 820px editor: ProseMirror and Markdown textarea NEVER show raw <!-- kodera:drive-folder -->

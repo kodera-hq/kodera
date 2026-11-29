@@ -128,9 +128,7 @@ describe('Espace encrypted draft persistence and boundary quarantine', () => {
 
     h.lease.update({ text: 'Final encrypted draft' })
     await vi.advanceTimersByTimeAsync(300)
-    await vi.waitFor(() =>
-      expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(1)
-    )
+    await vi.waitFor(() => expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(1))
 
     // Verify raw IndexedDB and sessionStorage contain zero plaintext or reply target IDs.
     expect(sessionStorage.length).toBe(0)
@@ -210,13 +208,9 @@ describe('Espace encrypted draft persistence and boundary quarantine', () => {
     const h = harness('ordinary', idb)
     h.lease.update({ text: 'Earlier draft' })
     await vi.advanceTimersByTimeAsync(300)
-    await vi.waitFor(() =>
-      expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(1)
-    )
+    await vi.waitFor(() => expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(1))
     h.boundary('confidential-unavailable')
-    await vi.waitFor(() =>
-      expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(0)
-    )
+    await vi.waitFor(() => expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(0))
     expect(sessionStorage.length).toBe(0)
     expect(h.lease.read().text).toBe('')
     h.close()
@@ -238,15 +232,11 @@ describe('Espace encrypted draft persistence and boundary quarantine', () => {
     const h = harness('ordinary', idb)
     h.lease.update({ text: 'Earlier ordinary draft' })
     h.lease.release()
-    await vi.waitFor(() =>
-      expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(1)
-    )
+    await vi.waitFor(() => expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(1))
     h.boundary('confidential-unavailable')
     const next = h.memory.attachView(h.store, { organisation_id: 'organisation' }, '!room')
     expect(next.read().text).toBe('')
-    await vi.waitFor(() =>
-      expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(0)
-    )
+    await vi.waitFor(() => expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(0))
     expect(sessionStorage.length).toBe(0)
     next.release()
     h.close()
@@ -257,9 +247,7 @@ describe('Espace encrypted draft persistence and boundary quarantine', () => {
     const h = harness('ordinary', idb)
     h.lease.update({ text: 'Cold-start preserved draft', threadText: 'Cold-start thread' })
     await vi.advanceTimersByTimeAsync(300)
-    await vi.waitFor(() =>
-      expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(1)
-    )
+    await vi.waitFor(() => expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(1))
     h.close()
 
     // Restart where cached channel resolution attaches the view while live room boundary is `'unknown'` before `/sync`.
@@ -284,9 +272,7 @@ describe('Espace encrypted draft persistence and boundary quarantine', () => {
     expect(coldProtected.lease.read().text).toBe('')
     expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(1)
     coldProtected.boundary('confidential-unavailable')
-    await vi.waitFor(() =>
-      expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(0)
-    )
+    await vi.waitFor(() => expect(idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').size).toBe(0))
     expect(coldProtected.lease.read().text).toBe('')
     coldProtected.close()
   })

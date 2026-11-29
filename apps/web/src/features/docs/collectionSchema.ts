@@ -15,14 +15,7 @@ export type CollectionPropertyKind =
   | 'text'
 
 export type WireCollectionPropertyType =
-  | 'text'
-  | 'number'
-  | 'checkbox'
-  | 'date'
-  | 'url'
-  | 'select'
-  | 'multi_select'
-  | 'person'
+  'text' | 'number' | 'checkbox' | 'date' | 'url' | 'select' | 'multi_select' | 'person'
 
 export type CollectionViewKind = 'table' | 'board' | 'list'
 
@@ -58,15 +51,7 @@ export type CollectionCellValue =
   | { readonly kind: 'text'; readonly value: string | null }
 
 export type CollectionFilterOperator =
-  | 'eq'
-  | 'ne'
-  | 'contains'
-  | 'lt'
-  | 'lte'
-  | 'gt'
-  | 'gte'
-  | 'is_empty'
-  | 'is_not_empty'
+  'eq' | 'ne' | 'contains' | 'lt' | 'lte' | 'gt' | 'gte' | 'is_empty' | 'is_not_empty'
 
 export interface CollectionSortRule {
   readonly propertyId: string
@@ -248,7 +233,9 @@ export function validateCollectionUrl(
 
 export function validateCollectionDate(
   raw: string | null | undefined
-): { readonly ok: true; readonly value: string | null } | { readonly ok: false; readonly reason: 'invalid_date' } {
+):
+  | { readonly ok: true; readonly value: string | null }
+  | { readonly ok: false; readonly reason: 'invalid_date' } {
   if (raw === null || raw === undefined) {
     return { ok: true, value: null }
   }
@@ -340,9 +327,7 @@ export function validateCollectionPropertyValue(
     }
 
     case 'due_date': {
-      const checked = validateCollectionDate(
-        rawValue as string | null | undefined
-      )
+      const checked = validateCollectionDate(rawValue as string | null | undefined)
       if (!checked.ok) return checked
       return { ok: true, cell: { kind: 'due_date', value: checked.value } }
     }
@@ -391,11 +376,7 @@ export function validateCollectionSchema(
   const propById = new Map<string, CollectionPropertyDef>()
 
   for (const prop of properties) {
-    if (
-      !PROPERTY_ID_RE.test(prop.id) ||
-      prop.name.trim().length === 0 ||
-      prop.name.length > 100
-    ) {
+    if (!PROPERTY_ID_RE.test(prop.id) || prop.name.trim().length === 0 || prop.name.length > 100) {
       return { ok: false, reason: 'invalid_property_definition' }
     }
     if (propIds.has(prop.id)) {
@@ -479,7 +460,10 @@ export function defaultCellForProperty(property: CollectionPropertyDef): Collect
   }
 }
 
-export function optionToneForIndex(index: number, option?: CollectionSelectOptionItem): CollectionTagTone {
+export function optionToneForIndex(
+  index: number,
+  option?: CollectionSelectOptionItem
+): CollectionTagTone {
   if (option?.tone) return option.tone
   const tones: readonly CollectionTagTone[] = [1, 2, 3, 4, 5, 6]
   return tones[Math.abs(index) % tones.length] ?? 1
@@ -547,8 +531,7 @@ export function computeCollectionRollups(
         propertyName: prop.name,
         checkedCount,
         totalCount: filteredCount,
-        checkedPercent:
-          filteredCount > 0 ? Math.round((checkedCount / filteredCount) * 100) : 0,
+        checkedPercent: filteredCount > 0 ? Math.round((checkedCount / filteredCount) * 100) : 0,
       }
     } else if (prop.kind === 'number') {
       let count = 0
@@ -622,10 +605,7 @@ function cellTextForSearch(
   }
 }
 
-function matchesFilterRule(
-  row: EnrichedCollectionRow,
-  rule: CollectionFilterRule
-): boolean {
+function matchesFilterRule(row: EnrichedCollectionRow, rule: CollectionFilterRule): boolean {
   const cell = row.values[rule.propertyId]
   if (rule.operator === 'is_empty') {
     if (!cell) return true
@@ -707,9 +687,7 @@ function compareCells(
   }
 
   if (
-    (property.kind === 'status' ||
-      property.kind === 'priority' ||
-      property.kind === 'select') &&
+    (property.kind === 'status' || property.kind === 'priority' || property.kind === 'select') &&
     property.options &&
     property.options.length > 0
   ) {
@@ -1003,7 +981,10 @@ function normalizeWirePropertyType(rawType: string): WireCollectionPropertyType 
   }
 }
 
-function inferPropertyKind(id: string, wireType: WireCollectionPropertyType): CollectionPropertyKind {
+function inferPropertyKind(
+  id: string,
+  wireType: WireCollectionPropertyType
+): CollectionPropertyKind {
   const lower = id.toLowerCase()
   switch (wireType) {
     case 'select':
@@ -1170,13 +1151,11 @@ export function fromWireCollectionView(
   properties: readonly CollectionPropertyDef[]
 ): CollectionViewConfig {
   const propById = new Map(properties.map((p) => [p.id, p]))
-  const filters = raw.filters?.map(
-    (f): CollectionFilterRule => ({
-      propertyId: f.propertyId,
-      operator: f.operator,
-      ...(f.value ? { value: fromWireCollectionValue(f.value, propById.get(f.propertyId)) } : {}),
-    })
-  )
+  const filters = raw.filters?.map((f): CollectionFilterRule => ({
+    propertyId: f.propertyId,
+    operator: f.operator,
+    ...(f.value ? { value: fromWireCollectionValue(f.value, propById.get(f.propertyId)) } : {}),
+  }))
   const common = {
     id: raw.id,
     name: raw.name,

@@ -28,10 +28,7 @@ export interface CalendarTransport {
   deleteEvent: (organisationId: string, eventId: string) => Promise<void>
   exportIcs: (organisationId: string) => Promise<CalendarIcsExportEnvelope>
   listSources: (organisationId: string) => Promise<readonly CaldavSourceItem[]>
-  createSource: (
-    organisationId: string,
-    body: CaldavSourceCreateInput
-  ) => Promise<CaldavSourceItem>
+  createSource: (organisationId: string, body: CaldavSourceCreateInput) => Promise<CaldavSourceItem>
   syncSource: (organisationId: string, sourceId: string) => Promise<CaldavSyncResultPayload>
   deleteSource: (organisationId: string, sourceId: string) => Promise<void>
   listBookingPages: (organisationId: string) => Promise<readonly BookingPageItem[]>
@@ -392,7 +389,8 @@ export function expandCalendarOccurrencesInWindow(
         if (emitted >= maxCount) break
       }
     } else if (freq === 'MONTHLY') {
-      const totalMonths = baseStart.getUTCFullYear() * 12 + baseStart.getUTCMonth() + step * interval
+      const totalMonths =
+        baseStart.getUTCFullYear() * 12 + baseStart.getUTCMonth() + step * interval
       const yr = Math.floor(totalMonths / 12)
       const mo = totalMonths % 12
       const daysInMonth = new Date(Date.UTC(yr, mo + 1, 0)).getUTCDate()

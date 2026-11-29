@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Discard out-of-range attachment metadata without dropping the surrounding message.
+
 - Arrivals now precedes every channel across translated labels and category positions; workspace profile additions remain compatible.
 
 - Preserve calls across overlapping UI and companion sync failures, and recover older call answers through bounded timeline backfill.

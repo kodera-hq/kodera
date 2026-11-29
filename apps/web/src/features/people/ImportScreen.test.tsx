@@ -1,5 +1,10 @@
 import { setImmediate as nodeSetImmediate } from 'node:timers'
-import { focusManager, onlineManager, type QueryClient, useQueryClient } from '@tanstack/react-query'
+import {
+  focusManager,
+  onlineManager,
+  type QueryClient,
+  useQueryClient,
+} from '@tanstack/react-query'
 import { act, fireEvent, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { http, HttpResponse } from 'msw/http'
@@ -630,17 +635,20 @@ describe('Import a list (03-people.md §4.3)', () => {
         }
         const state = queryState()
         const retry = client?.getQueryCache().find({ queryKey })?.options.retry
-        expect(ready(), JSON.stringify({
-          phase,
-          elapsed: Date.now() - virtualStart,
-          readCount: readAt.length,
-          readAt: readAt.slice(0, 8),
-          status: state?.status ?? null,
-          fetchStatus: state?.fetchStatus ?? null,
-          failureCount: state?.fetchFailureCount ?? null,
-          retry: typeof retry === 'number' && Number.isFinite(retry) ? retry : null,
-          timerCount: vi.getTimerCount(),
-        })).toBe(true)
+        expect(
+          ready(),
+          JSON.stringify({
+            phase,
+            elapsed: Date.now() - virtualStart,
+            readCount: readAt.length,
+            readAt: readAt.slice(0, 8),
+            status: state?.status ?? null,
+            fetchStatus: state?.fetchStatus ?? null,
+            failureCount: state?.fetchFailureCount ?? null,
+            retry: typeof retry === 'number' && Number.isFinite(retry) ? retry : null,
+            timerCount: vi.getTimerCount(),
+          })
+        ).toBe(true)
       }
       async function advance(milliseconds: number) {
         await act(async () => {
@@ -685,37 +693,54 @@ describe('Import a list (03-people.md §4.3)', () => {
         ]
       )
       unmount = mounted.unmount
-      await settle('actual initial response and polling observer committed', () =>
-        readAt.length === 1 && queryState()?.status === 'success' &&
-        queryState()?.fetchStatus === 'idle' && queryState()?.data?.value.id === record.id &&
-        queryState()?.data?.value.state === 'validating' &&
-        client?.getQueryCache().find({ queryKey })?.options.retry === POLL_RETRIES &&
-        screen.queryByText('Adresse mail') !== null
+      await settle(
+        'actual initial response and polling observer committed',
+        () =>
+          readAt.length === 1 &&
+          queryState()?.status === 'success' &&
+          queryState()?.fetchStatus === 'idle' &&
+          queryState()?.data?.value.id === record.id &&
+          queryState()?.data?.value.state === 'validating' &&
+          client?.getQueryCache().find({ queryKey })?.options.retry === POLL_RETRIES &&
+          screen.queryByText('Adresse mail') !== null
       )
       expect(queryState()?.data?.value).toEqual(record)
       expect(screen.getByText('Adresse mail')).toBeVisible()
       await advance(1000)
-      await settle('actual poll failure settled before its retry timer', () =>
-        readAt.length === 2 && queryState()?.fetchFailureCount === 1
+      await settle(
+        'actual poll failure settled before its retry timer',
+        () => readAt.length === 2 && queryState()?.fetchFailureCount === 1
       )
-      for (const [delay, reads, failures] of [[1000, 3, 2], [2000, 4, 3]] as const) {
+      for (const [delay, reads, failures] of [
+        [1000, 3, 2],
+        [2000, 4, 3],
+      ] as const) {
         await advance(delay)
-        await settle(`actual retry ${failures} settled before its next timer`, () =>
-          readAt.length === reads && queryState()?.fetchFailureCount === failures
+        await settle(
+          `actual retry ${failures} settled before its next timer`,
+          () => readAt.length === reads && queryState()?.fetchFailureCount === failures
         )
       }
       await advance(4000)
-      await settle('terminal retry failure settled before the UI notification tick', () =>
-        readAt.length === 5 && queryState()?.fetchFailureCount === 4 &&
-        queryState()?.status === 'error' && queryState()?.fetchStatus === 'idle'
+      await settle(
+        'terminal retry failure settled before the UI notification tick',
+        () =>
+          readAt.length === 5 &&
+          queryState()?.fetchFailureCount === 4 &&
+          queryState()?.status === 'error' &&
+          queryState()?.fetchStatus === 'idle'
       )
       // A nested zero-delay notification can be due on the next fake millisecond.
       // Advance only after retries have stopped; the remaining window accounts for it.
       await advance(1)
-      await settle('actual final failure stopped fetching and reached the screen', () =>
-        readAt.length === 5 && queryState()?.fetchFailureCount === 4 &&
-        queryState()?.status === 'error' && queryState()?.fetchStatus === 'idle' &&
-        screen.queryByText(UNAVAILABLE) !== null
+      await settle(
+        'actual final failure stopped fetching and reached the screen',
+        () =>
+          readAt.length === 5 &&
+          queryState()?.fetchFailureCount === 4 &&
+          queryState()?.status === 'error' &&
+          queryState()?.fetchStatus === 'idle' &&
+          screen.queryByText(UNAVAILABLE) !== null
       )
       // The first read, one poll, then three retries spaced 1 s, 2 s, 4 s.
       expect(readAt).toHaveLength(5)
@@ -729,17 +754,22 @@ describe('Import a list (03-people.md §4.3)', () => {
       expect(remainingStoppedWindow).toBeGreaterThanOrEqual(0)
       expect(remainingStoppedWindow).toBeLessThanOrEqual(59_900)
       await advance(remainingStoppedWindow)
-      await settle('polling remains stopped through the original virtual window', () =>
-        queryState()?.status === 'error' && queryState()?.fetchStatus === 'idle'
+      await settle(
+        'polling remains stopped through the original virtual window',
+        () => queryState()?.status === 'error' && queryState()?.fetchStatus === 'idle'
       )
       expect(readAt).toHaveLength(5)
       expect(screen.getByText(UNAVAILABLE)).toBeVisible()
       failing = false
       fireEvent.click(screen.getByRole('button', { name: 'Réessayer' }))
       await advance(100)
-      await settle('manual retry actually read fresh ready state', () =>
-        readAt.length === 6 && queryState()?.status === 'success' &&
-        queryState()?.fetchStatus === 'idle' && queryState()?.data?.value.state === 'ready'
+      await settle(
+        'manual retry actually read fresh ready state',
+        () =>
+          readAt.length === 6 &&
+          queryState()?.status === 'success' &&
+          queryState()?.fetchStatus === 'idle' &&
+          queryState()?.data?.value.state === 'ready'
       )
       expect(readAt).toHaveLength(6)
       expect(screen.queryByText(UNAVAILABLE)).toBeNull()

@@ -99,27 +99,20 @@ xcodebuild -project Kodera.xcodeproj -scheme KoderaAppTests -configuration Debug
   CODE_SIGNING_ALLOWED=NO ENABLE_TESTABILITY=YES \
   KODERA_CORE_ORIGIN= KODERA_ISSUER_ORIGINS= KODERA_IOS_CLIENT_ID= \
   KODERA_DEV_ISSUER= KODERA_CONSOLE_ORIGIN= KODERA_OFFLINE_ACCESS=NO
-xcrun xcresulttool get test-results summary --path "$A2_RESULTS/run.xcresult" --format json > "$A2_RESULTS/summary.json"
-xcrun xcresulttool get test-results tests --path "$A2_RESULTS/run.xcresult" --format json > "$A2_RESULTS/tests.json"
+xcrun xcresulttool get test-results summary --path "$A2_RESULTS/run.xcresult" > "$A2_RESULTS/summary.json"
+xcrun xcresulttool get test-results tests --path "$A2_RESULTS/run.xcresult" > "$A2_RESULTS/tests.json"
 ```
 
 Never copy packages, checkouts, artifacts, private configuration or old workspace metadata. Record source/destination lock hashes and byte equality; a lock schema/originHash/graph mismatch stops the attempt without rewriting it or resolving packages. Shut down only the selected device if this invocation booted it, and release every fixture gate/whole worker before cleanup. Preserve all logs and result bundles.
 
-Extract the workflow's exact inline result validator for local evidence; this keeps the expected method set and refusal checks identical:
+Run the same checked-in result validator that mobile CI uses, including its refusal tests:
 
 ```sh
-python3 - "$A2_RESULTS/validate.py" <<'PY'
-from pathlib import Path
-import sys
-lines = Path('.github/workflows/ci.yml').read_text().splitlines()
-start = next(i for i, line in enumerate(lines) if '# A2_VALIDATOR_BEGIN' in line)
-end = next(i for i, line in enumerate(lines) if '# A2_VALIDATOR_END' in line)
-Path(sys.argv[1]).write_text('\n'.join(line[10:] for line in lines[start + 1:end]) + '\n')
-PY
-python3 "$A2_RESULTS/validate.py" "$A2_RESULTS/summary.json" "$A2_RESULTS/tests.json"
+python3 -m unittest discover -s scripts/ci -p test_app_session_results.py
+python3 scripts/ci/validate-app-session-results.py "$A2_RESULTS/summary.json" "$A2_RESULTS/tests.json"
 ```
 
-The validator rejects zero, missing, duplicate, unknown or skipped methods and mismatched summary totals, and proves refusal of malformed/empty/omitted-method evidence before trusting a result. A successful build with zero tests is not acceptance. For the first smoke, filter only `.../testActualCompositionSmoke` and set validator `A2_EXPECTED_METHODS=testActualCompositionSmoke`. A separately scoped sensitivity run removes only the actual App `FirstLaunch.requireWipe(defaults: defaults)` call: filter `.../testCurrentLateFailedWipeRearmsNextLaunch` and validate with that method plus `A2_EXPECT_FAILURE=1`. Require its named marker failure after the genuine failed wipe; compiler/discovery/timeouts are not sensitivity. Restore exact source bytes before the full class green. Attempts and time/disk limits must be allocated in advance; a setup or behavior surprise stops without an automatic extra run.
+The validator rejects zero, missing, duplicate, unknown or skipped methods and mismatched summary totals, and its unit suite proves refusal of malformed, empty and omitted-method evidence. A successful build with zero tests is not acceptance. For the first smoke, filter only `.../testActualCompositionSmoke` and set validator `A2_EXPECTED_METHODS=testActualCompositionSmoke`. A separately scoped sensitivity run removes only the actual App `FirstLaunch.requireWipe(defaults: defaults)` call: filter `.../testCurrentLateFailedWipeRearmsNextLaunch` and validate with that method plus `A2_EXPECT_FAILURE=1`. Require its named marker failure after the genuine failed wipe; compiler/discovery/timeouts are not sensitivity. Restore exact source bytes before the full class green. Attempts and time/disk limits must be allocated in advance; a setup or behavior surprise stops without an automatic extra run.
 
 Cancelled old member/workspace cases prove actual URLProtocol stop and whole-worker cleanup with independent G2 success. They do not prove late decoded old data. The old sign-out case uses a test-only public bounded revocation wait of zero and a held synthetic revoke to deliver its captured failed-wipe completion after G2 loads; production defaults stay unchanged. The current-owner failed-wipe case uses a NEW service/coordinator on simulated next launch over the same retained store/defaults. These source checks do not qualify real Keychain/reinstall interruption, provider revocation safety, browser/device UX, signing, distribution or the later accepted-owner bridge. The identity reader remains unwired.
 

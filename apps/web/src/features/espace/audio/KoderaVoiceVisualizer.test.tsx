@@ -24,7 +24,13 @@ describe('KoderaVoiceVisualizer', () => {
   beforeEach(() => {
     streamTracks.length = 0
     vi.useFakeTimers({
-      toFake: ['requestAnimationFrame', 'cancelAnimationFrame', 'setInterval', 'clearInterval', 'performance'],
+      toFake: [
+        'requestAnimationFrame',
+        'cancelAnimationFrame',
+        'setInterval',
+        'clearInterval',
+        'performance',
+      ],
     })
 
     class FakeMediaStream {

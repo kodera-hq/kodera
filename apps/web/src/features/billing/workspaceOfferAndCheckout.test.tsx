@@ -64,9 +64,9 @@ describe('Stripe Checkout redirect URL allowlist validation', () => {
       'https://checkout.stripe.com/c/pay/cs live',
       '',
     ]) {
-      expect(
-        isAllowedCheckoutRedirectUrl(unsafeUrl, { allowSyntheticTestHosts: false })
-      ).toBe(false)
+      expect(isAllowedCheckoutRedirectUrl(unsafeUrl, { allowSyntheticTestHosts: false })).toBe(
+        false
+      )
     }
   })
 

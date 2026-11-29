@@ -291,10 +291,7 @@ export async function deriveSFrameSenderKeyMaterial(
   }
 }
 
-export function computeSFrameNonce(
-  baseSalt: Uint8Array,
-  counter: bigint
-): Uint8Array<ArrayBuffer> {
+export function computeSFrameNonce(baseSalt: Uint8Array, counter: bigint): Uint8Array<ArrayBuffer> {
   need(baseSalt.byteLength === 12)
   const nonce = new Uint8Array(baseSalt)
   const ctrBytes = u64be(counter)
@@ -356,8 +353,7 @@ class SlidingReplayWindow1024 {
 
   commit(counter: bigint): void {
     this.check(counter)
-    const nextHighest =
-      this.#highest === null || counter > this.#highest ? counter : this.#highest
+    const nextHighest = this.#highest === null || counter > this.#highest ? counter : this.#highest
     this.#highest = nextHighest
     this.#seen.add(counter)
     const floor =
@@ -435,9 +431,7 @@ export function createSFrameMediaSession(
   )
   const initialGeneration = options.senderGeneration ?? randomNonZeroU64()
   need(
-    typeof initialGeneration === 'bigint' &&
-      initialGeneration > 0n &&
-      initialGeneration <= MAX_U64
+    typeof initialGeneration === 'bigint' && initialGeneration > 0n && initialGeneration <= MAX_U64
   )
   const now = options.now ?? (() => Date.now())
 
@@ -651,10 +645,7 @@ export function createSFrameMediaSession(
           const { header, bytesRead } = decodeSFrameHeader(remainder)
           need(remainder.byteLength >= bytesRead + SFRAME_SENDER_GENERATION_BYTES + 16)
           const headerBytes = remainder.subarray(0, bytesRead)
-          const genSlice = remainder.subarray(
-            bytesRead,
-            bytesRead + SFRAME_SENDER_GENERATION_BYTES
-          )
+          const genSlice = remainder.subarray(bytesRead, bytesRead + SFRAME_SENDER_GENERATION_BYTES)
           const senderGen = new DataView(
             genSlice.buffer,
             genSlice.byteOffset,
@@ -898,11 +889,7 @@ export function createMediaCryptoSession(
     },
     isActive: () => cryptor.isActive(),
     close: () => cryptor.close(),
-    seal: (
-      frame: Uint8Array,
-      kind: ConfidentialTrackKind,
-      _frameOptions?: SFrameFrameOptions
-    ) => {
+    seal: (frame: Uint8Array, kind: ConfidentialTrackKind, _frameOptions?: SFrameFrameOptions) => {
       need(kind === 'audio' || kind === 'video')
       return cryptor.seal(frame, kind)
     },
@@ -998,10 +985,7 @@ export function hostMediaCryptoSession(
   hostOptions?: HostMediaSessionOptions
 ) {
   const scope = mediaContext(context)
-  let session:
-      | ReturnType<typeof createMediaCryptoSession>
-      | SFrameMediaSessionHandle
-      | undefined,
+  let session: ReturnType<typeof createMediaCryptoSession> | SFrameMediaSessionHandle | undefined,
     activeProtocol: ConfidentialMediaProtocol = hostOptions?.protocol ?? 'ksm1',
     configuredPrefixLen: number | undefined = hostOptions?.unencryptedPrefixLength,
     closed = false,

@@ -11,9 +11,7 @@ import { dirname, join, resolve } from 'node:path'
 import { runInNewContext } from 'node:vm'
 import { describe, expect, it } from 'vitest'
 
-const packageDirectory = dirname(
-  dirname(createRequire(import.meta.url).resolve('livekit-client'))
-)
+const packageDirectory = dirname(dirname(createRequire(import.meta.url).resolve('livekit-client')))
 const bundle = readFileSync(join(packageDirectory, 'dist/livekit-client.esm.mjs'), 'utf8')
 const BUILDERS = [
   'toWebsocketUrl',

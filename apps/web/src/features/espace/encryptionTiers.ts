@@ -10,16 +10,10 @@
 //   newcomers retain instant history, connectors, and opt-in AI with zero fake E2EE padlock.
 
 export type ConversationSurfaceKind =
-  | 'direct_message'
-  | 'private_group_dm'
-  | 'private_call'
-  | 'team_channel'
-  | 'public_channel'
+  'direct_message' | 'private_group_dm' | 'private_call' | 'team_channel' | 'public_channel'
 
 export type ConversationEncryptionTier =
-  | 'tier-1-default-e2ee'
-  | 'tier-2-opt-in-confidential'
-  | 'tier-3-standard-channel'
+  'tier-1-default-e2ee' | 'tier-2-opt-in-confidential' | 'tier-3-standard-channel'
 
 export function defaultE2eeForConversationSurface(surface: ConversationSurfaceKind): boolean {
   switch (surface) {

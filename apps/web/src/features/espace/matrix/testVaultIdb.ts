@@ -17,8 +17,7 @@ interface StoredDb {
 
 function isAnyArrayBuffer(value: unknown): value is ArrayBuffer {
   return (
-    value instanceof ArrayBuffer ||
-    Object.prototype.toString.call(value) === '[object ArrayBuffer]'
+    value instanceof ArrayBuffer || Object.prototype.toString.call(value) === '[object ArrayBuffer]'
   )
 }
 
@@ -54,7 +53,10 @@ function clonePreservingCryptoKey<T>(value: T): T {
   return copy as T
 }
 
-function makeRequest<T>(executor: () => T, onSettled?: (ok: boolean, error?: unknown) => void): IDBRequest<T> {
+function makeRequest<T>(
+  executor: () => T,
+  onSettled?: (ok: boolean, error?: unknown) => void
+): IDBRequest<T> {
   const req: {
     result: T
     error: DOMException | null
@@ -426,7 +428,8 @@ export function createTestVaultIndexedDb(options?: {
         const handle = new MockIdbDatabase(name, existing)
         if (options?.forceRelaxedDurability) {
           const origTx = handle.transaction.bind(handle)
-          handle.transaction = (stores, mode, _opts) => origTx(stores, mode, { durability: 'relaxed' })
+          handle.transaction = (stores, mode, _opts) =>
+            origTx(stores, mode, { durability: 'relaxed' })
         }
         req.result = handle as unknown as IDBDatabase
 

@@ -34,7 +34,9 @@ function Arrival({
       }
       dateTime={iso}
       timeLabel={
-        iso === undefined ? undefined : formatTime(iso, i18n.resolvedLanguage === 'en' ? 'en' : 'fr')
+        iso === undefined
+          ? undefined
+          : formatTime(iso, i18n.resolvedLanguage === 'en' ? 'en' : 'fr')
       }
       waved={waved}
       disabled={!canReact}

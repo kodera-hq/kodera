@@ -1,16 +1,16 @@
 import type { AuthLifetime } from '../../auth/AuthProvider'
-import type * as Consent from './consent'
+import { bindTelemetryScope, type TelemetryScope } from './consent'
 
-/** The owner and its authority must both survive the optional consent module's import. */
+/** The owner and its authority must both survive the deferred consent binding. */
 export function deferTelemetryScopeBinding(
-  scope: Consent.TelemetryScope,
+  scope: TelemetryScope,
   lifetime: AuthLifetime,
-  loadConsent?: () => Promise<Pick<typeof Consent, 'bindTelemetryScope'>>
+  loadConsent?: () => Promise<{ bindTelemetryScope: typeof bindTelemetryScope }>
 ): () => void {
   const stamp = lifetime.getRetirementStamp()
   let live = true
   let clear: (() => void) | undefined
-  void (loadConsent ? loadConsent() : import('./consent'))
+  void (loadConsent ? loadConsent() : Promise.resolve({ bindTelemetryScope }))
     .then(({ bindTelemetryScope }) => {
       if (live && lifetime.hasUsableCredential() && lifetime.getRetirementStamp() === stamp)
         clear = bindTelemetryScope(scope, lifetime)

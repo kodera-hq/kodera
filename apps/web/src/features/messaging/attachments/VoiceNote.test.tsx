@@ -58,7 +58,10 @@ describe('Async Voice Notes preflight, recording guardrail, playback, and AI tra
 
   it('validates OggS, WebM EBML, and MP4 ftyp magic signatures and rejects mismatched headers', () => {
     expect(
-      preflight({ name: 'note.ogg', type: 'audio/ogg;codecs=opus', size: OGG_BYTES.length }, OGG_BYTES)
+      preflight(
+        { name: 'note.ogg', type: 'audio/ogg;codecs=opus', size: OGG_BYTES.length },
+        OGG_BYTES
+      )
     ).toEqual({
       ok: true,
       filename: 'note.ogg',
@@ -96,11 +99,7 @@ describe('Async Voice Notes preflight, recording guardrail, playback, and AI tra
   it('disables VoiceNoteRecorder when !plaintextPermitted so confidential rooms never capture plaintext audio', () => {
     const queue = new AttachmentQueue(ORG_ID, async () => UPLOADED_ATTACHMENT)
     render(
-      <VoiceNoteRecorder
-        roomId="!conf:acme.kodera.io"
-        uploads={queue}
-        plaintextPermitted={false}
-      />
+      <VoiceNoteRecorder roomId="!conf:acme.kodera.io" uploads={queue} plaintextPermitted={false} />
     )
     const btn = screen.getByTestId('voice-note-record')
     expect(btn).toBeDisabled()

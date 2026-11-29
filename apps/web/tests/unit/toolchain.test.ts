@@ -220,7 +220,10 @@ describe('installs', () => {
       JSON.parse(readWorkspaceRoot('packages/design-tokens/package.json')) as { scripts?: object }
     ).scripts
     for (const hook of ['prepare', 'prepack', 'postpack', 'preinstall', 'install', 'postinstall']) {
-      expect(tokenScripts ?? {}, `@kodera/design-tokens runs \`${hook}\` when installed`).not.toHaveProperty(hook)
+      expect(
+        tokenScripts ?? {},
+        `@kodera/design-tokens runs \`${hook}\` when installed`
+      ).not.toHaveProperty(hook)
     }
     const fromGit = Object.entries(lock.packages)
       .filter(([, entry]) => entry.resolved?.startsWith('git+') === true)

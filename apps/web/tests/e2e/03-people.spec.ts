@@ -422,9 +422,7 @@ test('people/recovery: discards the draft for a changed fresh Core owner', async
   await expect(page).toHaveURL(/\/acme-sa\/people\/invite$/)
   await expect(field).toHaveValue('')
   await expect
-    .poll(() =>
-      page.evaluate(() => sessionStorage.getItem('kodera.web.people.invitationRecovery'))
-    )
+    .poll(() => page.evaluate(() => sessionStorage.getItem('kodera.web.people.invitationRecovery')))
     .toBeNull()
   expect(posts).toBe(0)
 })
@@ -466,9 +464,7 @@ test('people/recovery: explicit logout clears a production-saved draft after den
   await page.getByRole('menuitem', { name: 'Se déconnecter' }).click()
   await expect(page).toHaveURL(/\/login$/)
   await expect
-    .poll(() =>
-      page.evaluate(() => sessionStorage.getItem('kodera.web.people.invitationRecovery'))
-    )
+    .poll(() => page.evaluate(() => sessionStorage.getItem('kodera.web.people.invitationRecovery')))
     .toBeNull()
   expect(await page.evaluate(() => sessionStorage.getItem('unrelated-control'))).toBe('keep')
 })

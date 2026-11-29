@@ -186,7 +186,10 @@ export function BookingPublicPage({
           </header>
 
           {error !== null && (
-            <p role="alert" className="rounded-md bg-c-bad-soft px-3 py-2 text-xs font-medium text-c-bad-ink">
+            <p
+              role="alert"
+              className="rounded-md bg-c-bad-soft px-3 py-2 text-xs font-medium text-c-bad-ink"
+            >
               {error}
             </p>
           )}

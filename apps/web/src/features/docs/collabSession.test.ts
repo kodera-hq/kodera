@@ -22,7 +22,10 @@ import {
 const offlineUpdates = new Map<string, Uint8Array[]>()
 vi.mock('y-indexeddb', () => ({
   IndexeddbPersistence: class {
-    constructor(private name: string, private doc: Y.Doc) {
+    constructor(
+      private name: string,
+      private doc: Y.Doc
+    ) {
       this.doc.on('update', this.store)
     }
     private store = (update: Uint8Array, origin: unknown) => {
@@ -334,17 +337,23 @@ describe('CollabSessionController and Yjs transport rules', () => {
     const deleteDatabase = vi.fn((name: string) => offlineUpdates.delete(name))
     vi.stubGlobal('indexedDB', { open: vi.fn(), deleteDatabase })
     const sockets: MockCollabSocket[] = []
-    const makeSession = (documentId: string) => new CollabSessionController({
-      documentId, scopeKey: 'org', user: { id: 'editor', name: 'Editor' },
-      fetchSession: async () => ({
-        wsUrl: 'wss://example.test/collab', token: 'ticket', role: 'editor', expiresAt: '',
-      }),
-      webSocketFactory: () => {
-        const socket = new MockCollabSocket(() => undefined)
-        sockets.push(socket)
-        return socket
-      },
-    })
+    const makeSession = (documentId: string) =>
+      new CollabSessionController({
+        documentId,
+        scopeKey: 'org',
+        user: { id: 'editor', name: 'Editor' },
+        fetchSession: async () => ({
+          wsUrl: 'wss://example.test/collab',
+          token: 'ticket',
+          role: 'editor',
+          expiresAt: '',
+        }),
+        webSocketFactory: () => {
+          const socket = new MockCollabSocket(() => undefined)
+          sockets.push(socket)
+          return socket
+        },
+      })
     const churn = (prefix: string) => {
       for (let i = 0; i < 65; i++) makeSession(prefix + i).destroy()
     }
@@ -400,11 +409,17 @@ describe('CollabSessionController and Yjs transport rules', () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const sockets: MockCollabSocket[] = []
     const fetchSession = vi.fn(async () => ({
-      wsUrl: 'wss://example.test/collab', token: 'ticket', role: 'editor' as const, expiresAt: '',
+      wsUrl: 'wss://example.test/collab',
+      token: 'ticket',
+      role: 'editor' as const,
+      expiresAt: '',
     }))
     const ctrl = new CollabSessionController({
-      documentId: 'revoked', scopeKey: 'org', user: { id: 'editor', name: 'Editor' },
-      enableOfflineBuffer: false, fetchSession,
+      documentId: 'revoked',
+      scopeKey: 'org',
+      user: { id: 'editor', name: 'Editor' },
+      enableOfflineBuffer: false,
+      fetchSession,
       webSocketFactory: () => {
         const socket = new MockCollabSocket(() => undefined)
         sockets.push(socket)

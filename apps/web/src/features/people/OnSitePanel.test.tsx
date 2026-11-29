@@ -352,9 +352,7 @@ describe('OnSitePanel (03-people.md §4.4)', () => {
   it('says the sheet has expired when deactivation conflicts', async () => {
     const user = userEvent.setup()
     renderPanel([enrolmentActive()])
-    server.use(
-      http.delete(`${TOKENS}/:id`, () => problem('https://kodera.io/problems/conflict'))
-    )
+    server.use(http.delete(`${TOKENS}/:id`, () => problem('https://kodera.io/problems/conflict')))
     const row = (await screen.findByText(/^12 places · 5 utilisées/)).closest('li') as HTMLElement
     await user.click(within(row).getByRole('button', { name: 'Désactiver' }))
     const dialog = await screen.findByRole('dialog')

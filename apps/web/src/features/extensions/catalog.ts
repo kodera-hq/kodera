@@ -277,7 +277,8 @@ export const OFFICIAL_EXTENSIONS_CATALOG: readonly OfficialExtensionDescriptor[]
         slashCommand: '/gh',
         usage: '/gh [pr|checks|triage|status] <owner/repo>',
         description: 'Inspecte les pull requests, statuts CI ou tickets GitHub du dépôt.',
-        descriptionEn: 'Inspect pull requests, CI checks, or triage issues for a GitHub repository.',
+        descriptionEn:
+          'Inspect pull requests, CI checks, or triage issues for a GitHub repository.',
       },
     ],
     defaultWebhookExample: 'https://hooks.exemple-organisation.fr/kodera/github',
@@ -535,8 +536,7 @@ export const OFFICIAL_EXTENSIONS_CATALOG: readonly OfficialExtensionDescriptor[]
     verifiedManifest: true,
     description:
       'Partage et épingle les documents collaboratifs Docs directement depuis une commande slash.',
-    descriptionEn:
-      'Shares and pins collaborative Docs pads directly from a slash command.',
+    descriptionEn: 'Shares and pins collaborative Docs pads directly from a slash command.',
     slashCommand: '/doc-pad',
     scopes: Object.freeze<readonly ExtensionCatalogScope[]>([
       'messages:write',

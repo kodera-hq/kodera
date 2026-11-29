@@ -51,9 +51,10 @@ export function wave4BillingPrivacyDemoHandlers(
       return HttpResponse.json(body, { headers: headers() })
     }),
     http.post(`${base}/organisations/:organisation_id/billing/vat-status`, async ({ request }) => {
-      const payload = (await request.json().catch(() => null)) as
-        | { country_code?: unknown; vat_number?: unknown }
-        | null
+      const payload = (await request.json().catch(() => null)) as {
+        country_code?: unknown
+        vat_number?: unknown
+      } | null
       const countryCode =
         typeof payload?.country_code === 'string' && /^[A-Z]{2}$/.test(payload.country_code)
           ? payload.country_code

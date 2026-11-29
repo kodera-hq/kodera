@@ -144,8 +144,9 @@ export function workspaceMigratorDemoHandlers(
       return HttpResponse.json(created, { status: 201, headers: headers() })
     }),
 
-    http.delete(`${workspace}/coexistence/bridges/:bridge_id`, () =>
-      new HttpResponse(null, { status: 204, headers: headers() })
+    http.delete(
+      `${workspace}/coexistence/bridges/:bridge_id`,
+      () => new HttpResponse(null, { status: 204, headers: headers() })
     ),
   ]
 }

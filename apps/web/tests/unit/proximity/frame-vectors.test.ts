@@ -6,12 +6,10 @@
 // every line; this test holds the TypeScript codec (`src/features/proximity/codec.ts`) to the
 // same file, entry for entry.
 //
-// The file arrives with the native change. Until this checkout holds it the whole suite is
-// skipped, by name, and it runs by itself from the day the file is there: nothing to switch on.
 // A line this test cannot read is an error, not a line to step over, so the file cannot grow a
 // kind of entry the web codec is silently not held to.
 
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { ProximityFrame, bytesToHex, hexToBytes } from '@/features/proximity/codec'
@@ -23,7 +21,7 @@ import {
   PROXIMITY_PROTOCOL_VERSION,
 } from '@/features/proximity/types'
 
-/** The file the Rust, Swift and Kotlin implementations read, when this checkout holds it. */
+/** The canonical file shared by Rust, Swift and Kotlin. */
 const SOURCE = join(
   import.meta.dirname,
   '..',
@@ -33,7 +31,6 @@ const SOURCE = join(
   '..',
   'packages/kodera-rs/vectors/proximity-frame-v1.txt'
 )
-const PRESENT = existsSync(SOURCE)
 
 interface FrameEntry {
   readonly name: string
@@ -91,77 +88,74 @@ function transcriptOf(frame: ProximityFrame): Uint8Array {
   )
 }
 
-describe.skipIf(!PRESENT)(
-  'proximity frame v1 vectors (packages/kodera-rs/vectors/proximity-frame-v1.txt; skipped while that file is not in this checkout)',
-  () => {
-    const vectors = PRESENT ? parse(readFileSync(SOURCE, 'utf8')) : parse('')
+describe('proximity frame v1 vectors (packages/kodera-rs/vectors/proximity-frame-v1.txt)', () => {
+  const vectors = parse(readFileSync(SOURCE, 'utf8'))
 
-    it('holds enough entries to mean something', () => {
-      expect(vectors.frames.length).toBeGreaterThanOrEqual(5)
-      expect(vectors.refusals.length).toBeGreaterThanOrEqual(10)
-    })
+  it('holds enough entries to mean something', () => {
+    expect(vectors.frames.length).toBeGreaterThanOrEqual(5)
+    expect(vectors.refusals.length).toBeGreaterThanOrEqual(10)
+  })
 
-    it('agrees with every constant, and knows every constant the file gives', () => {
-      const canonical = ProximityFrame.decode(hexToBytes(vectors.frames[0]!.wireHex))
-      const mine: Readonly<Record<string, string>> = {
-        magic_hex: bytesToHex(ProximityFrame.MAGIC),
-        version: String(PROXIMITY_PROTOCOL_VERSION),
-        fixed_overhead_bytes: String(PROXIMITY_FIXED_OVERHEAD_BYTES),
-        max_frame_bytes: String(MAX_PROXIMITY_FRAME_BYTES),
-        max_text_bytes: String(MAX_PROXIMITY_TEXT_BYTES),
-        max_ttl_hops: String(MAX_PROXIMITY_TTL_HOPS),
-        // The signed label is historical wire data: read back from a transcript, never restated.
-        signing_label_hex: bytesToHex(transcriptOf(canonical).subarray(0, 20)),
-      }
-      expect(Object.fromEntries(vectors.constants)).toEqual(mine)
-    })
+  it('agrees with every constant, and knows every constant the file gives', () => {
+    const canonical = ProximityFrame.decode(hexToBytes(vectors.frames[0]!.wireHex))
+    const mine: Readonly<Record<string, string>> = {
+      magic_hex: bytesToHex(ProximityFrame.MAGIC),
+      version: String(PROXIMITY_PROTOCOL_VERSION),
+      fixed_overhead_bytes: String(PROXIMITY_FIXED_OVERHEAD_BYTES),
+      max_frame_bytes: String(MAX_PROXIMITY_FRAME_BYTES),
+      max_text_bytes: String(MAX_PROXIMITY_TEXT_BYTES),
+      max_ttl_hops: String(MAX_PROXIMITY_TTL_HOPS),
+      // The signed label is historical wire data: read back from a transcript, never restated.
+      signing_label_hex: bytesToHex(transcriptOf(canonical).subarray(0, 20)),
+    }
+    expect(Object.fromEntries(vectors.constants)).toEqual(mine)
+  })
 
-    it('decodes every frame to its stated fields', () => {
-      for (const entry of vectors.frames) {
-        const frame = ProximityFrame.decode(hexToBytes(entry.wireHex))
-        expect(
-          {
-            ttlHops: frame.ttlHops,
-            status: frame.status as number,
-            timestampMs: frame.messageId.timestampMs(),
-            textHex: bytesToHex(new TextEncoder().encode(frame.text)),
-          },
-          entry.name
-        ).toEqual({
-          ttlHops: entry.ttlHops,
-          status: entry.status,
-          timestampMs: entry.timestampMs,
-          textHex: entry.textHex,
-        })
-      }
-    })
+  it('decodes every frame to its stated fields', () => {
+    for (const entry of vectors.frames) {
+      const frame = ProximityFrame.decode(hexToBytes(entry.wireHex))
+      expect(
+        {
+          ttlHops: frame.ttlHops,
+          status: frame.status as number,
+          timestampMs: frame.messageId.timestampMs(),
+          textHex: bytesToHex(new TextEncoder().encode(frame.text)),
+        },
+        entry.name
+      ).toEqual({
+        ttlHops: entry.ttlHops,
+        status: entry.status,
+        timestampMs: entry.timestampMs,
+        textHex: entry.textHex,
+      })
+    }
+  })
 
-    it('encodes every frame back to exactly its wire bytes', () => {
-      for (const entry of vectors.frames)
-        expect(
-          bytesToHex(ProximityFrame.decode(hexToBytes(entry.wireHex)).encode()),
-          entry.name
-        ).toBe(entry.wireHex)
-    })
+  it('encodes every frame back to exactly its wire bytes', () => {
+    for (const entry of vectors.frames)
+      expect(
+        bytesToHex(ProximityFrame.decode(hexToBytes(entry.wireHex)).encode()),
+        entry.name
+      ).toBe(entry.wireHex)
+  })
 
-    it('signs exactly the stated transcript, which leaves the hop count out', () => {
-      for (const entry of vectors.frames) {
-        const frame = ProximityFrame.decode(hexToBytes(entry.wireHex))
-        expect(bytesToHex(transcriptOf(frame)), entry.name).toBe(entry.transcriptHex)
-        const relayed = frame.decrementHop()
-        if (relayed !== null)
-          expect(bytesToHex(transcriptOf(relayed)), `${entry.name}, relayed`).toBe(
-            entry.transcriptHex
-          )
-      }
-    })
+  it('signs exactly the stated transcript, which leaves the hop count out', () => {
+    for (const entry of vectors.frames) {
+      const frame = ProximityFrame.decode(hexToBytes(entry.wireHex))
+      expect(bytesToHex(transcriptOf(frame)), entry.name).toBe(entry.transcriptHex)
+      const relayed = frame.decrementHop()
+      if (relayed !== null)
+        expect(bytesToHex(transcriptOf(relayed)), `${entry.name}, relayed`).toBe(
+          entry.transcriptHex
+        )
+    }
+  })
 
-    it('refuses every frame the file says must be refused', () => {
-      for (const entry of vectors.refusals)
-        expect(() => ProximityFrame.decode(hexToBytes(entry.wireHex)), entry.name).toThrow()
-    })
-  }
-)
+  it('refuses every frame the file says must be refused', () => {
+    for (const entry of vectors.refusals)
+      expect(() => ProximityFrame.decode(hexToBytes(entry.wireHex)), entry.name).toThrow()
+  })
+})
 
 describe('reading the vector file', () => {
   it('reads the three kinds of entry and nothing else', () => {

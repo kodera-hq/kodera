@@ -92,7 +92,8 @@ const MESSAGES = {
     guardPlainBadge: 'Salon non confidentiel',
     archiveErrors: {
       ARCHIVE_EMPTY: 'Sélectionnez une archive non vide.',
-      ARCHIVE_NOT_ZIP: 'Le fichier sélectionné doit être une archive ZIP valide (ou JSON UTF-8 pour Discord).',
+      ARCHIVE_NOT_ZIP:
+        'Le fichier sélectionné doit être une archive ZIP valide (ou JSON UTF-8 pour Discord).',
       ARCHIVE_INLINE_TOO_LARGE:
         'Cette archive dépasse 512 Kio : téléversez-la d’abord comme pièce jointe d’espace puis renseignez son UUID.',
       ARCHIVE_TOO_LARGE: 'L’archive dépasse la limite maximale de 20 Mio.',
@@ -201,7 +202,8 @@ const MESSAGES = {
     guardPlainBadge: 'Non-confidential lock',
     archiveErrors: {
       ARCHIVE_EMPTY: 'Choose a non-empty export file.',
-      ARCHIVE_NOT_ZIP: 'The selected file must carry a valid ZIP header (or UTF-8 JSON for Discord).',
+      ARCHIVE_NOT_ZIP:
+        'The selected file must carry a valid ZIP header (or UTF-8 JSON for Discord).',
       ARCHIVE_INLINE_TOO_LARGE:
         'This archive is 512 KiB or larger: upload it as a workspace attachment first and supply its UUID.',
       ARCHIVE_TOO_LARGE: 'Archive exceeds the 20 MiB maximum limit.',

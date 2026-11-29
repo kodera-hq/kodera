@@ -38,10 +38,7 @@ async function resendOne(invitation: Invitation): Promise<AttemptOutcome> {
     )
     return { invitation, ok: true, completedAt: Date.now() }
   } catch (error) {
-    if (
-      error instanceof ApiProblem &&
-      error.type === 'https://kodera.io/problems/rate-limited'
-    ) {
+    if (error instanceof ApiProblem && error.type === 'https://kodera.io/problems/rate-limited') {
       return { invitation, ok: false, retryAfterS: error.retryAfterS, completedAt: Date.now() }
     }
     return { invitation, ok: false, completedAt: Date.now() }

@@ -26,7 +26,8 @@ const fr = {
   unsupported:
     'Le conseiller de posture de cybersécurité arrivera avec la prochaine mise à jour du serveur de votre espace.',
   loadError: 'Impossible de charger la posture de cybersécurité pour le moment.',
-  actionForbidden: 'Seuls les propriétaires et administrateurs de l’espace peuvent appliquer une remédiation.',
+  actionForbidden:
+    'Seuls les propriétaires et administrateurs de l’espace peuvent appliquer une remédiation.',
   actionConflict: 'L’état de l’espace a évolué pendant la remédiation. Rechargez puis réessayez.',
   actionFailed: 'La remédiation n’a pas abouti. Réessayez dans un instant.',
   scoreLabel: 'Score de posture',
@@ -40,8 +41,7 @@ const fr = {
     E: 'Exposition élevée',
     F: 'Action immédiate requise',
   } satisfies Record<PostureGrade, string>,
-  passingSummary: (passing: number, total: number) =>
-    `${passing} sur ${total} contrôles conformes`,
+  passingSummary: (passing: number, total: number) => `${passing} sur ${total} contrôles conformes`,
   fixableSummary: (fixable: number) =>
     fixable === 0
       ? 'Aucune action corrective en attente'

@@ -1,18 +1,10 @@
 export type AugmentPresetId =
-  | 'vrm-robot'
-  | 'vrm-fox-givre'
-  | 'mask-wireframe'
-  | 'privacy-blur'
-  | 'camera-raw'
+  'vrm-robot' | 'vrm-fox-givre' | 'mask-wireframe' | 'privacy-blur' | 'camera-raw'
 
 export type AugmentTargetFps = 30 | 60
 
 export type BlendshapeKey =
-  | 'jawOpen'
-  | 'eyeBlinkLeft'
-  | 'eyeBlinkRight'
-  | 'mouthSmile'
-  | 'browInnerUp'
+  'jawOpen' | 'eyeBlinkLeft' | 'eyeBlinkRight' | 'mouthSmile' | 'browInnerUp'
 
 export interface AugmentPresetDescriptor {
   readonly id: AugmentPresetId
@@ -167,11 +159,7 @@ export function selectAugmentPreset(
   return {
     ...state,
     presetId,
-    blendshapes: computeSmoothedBlendshapes(
-      state.expressionMode,
-      state.smoothingPercent,
-      presetId
-    ),
+    blendshapes: computeSmoothedBlendshapes(state.expressionMode, state.smoothingPercent, presetId),
   }
 }
 
@@ -197,9 +185,7 @@ export function setAugmentTargetFps(
   }
 }
 
-export function triggerAugmentExpressionTest(
-  state: AugmentPipelineState
-): AugmentPipelineState {
+export function triggerAugmentExpressionTest(state: AugmentPipelineState): AugmentPipelineState {
   const nextMode: 'neutral' | 'smile_speech' =
     state.expressionMode === 'neutral' ? 'smile_speech' : 'neutral'
   return {

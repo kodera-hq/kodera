@@ -9,7 +9,6 @@
     <string name="organisation_hint">L’identifiant fourni par votre équipe.</string>
     <string name="discovery_action">Rechercher</string>
     <string name="input_clear">Effacer</string>
-    <string name="discovery_status">Bientôt disponible</string>
     <string name="discovery_unavailable">La recherche d’organisation n’est pas encore disponible dans cette version.</string>
     <string name="login_unavailable">La connexion sera proposée lorsque le service sera disponible.</string>
     <string name="discovery_status_ready">Votre organisation</string>
@@ -65,7 +64,6 @@
 
     <!-- Read-only organisation channel metadata; no channel actions. -->
     <string name="workspace_title">Canaux de l’organisation</string>
-    <string name="workspace_readonly_hint">Les canaux sont présentés à titre informatif. Cette version ne permet pas de les ouvrir.</string>
     <string name="workspace_loading">Chargement des informations de l’organisation…</string>
     <string name="workspace_not_initialised">Les canaux ne sont pas encore configurés pour cette organisation.</string>
     <string name="workspace_empty">Aucun canal n’est affiché pour votre compte.</string>
@@ -350,7 +348,6 @@
     <string name="conversation_status_live">Salon synchronisé</string>
     <string name="conversation_status_offline">Synchronisation Matrix en attente. Vos brouillons restent en file locale.</string>
     <string name="conversation_empty_timeline">Aucun message dans ce salon pour le moment.</string>
-    <string name="conversation_composer_label">Message</string>
     <string name="conversation_composer_placeholder">Écrire un message…</string>
     <string name="conversation_send_action">Envoyer</string>
     <string name="conversation_retry_send">Réessayer</string>

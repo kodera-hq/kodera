@@ -139,11 +139,13 @@ describe('H4.2 Experience & S6 Attachment Previews', () => {
       http.get('*/organisations/:organisation_id/workspace/emojis', () =>
         HttpResponse.json({ items: [emojiItem] })
       ),
-      http.get('*/organisations/:organisation_id/workspace/emojis/:emoji_id/blob', () =>
-        new HttpResponse(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
-          status: 200,
-          headers: { 'Content-Type': 'image/webp' },
-        })
+      http.get(
+        '*/organisations/:organisation_id/workspace/emojis/:emoji_id/blob',
+        () =>
+          new HttpResponse(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
+            status: 200,
+            headers: { 'Content-Type': 'image/webp' },
+          })
       )
     )
 
@@ -222,11 +224,13 @@ describe('H4.2 Experience & S6 Attachment Previews', () => {
           { status: 201 }
         )
       }),
-      http.get('*/organisations/:organisation_id/workspace/emojis/:emoji_id/blob', () =>
-        new HttpResponse(new Uint8Array([1, 2, 3, 4]), {
-          status: 200,
-          headers: { 'Content-Type': 'image/webp' },
-        })
+      http.get(
+        '*/organisations/:organisation_id/workspace/emojis/:emoji_id/blob',
+        () =>
+          new HttpResponse(new Uint8Array([1, 2, 3, 4]), {
+            status: 200,
+            headers: { 'Content-Type': 'image/webp' },
+          })
       )
     )
 
@@ -387,14 +391,17 @@ describe('H4.2 Experience & S6 Attachment Previews', () => {
           updatedAt: null,
         })
       ),
-      http.patch('*/organisations/:organisation_id/workspace/preferences/me', async ({ request }) => {
-        const body = (await request.json()) as { labsFlags?: Record<string, boolean> }
-        return HttpResponse.json({
-          labsFlags: { ...DEFAULT_LABS_FLAGS, ...(body.labsFlags ?? {}) },
-          waitingRoomAmbience: false,
-          updatedAt: '2026-01-01T00:00:00Z',
-        })
-      })
+      http.patch(
+        '*/organisations/:organisation_id/workspace/preferences/me',
+        async ({ request }) => {
+          const body = (await request.json()) as { labsFlags?: Record<string, boolean> }
+          return HttpResponse.json({
+            labsFlags: { ...DEFAULT_LABS_FLAGS, ...(body.labsFlags ?? {}) },
+            waitingRoomAmbience: false,
+            updatedAt: '2026-01-01T00:00:00Z',
+          })
+        }
+      )
     )
 
     const sampleMsg = {
@@ -542,9 +549,7 @@ describe('H4.2 Experience & S6 Attachment Previews', () => {
       )
     }
 
-    const { rerender, unmount } = render(
-      <Harness peers={0} deafened={false} speaking={false} />
-    )
+    const { rerender, unmount } = render(<Harness peers={0} deafened={false} speaking={false} />)
     await waitFor(() => expect(screen.getByTestId('ambience-active')).toHaveTextContent('true'))
     expect(oscStart).toHaveBeenCalledTimes(1)
     expect(
@@ -720,11 +725,13 @@ describe('H4.2 Experience & S6 Attachment Previews', () => {
           downloadUrl: 'https://s3.fr-par.scw.cloud/kodera-media/presigned-object',
         })
       ),
-      http.get('*/organisations/:organisation_id/workspace/emojis/:emoji_id/blob', () =>
-        new HttpResponse(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
-          status: 200,
-          headers: { 'Content-Type': 'image/webp' },
-        })
+      http.get(
+        '*/organisations/:organisation_id/workspace/emojis/:emoji_id/blob',
+        () =>
+          new HttpResponse(new Uint8Array([0x52, 0x49, 0x46, 0x46]), {
+            status: 200,
+            headers: { 'Content-Type': 'image/webp' },
+          })
       )
     )
     vi.spyOn(imagePreviewMod, 'loadImagePreview').mockResolvedValue(

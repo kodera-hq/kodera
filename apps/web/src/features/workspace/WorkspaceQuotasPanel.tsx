@@ -299,8 +299,7 @@ export function WorkspaceQuotasPanel({
 
   const shownProblem = activeProblem ?? fetchProblem
   const canOrder = role === 'org_owner'
-  const canViewSubscription =
-    role === 'org_owner' || role === 'org_admin' || role === 'org_billing'
+  const canViewSubscription = role === 'org_owner' || role === 'org_admin' || role === 'org_billing'
 
   const upgradeAction = canOrder ? (
     <Link
@@ -362,7 +361,7 @@ export function WorkspaceQuotasPanel({
                 {t('console.common.action-retry')}
               </Button>
             ) : (
-              upgradeAction ?? undefined
+              (upgradeAction ?? undefined)
             )
           }
         />

@@ -52,8 +52,7 @@ export interface LiveCallCaptionsBarProps {
   readonly resolveSpeakerName?: ((userId: string) => string) | undefined
   readonly publishCaptionPacket?: ((packet: CallCaptionPacket) => Promise<boolean>) | undefined
   readonly subscribeCaptionPackets?:
-    | ((listener: (packet: CallCaptionPacket) => void) => () => void)
-    | undefined
+    ((listener: (packet: CallCaptionPacket) => void) => () => void) | undefined
 }
 
 interface CaptionLine {
