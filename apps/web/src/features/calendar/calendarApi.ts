@@ -7,7 +7,6 @@ export type CalendarIcsExportEnvelope = components['schemas']['CalendarIcsExport
 export type CaldavSourceItem = components['schemas']['CaldavSource']
 export type CaldavSourceCreateInput = components['schemas']['CaldavSourceCreateRequest']
 export type CaldavSyncResultPayload = components['schemas']['CaldavSyncResult']
-export type BookingAvailabilityWindowItem = components['schemas']['BookingAvailabilityWindow']
 export type BookingPageItem = components['schemas']['BookingPage']
 export type BookingPageCreateInput = components['schemas']['BookingPageCreateRequest']
 export type PublicBookingSlotItem = components['schemas']['PublicBookingSlot']

@@ -21,13 +21,6 @@ export async function fetchMembership(
   return { value: data, etag }
 }
 
-/** §9: `last-owner-protected` is one sentence naming the fix. */
-export function lastOwnerProblem(error: unknown): boolean {
-  return (
-    error instanceof ApiProblem && error.type === 'https://kodera.io/problems/last-owner-protected'
-  )
-}
-
 /** The person changed, or went, since they were read: what the screen shows is out of date. */
 export function staleRecord(error: unknown): boolean {
   return (

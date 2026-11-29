@@ -344,3 +344,34 @@ test('persisted diagrams can be opened, edited alongside other blocks, shrunk an
     }), Refused)
   } finally { base.destroy() }
 })
+
+test('persisted legacy non-string diagram attributes can be opened, repaired or deleted without admitting new ones', () => {
+  const base = load()
+  try {
+    replace(base, 'Legacy doc')
+    const legacy = new Y.XmlElement('diagramBlock')
+    legacy.setAttribute('source', 42)
+    base.getXmlFragment('content').push([legacy])
+    const request = {
+      nonce: randomUUID(), snapshot: Buffer.from(Y.encodeStateAsUpdate(base)).toString('base64'), updates: [],
+    }
+    const opened = transform({...request, operation: 'inspect-persisted'})
+    assert.match(opened.markdown, /Legacy doc/)
+    assert.match(opened.markdown, /42/)
+
+    const edit = change => {
+      const client = load(Buffer.from(opened.snapshot, 'base64'))
+      try {
+        const vector = Y.encodeStateVector(client)
+        const content = client.getXmlFragment('content')
+        change(content, content.get(1))
+        const update = Buffer.from(Y.encodeStateAsUpdate(client, vector)).toString('base64')
+        return transform({...request, operation: 'apply', update}).markdown
+      } finally { client.destroy() }
+    }
+    assert.match(edit(content => content.get(0).get(0).insert(0, 'Updated ')), /Updated Legacy doc/)
+    assert.match(edit((_, block) => block.setAttribute('source', 'flowchart TD\nA --> B')), /A --> B/)
+    assert.doesNotMatch(edit(content => content.delete(1, 1)), /mermaid/)
+    assert.throws(() => edit((_, block) => block.setAttribute('source', 99)), Refused)
+  } finally { base.destroy() }
+})

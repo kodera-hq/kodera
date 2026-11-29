@@ -557,6 +557,116 @@ def test_grant_serializes_with_final_occupancy_write(world, monkeypatch):
     assert [p["user_id"] for p in matrix.state(AUDIO, OCCUPANCY)["participants"]] == [BOB]
 
 
+def test_queued_grant_rechecks_access_revoked_while_waiting_on_room_lock(world, monkeypatch):
+    matrix, livekit, service = world
+    name = livekit_room(AUDIO)
+    livekit.join(AUDIO, f"{ALICE}|DEV1")
+    service.reconcile_once()
+    del livekit.calls[name]
+    writing, checked, release = threading.Event(), threading.Event(), threading.Event()
+    put_state = matrix.put_state
+    membership = matrix.membership
+    calls = 0
+
+    def blocked_write(*args):
+        writing.set()
+        assert release.wait(5)
+        put_state(*args)
+
+    def observe_membership(room_id, user_id):
+        nonlocal calls
+        result = membership(room_id, user_id)
+        calls += 1
+        if calls == 1:
+            checked.set()
+        return result
+
+    monkeypatch.setattr(matrix, "put_state", blocked_write)
+    monkeypatch.setattr(matrix, "membership", observe_membership)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        reconcile = pool.submit(service.reconcile_once)
+        assert writing.wait(5)
+        reopen = pool.submit(service.grant, "tok-alice", AUDIO)
+        try:
+            assert checked.wait(5)
+            matrix.rooms[AUDIO]["joined"].discard(ALICE)
+        finally:
+            release.set()
+        reconcile.result(timeout=5)
+        with pytest.raises(RefusedError) as refused:
+            reopen.result(timeout=5)
+        assert refused.value.status == 403
+    assert calls >= 2
+    assert name not in livekit.calls
+
+
+def test_grant_does_not_wait_behind_slow_participant_refresh_and_bounds_lock_wait(
+    world, monkeypatch
+):
+    matrix, livekit, service = world
+    service.lock_timeout_s = 0.05
+    name = livekit_room(AUDIO)
+    livekit.join(AUDIO, f"{BOB}|B1")
+    inspecting, allow_finish = threading.Event(), threading.Event()
+    joined_members = matrix.joined_members
+
+    def slow_joined_members(room_id):
+        inspecting.set()
+        assert allow_finish.wait(5)
+        return joined_members(room_id)
+
+    monkeypatch.setattr(matrix, "joined_members", slow_joined_members)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        refreshing = pool.submit(service.refresh, name, AUDIO)
+        try:
+            assert inspecting.wait(5)
+            # Slow participant inspection holds refresh_lock only, never blocking grant().
+            granted = service.grant("tok-alice", AUDIO)
+            assert granted.token
+        finally:
+            allow_finish.set()
+        refreshing.result(timeout=5)
+
+    # And if the room's publish lock itself is wedged, grant() fails fast with UpstreamError (503).
+    entry = service._locks.setdefault(name, service._locks[name])
+    assert entry.lock.acquire(False)
+    try:
+        with pytest.raises(UpstreamError, match="room state busy"):
+            service.grant("tok-alice", AUDIO)
+    finally:
+        entry.lock.release()
+
+
+def test_simultaneous_grants_do_not_serialize_matrix_checks_under_room_lock(
+    world, monkeypatch
+):
+    matrix, _, service = world
+    # 16 * 0.04s = 0.64s > 0.30s: serializing Matrix checks under entry.lock would hit 503.
+    service.lock_timeout_s = 0.30
+    barrier = threading.Barrier(16)
+    membership = matrix.membership
+    count_lock = threading.Lock()
+    membership_calls = 0
+
+    def paced_membership(room_id, user_id):
+        nonlocal membership_calls
+        with count_lock:
+            membership_calls += 1
+        time.sleep(0.04)
+        return membership(room_id, user_id)
+
+    monkeypatch.setattr(matrix, "membership", paced_membership)
+
+    def join_once():
+        barrier.wait(timeout=5)
+        return service.grant("tok-alice", AUDIO).token
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        tokens = [f.result(timeout=5) for f in [pool.submit(join_once) for _ in range(16)]]
+    assert len(tokens) == 16 and all(tokens)
+    assert membership_calls == 16
+
+
 def test_a_restart_mid_call_writes_nothing_for_an_unchanged_call(world):
     matrix, livekit, service = world
     livekit.join(AUDIO, f"{ALICE}|DEV1")

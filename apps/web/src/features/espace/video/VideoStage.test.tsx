@@ -71,11 +71,17 @@ describe('VideoStage', () => {
     setup({ feeds: [anaScreen, bobCamera, anaCamera] })
     const screenTile = screen.getByRole('figure', { name: 'Écran partagé par Ana Silva' })
     expect(screenTile.querySelector('video')).toHaveClass('object-contain', 'w-full', 'h-full')
-    expect(screenTile).toHaveClass('w-full')
+    expect(screenTile).toHaveClass('mx-auto', 'max-h-[400px]', 'w-full', 'max-w-[calc(400px*16/9)]')
 
     const bob = screen.getByRole('figure', { name: 'Caméra de Bob Martin' })
+    expect(bob).toHaveClass('mx-auto', 'max-h-[320px]', 'w-full', 'max-w-[calc(320px*16/9)]')
     await user.click(within(bob).getByRole('button', { name: 'Mettre en avant' }))
-    expect(screen.getByRole('figure', { name: 'Caméra de Bob Martin' })).toHaveClass('w-full')
+    expect(screen.getByRole('figure', { name: 'Caméra de Bob Martin' })).toHaveClass(
+      'mx-auto',
+      'max-h-[400px]',
+      'w-full',
+      'max-w-[calc(400px*16/9)]'
+    )
     expect(
       within(screen.getByRole('figure', { name: 'Caméra de Bob Martin' })).getByRole('button', {
         name: 'Ne plus mettre en avant',

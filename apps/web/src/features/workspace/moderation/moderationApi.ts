@@ -7,7 +7,6 @@ import { mutate } from '../../../api/mutations'
 import type { components } from '../../../api/schema'
 import { publicConsoleOrigin } from '../../../config'
 
-export type InviteLink = components['schemas']['WorkspaceInviteLink']
 export type AbuseReport = components['schemas']['AbuseReport']
 export type ModerationAction = components['schemas']['WorkspaceModerationRequest']['action']
 
@@ -20,34 +19,6 @@ export function inviteUrl(code: string, origin = publicConsoleOrigin()): string 
 export function expiryIn(days: number, now = new Date()): string {
   const bounded = Math.min(30, Math.max(1, Math.round(days)))
   return new Date(now.getTime() + bounded * 86_400_000).toISOString()
-}
-
-export async function listInviteLinks(organisationId: string): Promise<InviteLink[]> {
-  const { data } = await coreApi().GET('/organisations/{organisation_id}/workspace/invite-links', {
-    params: { path: { organisation_id: organisationId }, query: { status: 'active', limit: 50 } },
-  })
-  if (data === undefined) throw new Error('invite-links-unavailable')
-  return data.data as InviteLink[]
-}
-
-export async function createInviteLink(
-  organisationId: string,
-  request: { days: number; maxUses: number; role: 'org_member' | 'moderator' }
-): Promise<{ link: InviteLink; code: string }> {
-  return mutate(
-    { method: 'post', path: '/organisations/{organisation_id}/workspace/invite-links' },
-    {
-      params: {
-        path: { organisation_id: organisationId },
-        header: { 'Idempotency-Key': crypto.randomUUID() },
-      },
-      body: {
-        expiresAt: expiryIn(request.days),
-        maxUses: Math.min(10_000, Math.max(1, Math.round(request.maxUses))),
-        role: request.role,
-      },
-    }
-  )
 }
 
 export async function revokeInviteLink(organisationId: string, linkId: string): Promise<void> {

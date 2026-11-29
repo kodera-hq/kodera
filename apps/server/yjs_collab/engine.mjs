@@ -586,10 +586,16 @@ function* oversizedDiagrams(fragment) {
       if (node.nodeName === 'diagramBlock') {
         const source = node.getAttribute('source')
         if (source !== undefined) {
-          if (typeof source !== 'string') throw new Refused('diagram source exceeds limit')
-          const maxLine = source.split('\n').reduce((max, line) => Math.max(max, line.length), 0)
-          if (source.length > MAX_DIAGRAM_SOURCE_LENGTH || maxLine > MAX_DIAGRAM_LINE_LENGTH) {
-            yield { node, length: source.length, maxLine }
+          if (typeof source !== 'string') {
+            if (source !== null && typeof source !== 'number' && typeof source !== 'boolean') {
+              throw new Refused('diagram source exceeds limit')
+            }
+            yield { node, nonString: true, rawValue: source, length: 0, maxLine: 0 }
+          } else {
+            const maxLine = source.split('\n').reduce((max, line) => Math.max(max, line.length), 0)
+            if (source.length > MAX_DIAGRAM_SOURCE_LENGTH || maxLine > MAX_DIAGRAM_LINE_LENGTH) {
+              yield { node, nonString: false, rawValue: undefined, length: source.length, maxLine }
+            }
           }
         }
       }
@@ -621,7 +627,11 @@ export function inspect(doc, options = {}) {
     const allowances = new Map((options.legacyDiagramAllowances ?? []).map(entry => [entry.node, entry]))
     for (const entry of oversizedDiagrams(fragment)) {
       const prior = allowances.get(entry.node)
-      if (!prior || prior.length < entry.length || prior.maxLine < entry.maxLine) {
+      if (entry.nonString) {
+        if (!prior || !prior.nonString || !Object.is(prior.rawValue, entry.rawValue)) {
+          throw new Refused('diagram source exceeds limit')
+        }
+      } else if (!prior || prior.nonString || prior.length < entry.length || prior.maxLine < entry.maxLine) {
         throw new Refused(entry.length > MAX_DIAGRAM_SOURCE_LENGTH ? 'diagram source exceeds limit' : 'diagram line exceeds limit')
       }
       allowances.delete(entry.node)

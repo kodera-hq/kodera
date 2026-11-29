@@ -41,6 +41,7 @@ from .rooms import (
 
 log = logging.getLogger("room_access")
 SCREEN_SHARE, CAMERA = ("SCREEN_SHARE", 3), ("CAMERA", 1)
+ROOM_LOCK_TIMEOUT_S = 5.0
 
 
 @dataclass(frozen=True)
@@ -209,8 +210,11 @@ class Stats:
 
 @dataclass
 class _RoomLock:
-    lock: threading.Lock = field(default_factory=threading.Lock)
+    lock: Any = field(default_factory=threading.Lock)
+    refresh_lock: threading.Lock = field(default_factory=threading.Lock)
     users: int = 0  # Includes waiters that already hold a reference.
+    state_gen: int = 0  # Incremented only by occupancy/retirement state writes.
+    state_writers: int = 0
 
 
 @dataclass
@@ -220,6 +224,7 @@ class Service:
     ws_url: str
     agent: str  # the tenant agent's Matrix account: the only sender of a policy that counts
     token_ttl_s: int = 600
+    lock_timeout_s: float = ROOM_LOCK_TIMEOUT_S
     ai_users: frozenset[str] = frozenset()
     e2ee_room_ready: Callable[[str, dict[str, Any]], bool] | None = None
     stats: Stats = field(default_factory=Stats)
@@ -340,28 +345,9 @@ class Service:
 
     # -- the token ---------------------------------------------------------------------------
 
-    def grant(
-        self, matrix_token: str, room_id: Any, *, admit: Callable[[str], None] | None = None
-    ) -> Grant:
-        """`admit` is called with the caller's Matrix user once Synapse has named it, before the
-        room is read and before LiveKit is asked anything; it raises to refuse (the listener's
-        per-identity rate limit)."""
-        if not isinstance(room_id, str) or not room_id.startswith("!") or len(room_id) > 255:
-            raise RefusedError(400)
-        if (
-            not isinstance(matrix_token, str)
-            or not matrix_token
-            or any(c.isspace() or ord(c) < 0x21 or ord(c) > 0x7E for c in matrix_token)
-        ):
-            raise RefusedError(401)
-        caller = self.matrix.whoami(matrix_token)
-        if caller is None:
-            raise RefusedError(401)
-        user_id, device_id = caller
-        if admit is not None:
-            admit(user_id)
-        if _is_ai_user(user_id, self.ai_users, agent_user=self.agent):
-            raise RefusedError(403)
+    def _authorize_room_grant(
+        self, user_id: str, room_id: str, *, touch: bool
+    ) -> tuple[bool, bool]:
         try:
             policy = self._policy(room_id)
         except UpstreamError:
@@ -386,7 +372,7 @@ class Service:
         e2ee_required = bool(confidential or sframe_e2ee)
         if e2ee_required and not self._confidential_e2ee_state_ready(room_id, policy):
             raise RefusedError(403)
-        if self.authority is not None and hasattr(self.authority, "touch_activity"):
+        if touch and self.authority is not None and hasattr(self.authority, "touch_activity"):
             channel_id = policy.get("channel_id")
             if isinstance(channel_id, str):
                 organisation_id = policy.get("organisation_id")
@@ -396,41 +382,152 @@ class Service:
                     channel_id,
                     organisation_id if isinstance(organisation_id, str) else "",
                 )
-        name = livekit_room(room_id)
         listen_only = _muted(policy, user_id) or (
             bool(policy.get("listen_only")) and user_id not in policy.get("may_publish", [])
         )
-        with self._room_lock(name):
-            # LiveKit closes empty rooms. Reopen under the same lock as retirement.
-            self.livekit.create_room(name, room_id)
-            with self._guard:
-                self._rooms[name] = room_id
-            token = self.livekit.token(
-                name,
-                identity(user_id, device_id),
-                can_publish=not listen_only,
-                ttl_s=self.token_ttl_s,
-            )
-        return Grant(self.ws_url, token, listen_only, e2ee_required=e2ee_required)
+        return listen_only, e2ee_required
+
+    def grant(
+        self, matrix_token: str, room_id: Any, *, admit: Callable[[str], None] | None = None
+    ) -> Grant:
+        """`admit` is called with the caller's Matrix user once Synapse has named it, before the
+        room is read and before LiveKit is asked anything; it raises to refuse (the listener's
+        per-identity rate limit)."""
+        if not isinstance(room_id, str) or not room_id.startswith("!") or len(room_id) > 255:
+            raise RefusedError(400)
+        if (
+            not isinstance(matrix_token, str)
+            or not matrix_token
+            or any(c.isspace() or ord(c) < 0x21 or ord(c) > 0x7E for c in matrix_token)
+        ):
+            raise RefusedError(401)
+        caller = self.matrix.whoami(matrix_token)
+        if caller is None:
+            raise RefusedError(401)
+        user_id, device_id = caller
+        if admit is not None:
+            admit(user_id)
+        if _is_ai_user(user_id, self.ai_users, agent_user=self.agent):
+            raise RefusedError(403)
+        name = livekit_room(room_id)
+        with self._hold_room_entry(name) as entry:
+            deadline = time.monotonic() + self.lock_timeout_s
+            touch = True
+            while True:
+                with self._guard:
+                    seen_gen = entry.state_gen
+                    writer_active = entry.state_writers > 0
+                listen_only, e2ee_required = self._authorize_room_grant(
+                    user_id, room_id, touch=touch
+                )
+                touch = False
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise UpstreamError("room state busy")
+                with self._acquire_entry_lock(entry, timeout_s=remaining):
+                    with self._guard:
+                        unchanged = (
+                            not writer_active
+                            and entry.state_writers == 0
+                            and entry.state_gen == seen_gen
+                        )
+                    if unchanged:
+                        # LiveKit closes empty rooms. Reopen under the same lock as retirement.
+                        self.livekit.create_room(name, room_id)
+                        with self._guard:
+                            self._rooms[name] = room_id
+                        token = self.livekit.token(
+                            name,
+                            identity(user_id, device_id),
+                            can_publish=not listen_only,
+                            ttl_s=self.token_ttl_s,
+                        )
+                        return Grant(
+                            self.ws_url,
+                            token,
+                            listen_only,
+                            e2ee_required=e2ee_required,
+                        )
 
     # -- guard and occupancy -----------------------------------------------------------------
 
     @contextmanager
-    def _room_lock(self, name: str) -> Iterator[None]:
+    def _hold_room_entry(self, name: str) -> Iterator[_RoomLock]:
         with self._guard:
             entry = self._locks.setdefault(name, _RoomLock())
             entry.users += 1
         try:
-            with entry.lock:
-                yield
+            yield entry
         finally:
             with self._guard:
                 entry.users -= 1
                 if entry.users == 0 and name not in self._rooms:
                     del self._locks[name]
 
+    @contextmanager
+    def _acquire_entry_lock(
+        self,
+        entry: _RoomLock,
+        *,
+        timeout_s: float | None = None,
+        state_write: bool = False,
+    ) -> Iterator[None]:
+        lock = entry.lock
+        acquire = getattr(lock, "acquire", None)
+        release = getattr(lock, "release", None)
+        if callable(acquire) and callable(release):
+            acquired = bool(acquire() if timeout_s is None else acquire(True, timeout_s))
+            if not acquired:
+                raise UpstreamError("room state busy")
+            try:
+                if state_write:
+                    with self._guard:
+                        entry.state_writers += 1
+                        entry.state_gen += 1
+                try:
+                    yield
+                finally:
+                    if state_write:
+                        with self._guard:
+                            entry.state_writers -= 1
+                            entry.state_gen += 1
+            finally:
+                release()
+        else:
+            with lock:
+                if state_write:
+                    with self._guard:
+                        entry.state_writers += 1
+                        entry.state_gen += 1
+                try:
+                    yield
+                finally:
+                    if state_write:
+                        with self._guard:
+                            entry.state_writers -= 1
+                            entry.state_gen += 1
+
+    @contextmanager
+    def _room_lock(
+        self,
+        name: str,
+        *,
+        timeout_s: float | None = None,
+        state_write: bool = False,
+    ) -> Iterator[None]:
+        with (
+            self._hold_room_entry(name) as entry,
+            self._acquire_entry_lock(entry, timeout_s=timeout_s, state_write=state_write),
+        ):
+            yield
+
+    @contextmanager
+    def _refresh_scope(self, name: str) -> Iterator[None]:
+        with self._hold_room_entry(name) as entry, entry.refresh_lock:
+            yield
+
     def refresh(self, name: str, room_id: str | None = None) -> None:
-        with self._room_lock(name):
+        with self._refresh_scope(name):
             with self._guard:
                 if room_id is None:
                     room_id = self._rooms.get(name)
@@ -525,7 +622,8 @@ class Service:
                     self.stats.removed += removed
                     self.stats.updated += updated
             occupancy = [seen[u] for u in sorted(seen)]
-            self._publish(name, room_id, occupancy)
+            with self._room_lock(name, state_write=True):
+                self._publish(name, room_id, occupancy)
 
     def _publish(
         self, name: str, room_id: str, occupancy: list[dict[str, Any]], *, final: bool = False
@@ -551,7 +649,7 @@ class Service:
             self.stats.writes += 1
 
     def _retire_if_absent(self, name: str) -> None:
-        with self._room_lock(name):
+        with self._refresh_scope(name), self._room_lock(name, state_write=True):
             with self._guard:
                 room_id = self._rooms.get(name)
             # A grant can recreate even an empty room after the reconciliation snapshot.
