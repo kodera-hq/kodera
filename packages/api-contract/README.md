@@ -40,8 +40,9 @@ and client implementation lanes supply their own runtime proofs.
 There is no chat-to-document promotion operation.
 
 Acceptance requires byte-identical server/web copies, the explicit cursor inventory,
-valid response examples, and generated web types pinned to the commit containing this
-contract. Preserve that commit with a merge commit when integrating the pin.
+valid response examples, and generated web types pinned to the exact contract Git blob SHA in
+[`apps/web/contracts/contract.lock.json`](../../apps/web/contracts/contract.lock.json) (supporting
+both merge and squash integration; see [`apps/web/contracts/README.md`](../../apps/web/contracts/README.md)).
 
 Moderation is a workspace grant on a current organisation membership; it does not add
 an organisation billing role. Moderators cannot target owners or administrators.
@@ -102,7 +103,7 @@ Offline acceptance uses `apps/server/contracts/check_wave_surfaces.py --selftest
 which also runs the 0.44.0 checks and named refusal mutations. Acceptance additionally
 requires contract byte parity, the authorization matrix and cursor inventories,
 OpenAPI lint and compatibility classification, regenerated web consumers and the
-current contract pin. Preserve the source commit with a merge commit when integrating.
+current contract Git blob pin in [`apps/web/contracts/contract.lock.json`](../../apps/web/contracts/contract.lock.json) (supporting merge or squash integration).
 
 ## Collaboration, Sovereignty, Extensions & Self-Serve increments 0.45.0–0.64.0
 

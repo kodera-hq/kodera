@@ -223,7 +223,7 @@ function QuotaMeterItem({
           className="h-2 w-full overflow-hidden rounded-full bg-c-muted-2"
         >
           <div
-            className={`h-full rounded-full transition-all duration-base ${FILL_BY_STATE[state]} ${widthBucketClass(used, limit)}`}
+            className={`h-full rounded-full transition-colors duration-base ${FILL_BY_STATE[state]} ${widthBucketClass(used, limit)}`}
           />
         </div>
       ) : null}

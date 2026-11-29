@@ -45,12 +45,15 @@ npm --workspace create-kodera run check-assets   # refuses a copy that differs
 both refuse a drifted, missing or unlisted asset, and a manifest that admits
 another difference.
 
-The generator fills only the secrets it may draw at random. Credentials that
-someone issues (the tenant agent's token, the identity provider's `synapse`
-client secret) are left empty, as are the canonical Community settings: a
-generated directory is an isolated self-host. Matrix sign-in therefore stays off
-until you set `KODERA_SYNAPSE_OIDC_ISSUER` and `KODERA_SYNAPSE_OIDC_CLIENT_SECRET`
-(see `deploy/community/README.md`, "Matrix sign-in").
+The generator fills only the secrets it may draw at random (including a random
+preflight placeholder for `ROOM_ACCESS_MATRIX_TOKEN`, which you replace with the
+issued `@kodera-rooms:<domain>` Synapse access token once Synapse is running).
+Credentials that an external service or enrollment command issues beforehand (the
+tenant agent's token, the identity provider's `synapse` client secret) are left
+empty, as are the canonical Community settings: a generated directory is an isolated
+self-host. Matrix sign-in therefore stays off until you set
+`KODERA_SYNAPSE_OIDC_ISSUER` and `KODERA_SYNAPSE_OIDC_CLIENT_SECRET` (see
+`deploy/community/README.md`, "Matrix sign-in").
 
 ## Templates
 

@@ -13,13 +13,11 @@ are the only place where the shape of a request is decided. A feature starts her
 | [`CONSOLE_RECONCILIATION.md`](CONSOLE_RECONCILIATION.md) | Endpoint-by-endpoint mapping between the console's screen-flow specifications and this contract, the decisions taken, and the questions still open | both |
 | [`served-operations.json`](served-operations.json) | The operations of `core-api.openapi.yaml` a view of the deployed API declares, generated from its urlconf | `kodera-console`, read before it calls an operation |
 
-A third contract, the tenant profile extension `x-kodera.schema.json`, is **not** in this
-directory. It lives in `deployment operations/schemas/x-kodera.schema.json` and is **referenced, never
-copied**: `deployment profiles` is the reference consumer of the tenant profile format and owns the
-schema, and both repositories resolve it by URL plus commit SHA rather than vendoring a second
-copy that will drift. Anything in this repository that needs it points at
-`https://raw.githubusercontent.com/deployment profiles/<sha>/schemas/x-kodera.schema.json`,
-pinned by SHA in the code that reads it. If you find a copy of that file here, delete it.
+A third contract, the operational tenant-profile extension schema (`x-samourai.schema.json`,
+retaining the historical `x-samourai` top-level key for fleet wire compatibility), is **not** in
+this directory. It lives in the private operations repository under
+`fleet-prod/schemas/x-samourai.schema.json`, where `fleet-prod/scripts/validate.py` validates
+managed tenant profiles against it; never vendor a second copy here that could drift.
 
 `docs/INDEX.md` reserved a row for `../contracts/x-kodera.schema.json` and no longer does. The
 index fails CI on a row whose path does not exist, so a reserved row for a file this repository is
@@ -27,9 +25,10 @@ never going to hold is a row that can only ever be red.
 
 ## Ownership
 
-- **Both files**: listed in CODEOWNERS on `contracts/`, which routes review requests and gates no
-  merge. No review is required to merge a change to either file: it merges on green CI, and the
-  `contract-change` job holds it to the version policy below.
+- **Both files**: governed as **Ring 0** contracts in [`.github/CODEOWNERS`](../../../.github/CODEOWNERS)
+  (`/apps/server/` and `/packages/api-contract/`) and [`GOVERNANCE.md`](../../../GOVERNANCE.md),
+  requiring Ring 0 Core Architect review plus green `contract-change` and `ci-ok` gates under the
+  version policy below.
 - Neither file is generated. They are hand authored, and the code is checked against them, not the
   other way round.
 - `served-operations.json` is the exception, and the reverse: it is generated from the code, never

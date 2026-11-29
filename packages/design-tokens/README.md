@@ -132,11 +132,11 @@ Before it decides anything, `ci-ok` proves both of its scripts can still fail �
 
 ## Releasing
 
-A tag is the release: there is no registry and the package is `private: true`. The procedure — gates green on `main`, `dist/` drift-clean, the contrast register read, the decider of every value change named, an annotated `vX.Y.Z` tag, then one repin pull request per consumer — is in [`RELEASE.md`](RELEASE.md). What each tag carries is in [`CHANGELOG.md`](CHANGELOG.md).
+`@kodera/design-tokens` is `private: true` (never published to an external npm registry) and lives at `packages/design-tokens/` inside the `kodera-hq/kodera` monorepo. Workspace consumers pin the exact semver version (`"0.8.0"`), while external sibling repositories sync the `packages/design-tokens/` subtree and pin the upstream commit, tree, and per-file SHA-256 lock (`check-design-tokens-sync.py`). The release checklist — gates green on `main`, `dist/` drift-clean, the contrast register read, and the decider of every value change named — is in [`RELEASE.md`](RELEASE.md). What each version carries is in [`CHANGELOG.md`](CHANGELOG.md).
 
 ## How a consumer takes it
 
-Inside the `kodera-hq/kodera` npm workspace, consumers pin the exact semver version (`"0.8.0"`). External repositories outside the workspace take a **git dependency pinned to a release tag** (`github:kodera-hq/kodera#<tag>` when consuming a standalone tag, or a vendored lockfile pin): a branch or a bare repository URL is not pinned, re-resolves on every fresh install, and lets the palette move underneath the consumer between two CI runs of the same commit.
+Inside the `kodera-hq/kodera` npm workspace, consumers pin the exact semver version (`"0.8.0"`). Because the repository root `package.json` is the `kodera-monorepo` workspace root rather than `@kodera/design-tokens` itself, external repositories do not point npm at a root repository git tag; instead, `kodera-hq/kodera-ops` vendors an exact copy of `packages/design-tokens/` (`file:../packages/design-tokens`) verified in CI against `scripts/ci/design-tokens.lock.json`.
 
 ```jsonc
 // package.json in a workspace consumer (e.g. apps/web)

@@ -57,13 +57,14 @@ export const webhookHandler = createWebhookHandler({
 [`extensions/`](../../extensions/README.md) holds worked examples built on this SDK, each labelled
 *Reference implementation*. They are exercised with the test harness and synthetic fixtures.
 
-Status: Implemented source for scoped operator commands and durable dispatch. The server's
-[`extension backend`](../../apps/server/apps/extensions/README.md) supports authenticated manual
-installation, enqueue, inspection and reconciliation through operator commands; a bounded
-worker dispatches signed deliveries through the shared pinned egress transport. This does not
-establish a deployed service. Public HTTP/console UI and automatic manifest registration remain
-held, as do application-secret provisioning, receiver generation rollout and provider activation.
-No live provider or application key is configured by default.
+Status: Implemented in source across SDK, customer HTTP/web marketplace, and durable dispatch.
+The server's [`extension backend`](../../apps/server/apps/extensions/README.md) routes customer
+marketplace listing, checkout, scoped workspace installation, and `kodera.widget.v1` action
+relays alongside operator inspection/reconciliation commands, and dispatches signed deliveries
+through the shared pinned egress transport (`ExtensionsCatalogPanel` renders the catalogue in
+`apps/web`). Application-secret provisioning, receiver generation rollout and live external
+provider activation remain operator-configured; no live provider or application key is configured
+by default.
 
 The catalogue of examples, [`extensions/catalog.json`](../../extensions/catalog.json), is generated
 from their manifests and checked by this package's test suite (`test/catalog.test.mjs`).

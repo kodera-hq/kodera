@@ -76,9 +76,10 @@ env -i PATH="$PATH" HOME="$HOME" uv run mypy .
 env -i PATH="$PATH" HOME="$HOME" uv run python scripts/ci/check-authz-matrix.py
 env -i PATH="$PATH" HOME="$HOME" uv run python contracts/check_wave_surfaces.py --selftest
 
-# PostgreSQL test suite & Yjs collaboration license/unit tests
-env -u SOPS_AGE_KEY_FILE -u SSH_AUTH_SOCK uv run pytest
-(cd yjs_collab && node --test)
+# PostgreSQL test suite (starts disposable PG on 127.0.0.1:5434) & Yjs collaboration tests
+make test-db
+env -i PATH="$PATH" HOME="$HOME" make test
+(cd yjs_collab && npm ci --ignore-scripts && node --test)
 ```
 
 Workspace destinations use `KODERA_APP_ORIGIN`; optional `KODERA_COMMUNITY_ORIGIN` selects the public Community surface. When unset, Community uses the app origin; without either origin the API returns absolute workspace paths. Engine URL templates remain independent.

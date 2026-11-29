@@ -123,7 +123,7 @@ export function PollCard({
                     <div
                       data-testid={`poll-progress-${idx + 1}`}
                       ref={cssProperty('width', `${opt.percentage}%`)}
-                      className="h-full rounded-full bg-c-action transition-all"
+                      className="h-full rounded-full bg-c-action transition-colors"
                     />
                   </div>
                 </button>

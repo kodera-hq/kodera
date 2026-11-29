@@ -25,7 +25,7 @@ sequenceDiagram
   C->>RA: Request media room token
   RA->>Syn: Verify live room membership & confidential gate
   RA-->>C: Short-lived LiveKit room token
-  C->>LK: Join room (DTLS-SRTP + worker SFrame v1 in confidential calls)
+  C->>LK: Join standard room (DTLS-SRTP; confidential calls fail closed until SFrame session wiring lands)
   C->>Core: Request single-use collaboration ticket
   C->>Yjs: Redeem ticket (docs_redeem_collaboration_ticket + KDE1 fence)
 ```
@@ -44,7 +44,7 @@ sequenceDiagram
 
 4. **One codebase, a self-host profile first, clean-room Enterprise isolation.**
    - **Community profile (`deploy/community/`):** a single-node Docker Compose stack (`Caddy + Kodera Server + PostgreSQL 17 + Valkey 8 + Synapse on its own PostgreSQL + LiveKit`, `KODERA_EDITION=community`, `KODERA_BILLING_ENABLED=false`). It runs no identity provider: the server trusts the OIDC issuers listed in `KODERA_AUTH_TRUST`, the web client signs in at `KODERA_OIDC_PROVIDER_ORIGIN`, and Synapse signs members in through the same realm. Caddy routes the API, `.well-known` discovery, the Matrix client API, the room-access token endpoint, Yjs collaboration at `wss://<api-host>/documents/collab` and LiveKit signalling; the agent API is never reachable from the internet and federation is closed unless explicitly enabled. [`packages/create-kodera`](./packages/create-kodera/README.md) ships a checked copy of the same stack, and CI verifies fresh-volume cold-start boot and runtime memory bounds. Both the hosted Community (`community.kodera.io`) and cardless SMB self-serve (`app.kodera.io`) surfaces use the promoted `auth.kodera.io` identity provider. The mobile association routes `/.well-known/apple-app-site-association` and `/.well-known/assetlinks.json` fail closed with `503 well_known_unconfigured` until `KODERA_IOS_APP_IDS` and `KODERA_ANDROID_ASSETLINKS_SHA256` respectively are configured; public edge routing and signing identifiers still require operator qualification.
-   - **Enterprise Edition (`ee/`) & managed topology:** [`ee/`](./ee/README.md) is loaded strictly when `KODERA_EDITION=enterprise` (`ee/saml/`, `ee/scim/`, `ee/audit_export/`, `ee/billing/`), with zero static imports from open-source packages. Infrastructure orchestration for managed tenants lives outside the public monorepo.
+   - **Enterprise Edition (`ee/`) & managed topology:** [`ee/`](./ee/README.md) is loaded strictly when `KODERA_EDITION=enterprise` (`ee/saml/`, `ee/scim/`, `ee/audit_export/`, `ee/billing/`), and open-source packages carry zero static imports from `ee/` (`ee/tests/test_edition_boundary.py`). Infrastructure orchestration for managed tenants lives outside the public monorepo.
 
 5. **Defense-in-Depth Secret Isolation (`ADR-0003` & `ADR-0018`):**
    - `apps/server/config/environment.py` inspects `os.environ` before Django settings load and **refuses to start** if infrastructure credentials (`SCW_*`, `AWS_*`, `TF_*`, `SSH_*`, `SOPS_*`, `AGE_*`, `KUBECONFIG`) or unadmitted secret-shaped variables are present.

@@ -1,19 +1,21 @@
 # Extensions, native workspace imports and optional digests
 
-Status: Implemented source; customer console/provider cutover remains held.
+Status: Implemented in source; live external provider credentials remain operator-provisioned.
 
-Issue #85 covers the dispatcher/importers. This lane also implements the requested opt-in
-metadata digest and narrowly additive SDK rotation helpers. It introduces no infrastructure
-credential, default app-secret provider, SMTP transport or live provider operation.
+Issue #85 covers the dispatcher/importers. This package also routes the customer extension
+marketplace, workspace installation, checkout, and declarative `kodera.widget.v1` action relay
+endpoints, plus opt-in metadata digests and additive SDK rotation helpers. It introduces no
+infrastructure credential, default app-secret provider, SMTP transport or live provider operation.
 
 ## Dispatcher and authority
 
 Installation, rotation, queue, reconciliation and inspection services require current workspace
 owner/admin authority. Organisation, workspace and current actor locks serialize revocation;
 dispatch checks the creator's current owner/admin membership and identity again. A revoked or
-cut-off workspace cannot start another installation or send a queued delivery. The API image
-admits only the customer-served workspace migrator dry-run/execution and bounded coexistence
-bridge HTTP modules; operator dispatch, mail digest, retention sweep and CLI commands remain excluded.
+cut-off workspace cannot start another installation or send a queued delivery. The customer API
+router mounts the workspace migrator dry-run/execution, bounded coexistence bridge, extension
+marketplace listing/checkout/installation, and `kodera.widget.v1` action relay HTTP endpoints;
+background operator dispatch, mail digest, retention sweep and CLI commands run out-of-band.
 
 `manage_extension` supports install/rotate/revoke/inspect/enqueue/reconcile. The organisation
 and installation are explicit; an authenticated customer access token arrives on stdin, never

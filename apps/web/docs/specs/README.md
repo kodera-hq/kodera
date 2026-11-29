@@ -16,9 +16,9 @@ organisation created by the staff intake claims it, which comes before any first
 specification describes creating an organisation from the console, because the console does not.
 
 Every "Core API calls" section names paths, parameters, fields and enum values exactly as
-`kodera-server/contracts/core-api.openapi.yaml` declares them. Where these specifications and that
+`apps/server/contracts/core-api.openapi.yaml` declares them. Where these specifications and that
 file once disagreed, the mapping and the reasoning are recorded in
-[`contracts/CONSOLE_RECONCILIATION.md`](https://github.com/kodera-hq/kodera/blob/main/contracts/CONSOLE_RECONCILIATION.md),
+[`apps/server/contracts/CONSOLE_RECONCILIATION.md`](../../../server/contracts/CONSOLE_RECONCILIATION.md),
 which also lists the questions still open for the owner. Read it before adding a call to any spec:
 a path invented here is a path that will not exist.
 
