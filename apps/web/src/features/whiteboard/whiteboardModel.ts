@@ -5,7 +5,6 @@ export const WHITEBOARD_COORD_BOUND = 100_000
 export const MAX_WHITEBOARD_TEXT = 512
 export const MAX_WHITEBOARD_POINTS = 1_024
 export const MAX_WHITEBOARD_TOTAL_POINTS = 50_000
-export const MAX_WHITEBOARD_STATE_BYTES = 1024 * 1024
 export const MIN_ZOOM = 0.25
 export const MAX_ZOOM = 4
 

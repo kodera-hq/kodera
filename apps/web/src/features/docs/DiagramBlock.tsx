@@ -1,7 +1,5 @@
 import { useId } from 'react'
 
-export type DiagramKind = 'flowchart' | 'sequence'
-
 export interface FlowchartNode {
   readonly id: string
   readonly label: string

@@ -181,7 +181,9 @@ function VideoTile({
         speaking && feed.source === 'camera'
           ? 'ring-2 ring-c-ok-on-dark'
           : 'border border-c-on-inverse-dim',
-        large ? 'max-h-[400px] w-full' : 'max-h-[320px]'
+        large
+          ? 'mx-auto max-h-[400px] w-full max-w-[calc(400px*16/9)]'
+          : 'mx-auto max-h-[320px] w-full max-w-[calc(320px*16/9)]'
       )}
     >
       {/* No caption track: the video is muted, and the call's sound plays elsewhere. */}
