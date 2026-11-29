@@ -81,9 +81,7 @@ export function KoderaLabsPanel({ organisationId }: { organisationId: string }) 
                 onClick={() => void toggleFlag(flag)}
                 className={cx(
                   'relative inline-flex h-6 w-[44px] shrink-0 cursor-pointer items-center rounded-full border transition-colors focus-visible:ring focus-visible:outline-hidden disabled:cursor-not-allowed disabled:opacity-50',
-                  checked
-                    ? 'border-transparent bg-c-action'
-                    : 'border-c-border-input bg-c-muted'
+                  checked ? 'border-transparent bg-c-action' : 'border-c-border-input bg-c-muted'
                 )}
               >
                 <span

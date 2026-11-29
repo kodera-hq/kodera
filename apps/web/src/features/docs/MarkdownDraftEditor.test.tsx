@@ -94,10 +94,12 @@ it('anchors comments to the selected quote and can resolve and reopen them witho
 
 it('inserts a channel member at the selection, restores focus and supports undo', async () => {
   // Exercise the ordering where editor animation frames precede popover close cleanup.
-  const animationFrame = vi.spyOn(window, 'requestAnimationFrame').mockImplementation((callback) => {
-    callback(0)
-    return 0
-  })
+  const animationFrame = vi
+    .spyOn(window, 'requestAnimationFrame')
+    .mockImplementation((callback) => {
+      callback(0)
+      return 0
+    })
   try {
     const user = userEvent.setup()
     render(<ReviewEditor />)

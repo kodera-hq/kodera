@@ -256,9 +256,7 @@ describe('Membres', () => {
     )
     const roles = await screen.findByRole('list', { name: 'Rôles de Marc Petit' })
     expect(within(roles).getByText('Builders')).toBeVisible()
-    expect(
-      screen.queryByRole('button', { name: 'Attribuer un rôle à Marc Petit' })
-    ).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Attribuer un rôle à Marc Petit' })).toBeNull()
     expect(screen.queryByRole('button', { name: 'Retirer Builders à Marc Petit' })).toBeNull()
   })
 
@@ -649,7 +647,9 @@ describe('Logs d’audit', () => {
     expect(adminCopy('fr').auditVerb('access_changed')).toBe('a modifié l’accès de')
     expect(adminCopy('en').auditVerb('access_changed')).toBe('changed access to')
     expect(adminCopy('fr').auditVerb('overrides_updated')).toBe('a mis à jour les permissions de')
-    expect(adminCopy('en').auditVerb('overrides_updated')).toBe('updated the channel permissions of')
+    expect(adminCopy('en').auditVerb('overrides_updated')).toBe(
+      'updated the channel permissions of'
+    )
     expect(adminCopy('fr').auditVerb('redeemed')).toBe('a utilisé')
     expect(adminCopy('en').auditVerb('redeemed')).toBe('redeemed')
     expect(adminCopy('fr').auditVerb('resolved')).toBe('a résolu')

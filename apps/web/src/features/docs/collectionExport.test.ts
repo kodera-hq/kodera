@@ -16,7 +16,7 @@ describe('collectionExport deterministic CSV, JSON, and Markdown table exports',
   const sampleRows: EnrichedCollectionRow[] = [
     {
       documentId: 'doc-1',
-      title: '=CMD|\' /C calc\'!A0',
+      title: "=CMD|' /C calc'!A0",
       updatedAt: '2026-11-13T10:00:00Z',
       role: 'editor',
       values: {
@@ -50,7 +50,7 @@ describe('collectionExport deterministic CSV, JSON, and Markdown table exports',
   ]
 
   it('neutralizes CSV formula injection vectors (leading =, +, -, @, tab, CR, LF, and whitespace-prefixed formulas)', () => {
-    expect(neutralizeCsvFormula('=CMD|\' /C calc\'!A0')).toBe('\'=CMD|\' /C calc\'!A0')
+    expect(neutralizeCsvFormula("=CMD|' /C calc'!A0")).toBe("'=CMD|' /C calc'!A0")
     expect(neutralizeCsvFormula('+SUM(A1:A9)')).toBe("'+SUM(A1:A9)")
     expect(neutralizeCsvFormula('-2+3+cmd')).toBe("'-2+3+cmd")
     expect(neutralizeCsvFormula('@SUM(1+1)')).toBe("'@SUM(1+1)")
@@ -81,7 +81,7 @@ describe('collectionExport deterministic CSV, JSON, and Markdown table exports',
       'Document,Status,Priority,Assignee,Due date,Verified,Effort,Reference URL,Tags'
     )
     // Formula payload is neutralized with a leading single quote inside RFC 4180 quotes
-    expect(lines[1]).toContain('"\'=CMD|\' /C calc\'!A0"')
+    expect(lines[1]).toContain("\"'=CMD|' /C calc'!A0\"")
     expect(lines[1]).toContain('Camille Laurent')
     expect(lines[1]).toContain('https://docs.kodera.io/adr/1')
     expect(lines[1]).toContain('"Security, Operations"')
@@ -124,9 +124,7 @@ describe('collectionExport deterministic CSV, JSON, and Markdown table exports',
     expect(parsed.exportedCount).toBe(2)
     expect(parsed.rollups.doneCount).toBe(1)
     expect(parsed.rollups.donePercent).toBe(50)
-    expect(parsed.rollups.numeric).toEqual([
-      { propertyId: 'estimate', count: 2, sum: 12, avg: 6 },
-    ])
+    expect(parsed.rollups.numeric).toEqual([{ propertyId: 'estimate', count: 2, sum: 12, avg: 6 }])
     expect(parsed.rows[0]?.properties['reference_url']).toBe('https://docs.kodera.io/adr/1')
     expect(parsed.rows[1]?.properties['reference_url']).toBeNull()
   })

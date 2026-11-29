@@ -242,11 +242,14 @@ export function VipMonetizationPanel({
 
           <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-c-ink-3">
             <span>
-              {copy.tierRoleLabel}: <strong className="font-mono text-c-ink">{initialTier.grantedRoleName}</strong>
+              {copy.tierRoleLabel}:{' '}
+              <strong className="font-mono text-c-ink">{initialTier.grantedRoleName}</strong>
             </span>
             <span>
               {copy.tierChannelsLabel}:{' '}
-              <strong className="font-mono text-c-ink">{initialTier.gatedChannels.join(', ')}</strong>
+              <strong className="font-mono text-c-ink">
+                {initialTier.gatedChannels.join(', ')}
+              </strong>
             </span>
           </div>
 
@@ -316,7 +319,7 @@ export function VipMonetizationPanel({
               {
                 term: copy.totalInclVat,
                 description: (
-                  <span className="font-mono font-semibold tabular-nums text-c-ink">
+                  <span className="font-mono font-semibold text-c-ink tabular-nums">
                     {formatMoney({ amount_minor: quote.grossMinor, currency: 'EUR' }, locale)}
                   </span>
                 ),
@@ -324,7 +327,7 @@ export function VipMonetizationPanel({
               {
                 term: `${copy.platformFeeLabel} (${formatPercent(platformFeeBps / 100, locale)})`,
                 description: (
-                  <span className="font-mono tabular-nums text-c-ink-2">
+                  <span className="font-mono text-c-ink-2 tabular-nums">
                     {formatMoney({ amount_minor: platformFeeMinor, currency: 'EUR' }, locale)}
                   </span>
                 ),
@@ -332,7 +335,7 @@ export function VipMonetizationPanel({
               {
                 term: copy.creatorNetLabel,
                 description: (
-                  <span className="font-mono font-medium tabular-nums text-c-ok-ink">
+                  <span className="font-mono font-medium text-c-ok-ink tabular-nums">
                     {formatMoney({ amount_minor: creatorNetMinor, currency: 'EUR' }, locale)}
                   </span>
                 ),
@@ -340,9 +343,7 @@ export function VipMonetizationPanel({
             ]}
           />
 
-          {quote.legalMention ? (
-            <p className="text-xs text-c-ink-3">{quote.legalMention}</p>
-          ) : null}
+          {quote.legalMention ? <p className="text-xs text-c-ink-3">{quote.legalMention}</p> : null}
 
           <Checkbox
             checked={waiverAccepted}
@@ -402,7 +403,9 @@ export function VipMonetizationPanel({
               {
                 term: copy.dac7TransactionsLabel,
                 description: (
-                  <span className="font-mono tabular-nums">{dac7Summary.transactionCount} / 30</span>
+                  <span className="font-mono tabular-nums">
+                    {dac7Summary.transactionCount} / 30
+                  </span>
                 ),
               },
               {
@@ -446,13 +449,11 @@ export function VipMonetizationPanel({
               {dac7Summary.quarters.map((q) => (
                 <li
                   key={q.quarter}
-                  className="rounded-md border border-c-border-soft bg-c-sunken p-2 font-mono text-xs tabular-nums text-c-ink-2"
+                  className="rounded-md border border-c-border-soft bg-c-sunken p-2 font-mono text-xs text-c-ink-2 tabular-nums"
                 >
-                  <span className="font-semibold text-c-ink">{q.quarter}</span> · {q.transactionCount} tx ·{' '}
-                  {formatMoney(
-                    { amount_minor: q.netConsiderationMinor, currency: 'EUR' },
-                    locale
-                  )}
+                  <span className="font-semibold text-c-ink">{q.quarter}</span> ·{' '}
+                  {q.transactionCount} tx ·{' '}
+                  {formatMoney({ amount_minor: q.netConsiderationMinor, currency: 'EUR' }, locale)}
                 </li>
               ))}
             </ul>

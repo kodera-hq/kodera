@@ -22,11 +22,7 @@ import {
   MAX_BUG_NOTE_LENGTH,
   revokeScreenshotPreview,
 } from './bugReportScrubber'
-import type {
-  BlurredScreenshotAttachment,
-  BugComponent,
-  BugDeviceClass,
-} from './bugReportScrubber'
+import type { BlurredScreenshotAttachment, BugComponent, BugDeviceClass } from './bugReportScrubber'
 
 export interface BugReportLifetimeGuard {
   hasUsableCredential(): boolean
@@ -279,7 +275,10 @@ export function BugReportDialog({
       <div className="max-h-[calc(80vh-160px)] overflow-y-auto pr-1">
         <div className="flex flex-col gap-4">
           <div className="grid grid-cols-[repeat(auto-fit,minmax(min(220px,100%),1fr))] gap-3">
-            <label htmlFor={componentId} className="flex flex-col gap-1 text-sm font-medium text-c-ink">
+            <label
+              htmlFor={componentId}
+              className="flex flex-col gap-1 text-sm font-medium text-c-ink"
+            >
               {copy.componentLabel}
               <select
                 id={componentId}
@@ -368,7 +367,9 @@ export function BugReportDialog({
               onChange={(event) => void handleScreenshotChange(event)}
               className="text-xs text-c-ink-2 file:mr-3 file:rounded-sm file:border file:border-c-border file:bg-c-surface file:px-3 file:py-1 file:text-xs file:font-medium file:text-c-ink"
             />
-            {screenshotError ? <InlineAlert kind="error">{copy.screenshotError}</InlineAlert> : null}
+            {screenshotError ? (
+              <InlineAlert kind="error">{copy.screenshotError}</InlineAlert>
+            ) : null}
             {attachment ? (
               <div className="flex flex-col gap-2 rounded-md border border-c-border bg-c-sunken p-3">
                 <img
@@ -393,7 +394,7 @@ export function BugReportDialog({
             <h3 className="text-xs font-semibold text-c-ink-2">{copy.payloadPreviewTitle}</h3>
             <pre
               data-testid="bug-report-json-preview"
-              className="max-h-[180px] overflow-auto rounded-md border border-c-border bg-c-sunken p-3 font-mono text-xs whitespace-pre-wrap break-all text-c-ink"
+              className="max-h-[180px] overflow-auto rounded-md border border-c-border bg-c-sunken p-3 font-mono text-xs break-all whitespace-pre-wrap text-c-ink"
             >
               {exactJsonPreview}
             </pre>
@@ -419,9 +420,14 @@ export function BugReportDialog({
           ) : null}
 
           {receipt ? (
-            <div role="status" className="flex flex-col gap-1 rounded-md bg-c-sunken p-3 text-xs text-c-ink">
+            <div
+              role="status"
+              className="flex flex-col gap-1 rounded-md bg-c-sunken p-3 text-xs text-c-ink"
+            >
               <p className="font-semibold">{copy.receiptTitle}</p>
-              <p>{receipt.status === 'deduplicated' ? copy.receiptDeduplicated : copy.receiptQueued}</p>
+              <p>
+                {receipt.status === 'deduplicated' ? copy.receiptDeduplicated : copy.receiptQueued}
+              </p>
               <p className="font-mono">
                 {copy.receiptId}: {receipt.id}
               </p>

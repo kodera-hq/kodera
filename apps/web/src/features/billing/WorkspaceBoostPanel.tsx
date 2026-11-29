@@ -181,7 +181,7 @@ export function WorkspaceBoostPanel({
                   )}
                 >
                   <span className="text-sm font-semibold">{pack.name}</span>
-                  <span className="font-mono text-sm tabular-nums text-c-ink-2">
+                  <span className="font-mono text-sm text-c-ink-2 tabular-nums">
                     {formatMoney({ amount_minor: pack.netMinor, currency: 'EUR' }, locale)} HT
                   </span>
                   <span className="text-xs text-c-ink-3">
@@ -261,16 +261,14 @@ export function WorkspaceBoostPanel({
               {
                 term: copy.totalInclVat,
                 description: (
-                  <span className="font-mono font-semibold tabular-nums text-c-ink">
+                  <span className="font-mono font-semibold text-c-ink tabular-nums">
                     {formatMoney({ amount_minor: quote.grossMinor, currency: 'EUR' }, locale)}
                   </span>
                 ),
               },
             ]}
           />
-          {quote.legalMention ? (
-            <p className="text-xs text-c-ink-3">{quote.legalMention}</p>
-          ) : null}
+          {quote.legalMention ? <p className="text-xs text-c-ink-3">{quote.legalMention}</p> : null}
         </div>
 
         {requiresWaiver ? (

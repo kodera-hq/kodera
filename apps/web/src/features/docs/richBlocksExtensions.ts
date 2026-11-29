@@ -242,7 +242,8 @@ export const DocTableHeaderNode = Node.create({
     return [
       'th',
       mergeAttributes(HTMLAttributes, {
-        class: 'border-r border-c-border-soft bg-c-sunken px-3 py-2 font-semibold text-c-ink last:border-r-0',
+        class:
+          'border-r border-c-border-soft bg-c-sunken px-3 py-2 font-semibold text-c-ink last:border-r-0',
       }),
       0,
     ]
@@ -301,7 +302,8 @@ export const DiagramBlockNode = Node.create<DiagramNodeOptions>({
   addAttributes() {
     return {
       source: {
-        default: 'flowchart LR\n  Draft[Draft] --> Review[Review]\n  Review --> Published[Published]',
+        default:
+          'flowchart LR\n  Draft[Draft] --> Review[Review]\n  Review --> Published[Published]',
       },
     }
   },

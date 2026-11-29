@@ -77,9 +77,7 @@ export function ReactionPalette({
         </div>
         {customEnabled && customItems.length > 0 ? (
           <div className="flex flex-col gap-1 border-t border-c-border-soft pt-2">
-            <p className="text-xs font-semibold text-c-ink-3">
-              {copy.customEmojis.paletteHeading}
-            </p>
+            <p className="text-xs font-semibold text-c-ink-3">{copy.customEmojis.paletteHeading}</p>
             <div className="grid grid-cols-4 gap-1">
               {customItems.slice(0, 12).map((item) => {
                 const code = shortcodeOf(item.shortcode)

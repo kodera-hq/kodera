@@ -21,10 +21,15 @@ msw/mockServiceWorker.js
 
 # A verbatim copy of the contract at the commit contracts/contract.lock.json pins.
 # Prettier would rewrite it and the sha256 check would then fail on every run.
-contracts/core-api.openapi.yaml
+contracts/*.openapi.yaml
 
 # Markdown is prose and is reviewed by a human. Prettier reflows tables and
 # rewraps paragraphs, which would rewrite every existing document in one commit
 # and bury real edits in realignment noise. Formatting here is a review comment,
 # not a gate.
 *.md
+
+# Standalone static worker E2E fixture.
+tests/worker-device/
+# Generated native assets are SHA-256 pinned by tests/worker-device/provenance.json.
+src/features/confidential/native/

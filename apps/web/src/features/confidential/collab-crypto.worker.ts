@@ -58,7 +58,10 @@ function verifyInboundCollabFrame(frame: Uint8Array, outerKind: number): boolean
     return frame.length >= 2 && frame[0] === 0 && (frame[1] === 1 || frame[1] === 2)
   }
   if (outerKind === 1) {
-    return (frame.length >= 2 && frame.length <= 8208 && frame[0] === 1) || (frame.length === 1 && frame[0] === 3)
+    return (
+      (frame.length >= 2 && frame.length <= 8208 && frame[0] === 1) ||
+      (frame.length === 1 && frame[0] === 3)
+    )
   }
   if (outerKind === 2) {
     return frame.length >= 2 && frame.length <= 65536 && frame[0] === 0 && frame[1] === 0

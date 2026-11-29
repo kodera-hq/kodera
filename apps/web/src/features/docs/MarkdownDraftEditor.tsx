@@ -330,9 +330,7 @@ export function MarkdownDraftEditor({
             </div>
           ) : null}
           {shareAction ??
-            (hideLocalDisclaimers ? null : (
-              <p className="text-sm text-c-ink-2">{copy.shareGap}</p>
-            ))}
+            (hideLocalDisclaimers ? null : <p className="text-sm text-c-ink-2">{copy.shareGap}</p>)}
         </div>
       </div>
       <div className="flex min-w-0 gap-6 p-5 narrow:flex-col narrow:p-3">

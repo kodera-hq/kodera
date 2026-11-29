@@ -26,7 +26,10 @@ function money(value: unknown): boolean {
 
 const SHA256_HEX = /^[0-9a-f]{64}$/
 
-function artifact(value: unknown, expectedContentType: 'application/pdf' | 'application/xml'): boolean {
+function artifact(
+  value: unknown,
+  expectedContentType: 'application/pdf' | 'application/xml'
+): boolean {
   return (
     object(value) &&
     value.content_type === expectedContentType &&
@@ -217,10 +220,7 @@ export function requirePaymentLink(value: unknown, invoiceId: string): void {
   }
 }
 
-export function requireArtifactDownloadLink(
-  value: unknown,
-  format: 'pdf' | 'xml' = 'pdf'
-): void {
+export function requireArtifactDownloadLink(value: unknown, format: 'pdf' | 'xml' = 'pdf'): void {
   const expectedType = format === 'xml' ? 'application/xml' : 'application/pdf'
   if (!usableLink(value) || value.content_type !== expectedType) {
     throw new Error(`Billing ${format.toUpperCase()} response is unavailable.`)

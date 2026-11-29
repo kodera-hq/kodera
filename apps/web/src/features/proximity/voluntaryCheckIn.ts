@@ -243,10 +243,14 @@ export function validateEpochProximityLease(params: {
   if (params.epochMacKey.length !== 32 || isAllZero(params.epochMacKey)) {
     throw new ProximityVoluntaryError('InvalidKeyMaterial')
   }
-  if (!Number.isSafeInteger(params.epoch) || params.epoch < 0 || params.epoch > 0xffffffff ||
-      !Number.isSafeInteger(params.nowUnixSeconds) ||
-      params.epochExpiresAt !== (params.epoch + 1) * PROXIMITY_EPOCH_ROTATION_SECS ||
-      Math.floor(params.nowUnixSeconds / PROXIMITY_EPOCH_ROTATION_SECS) !== params.epoch) {
+  if (
+    !Number.isSafeInteger(params.epoch) ||
+    params.epoch < 0 ||
+    params.epoch > 0xffffffff ||
+    !Number.isSafeInteger(params.nowUnixSeconds) ||
+    params.epochExpiresAt !== (params.epoch + 1) * PROXIMITY_EPOCH_ROTATION_SECS ||
+    Math.floor(params.nowUnixSeconds / PROXIMITY_EPOCH_ROTATION_SECS) !== params.epoch
+  ) {
     throw new ProximityVoluntaryError('ExpiredToken')
   }
 }
@@ -904,9 +908,13 @@ export async function bootstrapProximityWorkspace(params: {
   const rotationSeconds = response.body['epoch_rotation_seconds']
   const epochExpiresAt = response.body['epoch_expires_at']
   if (
-    Object.keys(response.body).sort().join(',') !== 'epoch,epoch_expires_at,epoch_mac_key,epoch_rotation_seconds,event_scope,workspace_id' ||
-    response.body['workspace_id'] !== workspaceId || response.body['event_scope'] !== eventScope ||
-    typeof epochExpiresAt !== 'number' || typeof keyHex !== 'string' || keyHex.length !== 64 ||
+    Object.keys(response.body).sort().join(',') !==
+      'epoch,epoch_expires_at,epoch_mac_key,epoch_rotation_seconds,event_scope,workspace_id' ||
+    response.body['workspace_id'] !== workspaceId ||
+    response.body['event_scope'] !== eventScope ||
+    typeof epochExpiresAt !== 'number' ||
+    typeof keyHex !== 'string' ||
+    keyHex.length !== 64 ||
     !/^[0-9a-f]{64}$/.test(keyHex) ||
     typeof epoch !== 'number' ||
     !Number.isInteger(epoch) ||
@@ -919,7 +927,12 @@ export async function bootstrapProximityWorkspace(params: {
   if (epochMacKey.length !== 32 || isAllZero(epochMacKey)) {
     throw new ProximityVoluntaryError('InvalidKeyMaterial')
   }
-  validateEpochProximityLease({ epochMacKey, epoch, epochExpiresAt, nowUnixSeconds: params.nowUnixSeconds ?? Math.floor(Date.now() / 1000) })
+  validateEpochProximityLease({
+    epochMacKey,
+    epoch,
+    epochExpiresAt,
+    nowUnixSeconds: params.nowUnixSeconds ?? Math.floor(Date.now() / 1000),
+  })
   return {
     workspaceId,
     eventScope,

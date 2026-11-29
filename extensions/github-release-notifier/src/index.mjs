@@ -15,7 +15,44 @@ const rawManifest = JSON.parse(
 export const extensionManifest = validateManifest(rawManifest);
 
 const REPO_SLUG_PATTERN = /^[A-Za-z0-9_.-]{1,64}\/[A-Za-z0-9_.-]{1,64}$/;
-const SEMVER_TAG_PATTERN = /^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
+// Bound untrusted input before trimming or splitting; in-bound validation is O(n).
+const MAX_RELEASE_TAG_LENGTH = 65_536;
+const NON_IDENTIFIER_CHARACTER = /[^0-9A-Za-z-]/;
+const NON_DIGIT_CHARACTER = /[^0-9]/;
+
+/** @param {string} id */
+function isIdentifier(id) {
+  return id.length > 0 && !NON_IDENTIFIER_CHARACTER.test(id);
+}
+
+/** @param {string} id */
+function hasNumericLeadingZero(id) {
+  return id.length > 1 && id.startsWith('0') && !NON_DIGIT_CHARACTER.test(id);
+}
+
+/** @param {string} version */
+function isSemVer(version) {
+  const buildParts = version.split('+');
+  if (buildParts.length > 2) return false;
+  if (buildParts.length === 2
+    && !buildParts[1].split('.').every(isIdentifier)) {
+    return false;
+  }
+
+  const release = buildParts[0];
+  const prereleaseAt = release.indexOf('-');
+  const core = prereleaseAt === -1 ? release : release.slice(0, prereleaseAt);
+  const numbers = core.split('.');
+  if (numbers.length !== 3 || !numbers.every((id) => (
+    id.length > 0 && !NON_DIGIT_CHARACTER.test(id) && !hasNumericLeadingZero(id)
+  ))) {
+    return false;
+  }
+  if (prereleaseAt === -1) return true;
+  return release.slice(prereleaseAt + 1).split('.').every((id) => (
+    isIdentifier(id) && !hasNumericLeadingZero(id)
+  ));
+}
 const MAX_SANITIZED_NOTES_LENGTH = 1800;
 
 /**
@@ -38,11 +75,15 @@ export function validateRepositorySlug(repo) {
  * @returns {string}
  */
 export function validateReleaseTag(tag) {
-  if (typeof tag !== 'string' || !SEMVER_TAG_PATTERN.test(tag.trim())) {
-    throw new ExtensionSdkError('INVALID_RELEASE_TAG', `Invalid SemVer release tag "${String(tag)}".`);
+  if (typeof tag !== 'string' || tag.length > MAX_RELEASE_TAG_LENGTH) {
+    throw new ExtensionSdkError('INVALID_RELEASE_TAG', 'Invalid SemVer release tag.');
   }
   const trimmed = tag.trim();
-  return trimmed.startsWith('v') ? trimmed : `v${trimmed}`;
+  const version = trimmed.startsWith('v') ? trimmed.slice(1) : trimmed;
+  if (!isSemVer(version)) {
+    throw new ExtensionSdkError('INVALID_RELEASE_TAG', 'Invalid SemVer release tag.');
+  }
+  return `v${version}`;
 }
 
 const MARKUP_BLOCK_TAGS = Object.freeze(['script', 'style', 'iframe']);

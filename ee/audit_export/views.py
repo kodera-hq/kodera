@@ -471,6 +471,13 @@ def verify_audit_export_view(request: HttpRequest) -> HttpResponse:
 
     try:
         with fence_authenticated_ee_operation(auth, target_tenant_slug=auth.tenant_slug) as fenced:
+            # Validate every manifest string before psycopg can bind the caller's key_id.
+            try:
+                canonical_json_bytes(manifest)
+            except UnicodeEncodeError:
+                result = verify_compliance_bundle(payload, manifest)
+                return _json_response(result.to_dict(), status=200)
+
             # Security invariant (`W2-2` + historical rotation): ignore caller-supplied trust keys,
             # resolve registered historical Ed25519 keys from `ee_audit_signing_key` by `(org, key_id)`,
             # and fall back solely to the current server-derived key (never `manifest["public_key_pem"]`).

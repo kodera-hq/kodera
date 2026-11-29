@@ -85,14 +85,16 @@ export function createUptimeIncidentBridgeHandler(config) {
         const title = typeof payload.title === 'string' && payload.title.trim()
           ? payload.title.trim()
           : `Monitor alert: ${incidentKey}`;
-        const rawSeverity = String(payload.severity ?? 'high').toLowerCase();
-        if (!INCIDENT_SEVERITIES.includes(/** @type {any} */ (rawSeverity))) {
+        const rawSeverity = payload.severity === undefined ? 'high' : payload.severity;
+        const severity = typeof rawSeverity === 'string'
+          ? INCIDENT_SEVERITIES.find((value) => value === rawSeverity.toLowerCase())
+          : undefined;
+        if (severity === undefined) {
           throw new ExtensionSdkError(
             'INVALID_SEVERITY',
-            `Unsupported incident severity "${rawSeverity}".`
+            'Unsupported incident severity.'
           );
         }
-        const severity = /** @type {'critical' | 'high' | 'medium' | 'low' | 'info'} */ (rawSeverity);
         const summary = typeof payload.summary === 'string' && payload.summary.trim()
           ? payload.summary.trim()
           : `Automated monitor alert triggered for ${incidentKey}.`;

@@ -69,7 +69,7 @@ export const Switch = forwardRef<HTMLButtonElement, SwitchProps>(function Switch
           aria-describedby={describedBy === '' ? undefined : describedBy}
           className={cx(
             'relative inline-flex h-5 w-[34px] shrink-0 items-center rounded-full border border-transparent',
-            'before:absolute before:-inset-y-[2px] before:inset-x-0 narrow:before:-inset-y-[12px] narrow:before:-inset-x-[5px]',
+            'before:absolute before:inset-x-0 before:-inset-y-[2px] narrow:before:-inset-x-[5px] narrow:before:-inset-y-[12px]',
             'bg-c-border-strong outline-hidden transition-colors duration-fast ease-out focus-visible:ring',
             // The ring stands 2 px off the track, over the ground (`focus-offset`,
             // `src/index.css`): flush, it met the checked `action` fill at

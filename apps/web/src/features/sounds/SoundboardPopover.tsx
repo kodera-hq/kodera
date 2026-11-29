@@ -11,10 +11,7 @@ import { Tooltip } from '../../ui/Tooltip/Tooltip'
 import { TOUCH_TARGET } from '../../ui/touchTarget'
 import { soundEngine, type SoundEngine } from './SoundEngine'
 import type { SemanticTriggerId } from './types'
-import {
-  WAITING_AMBIENCE_DUCK_GAIN,
-  WaitingRoomAmbienceController,
-} from './waitingRoomAmbience'
+import { WAITING_AMBIENCE_DUCK_GAIN, WaitingRoomAmbienceController } from './waitingRoomAmbience'
 
 export { WAITING_AMBIENCE_DUCK_GAIN, WaitingRoomAmbienceController }
 export const SOUNDBOARD_TARGET_LUFS = -16
@@ -172,7 +169,8 @@ export function SoundboardPopover({
     if (ctx === null) return
     try {
       const gain = ctx.createGain()
-      const samples = clip.buffer.numberOfChannels > 0 ? clip.buffer.getChannelData(0) : new Float32Array(0)
+      const samples =
+        clip.buffer.numberOfChannels > 0 ? clip.buffer.getChannelData(0) : new Float32Array(0)
       gain.gain.value = computeLufsNormalizationGain(samples, SOUNDBOARD_TARGET_LUFS)
       gain.connect(ctx.destination)
       const source = ctx.createBufferSource()
@@ -252,7 +250,7 @@ export function SoundboardPopover({
           <p
             role="status"
             data-testid="soundboard-cooldown-status"
-            className="text-xs font-mono text-c-ink-3"
+            className="font-mono text-xs text-c-ink-3"
           >
             {copy.cooldownNotice}
           </p>
@@ -275,7 +273,7 @@ export function SoundboardPopover({
                   armCooldown()
                   setOpen(false)
                 }}
-                className="flex min-h-8 items-center gap-2 rounded-md border border-c-border-soft bg-c-sunken px-2 py-1 text-left text-xs font-medium text-c-ink hover:bg-c-muted disabled:cursor-not-allowed disabled:opacity-50 focus-visible:ring focus-visible:outline-hidden"
+                className="flex min-h-8 items-center gap-2 rounded-md border border-c-border-soft bg-c-sunken px-2 py-1 text-left text-xs font-medium text-c-ink hover:bg-c-muted focus-visible:ring focus-visible:outline-hidden disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <EspaceGlyph name="speaker" className="h-3 w-3 shrink-0 text-c-accent-ink" />
                 <span className="truncate">{cueLabel}</span>
@@ -283,7 +281,8 @@ export function SoundboardPopover({
             )
           })}
           {customClips.map((clip) => {
-            const senderMuted = clip.senderId !== undefined && Boolean(mutedUserIds?.has(clip.senderId))
+            const senderMuted =
+              clip.senderId !== undefined && Boolean(mutedUserIds?.has(clip.senderId))
             return (
               <button
                 key={clip.id}
@@ -291,7 +290,7 @@ export function SoundboardPopover({
                 data-testid={`soundboard-custom-${clip.id}`}
                 disabled={onCooldown || localMuted || senderMuted}
                 onClick={() => playCustomClip(clip)}
-                className="flex min-h-8 items-center gap-2 rounded-md border border-c-border-soft bg-c-sunken px-2 py-1 text-left text-xs font-medium text-c-ink hover:bg-c-muted disabled:cursor-not-allowed disabled:opacity-50 focus-visible:ring focus-visible:outline-hidden"
+                className="flex min-h-8 items-center gap-2 rounded-md border border-c-border-soft bg-c-sunken px-2 py-1 text-left text-xs font-medium text-c-ink hover:bg-c-muted focus-visible:ring focus-visible:outline-hidden disabled:cursor-not-allowed disabled:opacity-50"
               >
                 <EspaceGlyph name="speaker" className="h-3 w-3 shrink-0 text-c-accent-ink" />
                 <span className="truncate">{clip.label}</span>

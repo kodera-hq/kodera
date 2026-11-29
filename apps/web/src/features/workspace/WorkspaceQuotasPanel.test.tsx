@@ -109,17 +109,16 @@ describe('WorkspaceQuotasPanel accessible quota meters (`style-src-attr none`)',
       />
     )
 
-    expect(
-      screen.getByText(/Attachment storage quota exceeded \(HTTP 413\)/)
-    ).toBeVisible()
+    expect(screen.getByText(/Attachment storage quota exceeded \(HTTP 413\)/)).toBeVisible()
     expect(screen.getByText('Upload exceeds remaining attachment quota.')).toBeVisible()
     expect(screen.getByText('Approaching limit (≥ 80%)')).toBeVisible()
     expect(screen.getByText('Limit reached (100%)')).toBeVisible()
     expect(screen.getByText('Unlimited')).toBeVisible()
     expect(screen.getAllByRole('meter')).toHaveLength(2)
-    expect(
-      screen.getAllByRole('link', { name: 'View subscription and plan' })[0]
-    ).toHaveAttribute('href', '/acme-sa/invoices/subscription')
+    expect(screen.getAllByRole('link', { name: 'View subscription and plan' })[0]).toHaveAttribute(
+      'href',
+      '/acme-sa/invoices/subscription'
+    )
     expect(container.querySelectorAll('[style]')).toHaveLength(0)
   })
 
@@ -138,9 +137,7 @@ describe('WorkspaceQuotasPanel accessible quota meters (`style-src-attr none`)',
       />
     )
 
-    expect(
-      screen.getByText(/Quota de sièges ou de pages atteint \(HTTP 402\)/)
-    ).toBeVisible()
+    expect(screen.getByText(/Quota de sièges ou de pages atteint \(HTTP 402\)/)).toBeVisible()
     expect(screen.getByText('Seat quota reached for current plan.')).toBeVisible()
     expect(container.querySelectorAll('[style]')).toHaveLength(0)
   })

@@ -805,7 +805,9 @@ export function WhiteboardCanvas({
             <button
               type="button"
               aria-label={copy.actions.zoomOut}
-              onClick={() => setViewport((prev) => ({ ...prev, zoom: clampZoom(prev.zoom - 0.25) }))}
+              onClick={() =>
+                setViewport((prev) => ({ ...prev, zoom: clampZoom(prev.zoom - 0.25) }))
+              }
               className={cx(
                 'inline-flex min-h-8 items-center justify-center rounded-md border border-c-border bg-c-surface px-2 py-1 font-mono text-xs font-medium text-c-ink-2 hover:bg-c-muted focus-visible:ring focus-visible:outline-hidden',
                 TOUCH_TARGET
@@ -828,7 +830,9 @@ export function WhiteboardCanvas({
             <button
               type="button"
               aria-label={copy.actions.zoomIn}
-              onClick={() => setViewport((prev) => ({ ...prev, zoom: clampZoom(prev.zoom + 0.25) }))}
+              onClick={() =>
+                setViewport((prev) => ({ ...prev, zoom: clampZoom(prev.zoom + 0.25) }))
+              }
               className={cx(
                 'inline-flex min-h-8 items-center justify-center rounded-md border border-c-border bg-c-surface px-2 py-1 font-mono text-xs font-medium text-c-ink-2 hover:bg-c-muted focus-visible:ring focus-visible:outline-hidden',
                 TOUCH_TARGET

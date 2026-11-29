@@ -167,9 +167,8 @@ function scriptedHomeserver(options?: {
     if (method === 'GET' && path.startsWith('/_matrix/client/v3/directory/room/')) {
       return json(200, { room_id: ROOM })
     }
-    const sendMatch = /^\/_matrix\/client\/v3\/rooms\/([^/]+)\/send\/m\.room\.message\/([^/]+)$/.exec(
-      path
-    )
+    const sendMatch =
+      /^\/_matrix\/client\/v3\/rooms\/([^/]+)\/send\/m\.room\.message\/([^/]+)$/.exec(path)
     if (method === 'PUT' && sendMatch) {
       const roomId = sendMatch[1]!
       const txnId = sendMatch[2]!
@@ -561,10 +560,7 @@ describe('H1.2b encrypted cold-start vault, persistent quarantine (issue 180), a
       },
     })
 
-    await changed(
-      store2,
-      () => store2.getOutboxStatus(ROOM)[0]?.state === 'refused'
-    )
+    await changed(store2, () => store2.getOutboxStatus(ROOM)[0]?.state === 'refused')
     // ZERO network PUT /send calls were made!
     expect(hs2.sentRequests).toHaveLength(0)
     const status = store2.getOutboxStatus(ROOM)[0]!
@@ -701,7 +697,13 @@ describe('H1.2b encrypted cold-start vault, persistent quarantine (issue 180), a
               events: [
                 state('$c1', 'm.room.create', { creator: AGENT, room_version: '10' }, '', AGENT),
                 state('$j1', 'm.room.member', { membership: 'join' }, ME),
-                state('$enc1', 'm.room.encryption', { algorithm: 'm.megolm.v1.aes-sha2' }, '', AGENT),
+                state(
+                  '$enc1',
+                  'm.room.encryption',
+                  { algorithm: 'm.megolm.v1.aes-sha2' },
+                  '',
+                  AGENT
+                ),
               ],
             },
             timeline: { events: [], limited: false },
@@ -795,11 +797,7 @@ describe('H1.2b encrypted cold-start vault, persistent quarantine (issue 180), a
     await changed(store, () => store.getTimeline(ROOM).length === 1)
 
     // Workspace/session 403 M_FORBIDDEN from homeserver /sync triggers cryptographic wipe!
-    hs.deliverSync(
-      0,
-      { errcode: 'M_FORBIDDEN', error: 'Membership suspended' },
-      403
-    )
+    hs.deliverSync(0, { errcode: 'M_FORBIDDEN', error: 'Membership suspended' }, 403)
 
     await changed(store, () => store.getSnapshot().status === 'signed-out')
     expect(store.getTimeline(ROOM)).toEqual([])
@@ -1012,7 +1010,9 @@ describe('H1.2b encrypted cold-start vault, persistent quarantine (issue 180), a
     })
     await changed(fencedStore, () => fencedStore.getSnapshot().status === 'live')
     await expect(fencedStore.react(ROOM, '$m1', '+1')).rejects.toThrow(/membership is inactive/i)
-    await expect(fencedStore.setPinned(ROOM, '$m1', true)).rejects.toThrow(/membership is inactive/i)
+    await expect(fencedStore.setPinned(ROOM, '$m1', true)).rejects.toThrow(
+      /membership is inactive/i
+    )
     expect(hsFence.sentRequests).toHaveLength(0)
   })
 

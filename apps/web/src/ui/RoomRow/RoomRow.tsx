@@ -228,7 +228,9 @@ export const RoomRow = forwardRef<HTMLButtonElement, RoomRowProps>(function Room
                   aria-hidden="true"
                   {...(occupant.speaking === true ? { 'data-speaking': '' } : {})}
                   className={SPEAKING_RING}
-                  {...(occupant.onAvatarError === undefined ? {} : { onError: occupant.onAvatarError })}
+                  {...(occupant.onAvatarError === undefined
+                    ? {}
+                    : { onError: occupant.onAvatarError })}
                   {...(occupant.src === undefined ? {} : { src: occupant.src })}
                 />
                 <span className="flex min-w-0 flex-1 flex-col">

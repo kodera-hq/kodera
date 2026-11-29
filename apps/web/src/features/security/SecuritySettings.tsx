@@ -426,7 +426,9 @@ export default function SecuritySettings(props: SecuritySettingsProps) {
           data-testid="security-mfa-link"
           className="w-fit self-start"
         >
-          {isEnglish ? 'Configure two-factor authentication' : 'Configurer la double authentification'}
+          {isEnglish
+            ? 'Configure two-factor authentication'
+            : 'Configurer la double authentification'}
         </LinkButton>
       </section>
       <section className={section} aria-labelledby="verification-title">
@@ -642,8 +644,7 @@ export default function SecuritySettings(props: SecuritySettingsProps) {
                   {!available && (
                     <Button
                       disabled={
-                        busy ||
-                        (mode === 'passphrase' ? passphrase.length < 12 : !restoreKey)
+                        busy || (mode === 'passphrase' ? passphrase.length < 12 : !restoreKey)
                       }
                       onClick={() => void run(restoreFromServer)}
                     >

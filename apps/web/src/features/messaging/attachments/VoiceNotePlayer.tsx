@@ -348,7 +348,7 @@ function VoiceNotePlayerInner({ attachment, organisationId }: VoiceNotePlayerPro
             value={progressRatio}
             disabled={!audioReady}
             onChange={(event) => seek(Number(event.currentTarget.value))}
-            className="w-full accent-c-accent"
+            className="accent-c-accent w-full"
           />
           <div className="flex items-center justify-between gap-2 text-xs text-c-ink-3">
             <span className="truncate">{cleanText(attachment.filename, 80)}</span>

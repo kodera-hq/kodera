@@ -1,17 +1,14 @@
 // The proximity sender handle, held to the vectors every platform reads.
 //
-// `proximity-handle-v1.vectors.txt`, beside this file, holds the entries of
-// `packages/kodera-rs/vectors/proximity-handle-v1.txt`: the grammar, the word lists, the generated
-// handles of five senders in two organisations, and the roster cases. The web implementation
-// (`src/features/proximity/handle.ts`, Web Crypto) must agree with every line. When the source
-// file is in the checkout, its entries must equal the fixture's line for line; when it is not,
-// that comparison is reported as skipped, never as passed.
+// `packages/kodera-rs/vectors/proximity-handle-v1.txt` holds the grammar, word lists,
+// generated handles and roster cases shared by every platform. The web implementation
+// (`src/features/proximity/handle.ts`, Web Crypto) must agree with every line.
 //
 // The checks carry their own refusals (docs/dev/TESTING.md §« Writing a test that can actually
 // fail »): each mutant is the implementation with one guard removed, and `MUTANTS` names the
 // words `checkVectors` must refuse it with.
 
-import { existsSync, readFileSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
@@ -38,8 +35,7 @@ import {
 } from '@/features/proximity/handle'
 import { hexToBytes } from '@/features/proximity/codec'
 
-const FIXTURE = join(import.meta.dirname, 'proximity-handle-v1.vectors.txt')
-/** The file the Rust, Swift and Kotlin implementations read, when this checkout holds it. */
+/** The canonical file shared by Rust, Swift and Kotlin. */
 const SOURCE = join(
   import.meta.dirname,
   '..',
@@ -122,7 +118,7 @@ function parse(entries: readonly string[]): Vectors {
   return vectors
 }
 
-const VECTORS = parse(entriesOf(FIXTURE))
+const VECTORS = parse(entriesOf(SOURCE))
 
 /** The four things the vectors hold an implementation to. */
 interface HandleImplementation {
@@ -339,14 +335,6 @@ describe('proximity handle v1 vectors', () => {
       expect(handle.length).toBeLessThanOrEqual(MAX_PROXIMITY_HANDLE_CHARS)
     }
   })
-
-  const sourcePresent = existsSync(SOURCE)
-  it.skipIf(!sourcePresent)(
-    'equals packages/kodera-rs/vectors/proximity-handle-v1.txt entry for entry (skipped while that file is not in this checkout)',
-    () => {
-      expect(entriesOf(FIXTURE)).toEqual(entriesOf(SOURCE))
-    }
-  )
 })
 
 describe('proximity handles, beyond the vectors', () => {

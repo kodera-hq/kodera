@@ -738,7 +738,9 @@ describe('worker encoded media encryption', () => {
 
   it('derives distinct SFrame keys and ciphertexts across session restarts in the same epoch and rejects zero or duplicate sender generations', async () => {
     const sharedSecret = secret()
-    expect(() => createSFrameMediaSession(context, sharedSecret, { senderGeneration: 0n })).toThrow()
+    expect(() =>
+      createSFrameMediaSession(context, sharedSecret, { senderGeneration: 0n })
+    ).toThrow()
 
     const aliceFirst = createSFrameMediaSession(context, sharedSecret)
     const aliceRestarted = createSFrameMediaSession(context, sharedSecret)

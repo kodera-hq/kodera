@@ -90,9 +90,7 @@ export function mayManage(authority: RoleAuthority, role: ManagedRole): boolean 
   if (role.is_default) return false
   if (authority.owner) return true
   if (role.position >= authority.ceiling) return false
-  return (
-    authority.admin || role.permissions.every((permission) => authority.held.has(permission))
-  )
+  return authority.admin || role.permissions.every((permission) => authority.held.has(permission))
 }
 
 /** Delegates cannot grant capabilities they do not hold; owners and administrators can. */
@@ -309,9 +307,7 @@ export function WorkspaceRolesPanel({
   const blockedAtCeiling = (above: WorkspaceRole, below: WorkspaceRole) => {
     const high = Math.max(above.position, below.position)
     const low = Math.min(above.position, below.position)
-    return (
-      high === low && !authority.owner && low === 0 && high + 1 >= authority.ceiling
-    )
+    return high === low && !authority.owner && low === 0 && high + 1 >= authority.ceiling
   }
 
   function move(role: WorkspaceRole, direction: 'up' | 'down') {

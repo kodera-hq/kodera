@@ -9,7 +9,6 @@
     <string name="organisation_hint">The identifier provided by your team.</string>
     <string name="discovery_action">Search</string>
     <string name="input_clear">Clear</string>
-    <string name="discovery_status">Coming soon</string>
     <string name="discovery_unavailable">Organisation search is not yet available in this version.</string>
     <string name="login_unavailable">Sign-in will be offered when the service is available.</string>
     <string name="discovery_status_ready">Your organisation</string>
@@ -65,7 +64,6 @@
 
     <!-- Read-only organisation channel metadata; no channel actions. -->
     <string name="workspace_title">Organisation channels</string>
-    <string name="workspace_readonly_hint">Channels are shown for information. This version cannot open them.</string>
     <string name="workspace_loading">Loading organisation information…</string>
     <string name="workspace_not_initialised">Channels have not been set up for this organisation yet.</string>
     <string name="workspace_empty">No channels are shown for your account.</string>
@@ -350,7 +348,6 @@
     <string name="conversation_status_live">Room synchronised</string>
     <string name="conversation_status_offline">Matrix sync pending. Draft sends stay queued locally.</string>
     <string name="conversation_empty_timeline">No messages in this room yet.</string>
-    <string name="conversation_composer_label">Message</string>
     <string name="conversation_composer_placeholder">Write a message…</string>
     <string name="conversation_send_action">Send</string>
     <string name="conversation_retry_send">Retry</string>

@@ -353,30 +353,26 @@ describe('CalendarSurfaceView & BookingPublicPage', () => {
 
   it('expands recurring BYDAY events across week cells and refuses non-HTTPS visio/agenda links', async () => {
     const { transport, events } = buildMockCalendarTransport()
-    events.splice(
-      0,
-      events.length,
-      {
-        id: '00000000-0000-7000-8000-000000000777',
-        uid: 'ev-777@kodera.calendar',
-        title: 'Point bi-hebdomadaire MO+WE',
-        description: '',
-        location: '',
-        startsAt: '2026-06-08T09:00:00Z',
-        endsAt: '2026-06-08T09:30:00Z',
-        timezone: 'UTC',
-        rrule: 'FREQ=WEEKLY;BYDAY=MO,WE',
-        status: 'confirmed',
-        visibility: 'workspace',
-        attendees: [],
-        alarmMinutesBefore: null,
-        visioUrl: 'javascript:alert(1)',
-        agendaDocUrl: 'http://insecure.example/doc',
-        sourceId: null,
-        revision: 1,
-        updatedAt: '2026-06-08T08:00:00Z',
-      }
-    )
+    events.splice(0, events.length, {
+      id: '00000000-0000-7000-8000-000000000777',
+      uid: 'ev-777@kodera.calendar',
+      title: 'Point bi-hebdomadaire MO+WE',
+      description: '',
+      location: '',
+      startsAt: '2026-06-08T09:00:00Z',
+      endsAt: '2026-06-08T09:30:00Z',
+      timezone: 'UTC',
+      rrule: 'FREQ=WEEKLY;BYDAY=MO,WE',
+      status: 'confirmed',
+      visibility: 'workspace',
+      attendees: [],
+      alarmMinutesBefore: null,
+      visioUrl: 'javascript:alert(1)',
+      agendaDocUrl: 'http://insecure.example/doc',
+      sourceId: null,
+      revision: 1,
+      updatedAt: '2026-06-08T08:00:00Z',
+    })
 
     render(
       <CalendarSurfaceView

@@ -756,7 +756,9 @@ export function WorkspaceCollaborativeDocs({
     const activeDocId = detailDocumentId
     const abort = new AbortController()
     const readWriteGeneration = writeGenerationOf(detailDocumentId)
-    const hadInFlightWriteAtReadStart = [...inFlightSavesRef.current.values()].includes(detailDocumentId)
+    const hadInFlightWriteAtReadStart = [...inFlightSavesRef.current.values()].includes(
+      detailDocumentId
+    )
 
     void getWorkspaceDocument(organisationId, activeDocId, abort.signal)
       .then(({ document: fresh, etag }) => {

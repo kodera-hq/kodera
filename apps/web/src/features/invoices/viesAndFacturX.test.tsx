@@ -171,9 +171,7 @@ describe('BillingProfileCard VIES statuses and tax regimes', () => {
 
     expect(screen.getByText('French standard VAT')).toBeVisible()
     expect(screen.getByText('VIES pending hold (operator review)')).toBeVisible()
-    expect(
-      screen.getByText(/Reverse-charge 0% VAT is never silently granted/)
-    ).toBeVisible()
+    expect(screen.getByText(/Reverse-charge 0% VAT is never silently granted/)).toBeVisible()
   })
 
   it('submits normalized intra-EU VAT numbers when interactive validation is enabled', async () => {

@@ -164,7 +164,5 @@ it('synthesizes the active Espace collaboratif row for workspaceFirst orgs with 
   render(<ApplicationsCard org="community" workspaceFirst apps={[]} />)
   expect(screen.getByText('Espace collaboratif')).toBeInTheDocument()
   expect(screen.getByText('En ligne')).toBeInTheDocument()
-  expect(
-    screen.queryByText(/n’a pas encore d’instance/i)
-  ).not.toBeInTheDocument()
+  expect(screen.queryByText(/n’a pas encore d’instance/i)).not.toBeInTheDocument()
 })

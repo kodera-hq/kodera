@@ -94,11 +94,7 @@ export class AttachmentQueue {
     return files.flatMap((file) => (file.status === 'ready' ? [file.ref] : []))
   }
 
-  async add(
-    room: string,
-    incoming: readonly File[],
-    metadata?: AttachmentMetadata
-  ): Promise<void> {
+  async add(room: string, incoming: readonly File[], metadata?: AttachmentMetadata): Promise<void> {
     if (!this.#mayUpload(room)) return
     const generation = this.#generation
     await Promise.all(

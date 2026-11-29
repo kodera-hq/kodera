@@ -127,7 +127,12 @@ describe('Rôles & Tags', () => {
 
   it('limits a delegated manager to roles below their ceiling and capabilities they hold', async () => {
     const user = userEvent.setup()
-    const delegate = { owner: false, admin: false, ceiling: 5, held: new Set(['channel.view'] as const) }
+    const delegate = {
+      owner: false,
+      admin: false,
+      ceiling: 5,
+      held: new Set(['channel.view'] as const),
+    }
     renderPanel(<WorkspaceRolesPanel organisationId={ORG} authority={delegate} />)
     const list = await screen.findByRole('list', { name: 'Rôles & Tags' })
     const [top, bottom] = within(list).getAllByRole('listitem')
@@ -192,7 +197,12 @@ describe('Rôles & Tags', () => {
       assignments: [],
     })
     // A non-owner whose ceiling is 3: equal positions 2/2 cannot go to 3 (Core answers 403).
-    const delegate = { owner: false, admin: false, ceiling: 3, held: new Set<WorkspaceCapability>() }
+    const delegate = {
+      owner: false,
+      admin: false,
+      ceiling: 3,
+      held: new Set<WorkspaceCapability>(),
+    }
     renderPanel(<WorkspaceRolesPanel organisationId={ORG} authority={delegate} />)
     await user.click(await screen.findByRole('button', { name: 'Monter Beta' }))
     await waitFor(() => expect(api.updateWorkspaceRole).toHaveBeenCalledTimes(1))
@@ -209,7 +219,12 @@ describe('Rôles & Tags', () => {
       ],
       assignments: [],
     })
-    const delegate = { owner: false, admin: false, ceiling: 1, held: new Set<WorkspaceCapability>() }
+    const delegate = {
+      owner: false,
+      admin: false,
+      ceiling: 1,
+      held: new Set<WorkspaceCapability>(),
+    }
     renderPanel(<WorkspaceRolesPanel organisationId={ORG} authority={delegate} />)
     expect(await screen.findByRole('button', { name: 'Monter Beta' })).toBeDisabled()
     expect(screen.getByRole('button', { name: 'Descendre Alpha' })).toBeDisabled()
@@ -240,7 +255,10 @@ describe('Rôles & Tags', () => {
     ).toBe(false)
     // A delegate only manages roles whose capabilities they hold themselves.
     expect(
-      mayManage(delegate, role({ id: 'r-rich', name: 'Rich', position: 4, permissions: ['manage_roles'] }))
+      mayManage(
+        delegate,
+        role({ id: 'r-rich', name: 'Rich', position: 4, permissions: ['manage_roles'] })
+      )
     ).toBe(false)
     expect(mayGrant(delegate, 'message.post')).toBe(true)
     expect(mayGrant(delegate, 'manage_roles')).toBe(false)
@@ -248,7 +266,10 @@ describe('Rôles & Tags', () => {
     // An administrator manages below their ceiling and grants anything, like Core allows.
     const admin = { owner: false, admin: true, ceiling: 5, held: new Set<never>() }
     expect(
-      mayManage(admin, role({ id: 'r-rich', name: 'Rich', position: 4, permissions: ['manage_roles'] }))
+      mayManage(
+        admin,
+        role({ id: 'r-rich', name: 'Rich', position: 4, permissions: ['manage_roles'] })
+      )
     ).toBe(true)
     expect(mayManage(admin, role({ id: 'r-at', name: 'At', position: 5 }))).toBe(false)
     expect(mayGrant(admin, 'manage_roles')).toBe(true)

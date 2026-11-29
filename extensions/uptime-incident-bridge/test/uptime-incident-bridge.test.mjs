@@ -148,3 +148,33 @@ test('rejects SSRF externalUrl, invalid severity, and unknown incident acknowled
     (err) => err instanceof ExtensionSdkError && err.code === 'UNKNOWN_INCIDENT'
   );
 });
+
+test('rejects non-string and unknown severities before recording outbound calls', async () => {
+  for (const severity of [null, ['critical'], [], {}, 1, true, '', 'urgent']) {
+    const handler = createUptimeIncidentBridgeHandler({ secret: SECRET });
+    const harness = createExtensionTestHarness({ secret: SECRET, handler });
+    await assert.rejects(
+      () => harness.sendWebhook({
+        event: 'incident.opened',
+        deliveryId: 'up_invalid_severity',
+        payload: { incidentKey: 'db-primary', severity },
+      }),
+      (err) => err instanceof ExtensionSdkError && err.code === 'INVALID_SEVERITY'
+    );
+    assert.equal(harness.recordedCalls.length, 0);
+  }
+});
+
+test('defaults absent severity and normalizes allowed strings', async () => {
+  for (const [severity, expected] of [[undefined, 'high'], ['CRITICAL', 'critical'], ['info', 'info']]) {
+    const handler = createUptimeIncidentBridgeHandler({ secret: SECRET });
+    const harness = createExtensionTestHarness({ secret: SECRET, handler });
+    await harness.sendWebhook({
+      event: 'incident.opened',
+      deliveryId: 'up_valid_severity',
+      payload: { incidentKey: 'db-primary', ...(severity === undefined ? {} : { severity }) },
+    });
+    assert.equal(harness.recordedCalls.length, 1);
+    assert.equal(harness.recordedCalls[0].body.severity, expected);
+  }
+});

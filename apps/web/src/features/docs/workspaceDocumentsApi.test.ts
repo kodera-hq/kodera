@@ -17,7 +17,13 @@ describe('a document title or parent change', () => {
   it('re-reads the tag once when a realtime commit made it stale, and saves', async () => {
     const update = vi.fn().mockRejectedValueOnce(stale()).mockResolvedValueOnce(saved('"fresh-2"'))
     const get = vi.fn().mockResolvedValue(saved('"fresh-1"'))
-    const result = await updateWorkspaceDocumentMetadata(ORG, DOC, '"read-on-open"', { title: 'Renamed' }, { update, get })
+    const result = await updateWorkspaceDocumentMetadata(
+      ORG,
+      DOC,
+      '"read-on-open"',
+      { title: 'Renamed' },
+      { update, get }
+    )
     expect(result.etag).toBe('"fresh-2"')
     expect(update).toHaveBeenNthCalledWith(1, ORG, DOC, '"read-on-open"', { title: 'Renamed' })
     expect(update).toHaveBeenNthCalledWith(2, ORG, DOC, '"fresh-1"', { title: 'Renamed' })
@@ -37,7 +43,13 @@ describe('a document title or parent change', () => {
 
 describe('seeding the block editor from Markdown', () => {
   it('never seeds a server-backed document before or while the server delivers its state', () => {
-    for (const status of ['connecting', 'reconnecting', 'synced', 'offline-buffered', 'forbidden'] as const) {
+    for (const status of [
+      'connecting',
+      'reconnecting',
+      'synced',
+      'offline-buffered',
+      'forbidden',
+    ] as const) {
       expect(maySeedFromMarkdown(true, status)).toBe(false)
     }
   })

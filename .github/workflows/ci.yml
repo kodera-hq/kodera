@@ -172,12 +172,25 @@ jobs:
           echo "$RESULTS" | python3 -c '
           import json, sys
           needs = json.load(sys.stdin)
-          bad = {name: job["result"] for name, job in needs.items()
-                 if job["result"] not in ("success", "skipped")}
-          if needs.get("plan", {}).get("result") != "success":
-              bad["plan"] = needs.get("plan", {}).get("result", "missing")
+          expected = {"server": "server", "web": "web", "rust-desktop": "rust",
+                      "wasm-browser-check": "rust", "mobile": "mobile"}
+          bad = {}
+          plan = needs.get("plan", {})
+          if plan.get("result") != "success":
+              bad["plan"] = plan.get("result", "missing")
+          outputs = plan.get("outputs", {})
+          for selector in set(expected.values()):
+              if outputs.get(selector) not in ("true", "false"):
+                  bad["plan." + selector] = outputs.get(selector, "missing")
+          for name, selector in expected.items():
+              result = needs.get(name, {}).get("result", "missing")
+              if result != "success" and not (result == "skipped" and outputs.get(selector) == "false"):
+                  bad[name] = result
           for name, job in sorted(needs.items()):
-              print(name + ": " + job["result"])
+              result = job.get("result", "missing")
+              print(name + ": " + result)
+              if name not in expected and name != "plan" and result != "success":
+                  bad[name] = result
           if bad:
               sys.exit(f"ci-ok: not green: {bad}")
           print("ci-ok: every planned area passed")

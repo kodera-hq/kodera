@@ -24,8 +24,7 @@ export async function fetchMembership(
 /** §9: `last-owner-protected` is one sentence naming the fix. */
 export function lastOwnerProblem(error: unknown): boolean {
   return (
-    error instanceof ApiProblem &&
-    error.type === 'https://kodera.io/problems/last-owner-protected'
+    error instanceof ApiProblem && error.type === 'https://kodera.io/problems/last-owner-protected'
   )
 }
 

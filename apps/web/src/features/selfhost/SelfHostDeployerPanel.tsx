@@ -41,8 +41,7 @@ const SELF_HOST_PANEL_COPY = {
     privacyLead:
       'Cet écran valide localement vos paramètres et génère la matrice DNS ainsi que l’aperçu',
     privacyMid: 'sans transmettre votre jeton API à',
-    privacyTail:
-      'ni provisionner de serveur distant depuis le navigateur. Le jeton reste masqué',
+    privacyTail: 'ni provisionner de serveur distant depuis le navigateur. Le jeton reste masqué',
     providerHeading: "Fournisseur d'infrastructure VPS",
     providerGroupAria: 'Fournisseur cloud',
     regionLabel: (examples: string) => `Région du fournisseur (${examples})`,
@@ -200,9 +199,9 @@ export function SelfHostDeployerPanel({
               {copy.privacyTitle}
             </span>
             <p className="text-xs font-regular break-words text-c-ink-2">
-              {copy.privacyLead}{' '}
-              <span className="font-mono text-c-ink">deploy/community</span> {copy.privacyMid}{' '}
-              <span className="font-mono text-c-ink">kodera.io</span> {copy.privacyTail} (
+              {copy.privacyLead} <span className="font-mono text-c-ink">deploy/community</span>{' '}
+              {copy.privacyMid} <span className="font-mono text-c-ink">kodera.io</span>{' '}
+              {copy.privacyTail} (
               <span className="font-mono text-c-ink">{REDACTED_TOKEN_PREVIEW}</span>).
             </p>
           </div>

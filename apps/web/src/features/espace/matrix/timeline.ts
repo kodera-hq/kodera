@@ -217,7 +217,10 @@ function collectRelations(events: readonly TimelineEvent[]) {
       const rawIndexes = event.content.optionIndexes
       if (targetId !== null && Array.isArray(rawIndexes)) {
         const cleaned = rawIndexes
-          .filter((idx): idx is number => typeof idx === 'number' && Number.isInteger(idx) && idx >= 0 && idx < MAX_POLL_OPTIONS)
+          .filter(
+            (idx): idx is number =>
+              typeof idx === 'number' && Number.isInteger(idx) && idx >= 0 && idx < MAX_POLL_OPTIONS
+          )
           .slice(0, MAX_POLL_OPTIONS)
         const byVoter = pollResponses.get(targetId) ?? new Map<string, readonly number[]>()
         byVoter.set(event.sender, cleaned)
@@ -337,9 +340,7 @@ function toMessageView(
     ...(pollResponseMap === undefined || pollResponseMap.size === 0
       ? {}
       : { pollResponses: Object.fromEntries(pollResponseMap) }),
-    ...(pollEndSet === undefined || pollEndSet.size === 0
-      ? {}
-      : { pollEndedBy: [...pollEndSet] }),
+    ...(pollEndSet === undefined || pollEndSet.size === 0 ? {} : { pollEndedBy: [...pollEndSet] }),
     ...(!redacted &&
     ['m.file', 'm.image', 'm.audio', 'm.video'].includes(String(event.content.msgtype))
       ? { attachment: { name: text(event.content) ?? '' } }

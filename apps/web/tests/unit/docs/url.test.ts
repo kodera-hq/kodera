@@ -153,10 +153,7 @@ describe('Docs URL and origin security guards', () => {
         reason: 'credentials_forbidden',
       })
       expect(
-        validateExternalDocsUrl(
-          'https://docs.acme-sa.kodera.io/pads/%2e%2e/admin',
-          expectedOrigin
-        )
+        validateExternalDocsUrl('https://docs.acme-sa.kodera.io/pads/%2e%2e/admin', expectedOrigin)
       ).toEqual({
         ok: false,
         reason: 'path_traversal',

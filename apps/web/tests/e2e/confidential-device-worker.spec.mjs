@@ -13,18 +13,33 @@ test.describe.configure({ mode: 'serial', retries: 0 })
 let server, directory, origin
 test.beforeAll(async () => {
   const root = fileURLToPath(new URL('../../', import.meta.url))
-  const provenance = JSON.parse(await readFile(new URL('../worker-device/provenance.json', import.meta.url), 'utf8'))
+  const provenance = JSON.parse(
+    await readFile(new URL('../worker-device/provenance.json', import.meta.url), 'utf8')
+  )
   assert.equal(provenance.schema, 'historical-device-worker-bootstrap-v1')
   assert.equal(provenance.freshCombinedNativeBuild, false)
   for (const record of provenance.files) {
     const bytes = await readFile(path.join(root, 'src/features/confidential/native', record.path))
-    assert.equal(createHash('sha256').update(bytes).digest('hex'), record.sha256, 'historical asset drift')
+    assert.equal(
+      createHash('sha256').update(bytes).digest('hex'),
+      record.sha256,
+      'historical asset drift'
+    )
   }
   directory = await mkdtemp(path.join(tmpdir(), 'device-worker-proof-'))
-  await build({ configFile: false, root, logLevel: 'error', worker: { format: 'es' },
-    build: { outDir: directory, emptyOutDir: false, rollupOptions: {
-      input: path.join(root, 'tests/worker-device/index.html'),
-    } } })
+  await build({
+    configFile: false,
+    root,
+    logLevel: 'error',
+    worker: { format: 'es' },
+    build: {
+      outDir: directory,
+      emptyOutDir: false,
+      rollupOptions: {
+        input: path.join(root, 'tests/worker-device/index.html'),
+      },
+    },
+  })
   server = createServer(async (request, response) => {
     try {
       const pathname = new URL(request.url, 'http://localhost').pathname
@@ -32,11 +47,23 @@ test.beforeAll(async () => {
       assert.ok(filename.startsWith(directory + path.sep))
       const body = await readFile(filename)
       response.setHeader('Cache-Control', 'no-store')
-      response.setHeader('Content-Type', filename.endsWith('.wasm') ? 'application/wasm' :
-        filename.endsWith('.js') ? 'text/javascript' : 'text/html')
-      response.setHeader('Content-Security-Policy', "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; base-uri 'none'; object-src 'none'")
+      response.setHeader(
+        'Content-Type',
+        filename.endsWith('.wasm')
+          ? 'application/wasm'
+          : filename.endsWith('.js')
+            ? 'text/javascript'
+            : 'text/html'
+      )
+      response.setHeader(
+        'Content-Security-Policy',
+        "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; base-uri 'none'; object-src 'none'"
+      )
       response.end(body)
-    } catch { response.writeHead(404); response.end() }
+    } catch {
+      response.writeHead(404)
+      response.end()
+    }
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   origin = `http://127.0.0.1:${server.address().port}`

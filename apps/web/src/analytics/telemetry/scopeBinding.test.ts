@@ -110,3 +110,25 @@ it('contains an optional module load failure', async () => {
   expect(getTelemetryScope()).toBeUndefined()
   cancel()
 })
+
+it('defers the default static consent binding until the next microtask', async () => {
+  const { lifetime } = authority()
+  const cancel = deferTelemetryScopeBinding(scope, lifetime)
+  expect(getTelemetryScope()).toBeUndefined()
+  await settle()
+  expect(getTelemetryScope()).toEqual(scope)
+  cancel()
+  expect(getTelemetryScope()).toBeUndefined()
+})
+it.each(['cancel', 'retire', 'expire'] as const)(
+  'the default loader cannot revive an owner after immediate %s',
+  async (reason) => {
+    const auth = authority()
+    const cancel = deferTelemetryScopeBinding(scope, auth.lifetime)
+    if (reason === 'cancel') cancel()
+    else auth[reason]()
+    await settle()
+    expect(getTelemetryScope()).toBeUndefined()
+    cancel()
+  }
+)

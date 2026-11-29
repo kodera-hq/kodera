@@ -227,7 +227,11 @@ export function validateWhiteboardElement(entry: unknown): WhiteboardElement | n
         points.push([pt[0], pt[1]])
       } else if (typeof pt === 'object' && pt !== null) {
         const ptObj = pt as Record<string, unknown>
-        if (Object.keys(ptObj).length !== 2 || !isValidCoord(ptObj['x']) || !isValidCoord(ptObj['y'])) {
+        if (
+          Object.keys(ptObj).length !== 2 ||
+          !isValidCoord(ptObj['x']) ||
+          !isValidCoord(ptObj['y'])
+        ) {
           return null
         }
         points.push([ptObj['x'], ptObj['y']])

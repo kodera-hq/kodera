@@ -9,11 +9,7 @@ import { Skeleton } from '../../ui/Skeleton/Skeleton'
 import { StatusPill, type StatusPillState } from '../../ui/StatusPill/StatusPill'
 import { TextField } from '../../ui/TextField/TextField'
 import { billingCopy, resolveBillingLocale } from '../billing/billingMessages'
-import {
-  fetchBillingVatStatus,
-  validateBillingVat,
-  type BillingVatStatus,
-} from './facturxApi'
+import { fetchBillingVatStatus, validateBillingVat, type BillingVatStatus } from './facturxApi'
 import { useBillingProfileQuery } from './queries'
 import type { VatRegime } from './vatRegime'
 
@@ -86,8 +82,7 @@ export function BillingProfileCard({
     }
   }, [loadVatStatus, organisationId, providedVatStatus])
 
-  const effectiveVatStatus =
-    providedVatStatus !== undefined ? providedVatStatus : fetchedVatStatus
+  const effectiveVatStatus = providedVatStatus !== undefined ? providedVatStatus : fetchedVatStatus
 
   async function handleValidateVat(event: React.FormEvent) {
     event.preventDefault()
@@ -178,9 +173,7 @@ export function BillingProfileCard({
           {displayedVatStatus != null && !query.isError ? (
             <div className="flex flex-col gap-3 border-t border-c-border-soft pt-3">
               <div className="flex flex-wrap items-center justify-between gap-2">
-                <span className="text-xs font-semibold text-c-ink-3">
-                  {copy.viesSectionTitle}
-                </span>
+                <span className="text-xs font-semibold text-c-ink-3">{copy.viesSectionTitle}</span>
                 <StatusPill state={VIES_PILL_STATE[displayedVatStatus.status]}>
                   {copy.viesBadges[displayedVatStatus.status]}
                 </StatusPill>

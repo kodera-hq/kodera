@@ -1,7 +1,14 @@
 // Send Later popover + scheduled messages banner in MessageComposer.
 // Strictly hidden and refused whenever the room boundary does not permit plaintext.
 
-import { useEffect, useId, useState, useSyncExternalStore, type FormEvent, type RefObject } from 'react'
+import {
+  useEffect,
+  useId,
+  useState,
+  useSyncExternalStore,
+  type FormEvent,
+  type RefObject,
+} from 'react'
 import { useTranslation } from 'react-i18next'
 import { ApiProblem } from '../../api/client'
 import { formatTime } from '../../i18n/format'
@@ -190,7 +197,10 @@ export function SendLaterPopover({
           </button>
         </div>
 
-        <form onSubmit={handleCustomSubmit} className="flex flex-col gap-2 border-t border-c-border-soft pt-2">
+        <form
+          onSubmit={handleCustomSubmit}
+          className="flex flex-col gap-2 border-t border-c-border-soft pt-2"
+        >
           <label htmlFor={customInputId} className="text-xs font-medium text-c-ink-2">
             {copy.customLabel}
           </label>

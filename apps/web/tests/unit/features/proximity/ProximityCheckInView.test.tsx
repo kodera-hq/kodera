@@ -1106,7 +1106,11 @@ describe('authenticated epoch-limited radio capability', () => {
     (nowUnixSeconds) => {
       expect(() => mintEpochProximityToken({ ...input, nowUnixSeconds })).toThrow('ExpiredToken')
       expect(() =>
-        verifyEpochProximityToken({ ...input, nowUnixSeconds, tokenHex: epochLeaseFixture.token_hex })
+        verifyEpochProximityToken({
+          ...input,
+          nowUnixSeconds,
+          tokenHex: epochLeaseFixture.token_hex,
+        })
       ).toThrow('ExpiredToken')
     }
   )

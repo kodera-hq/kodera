@@ -544,10 +544,7 @@ export function FloatingCallPill({
                 data-mic-meter=""
                 className="mt-1 block h-[2px] w-full overflow-hidden rounded-full bg-c-inverse-2"
               >
-                <span
-                  ref={meterFillRef}
-                  className="block h-full w-full origin-left bg-c-action"
-                />
+                <span ref={meterFillRef} className="block h-full w-full origin-left bg-c-action" />
               </span>
             )}
           </div>

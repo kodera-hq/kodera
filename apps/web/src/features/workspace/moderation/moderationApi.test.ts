@@ -1,6 +1,12 @@
 import { describe, expect, it, vi } from 'vitest'
 import { ApiProblem } from '../../../api/client'
-import { expiryIn, inviteUrl, moderationBody, ReportAlreadyDecided, resolveReport } from './moderationApi'
+import {
+  expiryIn,
+  inviteUrl,
+  moderationBody,
+  ReportAlreadyDecided,
+  resolveReport,
+} from './moderationApi'
 
 const ORG = crypto.randomUUID()
 const REPORT = crypto.randomUUID()
@@ -38,12 +44,17 @@ describe('a moderation request', () => {
   const now = new Date('2026-11-12T00:00:00Z')
 
   it('gives a mute its expiry', () => {
-    expect(moderationBody({ ...base, action: 'mute' }, now).expiresAt).toBe('2026-11-19T00:00:00.000Z')
+    expect(moderationBody({ ...base, action: 'mute' }, now).expiresAt).toBe(
+      '2026-11-19T00:00:00.000Z'
+    )
   })
 
-  it.each(['ban', 'kick', 'unban'] as const)('never sends an expiry with %s, which Core refuses', (action) => {
-    expect(moderationBody({ ...base, action }, now)).not.toHaveProperty('expiresAt')
-  })
+  it.each(['ban', 'kick', 'unban'] as const)(
+    'never sends an expiry with %s, which Core refuses',
+    (action) => {
+      expect(moderationBody({ ...base, action }, now)).not.toHaveProperty('expiresAt')
+    }
+  )
 })
 
 describe('deciding a report', () => {

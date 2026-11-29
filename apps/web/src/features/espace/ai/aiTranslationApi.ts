@@ -153,7 +153,9 @@ export async function postLiveCallCaptionSession(params: {
         ...(participantMembershipIds === undefined
           ? {}
           : { participantMembershipIds: [...participantMembershipIds] }),
-        ...(participantUserIds === undefined ? {} : { participantUserIds: [...participantUserIds] }),
+        ...(participantUserIds === undefined
+          ? {}
+          : { participantUserIds: [...participantUserIds] }),
       },
       ...(params.signal === undefined ? {} : { signal: params.signal }),
     }
@@ -180,7 +182,9 @@ export async function postLiveCallCaptionChunk(params: {
         ...(participantMembershipIds === undefined
           ? {}
           : { participantMembershipIds: [...participantMembershipIds] }),
-        ...(participantUserIds === undefined ? {} : { participantUserIds: [...participantUserIds] }),
+        ...(participantUserIds === undefined
+          ? {}
+          : { participantUserIds: [...participantUserIds] }),
       },
       ...(params.signal === undefined ? {} : { signal: params.signal }),
     }

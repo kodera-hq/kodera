@@ -5,11 +5,7 @@
 import { resolveBillingLocale, type BillingLocale } from './billingMessages'
 
 export type CustomerKind = 'b2c' | 'b2b'
-export type CommunityVatRegimeCode =
-  | 'fr_standard'
-  | 'eu_oss'
-  | 'eu_reverse_charge'
-  | 'outside_eu'
+export type CommunityVatRegimeCode = 'fr_standard' | 'eu_oss' | 'eu_reverse_charge' | 'outside_eu'
 
 export const EU_OSS_RATES_BP: Readonly<Record<string, number>> = {
   AT: 2000,

@@ -11,7 +11,8 @@ import { PANEL, Panel, useAdminCopy } from './shared'
 
 const LINK =
   'self-start rounded-md border border-c-border px-4 py-3 text-sm font-medium text-c-ink hover:bg-c-muted focus-visible:ring focus-visible:outline-hidden'
-const KBD = 'rounded-sm border border-c-border-soft bg-c-sunken px-2 py-1 font-mono text-xs text-c-ink-2'
+const KBD =
+  'rounded-sm border border-c-border-soft bg-c-sunken px-2 py-1 font-mono text-xs text-c-ink-2'
 
 export function SecuritySection({ org, onNavigate }: { org: string; onNavigate: () => void }) {
   const copy = useAdminCopy()

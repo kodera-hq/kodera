@@ -123,7 +123,9 @@ const PATHS: Record<ActionIconName, ReactNode> = {
       <path d="M12.75 1.5c.9.4 1.5 1 1.75 1.75M1.5 12.25c.25.75.85 1.4 1.75 1.75" />
     </>
   ),
-  sparkle: <path d="M8 1.5v3M8 11.5v3M1.5 8h3M11.5 8h3M3.4 3.4l2 2M10.6 10.6l2 2M3.4 12.6l2-2M10.6 5.4l2-2" />,
+  sparkle: (
+    <path d="M8 1.5v3M8 11.5v3M1.5 8h3M11.5 8h3M3.4 3.4l2 2M10.6 10.6l2 2M3.4 12.6l2-2M10.6 5.4l2-2" />
+  ),
   upload: (
     <>
       <path d="M8 10.5V2.5M5 5.5l3-3 3 3" />

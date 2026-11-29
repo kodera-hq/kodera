@@ -36,10 +36,7 @@ export function isKoderaEmojiName(value: string): value is KoderaEmojiName {
 const KODERA_CODE = new RegExp(`${GUARD_BEFORE}:(kodera_[a-z0-9_]{1,32}):${GUARD_AFTER}`, 'gu')
 const ANY_SHORTCODE = new RegExp(`${GUARD_BEFORE}:([a-z0-9_]{2,32}):${GUARD_AFTER}`, 'gu')
 
-export type EmojiSegment =
-  | { text: string }
-  | { emoji: KoderaEmojiName }
-  | { customEmoji: string }
+export type EmojiSegment = { text: string } | { emoji: KoderaEmojiName } | { customEmoji: string }
 
 /**
  * The text cut into plain runs, known Kodera SVG codes, and optional known workspace custom

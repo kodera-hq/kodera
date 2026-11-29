@@ -139,16 +139,11 @@ export const CollaboratorCursorsExtension = Extension.create<CollaboratorCursors
         key: COLLABORATOR_CURSORS_PLUGIN_KEY,
         state: {
           init(_, state) {
-            return buildCollaboratorDecorations(
-              state.doc.content.size,
-              state.doc,
-              readPeers()
-            )
+            return buildCollaboratorDecorations(state.doc.content.size, state.doc, readPeers())
           },
           apply(tr, oldSet, _oldState, newState) {
             const metaPeers = tr.getMeta(COLLABORATOR_CURSORS_PLUGIN_KEY) as
-              | readonly CollaboratorPeer[]
-              | undefined
+              readonly CollaboratorPeer[] | undefined
             if (metaPeers !== undefined) {
               latestPeers = metaPeers
             }

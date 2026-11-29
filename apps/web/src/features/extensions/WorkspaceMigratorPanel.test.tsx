@@ -26,7 +26,9 @@ function minimalZipBytes(): Uint8Array<ArrayBuffer> {
   return out
 }
 
-function makeTransport(overrides: Partial<WorkspaceMigratorTransport> = {}): WorkspaceMigratorTransport {
+function makeTransport(
+  overrides: Partial<WorkspaceMigratorTransport> = {}
+): WorkspaceMigratorTransport {
   const sampleReport: WorkspaceImportDryRunReport = {
     source: 'slack',
     archive_sha256: '000000000000000000000000000000000000000000000000000000000000a1b2',
@@ -282,10 +284,7 @@ describe('WorkspaceMigratorPanel & lazy ExtensionsCatalogPanel integration', () 
     expect(fileInput).toHaveAttribute('accept', '.zip,application/zip')
 
     await user.selectOptions(sourceSelect, 'discord')
-    expect(fileInput).toHaveAttribute(
-      'accept',
-      '.zip,.json,application/zip,application/json'
-    )
+    expect(fileInput).toHaveAttribute('accept', '.zip,.json,application/zip,application/json')
 
     const jsonFile = new File([discordJsonText], 'discord-channel.json', {
       type: 'application/json',

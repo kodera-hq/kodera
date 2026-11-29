@@ -17,10 +17,7 @@ export const MAX_INLINE_ARCHIVE_BYTES = 512 * 1024
 export const MAX_ARCHIVE_BYTES = 20 * 1024 * 1024
 
 export type ArchiveValidationErrorCode =
-  | 'ARCHIVE_EMPTY'
-  | 'ARCHIVE_NOT_ZIP'
-  | 'ARCHIVE_INLINE_TOO_LARGE'
-  | 'ARCHIVE_TOO_LARGE'
+  'ARCHIVE_EMPTY' | 'ARCHIVE_NOT_ZIP' | 'ARCHIVE_INLINE_TOO_LARGE' | 'ARCHIVE_TOO_LARGE'
 
 export type BridgeFormErrorCode =
   | ExtensionWebhookErrorCode
@@ -66,7 +63,9 @@ export function hasDiscordJsonPrefix(bytes: Uint8Array): boolean {
 export function encodeInlineArchiveBase64(
   bytes: Uint8Array,
   source: WorkspaceImportSource = 'notion'
-): { readonly ok: true; readonly base64: string } | { readonly ok: false; readonly code: ArchiveValidationErrorCode } {
+):
+  | { readonly ok: true; readonly base64: string }
+  | { readonly ok: false; readonly code: ArchiveValidationErrorCode } {
   if (bytes.byteLength === 0) {
     return { ok: false, code: 'ARCHIVE_EMPTY' }
   }
@@ -76,8 +75,7 @@ export function encodeInlineArchiveBase64(
   if (bytes.byteLength >= MAX_INLINE_ARCHIVE_BYTES) {
     return { ok: false, code: 'ARCHIVE_INLINE_TOO_LARGE' }
   }
-  const validFormat =
-    hasZipMagic(bytes) || (source === 'discord' && hasDiscordJsonPrefix(bytes))
+  const validFormat = hasZipMagic(bytes) || (source === 'discord' && hasDiscordJsonPrefix(bytes))
   if (!validFormat) {
     return { ok: false, code: 'ARCHIVE_NOT_ZIP' }
   }

@@ -42,7 +42,12 @@ describe('direct conversations in the store', () => {
     await expect(store.openDirect([ALICE])).resolves.toBe('!new:example.test')
     // The conditions of packages/synapse-policy `_is_direct_message`, which refuses anything else.
     const [options] = createRoom.mock.calls[0]!
-    expect(options).toEqual({ is_direct: true, invite: [ALICE], preset: 'private_chat', visibility: 'private' })
+    expect(options).toEqual({
+      is_direct: true,
+      invite: [ALICE],
+      preset: 'private_chat',
+      visibility: 'private',
+    })
     expect(sendStateEvent).toHaveBeenCalledWith(
       '!new:example.test',
       'm.room.history_visibility',
@@ -52,7 +57,9 @@ describe('direct conversations in the store', () => {
   })
 
   it('creates a private group room, invites everyone and lists it under each of them', async () => {
-    const { store, client, createRoom, setAccountData, sendStateEvent } = setup({ [ALICE]: ['!a:example.test'] })
+    const { store, client, createRoom, setAccountData, sendStateEvent } = setup({
+      [ALICE]: ['!a:example.test'],
+    })
     vi.spyOn(client, 'getRoom').mockReturnValue(null)
     await expect(store.openDirect([BOB, ALICE, session.userId])).resolves.toBe('!new:example.test')
     expect(createRoom).toHaveBeenCalledWith(

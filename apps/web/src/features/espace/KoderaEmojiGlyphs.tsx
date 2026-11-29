@@ -149,12 +149,7 @@ export const GLYPHS: Record<KoderaEmojiName, () => ReactElement> = {
     ]),
   kodera_party: () =>
     frame([
-      <path
-        key="cone"
-        d="M4 20 9 7l8 8-13 5z"
-        fill="currentColor"
-        opacity="0.25"
-      />,
+      <path key="cone" d="M4 20 9 7l8 8-13 5z" fill="currentColor" opacity="0.25" />,
       <path
         key="lines"
         d="M4 20 9 7l8 8-13 5zm9.5-14.5 1.5-1.5M18 8l2-.5M15 11l1.5 1M12 4v2"
@@ -192,12 +187,7 @@ export const GLYPHS: Record<KoderaEmojiName, () => ReactElement> = {
     ]),
   kodera_bolt: () =>
     frame([
-      <path
-        key="fill"
-        d="M13 2 5 13h6l-1 9 9-11h-6l0-9z"
-        fill="currentColor"
-        opacity="0.25"
-      />,
+      <path key="fill" d="M13 2 5 13h6l-1 9 9-11h-6l0-9z" fill="currentColor" opacity="0.25" />,
       <path
         key="stroke"
         d="M13 2 5 13h6l-1 9 9-11h-6l0-9z"

@@ -31,8 +31,7 @@ export type TreeMutationFailureReason =
   | 'has_children'
 
 export type TreeValidationResult =
-  | { readonly ok: true }
-  | { readonly ok: false; readonly reason: TreeMutationFailureReason }
+  { readonly ok: true } | { readonly ok: false; readonly reason: TreeMutationFailureReason }
 
 export type TreeMutationResult<T extends PageTreeItem> =
   | { readonly ok: true; readonly docs: readonly T[] }
@@ -46,10 +45,7 @@ function normalizedParentId(parentId: string | null | undefined): string | null 
  * Computes the 1-indexed depth of `documentId` within `docs`.
  * Guarded against malformed cyclic inputs so it always terminates.
  */
-export function getDocumentDepth(
-  docs: readonly PageTreeItem[],
-  documentId: string
-): number | null {
+export function getDocumentDepth(docs: readonly PageTreeItem[], documentId: string): number | null {
   const byId = new Map<string, PageTreeItem>(docs.map((doc) => [doc.id, doc]))
   const start = byId.get(documentId)
   if (!start) return null
@@ -212,7 +208,8 @@ export function buildDocumentTree<T extends PageTreeItem>(
 
   for (const doc of docs) {
     const rawParent = normalizedParentId(doc.parentId)
-    const effectiveParent = rawParent !== null && byId.has(rawParent) && rawParent !== doc.id ? rawParent : null
+    const effectiveParent =
+      rawParent !== null && byId.has(rawParent) && rawParent !== doc.id ? rawParent : null
     const list = childrenByParent.get(effectiveParent)
     if (list) list.push(doc)
     else childrenByParent.set(effectiveParent, [doc])
@@ -268,9 +265,7 @@ export function reparentDocument<T extends PageTreeItem>(
   return {
     ok: true,
     docs: docs.map((doc) =>
-      doc.id === documentId
-        ? { ...doc, parentId: targetParent, order: maxOrder + 1 }
-        : doc
+      doc.id === documentId ? { ...doc, parentId: targetParent, order: maxOrder + 1 } : doc
     ),
   }
 }

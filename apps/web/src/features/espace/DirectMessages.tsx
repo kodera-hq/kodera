@@ -48,7 +48,11 @@ export function DirectMessages({
       className="flex flex-col gap-1 border-t border-c-border-soft pt-2"
     >
       <div className="flex items-center justify-between gap-2 px-2">
-        <h3 id={headingId} tabIndex={-1} className="text-xs font-semibold text-c-ink-3 outline-hidden">
+        <h3
+          id={headingId}
+          tabIndex={-1}
+          className="text-xs font-semibold text-c-ink-3 outline-hidden"
+        >
           {t('console.workspace.directs.title')}
         </h3>
         {store.openDirect === undefined ? null : (

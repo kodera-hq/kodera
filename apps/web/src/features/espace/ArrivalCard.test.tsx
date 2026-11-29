@@ -47,9 +47,7 @@ describe('ArrivalCard', () => {
 
   it('persists waved state from store reactions and tolerates non-finite timestamps', () => {
     const inserts = arrivalInserts(
-      [
-        { eventId: '$join1', userId: '@miguel:example.org', ts: Number.NaN, waved: true },
-      ],
+      [{ eventId: '$join1', userId: '@miguel:example.org', ts: Number.NaN, waved: true }],
       () => 'Miguel Victoria',
       true,
       vi.fn(async () => undefined)

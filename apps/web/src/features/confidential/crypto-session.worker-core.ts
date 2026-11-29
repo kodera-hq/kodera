@@ -287,8 +287,7 @@ export class WorkerFrameCryptor {
           kind: raw.kind as string | number,
           ratchet: raw.ratchet,
         }
-        const isCollabCheckpoint =
-          this.domain === 'kodera-confidential-collab' && meta.kind === 3
+        const isCollabCheckpoint = this.domain === 'kodera-confidential-collab' && meta.kind === 3
         if (isCollabCheckpoint) {
           need(
             JSON.stringify(meta) === encoded &&

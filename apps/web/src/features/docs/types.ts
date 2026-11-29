@@ -29,9 +29,7 @@ export interface ChannelDocsPadDescriptor {
 }
 
 export type DocsPostMessageEventType =
-  | 'docs:pad:ready'
-  | 'docs:pad:title-updated'
-  | 'docs:pad:share-to-channel'
+  'docs:pad:ready' | 'docs:pad:title-updated' | 'docs:pad:share-to-channel'
 
 export interface DocsPostMessagePayload {
   readonly type: DocsPostMessageEventType

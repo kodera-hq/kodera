@@ -67,22 +67,22 @@ describe('omniboxIndex & fail-closed confidential quarantine', () => {
       getUnlockedEncryptedRoomSearchAuthority: () =>
         unlockedEpoch === null ? null : ({ unlocked: true, epoch: unlockedEpoch } as const),
     }
-    expect(
-      isRoomSearchPermitted(unlockedStore, '!conf:kodera.io', { is_confidential: true })
-    ).toBe(true)
+    expect(isRoomSearchPermitted(unlockedStore, '!conf:kodera.io', { is_confidential: true })).toBe(
+      true
+    )
     unlockedEpoch = 4
-    expect(
-      isRoomSearchPermitted(unlockedStore, '!conf:kodera.io', { is_confidential: true })
-    ).toBe(true)
+    expect(isRoomSearchPermitted(unlockedStore, '!conf:kodera.io', { is_confidential: true })).toBe(
+      true
+    )
     quarantined = true
-    expect(
-      isRoomSearchPermitted(unlockedStore, '!conf:kodera.io', { is_confidential: true })
-    ).toBe(false)
+    expect(isRoomSearchPermitted(unlockedStore, '!conf:kodera.io', { is_confidential: true })).toBe(
+      false
+    )
     quarantined = false
     unlockedEpoch = null
-    expect(
-      isRoomSearchPermitted(unlockedStore, '!conf:kodera.io', { is_confidential: true })
-    ).toBe(false)
+    expect(isRoomSearchPermitted(unlockedStore, '!conf:kodera.io', { is_confidential: true })).toBe(
+      false
+    )
   })
 
   it('excludes boundary-less, confidential, unknown, invalid, and redacted messages from omnibox results', () => {
@@ -259,9 +259,9 @@ describe('omniboxIndex & fail-closed confidential quarantine', () => {
       ],
       collections,
     })
-    expect(queryOmnibox(afterSenderIndex, 'severine moreau').messages.map((m) => m.eventId)).toEqual(
-      ['$ev-401']
-    )
+    expect(
+      queryOmnibox(afterSenderIndex, 'severine moreau').messages.map((m) => m.eventId)
+    ).toEqual(['$ev-401'])
 
     // In-place mutation of collection properties/content sharing the same cacheKey refreshes haystack.
     mutableCollection.content = 'Nouvelle topologie Kafka inter-clusters.'

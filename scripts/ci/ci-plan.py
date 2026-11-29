@@ -29,11 +29,14 @@ SHARED = (
 AREAS: dict[str, str] = {
     "server": r"apps/server/|packages/api-contract/|packages/synapse-policy/|deploy/community/|ee/"
     r"|scripts/ci/smoke-community-ingress\.py$|scripts/ci/check-community-deploy\.py$|scripts/ci/check-publish-images-workflow\.py$"
+    r"|docs/self-hosting/kodera-ctl-and-webrtc-probe\.md$"
     r"|\.github/workflows/(ci-server|publish-images)\.yml$|\.nvmrc$",
     "web": r"\.nvmrc$|package\.json$|package-lock\.json$|apps/web/|apps/server/|packages/design-tokens/"
     r"|packages/api-contract/|packages/create-kodera/|packages/create-kodera-extension/|packages/extension-sdk/|packages/kodera-rs/vectors/"
     r"|extensions/|\.github/workflows/ci-web\.yml$",
     "rust": r"Cargo\.toml$|Cargo\.lock$|rust-toolchain(\.toml)?$|packages/kodera-rs/|apps/desktop/"
+    r"|apps/web/server/static\.mjs$|deploy/community/docker-compose\.yml$"
+    r"|packages/create-kodera/assets/docker-compose\.yml$"
     r"|security/|scripts/ci/qualify-glib-iterator\.py$"
     r"|security/cargo-advisory-allowlist\.json$|scripts/ci/check-cargo-advisories\.py$"
     r"|apps/web/tests/wasm/|apps/web/src/features/confidential/local-state\.ts$"
@@ -157,6 +160,8 @@ def selftest() -> None:
     cases: list[tuple[str, list[str] | None, dict[str, bool]]] = [
         ("ingress smoke reaches server", ["scripts/ci/smoke-community-ingress.py"],
          {"server": True, "web": False, "rust": False, "mobile": False}),
+        ("self-hosting CLI examples reach server", ["docs/self-hosting/kodera-ctl-and-webrtc-probe.md"],
+         {"server": True, "web": False, "rust": False, "mobile": False}),
         ("scaffolder reaches web", ["packages/create-kodera/index.mjs"],
          {"server": False, "web": True, "rust": False, "mobile": False}),
         ("extension scaffolder reaches web", ["packages/create-kodera-extension/src/cli.ts"],
@@ -165,6 +170,12 @@ def selftest() -> None:
          {"server": True, "web": True, "rust": False, "mobile": False}),
         ("contract checker reaches server and consumer", ["apps/server/contracts/check-contract-change.sh"],
          {"server": True, "web": True, "rust": False, "mobile": False}),
+        ("static server reaches desktop CSP tests", ["apps/web/server/static.mjs"],
+         {"server": False, "web": True, "rust": True, "mobile": False}),
+        ("Community Compose reaches desktop policy tests", ["deploy/community/docker-compose.yml"],
+         {"server": True, "web": False, "rust": True, "mobile": False}),
+        ("scaffolder Compose reaches desktop policy tests", ["packages/create-kodera/assets/docker-compose.yml"],
+         {"server": False, "web": True, "rust": True, "mobile": False}),
         ("unknown base runs all", None, dict.fromkeys(AREAS, True)),
         ("orchestrator runs all", [".github/workflows/ci.yml"], dict.fromkeys(AREAS, True)),
         ("plan runs all", ["scripts/ci/ci-plan.py"], dict.fromkeys(AREAS, True)),

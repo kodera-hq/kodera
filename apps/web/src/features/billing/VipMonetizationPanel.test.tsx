@@ -13,10 +13,7 @@ afterEach(async () => {
 describe('VipMonetizationPanel (Volet B — Stripe Connect & DAC7)', () => {
   it('blocks blind onboarding retries when Connect outcome is unknown and surfaces creator negative balance', () => {
     const { container } = render(
-      <VipMonetizationPanel
-        connectState="outcome_unknown"
-        negativeBalanceMinor={2400}
-      />
+      <VipMonetizationPanel connectState="outcome_unknown" negativeBalanceMinor={2400} />
     )
 
     expect(container.querySelector('[style]')).toBeNull()

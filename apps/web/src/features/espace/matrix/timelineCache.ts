@@ -373,7 +373,9 @@ export function indexedDbBackend(factory: IDBFactory = indexedDB): CacheBackend 
   }
 }
 
-export function deleteLegacyTimelineDatabase(factory: IDBFactory | undefined = globalThis.indexedDB): void {
+export function deleteLegacyTimelineDatabase(
+  factory: IDBFactory | undefined = globalThis.indexedDB
+): void {
   try {
     if (factory !== undefined && typeof factory.deleteDatabase === 'function') {
       factory.deleteDatabase(CACHE_DATABASE)

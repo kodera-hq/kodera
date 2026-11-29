@@ -364,11 +364,6 @@
     --focus-ring-ground: var(--c-inverse);
   }
 
-  .focus-ground-action {
-    --focus-ring-color: var(--focus-ring-on-inverse-color);
-    --focus-ring-ground: var(--c-action);
-  }
-
   .focus-ground-bad {
     --focus-ring-color: var(--focus-ring-on-inverse-color);
     --focus-ring-ground: var(--c-bad);

@@ -212,7 +212,10 @@ def verify_manifest_signature(
         return False, "invalid_signature_base64"
 
     unsigned = {k: v for k, v in manifest.items() if k != "signature"}
-    message = MANIFEST_SIG_DOMAIN + canonical_json_bytes(unsigned)
+    try:
+        message = MANIFEST_SIG_DOMAIN + canonical_json_bytes(unsigned)
+    except UnicodeEncodeError:
+        return False, "invalid_manifest_utf8"
 
     if alg == "ed25519":
         if not isinstance(trusted_public_key_pem, str) or not trusted_public_key_pem.strip():

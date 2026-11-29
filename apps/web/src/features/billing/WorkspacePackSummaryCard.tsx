@@ -39,8 +39,7 @@ export function WorkspacePackSummaryCard({
 
   const isUnifiedWorkspace =
     packCode === UNIFIED_WORKSPACE_PACK_CODE || pack?.code === UNIFIED_WORKSPACE_PACK_CODE
-  const apps: readonly AppCode[] =
-    pack?.apps ?? (isUnifiedWorkspace ? DEFAULT_UNIFIED_APPS : [])
+  const apps: readonly AppCode[] = pack?.apps ?? (isUnifiedWorkspace ? DEFAULT_UNIFIED_APPS : [])
 
   if (apps.length === 0 && capacityTier == null && priceSnapshot == null) {
     return null
@@ -79,9 +78,7 @@ export function WorkspacePackSummaryCard({
               {copy.seatsIncluded(capacityTier.seats_included)}
             </li>
             <li className="rounded-md border border-c-border-soft bg-c-sunken p-3 text-sm font-medium text-c-ink">
-              {copy.concurrentParticipantsIncluded(
-                capacityTier.concurrent_participants_included
-              )}
+              {copy.concurrentParticipantsIncluded(capacityTier.concurrent_participants_included)}
             </li>
             <li className="rounded-md border border-c-border-soft bg-c-sunken p-3 text-sm font-medium text-c-ink">
               {copy.storageIncluded(
@@ -95,9 +92,7 @@ export function WorkspacePackSummaryCard({
           <div className="flex flex-col gap-2 border-t border-c-border-soft pt-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <p className="text-xs font-semibold text-c-ink-3">{copy.snapshotPricingTitle}</p>
-              <StatusPill state="neutral">
-                {copy.taxRegimes[priceSnapshot.vat_regime]}
-              </StatusPill>
+              <StatusPill state="neutral">{copy.taxRegimes[priceSnapshot.vat_regime]}</StatusPill>
             </div>
             <DefinitionList
               items={[
@@ -110,9 +105,7 @@ export function WorkspacePackSummaryCard({
                   ),
                 },
                 {
-                  term: copy.vatAmountLabel(
-                    formatPercent(priceSnapshot.vat_rate_bp / 100, locale)
-                  ),
+                  term: copy.vatAmountLabel(formatPercent(priceSnapshot.vat_rate_bp / 100, locale)),
                   description: (
                     <span className="font-mono tabular-nums">
                       {formatMoney(priceSnapshot.vat_amount, locale)}

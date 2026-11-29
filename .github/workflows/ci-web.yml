@@ -72,6 +72,7 @@ jobs:
           python3 apps/web/scripts/check-copy-keys.py
           npm --workspace @kodera/web run typecheck
           npm --workspace @kodera/web run lint
+          npm --workspace @kodera/web run format:check
           npm --workspace @kodera/web run i18n:check
           npm --workspace @kodera/web run spec:check
           npm --workspace @kodera/web run test

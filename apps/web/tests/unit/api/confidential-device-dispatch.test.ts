@@ -552,44 +552,65 @@ describe('fixed private confidential-device dispatch', () => {
       expect(calls.filter((call) => call.method === 'POST')).toHaveLength(0)
     }
   )
-  it.each(['GET', 'POST'] as const)('refuses a %s body deadline crossed by the final currentness callback', async (method) => {
-    const h = harness()
-    let prepared: Awaited<ReturnType<typeof prepare>> | undefined
-    if (method === 'POST') { await initialize(h); prepared = await prepare(h) }
-    responseOverride = (call) => {
-      const value = response(call.url, method === 'GET' ? JSON.stringify(scopeResponse) : '{}', method === 'POST' ? 201 : 200)
-      const body = value.body!
-      const reader = body.getReader()
-      const read = reader.read.bind(reader)
-      vi.spyOn(body, 'getReader').mockReturnValue(reader)
-      vi.spyOn(reader, 'read').mockImplementation(async () => {
-        const result = await read()
-        if (result.done) responseClockAdvance = method === 'POST' ? 40000 : 11000
-        return result
-      })
-      return value
+  it.each(['GET', 'POST'] as const)(
+    'refuses a %s body deadline crossed by the final currentness callback',
+    async (method) => {
+      const h = harness()
+      let prepared: Awaited<ReturnType<typeof prepare>> | undefined
+      if (method === 'POST') {
+        await initialize(h)
+        prepared = await prepare(h)
+      }
+      responseOverride = (call) => {
+        const value = response(
+          call.url,
+          method === 'GET' ? JSON.stringify(scopeResponse) : '{}',
+          method === 'POST' ? 201 : 200
+        )
+        const body = value.body!
+        const reader = body.getReader()
+        const read = reader.read.bind(reader)
+        vi.spyOn(body, 'getReader').mockReturnValue(reader)
+        vi.spyOn(reader, 'read').mockImplementation(async () => {
+          const result = await read()
+          if (result.done) responseClockAdvance = method === 'POST' ? 40000 : 11000
+          return result
+        })
+        return value
+      }
+      const result = prepared
+        ? await h.request('attempt-send', {
+            cellId: prepared.cellId,
+            descriptor: JSON.stringify(prepared.descriptor),
+            body: prepared.body,
+          })
+        : await h.request('initialize-prepare', { mode: 'create' })
+      if (method === 'POST') expect(object(result.outcome).kind).toBe('unknown')
+      else expect(result.kind).toBe('refused')
     }
-    const result = prepared ? await h.request('attempt-send', {
-      cellId: prepared.cellId, descriptor: JSON.stringify(prepared.descriptor), body: prepared.body,
-    }) : await h.request('initialize-prepare', { mode: 'create' })
-    if (method === 'POST') expect(object(result.outcome).kind).toBe('unknown')
-    else expect(result.kind).toBe('refused')
-  })
+  )
   it('preserves unknown when the final publication predicate crosses the POST deadline', async () => {
-    const h = harness(); await initialize(h); const prepared = await prepare(h)
+    const h = harness()
+    await initialize(h)
+    const prepared = await prepare(h)
     let reads = 0
     responseOverride = (call) => {
       const value = response(call.url, '{}', 201)
-      Object.defineProperty(value, 'status', { get() {
-        // Two metadata checks precede body completion. Arm only when the
-        // actual success outcome is built immediately before publication.
-        if (++reads === 3) responseClockAdvance = 40000
-        return 201
-      } })
+      Object.defineProperty(value, 'status', {
+        get() {
+          // Two metadata checks precede body completion. Arm only when the
+          // actual success outcome is built immediately before publication.
+          if (++reads === 3) responseClockAdvance = 40000
+          return 201
+        },
+      })
       return value
     }
-    const result = await h.request('attempt-send', { cellId: prepared.cellId,
-      descriptor: JSON.stringify(prepared.descriptor), body: prepared.body })
+    const result = await h.request('attempt-send', {
+      cellId: prepared.cellId,
+      descriptor: JSON.stringify(prepared.descriptor),
+      body: prepared.body,
+    })
     expect(reads).toBe(3)
     expect(object(result.outcome).kind).toBe('unknown')
   })

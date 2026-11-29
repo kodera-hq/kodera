@@ -24,7 +24,9 @@ import { TicketRefused } from '../../../../server/yjs_collab/tickets.mjs'
 import { CollabSessionController, type WebSocketLike } from './collabSession'
 
 // The WebSocket client is the `ws` the collaboration service itself installs and pins.
-const serverRequire = createRequire(new URL('../../../../server/yjs_collab/package.json', import.meta.url))
+const serverRequire = createRequire(
+  new URL('../../../../server/yjs_collab/package.json', import.meta.url)
+)
 const NodeWebSocket = serverRequire('ws') as new (
   url: string,
   options: { origin: string }
@@ -97,7 +99,8 @@ class MemoryStore {
     known: number | null = null
   ): Promise<void> {
     this.guard(claims)
-    if (known !== this.revision) consumer({ state: Y.encodeStateAsUpdate(this.doc), revision: this.revision })
+    if (known !== this.revision)
+      consumer({ state: Y.encodeStateAsUpdate(this.doc), revision: this.revision })
   }
 
   async emit(claims: Claims, consumer: () => void): Promise<void> {
@@ -105,7 +108,10 @@ class MemoryStore {
     consumer()
   }
 
-  async update(claims: Claims, update: Uint8Array): Promise<{ update: Uint8Array; revision: number }> {
+  async update(
+    claims: Claims,
+    update: Uint8Array
+  ): Promise<{ update: Uint8Array; revision: number }> {
     this.guard(claims)
     if (claims.role !== 'editor') throw new TicketRefused(4403)
     // The real store inspects the merged state before it commits; a refusal closes the socket.
@@ -169,7 +175,12 @@ describe('web collab client against the real yjs_collab server', () => {
   async function start(markdown: string) {
     const key = randomBytes(32)
     const store = new MemoryStore(markdown)
-    const service = createCollabServer({ key, store, origins: new Set([ORIGIN]), pollMilliseconds: 100_000 })
+    const service = createCollabServer({
+      key,
+      store,
+      origins: new Set([ORIGIN]),
+      pollMilliseconds: 100_000,
+    })
     service.server.listen(0, '127.0.0.1')
     await once(service.server, 'listening')
     const port = (service.server.address() as AddressInfo).port
@@ -219,9 +230,12 @@ describe('web collab client against the real yjs_collab server', () => {
 
   function appendToFirstParagraph(controller: CollabSessionController, suffix: string): void {
     const fragment = controller.ydoc.getXmlFragment('content')
-    const paragraph = fragment.toArray().find(
-      (node): node is Y.XmlElement => node instanceof Y.XmlElement && node.nodeName === 'paragraph'
-    )
+    const paragraph = fragment
+      .toArray()
+      .find(
+        (node): node is Y.XmlElement =>
+          node instanceof Y.XmlElement && node.nodeName === 'paragraph'
+      )
     if (!paragraph) throw new Error('no paragraph in the editor fragment')
     const run = paragraph.get(0)
     if (!(run instanceof Y.XmlText)) throw new Error('paragraph has no text run')
@@ -232,7 +246,10 @@ describe('web collab client against the real yjs_collab server', () => {
     const { join } = await start('# Example\n\nInitial text\n')
     const alice = join('editor', 'Alice')
     await until(() => alice.controller.getSnapshot().status === 'synced', 'alice synced')
-    await until(() => text(alice.controller).includes('Initial text'), 'server text in content fragment')
+    await until(
+      () => text(alice.controller).includes('Initial text'),
+      'server text in content fragment'
+    )
     expect(alice.closes).toEqual([])
   })
 
@@ -248,7 +265,10 @@ describe('web collab client against the real yjs_collab server', () => {
     appendToFirstParagraph(bob.controller, ' and Bob')
     await until(() => text(alice.controller).includes('and Bob'), 'alice sees bob')
 
-    await until(() => store.markdown().includes('from Alice and Bob'), 'server persisted both edits')
+    await until(
+      () => store.markdown().includes('from Alice and Bob'),
+      'server persisted both edits'
+    )
     expect(alice.closes).toEqual([])
     expect(bob.closes).toEqual([])
   })
@@ -262,7 +282,10 @@ describe('web collab client against the real yjs_collab server', () => {
 
     alice.controller.updateSelection({ anchor: 3, head: 5 })
     await until(
-      () => bob.controller.getSnapshot().peers.some((peer) => peer.name === 'Alice' && peer.selection?.head === 5),
+      () =>
+        bob.controller
+          .getSnapshot()
+          .peers.some((peer) => peer.name === 'Alice' && peer.selection?.head === 5),
       'bob sees alice selection'
     )
     await until(

@@ -3169,13 +3169,15 @@ it('publishes and receives validated<=8KiB call caption DataChannel packets on o
     expect(await prot.call.publishCallCaptionPacket(validPacket)).toBe(false)
     expect(prot.room().localParticipant.publishData).not.toHaveBeenCalled()
 
-    prot.room().emit(
-      RoomEvent.DataReceived,
-      encodedValid,
-      { identity: `${BOB}|DEV2` },
-      undefined,
-      CALL_CAPTIONS_DATA_TOPIC
-    )
+    prot
+      .room()
+      .emit(
+        RoomEvent.DataReceived,
+        encodedValid,
+        { identity: `${BOB}|DEV2` },
+        undefined,
+        CALL_CAPTIONS_DATA_TOPIC
+      )
     expect(protReceived).toHaveLength(0)
     await prot.call.leave()
   } finally {

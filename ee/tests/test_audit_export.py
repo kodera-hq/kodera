@@ -15,7 +15,9 @@ Covers:
 from __future__ import annotations
 
 import base64
+import csv
 import hashlib
+import io
 import json
 import os
 import subprocess
@@ -133,6 +135,48 @@ def _seed_sample_events(
         }
     )
     return created
+
+
+@pytest.mark.parametrize("field", ["key_id", "filters"])
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udfff"])
+def test_verify_http_refuses_manifest_surrogates_before_key_lookup(
+    enterprise_client: Client,
+    tenant_principal_factory: Callable[..., ProvisionedTestPrincipal],
+    monkeypatch: pytest.MonkeyPatch,
+    field: str,
+    surrogate: str,
+) -> None:
+    owner = tenant_principal_factory("acme-corp", role="org_owner")
+    with override_settings(KODERA_EDITION="enterprise"):
+        exported = enterprise_client.post(
+            "/api/v1/ee/compliance/audit-exports",
+            data=json.dumps({"tenant_slug": "acme-corp"}),
+            content_type="application/json",
+            headers=owner.headers,
+        )
+        assert exported.status_code == 200, exported.content
+        bundle = exported.json()
+        bundle["manifest"][field] = (
+            {"nested": [{surrogate: surrogate}]} if field == "filters" else surrogate
+        )
+
+        def unexpected_lookup(self: object, **kwargs: object) -> None:
+            pytest.fail("invalid UTF-8 must be refused before the signing-key query")
+
+        monkeypatch.setattr(
+            type(default_audit_ledger), "resolve_trusted_ed25519_public_key", unexpected_lookup
+        )
+        response = enterprise_client.post(
+            "/api/v1/ee/compliance/audit-exports/verify",
+            data=json.dumps(bundle),
+            content_type="application/json",
+            headers=owner.headers,
+        )
+        assert response.status_code == 200, response.content
+        result = response.json()
+        assert result == verify_compliance_bundle(bundle["payload"], bundle["manifest"]).to_dict()
+        assert result["verified"] is False
+        assert "invalid_manifest_utf8" in result["errors"]
 
 
 @pytest.mark.parametrize("export_format", ["ndjson", "csv"])
@@ -537,3 +581,283 @@ def test_audit_export_linear_redaction_and_sanitized_http_errors(
         assert exp.status_code == 200
         assert "secops@acme.fr" not in exp.json()["payload"]
         assert "@redacted.invalid." in exp.json()["payload"]
+
+
+@pytest.mark.parametrize("separator", ["\u2028", "\u0085", "\U0001f600"])
+@pytest.mark.parametrize("export_format", ["ndjson", "csv"])
+def test_exporter_verifier_preserve_unicode_separators(
+    tenant_principal_factory: Callable[..., ProvisionedTestPrincipal],
+    separator: str,
+    export_format: str,
+) -> None:
+    from ee.audit_export.crypto import Ed25519AuditSigner
+    from ee.audit_export.exporter import export_compliance_bundle
+
+    tenant_principal_factory("acme-corp", role="org_owner")
+    value = f"before{separator}after"
+    with override_settings(KODERA_EDITION="enterprise"):
+        default_audit_ledger.append_event(
+            tenant_slug="acme-corp",
+            actor_type="system",
+            actor_id="test",
+            action="org.policy.updated",
+            target_urn="urn:kodera:org:acme-corp",
+            metadata={"description": value},
+        )
+        signer = Ed25519AuditSigner()
+        bundle = export_compliance_bundle(
+            ledger=default_audit_ledger,
+            tenant_slug="acme-corp",
+            signer=signer,
+            export_format=export_format,
+        )
+    assert separator.encode("utf-8") in bundle.payload_bytes
+    result = verify_compliance_bundle(
+        bundle.payload_bytes,
+        bundle.manifest,
+        trusted_public_key_pem=signer.public_key_pem,
+    )
+    assert result.verified, result.errors
+    assert result.record_count == 1
+    if export_format == "ndjson":
+        assert json.loads(bundle.payload_bytes)["metadata"]["description"] == value
+
+
+@pytest.mark.parametrize(
+    "field,error",
+    [
+        ("payload_sha256", "payload_sha256_mismatch"),
+        ("prev_hash", "broken_hash_chain:row_1"),
+        ("entry_hash", "entry_hash_mismatch:row_1"),
+        ("head_entry_hash", "head_entry_hash_mismatch"),
+    ],
+)
+@pytest.mark.parametrize(
+    "digest",
+    ["é" * 64, "A" * 64, "0" * 63, "0" * 65, "g" * 64, "0" * 64 + "\n", None, 0, ["0" * 64]],
+)
+def test_verifier_returns_field_specific_errors_for_malformed_digests(
+    field: str,
+    error: str,
+    digest: object,
+) -> None:
+    from ee.audit_export.crypto import EXPORT_ROW_HASH_DOMAIN, compute_domain_sha256
+    from ee.audit_export.exporter import (
+        EXPORT_SCHEMA_VERSION,
+        _render_ndjson_chunks,
+        canonical_export_row_input,
+    )
+    from ee.audit_export.verify import structural_self_check_only
+
+    row: dict[str, object] = {
+        "export_seq": 1,
+        "ledger_seq": 1,
+        "event_id": "test-event",
+        "occurred_at": "2026-05-01T08:00:00Z",
+        "tenant_slug": "acme-corp",
+        "framework": "SOC2",
+        "actor_type": "system",
+        "actor_id": "test",
+        "actor_label": "",
+        "action": "org.policy.updated",
+        "target_urn": "urn:kodera:org:acme-corp",
+        "source_ip": "",
+        "metadata": {},
+        "prev_hash": GENESIS_PREV_HASH,
+    }
+    row["entry_hash"] = compute_domain_sha256(
+        EXPORT_ROW_HASH_DOMAIN, canonical_export_row_input(row)
+    )
+    payload = b"".join(_render_ndjson_chunks([row]))
+    manifest = {
+        "schema_version": EXPORT_SCHEMA_VERSION,
+        "format": "ndjson",
+        "record_count": 1,
+        "tenant_slug": "acme-corp",
+        "framework": "SOC2",
+        "genesis_prev_hash": GENESIS_PREV_HASH,
+        "head_entry_hash": row["entry_hash"],
+        "first_ledger_sequence": 1,
+        "last_ledger_sequence": 1,
+        "payload_sha256": hashlib.sha256(payload).hexdigest(),
+    }
+    assert structural_self_check_only(payload, manifest)["structurally_consistent"] is True
+    if field in {"prev_hash", "entry_hash"}:
+        row[field] = digest
+        payload = b"".join(_render_ndjson_chunks([row]))
+        manifest["payload_sha256"] = hashlib.sha256(payload).hexdigest()
+    else:
+        manifest[field] = digest
+    result = structural_self_check_only(payload, manifest)
+    assert result["structurally_consistent"] is False
+    errors = result["errors"]
+    assert isinstance(errors, list)
+    assert error in errors
+    verified = verify_compliance_bundle(payload, manifest)
+    assert verified.verified is False
+    assert error in verified.errors
+
+
+@pytest.mark.parametrize(
+    "payload,error",
+    [
+        ('{"value":1}', "malformed_ndjson:missing_trailing_newline"),
+        ('{"value":1}\n\n', "malformed_ndjson:empty_line_at_2"),
+        ("\n", "malformed_ndjson:empty_line_at_1"),
+        ("broken\n", "malformed_ndjson:invalid_json_at_line_1"),
+        ("[]\n", "malformed_ndjson:non_object_at_line_1"),
+    ],
+)
+def test_ndjson_still_refuses_malformed_records(payload: str, error: str) -> None:
+    from ee.audit_export.verify import _parse_ndjson_rows
+
+    errors: list[str] = []
+    _parse_ndjson_rows(payload, errors)
+    assert error in errors
+
+
+@pytest.mark.parametrize("surrogate", ["\ud800", "\udfff"])
+@pytest.mark.parametrize("algorithm", ["ed25519", "hmac-sha256"])
+def test_verifier_refuses_surrogates_in_manifest_and_rows(
+    surrogate: str,
+    algorithm: str,
+) -> None:
+    from ee.audit_export.crypto import (
+        EXPORT_ROW_HASH_DOMAIN,
+        Ed25519AuditSigner,
+        HmacAuditSigner,
+        compute_domain_sha256,
+        verify_manifest_signature,
+    )
+    from ee.audit_export.exporter import (
+        CSV_COLUMNS,
+        EXPORT_SCHEMA_VERSION,
+        canonical_export_row_input,
+    )
+    from ee.audit_export.verify import structural_self_check_only
+
+    signer = Ed25519AuditSigner() if algorithm == "ed25519" else HmacAuditSigner()
+    row: dict[str, object] = {
+        "export_seq": 1,
+        "ledger_seq": 1,
+        "event_id": "test-event",
+        "occurred_at": "2026-05-01T08:00:00Z",
+        "tenant_slug": "acme-corp",
+        "framework": "SOC2",
+        "actor_type": "system",
+        "actor_id": "test",
+        "actor_label": "",
+        "action": "org.policy.updated",
+        "target_urn": "urn:kodera:org:acme-corp",
+        "source_ip": "",
+        "metadata": {},
+        "prev_hash": GENESIS_PREV_HASH,
+    }
+    row["entry_hash"] = compute_domain_sha256(
+        EXPORT_ROW_HASH_DOMAIN, canonical_export_row_input(row)
+    )
+    payload = (json.dumps(row) + "\n").encode("utf-8")
+    manifest: dict[str, object] = {
+        "schema_version": EXPORT_SCHEMA_VERSION,
+        "format": "ndjson",
+        "record_count": 1,
+        "tenant_slug": "acme-corp",
+        "framework": "SOC2",
+        "genesis_prev_hash": GENESIS_PREV_HASH,
+        "head_entry_hash": row["entry_hash"],
+        "first_ledger_sequence": 1,
+        "last_ledger_sequence": 1,
+        "payload_sha256": hashlib.sha256(payload).hexdigest(),
+        "signing_algorithm": signer.algorithm,
+    }
+    manifest["signature"] = signer.sign_manifest(manifest)
+    trusted_pem = signer.public_key_pem
+    hmac_secret = signer.secret_key if isinstance(signer, HmacAuditSigner) else None
+    assert verify_compliance_bundle(
+        payload, manifest, trusted_public_key_pem=trusted_pem, hmac_secret=hmac_secret
+    ).verified
+
+    for field in (
+        "bundle_id",
+        "tenant_slug",
+        "payload_sha256",
+        "head_entry_hash",
+        "genesis_prev_hash",
+        "public_key_pem",
+        "filters",
+    ):
+        # Round-trip escaped JSON as an external caller would. Include nested values and keys.
+        value = {"nested": [{surrogate: surrogate}]} if field == "filters" else surrogate
+        damaged_manifest = json.loads(json.dumps({**manifest, field: value}))
+        assert verify_manifest_signature(
+            damaged_manifest, trusted_public_key_pem=trusted_pem, hmac_secret=hmac_secret
+        ) == (False, "invalid_manifest_utf8")
+        result = verify_compliance_bundle(
+            payload, damaged_manifest, trusted_public_key_pem=trusted_pem, hmac_secret=hmac_secret
+        )
+        assert not result.verified
+        assert "invalid_manifest_utf8" in result.errors
+        structural = structural_self_check_only(payload, damaged_manifest)
+        assert not structural["structurally_consistent"]
+        assert (
+            isinstance(structural["errors"], list)
+            and "invalid_manifest_utf8" in structural["errors"]
+        )
+
+    for field in ("prev_hash", "action", "metadata", "framework_controls"):
+        row_value: object = surrogate
+        if field == "metadata":
+            row_value = {"nested": [{surrogate: surrogate}]}
+        elif field == "framework_controls":
+            row_value = [surrogate]
+        damaged_payload = (json.dumps({**row, field: row_value}) + "\n").encode("utf-8")
+        result = verify_compliance_bundle(
+            damaged_payload, manifest, trusted_public_key_pem=trusted_pem, hmac_secret=hmac_secret
+        )
+        assert not result.verified
+        assert "invalid_row_utf8:row_1" in result.errors
+        if field == "prev_hash":
+            assert "broken_hash_chain:row_1" in result.errors
+        structural = structural_self_check_only(damaged_payload, manifest)
+        assert not structural["structurally_consistent"]
+        assert (
+            isinstance(structural["errors"], list)
+            and "invalid_row_utf8:row_1" in structural["errors"]
+        )
+
+    # CSV metadata_json also decodes escaped surrogate values into Python strings.
+    csv_buffer = io.StringIO()
+    writer = csv.writer(csv_buffer)
+    writer.writerow(CSV_COLUMNS)
+    csv_row = {**row, "framework_controls": "", "metadata_json": json.dumps({"x": surrogate})}
+    writer.writerow([csv_row.get(column, "") for column in CSV_COLUMNS])
+    csv_manifest = {**manifest, "format": "csv"}
+    result = verify_compliance_bundle(
+        csv_buffer.getvalue(),
+        csv_manifest,
+        trusted_public_key_pem=trusted_pem,
+        hmac_secret=hmac_secret,
+    )
+    assert not result.verified
+    assert "invalid_row_utf8:row_1" in result.errors
+
+    # A combined JSON export can contain a literal surrogate in its decoded payload string.
+    result = verify_compliance_bundle(
+        surrogate, manifest, trusted_public_key_pem=trusted_pem, hmac_secret=hmac_secret
+    )
+    assert not result.verified
+    assert "invalid_payload_utf8" in result.errors
+
+
+def test_cli_refuses_surrogates_as_structured_json(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    from ee.audit_export.verify import main
+
+    bundle_path = tmp_path / "bundle.json"
+    bundle_path.write_text(json.dumps({"payload": "\ud800", "manifest": {"bundle_id": "\ud800"}}))
+    assert main(["--bundle", str(bundle_path)]) == 1
+    output = json.loads(capsys.readouterr().out)
+    assert output["verified"] is False
+    assert "invalid_manifest_utf8" in output["errors"]
+    assert "invalid_payload_utf8" in output["errors"]

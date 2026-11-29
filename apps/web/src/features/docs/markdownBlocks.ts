@@ -38,8 +38,7 @@ export function parseInlineMarkdownToNodes(text: string): JSONContent[] {
 function parseInlineFormatting(segment: string): JSONContent[] {
   if (!segment) return []
   const out: JSONContent[] = []
-  const pattern =
-    /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|_[^_]+_|\[[^\]]+\]\(https?:\/\/[^\s()]+\))/g
+  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|_[^_]+_|\[[^\]]+\]\(https?:\/\/[^\s()]+\))/g
   let lastIndex = 0
   let match: RegExpExecArray | null = pattern.exec(segment)
 
@@ -201,7 +200,11 @@ export function markdownToTiptapDoc(markdown: string): JSONContent {
     }
 
     // Pipe table
-    if (trimmed.startsWith('|') && i + 1 < lines.length && isTableSeparatorRow(lines[i + 1] ?? '')) {
+    if (
+      trimmed.startsWith('|') &&
+      i + 1 < lines.length &&
+      isTableSeparatorRow(lines[i + 1] ?? '')
+    ) {
       const headerCells = splitPipeRow(rawLine)
       const rows: JSONContent[] = [
         {
@@ -244,9 +247,7 @@ export function markdownToTiptapDoc(markdown: string): JSONContent {
       )
       if (alertHeader) {
         const firstRest = alertHeader[2]?.trim()
-        const bodyLines = firstRest
-          ? [firstRest, ...quoteLines.slice(1)]
-          : quoteLines.slice(1)
+        const bodyLines = firstRest ? [firstRest, ...quoteLines.slice(1)] : quoteLines.slice(1)
         const textBody = bodyLines.join(' ').trim()
         content.push({
           type: 'calloutBlock',

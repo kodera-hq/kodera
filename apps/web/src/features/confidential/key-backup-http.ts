@@ -121,13 +121,7 @@ export function decodeCapsuleBase64(value: string): Uint8Array<ArrayBuffer> {
   for (let i = 0; i < binary.length; i += 1) {
     out[i] = binary.charCodeAt(i)
   }
-  if (
-    out[0] !== 0x4b ||
-    out[1] !== 0x56 ||
-    out[2] !== 0x4b ||
-    out[3] !== 0x42 ||
-    out[4] !== 0x31
-  ) {
+  if (out[0] !== 0x4b || out[1] !== 0x56 || out[2] !== 0x4b || out[3] !== 0x42 || out[4] !== 0x31) {
     throw new Error('Decoded capsule does not carry the KVKB1 magic header.')
   }
   return out

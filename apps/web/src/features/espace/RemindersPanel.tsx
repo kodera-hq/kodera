@@ -171,7 +171,10 @@ export function ReminderCreateDialog({
           </Button>
         </div>
 
-        <form onSubmit={handleCustomSubmit} className="flex flex-col gap-2 border-t border-c-border-soft pt-3">
+        <form
+          onSubmit={handleCustomSubmit}
+          className="flex flex-col gap-2 border-t border-c-border-soft pt-3"
+        >
           <label htmlFor={customId} className="text-xs font-semibold text-c-ink-2">
             {copy.customLabel}
           </label>
@@ -318,9 +321,7 @@ export function RemindersPanel({
                         : copy.pendingBadge}
                   </span>
                 </div>
-                {item.note ? (
-                  <p className="break-words text-c-ink">{item.note}</p>
-                ) : null}
+                {item.note ? <p className="break-words text-c-ink">{item.note}</p> : null}
                 <div className="flex flex-wrap items-center gap-2 pt-1">
                   {onShowMessage ? (
                     <button

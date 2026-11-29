@@ -21,14 +21,17 @@ import hashlib
 import hmac
 import io
 import json
+import re
 import sys
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from typing import TypeGuard
 
 from ee.audit_export.crypto import (
     EXPORT_ROW_HASH_DOMAIN,
     GENESIS_PREV_HASH,
+    canonical_json_bytes,
     compute_domain_sha256,
     verify_manifest_signature,
 )
@@ -83,12 +86,17 @@ class VerificationResult:
         }
 
 
+def _is_digest(value: object) -> TypeGuard[str]:
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
 def _parse_ndjson_rows(payload_text: str, errors: list[str]) -> list[dict[str, object]]:
     if payload_text == "":
         return []
     if not payload_text.endswith("\n"):
         errors.append("malformed_ndjson:missing_trailing_newline")
-    lines = payload_text.splitlines()
+    # NDJSON uses literal LF delimiters; Unicode separators belong to JSON strings.
+    lines = payload_text.removesuffix("\n").split("\n")
     rows: list[dict[str, object]] = []
     for idx, line in enumerate(lines, start=1):
         if not line.strip():
@@ -167,14 +175,24 @@ def _check_bundle_structure(
     manifest: dict[str, object],
     errors: list[str],
 ) -> tuple[str | None, list[dict[str, object]], str]:
-    payload_bytes = payload.encode("utf-8") if isinstance(payload, str) else payload
+    try:
+        canonical_json_bytes(manifest)
+    except UnicodeEncodeError:
+        if "invalid_manifest_utf8" not in errors:
+            errors.append("invalid_manifest_utf8")
+
+    try:
+        payload_bytes = payload.encode("utf-8") if isinstance(payload, str) else payload
+    except UnicodeEncodeError:
+        errors.append("invalid_payload_utf8")
+        return None, [], GENESIS_PREV_HASH
 
     if manifest.get("schema_version") != EXPORT_SCHEMA_VERSION:
         errors.append("unsupported_manifest_schema_version")
 
     expected_payload_sha = manifest.get("payload_sha256")
     actual_payload_sha = hashlib.sha256(payload_bytes).hexdigest()
-    if not isinstance(expected_payload_sha, str) or not hmac.compare_digest(
+    if not _is_digest(expected_payload_sha) or not hmac.compare_digest(
         actual_payload_sha, expected_payload_sha
     ):
         errors.append("payload_sha256_mismatch")
@@ -228,7 +246,7 @@ def _check_bundle_structure(
             errors.append(f"framework_mismatch:row_{idx}")
 
         row_prev = row.get("prev_hash")
-        if not isinstance(row_prev, str) or not hmac.compare_digest(row_prev, expected_prev):
+        if not _is_digest(row_prev) or not hmac.compare_digest(row_prev, expected_prev):
             errors.append(f"broken_hash_chain:row_{idx}")
 
         row_entry = row.get("entry_hash")
@@ -237,19 +255,23 @@ def _check_bundle_structure(
             errors.append(f"missing_required_field:row_{idx}:{missing_field}")
             continue
 
-        recomputed_entry = compute_domain_sha256(
-            EXPORT_ROW_HASH_DOMAIN,
-            canonical_export_row_input(row),
-        )
+        try:
+            recomputed_entry = compute_domain_sha256(
+                EXPORT_ROW_HASH_DOMAIN,
+                canonical_export_row_input(row),
+            )
+        except UnicodeEncodeError:
+            errors.append(f"invalid_row_utf8:row_{idx}")
+            continue
 
-        if not isinstance(row_entry, str) or not hmac.compare_digest(row_entry, recomputed_entry):
+        if not _is_digest(row_entry) or not hmac.compare_digest(row_entry, recomputed_entry):
             errors.append(f"entry_hash_mismatch:row_{idx}")
             expected_prev = recomputed_entry
         else:
             expected_prev = row_entry
 
     declared_head = manifest.get("head_entry_hash")
-    if not isinstance(declared_head, str) or not hmac.compare_digest(expected_prev, declared_head):
+    if not _is_digest(declared_head) or not hmac.compare_digest(expected_prev, declared_head):
         errors.append("head_entry_hash_mismatch")
 
     if rows:

@@ -11,10 +11,7 @@ import {
   setWorkspaceCustomEmojisSnapshot,
   useCustomEmojis,
 } from '../../espace/customEmojiStore'
-import {
-  createWorkspaceCustomEmoji,
-  deleteWorkspaceCustomEmoji,
-} from '../../espace/experienceApi'
+import { createWorkspaceCustomEmoji, deleteWorkspaceCustomEmoji } from '../../espace/experienceApi'
 import { experienceCopy } from '../../espace/experienceMessages'
 import { CustomWorkspaceEmoji } from '../../espace/KoderaEmoji'
 
@@ -258,10 +255,7 @@ export function CustomEmojiPanel({
               className="flex items-center justify-between gap-2 rounded-md border border-c-border-soft bg-c-sunken px-3 py-2"
             >
               <div className="flex min-w-0 items-center gap-2">
-                <CustomWorkspaceEmoji
-                  organisationId={organisationId}
-                  shortcode={item.shortcode}
-                />
+                <CustomWorkspaceEmoji organisationId={organisationId} shortcode={item.shortcode} />
                 <span className="truncate font-mono text-sm text-c-ink">:{item.shortcode}:</span>
               </div>
               {canEdit ? (

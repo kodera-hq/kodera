@@ -170,10 +170,7 @@ export function EmojiPalette({
               {kodera !== undefined ? (
                 <KoderaEmoji name={kodera} />
               ) : customShortcode !== undefined ? (
-                <CustomWorkspaceEmoji
-                  organisationId={organisationId}
-                  shortcode={customShortcode}
-                />
+                <CustomWorkspaceEmoji organisationId={organisationId} shortcode={customShortcode} />
               ) : (
                 text
               )}

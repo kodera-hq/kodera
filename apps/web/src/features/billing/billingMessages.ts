@@ -83,8 +83,7 @@ const messages = {
     } satisfies Record<CreditNoteReason, string>,
     creditNoteDownloadPdf: 'Télécharger l’avoir PDF/A-3 (381)',
     creditNoteDownloadXml: 'Télécharger le XML de l’avoir (381)',
-    creditNoteLoadFailed:
-      'Les détails de l’avoir associé sont momentanément indisponibles.',
+    creditNoteLoadFailed: 'Les détails de l’avoir associé sont momentanément indisponibles.',
     creditNoteDownloadFailed: 'Le téléchargement de l’avoir a échoué. Réessayez.',
   },
   en: {
