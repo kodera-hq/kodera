@@ -45,6 +45,7 @@ from apps.identity.selectors import (
     current_staff_identity,
     is_storable_subject,
 )
+from apps.orgs.activity import touch_workspace_activity
 from apps.outbox.realm_enqueue import (
     ACCESS_ON,
     account_realm_user_ids,
@@ -866,6 +867,7 @@ def invite(
             enqueue_realm_account(
                 organisation_id=caller.organisation_id, invitation_id=invitation.id
             )
+            touch_workspace_activity(caller.organisation_id)
             record_invitation_event(
                 action="invitation.sent",
                 organisation_id=caller.organisation_id,
@@ -919,6 +921,7 @@ def resend(
         sent_count=invitation.sent_count, last_sent_at=now, updated_at=now
     )
     enqueue_realm_account(organisation_id=caller.organisation_id, invitation_id=invitation.id)
+    touch_workspace_activity(caller.organisation_id)
     record_invitation_event(
         action="invitation.resent",
         organisation_id=caller.organisation_id,
@@ -1103,6 +1106,7 @@ def accept(*, verified: VerifiedAccessToken, lane: str, request: Accept, request
     Invitation.objects.filter(id=invitation.id, state="pending").update(
         state="accepted", accepted_at=now, membership_id=membership.id, updated_at=now
     )
+    touch_workspace_activity(organisation_id)
     record_invitation_event(
         action="invitation.accepted",
         organisation_id=organisation_id,

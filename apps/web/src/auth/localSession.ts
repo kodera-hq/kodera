@@ -42,7 +42,7 @@ export const PUSH_COPY_CACHE = 'kodera-push-copy-v1'
 
 const cleanupListeners = new Set<() => void>()
 const espaceVaultCleanupListeners = new Set<() => void>()
-const docsCollabCleanupListeners = new Set<() => void>()
+const docsCollabCleanupListeners = new Set<(organisationId?: string) => void>()
 const organisationCleanupListeners = new Set<(organisationId: string) => void>()
 
 /**
@@ -95,7 +95,7 @@ export function notifyOrganisationCleanup(organisationId: string): void {
  * Registers a collaborative Yjs IndexedDB handle teardown hook invoked before `kodera-docs-yjs:*`
  * databases are deleted on sign-out, principal switch, session termination, or GDPR erasure.
  */
-export function registerDocsCollabCleanup(listener: () => void): () => void {
+export function registerDocsCollabCleanup(listener: (organisationId?: string) => void): () => void {
   docsCollabCleanupListeners.add(listener)
   return () => {
     docsCollabCleanupListeners.delete(listener)
@@ -143,6 +143,44 @@ export function purgeEspaceVaultDatabases(): void {
   } catch {
     // Ignore restricted IndexedDB environments.
   }
+}
+
+export async function purgeWorkspaceDocsDatabases(organisationId: string): Promise<void> {
+  const prefix = `${DOCS_COLLAB_DATABASE_PREFIX}${organisationId.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 48)}:`
+  for (const listener of [...docsCollabCleanupListeners]) listener(organisationId)
+  const registered = readRegisteredDocsDatabases()
+  const idb = globalThis.indexedDB
+  const discovered = (await idb?.databases?.()) ?? []
+  const targets = new Set(
+    [...registered, ...discovered.flatMap((entry) => (entry.name ? [entry.name] : []))].filter(
+      (name) => name.startsWith(prefix)
+    )
+  )
+  for (const name of targets) {
+    await new Promise<void>((resolve, reject) => {
+      if (!idb) {
+        resolve()
+        return
+      }
+      const request = idb.deleteDatabase(name)
+      // Storage test doubles may complete synchronously.
+      if (!request) {
+        resolve()
+        return
+      }
+      request.onsuccess = () => resolve()
+      request.onerror = () =>
+        reject(request.error ?? new Error('Workspace database cleanup failed.'))
+      request.onblocked = () => reject(new Error('Workspace database cleanup is blocked.'))
+    })
+    for (const key of Object.keys(localStorage)) {
+      if (key.startsWith(`${DOCS_COLLAB_REGISTRY_KEY}.${name}`)) localStorage.removeItem(key)
+    }
+  }
+  localStorage.setItem(
+    DOCS_COLLAB_REGISTRY_KEY,
+    JSON.stringify(registered.filter((name) => !name.startsWith(prefix)))
+  )
 }
 
 export function purgeDocsCollabDatabases(clearRegistryKey = false): void {

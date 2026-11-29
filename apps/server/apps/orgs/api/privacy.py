@@ -1,4 +1,4 @@
-"""Authenticated privacy lifecycle routes; archive delivery and erasure admission remain held."""
+"""Authenticated privacy lifecycle routes; owner workspace deletion and held archive delivery."""
 
 import json
 import re
@@ -7,7 +7,11 @@ from django.conf import settings
 from django.core.exceptions import RequestDataTooBig
 from django.http import HttpRequest, HttpResponse
 
-from apps.orgs.privacy_selectors import PrivacyHttpError, admit_privacy_request
+from apps.orgs.privacy_selectors import (
+    PrivacyHttpError,
+    admit_privacy_request,
+    authorise_workspace_deletion_post,
+)
 from core.api import lanes, problems
 from core.api.scopes import Operation, declares
 from core.db.ids import new_uuid7
@@ -82,10 +86,48 @@ def _handle(request, *, operation_id, kind, organisation_id=None, request_id=Non
             verified, lane = lanes.admit(verified, lane)
             if lane == "staff":
                 raise PrivacyHttpError("forbidden")
-            content, etag = admit_privacy_request(
+            if organisation_id is not None and kind == "deletion" and request.method == "POST":
+                from core.api.idempotency import StoredResponse, respond_once
+
+                if not authorise_workspace_deletion_post(request, verified, organisation_id):
+                    # Current authority is required even when replaying a stored refusal.
+
+                    def admit_once():
+                        try:
+                            body, tag, _ = admit_privacy_request(
+                                request, verified, organisation_id, request_id, kind, download
+                            )
+                            return StoredResponse(202, body, "application/json", etag=tag)
+                        except PrivacyHttpError as error:
+                            refused = (
+                                problems.identity_unknown(correlation, operation_id)
+                                if error.kind == "identity-unknown"
+                                else _problem(error.kind, correlation, **error.extensions)
+                            )
+                            return StoredResponse(
+                                refused.status_code, refused.content, "application/problem+json"
+                            )
+
+                    response = respond_once(
+                        request,
+                        issuer=verified.issuer,
+                        subject=verified.subject,
+                        request_id=correlation,
+                        handler=admit_once,
+                    )
+                    if response.status_code == 503:
+                        response["Retry-After"] = "60"
+                    return _finish(response, correlation)
+            content, etag, replayed = admit_privacy_request(
                 request, verified, organisation_id, request_id, kind, download
             )
-            response = HttpResponse(content, content_type="application/json")
+            response = HttpResponse(
+                content,
+                status=202 if replayed is not None else 200,
+                content_type="application/json",
+            )
+            if replayed:
+                response["Idempotency-Replayed"] = "true"
             response["ETag"] = etag
     except TokenVerificationError:
         response = _problem("unauthenticated", correlation)

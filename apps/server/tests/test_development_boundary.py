@@ -382,6 +382,10 @@ def assert_image_boundary(ignore):
         "!apps/support/api/views.py",
         "!apps/orgs/workspace_members.py",
         "!apps/orgs/privacy_selectors.py",
+        "!apps/orgs/lifecycle_models.py",
+        "!apps/orgs/activity.py",
+        "!apps/orgs/ops_events.py",
+        "!apps/orgs/workspace_deletion.py",
         "!apps/orgs/api/privacy.py",
         "!apps/workspaces/governance.py",
         "!apps/workspaces/iam.py",
@@ -1190,3 +1194,17 @@ def test_every_docker_context_admits_upload_limits_and_required_preview_module(d
         assert "apps/media/preview_guard.py" in files
     if dockerfile == "Dockerfile.worker":
         assert worker_image_refusals(files) == []
+
+
+def test_worker_image_carries_the_complete_model_tree():
+    from dev.worker_boundary import worker_image_refusals
+
+    files = image_files(ROOT, "Dockerfile.worker")
+    assert "apps/orgs/lifecycle_models.py" in files
+    assert worker_image_refusals(files) == []
+    assert any(
+        "lifecycle_models" in error
+        for error in worker_image_refusals(
+            [path for path in files if path != "apps/orgs/lifecycle_models.py"]
+        )
+    )

@@ -665,6 +665,26 @@ export default function WorkspaceSettings({
               canEdit={canManage}
             />
             <CustomEmojiPanel organisationId={organisationId} canEdit={canManage} />
+            {role === 'org_owner' && org !== 'community' ? (
+              <section
+                className="space-y-3 rounded-lg border border-c-bad p-4"
+                aria-labelledby="workspace-danger-title"
+              >
+                <h3 id="workspace-danger-title" className="text-sm font-semibold text-c-bad-ink">
+                  {admin.dangerTitle}
+                </h3>
+                <p className="text-sm text-c-ink-2">{admin.dangerDescription}</p>
+                <Button
+                  variant="destructive"
+                  onClick={() => {
+                    switchMode('personal')
+                    setSection('privacy')
+                  }}
+                >
+                  {admin.dangerDelete}
+                </Button>
+              </section>
+            ) : null}
           </>
         )
       case 'members':

@@ -19,7 +19,7 @@ from apps.identity.models import Identity
 from apps.orgs.models import Membership
 from apps.orgs.privacy_models import AccountErasure, PrivacyErasure, PrivacyExport
 
-pytestmark = pytest.mark.django_db
+pytestmark = pytest.mark.django_db(transaction=True)
 
 
 @pytest.fixture
@@ -176,7 +176,7 @@ def test_last_owner_must_transfer_before_account_deletion(api, world):
     assert refused_owner.json()["type"] == "https://kodera.io/problems/last-owner-protected"
     assert refused_owner.json()["organisation_id"] == str(org.id)
     Membership.objects.filter(pk=members[1].pk).update(role="org_owner")
-    for scope in ("account", "workspace"):
+    for scope in ("account",):
         response = api(scope, "deletions", body={"confirmation": "delete", "reason": "Example"})
         assert response.status_code == 503 and response["Retry-After"] == "60"
         assert response.json()["retry_after_s"] == 60

@@ -80,6 +80,41 @@ class Handlers:
     ) -> None:
         self._docs, self._meet, self._guard, self._state = docs, meet, guard, state
         self._synapse, self._channels = synapse, channels
+        self.reconcile_startup()
+
+    def reconcile_startup(self) -> Outcome | None:
+        """Finish disk migration before any command or webhook can enforce a roster.
+
+        Conflicting snapshots remain on disk; RosterGuard fences their rooms until
+        reconciliation succeeds or an operator repairs the bindings.
+        """
+        for scope_id in self._state.channel_scopes():
+            stored = self._state.channel_set(scope_id=scope_id)
+            if stored is not None:
+                stored_channels = list(stored.get("channels", []))
+                self._state.record_channel_disputes(stored_channels, scope_id=scope_id)
+                self._state.upgrade_pre_r40_room_guests(scope_id=scope_id)
+                self._state.record_known_room_guest_users(
+                    self._state.extract_room_guest_users(stored_channels), scope_id=scope_id
+                )
+                self._state.record_known_guest_users(
+                    self._state.extract_guest_users(stored_channels), scope_id=scope_id
+                )
+            rooms = self._state.channel_rooms(scope_id=scope_id)
+            for channel_id in self._state.held_deleted_channels(scope_id=scope_id):
+                if channel_id in rooms:
+                    self._state.hold_channel_dispute(
+                        channel_id, {rooms[channel_id]}, scope_id=scope_id
+                    )
+        for scope_id in self._state.channel_scopes():
+            stored = self._state.channel_set(scope_id=scope_id)
+            if scope_id is not None and stored and stored.get("dedicated_agent") is True:
+                try:
+                    self._state.migrate_dedicated_channel_scope(scope_id)
+                except ValueError:
+                    log.exception("dedicated channel scope migration failed")
+                    return _failed("internal_error", "the stored channel scopes conflict")
+        return None
 
     @property
     def kinds(self) -> tuple[str, ...]:
@@ -175,8 +210,18 @@ class Handlers:
                 else None,
                 scope_id=candidate.organisation_id,
                 shared_realm=candidate.shared_realm,
+                dedicated_agent=candidate.dedicated_agent,
+                legacy_deleted_channel_ids=candidate.legacy_deleted_channel_ids,
             )
-            return self.apply_channels(in_force)
+            outcome = self.apply_channels(in_force)
+            if in_force["revision"] > candidate.revision:
+                return Outcome(
+                    outcome.status,
+                    outcome.error_code,
+                    outcome.detail,
+                    {"revision_applied": in_force["revision"]},
+                )
+            return outcome
         except Exception:  # noqa: BLE001 - reported as internal_error, never a crash
             log.exception("applying channel set %s failed", candidate.revision)
             return _failed("internal_error", "the agent failed unexpectedly; see the agent log")
@@ -187,11 +232,28 @@ class Handlers:
         channel_set = parse_channels(in_force)
         if channel_set is None or self._channels is None:
             return _failed("internal_error", "the stored channel set is unreadable")
+        if channel_set.dedicated_agent and channel_set.organisation_id is not None:
+            self._state.migrate_dedicated_channel_scope(channel_set.organisation_id)
+            migrated = self._state.channel_set(scope_id=channel_set.organisation_id)
+            channel_set = parse_channels(migrated) if migrated is not None else channel_set
+            if channel_set is None:
+                return _failed("internal_error", "the migrated channel set is unreadable")
         applied = self._channels.apply(channel_set, full=full)
         artefacts: dict[str, Any] = {
             "revision_applied": channel_set.revision,
             "channels_applied": applied.channels_applied,
+            "channel_rooms": dict(sorted(applied.channel_rooms.items())),
+            **(
+                {"deleted_channel_rooms": dict(sorted(applied.deleted_channel_rooms.items()))}
+                if applied.deleted_channel_rooms
+                else {}
+            ),
             "notices_posted": applied.notices_posted,
+            **(
+                {"checked_deleted_channel_ids": sorted(applied.checked_deleted_channel_ids)}
+                if applied.checked_deleted_channel_ids
+                else {}
+            ),
         }
         if applied.failed or applied.not_closed or applied.unavailable:
             # A deleted channel is not in the set, so it is never named in `failed_channel_ids`:
@@ -244,6 +306,9 @@ class Handlers:
         the subject as released arrives, so an engine administrator's later decision stands. The
         member set comes first: offboarding never waits on the channels' rooms."""
         outcome: Outcome | None = None
+        conflict = self.reconcile_startup()
+        if conflict is not None:
+            return conflict
         current = self._state.member_set()
         if current is not None:
             try:

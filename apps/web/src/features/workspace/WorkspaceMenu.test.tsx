@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import i18n from '../../i18n'
 import { OrganisationSwitchContext } from '../../app/organisationSwitch'
+import { WorkspaceDiscoveryContext } from '../../app/workspaceDiscovery'
 import { WorkspaceMenu, WORKSPACE_COMMAND_EVENT } from './WorkspaceMenu'
 
 it('contains only workspaces, workspace creation, administration and personal settings', async () => {
@@ -157,4 +158,19 @@ it('offers every discovered realm and announces its hosting type', async () => {
   expect(screen.getAllByRole('menuitemradio')).toHaveLength(3)
   await user.click(screen.getByRole('menuitemradio', { name: /Sovereign Team.*Hébergement dédié/ }))
   expect(onSwitch).toHaveBeenCalledWith('sovereign-team')
+})
+
+it('waits until the workspace switcher opens before requesting sibling workspaces', async () => {
+  const discover = vi.fn()
+  const user = userEvent.setup()
+  render(
+    <WorkspaceDiscoveryContext.Provider value={discover}>
+      <WorkspaceMenu name="Community" slug="community" trigger={<button>Workspace</button>} />
+    </WorkspaceDiscoveryContext.Provider>
+  )
+  expect(discover).not.toHaveBeenCalled()
+  await user.click(screen.getByRole('button', { name: 'Workspace' }))
+  expect(discover).toHaveBeenCalledTimes(1)
+  await user.keyboard('{Escape}')
+  expect(discover).toHaveBeenCalledTimes(1)
 })

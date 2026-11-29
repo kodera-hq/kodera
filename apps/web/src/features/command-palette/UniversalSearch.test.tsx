@@ -1,7 +1,10 @@
+import { useState } from 'react'
 import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { describe, it, expect, vi } from 'vitest'
 import '../../i18n'
+import { ShellShortcuts } from '../../app/ShellShortcuts'
+import { WorkspaceDiscoveryContext } from '../../app/workspaceDiscovery'
 import { OrganisationSwitchContext } from '../../app/organisationSwitch'
 import { UniversalSearch } from './UniversalSearch'
 import { OPEN_PALETTE, PaletteProvider } from './PaletteContext'
@@ -13,6 +16,62 @@ const entries = [
   { id: 'audio', label: 'Daily team', kind: 'audio' as const },
 ]
 describe('universal workspace palette', () => {
+  it.each([
+    ['keyboard', false],
+    ['trigger', false],
+    ['keyboard', true],
+    ['trigger', true],
+  ] as const)(
+    'discovers sibling Passport workspaces only when opened by %s (global: %s)',
+    async (opener, global) => {
+      const user = userEvent.setup()
+      const discover = vi.fn()
+      const onSwitch = vi.fn()
+      function Workspace() {
+        const [discovered, setDiscovered] = useState(false)
+        return (
+          <WorkspaceDiscoveryContext.Provider
+            value={() => {
+              discover()
+              setDiscovered(true)
+            }}
+          >
+            <OrganisationSwitchContext.Provider
+              value={{
+                memberships: [
+                  { name: 'Current studio', slug: 'current', current: true },
+                  ...(discovered
+                    ? [{ name: 'Sibling studio', slug: 'sibling', current: false }]
+                    : []),
+                ],
+                onSwitch,
+              }}
+            >
+              {global ? (
+                <PaletteProvider>
+                  <ShellShortcuts org="current" />
+                  <UniversalSearch entries={entries} shortcut onChoose={() => null} />
+                </PaletteProvider>
+              ) : (
+                <UniversalSearch entries={entries} shortcut onChoose={() => null} />
+              )}
+            </OrganisationSwitchContext.Provider>
+          </WorkspaceDiscoveryContext.Provider>
+        )
+      }
+      render(<Workspace />)
+      expect(discover).not.toHaveBeenCalled()
+      if (opener === 'keyboard') await user.keyboard('{Control>}k{/Control}')
+      else await user.click(screen.getByRole('button', { name: 'Rechercher' }))
+      await screen.findByRole('combobox')
+      expect(discover).toHaveBeenCalledOnce()
+      await user.type(screen.getByRole('combobox'), 'Sibling studio')
+      expect(await screen.findByRole('option', { name: /Sibling studio/ })).toBeVisible()
+      await user.keyboard('{Enter}')
+      expect(onSwitch).toHaveBeenCalledWith('sibling')
+    }
+  )
+
   it('labels the registered trigger with its visible text and exposes the shortcut separately', async () => {
     const user = userEvent.setup()
     const open = vi.fn()

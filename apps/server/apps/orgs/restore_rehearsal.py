@@ -756,12 +756,14 @@ class RehearsalIsolatedUploadDrainVerifier:
         scope: ErasureScope | AccountErasureScope,
         object_keys: tuple[str, ...],
         max_upload_expiry: datetime,
+        *,
+        deadline: float | None = None,
     ) -> str:
         delegate = BoundedStreamUploadDrainVerifier(
             max_stream_duration=self.max_stream_duration,
             has_in_flight_uploads=self.in_flight_inspector,
         )
-        return delegate.verify_drained(scope, object_keys, max_upload_expiry)
+        return delegate.verify_drained(scope, object_keys, max_upload_expiry, deadline=deadline)
 
 
 class RehearsalManifestObjectDeleter:

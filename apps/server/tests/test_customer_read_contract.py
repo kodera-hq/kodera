@@ -1147,7 +1147,8 @@ N4_PATH = "/organisations/{organisation_id}/bootstrap"
 # Rebound at 0.62.0: conditional document subteam grants; N4 assurance guards unchanged.
 # Rebound at 0.63.0: receiveStripeWebhook api_version enum gains 2025-02-24.acacia; N4 assurance guards unchanged.
 # Rebound at 0.64.0: additive workspace destinations; N4 assurance guards unchanged.
-N4_VERSION = "0.64.0"
+# Rebound at 0.65.0: optional invite preview ownership; N4 assurance guards unchanged.
+N4_VERSION = "0.65.0"
 # Rebound at 0.19.0 (2026-10-21, on top of 0.18.1): the notice-contacts delta and the Plan example's EU hosting.
 # Rebound at 0.22.0: the ten structure operations, their schemas and Problem.reason's first value;
 # then room_state on WorkspaceChannel, the starter's lounge (template version 2) and AppCode messaging;
@@ -1211,7 +1212,7 @@ N4_VERSION = "0.64.0"
 # Rebound at 0.62.0: conditional document subteam grants; N4 assurance guards unchanged.
 # Rebound at 0.63.0: receiveStripeWebhook api_version enum gains 2025-02-24.acacia; N4 assurance guards unchanged.
 # Rebound at 0.64.0: additive workspace destinations; N4 assurance guards unchanged.
-N4_OLD_CONTRACT = "d304af48df2545d2c246be6cdf5195b015d3053127d9ff93347ba257fecb0684"
+N4_OLD_CONTRACT = "f656dd5378a497fd880669207ed7781570002d030e8853de2f685d446a3aedd6"
 # Rebound at 0.20.0 (2026-10-22): CONVENTIONS.md §6 gains the order-in-progress and invoice-issued rows and a changelog line.
 # Rebound at 0.24.0 (2026-10-22): CONVENTIONS.md §6's invoice-issued row narrowed, and a changelog line.
 # Rebound at 0.28.0: CONVENTIONS.md §6 gains the identity-unknown row and a changelog line.

@@ -319,3 +319,18 @@ def test_guest_room_request_cannot_use_unmanaged_foreign_decision():
             return {'allowed': bool(room), 'role': 'unmanaged' if room else 'single_channel_guest'}
     policy._authority = Scoped()
     assert not asyncio.run(policy.request_allowed('@guest:example.org', '/_matrix/client/v3/rooms/!unbridged:example.org/messages', 'GET'))
+
+
+def test_activity_callback_carries_only_the_provisioners_channel_binding():
+    from unittest.mock import AsyncMock
+    policy = SimpleNamespace(sender='@agent:example.org', content={'channel_id': 'synthetic-channel', 'organisation_id': 'synthetic-workspace'})
+    http = SimpleNamespace(get_json=AsyncMock(return_value={'allowed': True, 'role': 'unmanaged', 'revision': 0}))
+    api = SimpleNamespace(http_client=http, get_room_state=AsyncMock(return_value={('io.kodera.room.policy', ''): policy}))
+    authority = Authority(api, 'https://core.example.org', 'synthetic', '@agent:example.org')
+    assert asyncio.run(authority.decide('@person:example.org', '!room:example.org', 'event'))['allowed']
+    assert http.get_json.call_args.kwargs['args']['channel_id'] == 'synthetic-channel'
+    assert http.get_json.call_args.kwargs['args']['organisation_id'] == 'synthetic-workspace'
+    policy.sender = '@foreign:example.org'
+    assert asyncio.run(authority.decide('@person:example.org', '!room:example.org', 'event'))['allowed']
+    assert 'channel_id' not in http.get_json.call_args.kwargs['args']
+    assert 'organisation_id' not in http.get_json.call_args.kwargs['args']

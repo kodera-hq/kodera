@@ -26,12 +26,27 @@ from .models import (
 )
 from .moderation import RefusalError as RefusalError, authorise_workspace
 
-ROOM = re.compile(r"![A-Za-z0-9_.=-]{1,128}:[a-z0-9.-]{1,253}\Z")
+_ROOM_V12_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+_ROOM_DOMAIN_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-")
 USER = re.compile(r"@[!-9;-~]{1,255}:[a-z0-9.-]{1,253}\Z")
 SERVER = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
 HISTORY_NOTICE = (
     "Matrix history already replicated to the partner homeserver cannot be remotely erased."
 )
+
+
+def _valid_matrix_room_id(room: str) -> bool:
+    if not room.startswith("!") or not 2 <= len(room) <= 255:
+        return False
+    body = room[1:]
+    if ":" not in body:
+        return all(ch in _ROOM_V12_CHARS for ch in body)
+    local, _, domain = body.partition(":")
+    if not local or not 1 <= len(domain) <= 253 or ":" in domain:
+        return False
+    if not all(ch in _ROOM_DOMAIN_CHARS for ch in domain):
+        return False
+    return not any(ch.isspace() or ord(ch) <= 0x1F or 0x7F <= ord(ch) <= 0x9F for ch in local)
 
 
 def _enforcement_ready() -> bool:
@@ -49,14 +64,52 @@ def _guest_binding(
     if re.fullmatch(r"[a-z0-9._=/+\-]{1,255}", subject) is None:
         return False
     domains: set[str] = set()
+    org_homeservers = frozenset(organisation_matrix_homeservers(organisation_id=organisation_id))
     if identity.organisation_id == organisation_id:
-        domains.update(organisation_matrix_homeservers(organisation_id=organisation_id))
+        domains.update(org_homeservers)
     agreement = PartnerChannelAgreement.objects.filter(
         Q(organisation_id=organisation_id, channel_id=channel.id)
         | Q(partner_organisation_id=organisation_id, partner_channel_id=channel.id),
         state="active",
         matrix_room_id=room,
     ).first()
+    if channel.matrix_room_id and channel.matrix_room_id != room:
+        return False
+    allowed_channels = (
+        {agreement.channel_id, agreement.partner_channel_id}
+        if agreement is not None
+        else {channel.id}
+    )
+    if Channel.objects.filter(matrix_room_id=room).exclude(pk__in=allowed_channels).exists():
+        return False
+    if (
+        SingleChannelGuestGrant.objects.filter(
+            matrix_room_id=room,
+            revoked_at__isnull=True,
+            expires_at__gt=timezone.now(),
+        )
+        .exclude(single_channel_id__in=allowed_channels)
+        .exists()
+    ):
+        return False
+    other_agreements = PartnerChannelAgreement.objects.filter(matrix_room_id=room)
+    if agreement is not None:
+        other_agreements = other_agreements.exclude(pk=agreement.pk)
+    if other_agreements.exists():
+        return False
+    if channel.matrix_room_id != room and agreement is None:
+        # Pre-0023 dedicated-homeserver channels without a Core matrix_room_id admit only
+        # legacy `!id:org_homeserver` rooms on their dedicated tenant homeserver, and live
+        # `matrix_authority` requires the agent-authored room policy `channel_id` to equal
+        # `str(guest.single_channel_id)`. Shared-realm tenants, domainless Room v12 IDs,
+        # and foreign domains require an explicit `Channel.matrix_room_id` or active agreement.
+        room_domain = room.partition(":")[2]
+        if (
+            not room_domain
+            or room_domain not in org_homeservers
+            or channel.workspace.organisation.shared_realm
+        ):
+            return False
     if agreement is not None:
         if identity.organisation_id == agreement.organisation_id:
             domains.add(agreement.local_homeserver)
@@ -171,8 +224,9 @@ def propose(
         or SERVER.fullmatch(remote) is None
         or local == remote
         or not isinstance(room, str)
-        or ROOM.fullmatch(room) is None
-        or room.partition(":")[2] not in {local, remote}
+        or not _valid_matrix_room_id(room)
+        or (":" in room and room.partition(":")[2] not in {local, remote})
+        or (":" not in room and channel.matrix_room_id != room)
         or body.get("historyDisclosureAccepted") is not True
     ):
         raise RefusalError(422)
@@ -284,7 +338,7 @@ def grant_guest(
         not isinstance(user, str)
         or USER.fullmatch(user) is None
         or not isinstance(room, str)
-        or ROOM.fullmatch(room) is None
+        or not _valid_matrix_room_id(room)
         or expires is None
         or timezone.is_naive(expires)
         or not timezone.now() < expires <= timezone.now() + timedelta(days=30)
@@ -292,12 +346,26 @@ def grant_guest(
         or (body.get("allowCalls") is True and channel.kind != "audio")
     ):
         raise RefusalError(422)
+    # Serialize competing room claims across channels in the tenant, then lock the identity
+    # and reload the active channel under lock before evaluating bindings.
+    from apps.identity.selectors import lock_guest_identity
+    from apps.orgs.selectors import lock_organisation
+
+    lock_organisation(organisation_id=organisation_id)
+    lock_guest_identity(identity_id=identity[1].id)
+    locked_channel = (
+        Channel.objects.select_for_update()
+        .select_related("workspace__organisation")
+        .filter(pk=channel.id, workspace__organisation_id=organisation_id, lifecycle="active")
+        .first()
+    )
+    if locked_channel is None:
+        raise RefusalError(404)
+    channel = locked_channel
+    if body.get("allowCalls") is True and channel.kind != "audio":
+        raise RefusalError(422)
     if not _guest_binding(identity[1], organisation_id, channel, user, room):
         raise RefusalError(422)
-    # Lock the identity through its owning selector so concurrent grants cannot race.
-    from apps.identity.selectors import lock_guest_identity
-
-    lock_guest_identity(identity_id=identity[1].id)
     if SingleChannelGuestGrant.objects.filter(
         Q(guest_identity_id=identity[1].id) | Q(matrix_user_id=user)
     ).exists():
@@ -353,7 +421,12 @@ def is_guest_identity(*, identity_id: UUID) -> bool:
 
 
 def matrix_authority(
-    *, organisation_id: UUID, room_id: str, user_id: str, action: str
+    *,
+    organisation_id: UUID,
+    room_id: str,
+    user_id: str,
+    action: str,
+    channel_id: str = "",
 ) -> dict[str, Any]:
     """Live authority, never inferred from a client's policy or stale Matrix membership."""
     denied = {"allowed": False, "role": "none", "revision": 0}
@@ -416,14 +489,32 @@ def matrix_authority(
                 (agreement.organisation_id, agreement.channel_id),
                 (agreement.partner_organisation_id, agreement.partner_channel_id),
             }
+        unbound_legacy_guest = not guest.single_channel.matrix_room_id and agreement is None
+        channel_matches = (
+            action == "session"
+            or (not unbound_legacy_guest and not channel_id)
+            or (agreement is None and channel_id == str(guest.single_channel_id))
+            or (
+                agreement is not None
+                and channel_id in {str(agreement.channel_id), str(agreement.partner_channel_id)}
+            )
+        )
         allowed = (
             partner_allowed
             and guest_scope
+            and channel_matches
             and _enforcement_ready()
             and (guest.matrix_room_id == room_id or action == "session")
             and guest.revoked_at is None
             and guest.expires_at > timezone.now()
             and identity is not None
+            and _guest_binding(
+                identity[1],
+                guest.organisation_id,
+                guest.single_channel,
+                guest.matrix_user_id,
+                guest.matrix_room_id,
+            )
             and not has_privacy_cutoff(
                 organisation_id=guest.organisation_id, user_id=identity[0].id
             )
@@ -464,6 +555,7 @@ def guest_channel(*, verified: VerifiedAccessToken, organisation_id: UUID) -> di
             room_id=row.matrix_room_id,
             user_id=row.matrix_user_id,
             action="join",
+            channel_id=str(row.single_channel_id),
         )["allowed"]
     ):
         raise RefusalError(404)

@@ -121,6 +121,7 @@ describe('surface and realm routing', () => {
     ['community', destination('sovereign-team'), '/sovereign-team/workspace'],
     ['sovereign-team', destination('small-team', 'community'), '/small-team/workspace'],
     ['community', destination('small-team', 'community'), '/small-team/status'],
+    ['acme-sa', destination('acme-holding'), '/acme-holding/status'],
   ])('routes realm %s to the correct guarded area', (realm, target, expected) => {
     const sequence: string[] = []
     const release = registerOrganisationSwitchCleanup(() => sequence.push('cleanup'))
@@ -133,6 +134,28 @@ describe('surface and realm routing', () => {
     })
     expect(sequence).toEqual([expected])
     release()
+  })
+
+  it('preserves the active console area across trusted dedicated origins', () => {
+    const sequence: string[] = []
+    expect(
+      switchWorkspaceDestination(
+        destination(
+          'acme-holding',
+          'acme-holding',
+          'https://acme-holding.kodera.io/acme-holding/workspace'
+        ),
+        {
+          origin: 'https://app.kodera.io',
+          organisationId: 'active-org',
+          realm: 'acme-sa',
+          pathname: '/acme-sa/status',
+          navigate: vi.fn(),
+          assign: (url) => sequence.push(url),
+        }
+      )
+    ).toBe(true)
+    expect(sequence).toEqual(['https://acme-holding.kodera.io/acme-holding/status'])
   })
 
   it('routes exact legacy relative destinations locally', () => {

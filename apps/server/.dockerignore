@@ -468,3 +468,8 @@ config/settings/deploy_worker.py
 !apps/calendar/api/responses.py
 !apps/calendar/api/urls.py
 !apps/calendar/api/views.py
+
+!apps/orgs/lifecycle_models.py
+!apps/orgs/activity.py
+!apps/orgs/ops_events.py
+!apps/orgs/workspace_deletion.py

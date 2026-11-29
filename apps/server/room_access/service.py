@@ -249,13 +249,32 @@ class Service:
         content = event.get("content")
         return content if isinstance(content, dict) else None
 
+    def _authority_allows(self, user: str, room: str, channel_id: str = "") -> bool:
+        if self.authority is None:
+            return True
+        if channel_id:
+            try:
+                return bool(self.authority.allows(user, room, channel_id=channel_id))
+            except TypeError:
+                pass
+        return bool(self.authority.allows(user, room))
+
+    def _authority_is_guest(self, user: str, room: str, channel_id: str = "") -> bool:
+        if self.authority is None or not hasattr(self.authority, "is_guest"):
+            return False
+        if channel_id:
+            try:
+                return bool(self.authority.is_guest(user, room, channel_id=channel_id))
+            except TypeError:
+                pass
+        return bool(self.authority.is_guest(user, room))
+
     def _audience(self, policy: dict[str, Any], user: str, room: str) -> bool:
         if _audience_allows(policy, user, self.agent):
             return True
-        if (
-            self.authority is None
-            or not hasattr(self.authority, "is_guest")
-            or not self.authority.is_guest(user, room)
+        channel_id = policy.get("channel_id")
+        if not self._authority_is_guest(
+            user, room, channel_id if isinstance(channel_id, str) else ""
         ):
             return False
         members = policy.get("members", [])
@@ -336,9 +355,16 @@ class Service:
             admit(user_id)
         if _is_ai_user(user_id, self.ai_users, agent_user=self.agent):
             raise RefusedError(403)
-        if self.authority is not None and not self.authority.allows(user_id, room_id):
+        try:
+            policy = self._policy(room_id)
+        except UpstreamError:
+            if not self._authority_allows(user_id, room_id):
+                raise RefusedError(403) from None
+            raise
+        raw_cid = policy.get("channel_id") if isinstance(policy, dict) else None
+        policy_channel_id = raw_cid if isinstance(raw_cid, str) else ""
+        if not self._authority_allows(user_id, room_id, policy_channel_id):
             raise RefusedError(403)
-        policy = self._policy(room_id)
         if not _active_audio_policy(policy):
             raise RefusedError(403)
         confidential = _room_is_confidential_or_encrypted(self.matrix, room_id, policy)
@@ -353,6 +379,16 @@ class Service:
         e2ee_required = bool(confidential or sframe_e2ee)
         if e2ee_required and not self._confidential_e2ee_state_ready(room_id, policy):
             raise RefusedError(403)
+        if self.authority is not None and hasattr(self.authority, "touch_activity"):
+            channel_id = policy.get("channel_id")
+            if isinstance(channel_id, str):
+                organisation_id = policy.get("organisation_id")
+                self.authority.touch_activity(
+                    user_id,
+                    room_id,
+                    channel_id,
+                    organisation_id if isinstance(organisation_id, str) else "",
+                )
         name = livekit_room(room_id)
         # Idempotent, and needed each time: LiveKit closes an empty room after its timeout.
         self.livekit.create_room(name, room_id)
@@ -384,18 +420,30 @@ class Service:
             return
         with lock:
             participants = self.livekit.participants(name)
+            try:
+                policy = self._policy(room_id) or {}
+            except UpstreamError:
+                if self.authority is not None:
+                    for participant in participants:
+                        who = str(participant.get("identity", ""))
+                        if not self._authority_allows(user_of(who), room_id):
+                            self.livekit.remove(name, who)
+                            with self._guard:
+                                self.stats.removed += 1
+                raise
+            raw_cid = policy.get("channel_id")
+            policy_channel_id = raw_cid if isinstance(raw_cid, str) else ""
             if self.authority is not None:
                 retained = []
                 for participant in participants:
                     who = str(participant.get("identity", ""))
-                    if self.authority.allows(user_of(who), room_id):
+                    if self._authority_allows(user_of(who), room_id, policy_channel_id):
                         retained.append(participant)
                     else:
                         self.livekit.remove(name, who)
                         with self._guard:
                             self.stats.removed += 1
                 participants = retained
-            policy = self._policy(room_id) or {}
             confidential = (
                 _room_is_confidential_or_encrypted(self.matrix, room_id, policy)
                 if participants
@@ -419,7 +467,7 @@ class Service:
                 user = user_of(who)
                 if (
                     not active_audio
-                    or (self.authority is not None and not self.authority.allows(user, room_id))
+                    or not self._authority_allows(user, room_id, policy_channel_id)
                     or (_is_ai_user(user, self.ai_users, agent_user=self.agent) and not ai_allowed)
                     or user not in joined
                     or not self._audience(policy, user, room_id)

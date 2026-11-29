@@ -169,11 +169,20 @@ def test_guest_is_confined_across_rooms_homeservers_and_actions(governed):
             user_id="@guest:local.example.org",
             action=action,
         )["allowed"]
+    for bad_channel in ["", str(channels[1].id)]:
+        assert not bridges.matrix_authority(
+            organisation_id=world[0].id,
+            room_id="!guest:local.example.org",
+            user_id="@guest:local.example.org",
+            action="event",
+            channel_id=bad_channel,
+        )["allowed"]
     assert bridges.matrix_authority(
         organisation_id=world[0].id,
         room_id="!guest:local.example.org",
         user_id="@guest:local.example.org",
         action="event",
+        channel_id=str(channels[0].id),
     )["allowed"]
     bridges.revoke_guest(
         verified=world[3][0],
@@ -396,7 +405,11 @@ def test_audio_guest_tokens_and_existing_calls_stop_at_expiry(governed, monkeypa
     class Live:
         def allows(self, user, room):
             return bridges.matrix_authority(
-                organisation_id=world[0].id, user_id=user, room_id=room, action="call"
+                organisation_id=world[0].id,
+                user_id=user,
+                room_id=room,
+                action="call",
+                channel_id=str(audio.id),
             )["allowed"]
 
         def is_guest(self, user, room):

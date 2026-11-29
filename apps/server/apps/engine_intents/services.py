@@ -673,16 +673,46 @@ def _as_command(command: EngineCommand) -> dict[str, Any]:
     if command.channel_set_id is not None:
         kind = CHANNEL_KIND
         channel_set = _channel_set(command)
-        scoped_shared = channel_set.organisation_id != command.credential.organisation_id
+        organisation = channel_set.organisation
+        scoped_shared = organisation.shared_realm and not organisation.is_default_community
+        channels = channel_set.channels
+        if scoped_shared:
+            from apps.workspaces.channel_sets import (
+                durable_channel_room_bindings,
+                legacy_deleted_channel_ids,
+            )
+
+            # Read Core's current durable bindings even for sets emitted before scoping
+            # was fixed. Agent-local cache alone cannot authorize legacy policy repair.
+            rooms = durable_channel_room_bindings(
+                organisation_id=channel_set.organisation_id,
+                channel_ids=[UUID(channel["channel_id"]) for channel in channels],
+            )
+            channels = [
+                {**channel, **({"matrix_room_id": room} if room else {})}
+                for channel in channels
+                for room in [rooms.get(UUID(channel["channel_id"]))]
+            ]
         payload = {
             "revision": channel_set.revision,
             "all_members": channel_set.all_members,
-            "channels": channel_set.channels,
+            "channels": channels,
             **channel_set.moderation,
             **(
                 {
                     "organisation_id": str(channel_set.organisation_id),
                     "shared_realm": True,
+                    **(
+                        {
+                            "dedicated_agent": True,
+                            "legacy_deleted_channel_ids": legacy_deleted_channel_ids(
+                                organisation_id=channel_set.organisation_id,
+                                exclude_ids=[UUID(channel["channel_id"]) for channel in channels],
+                            ),
+                        }
+                        if command.credential.organisation_id == channel_set.organisation_id
+                        else {}
+                    ),
                 }
                 if scoped_shared
                 else {}
@@ -918,6 +948,24 @@ def _backoff(attempt: int) -> timedelta:
     return timedelta(seconds=min(60 * 2 ** (attempt - 1), 3600))
 
 
+_ROOM_V12_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+_ROOM_DOMAIN_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-")
+
+
+def _valid_matrix_room_id(room: str) -> bool:
+    if not room.startswith("!") or not 2 <= len(room) <= 255:
+        return False
+    body = room[1:]
+    if ":" not in body:
+        return all(ch in _ROOM_V12_CHARS for ch in body)
+    local, _, domain = body.partition(":")
+    if not local or not 1 <= len(domain) <= 253 or ":" in domain:
+        return False
+    if not all(ch in _ROOM_DOMAIN_CHARS for ch in domain):
+        return False
+    return not any(ch.isspace() or ord(ch) <= 0x1F or 0x7F <= ord(ch) <= 0x9F for ch in local)
+
+
 def _valid_artefacts(artefacts: Any, kind: _Kind) -> bool:
     if artefacts is None:
         return True
@@ -925,10 +973,24 @@ def _valid_artefacts(artefacts: Any, kind: _Kind) -> bool:
     if not isinstance(artefacts, dict):
         return False
     for key, value in artefacts.items():
-        if kind is CHANNELS and key == "failed_channel_ids":
+        if kind is CHANNELS and key in {"channel_rooms", "deleted_channel_rooms"}:
+            if (
+                not isinstance(value, dict)
+                or len(value) > (50 if key == "deleted_channel_rooms" else 500)
+                or not all(
+                    isinstance(channel, str)
+                    and _UUID.fullmatch(channel)
+                    and isinstance(room, str)
+                    and _valid_matrix_room_id(room)
+                    for channel, room in value.items()
+                )
+            ):
+                return False
+            continue
+        if kind is CHANNELS and key in {"failed_channel_ids", "checked_deleted_channel_ids"}:
             if (
                 not isinstance(value, list)
-                or len(value) > 500
+                or len(value) > (50 if key == "checked_deleted_channel_ids" else 500)
                 or len(set(map(str, value))) != len(value)
                 or not all(isinstance(v, str) and _UUID.fullmatch(v) for v in value)
             ):
@@ -964,17 +1026,63 @@ def report(
                 v.lower() if isinstance(v, str) else v for v in artefacts["failed_channel_ids"]
             ],
         }
+    if artefacts and isinstance(artefacts.get("checked_deleted_channel_ids"), list):
+        artefacts = {
+            **artefacts,
+            "checked_deleted_channel_ids": [
+                v.lower() if isinstance(v, str) else v
+                for v in artefacts["checked_deleted_channel_ids"]
+            ],
+        }
+    for binding_key in ("channel_rooms", "deleted_channel_rooms"):
+        if not artefacts or not isinstance(artefacts.get(binding_key), dict):
+            continue
+        rooms = artefacts[binding_key]
+        if not all(isinstance(key, str) for key in rooms):
+            raise InvalidResultError("artefacts")
+        normalized = {key.lower(): value for key, value in rooms.items()}
+        if len(normalized) != len(rooms):
+            raise InvalidResultError("artefacts")
+        artefacts = {**artefacts, binding_key: normalized}
     now = timezone.now()
     with transaction.atomic():
         command = _own(credential, command_id)
         kind = _kind_of(command)
         if not _valid_artefacts(artefacts, kind):
             raise InvalidResultError("artefacts")
+        stale_channel_result = (
+            kind is CHANNELS
+            and artefacts is not None
+            and artefacts.get("revision_applied", _channel_set(command).revision)
+            > _channel_set(command).revision
+        )
+        if stale_channel_result and artefacts is not None:
+            # Close a delayed command without projecting a different revision onto its channels.
+            artefacts = {"revision_applied": artefacts["revision_applied"]}
         if kind is CHANNELS and artefacts and "failed_channel_ids" in artefacts:
             listed = {c["channel_id"] for c in _channel_set(command).channels}
             # Only with a failure, and only channels of this set: an unknown id would otherwise
             # leave every channel reported ready and every notice posted.
             if status != "failed" or not set(artefacts["failed_channel_ids"]) <= listed:
+                raise InvalidResultError("artefacts")
+        if kind is CHANNELS and artefacts and "channel_rooms" in artefacts:
+            listed = {c["channel_id"] for c in _channel_set(command).channels}
+            reported = set(artefacts["channel_rooms"])
+            if not reported <= listed or reported & set(artefacts.get("failed_channel_ids", [])):
+                raise InvalidResultError("artefacts")
+        if (
+            kind is CHANNELS
+            and artefacts
+            and ("deleted_channel_rooms" in artefacts or "checked_deleted_channel_ids" in artefacts)
+        ):
+            target = _channel_set(command).organisation
+            if (
+                credential.organisation_id != target.id
+                or not target.shared_realm
+                or target.is_default_community
+                or set(artefacts.get("checked_deleted_channel_ids", []))
+                & set(artefacts.get("deleted_channel_rooms", {}))
+            ):
                 raise InvalidResultError("artefacts")
         if command.state == "pending":
             raise CommandConflictError("never dispatched")
@@ -1003,7 +1111,14 @@ def report(
         if status == "failed":
             metadata["error_code"] = error_code
         if status == "succeeded" or kind is CHANNELS:
-            metadata.update(artefacts or {})
+            metadata.update(
+                {
+                    key: value
+                    for key, value in (artefacts or {}).items()
+                    if key
+                    not in {"channel_rooms", "deleted_channel_rooms", "checked_deleted_channel_ids"}
+                }
+            )
         target_org_id = the_set.organisation_id
         if kind is CHANNELS:
             record_engine_channel_set_event(
@@ -1018,13 +1133,32 @@ def report(
                 succeeded=status == "succeeded",
                 failed_ids=(artefacts or {}).get("failed_channel_ids"),
             )
-            channel_hooks.channel_set_reported(
-                organisation_id=target_org_id,
-                revision=the_set.revision,
-                ready=ready,
-                failed=failed,
-                notices_posted=posted,
-            )
+            if not stale_channel_result:
+                try:
+                    channel_hooks.channel_set_reported(
+                        organisation_id=target_org_id,
+                        revision=the_set.revision,
+                        ready=ready,
+                        failed=failed,
+                        notices_posted=posted,
+                        channel_rooms=(artefacts or {}).get("channel_rooms"),
+                        **(
+                            {"deleted_channel_rooms": artefacts["deleted_channel_rooms"]}
+                            if artefacts and "deleted_channel_rooms" in artefacts
+                            else {}
+                        ),
+                        **(
+                            {
+                                "checked_deleted_channel_ids": artefacts[
+                                    "checked_deleted_channel_ids"
+                                ]
+                            }
+                            if artefacts and "checked_deleted_channel_ids" in artefacts
+                            else {}
+                        ),
+                    )
+                except ValueError as exc:
+                    raise InvalidResultError("artefacts") from exc
         else:
             record_engine_member_set_event(
                 action=f"engine_member_set.{outcome}",
@@ -1147,7 +1281,13 @@ def anomalies(*, within: timedelta = REFRESH_AFTER) -> list[Anomaly]:
 
 
 def channel_authority(
-    *, token: str, room_id: str, user_id: str, action: str
+    *,
+    token: str,
+    room_id: str,
+    user_id: str,
+    action: str,
+    channel_id: str = "",
+    organisation_id: str = "",
 ) -> dict[str, Any] | None:
     """Credential-bound live admission; no positive answer is cached by consumers."""
     from apps.workspaces.bridges import matrix_authority
@@ -1155,9 +1295,20 @@ def channel_authority(
     credential = authenticate(token, touch=False)
     if credential is None:
         return None
-    return matrix_authority(
+    result = matrix_authority(
         organisation_id=credential.organisation_id,
         room_id=room_id,
         user_id=user_id,
         action=action,
+        channel_id=channel_id,
     )
+    if result.get("allowed") and action in {"join", "event", "call", "session"}:
+        from apps.orgs.activity import touch_matrix_workspace_activity
+
+        touch_matrix_workspace_activity(
+            credential.organisation_id,
+            channel_id=channel_id,
+            room_id=room_id,
+            organisation_id=organisation_id,
+        )
+    return result

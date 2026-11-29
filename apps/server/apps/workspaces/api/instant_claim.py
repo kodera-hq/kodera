@@ -48,9 +48,17 @@ def _claim(request: HttpRequest, organisation_id: UUID, request_id: str) -> Stor
     except (InstantClaimInputError, ClaimConflictError) as failure:
         code = "malformed-request" if isinstance(failure, InstantClaimInputError) else "conflict"
         status, body = responses.document(code, request_id, {})
-        return StoredResponse(status=status, body=body, content_type=responses.PROBLEM_TYPE)
+        return StoredResponse(
+            status=status,
+            body=body,
+            content_type=responses.PROBLEM_TYPE,
+            location=f"/api/v1/organisations/{organisation_id}/workspace",
+        )
     return StoredResponse(
-        status=201, body=json.dumps(result).encode(), content_type="application/json"
+        status=201,
+        body=json.dumps(result).encode(),
+        content_type="application/json",
+        location=f"/api/v1/organisations/{organisation_id}/workspace",
     )
 
 

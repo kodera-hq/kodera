@@ -18,6 +18,9 @@ def channel_set_reported(
     ready: dict[str, str],
     failed: list[str],
     notices_posted: list[str],
+    channel_rooms: dict[str, str] | None = None,
+    deleted_channel_rooms: dict[str, str] | None = None,
+    checked_deleted_channel_ids: list[str] | None = None,
 ) -> None:
     """Called with the set's own `revision`, for a first, a retried or a late result. A late result
     of an older set can arrive after a newer one's (the agent reports the older set it ignored),
@@ -34,4 +37,7 @@ def channel_set_reported(
         ready=ready,
         failed=failed,
         notices_posted=notices_posted,
+        channel_rooms=channel_rooms,
+        deleted_channel_rooms=deleted_channel_rooms,
+        checked_deleted_channel_ids=checked_deleted_channel_ids,
     )

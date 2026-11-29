@@ -1,5 +1,6 @@
 import * as Menu from '@radix-ui/react-dropdown-menu'
-import type { ReactNode } from 'react'
+import { useContext, type ReactNode } from 'react'
+import { WorkspaceDiscoveryContext } from '../../app/workspaceDiscovery'
 import { useTranslation } from 'react-i18next'
 import { communityWorkspaceCreationHref, onCommunityHost } from '../../app/communityHost'
 import { useOrganisationSwitch } from '../../app/organisationSwitch'
@@ -28,10 +29,15 @@ export function WorkspaceMenu({
   const { t, i18n } = useTranslation()
   const copy = workspaceMenuCopy(i18n.resolvedLanguage)
   const organisationSwitch = useOrganisationSwitch()
+  const requestDiscovery = useContext(WorkspaceDiscoveryContext)
   const createHref = slug === 'community' ? communityWorkspaceCreationHref() : undefined
   const memberships = organisationSwitch?.memberships ?? [{ name, slug, current: true }]
   return (
-    <Menu.Root>
+    <Menu.Root
+      onOpenChange={(open) => {
+        if (open) requestDiscovery?.()
+      }}
+    >
       <Menu.Trigger asChild>{trigger}</Menu.Trigger>
       <Menu.Portal>
         <Menu.Content

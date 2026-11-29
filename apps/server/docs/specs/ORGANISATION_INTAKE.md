@@ -247,6 +247,21 @@ while `id` is never granted), `INSERT` and `DELETE` on `identity_discoveryquotae
 under both a disposable writer role and `configure_api_role` (`kodera_api` via `config.deploy_wsgi`)
 and shows gate deletion/insertion, event rewrites and readiness recorder reads or writes refused.
 
+The lifecycle guard additionally grants `SELECT, INSERT` on
+`orgs_workspacedeletionrequest` (admission columns only), `orgs_workspaceactivity`
+(activity timestamps only), and `orgs_opswebhookdelivery` (aggregate event admission only).
+The API cannot write warning state, deletion status or erasure bindings. Admission
+carries an HMAC over its immutable requester and request binding, signed with the
+application secret outside the database credential. The operator verifies it before
+cutoff; forged queue rows cannot authorize deletion. Owner requests
+remain queued for 24 hours before the operator reauthorizes and executes cutoff.
+Activity updates use database time and become no-ops once the workspace is fenced.
+The admission trigger performs the owner cutoff with table-owner authority. The API
+receives no additional executable security-definer function and keeps only `SELECT` on the export,
+workspace erasure and account erasure journals. Warning-cycle and operational delivery
+updates belong exclusively to the operator. Activity touches occur on authenticated
+writes; `getWorkspace` remains read-only.
+
 ## 5. Acceptance
 
 `tests/test_organisation_intake.py`, against the test database through the real resolver, the
@@ -307,3 +322,10 @@ here. A failure inside the view is logged by its exception class and request id 
   profile arms them; the first-slice harness uses them for `FS-BOOT-02`, `FS-OP-01` and `FS-CON-06`.
 
 - Contract 0.29.0 reserves the synthetic realm prefix at intake and persistence; synthetic realms remain outside Core. Syntax and output/discovery shapes stay unchanged.
+
+Shared-realm freemium identities remain bound to immutable organisation UUIDs and
+Core memberships. Shared-realm self-serve creation does not enqueue slug-named
+Keycloak clients or groups: its realm is the existing community realm. Reusing a
+released slug creates a new UUID with new memberships; held IdP evidence for the
+old UUID grants no access to the replacement. The `ret-` namespace is reserved for
+erased records and is rejected by both intake services and database guards.

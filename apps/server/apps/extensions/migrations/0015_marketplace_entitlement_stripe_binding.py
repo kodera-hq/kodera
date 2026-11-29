@@ -10,6 +10,10 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.RunSQL(
+            "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s';",
+            reverse_sql=migrations.RunSQL.noop,
+        ),
         migrations.AddField(
             model_name="marketplaceentitlement",
             name="stripe_account_id",
@@ -27,5 +31,9 @@ class Migration(migrations.Migration):
                 | Q(stripe_account_id__regex=r"^acct_[A-Za-z0-9_]+$"),
                 name="extension_marketplace_stripe_acct_valid",
             ),
+        ),
+        migrations.RunSQL(
+            migrations.RunSQL.noop,
+            reverse_sql="SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s';",
         ),
     ]

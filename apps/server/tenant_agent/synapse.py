@@ -65,7 +65,13 @@ class Synapse:
     # -- transport ---------------------------------------------------------------------------
 
     def _call(
-        self, method: str, path: str, body: Any = None, *, ok: tuple[int, ...] = (200,)
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        ok: tuple[int, ...] = (200,),
+        timeout: float | None = None,
     ) -> tuple[int, Any]:
         request = urllib.request.Request(  # noqa: S310 - the VM's own homeserver, from config
             self._url + path,
@@ -74,7 +80,9 @@ class Synapse:
             method=method,
         )
         try:
-            with self._opener.open(request, timeout=self._timeout) as response:
+            with self._opener.open(
+                request, timeout=self._timeout if timeout is None else min(self._timeout, timeout)
+            ) as response:
                 raw = response.read()
                 status = response.status
         except urllib.error.HTTPError as exc:  # an answer, redirects included: before URLError
@@ -88,6 +96,29 @@ class Synapse:
             return status, json.loads(raw) if raw else {}
         except ValueError as exc:
             raise EngineError(f"synapse {method} {path.split('?')[0]}: unreadable answer") from exc
+
+    def erasure_request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        ok: tuple[int, ...] = (200,),
+        timeout: float = 2.0,
+    ) -> tuple[int, Any]:
+        """Bound one operator erasure observation without changing shared client state."""
+        if timeout <= 0:
+            raise ValueError("erasure deadline exhausted")
+        return self._call(method, path, body, ok=ok, timeout=timeout)
+
+    def resolve_for_erasure(self, channel_id: str, *, timeout: float) -> str | None:
+        status, answer = self.erasure_request(
+            "GET",
+            f"/_matrix/client/v3/directory/room/{self._q(self.alias(channel_id))}",
+            ok=(200, 404),
+            timeout=timeout,
+        )
+        return answer.get("room_id") if status == 200 else None
 
     @staticmethod
     def _q(value: str) -> str:

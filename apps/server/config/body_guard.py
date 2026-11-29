@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import socket
 import threading
 import time
@@ -19,6 +20,11 @@ from gunicorn.http.errors import ParseException
 
 BODY_READ_SECONDS = 10.0
 BODY_MAX_BYTES = 1048576
+RESULT_BODY_MAX_BYTES = 2 * 1024 * 1024
+RESULT_PATH = re.compile(
+    r"/agent/v1/commands/[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+    r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}/result\Z"
+)
 BODY_READ_SLOTS = 2  # config/gunicorn.py: four request threads per worker
 
 
@@ -48,6 +54,13 @@ class BodyGuard:
         return [body]
 
     def __call__(self, environ: Any, start_response: Any) -> Any:
+        limit = (
+            RESULT_BODY_MAX_BYTES
+            if environ.get("REQUEST_METHOD") == "POST"
+            and RESULT_PATH.fullmatch(environ.get("PATH_INFO", ""))
+            else BODY_MAX_BYTES
+        )
+        overflow_detail = f"Request body exceeds {limit // (1024 * 1024)} MiB."
         raw_length = environ.get("CONTENT_LENGTH", "")
         length = None
         if raw_length:
@@ -78,12 +91,12 @@ class BodyGuard:
                 return self._refuse(
                     environ, start_response, "400 Bad Request", "Invalid request body length."
                 )
-            if length is not None and length > BODY_MAX_BYTES:
+            if length is not None and length > limit:
                 return self._refuse(
-                    environ, start_response, "413 Payload Too Large", "Request body exceeds 1 MiB."
+                    environ, start_response, "413 Payload Too Large", overflow_detail
                 )
             try:
-                body = self._read(environ, None if transfer else length)
+                body = self._read(environ, None if transfer else length, limit)
             except TimeoutError:
                 return self._refuse(
                     environ,
@@ -93,7 +106,7 @@ class BodyGuard:
                 )
             except OverflowError:
                 return self._refuse(
-                    environ, start_response, "413 Payload Too Large", "Request body exceeds 1 MiB."
+                    environ, start_response, "413 Payload Too Large", overflow_detail
                 )
             except (OSError, ValueError, ParseException):
                 return self._refuse(
@@ -110,7 +123,7 @@ class BodyGuard:
         return self.application(environ, start_response)
 
     @staticmethod
-    def _read(environ: Any, length: int | None) -> bytes:
+    def _read(environ: Any, length: int | None, limit: int = BODY_MAX_BYTES) -> bytes:
         sock = environ.get("gunicorn.socket")
         previous_timeout = sock.gettimeout() if sock is not None else None
         expired = threading.Event()
@@ -135,7 +148,7 @@ class BodyGuard:
                     raise TimeoutError()
                 if sock is not None:
                     sock.settimeout(remaining)
-                size = min(65536, BODY_MAX_BYTES + 1 - len(body))
+                size = min(65536, limit + 1 - len(body))
                 if length is not None:
                     size = min(size, length - len(body))
                 try:
@@ -151,7 +164,7 @@ class BodyGuard:
                         raise ValueError("truncated body")
                     break
                 body.extend(chunk)
-                if len(body) > BODY_MAX_BYTES:
+                if len(body) > limit:
                     raise OverflowError()
             return bytes(body)
         finally:

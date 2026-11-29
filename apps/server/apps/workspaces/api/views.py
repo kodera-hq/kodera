@@ -84,6 +84,9 @@ def workspace(request: HttpRequest, organisation_id: UUID) -> HttpResponse:
         content, etag = serialize_workspace(
             read_workspace(verified=verified, organisation_id=organisation_id)
         )
+        from apps.workspaces.services import record_workspace_activity
+
+        record_workspace_activity(organisation_id)
         # Weak comparison (RFC 9110 §13.1.2): a `W/` prefix on a candidate does not stop a match.
         candidates = parse_etags(request.headers.get("If-None-Match", ""))
         matched = "*" in candidates or any(

@@ -5,13 +5,13 @@ Every query is scoped to one organisation, or answers which organisation owns a 
 The caller's access is checked by apps/billing/access.py before any of these runs.
 """
 
-from typing import Any
+from typing import Any, cast
 from urllib.parse import urlsplit
 from uuid import UUID
 
 from django.conf import settings
 from django.db import connection
-from django.db.models import QuerySet
+from django.db.models import Model, OuterRef, QuerySet, Subquery
 
 from apps.orgs.selectors import organisation_is_default_community, organisation_plan_tier_state
 
@@ -128,20 +128,8 @@ def organisation_tenant_profiles(
     """
     if not organisation_ids:
         return {}
-    with connection.cursor() as cursor:
-        cursor.execute(
-            """
-            SELECT count(*) = 5 AND COALESCE(bool_and(
-                has_column_privilege(current_user, attrelid, attnum, 'SELECT')
-            ), false)
-            FROM pg_attribute
-            WHERE attrelid = to_regclass('tenancy_tenant')
-              AND attname IN ('organisation_id', 'profile_ref', 'status', 'created_at', 'id')
-              AND NOT attisdropped
-            """
-        )
-        if not cursor.fetchone()[0]:
-            return None
+    if not can_read_tenant_profiles():
+        return None
     rows = (
         Tenant.objects.filter(organisation_id__in=organisation_ids)
         .exclude(status="deleted")
@@ -167,3 +155,37 @@ def organisation_matrix_homeservers(*, organisation_id: UUID) -> frozenset[str]:
         if (url := default_urls(row).get("messaging"))
         if (host := urlsplit(url).hostname)
     )
+
+
+def can_read_tenant_profiles() -> bool:
+    """Check the exact profile projection grants without querying an ungranted tenant table."""
+    with connection.cursor() as cursor:
+        cursor.execute(
+            """
+            SELECT count(*) = 5 AND COALESCE(bool_and(
+                has_column_privilege(current_user, attrelid, attnum, 'SELECT')
+            ), false)
+            FROM pg_attribute
+            WHERE attrelid = to_regclass('tenancy_tenant')
+              AND attname IN ('organisation_id', 'profile_ref', 'status', 'created_at', 'id')
+              AND NOT attisdropped
+            """
+        )
+        if not cursor.fetchone()[0]:
+            return False
+    return True
+
+
+def with_organisation_tenant_profiles[ProfileRow: Model](
+    rows: QuerySet[ProfileRow],
+) -> tuple[QuerySet[ProfileRow], bool]:
+    """Project the newest live tenant into a membership read, respecting column-only grants."""
+    if not can_read_tenant_profiles():
+        return rows, False
+    profile = (
+        Tenant.objects.filter(organisation_id=OuterRef("organisation_id"))
+        .exclude(status="deleted")
+        .order_by("-created_at", "-id")
+        .values("profile_ref")[:1]
+    )
+    return cast(QuerySet[ProfileRow], rows.annotate(_tenant_profile=Subquery(profile))), True

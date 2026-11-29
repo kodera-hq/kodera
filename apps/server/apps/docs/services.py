@@ -23,6 +23,7 @@ from apps.e2ee.services import (
     is_ai_or_service_actor,
     resolve_confidential_collab_epoch,
 )
+from apps.orgs.activity import touch_workspace_activity
 from apps.orgs.actor_selectors import TenantCaller
 from apps.workspaces.channel_sets import lock_workspace
 from apps.workspaces.moderation import RefusalError as WorkspaceRefusal, authorise_workspace
@@ -63,7 +64,9 @@ def write_context(
     read_context(verified, organisation_id)
     if lock_workspace(organisation_id) is None:
         raise RefusalError(404)
-    return read_context(verified, organisation_id)
+    context = read_context(verified, organisation_id)
+    touch_workspace_activity(organisation_id)
+    return context
 
 
 def role(principal: TenantCaller, verified: VerifiedAccessToken, document_id: UUID) -> str | None:
@@ -556,6 +559,7 @@ def collab_session(
         confidential=confidential,
         epoch=epoch,
     )
+    touch_workspace_activity(organisation_id)
     audit(principal, row, "collab_created", request_id)
     return {
         "wsUrl": endpoint,

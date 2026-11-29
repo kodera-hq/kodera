@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Kodera Agent API
-  version: 0.11.0
+  version: 0.13.0
   summary: The contract every tenant VM implements, spoken by the agent and served by kodera-server.
   description: |
     Contract 2 of the architecture strategy (Appendix A). The agent runs on every tenant VM and is
@@ -253,6 +253,12 @@ paths:
       operationId: reportCommandResult
       summary: Report progress or the terminal result of a command
       description: |
+        The request body is bounded to 2,097,152 bytes (2 MiB), including JSON escaping for
+        reports of 500 channel room bindings and up to 50 recovered deleted-channel bindings.
+
+        A channel result whose `revision_applied` is newer than the command revision closes the
+        command without projecting room bindings, readiness or notices from another revision.
+
         `status: running` may be sent any number of times, with `progress_pct` and `phase`, so a
         20-minute upgrade shows movement in the console. `succeeded` and `failed` are terminal and
         may be sent once; a second terminal result with the same status is accepted and discarded,
@@ -374,6 +380,20 @@ paths:
         schema:
           type: string
           maxLength: 512
+      - name: channel_id
+        in: query
+        required: false
+        description: Channel binding from the provisioning agent's room policy.
+        schema:
+          type: string
+          format: uuid
+      - name: organisation_id
+        in: query
+        required: false
+        description: Workspace binding from the same trusted room policy; required for hosted activity without a durable Core room mapping.
+        schema:
+          type: string
+          format: uuid
       responses:
         '200':
           description: Current credential-bound authority.
@@ -905,10 +925,19 @@ components:
         organisation_id:
           type: string
           format: uuid
-          description: '`engine_set_channel_members`: on a shared-realm host credential, the scoped organisation whose channel rooms, revision watermark and moderation projection this set governs, isolated from the host''s own workspace and sibling organisations. Omitted when the command targets the credential''s own organisation.'
+          description: '`engine_set_channel_members`: on a shared-realm host credential, the scoped organisation whose channel rooms, revision watermark and moderation projection this set governs, isolated from the host''s own workspace and sibling organisations. Present for every shared-realm workspace except the canonical Community, including workspaces using their own credential.'
         shared_realm:
           type: boolean
           description: '`engine_set_channel_members`: true when the channel set belongs to a shared-realm SMB organisation hosted on the canonical community instance, requiring invitation-only room access (`join_rule: invite`) rather than native public joins. Omitted on dedicated-instance and host-native commands.'
+        dedicated_agent:
+          type: boolean
+          description: '`engine_set_channel_members`: true only for a scoped shared-realm organisation using its own agent credential. Permits migration of legacy unscoped local state and repair of unscoped rooms with matching channel policy and agent creator. Never set for the multi-tenant Community credential.'
+        legacy_deleted_channel_ids:
+          type: array
+          maxItems: 50
+          uniqueItems: true
+          items: { type: string, format: uuid }
+          description: 'Dedicated-agent commands only: deleted channels without durable room bindings, including rooms archived before scoped state existed. Recover only after verifying the alias, provisioning creator and channel policy; never adopt another organisation policy.'
       examples:
         - { to_version: '1.5', safety_snapshot: true }
         - { mode: 'on' }
@@ -934,6 +963,11 @@ components:
       additionalProperties: false
       properties:
         channel_id: { type: string, format: uuid }
+        matrix_room_id:
+          type: string
+          maxLength: 255
+          pattern: '^!(?:[A-Za-z0-9_-]{1,254}|[^\s:\x00-\x1f\x7f-\x9f]+:[a-z0-9.-]{1,253})$(?![\s\S])'
+          description: Exact current Core-held room binding, when known (Matrix v12 domainless hash or legacy domain-qualified ID). Missing organisation policy on a scoped legacy room may be repaired only when this binding, channel policy and provisioning creator all match. Omitted for unknown bindings; agent-local state is insufficient.
         kind: { type: string, enum: [text, audio] }
         name: { type: string, minLength: 1, maxLength: 100 }
         topic: { type: string, maxLength: 1024 }
@@ -984,7 +1018,11 @@ components:
             required: [user_id, room_id]
             properties:
               user_id: { type: string, maxLength: 512, pattern: '^@[^\s:]+:[a-z0-9.-]+$' }
-              room_id: { type: string, maxLength: 512, pattern: '^![^\s:]+:[a-z0-9.-]+$' }
+              room_id: { type: string, maxLength: 255, pattern: '^!(?:[A-Za-z0-9_-]{1,254}|[^\s:\x00-\x1f\x7f-\x9f]+:[a-z0-9.-]{1,253})$(?![\s\S])' }
+              call_expires_at:
+                type: integer
+                minimum: 1
+                description: Unix epoch seconds until which LiveKit call participation is permitted; omitted when `allowCalls` is false.
         confidential:
           type: string
           enum: [io.kodera.mls.v1, m.megolm.v1.aes-sha2]
@@ -1204,6 +1242,30 @@ components:
             participants_removed: { type: integer, minimum: 0, description: '`engine_set_member_subjects`: participants removed from live calls.' }
             users_erased: { type: integer, minimum: 0, description: '`engine_set_member_subjects`: messaging accounts erased by this application.' }
             channels_applied: { type: integer, minimum: 0, description: '`engine_set_channel_members`: channels whose room now matches the set.' }
+            channel_rooms:
+              type: object
+              maxProperties: 500
+              propertyNames: { type: string, format: uuid }
+              additionalProperties:
+                type: string
+                maxLength: 255
+                pattern: '^!(?:[A-Za-z0-9_-]{1,254}|[^\s:\x00-\x1f\x7f-\x9f]+:[a-z0-9.-]{1,253})$(?![\s\S])'
+              description: '`engine_set_channel_members`: optional verified channel UUID to Matrix room ID bindings for converged channels of this set, on succeeded or partial failed results. Keys are normalized to lowercase and must exclude failed_channel_ids. Core persists bindings under the result revision guard and never overwrites a different nonblank binding. Room IDs are excluded from audit metadata.'
+            deleted_channel_rooms:
+              type: object
+              maxProperties: 50
+              propertyNames: { type: string, format: uuid }
+              additionalProperties:
+                type: string
+                maxLength: 255
+                pattern: '^!(?:[A-Za-z0-9_-]{1,254}|[^\s:\x00-\x1f\x7f-\x9f]+:[a-z0-9.-]{1,253})$(?![\s\S])'
+              description: 'Ownership-verified recovery bindings for deleted channels on the credential organisation only. Core persists these without marking deleted channels ready. Omitted on stale acknowledgements.'
+            checked_deleted_channel_ids:
+              type: array
+              maxItems: 50
+              uniqueItems: true
+              items: { type: string, format: uuid }
+              description: 'Deleted channels checked by their dedicated agent whose alias was absent or whose room ownership could not be verified. Core records the check time under the workspace lock and rotates unbound channels behind unchecked and less recently checked rows. Ownership holds do not fail live-channel convergence or establish room absence for erasure. Omitted on stale acknowledgements.'
             failed_channel_ids:
               type: array
               maxItems: 500

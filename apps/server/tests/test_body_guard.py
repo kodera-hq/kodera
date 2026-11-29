@@ -1,6 +1,7 @@
 """Body admission happens before Django and preserves bodyless serving capacity."""
 
 import io
+import json
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -173,3 +174,55 @@ def test_generic_wsgi_refusal_has_no_hop_by_hop_header():
     )
     assert b"Invalid" in b"".join(result)
     assert ("Connection", "close") not in response.call_args.args[1]
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_deployed_result_endpoint_admits_escaped_unicode_report(monkeypatch, chunked):
+    import importlib.util
+    from pathlib import Path
+
+    from tenant_agent.core_api import CoreApi
+    from tenant_agent.handlers import Outcome
+
+    # Execute the real deployment entry point with startup dependencies isolated.
+    downstream = Mock(return_value=[b"ok"])
+    monkeypatch.setattr("config.deploy_environment.deployment", lambda env: None)
+    monkeypatch.setattr("core.db.api_database_boundary.install", lambda: None)
+    monkeypatch.setattr("django.core.wsgi.get_wsgi_application", lambda: downstream)
+    monkeypatch.setenv("DJANGO_SETTINGS_MODULE", "config.settings.test")
+    spec = importlib.util.spec_from_file_location(
+        "result_deploy_wsgi", Path(__file__).parents[1] / "config/deploy_wsgi.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    room = "!" + "\U0001f680" * 241 + ":example.test"
+    rooms = {f"00000000-0000-4000-8000-{i:012d}": room for i in range(500)}
+    captured = []
+    api = CoreApi("https://core.example.test", "synthetic", "boot")
+    monkeypatch.setattr(api, "_request", lambda method, path, body=None: captured.append(body))
+    api.result(
+        "11111111-1111-4111-8111-111111111111",
+        Outcome("succeeded", artefacts={"revision_applied": 1, "channel_rooms": rooms}).as_dict(),
+    )
+    body = json.dumps(captured[0]).encode()
+    assert len(body) == 1_475_180
+    extra = {"HTTP_TRANSFER_ENCODING": "chunked", "CONTENT_LENGTH": ""} if chunked else {}
+    path = "/agent/v1/commands/11111111-1111-4111-8111-111111111111/result"
+    assert invoke(module.application, body, PATH_INFO=path, **extra)[2] == b"ok"
+    assert downstream.call_args.args[0]["wsgi.input"].read() == body
+    for rejected, method in [
+        (path + "/", "POST"),
+        (path, "PUT"),
+        (path.replace("11111111-1111-4111-8111-111111111111", "invalid"), "POST"),
+        ("/api/v1/other", "POST"),
+    ]:
+        _, response, _ = invoke(
+            module.application, body, PATH_INFO=rejected, REQUEST_METHOD=method, **extra
+        )
+        assert response.start_response.call_args.args[0].startswith("413")
+    assert invoke(module.application, b"x" * (2 * 1024 * 1024), PATH_INFO=path, **extra)[2] == b"ok"
+    assert (
+        invoke(module.application, b"x" * (2 * 1024 * 1024 + 1), PATH_INFO=path, **extra)[1]
+        .start_response.call_args.args[0]
+        .startswith("413")
+    )

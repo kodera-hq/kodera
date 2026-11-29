@@ -5217,6 +5217,7 @@ export const EXAMPLES = {
       "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
     },
     body: {
+      "organisationId": "0195a7b3-8d41-7e2c-9a60-000000000002",
       "organisationName": "Example workspace",
       "role": "org_member",
       "expiresAt": "2026-01-02T12:00:00Z"

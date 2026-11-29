@@ -910,3 +910,10 @@ def purge_experience_rows_for_user(*, user_id: UUID) -> int:
     c_sched, _ = ScheduledMessage.objects.filter(author__user_id=user_id).delete()
     c_pref, _ = MemberWorkspacePreference.objects.filter(membership__user_id=user_id).delete()
     return int(c_sched + c_pref)
+
+
+def record_workspace_activity(organisation_id: UUID) -> None:
+    """Record an authenticated workspace access after its service authorizes it."""
+    from apps.orgs.activity import touch_workspace_activity
+
+    touch_workspace_activity(organisation_id)

@@ -1,8 +1,8 @@
 {
   "repository": "kodera-hq/kodera",
-  "ref": "blob:e90091c162f91afda5db7e3f059d5661e509b472",
-  "blob": "e90091c162f91afda5db7e3f059d5661e509b472",
+  "ref": "blob:f99a794092de84fe10dab148379b632dae3d8eeb",
+  "blob": "f99a794092de84fe10dab148379b632dae3d8eeb",
   "path": "packages/api-contract/core-api.openapi.yaml",
-  "version": "0.64.0",
-  "sha256": "71d44f081ab1d06c510b39f8df3500d6febff62c12f08bb001dc445253ca67b5"
+  "version": "0.65.0",
+  "sha256": "77c7b8862d68c4ac1c806cbf7b1451c4d419993137613914d25513fea023bbe2"
 }

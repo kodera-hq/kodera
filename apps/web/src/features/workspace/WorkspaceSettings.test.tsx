@@ -425,3 +425,30 @@ it('wires organisationId into ExtensionsCatalogPanel so WorkspaceMigratorPanel c
     extensionsSpy.useRealPanel = false
   }
 })
+
+it('opens slug-confirmed privacy deletion from the owner danger zone', async () => {
+  const user = userEvent.setup()
+  const ownerProps = {
+    ...props,
+    org: 'example',
+    role: 'org_owner' as const,
+    mode: 'admin' as const,
+  }
+  render(<WorkspaceSettings {...ownerProps} />)
+  expect(screen.getByRole('heading', { name: 'Zone de danger' })).toBeVisible()
+  await user.click(screen.getByRole('button', { name: 'Supprimer cet espace' }))
+  expect(screen.getByRole('heading', { level: 2, name: 'Confidentialité & RGPD' })).toBeVisible()
+})
+
+it.each(['org_owner', 'org_admin', 'org_member'] as const)(
+  'hides the community danger zone for %s',
+  (role) => {
+    render(<WorkspaceSettings {...props} role={role} mode="admin" />)
+    expect(screen.queryByRole('heading', { name: 'Zone de danger' })).not.toBeInTheDocument()
+  }
+)
+
+it.each(['org_admin', 'org_member'] as const)('hides workspace deletion from %s', (role) => {
+  render(<WorkspaceSettings {...props} org="example" role={role} mode="admin" />)
+  expect(screen.queryByRole('button', { name: 'Supprimer cet espace' })).not.toBeInTheDocument()
+})

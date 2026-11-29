@@ -149,16 +149,16 @@ def current_identity_by_id(*, identity_id: UUID) -> tuple[PersonSnapshot, Identi
     return PersonSnapshot(user.id, user.email, user.display_name), _snapshot(identity)
 
 
-def person_identities(*, user_id: UUID) -> tuple[IdentitySnapshot, ...]:
-    return tuple(
-        _snapshot(identity)
-        for identity in Identity.objects.filter(
-            user_id=user_id,
-            organisation__isnull=False,
-            enabled=True,
-            deleted_at__isnull=True,
-        ).order_by("id")
+def person_identities(*, user_id: UUID, visible_only: bool = False) -> tuple[IdentitySnapshot, ...]:
+    rows = Identity.objects.filter(
+        user_id=user_id,
+        organisation__isnull=False,
+        enabled=True,
+        deleted_at__isnull=True,
     )
+    if visible_only:
+        rows = rows.filter(organisation__deleted_at__isnull=True)
+    return tuple(_snapshot(identity) for identity in rows.order_by("id"))
 
 
 def realm_identities(

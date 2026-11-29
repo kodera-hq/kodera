@@ -51,6 +51,10 @@ const messages = {
         'La génération ou la preuve d’exécution a échoué. Relancez une nouvelle demande.',
     } satisfies Record<PrivacyFailureCode, string>,
     proofUnavailableHoldBanner: `En attente (HTTP 503 — preuve ou stockage indisponible) : les archives et les preuves d’effacement automatisées entre services sont actuellement suspendues. Pour exercer vos droits RGPD, contactez directement ${SUPPORT_EMAIL}. Aucune archive partielle ni suppression non prouvée n’est validée.`,
+    workspaceDeletionGrace:
+      'La demande reste en attente pendant 24 heures avant la fermeture de l’espace.',
+    conflictWorkspaceError:
+      'La suppression est bloquée par un abonnement actif, une facture impayée, un boost ou pass VIP actif, ou une règle de protection de cet espace.',
     conflictLastOwnerError:
       'Suppression refusée (HTTP 409) : en tant que dernier propriétaire de l’organisation, transférez la propriété ou supprimez d’abord l’espace.',
     reauthRequiredError:
@@ -123,6 +127,9 @@ const messages = {
       build_failed: 'Archive build or purge verification failed. Submit a new request to retry.',
     } satisfies Record<PrivacyFailureCode, string>,
     proofUnavailableHoldBanner: `Held (HTTP 503 — proof or private storage unavailable): automated multi-service archives and erasure proofs are currently on hold. To exercise your GDPR rights, contact ${SUPPORT_EMAIL} directly. No incomplete export or unproved deletion is marked complete.`,
+    workspaceDeletionGrace: 'The request stays queued for 24 hours before the workspace closes.',
+    conflictWorkspaceError:
+      'Deletion is blocked by an active subscription, an unpaid invoice, an active boost or VIP pass, or a protected workspace policy.',
     conflictLastOwnerError:
       'Deletion refused (HTTP 409): as the last organisation owner, transfer ownership or delete the workspace first.',
     reauthRequiredError:

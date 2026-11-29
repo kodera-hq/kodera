@@ -1,5 +1,5 @@
 import { useRouter } from '@tanstack/react-router'
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
+import { useContext, useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import {
   OPEN_PALETTE,
   usePaletteSource,
@@ -9,6 +9,7 @@ import {
 import { KoderaIcon } from '../../ui/icons/KoderaIcons'
 import { isMac } from '../workspace/ChannelSearch'
 import { useTranslation } from 'react-i18next'
+import { WorkspaceDiscoveryContext } from '../../app/workspaceDiscovery'
 import { useOrganisationSwitch } from '../../app/organisationSwitch'
 import { saveThemePreference, THEME_PREFERENCES } from '../../theme/theme'
 import {
@@ -56,6 +57,7 @@ function SearchContents({
   const { i18n } = useTranslation()
   const copy = paletteCopy(i18n.resolvedLanguage)
   const switcher = useOrganisationSwitch()
+  const requestDiscovery = useContext(WorkspaceDiscoveryContext)
   const [notice, setNotice] = useState('')
   const actions = new Map<string, () => void>()
   const commands: ChannelSearchEntry[] = []
@@ -118,6 +120,7 @@ function SearchContents({
   return (
     <div ref={surface}>
       <ChannelSearch
+        onOpen={requestDiscovery}
         palette
         {...(onDismiss ? { onDismiss } : {})}
         {...(hiddenTrigger === undefined ? {} : { hiddenTrigger })}

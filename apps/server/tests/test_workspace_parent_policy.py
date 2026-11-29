@@ -1014,6 +1014,9 @@ def without_warm_pool(objects):
     assert ("relation", WARM_POOL_TABLE, WARM_POOL_TABLE) in objects
     assert ("constraint", WARM_POOL_TABLE, "warm_pool_offer_valid") in objects
     template_app_shared = {
+        ("column", "workspaces_channel", "matrix_room_id"),
+        ("column", "workspaces_channel", "legacy_room_checked_at"),
+        ("constraint", "workspaces_channel", "channel_matrix_room_id_valid"),
         ("trigger", "orgs_privacyerasure", "aa_04_workspace_template_app_erasure"),
         ("function", "workspace_template_app_erasure_hook", ""),
         ("column", "workspaces_channel", "ai_enabled"),

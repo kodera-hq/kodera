@@ -515,3 +515,56 @@ def test_prefix_listing_page_limit_is_ten(monkeypatch, count):
     else:
         with pytest.raises(StorageRefusedError):
             listing()
+
+
+@pytest.mark.parametrize("chunked", [False, True])
+def test_gateway_absolute_deadline_covers_delayed_second_chunk(monkeypatch, chunked):
+    import contextlib
+    import socket
+    import threading
+    import time
+
+    from apps.media import storage_gateway
+
+    # Socket-pair transport exercises the real HTTP parser and deadline-aware recv_into.
+    pair = socket.socketpair()
+    client_fd = pair[0].detach()
+    client = storage_gateway._DeadlineSocket(socket.AF_UNIX, socket.SOCK_STREAM, fileno=client_fd)
+    server = pair[1]
+
+    def connect(connection):
+        client.deadline = connection.deadline
+        connection.sock = client
+
+    monkeypatch.setattr(storage_gateway._Connection, "connect", connect)
+    first_sent = threading.Event()
+    second_sent = threading.Event()
+
+    def serve():
+        with server:
+            server.recv(8192)
+            time.sleep(0.05)
+            if chunked:
+                server.sendall(
+                    b'HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\nB\r\n{"deleted":\r\n'
+                )
+            else:
+                server.sendall(b'HTTP/1.1 200 OK\r\nContent-Length: 17\r\n\r\n{"deleted":')
+            first_sent.set()
+            time.sleep(0.05)
+            second_sent.set()
+            with contextlib.suppress(OSError):
+                server.sendall(b"6\r\n true}\r\n0\r\n\r\n" if chunked else b" true}")
+
+    thread = threading.Thread(target=serve)
+    thread.start()
+    try:
+        with pytest.raises(StorageRefusedError):
+            Gateway("/synthetic/gateway.sock", deadline=time.monotonic() + 0.075).delete_object(
+                obj()
+            )
+        assert first_sent.is_set()
+        assert not second_sent.is_set(), "the absolute deadline must expire before the second chunk"
+    finally:
+        client.close()
+        thread.join(timeout=2)

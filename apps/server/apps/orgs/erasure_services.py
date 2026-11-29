@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import time
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Protocol
@@ -63,8 +64,11 @@ class ErasureAdapter(Protocol):
     merely report that one sampled object was removed. No adapter is configured by default.
     """
 
-    domain: str
-    revision: str
+    @property
+    def domain(self) -> str: ...
+
+    @property
+    def revision(self) -> str: ...
 
     def erase_and_verify(self, scope: ErasureScope) -> AbsenceProof: ...
 
@@ -196,7 +200,9 @@ def _extension_step(scope: ErasureScope) -> dict[str, Any]:
         return _json(cursor.fetchone()[0])
 
 
-def advance_erasure(request_id: UUID, adapters: dict[str, ErasureAdapter]) -> dict[str, Any]:
+def advance_erasure(
+    request_id: UUID, adapters: dict[str, ErasureAdapter], *, deadline: float | None = None
+) -> dict[str, Any]:
     """Purge actual Core payloads; every absent external adapter remains an explicit hold."""
     if set(adapters) - DOMAINS:
         raise ValueError("unknown erasure adapter domain")
@@ -211,22 +217,61 @@ def advance_erasure(request_id: UUID, adapters: dict[str, ErasureAdapter]) -> di
         raise ValueError("erasure required domains invalid")
     extension = _extension_store()
     counts = purge_core(request_id) if not extension else None
-    from .object_erasure import ObjectUploadWindowOpenError
+    from django.db.models import Q
+
+    from .lifecycle_models import MatrixErasureRoom
+    from .matrix_erasure import MatrixErasureHoldError
+    from .object_erasure import ObjectErasureBudgetError, ObjectUploadWindowOpenError
+
+    def _matrix_receipt_needs_revalidation() -> bool:
+        if row.status == "complete":
+            return False
+        if not ErasureReceipt.objects.filter(
+            erasure=row, domain="matrix", adapter_revision="shared-matrix-erasure-v1"
+        ).exists():
+            return False
+        matrix_adapter = adapters.get("matrix")
+        expected_server = getattr(getattr(matrix_adapter, "synapse", None), "server_name", None)
+        if not isinstance(expected_server, str) or not expected_server:
+            return True
+        matrix_channels = row.inventory.get("matrix_channels") or []
+        if not isinstance(matrix_channels, list) or not matrix_channels:
+            return MatrixErasureRoom.objects.filter(
+                Q(absent_at__isnull=True)
+                | Q(state_absent_verified=False)
+                | ~Q(server_name=expected_server),
+                erasure=row,
+            ).exists()
+        verified_count = MatrixErasureRoom.objects.filter(
+            erasure=row,
+            channel_id__in=matrix_channels,
+            server_name=expected_server,
+            absent_at__isnull=False,
+            local_only_verified=True,
+            state_absent_verified=True,
+        ).count()
+        return verified_count < len(matrix_channels)
 
     for domain in sorted(required):
-        if (
-            domain not in adapters
-            or ErasureReceipt.objects.filter(erasure=row, domain=domain).exists()
-        ):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
+        has_receipt = ErasureReceipt.objects.filter(erasure=row, domain=domain).exists()
+        needs_recheck = domain == "matrix" and _matrix_receipt_needs_revalidation()
+        if domain not in adapters or (has_receipt and not needs_recheck):
             continue
         adapter = adapters[domain]
         try:
-            persist_absence(scope, adapter.erase_and_verify(scope), adapter)
-        except ObjectUploadWindowOpenError:
+            proof = adapter.erase_and_verify(scope)
+            if not has_receipt:
+                persist_absence(scope, proof, adapter)
+        except (ObjectUploadWindowOpenError, ObjectErasureBudgetError, MatrixErasureHoldError):
             continue
-    held = sorted(
-        required - set(ErasureReceipt.objects.filter(erasure=row).values_list("domain", flat=True))
+    held_set = set(required) - set(
+        ErasureReceipt.objects.filter(erasure=row).values_list("domain", flat=True)
     )
+    if "matrix" in required and _matrix_receipt_needs_revalidation():
+        held_set.add("matrix")
+    held = sorted(held_set)
     if extension:
         progress = _extension_step(scope)
         if (
@@ -243,9 +288,15 @@ def advance_erasure(request_id: UUID, adapters: dict[str, ErasureAdapter]) -> di
             }
     if counts is None:
         counts = purge_core(request_id)
-    with connection.cursor() as cursor:
-        cursor.execute("SELECT privacy_complete_erasure(%s)", [request_id])
-        complete = bool(cursor.fetchone()[0])
+    if (
+        "matrix" in held_set
+        and ErasureReceipt.objects.filter(erasure=row, domain="matrix").exists()
+    ):
+        complete = False
+    else:
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT privacy_complete_erasure(%s)", [request_id])
+            complete = bool(cursor.fetchone()[0])
     return {
         "request_id": str(row.id),
         "core_purged": True,

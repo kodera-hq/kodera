@@ -3,6 +3,7 @@
 import http.client
 import json
 import socket
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -19,14 +20,43 @@ from .storage import (
 from .storage_protocol import MAX_RPC_BYTES, unique_object
 
 
+class _DeadlineSocket(socket.socket):
+    """Rebind every blocking operation, including HTTPResponse's buffered reads."""
+
+    deadline: float | None = None
+
+    def bound(self) -> None:
+        remaining = 15.0 if self.deadline is None else self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("Storage gateway deadline exhausted")
+        self.settimeout(min(15.0, remaining))
+
+    def connect(self, address):
+        self.bound()
+        return super().connect(address)
+
+    def sendall(self, data, flags=0):
+        self.bound()
+        return super().sendall(data, flags)
+
+    def recv_into(self, buffer, nbytes=0, flags=0):
+        self.bound()
+        return super().recv_into(buffer, nbytes, flags)
+
+    def recv(self, bufsize, flags=0):
+        self.bound()
+        return super().recv(bufsize, flags)
+
+
 class _Connection(http.client.HTTPConnection):
-    def __init__(self, path: str) -> None:
-        super().__init__("localhost", timeout=15)
+    def __init__(self, path: str, timeout: float = 15, *, deadline: float | None = None) -> None:
+        super().__init__("localhost", timeout=timeout)
         self.path = path
+        self.deadline = deadline
 
     def connect(self) -> None:
-        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.sock.settimeout(self.timeout)
+        self.sock = _DeadlineSocket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.deadline = self.deadline
         try:
             self.sock.connect(self.path)
         except BaseException:
@@ -59,10 +89,11 @@ def message(obj: ObjectDescriptor | ObjectKey | str) -> dict[str, Any]:
 
 
 class Gateway:
-    def __init__(self, socket_path: str | None) -> None:
+    def __init__(self, socket_path: str | None, *, deadline: float | None = None) -> None:
         if not socket_path or not Path(socket_path).is_absolute():
             raise StorageRefusedError()
         self.path = socket_path
+        self.deadline = deadline
 
     def call(
         self, operation: str, obj: ObjectDescriptor | ObjectKey | str | dict[str, Any]
@@ -97,7 +128,14 @@ class Gateway:
         ).encode()
         if len(raw) > MAX_RPC_BYTES:
             raise StorageRefusedError()
-        connection = _Connection(self.path)
+        remaining = 15.0 if self.deadline is None else self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise StorageRefusedError()
+        connection = (
+            _Connection(self.path)
+            if self.deadline is None
+            else _Connection(self.path, timeout=min(15, remaining), deadline=self.deadline)
+        )
         response = None
         try:
             connection.request(
@@ -109,6 +147,8 @@ class Gateway:
             response = connection.getresponse()
             body = response.read(MAX_RPC_BYTES + 1)
             if len(body) > MAX_RPC_BYTES:
+                raise StorageRefusedError()
+            if self.deadline is not None and time.monotonic() >= self.deadline:
                 raise StorageRefusedError()
             result = json.loads(body, object_pairs_hook=unique_object)
             if response.status == 409 and result == {"error": "object verification failed"}:
@@ -211,6 +251,8 @@ class Gateway:
                     for k, v in result["headers"].items()
                 ):
                     raise StorageRefusedError()
+            if self.deadline is not None and time.monotonic() >= self.deadline:
+                raise StorageRefusedError()
             return result
         except ObjectMismatchError:
             raise
@@ -240,7 +282,14 @@ class Gateway:
         ).encode()
         if len(raw) > MAX_RPC_BYTES:
             raise StorageRefusedError()
-        connection = _Connection(self.path)
+        remaining = 15.0 if self.deadline is None else self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise StorageRefusedError()
+        connection = (
+            _Connection(self.path)
+            if self.deadline is None
+            else _Connection(self.path, timeout=min(15, remaining), deadline=self.deadline)
+        )
         response = None
         try:
             connection.request(
@@ -252,6 +301,8 @@ class Gateway:
             response = connection.getresponse()
             body = response.read(MAX_RPC_BYTES + 1)
             if len(body) > MAX_RPC_BYTES or response.status != 200:
+                raise StorageRefusedError()
+            if self.deadline is not None and time.monotonic() >= self.deadline:
                 raise StorageRefusedError()
             result = json.loads(body, object_pairs_hook=unique_object)
             if (
@@ -273,7 +324,10 @@ class Gateway:
 
 
 def delete_object(
-    target_obj: str | ObjectDescriptor | ObjectKey, *, socket_path: str | None = None
+    target_obj: str | ObjectDescriptor | ObjectKey,
+    *,
+    socket_path: str | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """Delete an S3 object via the private worker socket and confirm HTTP 404 via signed HEAD."""
     resolved_socket = socket_path
@@ -281,7 +335,7 @@ def delete_object(
         from django.conf import settings
 
         resolved_socket = getattr(settings, "KODERA_MEDIA_GATEWAY_SOCKET", None)
-    return Gateway(resolved_socket).delete_object(target_obj)
+    return Gateway(resolved_socket, deadline=deadline).delete_object(target_obj)
 
 
 def attachment_prefix(
@@ -290,13 +344,14 @@ def attachment_prefix(
     continuation: str | None = None,
     key: str | None = None,
     socket_path: str | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
     """List one S3 page or delete a prefix-scoped key through the private worker."""
     if socket_path is None:
         from django.conf import settings
 
         socket_path = getattr(settings, "KODERA_MEDIA_GATEWAY_SOCKET", None)
-    return Gateway(socket_path).call(
+    return Gateway(socket_path, deadline=deadline).call(
         "attachment_prefix",
         {
             "organisationId": str(organisation_id),

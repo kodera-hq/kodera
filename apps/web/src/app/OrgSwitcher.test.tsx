@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import '@/i18n'
 import { OrgSwitcher } from './OrgSwitcher'
+import { WorkspaceDiscoveryContext } from './workspaceDiscovery'
 
 describe('OrgSwitcher', () => {
   it('shows the organisation name and slug as static text with one membership', () => {
@@ -164,4 +165,20 @@ it('shows Community, pooled and dedicated realms with hosting labels', async () 
   expect(screen.getAllByRole('option')).toHaveLength(3)
   await user.click(screen.getByRole('option', { name: /Sovereign Team.*Hébergement dédié/ }))
   expect(onSwitch).toHaveBeenCalledWith('sovereign-team')
+})
+
+it('discovers sibling workspaces when the console switcher mounts', () => {
+  const discover = vi.fn()
+  const { rerender } = render(
+    <WorkspaceDiscoveryContext.Provider value={discover}>
+      <OrgSwitcher organisation={{ name: 'ACME SAS', slug: 'acme-sa' }} />
+    </WorkspaceDiscoveryContext.Provider>
+  )
+  expect(discover).toHaveBeenCalledTimes(1)
+  rerender(
+    <WorkspaceDiscoveryContext.Provider value={discover}>
+      <OrgSwitcher organisation={{ name: 'ACME SAS', slug: 'acme-sa' }} />
+    </WorkspaceDiscoveryContext.Provider>
+  )
+  expect(discover).toHaveBeenCalledTimes(1)
 })

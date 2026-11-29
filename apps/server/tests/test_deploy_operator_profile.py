@@ -7,7 +7,9 @@ import os
 import subprocess
 import sys
 import time
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 from django.core.exceptions import ImproperlyConfigured
@@ -41,6 +43,8 @@ COMMANDS = [
     "purge_expired_uploads",
     "sweep_orphan_attachments",
     "erase_core_workspace",
+    "reap_inactive_freemium_workspaces",
+    "run_ops_webhooks",
     "manage_statutory_retention",
     "dispatch_push",
     "dispatch_reminders",
@@ -78,6 +82,7 @@ COMMANDS = [
     # Billing's and legal's, there for settle_complimentary_order (BILLING_MODEL.md §4.2).
     "cancel_unpaid_orders",
     "reconcile_billing",
+    "reconcile_connect_platform_cutover",
     "verify_billing_integrity",
     "plan_dunning",
     "schedule_dunning",
@@ -107,7 +112,7 @@ COMMANDS = [
 ]
 
 
-def inputs():
+def inputs() -> dict[str, str]:
     return {
         "DJANGO_SECRET_KEY": "synthetic-operator-only-" + "abc0123456789" * 5,
         "DJANGO_ALLOWED_HOSTS": "operator.synthetic.test",
@@ -131,7 +136,7 @@ from django.conf import settings
 """
 
 
-def probe(program, extra=None):
+def probe(program: str, extra: Mapping[str, str] | None = None) -> subprocess.CompletedProcess[str]:
     return subprocess.run(  # noqa: S603 - fixed interpreter and owned synthetic program
         [sys.executable, "-B", "-c", PREAMBLE + program],
         cwd=ROOT,
@@ -150,13 +155,13 @@ def probe(program, extra=None):
     )
 
 
-def loaded(program, extra=None):
+def loaded(program: str, extra: Mapping[str, str] | None = None) -> Any:
     result = probe(program, extra)
     assert result.returncode == 0, result.stderr
     return json.loads(result.stdout)
 
 
-def test_operator_profile_loads_commands_and_graph_without_database_or_http():
+def test_operator_profile_loads_commands_and_graph_without_database_or_http() -> None:
     result = loaded(
         """
 from django.core.management import get_commands, load_command_class
@@ -203,7 +208,7 @@ print(json.dumps({'apps': settings.INSTALLED_APPS,
     }
 
 
-def test_operator_deployment_entry_is_distinct_from_fixed_api_entry():
+def test_operator_deployment_entry_is_distinct_from_fixed_api_entry() -> None:
     module = importlib.import_module("config.deploy_environment")
     parse = getattr(module, "operator_deployment", None)
     assert parse is not None, "fixed operator deployment input entry missing"
@@ -222,11 +227,11 @@ def test_operator_deployment_entry_is_distinct_from_fixed_api_entry():
             parse({**inputs(), "DJANGO_SETTINGS_MODULE": selector})
 
 
-def test_fixed_selector_guard_detects_an_actual_source_weakening():
+def test_fixed_selector_guard_detects_an_actual_source_weakening() -> None:
     source = (ROOT / "config/deploy_environment.py").read_text()
     anchor = 'if environment.get("DJANGO_SETTINGS_MODULE", profile) != profile:'
     assert source.count(anchor) == 1, "selector mutation anchor moved"
-    namespace = {"__name__": "operator_selector_mutant"}
+    namespace: dict[str, Any] = {"__name__": "operator_selector_mutant"}
     exec(  # noqa: S102 - owned source-only control
         compile(source.replace(anchor, "if False:"), "<operator-selector-mutant>", "exec"),
         namespace,
@@ -240,7 +245,7 @@ def test_fixed_selector_guard_detects_an_actual_source_weakening():
 
 
 @pytest.mark.parametrize("name", list(inputs()))
-def test_operator_missing_required_deployment_input_is_refused(name):
+def test_operator_missing_required_deployment_input_is_refused(name: str) -> None:
     result = probe("raise AssertionError('unsafe operator startup')", {name: ""})
     assert result.returncode != 0
     assert "Deployment configuration refused" in result.stderr
@@ -261,14 +266,14 @@ def test_operator_missing_required_deployment_input_is_refused(name):
         {"FORWARDED_ALLOW_IPS": "*"},
     ],
 )
-def test_operator_unsafe_deployment_is_refused_and_redacted(extra):
+def test_operator_unsafe_deployment_is_refused_and_redacted(extra: Mapping[str, str]) -> None:
     result = probe("raise AssertionError('unsafe operator startup')", extra)
     assert result.returncode != 0
     assert "Deployment configuration refused" in result.stderr
     assert "synthetic-private-sentinel" not in result.stderr + result.stdout
 
 
-def test_operator_defaults_keep_existing_cutover_and_delivery_refusals():
+def test_operator_defaults_keep_existing_cutover_and_delivery_refusals() -> None:
     assert loaded("""
 from io import StringIO
 from uuid import UUID
@@ -307,7 +312,7 @@ print(json.dumps({'closed': True}))
 """) == {"closed": True}
 
 
-def test_operator_reads_existing_claim_and_mail_inputs_without_contact():
+def test_operator_reads_existing_claim_and_mail_inputs_without_contact() -> None:
     key = base64.urlsafe_b64encode(bytes(range(32))).decode()
     assert loaded(
         """
@@ -363,7 +368,7 @@ print(json.dumps({'configured': True}))
         },
     ],
 )
-def test_operator_invalid_operation_inputs_refuse_without_echo(extra):
+def test_operator_invalid_operation_inputs_refuse_without_echo(extra: Mapping[str, str]) -> None:
     result = probe("raise AssertionError('invalid settings loaded')", extra)
     assert result.returncode != 0
     assert "invalid settings loaded" not in result.stderr
@@ -378,7 +383,7 @@ def test_operator_invalid_operation_inputs_refuse_without_echo(extra):
         "https://127.0.0.1/realms/kodera-staff",
     ],
 )
-def test_operator_trust_uses_real_snapshot_validation_and_refuses_loopback(issuer):
+def test_operator_trust_uses_real_snapshot_validation_and_refuses_loopback(issuer: str) -> None:
     import jwt
     from cryptography.hazmat.primitives.asymmetric import rsa
 
@@ -419,7 +424,7 @@ call_command('settle_complimentary_order', '--staff-identity', '00000000-0000-70
 """
 
 
-def test_the_complimentary_settlement_runs_on_the_operator_profile_up_to_the_database():
+def test_the_complimentary_settlement_runs_on_the_operator_profile_up_to_the_database() -> None:
     """The staff command of BILLING_MODEL.md §4.2 is found and imports on the operator profile, and
     gets past its operator and series guards to its first database read, which this probe forbids.
     tests/test_complimentary_order.py runs it to the end on a real database under this profile. On
@@ -431,7 +436,7 @@ def test_the_complimentary_settlement_runs_on_the_operator_profile_up_to_the_dat
     assert "Unknown command" not in result.stderr
 
 
-def test_without_the_apis_invoice_series_the_settlement_refuses_before_reading_anything():
+def test_without_the_apis_invoice_series_the_settlement_refuses_before_reading_anything() -> None:
     # Never the default series: a credit note numbered outside the API's series breaks its counter.
     result = probe(SETTLE, {"KODERA_INTAKE_ADMITTED": "1"})
     assert result.returncode != 0
@@ -440,7 +445,7 @@ def test_without_the_apis_invoice_series_the_settlement_refuses_before_reading_a
     assert "attempted database or network contact" not in result.stderr
 
 
-def test_the_operator_profile_reads_the_series_and_app_urls_through_the_apis_validators():
+def test_the_operator_profile_reads_the_series_and_app_urls_through_the_apis_validators() -> None:
     urls = '{"messaging": "https://{slug}.staging.kodera.io"}'
     assert loaded(
         "print(json.dumps([settings.KODERA_INVOICE_SERIES, settings.KODERA_TENANT_APP_URLS]))",
@@ -462,7 +467,7 @@ def test_the_operator_profile_reads_the_series_and_app_urls_through_the_apis_val
         assert message in refused.stderr, refused.stderr
 
 
-def test_the_settlements_tenant_line_prints_on_the_operator_profile():
+def test_the_settlements_tenant_line_prints_on_the_operator_profile() -> None:
     """The line the command prints after it commits, with the tenant read stubbed: on this profile
     it must not reach the tenant agent's application, which is not installed here."""
     program = (
@@ -500,7 +505,9 @@ AGENT_COMMANDS = {
 
 
 @pytest.mark.parametrize("name", sorted(AGENT_COMMANDS))
-def test_the_tenant_agent_commands_run_on_the_operator_profile_up_to_the_database(name, tmp_path):
+def test_the_tenant_agent_commands_run_on_the_operator_profile_up_to_the_database(
+    name: str, tmp_path: Path
+) -> None:
     """ADR-0016's staff commands are found and import on the operator profile, and get past
     require_operator_profile and the cutover guard to their first database read, the acting staff
     identity's, which this probe forbids; without KODERA_INTAKE_ADMITTED both refuse before it.
@@ -523,8 +530,8 @@ def test_the_tenant_agent_commands_run_on_the_operator_profile_up_to_the_databas
 
 @pytest.mark.parametrize("name", sorted(AGENT_COMMANDS))
 def test_without_the_cutover_the_tenant_agent_commands_refuse_before_reading_anything(
-    name, tmp_path
-):
+    name: str, tmp_path: Path
+) -> None:
     token_file = tmp_path / "agent.token"
     arguments = [a.replace("{token_file}", str(token_file)) for a in AGENT_COMMANDS[name]]
     result = probe(
@@ -537,7 +544,7 @@ def test_without_the_cutover_the_tenant_agent_commands_refuse_before_reading_any
 
 
 @pytest.mark.parametrize("seed", ["", "synthetic-audit-seed-" + "0123456789abcdef" * 3])
-def test_operator_and_http_profiles_derive_the_same_erasure_key(seed):
+def test_operator_and_http_profiles_derive_the_same_erasure_key(seed: str) -> None:
     program = """
 from core.db.ee_erasure import derive_server_ee_audit_erasure_key_hex
 print(json.dumps(derive_server_ee_audit_erasure_key_hex()))
@@ -565,7 +572,7 @@ print(json.dumps(derive_server_ee_audit_erasure_key_hex()))
     assert len(keys[0]) == 64
 
 
-def test_operator_refuses_malformed_audit_seed_without_echo():
+def test_operator_refuses_malformed_audit_seed_without_echo() -> None:
     result = probe(
         "print('started')", {"KODERA_EE_AUDIT_SIGNING_SEED": "synthetic-private-sentinel"}
     )
@@ -575,7 +582,7 @@ def test_operator_refuses_malformed_audit_seed_without_echo():
 
 
 @pytest.mark.parametrize("seconds", ["1", "299", "301", "86400", "invalid"])
-def test_upload_drain_setting_cannot_drift_from_quota_sql(seconds):
+def test_upload_drain_setting_cannot_drift_from_quota_sql(seconds: Any) -> None:
     result = probe("print('started')", {"KODERA_MEDIA_MAX_UPLOAD_STREAM_S": seconds})
     assert result.returncode != 0
     assert "started" not in result.stdout

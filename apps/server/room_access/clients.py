@@ -444,8 +444,35 @@ class CoreAuthority:
     def __init__(self, origin: str, token: str) -> None:
         self.origin, self.token = origin.rstrip("/"), token
 
-    def allows(self, user: str, room: str) -> bool:
-        query = urllib.parse.urlencode({"user_id": user, "room_id": room, "action": "call"})
+    def touch_activity(
+        self, user: str, room: str, channel_id: str, organisation_id: str = ""
+    ) -> None:
+        query = urllib.parse.urlencode(
+            {
+                "user_id": user,
+                "room_id": room,
+                "action": "call",
+                "channel_id": channel_id,
+                **({"organisation_id": organisation_id} if organisation_id else {}),
+            }
+        )
+        try:
+            _request(
+                self.origin + "/agent/v1/channel-authority?" + query,
+                "GET",
+                {"Authorization": "Bearer " + self.token},
+                None,
+                3.0,
+                (200,),
+            )
+        except UpstreamError:
+            pass  # A telemetry outage does not change an already-authorized grant.
+
+    def allows(self, user: str, room: str, channel_id: str = "") -> bool:
+        params = {"user_id": user, "room_id": room, "action": "call"}
+        if channel_id:
+            params["channel_id"] = channel_id
+        query = urllib.parse.urlencode(params)
         try:
             _, result = _request(
                 self.origin + "/agent/v1/channel-authority?" + query,
@@ -459,8 +486,11 @@ class CoreAuthority:
         except UpstreamError:
             return False
 
-    def is_guest(self, user: str, room: str) -> bool:
-        query = urllib.parse.urlencode({"user_id": user, "room_id": room, "action": "call"})
+    def is_guest(self, user: str, room: str, channel_id: str = "") -> bool:
+        params = {"user_id": user, "room_id": room, "action": "call"}
+        if channel_id:
+            params["channel_id"] = channel_id
+        query = urllib.parse.urlencode(params)
         try:
             _, result = _request(
                 self.origin + "/agent/v1/channel-authority?" + query,

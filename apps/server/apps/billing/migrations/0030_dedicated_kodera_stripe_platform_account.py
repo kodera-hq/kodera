@@ -429,6 +429,10 @@ class Migration(migrations.Migration):
     ]
 
     operations = [
+        migrations.RunSQL(
+            "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s';",
+            reverse_sql=migrations.RunSQL.noop,
+        ),
         migrations.AddField(
             model_name="paymentlink",
             name="stripe_account_id",
@@ -511,5 +515,9 @@ class Migration(migrations.Migration):
         migrations.RunPython(
             _fence_retired_platform_connect_accounts,
             migrations.RunPython.noop,
+        ),
+        migrations.RunSQL(
+            migrations.RunSQL.noop,
+            reverse_sql="SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s';",
         ),
     ]

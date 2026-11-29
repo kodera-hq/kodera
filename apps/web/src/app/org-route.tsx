@@ -1,5 +1,6 @@
 import { captureWorkspaceSwitch, verifyWorkspaceSwitch } from './workspaceSwitchIntent'
 import { useWorkspaceDestinations } from './useWorkspaceDestinations'
+import { WorkspaceDiscoveryContext } from './workspaceDiscovery'
 import { switchWorkspaceDestination } from './workspaceDestinations'
 import { holdTelemetryForWorkspacePolicy } from '../analytics/telemetry/consent'
 import { isConfiguredEuTelemetry, isWorkspaceTelemetryAllowed } from '../analytics/telemetry/policy'
@@ -23,7 +24,7 @@ import {
   useRouterState,
 } from '@tanstack/react-router'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { useCallback, useEffect, useLayoutEffect, useRef } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react'
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ToastProvider } from '../ui/Toast/Toast'
@@ -483,7 +484,13 @@ function OrgLayoutContent() {
   const authorityMismatch =
     auth.generation !== meGeneration || auth.credentialGeneration !== meCredentialGeneration
   const hasUsableToken = auth.status === 'ready' && lifetime.hasUsableCredential()
-  const destinations = useWorkspaceDestinations(me, auth, hasUsableToken && !authorityMismatch)
+  const [discoveryRequested, setDiscoveryRequested] = useState(false)
+  const requestDiscovery = useCallback(() => setDiscoveryRequested(true), [])
+  const destinations = useWorkspaceDestinations(
+    me,
+    auth,
+    discoveryRequested && hasUsableToken && !authorityMismatch
+  )
   const concealed = concealsProtectedSurface({
     authorityMismatch,
     sameGeneration: auth.generation === meGeneration,
@@ -719,36 +726,41 @@ function OrgLayoutContent() {
         hidden={concealed}
         aria-hidden={concealed || undefined}
       >
-        <Shell
-          sessionExpiry={concealed ? undefined : <SessionExpiryDialog />}
-          org={org}
-          organisationId={membership.organisation.id}
-          personId={me.id}
-          membershipId={membership.membership_id}
-          organisation={{ name: membership.organisation.name, slug: membership.organisation.slug }}
-          {...(organisationMark === undefined ? {} : { organisationMark })}
-          memberships={memberships}
-          onSwitchOrganisation={switchOrganisation}
-          staff={me.staff}
-          role={membership.role}
-          contentTitleKey={titleKey}
-          surface={surfaceOf(shownPathname)}
-          user={{
-            displayName: me.display_name ?? me.email,
-            // The catalogue only names two roles in the customer's own words
-            // (console.shell.account.status-role-*): owner and admin both read
-            // as "Administratrice / Administrateur" — the distinction between
-            // them is a billing/ownership concern, not one this menu shows.
-            role:
-              membership.role === 'org_owner' || membership.role === 'org_admin'
-                ? 'org_admin'
-                : 'member',
-          }}
-          onSignOut={() => void auth.signOut().catch(() => {})}
-          onOpenAccountPlace={(to) => void router.navigate({ to, params: { org } })}
-        >
-          <Outlet />
-        </Shell>
+        <WorkspaceDiscoveryContext.Provider value={requestDiscovery}>
+          <Shell
+            sessionExpiry={concealed ? undefined : <SessionExpiryDialog />}
+            org={org}
+            organisationId={membership.organisation.id}
+            personId={me.id}
+            membershipId={membership.membership_id}
+            organisation={{
+              name: membership.organisation.name,
+              slug: membership.organisation.slug,
+            }}
+            {...(organisationMark === undefined ? {} : { organisationMark })}
+            memberships={memberships}
+            onSwitchOrganisation={switchOrganisation}
+            staff={me.staff}
+            role={membership.role}
+            contentTitleKey={titleKey}
+            surface={surfaceOf(shownPathname)}
+            user={{
+              displayName: me.display_name ?? me.email,
+              // The catalogue only names two roles in the customer's own words
+              // (console.shell.account.status-role-*): owner and admin both read
+              // as "Administratrice / Administrateur" — the distinction between
+              // them is a billing/ownership concern, not one this menu shows.
+              role:
+                membership.role === 'org_owner' || membership.role === 'org_admin'
+                  ? 'org_admin'
+                  : 'member',
+            }}
+            onSignOut={() => void auth.signOut().catch(() => {})}
+            onOpenAccountPlace={(to) => void router.navigate({ to, params: { org } })}
+          >
+            <Outlet />
+          </Shell>
+        </WorkspaceDiscoveryContext.Provider>
         <RouteFocus
           key="route-focus"
           title={announcedTitle}

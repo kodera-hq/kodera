@@ -65,7 +65,12 @@ WORKER_IMAGE_SETTINGS = {
 TEST_OR_BYTECODE = re.compile(r"worker/(?:.*/)?(?:test[^/]*(?:/.*)?|__pycache__/.*|[^/]*\.pyc)\Z")
 # Test-only code under worker/ that the image must not carry (worker/step.py refuses it besides).
 WORKER_IMAGE_TEST_ONLY = ("worker/providers/synthetic.py",)
-WORKER_IMAGE_NEEDS = ("worker/__main__.py", "worker/boot.py", "config/settings/deploy_worker.py")
+WORKER_IMAGE_NEEDS = (
+    "worker/__main__.py",
+    "worker/boot.py",
+    "config/settings/deploy_worker.py",
+    "apps/orgs/lifecycle_models.py",
+)
 
 
 def api_image_worker_refusals(files: list[str]) -> list[str]:

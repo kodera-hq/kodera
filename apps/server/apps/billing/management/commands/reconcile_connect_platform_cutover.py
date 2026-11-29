@@ -28,7 +28,7 @@ from apps.billing.models import (
 from apps.billing.payments import configured_provider
 from apps.billing.payments.port import ConnectAccountSnapshot, ProviderRefusedError
 from apps.billing.vip_connect import derive_connect_onboarding_state
-from apps.orgs.models import Organisation, PrivacyErasure
+from apps.orgs.selectors import closed_organisation_ids, erased_organisation_ids
 from core.db.ids import new_uuid7
 
 CUTOVER_ERROR_REASON = "platform_account_cutover_reconciliation_required"
@@ -147,10 +147,8 @@ class Command(BaseCommand):
                 "--backfill-unbound-checkouts cannot be combined with --reset-unsettled-connected"
             )
 
-        erased_org_ids = PrivacyErasure.objects.values("organisation_reference")
-        closed_org_ids = Organisation.objects.filter(
-            Q(state="closed") | Q(deleted_at__isnull=False)
-        ).values("id")
+        erased_org_ids = erased_organisation_ids()
+        closed_org_ids = closed_organisation_ids()
 
         mismatched_qs = CreatorConnectAccount.objects.exclude(
             stripe_platform_account_id=target_platform,
@@ -277,27 +275,11 @@ class Command(BaseCommand):
                         cancel_pending_vip_entitlement(entitlement_id=vip_id)
 
                 if django_apps.is_installed("apps.extensions"):
-                    from apps.extensions.models import MarketplaceEntitlement
+                    from apps.extensions.platform_cutover import revoke_unbound_pending_checkouts
 
-                    mkt_pending_qs = (
-                        MarketplaceEntitlement.objects.filter(
-                            state="pending",
-                            payment_intent_id__isnull=True,
-                            stripe_account_id__isnull=True,
-                            stripe_livemode__isnull=True,
-                        )
-                        .exclude(organisation_id__in=erased_org_ids)
-                        .exclude(organisation_id__in=closed_org_ids)
+                    revoked_unbound_pending += revoke_unbound_pending_checkouts(
+                        apply=apply, now=now_ts
                     )
-                    mkt_pending_count = mkt_pending_qs.count()
-                    revoked_unbound_pending += mkt_pending_count
-                    if apply and mkt_pending_count:
-                        mkt_pending_qs.update(
-                            state="revoked",
-                            revoked_at=now_ts,
-                            checkout_url=None,
-                            updated_at=now_ts,
-                        )
 
             candidates = list(
                 mismatched_qs.exclude(organisation_id__in=erased_org_ids)
@@ -345,24 +327,13 @@ class Command(BaseCommand):
                             stripe_livemode=target_livemode,
                         )
                 if django_apps.is_installed("apps.extensions"):
-                    from apps.extensions.models import MarketplaceEntitlement
+                    from apps.extensions.platform_cutover import backfill_unbound_checkouts
 
-                    mkt_qs = (
-                        MarketplaceEntitlement.objects.filter(
-                            listing__pricing_mode="one_time",
-                            stripe_account_id__isnull=True,
-                            stripe_livemode__isnull=True,
-                        )
-                        .exclude(organisation_id__in=erased_org_ids)
-                        .exclude(organisation_id__in=closed_org_ids)
+                    backfilled_checkouts += backfill_unbound_checkouts(
+                        apply=apply,
+                        platform_account_id=target_platform,
+                        livemode=target_livemode,
                     )
-                    mkt_count = mkt_qs.count()
-                    backfilled_checkouts += mkt_count
-                    if apply and mkt_count:
-                        mkt_qs.update(
-                            stripe_account_id=target_platform,
-                            stripe_livemode=target_livemode,
-                        )
 
             for acct in candidates:
                 verified_snap = verified_snapshots.get(acct.id) if rebind_connected else None
@@ -440,15 +411,11 @@ class Command(BaseCommand):
                 if acct.stripe_connect_account_id is not None and django_apps.is_installed(
                     "apps.extensions"
                 ):
-                    from apps.extensions.models import MarketplaceEntitlement
+                    from apps.extensions.platform_cutover import has_connect_account_activity
 
-                    has_marketplace_activity = (
-                        MarketplaceEntitlement.objects.filter(
-                            listing__workspace_id=acct.workspace_id,
-                            listing__seller_connect_account_id=acct.stripe_connect_account_id,
-                        )
-                        .exclude(state="revoked", payment_intent_id__isnull=True)
-                        .exists()
+                    has_marketplace_activity = has_connect_account_activity(
+                        workspace_id=acct.workspace_id,
+                        connect_account_id=acct.stripe_connect_account_id,
                     )
 
                 has_accounting = (

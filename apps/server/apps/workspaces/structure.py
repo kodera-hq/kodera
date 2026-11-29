@@ -125,12 +125,8 @@ def read_workspace(*, verified: VerifiedAccessToken, organisation_id: UUID) -> W
             raise WorkspaceNotFoundError() from None
         _require_reading_role(caller)
         setup = read_setup(organisation_id=organisation_id, issuer=caller.issuer)
-        workspace = (
-            Workspace.objects.filter(organisation_id=organisation_id)
-            .values_list("id", "organisation_id", "default_policy_id")
-            .first()
-        )
-        if workspace is None:
+        identity = Workspace.objects.filter(organisation_id=organisation_id).first()
+        if identity is None:
             return WorkspaceView(
                 organisation_id=organisation_id,
                 setup=setup,
@@ -146,10 +142,15 @@ def read_workspace(*, verified: VerifiedAccessToken, organisation_id: UUID) -> W
             )
         from .moderation import member_restrictions
 
-        if member_restrictions(workspace[0], caller.membership_id)[0]:
+        if member_restrictions(identity.id, caller.membership_id)[0]:
             raise WorkspaceNotFoundError()
-        categories, uncategorised = _visible_structure(caller, *workspace)
-        identity = Workspace.objects.get(id=workspace[0])
+        categories, uncategorised = _visible_structure(
+            caller,
+            identity.id,
+            identity.organisation_id,
+            identity.default_policy_id,
+            arrivals_id=identity.arrivals_channel_id,
+        )
         visible_channels = [
             *uncategorised,
             *(channel for category in categories for channel in category.channels),
@@ -165,7 +166,7 @@ def read_workspace(*, verified: VerifiedAccessToken, organisation_id: UUID) -> W
             organisation_id=organisation_id,
             setup=setup,
             can_initialise=False,
-            workspace_id=workspace[0],
+            workspace_id=identity.id,
             categories=categories,
             uncategorised_channels=uncategorised,
             arrivals_channel_id=identity.arrivals_channel_id
@@ -197,11 +198,13 @@ def read_workspace(*, verified: VerifiedAccessToken, organisation_id: UUID) -> W
 
 
 def _visible_structure(
-    caller: TenantCaller, workspace_id: UUID, owner: UUID, default_policy_id: UUID | None
+    caller: TenantCaller,
+    workspace_id: UUID,
+    owner: UUID,
+    default_policy_id: UUID | None,
+    *,
+    arrivals_id: UUID | None,
 ) -> tuple[tuple[CategoryView, ...], tuple[ChannelView, ...]]:
-    arrivals_id = Workspace.objects.values_list("arrivals_channel_id", flat=True).get(
-        id=workspace_id
-    )
     categories = list(
         Category.objects.filter(workspace_id=workspace_id)
         .order_by("position", "id")

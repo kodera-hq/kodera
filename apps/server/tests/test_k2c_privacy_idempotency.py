@@ -819,7 +819,7 @@ def test_bug_0025_presigned_upload_window_fence_and_replay_erasure(world, settin
     org_second = advance_erasure(org_erasure.id, org_adapters)
     assert org_second["complete"] is True
     assert org_second["held_domains"] == []
-    assert org_deletes == [b2b_key, b2b_key]  # `erase_and_verify` + `verify_proof`
+    assert org_deletes == [b2b_key]  # Fresh bounded observation is reused at receipt admission.
     assert b2b_key not in s3_objects
 
 
@@ -1535,7 +1535,7 @@ def test_bug_0025_default_unix_socket_delete_rpc_without_injected_deleter(
         for orphan in orphan_paths:
             assert ("DELETE", orphan) in s3_requests
             assert orphan not in s3_objects
-        assert s3_requests.count(("LIST", f"organisations/{org.id}/attachments/")) >= 3
+        assert s3_requests.count(("LIST", f"organisations/{org.id}/attachments/")) >= 2
     finally:
         worker_server.shutdown()
         worker_server.server_close()

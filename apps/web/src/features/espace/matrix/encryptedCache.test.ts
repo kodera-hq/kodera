@@ -10,6 +10,7 @@ import {
   MAX_SEARCH_SHARD_BYTES,
   openEspaceVault,
   principalOwnerKey,
+  purgeOrganisationEncryptedCache,
   registerVaultSearchEviction,
   wipeEspaceVault,
   type EspaceVault,
@@ -331,7 +332,7 @@ describe('Espace encrypted cold-start & offline outbox vault (kodera.espace-vaul
     ).rejects.toMatchObject({ code: 'quarantined' })
   })
 
-  it('gdpr-erasure-purge: requestWorkspaceDeletion and requestAccountDeletion cryptographically destroy vault keys and delete espace + docs IndexedDBs', async () => {
+  it('workspace deletion preserves the shared vault while account erasure destroys local data', async () => {
     for (const kind of ['workspace', 'account'] as const) {
       import.meta.env['VITE_CORE_API_URL'] = `https://core-${kind}-erasure.acme.kodera.test/api/v1`
       let holdActive = true
@@ -405,6 +406,9 @@ describe('Espace encrypted cold-start & offline outbox vault (kodera.espace-vaul
 
       // Accepted Art. 17 erasure response triggers full cryptographic wipe + DB deletion.
       holdActive = false
+      const legacyDeletesBefore = idb.deletedDatabases.filter(
+        (name) => name === LEGACY_TIMELINE_DATABASE
+      ).length
 
       const res =
         kind === 'workspace'
@@ -422,6 +426,14 @@ describe('Espace encrypted cold-start & offline outbox vault (kodera.espace-vaul
       // Wait one macrotask for async `deleteDatabase` completion in `testVaultIdb`.
       await new Promise((resolve) => setTimeout(resolve, 10))
 
+      if (kind === 'workspace') {
+        expect(idb.deletedDatabases).not.toContain(ESPACE_VAULT_DATABASE)
+        expect(
+          idb.deletedDatabases.filter((name) => name === LEGACY_TIMELINE_DATABASE)
+        ).toHaveLength(legacyDeletesBefore)
+        expect((await vault.readDraft(ROOM_GENERAL))?.text).toBe('erase-draft')
+        continue
+      }
       expect(idb.deletedDatabases).toContain(ESPACE_VAULT_DATABASE)
       expect(idb.deletedDatabases).toContain(LEGACY_TIMELINE_DATABASE)
       expect(idb.deletedDatabases).toContain('kodera-docs-yjs:org-acme-01:doc-42')
@@ -575,10 +587,19 @@ describe('Espace encrypted cold-start & offline outbox vault (kodera.espace-vaul
     }
     tabA.scheduleSidebarSave(
       [ROOM_GENERAL, ROOM_SECRET, keep].map((roomId) => ({
-        roomId, name: roomId, alias: null, verifiedBoundary: 'ordinary', kind: 'text',
-        unread: 0, mentions: 0,
+        roomId,
+        name: roomId,
+        alias: null,
+        verifiedBoundary: 'ordinary',
+        kind: 'text',
+        unread: 0,
+        mentions: 0,
       })),
-      [['general', ROOM_GENERAL], ['secret', ROOM_SECRET], ['keep', keep]]
+      [
+        ['general', ROOM_GENERAL],
+        ['secret', ROOM_SECRET],
+        ['keep', keep],
+      ]
     )
     await tabA.flush()
     const oldDraft = [...idb.peekStoreRows(ESPACE_VAULT_DATABASE, 'drafts').values()].find(
@@ -922,3 +943,121 @@ describe('Espace encrypted cold-start & offline outbox vault (kodera.espace-vaul
     }
   })
 })
+
+it('retires every target organisation principal while preserving sibling encrypted drafts', async () => {
+  const idb = createTestVaultIndexedDb()
+  const own = await openEspaceVault(PRINCIPAL_A, { idb })
+  const sameOrg = await openEspaceVault(PRINCIPAL_B, { idb })
+  const siblingPrincipal = { ...PRINCIPAL_A, organisationId: 'org-sibling-02' }
+  const sibling = await openEspaceVault(siblingPrincipal, { idb })
+  await own.putDraft(ROOM_GENERAL, 'ordinary', 'own', '')
+  await sameOrg.putDraft(ROOM_GENERAL, 'ordinary', 'same-org', '')
+  await sibling.putDraft(ROOM_GENERAL, 'ordinary', 'sibling', '')
+  await purgeOrganisationEncryptedCache(PRINCIPAL_A.organisationId, idb)
+  await expect(own.readDraft(ROOM_GENERAL)).rejects.toMatchObject({ code: 'closed' })
+  await expect(sameOrg.readDraft(ROOM_GENERAL)).rejects.toMatchObject({ code: 'closed' })
+  expect((await sibling.readDraft(ROOM_GENERAL))?.text).toBe('sibling')
+  expect(idb.deletedDatabases).not.toContain(ESPACE_VAULT_DATABASE)
+  await expect(openEspaceVault(PRINCIPAL_A, { idb })).rejects.toMatchObject({
+    code: 'owner-revoked',
+  })
+  await sibling.close()
+})
+
+it.each(['running', 'completed', 'closed', 'proxy-404', 'generic-404'])(
+  'recovers a persisted deletion after reload and requires a lifecycle cutoff to retire vault and Yjs data (%s)',
+  async (status) => {
+    const { resumePendingWorkspaceDeletions, pendingWorkspaceDeletions } =
+      await import('../../workspace/privacyApi')
+    const { DOCS_COLLAB_REGISTRY_KEY } = await import('../../../auth/localSession')
+    const organisationId = '11111111-1111-4111-8111-111111111111'
+    const peerId = '22222222-2222-4222-8222-222222222222'
+    const requestId = '33333333-3333-4333-8333-333333333333'
+    vi.stubEnv('VITE_CORE_API_URL', `https://core-${status}-recovery.example.test/api/v1`)
+    const idb = createTestVaultIndexedDb()
+    vi.stubGlobal('indexedDB', idb)
+    const ownPrincipal = { ...PRINCIPAL_A, organisationId }
+    const peerPrincipal = { ...PRINCIPAL_A, organisationId: peerId }
+    const own = await openEspaceVault(ownPrincipal, { idb })
+    const peer = await openEspaceVault(peerPrincipal, { idb })
+    vaults.push(own, peer)
+    await own.putDraft(ROOM_GENERAL, 'ordinary', 'private target draft', '')
+    await peer.putDraft(ROOM_GENERAL, 'ordinary', 'keep sibling draft', '')
+    const ownDb = `kodera-docs-yjs:${organisationId}:doc-one`
+    const peerDb = `kodera-docs-yjs:${peerId}:doc-two`
+    for (const name of [ownDb, peerDb]) {
+      await new Promise<void>((resolve) => {
+        const request = idb.open(name, 1)
+        request.onsuccess = () => {
+          request.result.close()
+          resolve()
+        }
+      })
+    }
+    localStorage.setItem(DOCS_COLLAB_REGISTRY_KEY, JSON.stringify([ownDb, peerDb]))
+    // Only opaque UUIDs survive a page reload; there is no React deletion state.
+    localStorage.setItem(`kodera.workspace-deletion.v1.${organisationId}`, requestId)
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => {
+        if (status === 'proxy-404')
+          return new Response('<html>Route missing</html>', {
+            status: 404,
+            headers: { 'Content-Type': 'text/html' },
+          })
+        const closed = status === 'closed'
+        const missing = status === 'generic-404'
+        return new Response(
+          JSON.stringify(
+            closed || missing
+              ? {
+                  type: 'https://kodera.io/problems/not-found',
+                  title: 'Gone',
+                  status: 404,
+                  ...(closed ? { code: 'organisation-closed' } : {}),
+                }
+              : {
+                  id: requestId,
+                  scope: 'workspace',
+                  kind: 'deletion',
+                  status,
+                  requestedAt: new Date().toISOString(),
+                  updatedAt: new Date().toISOString(),
+                  expiresAt: null,
+                  purgeAfter: null,
+                  failureCode: null,
+                }
+          ),
+          {
+            status: closed || missing ? 404 : 200,
+            headers: {
+              'Content-Type': closed || missing ? 'application/problem+json' : 'application/json',
+            },
+          }
+        )
+      })
+    )
+    try {
+      await resumePendingWorkspaceDeletions()
+      if (status === 'closed' || status === 'proxy-404' || status === 'generic-404') {
+        expect(pendingWorkspaceDeletions()).toEqual([{ organisationId, requestId }])
+        expect((await own.readDraft(ROOM_GENERAL))?.text).toBe('private target draft')
+        expect(idb.hasDatabase(ownDb)).toBe(true)
+        expect(idb.hasDatabase(peerDb)).toBe(true)
+        expect((await peer.readDraft(ROOM_GENERAL))?.text).toBe('keep sibling draft')
+        return
+      }
+      expect(pendingWorkspaceDeletions()).toEqual([])
+      await expect(own.readDraft(ROOM_GENERAL)).rejects.toMatchObject({ code: 'closed' })
+      await expect(openEspaceVault(ownPrincipal, { idb })).rejects.toMatchObject({
+        code: 'owner-revoked',
+      })
+      expect((await peer.readDraft(ROOM_GENERAL))?.text).toBe('keep sibling draft')
+      expect(idb.hasDatabase(ownDb)).toBe(false)
+      expect(idb.hasDatabase(peerDb)).toBe(true)
+    } finally {
+      localStorage.clear()
+      vi.unstubAllEnvs()
+    }
+  }
+)

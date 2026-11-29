@@ -220,6 +220,11 @@ class Channel(StoredModel):
     # Whether its Matrix room exists, and the access tag the agent last applied: written only by
     # the acknowledgement of a channel membership set (docs/specs/ESPACE_STRUCTURE.md §5).
     room_state = models.TextField(choices=RoomState.choices, default=RoomState.PENDING)
+    # Exact Core-held Matrix binding; blank means unknown, never inferred from an alias
+    # or an agent-local cache when authorizing legacy shared-room policy repair.
+    matrix_room_id = models.CharField(max_length=255, default="", blank=True)
+    # Last dedicated-agent recovery check (absent alias or ownership hold), for fair retries.
+    legacy_room_checked_at = models.DateTimeField(null=True, blank=True, editable=False)
     applied_access_etag = models.TextField(null=True, blank=True)  # noqa: DJ001 - null: none applied
     # The revision of the channel set whose result last set `room_state` (§13.3): an older
     # result changes nothing.
@@ -272,6 +277,13 @@ class Channel(StoredModel):
             models.CheckConstraint(
                 name="channel_room_state_valid",
                 condition=models.Q(room_state__in=["pending", "ready", "failed"]),
+            ),
+            models.CheckConstraint(
+                name="channel_matrix_room_id_valid",
+                condition=models.Q(matrix_room_id="")
+                | models.Q(
+                    matrix_room_id__regex=r"^!(?:[A-Za-z0-9_-]{1,254}|[^[:space:][:cntrl:]:]+:[a-z0-9.-]{1,253})$"
+                ),
             ),
             models.CheckConstraint(
                 name="channel_confidential_text_only",

@@ -54,6 +54,8 @@ KNOWN_KINDS = frozenset(
 )
 REQUEST_ID = re.compile(r"[A-Za-z0-9_-]{8,64}\Z")
 MAX_BODY = 16 * 1024
+# Bound 500 room bindings plus recovery bindings, including JSON Unicode escapes.
+MAX_RESULT_BODY = 2 * 1024 * 1024
 
 
 def _request_id(request: HttpRequest) -> str:
@@ -86,8 +88,8 @@ def _credential(request: HttpRequest) -> Any:
     return authenticate(header[7:]) if header.startswith("Bearer ") else None
 
 
-def _body(request: HttpRequest) -> dict[str, Any] | None:
-    if len(request.body) > MAX_BODY:
+def _body(request: HttpRequest, *, limit: int = MAX_BODY) -> dict[str, Any] | None:
+    if len(request.body) > limit:
         return None
     try:
         body = json.loads(request.body or b"{}")
@@ -153,7 +155,7 @@ def result(request: HttpRequest, command_id: UUID) -> HttpResponse:
     credential = _credential(request)
     if credential is None:
         return _problem(401, request_id)
-    body = _body(request)
+    body = _body(request, limit=MAX_RESULT_BODY)
     if (
         body is None
         or body.get("command_id") != str(command_id)
@@ -182,6 +184,7 @@ def channel_authority(request: HttpRequest) -> HttpResponse:
     if request.method != "GET":
         return _problem(405, request_id, allow="GET")
     fields = {"room_id", "user_id", "action"}
+    fields.update(key for key in ("channel_id", "organisation_id") if key in request.GET)
     if set(request.GET) != fields or any(
         len(request.GET.getlist(key)) != 1 or len(request.GET[key]) > 512 for key in fields
     ):
