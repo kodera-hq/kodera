@@ -34,6 +34,24 @@ _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 _REASON = re.compile(r"[a-z][a-z0-9_.]{0,63}")
 _OPTIONAL_FIELDS = {"confidential", "speak_exempt", "guest_grants", "allow_member_invites"}
 _CONFIDENTIAL_ALGORITHMS = frozenset({"io.kodera.mls.v1", "m.megolm.v1.aes-sha2"})
+_ROOM_V12_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
+_ROOM_DOMAIN_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789.-")
+
+
+def _valid_matrix_room_id(room: str) -> bool:
+    if not room.startswith("!") or not 2 <= len(room) <= 255:
+        return False
+    body = room[1:]
+    if ":" not in body:
+        return all(ch in _ROOM_V12_CHARS for ch in body)
+    local, _, domain = body.partition(":")
+    if not local or not 1 <= len(domain) <= 253 or ":" in domain:
+        return False
+    if not all(ch in _ROOM_DOMAIN_CHARS for ch in domain):
+        return False
+    return not any(ch.isspace() or ord(ch) <= 0x1F or 0x7F <= ord(ch) <= 0x9F for ch in local)
+
+
 _FIELDS = {
     "channel_id",
     "kind",
@@ -181,11 +199,19 @@ def normalise(
                 or len(grants) > 200
                 or any(
                     not isinstance(grant, dict)
-                    or set(grant) != {"user_id", "room_id"}
+                    or (set(grant) - {"call_expires_at"}) != {"user_id", "room_id"}
+                    or (
+                        "call_expires_at" in grant
+                        and (
+                            not isinstance(grant["call_expires_at"], int)
+                            or isinstance(grant["call_expires_at"], bool)
+                            or grant["call_expires_at"] < 1
+                        )
+                    )
                     or not isinstance(grant["user_id"], str)
                     or re.fullmatch(r"@[^\s:]{1,255}:[a-z0-9.-]{1,253}", grant["user_id"]) is None
                     or not isinstance(grant["room_id"], str)
-                    or re.fullmatch(r"![^\s:]{1,128}:[a-z0-9.-]{1,253}", grant["room_id"]) is None
+                    or not _valid_matrix_room_id(grant["room_id"])
                     for grant in grants
                 )
                 or len({grant["user_id"] for grant in grants}) != len(grants)

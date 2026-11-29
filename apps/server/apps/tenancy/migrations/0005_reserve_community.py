@@ -42,6 +42,10 @@ def refuse_held_community(apps, schema_editor):
 class Migration(migrations.Migration):
     dependencies = [("tenancy", "0004_validate_reserved_platform_labels")]
     operations = [
+        migrations.RunSQL(
+            "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s';",
+            reverse_sql=migrations.RunSQL.noop,
+        ),
         migrations.RunPython(refuse_held_community, migrations.RunPython.noop),
         migrations.RemoveConstraint(model_name="tenant", name="tenancy_tenant_slug_not_reserved"),
         migrations.AddConstraint(
@@ -50,5 +54,9 @@ class Migration(migrations.Migration):
                 name="tenancy_tenant_slug_not_reserved",
                 condition=~models.Q(slug__in=RESERVED) & ~models.Q(slug__startswith="xn--"),
             ),
+        ),
+        migrations.RunSQL(
+            migrations.RunSQL.noop,
+            reverse_sql="SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s';",
         ),
     ]

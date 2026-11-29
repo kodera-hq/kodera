@@ -3,6 +3,10 @@
 // what to do next.
 
 const fr = {
+  dangerTitle: 'Zone de danger',
+  dangerDescription:
+    'La suppression de cet espace est définitive. Ses documents, fichiers et conversations seront supprimés pour tous les membres.',
+  dangerDelete: 'Supprimer cet espace',
   // Shell
   titlePersonal: 'Paramètres personnels',
   titleAdmin: 'Administration de l’espace',
@@ -395,6 +399,10 @@ const fr = {
 export type AdminCopy = typeof fr
 
 const en: AdminCopy = {
+  dangerTitle: 'Danger zone',
+  dangerDescription:
+    'Workspace deletion is permanent. Its documents, files and conversations will be deleted for every member.',
+  dangerDelete: 'Delete this workspace',
   titlePersonal: 'Personal settings',
   titleAdmin: 'Workspace administration',
   back: 'Back',

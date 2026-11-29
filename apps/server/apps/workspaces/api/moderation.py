@@ -369,6 +369,7 @@ def _invite(request: HttpRequest, *, redeem: bool) -> HttpResponse:
         row = service.preview_link(verified=verified, code=data["code"])
         return _json(
             {
+                "organisationId": str(row.workspace.organisation_id),
                 "organisationName": row.workspace.organisation.name,
                 "role": row.role,
                 "expiresAt": row.expires_at.isoformat(),

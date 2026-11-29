@@ -1,6 +1,6 @@
 # Operator schedule
 
-**Status:** Proposed · **Owner:** API seat
+**Status:** Active · **Owner:** API seat
 
 These operator runs are one-shot commands: invitation mails, message deliveries, and the realm
 deliveries (revocation included). Nothing in Core or Fleet ran them on a schedule, so a removed
@@ -17,11 +17,14 @@ Each pass runs these commands in order, each with `--once`:
 | 1 | `run_realm_deliveries`: access off and on (revocation), then the invitees' accounts | MEMBERSHIP_LIFECYCLE.md §6.1, INVITATIONS.md §4 |
 | 2 | `send_invitations` | INVITATIONS.md §4 |
 | 3 | `send_support_tickets` | SUPPORT_TICKETS.md §6 |
-| 4 | `run_deliveries --budget-s 20` | OUTBOX_MAIL_SENDER.md §7.5 |
+| 4 | `reap_inactive_freemium_workspaces --limit 50` | Shared freemium lifecycle below |
+| 5 | `run_ops_webhooks --budget-s 10` | Aggregate operations notifications below |
+| 6 | `run_deliveries --budget-s 20` | OUTBOX_MAIL_SENDER.md §7.5 |
+| 7 | `purge_idempotency` | Replay-store expiry |
 
 - The order is deliberate. Revocation has a minute (MEMBERSHIP_LIFECYCLE.md §6.1.8), so the realm
   goes first, and within it the access deliveries come before the invitees' accounts; the access
-  pass is bounded by `RUN_BOUND_S` (§6.1.9). A mail that run 2 or 3 enqueues is sent by run 4 in
+  pass is bounded by `RUN_BOUND_S` (§6.1.9). A mail that run 2 or 3 enqueues is sent by run 6 in
   the same pass.
 - The mail run claims nothing new after 20 s, so it lasts at most 20 s plus one send's timeout
   (30 s). A slow but reachable relay (up to 50 sends of 30 s each) can therefore not hold back the
@@ -102,3 +105,80 @@ python manage.py run_operator_schedule --interval 60 --settings=config.settings.
 
 `tests/test_outbox_mail_sender.py` checks that a run whose budget is spent claims nothing new
 (`spent_budget_stops_run`, owned by the `run-ignores-its-budget` mutant).
+
+## Workspace lifecycle and operations notifications
+
+Owner deletion is queued atomically by the customer API. After a 24-hour cooling-off
+window, the operator reauthorizes the request and closes the organisation;
+the initiating principal can replay the same key and poll its journal after cutoff. Account
+deletion and exports retain their existing HTTP availability holds. Initial admission omits
+`Idempotency-Replayed`; replay sends `true`, as required by the unchanged API contract. Community is protected.
+Cutoff records `privacy.erasure_cutoff` with a `system` actor and an explicit, non-null actor label. Its metadata contains no personal data. The bounded
+audit action wire schema and shared contract compatibility registry are unchanged.
+Non-terminal orders and subscriptions, draft/issued/overdue invoices, boosts, hosting credit,
+VIP entitlements, active enterprise purchase orders (including countersigned orders without an invoice),
+pending marketplace purchases and unsettled creator balances block owner
+deletion. Shared freemium Core purge retires the organisation, reservation and tenant slugs to a
+deterministic tombstone; dedicated names remain reserved.
+
+Authenticated document, upload, structure and membership writes, scoped workspace reads and
+authorized Matrix room events update an activity row at most once per hour. Global device
+presence never refreshes unrelated workspaces. The reaper selects
+only active shared `freemium_pme` workspaces, excludes community and qualifying
+commercial obligations or statutory holds, and warns active owners after 23 inactive days using the sealed
+mail outbox. Warning and cutoff thresholds include the one-hour activity coalescing margin.
+Purge requires 30 inactive days plus that margin and at least seven days since one active owner
+warning succeeded. A bounced co-owner never restarts a cycle with a successful delivery.
+New activity resets the warning cycle. Each invocation bounds both candidates and erasure
+resumptions with `--limit`; owner-requested erasures resume in the same pass.
+
+Provider absence remains independently verified. The configured media gateway sweeps even an
+empty attachment prefix; uploads require a qualified drain verifier. The shared Synapse adapter
+binds the configured community issuer and at most 50 immutable channel identifiers, persists room
+IDs before deleting aliases, submits asynchronous room purge, and requires actual room absence
+and a blocked room before recording a receipt. HTTP runs outside receipt row locks. Dedicated
+homeservers, federated partner rooms, private-volume replicas and identity providers require
+qualified operator adapters in `KODERA_WORKSPACE_ERASURE_ADAPTERS`; missing evidence remains a
+visible hold and never becomes a completion receipt. Core purge and name release can complete
+while external evidence is held. Warning delivery configuration failures do not prevent other
+erasures from resuming.
+
+`KODERA_OPS_DISCORD_WEBHOOK_URL` is optional and loaded only by `deploy_operator`. It accepts
+only Discord HTTPS webhook URLs without query strings, fragments or userinfo. The API stores
+aggregate events without the URL or credentials. Payloads contain identifiers, tier, shared-realm
+flag and optional counts. At ten freemium creations within an hour, a deduplicated
+hourly burst alert is queued. The worker uses the pinned outbound transport, disables mentions,
+leases rows before HTTP, and retries network failures, 429 and server errors with bounded
+backoff, failing after ten attempts. A destination throttle defers pending events without
+spending their retry attempts. An unconfigured URL leaves pending rows intact.
+
+Lifecycle work and operational webhooks each receive a ten-second wall-clock budget.
+Owner deletion is queue-only in the API; the operator waits 24 hours and rechecks
+current owner, identity, workspace protection and commercial obligations before
+cutoff. An inactivity warning counts only after outbox `succeeded` (the mail
+sender's delivered terminal state) and its finished time is at least seven days old.
+A cycle restarts only when all its notices failed, or activity resumes. Matrix rooms with unresolved
+identities or unqualified federation history remain held after Core purge; an alias
+404 never proves room absence.
+
+The operator reads `KODERA_GOVERNANCE_AUTHORITY_CONFIGURED` as the deployment assertion
+that live Matrix authority callbacks are configured. Automatic inactivity cutoff holds any
+workspace with Matrix channels when that assertion is absent: internal-room deployments allow
+clients without Core callbacks, so an old Core clock alone cannot prove inactivity. The Console
+also reports successful Matrix sync through authenticated workspace reads, independently of that
+optional callback. Shared-homeserver callbacks attribute activity through the trusted channel
+policy UUID to its workspace, rather than to the credential's workspace. Room-access grants send
+the same channel binding after checking membership and trusted policy.
+
+Queued owner deletion preserves local document buffers and vault records throughout cooling off.
+Confirmed cutoff (`running` in the public API), retention or completion retires only the target
+organisation's document databases, encrypted records and keys; sibling organisations survive.
+Final admission refusals use the standard 24-hour replay store. The client uses a fresh key after
+a final 4xx, retaining its key for network errors, 5xx, 408 and 429 retries.
+
+Before adopting an alias-resolved Matrix room, erasure verifies the provisioning account's create
+event and its signed-in account identity, and the trusted policy's channel UUID. Alias rebound,
+unowned rooms and missing policy bindings hold the journal before destructive calls. The operator
+image can load and run lifecycle commands without the optional tenant-agent package; remote Matrix
+verification remains held when that adapter is unavailable. Object proof verification forwards the
+same operator deadline to every deletion and prefix sweep.

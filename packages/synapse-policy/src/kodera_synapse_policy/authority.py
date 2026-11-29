@@ -14,14 +14,27 @@ def valid_origin(value):
 
 
 class Authority:
-    def __init__(self, api, origin, token):
+    def __init__(self, api, origin, token, agent=None):
         self.api, self.origin, self.token = api, origin.rstrip('/'), token
+        self.agent = agent
 
     async def decide(self, user, room, action):
         try:
+            args = {'user_id': user, 'room_id': room, 'action': action}
+            if room:
+                state = await self.api.get_room_state(room)
+                policy = state.get(('io.kodera.room.policy', ''))
+                # The module validates provisioning policy before admission; Core also
+                # checks that this credential serves the channel's homeserver scope.
+                channel = getattr(policy, 'content', {}).get('channel_id')
+                if isinstance(channel, str) and self.agent and getattr(policy, 'sender', None) == self.agent:
+                    args['channel_id'] = channel
+                    organisation = getattr(policy, 'content', {}).get('organisation_id')
+                    if isinstance(organisation, str):
+                        args['organisation_id'] = organisation
             result = await self.api.http_client.get_json(
                 self.origin + '/agent/v1/channel-authority',
-                args={'user_id': user, 'room_id': room, 'action': action},
+                args=args,
                 headers={'Authorization': ['Bearer ' + self.token]},
             )
             if (not isinstance(result, dict) or type(result.get('allowed')) is not bool

@@ -239,12 +239,13 @@ def test_the_writer_role_applies_a_channel_set_result_and_runs_the_membership_ho
                 ready={channel["id"]: '"applied"'},
                 failed=[],
                 notices_posted=[str(notice.id)],
+                channel_rooms={channel["id"]: "!verified:example.test"},
             )
         suspended = change_membership(w, w.owner, w.member, {"state": "suspended"})
         assert suspended.status_code == 200, suspended.content
     assert model("workspaces", "Channel").objects.values_list(
-        "room_state", "applied_access_etag", "room_state_revision"
-    ).get(pk=channel["id"]) == ("ready", '"applied"', 7)
+        "room_state", "applied_access_etag", "room_state_revision", "matrix_room_id"
+    ).get(pk=channel["id"]) == ("ready", '"applied"', 7, "!verified:example.test")
     notice.refresh_from_db()
     assert notice.acknowledged_at is not None
     assert (

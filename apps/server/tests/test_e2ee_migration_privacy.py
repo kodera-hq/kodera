@@ -108,9 +108,20 @@ def restore_leaves():
     targets = [
         node
         for node in executor.loader.graph.leaf_nodes()
-        if node[0] not in {"confidential", "docs"}
+        if node[0] not in {"confidential", "docs", "orgs", "tenancy", "idempotency"}
     ]
-    targets.extend([TARGET, ("confidential", None), ("docs", "0012_confidential_collab_admission")])
+    targets.extend(
+        [
+            TARGET,
+            ("confidential", None),
+            ("docs", "0012_confidential_collab_admission"),
+            # Lifecycle tables also depend on this target. Exclude them so the
+            # refusal snapshot observes only the e2ee migration being tested.
+            ("orgs", "0037_organisation_oidc_audience"),
+            ("idempotency", "0002_privacy_cutoff_guard"),
+            ("tenancy", "0006_remove_tenant_tenancy_tenant_slug_not_reserved_and_more"),
+        ]
+    )
     executor.migrate(targets)
     current = MigrationExecutor(connection)
     assert current.migration_plan(targets) == []

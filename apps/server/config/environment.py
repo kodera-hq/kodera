@@ -999,3 +999,19 @@ def staff_admin_hosts(
             )
         validated.append(entry)
     return tuple(dict.fromkeys(validated))
+
+
+def ops_discord_webhook_url(environment: Mapping[str, str]) -> str | None:
+    """Validate the operator-only webhook without including its credential in errors."""
+    value = environment.get("KODERA_OPS_DISCORD_WEBHOOK_URL", "")
+    if not value:
+        return None
+    if (
+        re.fullmatch(
+            r"https://(?:discord\.com|canary\.discord\.com|ptb\.discord\.com)/api/webhooks/[0-9]{17,20}/[A-Za-z0-9_-]{20,200}",
+            value,
+        )
+        is None
+    ):
+        raise ImproperlyConfigured("KODERA_OPS_DISCORD_WEBHOOK_URL must be a Discord HTTPS webhook")
+    return value

@@ -43,6 +43,8 @@ export class ApiProblem extends Error {
    */
   readonly type: ProblemType | null
   readonly status: number
+  readonly code: string | undefined
+  readonly contentType: string | undefined
   /** Staff-facing prose. Never rendered to a customer. */
   readonly title: string
   /** Staff-facing prose. Never rendered to a customer; kept for logs and support. */
@@ -66,6 +68,8 @@ export class ApiProblem extends Error {
 
   constructor(fields: {
     type: ProblemType | null
+    code?: string | undefined
+    contentType?: string | undefined
     status: number
     title: string
     detail?: string | undefined
@@ -78,6 +82,8 @@ export class ApiProblem extends Error {
   }) {
     super(`${fields.status} ${fields.type ?? 'unregistered problem'}`)
     this.name = 'ApiProblem'
+    this.code = fields.code
+    this.contentType = fields.contentType
     this.type = fields.type
     this.status = fields.status
     this.title = fields.title
@@ -120,6 +126,8 @@ async function problemFrom(response: Response): Promise<ApiProblem> {
   return new ApiProblem({
     type,
     status: response.status,
+    contentType: response.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase(),
+    code: typeof body['code'] === 'string' ? body['code'] : undefined,
     title: typeof body['title'] === 'string' ? body['title'] : response.statusText,
     detail: typeof body['detail'] === 'string' ? body['detail'] : undefined,
     requestId: typeof body['request_id'] === 'string' ? body['request_id'] : requestId,

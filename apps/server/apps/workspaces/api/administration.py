@@ -187,6 +187,10 @@ def _serve(
                 response = responses.problem("forbidden", request_id)
             else:
                 response = handlers[method][1](request, verified, request_id)
+                if 200 <= response.status_code < 300:
+                    from apps.workspaces.administration import record_workspace_activity
+
+                    record_workspace_activity(organisation_id)
     except TokenVerificationError:
         response = responses.problem("unauthenticated", request_id)
     except WorkspaceCallerUnknownError:

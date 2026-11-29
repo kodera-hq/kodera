@@ -15,16 +15,25 @@ import shutil
 import subprocess
 import sys
 import time
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from typing import Any, cast
 
 import jwt
 import pytest
 from cryptography.hazmat.primitives.asymmetric import rsa
 from django.core.exceptions import ImproperlyConfigured
-from test_workspace_test_profiles import assert_loopback_startup, loopback_startup
+from test_workspace_test_profiles import (
+    assert_loopback_startup as _assert_loopback_startup,
+    loopback_startup as _loopback_startup,
+)
 
 from config.environment import LOOPBACK_PROFILES, auth_trust, is_loopback_host, loopback_profile
 from dev.e2e import make_trust
+
+# The shared subprocess harness predates typed test boundaries.
+assert_loopback_startup = cast(Callable[..., None], _assert_loopback_startup)
+loopback_startup = cast(Callable[..., subprocess.CompletedProcess[str]], _loopback_startup)
 
 ROOT = Path(__file__).resolve().parents[1]
 TRUST_REFUSED = (
@@ -37,10 +46,10 @@ DEPLOYED = "https://auth.kodera.io/realms/kodera-staff"
 # The live end-to-end fixture's own trust and staff issuer, as dev/e2e/compose.yaml passes them.
 FIXTURE_TRUST = make_trust.trust_json(make_trust.DEFAULT_KEYCLOAK_ORIGIN)
 FIXTURE_STAFF = make_trust.issuer(make_trust.DEFAULT_KEYCLOAK_ORIGIN, make_trust.STAFF_REALM)
-_KEY: list[dict] = []
+_KEY: list[dict[str, Any]] = []
 
 
-def trust(*entries):
+def trust(*entries: tuple[str, str]) -> str:
     if not _KEY:
         key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
         public = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(key.public_key()))
@@ -100,17 +109,17 @@ def bare(host: str) -> str:
 
 
 @pytest.mark.parametrize("host", [pytest.param(host, id=name) for name, host in LOOPBACK_SPELLINGS])
-def test_a_host_naming_the_machine_itself_is_loopback(host):
+def test_a_host_naming_the_machine_itself_is_loopback(host: str) -> None:
     assert is_loopback_host(bare(host)) is True
 
 
 @pytest.mark.parametrize("host", [pytest.param(host, id=name) for name, host in OTHER_HOSTS])
-def test_any_other_host_is_not_loopback(host):
+def test_any_other_host_is_not_loopback(host: str) -> None:
     assert is_loopback_host(bare(host)) is False
 
 
 @pytest.mark.parametrize("host", [pytest.param(host, id=name) for name, host in LOOPBACK_SPELLINGS])
-def test_each_loopback_spelling_of_an_issuer_is_refused(host):
+def test_each_loopback_spelling_of_an_issuer_is_refused(host: str) -> None:
     issuer = f"https://{host}/realms/acme-sa"
     environment = {"KODERA_AUTH_TRUST": trust(("staff", DEPLOYED), ("customer", issuer))}
     assert len(auth_trust(environment, loopback_issuers=True)) == 2
@@ -128,14 +137,14 @@ def test_each_loopback_spelling_of_an_issuer_is_refused(host):
         "https://[::1/realms/acme-sa",
     ],
 )
-def test_a_plain_http_or_unparseable_issuer_is_refused(issuer):
+def test_a_plain_http_or_unparseable_issuer_is_refused(issuer: str) -> None:
     environment = {"KODERA_AUTH_TRUST": trust(("staff", DEPLOYED), ("customer", issuer))}
     with pytest.raises(ImproperlyConfigured) as refused:
         auth_trust(environment)
     assert str(refused.value) == TRUST_REFUSED
 
 
-def test_https_issuers_of_other_hosts_are_admitted():
+def test_https_issuers_of_other_hosts_are_admitted() -> None:
     environment = {
         "KODERA_AUTH_TRUST": trust(
             ("staff", DEPLOYED), ("customer", "https://auth.kodera.io/realms/acme-sa")
@@ -160,7 +169,9 @@ WORKER_SETTINGS = "config.settings.deploy_worker"
 WORKER_BOOT = "import worker.boot; worker.boot.enter(); "
 
 
-def start(settings_module, environment, *, path=()):
+def start(
+    settings_module: str, environment: Mapping[str, str], *, path: Sequence[Path] = ()
+) -> subprocess.CompletedProcess[str]:
     program = WORKER_BOOT + PROGRAM if settings_module == WORKER_SETTINGS else PROGRAM
     return subprocess.run(  # noqa: S603 - a fixed interpreter and a fixed program
         [sys.executable, "-c", program],
@@ -188,12 +199,12 @@ def start(settings_module, environment, *, path=()):
     )
 
 
-def refusal(result) -> str:
+def refusal(result: subprocess.CompletedProcess[str]) -> str:
     assert result.returncode != 0 and "started" not in result.stdout, result.stdout
     return result.stderr.strip().splitlines()[-1]
 
 
-def test_the_image_api_profile_refuses_the_fixture_trust():
+def test_the_image_api_profile_refuses_the_fixture_trust() -> None:
     refused = start("config.settings.customer_http", {"KODERA_AUTH_TRUST": FIXTURE_TRUST})
     assert refusal(refused) == f"django.core.exceptions.ImproperlyConfigured: {TRUST_REFUSED}"
 
@@ -202,7 +213,7 @@ def test_the_image_api_profile_refuses_the_fixture_trust():
     "profile",
     ["config.settings.customer_http", "config.settings.job_queue", "config.settings.deploy"],
 )
-def test_a_deployable_profile_refuses_the_fixture_staff_issuer(profile):
+def test_a_deployable_profile_refuses_the_fixture_staff_issuer(profile: str) -> None:
     environment = {"KODERA_AUTH_TRUST": FIXTURE_TRUST, "KODERA_STAFF_ISSUER": FIXTURE_STAFF}
     if profile == "config.settings.deploy":
         # Deployment validates trust first; isolate the independent staff issuer guard.
@@ -213,7 +224,7 @@ def test_a_deployable_profile_refuses_the_fixture_staff_issuer(profile):
 
 
 @pytest.mark.parametrize("profile", ["config.settings.e2e", "config.settings.e2e_operator"])
-def test_the_end_to_end_profiles_admit_the_fixture(profile):
+def test_the_end_to_end_profiles_admit_the_fixture(profile: str) -> None:
     environment = {"KODERA_AUTH_TRUST": FIXTURE_TRUST, "KODERA_STAFF_ISSUER": FIXTURE_STAFF}
     started = start(profile, environment)
     assert started.returncode == 0, started.stderr[-2000:]
@@ -221,7 +232,9 @@ def test_the_end_to_end_profiles_admit_the_fixture(profile):
 
 
 @pytest.mark.parametrize("base", ["e2e", "e2e_operator"])
-def test_a_profile_built_on_an_end_to_end_profile_refuses_to_load(tmp_path, base):
+def test_a_profile_built_on_an_end_to_end_profile_refuses_to_load(
+    tmp_path: Path, base: str
+) -> None:
     (tmp_path / "built_on_e2e_fixture.py").write_text(f"from config.settings.{base} import *\n")
     refused = start("built_on_e2e_fixture", {}, path=[tmp_path])
     assert refusal(refused) == (
@@ -238,7 +251,7 @@ def settings_modules() -> list[str]:
     )
 
 
-def test_only_the_end_to_end_profiles_admit_loopback_issuers():
+def test_only_the_end_to_end_profiles_admit_loopback_issuers() -> None:
     # Every settings module, started on its own with no identity input: the permission is True in
     # exactly the isolated test and two end-to-end profiles, and absent or False elsewhere.
     admitting = set()
@@ -258,9 +271,9 @@ def test_only_the_end_to_end_profiles_admit_loopback_issuers():
     )
 
 
-def permission_assignments(root):
+def permission_assignments(root: Path) -> dict[str, list[str]]:
     # Only persistence derives permission from the selected profile; the deploy profiles deny it.
-    assigned = {}
+    assigned: dict[str, list[str]] = {}
     for path in sorted((root / "config").rglob("*.py")):
         for node in ast.walk(ast.parse(path.read_text(), filename=str(path))):
             targets = (
@@ -272,13 +285,15 @@ def permission_assignments(root):
             )
             for target in targets:
                 if isinstance(target, ast.Name) and target.id == "KODERA_LOOPBACK_ISSUERS":
+                    assert isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign)
+                    assert node.value is not None
                     assigned.setdefault(path.relative_to(root).as_posix(), []).append(
                         ast.unparse(node.value)
                     )
     return assigned
 
 
-def assert_permission_assignments(root):
+def assert_permission_assignments(root: Path) -> None:
     assert permission_assignments(root) == {
         "config/settings/persistence.py": ["loopback_profile(os.environ)"],
         "config/settings/deploy.py": ["False"],
@@ -287,11 +302,11 @@ def assert_permission_assignments(root):
     }, "loopback permission assignment differs from the closed profile policy"
 
 
-def test_the_permission_is_assigned_once_from_the_selected_profile():
+def test_the_permission_is_assigned_once_from_the_selected_profile() -> None:
     assert_permission_assignments(ROOT)
 
 
-def test_deployment_loopback_permission_mutations_refuse(tmp_path):
+def test_deployment_loopback_permission_mutations_refuse(tmp_path: Path) -> None:
     config = tmp_path / "config/settings"
     config.mkdir(parents=True)
     (config / "persistence.py").write_text((ROOT / "config/settings/persistence.py").read_text())
@@ -339,7 +354,7 @@ def test_deployment_loopback_permission_mutations_refuse(tmp_path):
         "",
     ],
 )
-def test_loopback_startup_permission_requires_the_exact_test_selector(selector):
+def test_loopback_startup_permission_requires_the_exact_test_selector(selector: Any) -> None:
     assert loopback_profile({"DJANGO_SETTINGS_MODULE": selector}) is False
 
 
@@ -347,11 +362,11 @@ def test_loopback_startup_permission_requires_the_exact_test_selector(selector):
     "profile",
     ["config.settings.customer_http", "config.settings.job_queue", "config.settings.deploy"],
 )
-def test_loopback_startup_deployable_profiles_still_refuse_pinned_trust(profile):
+def test_loopback_startup_deployable_profiles_still_refuse_pinned_trust(profile: str) -> None:
     assert_loopback_startup_deployed_refusal(loopback_startup(profile))
 
 
-def assert_loopback_startup_deployed_refusal(result):
+def assert_loopback_startup_deployed_refusal(result: Any) -> None:
     assert result.returncode != 0, "LoopbackStartupDeployableProfileAdmitted"
     assert not result.stdout
     assert result.stderr.strip().splitlines()[-1] == (
@@ -359,7 +374,7 @@ def assert_loopback_startup_deployed_refusal(result):
     )
 
 
-def loopback_startup_policy(path):
+def loopback_startup_policy(path: Any) -> Any:
     source = path.read_text()
     assignments = [
         node
@@ -379,7 +394,7 @@ def loopback_startup_policy(path):
     return source, value, profiles
 
 
-def assert_loopback_startup_profile_inventory(profiles):
+def assert_loopback_startup_profile_inventory(profiles: Any) -> None:
     assert profiles == {
         "config.settings.test",
         "config.settings.e2e",
@@ -388,7 +403,9 @@ def assert_loopback_startup_profile_inventory(profiles):
 
 
 @pytest.mark.parametrize("mutation", ["remove-test", "add-customer-http"])
-def test_loopback_startup_policy_mutations_are_observed_in_real_startup(tmp_path, mutation):
+def test_loopback_startup_policy_mutations_are_observed_in_real_startup(
+    tmp_path: Path, mutation: Any
+) -> None:
     root = tmp_path / "profile-mutation"
     shutil.copytree(
         ROOT / "config", root / "config", ignore=shutil.ignore_patterns("__pycache__", "*.pyc")
@@ -442,17 +459,20 @@ def test_loopback_startup_policy_mutations_are_observed_in_real_startup(tmp_path
 
 
 @pytest.mark.parametrize("mode", ["test", "live"])
-def test_deploy_admits_stripe_restricted_key_with_signed_reconciliation_webhook(mode):
+def test_deploy_admits_stripe_restricted_key_with_signed_reconciliation_webhook(mode: str) -> None:
     result = start(
         "config.settings.deploy",
         {
             "KODERA_STRIPE_SECRET_KEY": "rk_" + mode + "_" + "synthetic0123456789",
             "KODERA_STRIPE_WEBHOOK_SECRET": "whsec_" + "synthetic",
+            "KODERA_STRIPE_PLATFORM_ACCOUNT_ID": (
+                "acct_1UgN9ORytJJnrEun" if mode == "live" else "acct_1UgN9jRu1W0izUsy"
+            ),
         },
     )
     assert result.returncode == 0, result.stderr
 
 
-def test_deploy_without_payments_still_starts():
+def test_deploy_without_payments_still_starts() -> None:
     result = start("config.settings.deploy", {})
     assert result.returncode == 0, result.stderr

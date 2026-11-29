@@ -61,7 +61,7 @@ RESERVED_TENANT_SLUGS = (
 def is_reserved_tenant_slug(slug: str) -> bool:
     """A label no tenant may take: the rule the ordering service and checkSlugAvailability apply,
     and that the model's check constraint mirrors in its own expression."""
-    return slug in RESERVED_TENANT_SLUGS or slug.startswith("xn--")
+    return slug in RESERVED_TENANT_SLUGS or slug.startswith(("xn--", "ret-"))
 
 
 class Tenant(StoredModel):

@@ -13,12 +13,13 @@ of two concurrent changes computes its set after the earlier one committed, so i
 
 import logging
 import re
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
 from django.db import connection, transaction
-from django.db.models import Q
+from django.db.models import F, Q
 from django.utils import timezone
 
 from apps.audit.services import record_channel_set_refused
@@ -195,7 +196,7 @@ def channel_set_input(workspace_id: UUID) -> tuple[list[str], list[dict[str, Any
         .exclude(lifecycle=DELETED)
         .values_list("id", flat=True)
     )
-    guest_grants: dict[UUID, list[dict[str, str]]] = {}
+    guest_grants: dict[UUID, list[dict[str, Any]]] = {}
     for grant in SingleChannelGuestGrant.objects.filter(
         single_channel__workspace_id=workspace_id,
         revoked_at__isnull=True,
@@ -205,9 +206,13 @@ def channel_set_input(workspace_id: UUID) -> tuple[list[str], list[dict[str, Any
         guest_identity__user__enabled=True,
         guest_identity__user__deleted_at__isnull=True,
     ).order_by("matrix_user_id"):
-        guest_grants.setdefault(grant.single_channel_id, []).append(
-            {"user_id": grant.matrix_user_id, "room_id": grant.matrix_room_id}
-        )
+        grant_entry: dict[str, Any] = {
+            "user_id": grant.matrix_user_id,
+            "room_id": grant.matrix_room_id,
+        }
+        if grant.allow_calls:
+            grant_entry["call_expires_at"] = int(grant.expires_at.timestamp())
+        guest_grants.setdefault(grant.single_channel_id, []).append(grant_entry)
 
     for channel_id, (access, name, topic) in sorted(
         resolve_all(workspace_id).items(),
@@ -505,6 +510,9 @@ def apply_result(
     ready: dict[str, str],
     failed: list[str],
     notices_posted: list[str],
+    channel_rooms: dict[str, str] | None = None,
+    deleted_channel_rooms: dict[str, str] | None = None,
+    checked_deleted_channel_ids: list[str] | None = None,
 ) -> None:
     """§13.3, in the transaction that records the result. Each channel takes a result whose
     revision is at least the one that last set its room state; an id that is not a non-deleted
@@ -513,17 +521,48 @@ def apply_result(
     # its command, then the workspace, then channels and notices, then (on a retry) the heads.
     workspace_id = lock_workspace(organisation_id)
     if workspace_id is None:
+        if deleted_channel_rooms or checked_deleted_channel_ids:
+            raise ValueError("deleted channel workspace scope missing")
         return
+    deleted = Channel.objects.filter(workspace_id=workspace_id, lifecycle=DELETED)
+    for channel_id, room in (deleted_channel_rooms or {}).items():
+        found = _uuid(channel_id)
+        if found is None:
+            raise ValueError("deleted channel binding scope mismatch")
+        updated = deleted.filter(id=found, matrix_room_id="").update(matrix_room_id=room)
+        if not updated:
+            winner = (
+                Channel.objects.filter(id=found, workspace_id=workspace_id)
+                .values_list("matrix_room_id", flat=True)
+                .first()
+            )
+            if winner != room or not deleted.filter(id=found).exists():
+                raise ValueError("deleted channel room binding conflict")
+    checked = checked_deleted_channel_ids or []
+    targets = deleted.filter(id__in=[UUID(pk) for pk in checked], matrix_room_id="")
+    if targets.count() != len(checked):
+        raise ValueError("checked deleted channel scope or binding conflict")
+    targets.update(legacy_room_checked_at=timezone.now())
     current = Channel.objects.filter(
         workspace_id=workspace_id, room_state_revision__lte=revision
     ).exclude(lifecycle=DELETED)
     for channel_id, etag in ready.items():
         found = _uuid(channel_id)
         if found is not None:
-            current.filter(id=found).update(
+            target = current.filter(id=found)
+            reported_room = (channel_rooms or {}).get(str(found))
+            if reported_room:
+                # A room binding is durable. A conflicting acknowledgement fails the
+                # channel without replacing the binding or its last applied access tag.
+                target.exclude(matrix_room_id="").exclude(matrix_room_id=reported_room).update(
+                    room_state=Channel.RoomState.FAILED, room_state_revision=revision
+                )
+                target = target.filter(matrix_room_id__in=["", reported_room])
+            target.update(
                 room_state=Channel.RoomState.READY,
                 applied_access_etag=etag,
                 room_state_revision=revision,
+                **({"matrix_room_id": reported_room} if reported_room else {}),
             )
     failing = [found for found in map(_uuid, failed) if found is not None]
     current.filter(id__in=failing).update(
@@ -533,3 +572,31 @@ def apply_result(
     ChannelNotice.objects.filter(
         id__in=posted, channel__workspace_id=workspace_id, acknowledged_at__isnull=True
     ).update(acknowledged_at=timezone.now())
+
+
+def durable_channel_room_bindings(
+    *, organisation_id: UUID, channel_ids: Sequence[UUID]
+) -> dict[UUID, str]:
+    """Current Core room bindings scoped to the requested organisation and channels."""
+    return dict(
+        Channel.objects.filter(workspace__organisation_id=organisation_id, id__in=channel_ids)
+        .exclude(matrix_room_id="")
+        .values_list("id", "matrix_room_id")
+    )
+
+
+def legacy_deleted_channel_ids(
+    *, organisation_id: UUID, exclude_ids: Sequence[UUID] = ()
+) -> list[str]:
+    """Bound each dedicated-agent recovery command; later commands pick up remaining rows."""
+    return [
+        str(pk)
+        for pk in Channel.objects.filter(
+            workspace__organisation_id=organisation_id,
+            lifecycle=DELETED,
+            matrix_room_id="",
+        )
+        .exclude(id__in=exclude_ids)
+        .order_by(F("legacy_room_checked_at").asc(nulls_first=True), "id")
+        .values_list("id", flat=True)[:50]
+    ]

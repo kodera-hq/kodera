@@ -565,7 +565,10 @@ CASES = (
         "post",
         ORG,
         "apps.orgs.privacy_selectors.PrivacyHttpError",
-        ("apps.orgs.api.privacy.admit_privacy_request",),
+        (
+            "apps.orgs.api.privacy.authorise_workspace_deletion_post",
+            "apps.orgs.api.privacy.admit_privacy_request",
+        ),
         error_args=("identity-unknown",),
     ),
     Case(

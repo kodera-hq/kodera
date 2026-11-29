@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import pytest
 from customer_http_fixtures import configure, http_signer as http_signer, token, trust_entry
+from django.db import connection
 from django.test import Client, override_settings
 from django.utils import timezone
 from test_access_tokens import frozen_clock as frozen_clock
@@ -105,6 +106,21 @@ def test_real_http_link_creation_is_idempotent_and_revocation_is_immediate(world
     assert WorkspaceInviteLink.objects.count() == 1
     code = created.json()["code"]
     assert not WorkspaceInviteLink.objects.filter(code_digest=code).exists()
+    preview = client.post(
+        "/api/v1/workspace-invites/preview",
+        data=json.dumps({"code": code}),
+        content_type="application/json",
+        HTTP_AUTHORIZATION="Bearer " + credentials[3],
+        HTTP_IDEMPOTENCY_KEY=str(uuid4()),
+    )
+    call(preview, "/workspace-invites/preview", "post")
+    assert preview.status_code == 200 and preview.json()["organisationId"] == str(org.id)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT public.idempotency_target_orgs(%s,%s,%s,NULL,%s)",
+            [org.issuer, "synthetic-preview", "/api/v1/workspace-invites/preview", preview.content],
+        )
+        assert org.id in {row[0] for row in cursor.fetchall()}
     response = client.delete(
         path + "/" + created.json()["link"]["id"], HTTP_AUTHORIZATION="Bearer " + credentials[0]
     )

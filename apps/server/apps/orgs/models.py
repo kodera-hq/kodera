@@ -648,6 +648,12 @@ class Invitation(StoredModel):
 
 
 # Register the independently owned privacy persistence model with this application.
+from .lifecycle_models import (  # noqa: E402
+    MatrixErasureRoom as MatrixErasureRoom,
+    OpsWebhookDelivery as OpsWebhookDelivery,
+    WorkspaceActivity as WorkspaceActivity,
+    WorkspaceDeletionRequest as WorkspaceDeletionRequest,
+)
 from .privacy_models import (  # noqa: E402
     AccountErasure as AccountErasure,
     AccountErasureReceipt as AccountErasureReceipt,

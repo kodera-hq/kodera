@@ -205,13 +205,21 @@ function registerCacheWriter(dbName: string): (clean: boolean) => void {
     if (navigator.locks) {
       // Probe before queueing our shared lifetime lock. A subsequent opener sees
       // the lock, including in another tab. The browser releases it on tab exit.
-      void navigator.locks.request(key, { ifAvailable: true }, (lock) => {
-        exclusive = lock !== null
-      }).catch(() => { exclusive = false })
-      const lifetime = new Promise<void>((resolve) => { release = resolve })
-      void navigator.locks.request(key, { mode: 'shared' }, () => lifetime).catch(() => {
-        exclusive = false
+      void navigator.locks
+        .request(key, { ifAvailable: true }, (lock) => {
+          exclusive = lock !== null
+        })
+        .catch(() => {
+          exclusive = false
+        })
+      const lifetime = new Promise<void>((resolve) => {
+        release = resolve
       })
+      void navigator.locks
+        .request(key, { mode: 'shared' }, () => lifetime)
+        .catch(() => {
+          exclusive = false
+        })
     } else {
       const prefix = `${key}/`
       const pin = prefix + owner
@@ -255,8 +263,8 @@ export function recordDocsOfflineDatabase(dbName: string): void {
       : []
     const next = [...existing, dbName]
     while (next.length > MAX_REGISTERED_DATABASES) {
-      const index = next.findIndex((name) =>
-        name !== dbName && window.localStorage.getItem(cacheMarker(name)) === 'clean'
+      const index = next.findIndex(
+        (name) => name !== dbName && window.localStorage.getItem(cacheMarker(name)) === 'clean'
       )
       if (index < 0) break
       const evicted = next[index]!
@@ -475,7 +483,10 @@ export class CollabSessionController {
     if (this.fetchSession) this.status = 'connecting'
     const nonOrdinaryBoundary =
       this.roomBoundary !== undefined && !permitsPlaintext(this.roomBoundary)
-    if ((this.confidential && !this.hasCipherAuthority()) || (nonOrdinaryBoundary && !this.confidential)) {
+    if (
+      (this.confidential && !this.hasCipherAuthority()) ||
+      (nonOrdinaryBoundary && !this.confidential)
+    ) {
       this.status = 'forbidden'
     }
     this.publishLocalAwareness(null)
@@ -485,8 +496,7 @@ export class CollabSessionController {
     this.awareness.on('change', this.handleAwarenessChange)
     this.awareness.on('update', this.handleAwarenessBroadcast)
 
-    const forbidsPlaintextPersistence =
-      this.confidential?.required === true || nonOrdinaryBoundary
+    const forbidsPlaintextPersistence = this.confidential?.required === true || nonOrdinaryBoundary
     if (forbidsPlaintextPersistence) {
       purgeProtectedDocsOfflineDatabases(this.scopeKey, this.documentId)
     }
@@ -534,7 +544,9 @@ export class CollabSessionController {
         }
       }
       this.unregisterLogoutCleanup = registerLocalSessionCleanup(closePersistence)
-      this.unregisterDocsCleanup = registerDocsCollabCleanup(closePersistence)
+      this.unregisterDocsCleanup = registerDocsCollabCleanup((organisationId) => {
+        if (organisationId === undefined || organisationId === this.scopeKey) closePersistence()
+      })
     } catch {
       this.releaseCacheWriter?.(false)
       this.releaseCacheWriter = undefined
@@ -1120,8 +1132,7 @@ export class CollabSessionController {
             if (this.confidential) {
               const peerVector = decoding.readVarUint8Array(decoder)
               const diff = Y.encodeStateAsUpdate(this.ydoc, peerVector)
-              const isEmptyDiff =
-                diff.byteLength === 2 && diff[0] === 0 && diff[1] === 0
+              const isEmptyDiff = diff.byteLength === 2 && diff[0] === 0 && diff[1] === 0
               if (!isEmptyDiff && socket.readyState === 1) {
                 const reply = encodeSyncFrame((encoder) => {
                   encoding.writeVarUint(encoder, syncProtocol.messageYjsSyncStep2)
@@ -1229,9 +1240,9 @@ export class CollabSessionController {
       // clocks and delete sets against updates actually received from the relay.
       this.releaseCacheWriter?.(
         this.offlineSynced &&
-        this.ydoc.store.pendingStructs === null &&
-        this.ydoc.store.pendingDs === null &&
-        Y.equalSnapshots(Y.snapshot(this.serverDoc), Y.snapshot(this.ydoc))
+          this.ydoc.store.pendingStructs === null &&
+          this.ydoc.store.pendingDs === null &&
+          Y.equalSnapshots(Y.snapshot(this.serverDoc), Y.snapshot(this.ydoc))
       )
       this.releaseCacheWriter = undefined
       this.serverDoc.destroy()

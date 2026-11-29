@@ -1,30 +1,47 @@
 """Uniform workspace destinations on Passport, Me and Tenant HTTP reads."""
 
+from collections.abc import Callable
+from typing import Any, TypedDict, cast
+
 import pytest
 from customer_http_fixtures import (
-    configure,
+    configure as _configure,
     http_signer as http_signer,
     http_world as http_world,
-    token,
-    trust_entry,
+    token as _token,
+    trust_entry as _trust_entry,
 )
 from django.core.exceptions import ImproperlyConfigured
 from django.db import transaction
 from django.test import Client
 from django.utils import timezone
 from test_access_tokens import frozen_clock as frozen_clock
-from test_customer_persistence_models import anchor_models, identity
-from test_workspace_onboarding import call
+from test_customer_persistence_models import anchor_models as _anchor_models, identity as _identity
+from test_workspace_onboarding import call as _call
 
 from apps.tenancy.models import Tenant
 from config.environment import community_origin
 from core.links import workspace_destination_url, workspace_hosting_mode
 from core.passport import compute_pkce_s256
 
+# The shared fixture factories expose dynamic worlds and HTTP projections.
+configure = cast(Callable[..., Any], _configure)
+token = cast(Callable[..., Any], _token)
+trust_entry = cast(Callable[..., Any], _trust_entry)
+anchor_models = cast(Callable[..., Any], _anchor_models)
+identity = cast(Callable[..., Any], _identity)
+call = cast(Callable[..., Any], _call)
+
+
+class AuthorizationHeaders(TypedDict):
+    HTTP_AUTHORIZATION: str
+
 
 @pytest.mark.django_db(transaction=True)
 @pytest.mark.parametrize("origins", ["relative", "app", "split"])
-def test_destination_projections_match_across_realms(settings, http_signer, origins):  # noqa: F811
+def test_destination_projections_match_across_realms(
+    settings: Any, http_signer: Any, origins: str
+) -> None:  # noqa: F811
     settings.KODERA_APP_ORIGIN = None if origins == "relative" else "https://app.customer.test"
     settings.KODERA_COMMUNITY_ORIGIN = (
         "https://community.customer.test" if origins == "split" else None
@@ -94,7 +111,7 @@ def test_destination_projections_match_across_realms(settings, http_signer, orig
     )
     client = Client()
     bearer = token(http_signer, entries[0][0].issuer, subject="destination-person")
-    headers = {"HTTP_AUTHORIZATION": f"Bearer {bearer}"}
+    headers: AuthorizationHeaders = {"HTTP_AUTHORIZATION": f"Bearer {bearer}"}
     passport = call(
         client.get("/api/v1/auth/passport/workspaces", **headers),
         "/auth/passport/workspaces",
@@ -102,7 +119,7 @@ def test_destination_projections_match_across_realms(settings, http_signer, orig
     )
     me = call(client.get("/api/v1/me", **headers), "/me", "get")
     assert passport.status_code == me.status_code == 200
-    deliveries = []
+    deliveries: list[Any] = []
     settings.KODERA_PASSPORT_HMAC_KEY = "destination-test-hmac-key-0000000000000000"
     settings.KODERA_PASSPORT_DELIVERY_SINK = deliveries.append
     verifier = "destination-pkce-verifier-000000000000000000000000"
@@ -127,7 +144,7 @@ def test_destination_projections_match_across_realms(settings, http_signer, orig
     )
     assert verified.status_code == 200
 
-    def without_active(entries):
+    def without_active(entries: Any) -> Any:
         return [
             {key: value for key, value in entry.items() if key != "active"} for entry in entries
         ]
@@ -174,19 +191,19 @@ def test_destination_projections_match_across_realms(settings, http_signer, orig
 
 
 @pytest.mark.parametrize("profile", ["espace-shared-v1", "espace-shared-v2"])
-def test_shared_profiles_determine_hosting_even_without_shared_realm(profile):
+def test_shared_profiles_determine_hosting_even_without_shared_realm(profile: str) -> None:
     assert workspace_hosting_mode(profile_ref=profile) == "shared"
     assert workspace_hosting_mode(profile_ref="sovereign-pro2-s-v1") == "dedicated"
 
 
-def test_community_flag_uses_the_canonical_route(settings):
+def test_community_flag_uses_the_canonical_route(settings: Any) -> None:
     settings.KODERA_COMMUNITY_ORIGIN = "https://community.customer.test"
     assert workspace_destination_url(slug="legacy-team", is_default_community=True) == (
         "https://community.customer.test/community/workspace"
     )
 
 
-def test_optional_community_origin_configuration():
+def test_optional_community_origin_configuration() -> None:
     assert community_origin({}) is None
     assert community_origin({"KODERA_COMMUNITY_ORIGIN": ""}) is None
     assert community_origin({"KODERA_COMMUNITY_ORIGIN": "https://community.customer.test"}) == (
@@ -202,12 +219,17 @@ def test_optional_community_origin_configuration():
 
 
 @pytest.mark.django_db
-def test_identity_only_reader_omits_unknown_hosting_mode(http_world, monkeypatch):
-    from customer_http_fixtures import request
+def test_identity_only_reader_omits_unknown_hosting_mode(
+    http_world: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from customer_http_fixtures import request as _request
 
-    from apps.identity import passport, services
+    request = cast(Callable[..., Any], _request)
 
-    monkeypatch.setattr(services, "organisation_tenant_profiles", lambda **_: None)
+    from apps.identity import passport
+    from apps.tenancy import selectors as tenancy
+
+    monkeypatch.setattr(tenancy, "can_read_tenant_profiles", lambda: False)
     monkeypatch.setattr(passport, "organisation_tenant_profiles", lambda **_: None)
     response = request(http_world.client, http_world.credential)
     assert response.status_code == 200
@@ -224,7 +246,7 @@ def test_identity_only_reader_omits_unknown_hosting_mode(http_world, monkeypatch
 
 
 @pytest.mark.django_db
-def test_tenant_profile_projection_uses_newest_non_deleted_tenant(http_world):
+def test_tenant_profile_projection_uses_newest_non_deleted_tenant(http_world: Any) -> None:
     from apps.tenancy.selectors import organisation_tenant_profiles
 
     org = http_world.first
@@ -249,7 +271,9 @@ def test_tenant_profile_projection_uses_newest_non_deleted_tenant(http_world):
 
 
 @pytest.mark.django_db
-def test_profile_query_respects_identity_only_and_column_scoped_reader_grants(http_world):
+def test_profile_query_respects_identity_only_and_column_scoped_reader_grants(
+    http_world: Any,
+) -> None:
     from django.db import connection
 
     from apps.tenancy.selectors import organisation_tenant_profiles

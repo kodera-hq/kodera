@@ -46,12 +46,14 @@ def test_a_pass_runs_the_revocation_first_and_the_mail_within_its_budget(closed)
         ("run_realm_deliveries", ("--once",)),
         ("send_invitations", ("--once",)),
         ("send_support_tickets", ("--once",)),
+        ("reap_inactive_freemium_workspaces", ("--once", "--budget-s", "10")),
+        ("run_ops_webhooks", ("--once", "--budget-s", "10")),
         ("run_deliveries", ("--once", "--budget-s", "20")),
         ("purge_idempotency", ("--once",)),
     ]
-    assert (report.ok, report.failed) == (5, 0)
+    assert (report.ok, report.failed) == (7, 0)
     # A connection one run broke never fails the next.
-    assert len(closed) == 5
+    assert len(closed) == 7
 
 
 def test_a_refused_run_does_not_hold_back_the_next(caplog):
@@ -59,7 +61,7 @@ def test_a_refused_run_does_not_hold_back_the_next(caplog):
     outcomes = {"send_invitations": CommandError("no contact seal key")}
     report = command().run_pass(Never(), runner(outcomes, calls))
     assert [name for name, _ in calls] == NAMES
-    assert (report.ok, report.failed) == (4, 1)
+    assert (report.ok, report.failed) == (6, 1)
     assert "send_invitations refused: no contact seal key" in caplog.text
 
 
@@ -70,7 +72,7 @@ def test_a_deployment_without_a_support_mailbox_still_delivers_the_other_mails(c
     assert [name for name, _ in calls] == NAMES
     assert ("run_deliveries", ("--once", "--budget-s", "20")) in calls
     assert calls[-1] == ("purge_idempotency", ("--once",))
-    assert (report.ok, report.failed) == (4, 1)
+    assert (report.ok, report.failed) == (6, 1)
     assert "send_support_tickets refused: support ticket mails refused" in caplog.text
 
 

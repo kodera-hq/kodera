@@ -33,6 +33,7 @@ from django.utils import timezone
 
 from apps.audit.services import record_authz_denied, record_structure_event
 from apps.engine_intents.channel_sets import MAX_CHANNELS, ChannelSetError
+from apps.orgs.activity import touch_workspace_activity
 from apps.orgs.actor_selectors import (
     TenantCaller,
     TenantCallerNotFoundError,
@@ -642,6 +643,7 @@ def emit(write: Write, reason: str) -> None:
 
 
 def record(write: Write, action: str, target_id: UUID, metadata: dict[str, object]) -> None:
+    touch_workspace_activity(write.caller.organisation_id)
     record_structure_event(
         action=action,
         organisation_id=write.caller.organisation_id,
@@ -900,3 +902,8 @@ def found[Row](row: Row | None) -> Row:
     if row is None:
         raise WorkspaceNotFoundError()
     return row
+
+
+def record_workspace_activity(organisation_id: UUID) -> None:
+    """Credit a successful administrative operation to its workspace."""
+    touch_workspace_activity(organisation_id)

@@ -1,4 +1,4 @@
-"""Every current leaf bounds its DDL and reverses; model DDL is qualified in order too."""
+"""Every current leaf bounds its DDL; model and lifecycle migrations roundtrip in order."""
 
 from contextlib import contextmanager, nullcontext
 from functools import wraps
@@ -10,6 +10,13 @@ from test_customer_persistence_migrations import empty_database
 from test_workspace_metadata_schema import schema_objects
 
 MODEL_MIGRATIONS = {
+    ("workspaces", "0023_channel_matrix_room_binding"),
+    ("workspaces", "0024_matrix_v12_room_id_guards"),
+    ("orgs", "0039_matrix_erasure_recovery_bindings"),
+    ("billing", "0030_dedicated_kodera_stripe_platform_account"),
+    ("extensions", "0015_marketplace_entitlement_stripe_binding"),
+    ("orgs", "0041_object_progress_and_destination_cooldown"),
+    ("orgs", "0042_matrix_erasure_state_absent_verified"),
     ("billing", "0017_creditnote_accounting_event_at_and_more"),
     ("orgs", "0024_privacyerasure_erasurereceipt"),
     ("orgs", "0028_accounterasure"),
@@ -20,7 +27,16 @@ MODEL_MIGRATIONS = {
     ("extensions", "0007_workspace_cutoff"),
     ("extensions", "0009_approved_erasure_admission"),
 }
-CURRENT_DDL_MIGRATIONS = MODEL_MIGRATIONS | {
+LIFECYCLE_DDL_MIGRATIONS = {
+    ("workspaces", "0022_custom_emojis_scheduled_messages_and_labs"),
+    ("orgs", "0038_workspace_lifecycle_and_finops_guard"),
+    ("orgs", "0040_workspace_replay_purge_scope"),
+    ("orgs", "0043_matrix_erasure_v1_completion_guard"),
+    ("idempotency", "0003_workspace_privacy_scope"),
+    ("tenancy", "0007_shared_realm_tenant_slug_release"),
+}
+ROUNDTRIP_MIGRATIONS = MODEL_MIGRATIONS | LIFECYCLE_DDL_MIGRATIONS
+CURRENT_DDL_MIGRATIONS = ROUNDTRIP_MIGRATIONS | {
     ("billing", "0013_billing_documents_vies"),
     ("billing", "0014_explicit_issuer_country"),
     ("billing", "0015_dunning_checkpoints"),
@@ -42,6 +58,16 @@ CURRENT_DDL_MIGRATIONS = MODEL_MIGRATIONS | {
     ("workspaces", "0009_workspace_moderation"),
 }
 FAULT_MIGRATION = ("orgs", "0024_privacyerasure_erasurereceipt")
+RETENTION_APPS = {
+    "identity",
+    "orgs",
+    "extensions",
+    "billing",
+    "legal",
+    "workspaces",
+    "idempotency",
+    "tenancy",
+}
 
 
 @contextmanager
@@ -73,8 +99,10 @@ def finite_ddl(database, monkeypatch, missing_timeout):
             head = sqlparse.format(part, strip_comments=True).lstrip().upper()
             if active == (*FAULT_MIGRATION, missing_timeout) and head.startswith("SET LOCAL "):
                 continue
-            if head.startswith(("CREATE ", "ALTER ", "DROP ")) and not head.startswith(
-                'CREATE TABLE "DJANGO_MIGRATIONS"'
+            # Lifecycle patches also install function DDL inside DO blocks.
+            lifecycle_block = head.startswith("DO ") and active[:2] in LIFECYCLE_DDL_MIGRATIONS
+            if (head.startswith(("CREATE ", "ALTER ", "DROP ")) or lifecycle_block) and not (
+                head.startswith('CREATE TABLE "DJANGO_MIGRATIONS"')
             ):
                 execute(
                     "SELECT current_setting('lock_timeout'), current_setting('statement_timeout')",
@@ -109,12 +137,8 @@ def finite_ddl(database, monkeypatch, missing_timeout):
 
 
 def current_targets(executor):
-    targets = [
-        node
-        for node in executor.loader.graph.leaf_nodes()
-        if node[0] in {"identity", "orgs", "extensions", "billing", "legal"}
-    ]
-    assert {node[0] for node in targets} == {"identity", "orgs", "extensions", "billing", "legal"}
+    targets = [node for node in executor.loader.graph.leaf_nodes() if node[0] in RETENTION_APPS]
+    assert {node[0] for node in targets} == RETENTION_APPS
     return targets
 
 
@@ -139,7 +163,7 @@ def test_current_leaves_bound_each_forward_migration_ddl(
 
 
 @pytest.mark.parametrize("missing_timeout", [None, "reverse"])
-def test_each_model_only_migration_bounds_its_reversible_ddl_before_descendants(
+def test_each_model_and_lifecycle_migration_bounds_its_reversible_ddl_before_descendants(
     transactional_db, django_db_blocker, monkeypatch, missing_timeout
 ):
     outcome = (
@@ -160,7 +184,7 @@ def test_each_model_only_migration_bounds_its_reversible_ddl_before_descendants(
                     (m.app_label, m.name, back) for m, back in executor.migration_plan([key])
                 ] == [(*key, False)]
                 executor.migrate([key])
-                if key not in MODEL_MIGRATIONS:
+                if key not in ROUNDTRIP_MIGRATIONS:
                     continue
                 assert all(operation.reversible for operation in migration.operations)
                 before = schema_objects(database)
@@ -173,13 +197,13 @@ def test_each_model_only_migration_bounds_its_reversible_ddl_before_descendants(
                 reverse_plan = executor.migration_plan(previous)
                 assert [(m.app_label, m.name, back) for m, back in reverse_plan] == [
                     (*key, True)
-                ], "model-only roundtrip must not reverse statutory operations or descendants"
+                ], "roundtrip must reverse only the selected migration before its descendants"
                 executor.migrate(previous)
                 MigrationExecutor(database).migrate([key])
                 assert schema_objects(database) == before
             assert {
                 (*key, direction)
-                for key in MODEL_MIGRATIONS
+                for key in ROUNDTRIP_MIGRATIONS
                 for direction in ("forward", "reverse")
             } <= observed
     if missing_timeout is not None:

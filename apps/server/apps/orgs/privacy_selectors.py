@@ -136,6 +136,38 @@ def _lifecycle(row: Any, scope: str, kind: str) -> dict[str, Any]:
     }
 
 
+def authorise_workspace_deletion_post(
+    request: HttpRequest,
+    verified: VerifiedAccessToken,
+    organisation_id: UUID,
+) -> bool:
+    """Return True when an existing admission row handles replay; else enforce owner authority."""
+    if not is_storable_subject(verified.subject):
+        raise PrivacyHttpError("identity-unknown")
+    from .workspace_deletion import read_admission
+
+    admission = read_admission(
+        organisation_id, verified, key=request.headers.get("Idempotency-Key")
+    )
+    if admission is not None:
+        return True
+    with transaction.atomic():
+        resolved = current_identity_for_organisation(
+            organisation_id=organisation_id, issuer=verified.issuer, subject=verified.subject
+        ) or current_identity(issuer=verified.issuer, subject=verified.subject)
+        if resolved is None:
+            raise PrivacyHttpError("identity-unknown")
+        try:
+            caller = read_tenant_caller(verified=verified, organisation_id=organisation_id)
+        except TenantCallerUnknownError:
+            raise PrivacyHttpError("identity-unknown") from None
+        except TenantCallerNotFoundError:
+            raise PrivacyHttpError("forbidden") from None
+    if caller.role != "org_owner":
+        raise PrivacyHttpError("forbidden")
+    return False
+
+
 @transaction.atomic
 def admit_privacy_request(
     request: HttpRequest,
@@ -144,10 +176,27 @@ def admit_privacy_request(
     request_id: UUID | None,
     kind: str,
     download: bool,
-) -> tuple[bytes, str]:
+) -> tuple[bytes, str, bool | None]:
     if not is_storable_subject(verified.subject):
         raise PrivacyHttpError("identity-unknown")
     scope = "account" if organisation_id is None else "workspace"
+    if organisation_id is not None and kind == "deletion":
+        from .workspace_deletion import check_replay, project, read_admission
+
+        admission = read_admission(
+            organisation_id,
+            verified,
+            request_id=request_id,
+            key=request.headers.get("Idempotency-Key") if request.method == "POST" else None,
+        )
+        if admission is not None:
+            if request.GET:
+                raise PrivacyHttpError("malformed-request")
+            if request.method == "POST":
+                _validate(request, kind)
+                check_replay(request, admission)
+            content, etag = project(admission)
+            return content, etag, True if request.method == "POST" else None
     allowed_states = {"active"} if request.method == "POST" else {"active", "suspended"}
     if organisation_id is None:
         identities = current_identities(issuer=verified.issuer, subject=verified.subject)
@@ -197,6 +246,12 @@ def admit_privacy_request(
         _validate(request, kind)
         if kind == "deletion" and scope == "account":
             _last_owner(person.id)
+        if kind == "deletion" and organisation_id is not None:
+            from .workspace_deletion import admit, project
+
+            admission, replayed = admit(request, verified, organisation_id, person.id)
+            content, etag = project(admission)
+            return content, etag, replayed
         # No HTTP runtime/finalizer is configured. Never call a Core-only producer or cutoff.
         raise PrivacyHttpError("service-unavailable", retry_after_s=60)
     if request_id is None:
@@ -224,4 +279,4 @@ def admit_privacy_request(
         raise PrivacyHttpError("service-unavailable", retry_after_s=60)
     content = json.dumps(_lifecycle(row, scope, kind), sort_keys=True).encode()
     etag = '"' + hashlib.sha256(content).hexdigest() + '"'
-    return content, etag
+    return content, etag, None

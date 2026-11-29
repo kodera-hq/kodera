@@ -408,13 +408,16 @@ INSERT = (
 #   in the erasure's own transaction; once set, the mark is final (migration 0009). Never a
 #   subject, its person or its organisation.
 # - the channel set's result (ESPACE_STRUCTURE.md §13.3), which the Agent API's result path applies:
-#   a channel's room_state, applied_access_etag and room_state_revision, and a notice's
+#   a channel's room_state, applied_access_etag, room_state_revision, matrix_room_id and
+#   legacy_room_checked_at, and a notice's
 #   acknowledged_at. Never anything else of a channel or a notice. The membership hooks lock the
 #   workspace row with `SELECT ... FOR UPDATE`, which the structure_revision grant covers.
 # - orgs_invitation's state, expiry, send and acceptance columns (INVITATIONS.md §7): expiring,
 #   resending, revoking and accepting; never its address, role, token or inviter.
 # - orgs_membership.accepted_at: accepting revives a removed membership of the same person.
 UPDATE_COLUMNS = (
+    ("orgs_workspaceactivity", "last_activity_at"),
+    ("orgs_workspaceactivity", "updated_at"),
     ("workspaces_workspacerole", "name"),
     ("workspaces_workspacerole", "slug"),
     ("workspaces_workspacerole", "kind"),
@@ -873,6 +876,8 @@ UPDATE_COLUMNS = (
     ("workspaces_channel", "room_state"),
     ("workspaces_channel", "applied_access_etag"),
     ("workspaces_channel", "room_state_revision"),
+    ("workspaces_channel", "matrix_room_id"),
+    ("workspaces_channel", "legacy_room_checked_at"),
     ("workspaces_channelnotice", "acknowledged_at"),
     ("workspaces_resourcepolicy", "visibility"),
     ("workspaces_resourcepolicy", "revision"),
@@ -1068,6 +1073,23 @@ EXECUTE_FUNCTIONS = (
 # and HTTP serializer boundary (never exposing `organisation_id`, `order_id`, `tenant_id`,
 # `subscription_id`, or `provider_*`).
 SELECT_COLUMNS = (
+    ("orgs_workspaceactivity", "organisation_id"),
+    ("orgs_workspaceactivity", "last_activity_at"),
+    ("orgs_workspaceactivity", "updated_at"),
+    ("orgs_workspacedeletionrequest", "id"),
+    ("orgs_workspacedeletionrequest", "created_at"),
+    ("orgs_workspacedeletionrequest", "updated_at"),
+    ("orgs_workspacedeletionrequest", "organisation_reference"),
+    ("orgs_workspacedeletionrequest", "requester_user_id"),
+    ("orgs_workspacedeletionrequest", "requester_principal_sha256"),
+    ("orgs_workspacedeletionrequest", "requester_audience"),
+    ("orgs_workspacedeletionrequest", "request_sha256"),
+    ("orgs_workspacedeletionrequest", "authorization_sha256"),
+    ("orgs_workspacedeletionrequest", "idempotency_key"),
+    ("orgs_workspacedeletionrequest", "reason"),
+    ("orgs_workspacedeletionrequest", "status"),
+    ("orgs_workspacedeletionrequest", "erasure_id"),
+    ("orgs_opswebhookdelivery", "dedup_key"),
     *(
         ("legal_acceptance", column)
         for column in ("id", "organisation_id", "order_id", "tenant_id", "document_id", "dpa_id")
@@ -1083,6 +1105,25 @@ SELECT_COLUMNS = (
 # `claim_token`, `dispatched_at`, `github_issue_number`, `dispatch_attempts`, `last_dispatch_error`)
 # populate from SQL DEFAULTs and cannot be forged by the HTTP API role.
 INSERT_COLUMNS = (
+    ("orgs_workspaceactivity", "organisation_id"),
+    ("orgs_workspaceactivity", "last_activity_at"),
+    ("orgs_workspaceactivity", "updated_at"),
+    ("orgs_workspacedeletionrequest", "id"),
+    ("orgs_workspacedeletionrequest", "created_at"),
+    ("orgs_workspacedeletionrequest", "updated_at"),
+    ("orgs_workspacedeletionrequest", "organisation_reference"),
+    ("orgs_workspacedeletionrequest", "requester_user_id"),
+    ("orgs_workspacedeletionrequest", "requester_principal_sha256"),
+    ("orgs_workspacedeletionrequest", "requester_audience"),
+    ("orgs_workspacedeletionrequest", "request_sha256"),
+    ("orgs_workspacedeletionrequest", "authorization_sha256"),
+    ("orgs_workspacedeletionrequest", "idempotency_key"),
+    ("orgs_workspacedeletionrequest", "reason"),
+    ("orgs_opswebhookdelivery", "id"),
+    ("orgs_opswebhookdelivery", "event_type"),
+    ("orgs_opswebhookdelivery", "dedup_key"),
+    ("orgs_opswebhookdelivery", "organisation_id"),
+    ("orgs_opswebhookdelivery", "payload"),
     *(
         ("support_bugreport", column)
         for column in (
@@ -1132,6 +1173,14 @@ def grant_statements(role: str) -> list[str]:
         raise ValueError("a role name is a lower-case identifier")
     column_insert_tables = {table for table, _ in INSERT_COLUMNS}
     statements = [f'GRANT USAGE ON SCHEMA public TO "{role}"']
+    statements += [
+        f'REVOKE SELECT ON TABLE "{table}" FROM "{role}"'  # noqa: S608 - literal identifiers
+        for table in {
+            "orgs_workspaceactivity",
+            "orgs_workspacedeletionrequest",
+            "orgs_opswebhookdelivery",
+        }
+    ]
     statements += [f'GRANT SELECT ON TABLE "{table}" TO "{role}"' for table in SELECT]
     statements += [
         f'GRANT SELECT ("{column}") ON TABLE "{table}" TO "{role}"'

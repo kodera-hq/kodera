@@ -61,12 +61,21 @@ def restore_proximity_test_migrations() -> None:
     targets = [
         node
         for node in executor.loader.graph.leaf_nodes()
-        if node[0] not in {"e2ee", "confidential", "docs"}
+        if node[0] not in {"e2ee", "confidential", "docs", "orgs", "tenancy", "idempotency"}
     ]
     # Document grants depend on e2ee 0002; an older e2ee profile must also target
     # their predecessor rather than simultaneously requesting incompatible leaves.
     targets.extend(
-        [E2EE_0001, ("confidential", None), ("docs", "0012_confidential_collab_admission")]
+        [
+            E2EE_0001,
+            ("confidential", None),
+            ("docs", "0012_confidential_collab_admission"),
+            # Lifecycle inventory needs e2ee 0002; the historical proximity profile
+            # must precede both it and the dependent tenant retirement guard.
+            ("orgs", "0037_organisation_oidc_audience"),
+            ("idempotency", "0002_privacy_cutoff_guard"),
+            ("tenancy", "0006_remove_tenant_tenancy_tenant_slug_not_reserved_and_more"),
+        ]
     )
     executor.migrate(targets)
     after = MigrationExecutor(connection)

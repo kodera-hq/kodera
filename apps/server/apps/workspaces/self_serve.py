@@ -33,12 +33,14 @@ from apps.identity.community import (
 )
 from apps.identity.passport import passport_secret
 from apps.identity.selectors import active_shared_issuer_identity_for_user, is_storable_subject
+from apps.orgs.activity import touch_workspace_activity
 from apps.orgs.intake_services import (
     SLUG,
     held_organisation_or_reservation_slugs,
     is_organisation_or_reservation_slug_taken,
     provision_self_serve_organisation_and_owner,
 )
+from apps.orgs.ops_events import enqueue_created
 from apps.orgs.selectors import count_active_freemium_owned_organisations
 from apps.tenancy.services import (
     create_active_self_serve_tenant,
@@ -378,6 +380,8 @@ def create_self_serve_workspace(
             request_id=request_id,
             allow_member_invites=False,
         )
+        touch_workspace_activity(organisation_id)
+        enqueue_created(organisation_id)
         sync_subscription_quota(
             organisation_id=organisation_id,
             policy_ref=FREEMIUM_POLICY_REF,

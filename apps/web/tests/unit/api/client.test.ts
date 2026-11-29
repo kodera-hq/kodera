@@ -174,6 +174,28 @@ describe('failures', () => {
     expect(failure.status).toBe(502)
   })
 
+  it('normalizes problem media types and preserves problem extensions', async () => {
+    server.use(
+      http.get(
+        `*/api/v1/me`,
+        () =>
+          new Response(
+            JSON.stringify({
+              type: 'https://kodera.io/problems/forbidden',
+              code: 'synthetic-extension',
+              status: 403,
+            }),
+            { status: 403, headers: { 'Content-Type': 'application/problem+json; charset=utf-8' } }
+          )
+      )
+    )
+    const failure = (await coreApi()
+      .GET('/me')
+      .catch((error: unknown) => error)) as ApiProblem
+    expect(failure.code).toBe('synthetic-extension')
+    expect(failure.contentType).toBe('application/problem+json')
+  })
+
   it('reads identity-unknown on `/me` as its registered type, a 403 (contract 0.28.0)', async () => {
     server.use(
       http.get(`*/api/v1/me`, () => problem('https://kodera.io/problems/identity-unknown'))

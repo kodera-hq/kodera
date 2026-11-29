@@ -7,7 +7,7 @@ import { clearSecuritySessions } from '../security/localSecuritySession'
 
 import { getTelemetryScope, purgeTelemetryConsent } from '../../analytics/telemetry/consent'
 import { TelemetryConsentPanel } from './TelemetryConsentPanel'
-import { useId, useState } from 'react'
+import { useEffect, useId, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import type { OrganisationRole } from '../../app/Sidebar'
 import { ApiProblem } from '../../api/client'
@@ -20,6 +20,9 @@ import { StatusPill, type StatusPillState } from '../../ui/StatusPill/StatusPill
 import { TextField } from '../../ui/TextField/TextField'
 import { resolveBillingLocale } from '../billing/billingMessages'
 import {
+  pendingWorkspaceDeletions,
+  subscribeWorkspaceDeletion,
+  trackWorkspaceDeletion,
   getAccountDeletion,
   getAccountExport,
   getAccountExportDownloadLink,
@@ -55,6 +58,35 @@ const DELETION_PILL: Record<PrivacyDeletionStatus, StatusPillState> = {
   cancelled: 'neutral',
 }
 
+const DELETION_PROGRESSION_RANK: Record<PrivacyDeletionStatus, number> = {
+  queued: 1,
+  running: 2,
+  retention_pending: 3,
+  completed: 4,
+  failed: 4,
+  cancelled: 4,
+}
+
+function isStaleDeletionUpdate(
+  current: AnyPrivacyDeletion | null | undefined,
+  incoming: AnyPrivacyDeletion
+): boolean {
+  if (!current || current.id !== incoming.id) return false
+  if (current.status === 'completed' && incoming.status !== 'completed') return true
+  const prevMs = Date.parse(current.updatedAt)
+  const nextMs = Date.parse(incoming.updatedAt)
+  if (Number.isFinite(prevMs) && Number.isFinite(nextMs)) {
+    if (nextMs < prevMs) return true
+    if (
+      nextMs === prevMs &&
+      DELETION_PROGRESSION_RANK[incoming.status] < DELETION_PROGRESSION_RANK[current.status]
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
 export interface WorkspacePrivacyPanelProps {
   org: string
   organisationId: string
@@ -75,7 +107,12 @@ function classifyPrivacyError(
       return { hold503: true, message: copy.proofUnavailableHoldBanner }
     }
     if (error.status === 409) {
-      return { hold503: false, message: copy.conflictLastOwnerError }
+      return {
+        hold503: false,
+        message: error.type?.endsWith('/last-owner-protected')
+          ? copy.conflictLastOwnerError
+          : copy.conflictWorkspaceError,
+      }
     }
     if (error.status === 401 || error.status === 403) {
       return { hold503: false, message: copy.reauthRequiredError }
@@ -271,12 +308,150 @@ export function WorkspacePrivacyPanel({
     initialWorkspaceDeletion ?? null
   )
 
+  const submissionEpochRef = useRef(0)
+  const latestObservedByRequestRef = useRef<Map<string, AnyPrivacyDeletion>>(new Map())
+  const latestDisplayedRef = useRef<AnyPrivacyDeletion | null>(initialWorkspaceDeletion ?? null)
+  const activeDeletion = useRef<{ organisationId: string; requestId: string | null }>({
+    organisationId,
+    requestId: null,
+  })
+  function isSupersededByCutoffDisplay(candidate: AnyPrivacyDeletion): boolean {
+    const shown = latestDisplayedRef.current
+    if (!shown || shown.id === candidate.id) return false
+    if (!['running', 'retention_pending', 'completed'].includes(shown.status)) return false
+    if (['running', 'retention_pending', 'completed'].includes(candidate.status)) return false
+    return Date.parse(candidate.updatedAt) <= Date.parse(shown.updatedAt)
+  }
+  function rememberDeletion(deletion: AnyPrivacyDeletion) {
+    const prior = latestObservedByRequestRef.current.get(deletion.id)
+    if (isStaleDeletionUpdate(prior, deletion) || isSupersededByCutoffDisplay(deletion)) return
+    latestObservedByRequestRef.current.set(deletion.id, deletion)
+    latestDisplayedRef.current = deletion
+    activeDeletion.current = {
+      organisationId,
+      requestId: ['queued', 'running', 'retention_pending'].includes(deletion.status)
+        ? deletion.id
+        : null,
+    }
+    setWorkspaceDeletion(deletion)
+  }
+
+  const initialDeletion = useRef(initialWorkspaceDeletion)
+  useEffect(() => {
+    initialDeletion.current = initialWorkspaceDeletion
+  }, [initialWorkspaceDeletion])
+  useEffect(() => {
+    submissionEpochRef.current += 1
+    latestObservedByRequestRef.current.clear()
+    const initial = initialDeletion.current
+    latestDisplayedRef.current = initial ?? null
+    activeDeletion.current = {
+      organisationId,
+      requestId:
+        initial && ['queued', 'running', 'retention_pending'].includes(initial.status)
+          ? initial.id
+          : null,
+    }
+    if (initial) {
+      latestObservedByRequestRef.current.set(initial.id, initial)
+      if (initial.status === 'queued') {
+        trackWorkspaceDeletion(organisationId, initial)
+      }
+    }
+    let active = true
+    let running = false
+    const unsubscribe = subscribeWorkspaceDeletion(organisationId, (deletion) => {
+      if (!active) return
+      const prior = latestObservedByRequestRef.current.get(deletion.id)
+      if (isStaleDeletionUpdate(prior, deletion) || isSupersededByCutoffDisplay(deletion)) return
+      latestObservedByRequestRef.current.set(deletion.id, deletion)
+      latestDisplayedRef.current = deletion
+      // Supersede an in-flight poll of an older request before cutoff cleanup
+      // removes the observed request's persistent tracker.
+      submissionEpochRef.current += 1
+      activeDeletion.current = {
+        organisationId,
+        requestId: ['queued', 'running', 'retention_pending'].includes(deletion.status)
+          ? deletion.id
+          : null,
+      }
+      setWorkspaceDeletion(deletion)
+    })
+    const refresh = async () => {
+      if (!active || running) return
+      running = true
+      const epoch = submissionEpochRef.current
+      try {
+        const requestIds = [
+          ...new Set([
+            ...pendingWorkspaceDeletions()
+              .filter((entry) => entry.organisationId === organisationId)
+              .map((entry) => entry.requestId),
+            ...(activeDeletion.current.organisationId === organisationId &&
+            activeDeletion.current.requestId
+              ? [activeDeletion.current.requestId]
+              : []),
+          ]),
+        ]
+        let displayed: AnyPrivacyDeletion | undefined
+        const terminalIds = new Set<string>()
+        for (const requestId of requestIds) {
+          try {
+            const deletion = await getWorkspaceDeletion(organisationId, requestId)
+            if (!active) return
+            if (!deletion) continue
+            displayed = deletion
+            if (!['queued', 'running', 'retention_pending'].includes(deletion.status)) {
+              terminalIds.add(deletion.id)
+            }
+            if (['running', 'retention_pending', 'completed'].includes(deletion.status)) break
+          } catch {
+            // Session recovery retries transient failures and rejected local cleanup.
+          }
+        }
+        if (active && displayed && epoch === submissionEpochRef.current) {
+          const current = activeDeletion.current
+          const nonterminal = ['queued', 'running', 'retention_pending'].includes(displayed.status)
+          const prior = latestObservedByRequestRef.current.get(displayed.id)
+          if (
+            !isStaleDeletionUpdate(prior, displayed) &&
+            !isSupersededByCutoffDisplay(displayed) &&
+            (nonterminal ||
+              current.organisationId !== organisationId ||
+              !current.requestId ||
+              current.requestId === displayed.id ||
+              terminalIds.has(current.requestId))
+          ) {
+            latestObservedByRequestRef.current.set(displayed.id, displayed)
+            latestDisplayedRef.current = displayed
+            activeDeletion.current = {
+              organisationId,
+              requestId: nonterminal ? displayed.id : null,
+            }
+            setWorkspaceDeletion(displayed)
+          }
+        }
+      } finally {
+        running = false
+      }
+    }
+    void refresh()
+    const timer = window.setInterval(() => void refresh(), 60_000)
+    return () => {
+      active = false
+      unsubscribe()
+      window.clearInterval(timer)
+    }
+  }, [organisationId])
+
   const [busyKey, setBusyKey] = useState<string | null>(null)
   const [holdBanner, setHoldBanner] = useState<string | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
   const [workspaceConfirmSlug, setWorkspaceConfirmSlug] = useState('')
   const [workspaceReason, setWorkspaceReason] = useState('')
+  const deletionRetry = useRef<{ scope: string; key: string } | null>(null)
+  const deletionScope = JSON.stringify([organisationId, workspaceReason.trim()])
   const [accountConfirmSlug, setAccountConfirmSlug] = useState('')
   const [accountReason, setAccountReason] = useState('')
 
@@ -381,18 +556,38 @@ export function WorkspacePrivacyPanel({
 
   async function handleConfirmWorkspaceDeletion(event: React.FormEvent) {
     event.preventDefault()
-    if (!isOwner || workspaceConfirmSlug !== org || busyKey !== null) return
+    if (!isOwner || org === 'community' || workspaceConfirmSlug !== org || busyKey !== null) return
     clearFeedback()
+    const createEpoch = (submissionEpochRef.current += 1)
     setBusyKey('req-ws-del')
     try {
-      const created = await requestWorkspaceDeletion(organisationId, {
-        ...(workspaceReason.trim() ? { reason: workspaceReason.trim() } : {}),
-      })
+      if (deletionRetry.current?.scope !== deletionScope) deletionRetry.current = null
+      deletionRetry.current ??= { scope: deletionScope, key: crypto.randomUUID() }
+      const created = await requestWorkspaceDeletion(
+        organisationId,
+        {
+          ...(workspaceReason.trim() ? { reason: workspaceReason.trim() } : {}),
+        },
+        deletionRetry.current.key
+      )
+      deletionRetry.current = null
       purgeTelemetryConsent({ workspace: organisationId })
       clearSecuritySessions()
-      setWorkspaceDeletion(created)
+      if (createEpoch === submissionEpochRef.current) {
+        submissionEpochRef.current += 1
+        rememberDeletion(created)
+      }
       setWorkspaceConfirmSlug('')
     } catch (error) {
+      if (
+        error instanceof ApiProblem &&
+        error.status >= 400 &&
+        error.status < 500 &&
+        error.status !== 408 &&
+        error.status !== 429
+      ) {
+        deletionRetry.current = null
+      }
       recordFailure(error)
     } finally {
       setBusyKey(null)
@@ -402,11 +597,17 @@ export function WorkspacePrivacyPanel({
   async function handleRefreshWorkspaceDeletion() {
     if (!workspaceDeletion || busyKey !== null) return
     clearFeedback()
+    const epoch = submissionEpochRef.current
     setBusyKey('ref-ws-del')
     try {
-      setWorkspaceDeletion(await getWorkspaceDeletion(organisationId, workspaceDeletion.id))
+      const updated = await getWorkspaceDeletion(organisationId, workspaceDeletion.id)
+      if (epoch === submissionEpochRef.current) {
+        rememberDeletion(updated)
+      }
     } catch (error) {
-      recordFailure(error)
+      if (epoch === submissionEpochRef.current) {
+        recordFailure(error)
+      }
     } finally {
       setBusyKey(null)
     }
@@ -553,7 +754,8 @@ export function WorkspacePrivacyPanel({
         <div className="flex flex-col gap-3 border-b border-c-border-soft pb-5">
           <h4 className="text-sm font-semibold text-c-ink">{copy.workspaceErasureTitle}</h4>
           <p className="text-sm text-c-ink-2">{copy.workspaceErasureHint}</p>
-          {isOwner ? (
+          <p className="text-sm text-c-ink-2">{copy.workspaceDeletionGrace}</p>
+          {isOwner && org !== 'community' ? (
             <form
               className="flex flex-col gap-3"
               onSubmit={(event) => void handleConfirmWorkspaceDeletion(event)}

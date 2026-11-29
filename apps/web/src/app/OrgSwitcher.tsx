@@ -1,4 +1,5 @@
-import type { ReactNode } from 'react'
+import { useContext, useEffect, type ReactNode } from 'react'
+import { WorkspaceDiscoveryContext } from './workspaceDiscovery'
 import { useTranslation } from 'react-i18next'
 import { workspaceMenuCopy } from '../i18n/catalogues/workspaceMenuMessages'
 import { Card, CardBody } from '../ui/Card/Card'
@@ -70,6 +71,8 @@ export function OrgSwitcher({
   mark,
   embedded = false,
 }: OrgSwitcherProps) {
+  const requestDiscovery = useContext(WorkspaceDiscoveryContext)
+  useEffect(() => requestDiscovery?.(), [requestDiscovery])
   const { t, i18n } = useTranslation()
   const copy = workspaceMenuCopy(i18n.resolvedLanguage)
 

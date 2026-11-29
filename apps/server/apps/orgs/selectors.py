@@ -10,7 +10,7 @@ from django.db.models import Q, QuerySet
 from apps.identity.selectors import lock_user_fence, person_identities
 from services.identity.access_tokens import AUDIENCE
 
-from .models import Membership, Organisation
+from .models import Membership, Organisation, PrivacyErasure
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -22,6 +22,8 @@ class OrganisationSnapshot:
     shared_realm: bool = False
     plan_tier: str = "sovereign"
     is_default_community: bool = False
+    tenant_profile: str | None = None
+    tenant_profile_known: bool = False
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -137,10 +139,12 @@ def visible_organisation_ids(*, organisation_ids: tuple[UUID, ...]) -> frozenset
     )
 
 
-def person_memberships(*, user_id: UUID) -> tuple[MembershipSnapshot, ...]:
+def person_memberships(
+    *, user_id: UUID, include_tenant_profiles: bool = False
+) -> tuple[MembershipSnapshot, ...]:
     """Description-only FK projection exception; each current grant is checked separately."""
     values = []
-    for membership in (
+    rows = (
         Membership.objects.select_related("organisation")
         .filter(
             user_id=user_id,
@@ -148,7 +152,13 @@ def person_memberships(*, user_id: UUID) -> tuple[MembershipSnapshot, ...]:
             organisation__deleted_at__isnull=True,
         )
         .order_by("id")
-    ):
+    )
+    profile_known = False
+    if include_tenant_profiles:
+        from apps.tenancy.selectors import with_organisation_tenant_profiles
+
+        rows, profile_known = with_organisation_tenant_profiles(rows)
+    for membership in rows:
         organisation = membership.organisation
         values.append(
             MembershipSnapshot(
@@ -161,6 +171,8 @@ def person_memberships(*, user_id: UUID) -> tuple[MembershipSnapshot, ...]:
                     organisation.shared_realm,
                     organisation.plan_tier,
                     organisation.is_default_community,
+                    getattr(membership, "_tenant_profile", None),
+                    profile_known,
                 ),
                 membership.role,
                 membership.state,
@@ -734,4 +746,16 @@ def orgs_under_privacy_erasure_cutoff(*, organisation_ids: tuple[UUID, ...]) -> 
         PrivacyErasure.objects.filter(organisation_reference__in=organisation_ids).values_list(
             "organisation_reference", flat=True
         )
+    )
+
+
+def erased_organisation_ids() -> QuerySet[PrivacyErasure, UUID]:
+    """Lazy privacy cutoffs for operator reconciliation; never materialize customer rows."""
+    return PrivacyErasure.objects.values_list("organisation_reference", flat=True)
+
+
+def closed_organisation_ids() -> QuerySet[Organisation, UUID]:
+    """Closed or deleted organisations cannot participate in billing reconciliation."""
+    return Organisation.objects.filter(Q(state="closed") | Q(deleted_at__isnull=False)).values_list(
+        "id", flat=True
     )

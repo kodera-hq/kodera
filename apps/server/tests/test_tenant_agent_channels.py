@@ -67,6 +67,8 @@ class FakeHomeserver(Synapse):
             return status, value or {}
 
         if "/admin/v1/rooms/" in route:
+            if room not in self.rooms and room not in self.creators:
+                return answer(404)
             return answer(200, {"room_id": room, "creator": self.creators.get(room, AGENT)})
         if route.endswith("/account/whoami"):
             return answer(200, {"user_id": AGENT})
@@ -96,6 +98,8 @@ class FakeHomeserver(Synapse):
         if "/state/" in route:
             key = (parts[parts.index("state") + 1], "")
             if method == "GET":
+                if room not in self.rooms:
+                    return answer(404)
                 found = self.rooms[room]["state"].get(key)
                 return answer(200, dict(found)) if found is not None else answer(404)
             if key[0] == "m.room.power_levels":
@@ -223,11 +227,17 @@ def test_a_channel_s_room_is_made_under_its_alias_with_its_policy_and_members(tm
     outcome = handlers.handle(CHANNEL_KIND, channel_set(1, channel(topic="hello")))
 
     assert outcome.status == "succeeded"
-    assert outcome.artefacts == {"revision_applied": 1, "channels_applied": 1, "notices_posted": 0}
+    assert outcome.artefacts == {
+        "revision_applied": 1,
+        "channels_applied": 1,
+        "notices_posted": 0,
+        "channel_rooms": {TEXT: homeserver.resolve(TEXT)},
+    }
     room = homeserver.room_of(TEXT)
     assert homeserver.joined(TEXT) == {AGENT, mx(ALICE), mx(BOB)}
     assert room["state"][(POLICY, "")] == {
         "version": 1,
+        "channel_id": TEXT,
         "kind": "text",
         "read_only": False,
         "audience": "listed",
@@ -1237,7 +1247,7 @@ def test_a_changed_name_re_applies_that_channel_only(tmp_path):
 
     second = room_id_of(homeserver, SECOND)
     state_reads = [r for r in homeserver.reads if "/state/" in r]
-    assert len(state_reads) == 7 and all(f"/rooms/{second}/" in r for r in state_reads)
+    assert len(state_reads) == 8 and all(f"/rooms/{second}/" in r for r in state_reads)
     assert homeserver.writes == [f"PUT /_matrix/client/v3/rooms/{second}/state/m.room.name/"]
     assert homeserver.room_of(SECOND)["state"][("m.room.name", "")] == {"name": "renamed"}
 
@@ -1255,7 +1265,7 @@ def test_the_full_re_application_ignores_the_fingerprints_and_repairs_drift(tmp_
 
     assert homeserver.room_of(SECOND)["state"][("m.room.topic", "")] == {"topic": ""}
     for i in (FIRST, SECOND):
-        assert sum(f"/rooms/{room_id_of(homeserver, i)}/state/" in r for r in homeserver.reads) == 7
+        assert sum(f"/rooms/{room_id_of(homeserver, i)}/state/" in r for r in homeserver.reads) == 8
 
 
 def test_a_channel_that_fails_records_no_fingerprint(tmp_path):
@@ -1280,7 +1290,7 @@ def test_a_channel_that_fails_records_no_fingerprint(tmp_path):
     assert not [
         r for r in homeserver.reads if f"/rooms/{room_id_of(homeserver, FIRST)}/state/" in r
     ]
-    assert sum(f"/rooms/{second}/state/" in r for r in homeserver.reads) == 7
+    assert sum(f"/rooms/{second}/state/" in r for r in homeserver.reads) == 8
     assert homeserver.room_of(SECOND)["state"][("m.room.name", "")] == {"name": "b"}
 
 
@@ -2214,3 +2224,64 @@ def test_shared_community_host_isolates_multi_org_pme_rooms_revisions_moderation
         mx(comm_suspended),
         mx(CAROL),
     }
+
+
+@pytest.mark.parametrize("durable", [True, False])
+@pytest.mark.parametrize("foreign_binding", ["channel_id", "organisation_id"])
+def test_rebound_alias_cannot_rewrite_another_workspaces_policy(tmp_path, durable, foreign_binding):
+    from copy import deepcopy
+    from uuid import uuid4
+
+    handlers, homeserver, _, state = build(tmp_path)
+    first_org, peer_org = str(uuid4()), str(uuid4())
+    first = {**channel_set(1, channel()), "organisation_id": first_org, "shared_realm": True}
+    peer = {**channel_set(1, channel(AUDIO)), "organisation_id": peer_org, "shared_realm": True}
+    assert handlers.handle(CHANNEL_KIND, first).status == "succeeded"
+    assert handlers.handle(CHANNEL_KIND, peer).status == "succeeded"
+    peer_room = homeserver.aliases[f"#kodera-ch-{AUDIO}:{SERVER}"]
+    peer_policy = homeserver.rooms[peer_room]["state"][(POLICY, "")]
+    # Isolate each conflict: either one alone must be sufficient to hold.
+    if foreign_binding == "channel_id":
+        peer_policy["organisation_id"] = first_org
+    else:
+        peer_policy["channel_id"] = TEXT
+    before = deepcopy(peer_policy)
+    homeserver.aliases[f"#kodera-ch-{TEXT}:{SERVER}"] = peer_room
+    if not durable:
+        state.keep_channel_rooms({}, scope_id=first_org)
+    result = handlers.handle(
+        CHANNEL_KIND, {**first, "revision": 2, "channels": [channel(name="Changed")]}
+    )
+    assert result.status == "failed"
+    assert homeserver.rooms[peer_room]["state"][(POLICY, "")] == before
+    assert state.channel_rooms(scope_id=first_org).get(TEXT) != peer_room
+
+
+@pytest.mark.parametrize("local_mapping", [True, False])
+@pytest.mark.parametrize("core_binding", [True, False])
+@pytest.mark.parametrize("redacted", [True, False])
+@pytest.mark.parametrize("shared_realm", [True, False])
+def test_scoped_room_without_channel_policy_is_refused_even_with_recorded_room(
+    tmp_path, local_mapping, core_binding, redacted, shared_realm
+):
+    from uuid import uuid4
+
+    handlers, homeserver, _, state = build(tmp_path)
+    org = str(uuid4())
+    payload = {**channel_set(1, channel()), "organisation_id": org, "shared_realm": shared_realm}
+    assert handlers.handle(CHANNEL_KIND, payload).status == "succeeded"
+    room = homeserver.aliases[f"#kodera-ch-{TEXT}:{SERVER}"]
+    if redacted:
+        homeserver.rooms[room]["state"][(POLICY, "")] = {}
+    else:
+        del homeserver.rooms[room]["state"][(POLICY, "")]
+    if not local_mapping:
+        state.keep_channel_rooms({}, scope_id=org)
+    changed = channel(name="Changed", **({"matrix_room_id": room} if core_binding else {}))
+    writes_before = len(homeserver.writes)
+    result = handlers.handle(CHANNEL_KIND, {**payload, "revision": 2, "channels": [changed]})
+    # Even an exact Core binding cannot replace the mandatory channel policy evidence.
+    assert result.status == "failed"
+    assert not homeserver.rooms[room]["state"].get((POLICY, ""))
+    assert len(homeserver.writes) == writes_before
+    assert state.channel_rooms(scope_id=org) == ({TEXT: room} if local_mapping else {})

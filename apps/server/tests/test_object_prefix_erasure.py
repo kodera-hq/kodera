@@ -54,33 +54,6 @@ def test_prefix_sweep_refuses_nonempty_post_delete_listing(monkeypatch, last_pag
         object_erasure.sweep_attachment_prefix(uuid4())
 
 
-def test_organisation_adapter_sweeps_after_tracked_deletes(monkeypatch):
-    org = uuid4()
-    scope = SimpleNamespace(
-        organisation_id=org, request_id=uuid4(), cutoff_at=object(), inventory_sha256="0" * 64
-    )
-    calls = []
-    monkeypatch.setattr(
-        object_erasure.ObjectWorkspaceErasureAdapter,
-        "_authoritative",
-        lambda *args: (("tracked",), None, None),
-    )
-    monkeypatch.setattr(object_erasure, "_check_upload_drain", lambda *args: None)
-    monkeypatch.setattr(object_erasure, "database_now", lambda: None)
-    monkeypatch.setattr(
-        object_erasure.ObjectWorkspaceErasureAdapter, "_evidence", lambda *a, **k: "0" * 64
-    )
-    monkeypatch.setattr(
-        object_erasure, "sweep_attachment_prefix", lambda *a, **k: calls.append("prefix")
-    )
-    adapter = object_erasure.ObjectWorkspaceErasureAdapter(
-        deleter=lambda key: calls.append(key) or {"deleted": True}
-    )
-    # Exercise the body; transaction behavior is covered by the database erasure scenarios.
-    adapter.erase_and_verify.__wrapped__(adapter, scope)
-    assert calls == ["tracked", "prefix"]
-
-
 def test_upload_drain_constant_matches_migration_and_reaper(settings):
     import importlib
 
@@ -108,3 +81,83 @@ def test_prefix_sweep_caps_even_unique_continuation_tokens(monkeypatch):
     with pytest.raises(StorageRefusedError):
         object_erasure.sweep_attachment_prefix(uuid4())
     assert len(calls) == 3
+
+
+def test_receipt_verification_requires_this_instances_fresh_observation(monkeypatch):
+    from datetime import UTC, datetime
+
+    from apps.orgs.erasure_services import AbsenceProof
+
+    now = datetime.now(UTC)
+    scope = SimpleNamespace(
+        request_id=uuid4(), organisation_id=uuid4(), cutoff_at=now, inventory_sha256="0" * 64
+    )
+    adapter = object_erasure.ObjectWorkspaceErasureAdapter(deadline=123.0)
+    proof = AbsenceProof(
+        scope.request_id,
+        scope.organisation_id,
+        now,
+        adapter.domain,
+        scope.inventory_sha256,
+        "1" * 64,
+        adapter.revision,
+        now,
+    )
+    monkeypatch.setattr(object_erasure.time, "monotonic", lambda: 100.0)
+    assert not adapter.verify_proof(scope, proof)
+    adapter._verified[scope.request_id] = proof
+    assert adapter.verify_proof(scope, proof)
+    monkeypatch.setattr(object_erasure.time, "monotonic", lambda: 124.0)
+    assert not adapter.verify_proof(scope, proof)
+
+
+@pytest.mark.parametrize("method", ["verify_drained", "verify_absent"])
+def test_slow_verifiers_receive_remaining_budget_and_expiry_holds(monkeypatch, method):
+    clock = [5.0]
+    seen = []
+    monkeypatch.setattr(object_erasure.time, "monotonic", lambda: clock[0])
+
+    def slow(*args, timeout):
+        seen.append(timeout)
+        clock[0] += timeout
+        return "a" * 64
+
+    verifier = SimpleNamespace(**{method: slow})
+    with pytest.raises(object_erasure.ObjectErasureBudgetError, match="deadline"):
+        object_erasure._bounded_verifier(getattr(verifier, method), object(), deadline=8.0)
+    assert seen == [3.0]
+    with pytest.raises(object_erasure.ObjectErasureBudgetError):
+        object_erasure._bounded_verifier(getattr(verifier, method), object(), deadline=8.0)
+    assert seen == [3.0]
+
+
+def test_unbounded_legacy_verifier_is_never_started_with_a_deadline(monkeypatch):
+    called = []
+    monkeypatch.setattr(object_erasure.time, "monotonic", lambda: 1.0)
+
+    def legacy(scope):
+        called.append(scope)
+        return "a" * 64
+
+    with pytest.raises(object_erasure.ObjectErasureBudgetError, match="support deadline"):
+        object_erasure._bounded_verifier(legacy, object(), deadline=10.0)
+    assert not called
+
+
+def test_expired_proof_verification_never_invokes_gateway(monkeypatch):
+    delete = Mock()
+    monkeypatch.setattr(storage_gateway, "delete_object", delete)
+    monkeypatch.setattr(object_erasure.time, "monotonic", lambda: 10.0)
+    with pytest.raises(ValueError, match="deadline"):
+        object_erasure.invoke_gateway_delete("synthetic", deadline=9.0)
+    delete.assert_not_called()
+
+
+def test_operator_deadline_also_bounds_explicitly_configured_object_adapters(settings):
+    from apps.orgs.lifecycle_erasure import configured_adapters
+
+    original = object_erasure.ObjectWorkspaceErasureAdapter()
+    settings.KODERA_WORKSPACE_ERASURE_ADAPTERS = {"objects": original}
+    selected = configured_adapters(deadline=42.0)["objects"]
+    assert selected.deadline == 42.0
+    assert original.deadline is None

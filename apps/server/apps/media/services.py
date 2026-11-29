@@ -19,6 +19,7 @@ from django.core.exceptions import ObjectDoesNotExist
 from django.db import connection, transaction
 from django.utils import timezone
 
+from apps.orgs.activity import touch_workspace_activity
 from apps.orgs.actor_selectors import TenantCaller
 from apps.orgs.claim_readiness import database_now
 from apps.orgs.selectors import attachment_sweep_organisation_ids, previous_sweep_organisation_id
@@ -394,6 +395,7 @@ def commit_upload(
         upload_expires_at=datetime.fromisoformat(prepared.ticket["expiresAt"]),
     )
     row.save(force_insert=True)
+    touch_workspace_activity(organisation_id)
     audit(principal, "workspace.attachment.upload_created", row.id, request_id)
     return {
         "attachmentId": str(row.id),

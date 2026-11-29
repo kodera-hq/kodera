@@ -38,6 +38,8 @@ RUNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("run_realm_deliveries", ("--once",)),
     ("send_invitations", ("--once",)),
     ("send_support_tickets", ("--once",)),
+    ("reap_inactive_freemium_workspaces", ("--once", "--budget-s", "10")),
+    ("run_ops_webhooks", ("--once", "--budget-s", "10")),
     ("run_deliveries", ("--once", "--budget-s", str(DELIVERY_BUDGET_S))),
     ("purge_idempotency", ("--once",)),
 )

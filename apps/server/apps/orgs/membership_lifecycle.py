@@ -20,6 +20,7 @@ from django.utils import timezone
 
 from apps.audit.services import record_authz_denied, record_membership_event
 from apps.identity.selectors import current_staff_identity, person_contacts, person_identities
+from apps.orgs.activity import touch_workspace_activity
 from apps.outbox.realm_enqueue import ACCESS_OFF, ACCESS_ON, enqueue_realm_access
 from services.identity.access_tokens import VerifiedAccessToken
 
@@ -276,6 +277,9 @@ def change_membership(
                 member_set_hooks.channel_set_changed(
                     organisation_id=view.organisation_id, reason="membership.role_changed"
                 )
+            # Workspace/engine locks precede the coalesced activity row, as they
+            # do on channel writes; the reverse order can deadlock with access edits.
+            touch_workspace_activity(view.organisation_id)
             changed = _view(view.organisation_id, view.id)
             if changed is None:
                 raise RuntimeError("the changed membership is no longer readable")
@@ -326,6 +330,7 @@ def remove_membership(
                 member_set_hooks.clear_departed_workspace_roles(
                     organisation_id=view.organisation_id, membership_id=view.id
                 )
+            touch_workspace_activity(view.organisation_id)
             removed = _view(view.organisation_id, view.id)
             if removed is None:
                 raise RuntimeError("the removed membership is no longer readable")

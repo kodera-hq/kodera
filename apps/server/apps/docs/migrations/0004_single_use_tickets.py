@@ -2,7 +2,7 @@
 
 from django.db import migrations, models
 
-FORWARD = r'''
+FORWARD = r"""
 SET LOCAL lock_timeout='5s';
 SET LOCAL statement_timeout='30s';
 CREATE FUNCTION docs_redeem_collaboration_ticket(p_nonce uuid, p_expires bigint)
@@ -22,21 +22,26 @@ BEGIN
   RETURN accepted = 1;
 END $$;
 REVOKE ALL ON FUNCTION docs_redeem_collaboration_ticket(uuid,bigint) FROM PUBLIC;
-'''
+"""
 
 
 class Migration(migrations.Migration):
-    dependencies = [('docs', '0003_collaboration_boundary')]
+    dependencies = [("docs", "0003_collaboration_boundary")]
     operations = [
-        migrations.RunSQL("SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s';", migrations.RunSQL.noop),
+        migrations.RunSQL(
+            "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s';",
+            migrations.RunSQL.noop,
+        ),
         migrations.CreateModel(
-            name='CollaborationTicket',
+            name="CollaborationTicket",
             fields=[
-                ('nonce', models.UUIDField(primary_key=True, serialize=False)),
-                ('expires', models.BigIntegerField(db_index=True)),
+                ("nonce", models.UUIDField(primary_key=True, serialize=False)),
+                ("expires", models.BigIntegerField(db_index=True)),
             ],
         ),
         migrations.RunSQL(
-            FORWARD, 'DROP FUNCTION docs_redeem_collaboration_ticket(uuid,bigint);'
+            FORWARD,
+            "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'; "
+            "DROP FUNCTION docs_redeem_collaboration_ticket(uuid,bigint);",
         ),
     ]

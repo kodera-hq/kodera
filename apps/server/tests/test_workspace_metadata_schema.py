@@ -45,6 +45,15 @@ TABLE_CONSTRAINTS = {
 BASE_TABLE_CONSTRAINTS = TABLE_CONSTRAINTS
 
 GUARD_FUNCTIONS = {"workspace_structure_immutable", "workspace_channel_delete"}
+LIFECYCLE_FUNCTIONS = {
+    ("workspace_activity_guard", ""),
+    ("workspace_commercial_hold", "p_org uuid, p_statutory boolean"),
+    ("workspace_deletion_admit", ""),
+    ("workspace_deletion_scrub", ""),
+    ("workspace_lifecycle_inventory", ""),
+    ("workspace_release_erased_slug", ""),
+    ("workspace_slug_guard", ""),
+}
 GUARD_TRIGGERS = {
     ("workspaces_workspace", "workspace_binding_immutable"),
     ("workspaces_category", "category_binding_immutable"),
@@ -222,6 +231,8 @@ def test_registered_schema_matches_migrations(schema):
             "0020_governance_guards",
             "0021_workspace_logo_and_ux_preferences",
             "0022_custom_emojis_scheduled_messages_and_labs",
+            "0023_channel_matrix_room_binding",
+            "0024_matrix_v12_room_id_guards",
         }
 
 
@@ -242,11 +253,16 @@ def test_exact_integrity_inventory_has_no_implicit_duplicate_guards(schema):
             if key[0] == "index" and key[1] == table and value[3]
         } == {name for name, kind in expected.items() if kind in {"p", "u"}}
     assert_workspace_trigger_inventory(objects)
+    lifecycle = (
+        LIFECYCLE_FUNCTIONS
+        if ("relation", "orgs_workspacedeletionrequest", "orgs_workspacedeletionrequest") in objects
+        else set()
+    )
     assert {
         (key[1], key[2])
         for key in objects
         if key[0] == "function" and key[1].startswith("workspace_")
-    } == {(name, "") for name in GUARD_FUNCTIONS}
+    } == {(name, "") for name in GUARD_FUNCTIONS} | lifecycle
     for model, fields in (
         (schema.Workspace, ("organisation",)),
         (schema.Category, ("workspace",)),

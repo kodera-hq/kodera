@@ -6280,12 +6280,15 @@ export interface components {
          * WorkspaceInvitePreview
          * @description Rate limited and non-consuming. Invalid, expired, revoked and exhausted codes return indistinguishable 404 problems. No member information is disclosed.
          * @example {
+         *       "organisationId": "0195a7b3-8d41-7e2c-9a60-000000000002",
          *       "organisationName": "Example workspace",
          *       "role": "org_member",
          *       "expiresAt": "2026-01-02T12:00:00Z"
          *     }
          */
         WorkspaceInvitePreview: {
+            /** Format: uuid */
+            organisationId?: string;
             organisationName: string;
             /** @enum {string} */
             role: "org_member" | "moderator";

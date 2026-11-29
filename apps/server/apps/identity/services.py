@@ -12,9 +12,7 @@ from apps.orgs.selectors import (
     MembershipSnapshot,
     has_current_read_grant,
     person_memberships,
-    visible_organisation_ids,
 )
-from apps.tenancy.selectors import organisation_tenant_profiles
 from services.identity.access_tokens import (
     COMMUNITY_MFA_METHODS,
     RegisteredFactorReason,
@@ -93,10 +91,7 @@ def read_customer(
                 break
         if identity is None:
             raise CustomerReadForbiddenError()
-        candidates = person_identities(user_id=person.id)
-        visible = visible_organisation_ids(
-            organisation_ids=tuple(candidate.organisation_id for candidate in candidates),
-        )
+        candidates = person_identities(user_id=person.id, visible_only=True)
         factor = evaluate_registered_factor(
             verified=verified,
             lane=lane,
@@ -106,16 +101,16 @@ def read_customer(
         )
         if factor.reason is RegisteredFactorReason.FUTURE_IAT:
             observe_registered_factor_reason(factor.reason)
-        memberships = person_memberships(user_id=person.id)
+        memberships = person_memberships(user_id=person.id, include_tenant_profiles=True)
         return CustomerRead(
             person,
-            tuple(candidate for candidate in candidates if candidate.organisation_id in visible),
+            candidates,
             memberships,
             identity.id,
             factor.value,
-            organisation_tenant_profiles(
-                organisation_ids=tuple(member.organisation.id for member in memberships)
-            ),
+            {member.organisation.id: member.organisation.tenant_profile for member in memberships}
+            if all(member.organisation.tenant_profile_known for member in memberships)
+            else None,
         )
 
 
@@ -156,7 +151,6 @@ def read_staff_community(*, verified: VerifiedAccessToken) -> CustomerRead:
         ),
         principal.id,
         mfa_enrolled,
-        organisation_tenant_profiles(organisation_ids=(member.organisation_id,)),
     )
 
 

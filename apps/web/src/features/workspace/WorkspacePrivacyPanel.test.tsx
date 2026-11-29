@@ -1,5 +1,5 @@
 import { registerSecuritySessionCleanup } from '../security/localSecuritySession'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import i18n from '@/i18n'
@@ -10,6 +10,12 @@ import {
 } from '../../analytics/telemetry/consent'
 import { ApiProblem } from '../../api/client'
 import type * as PrivacyApiModule from './privacyApi'
+import type * as ApiClientModule from '../../api/client'
+import {
+  pendingWorkspaceDeletions,
+  trackWorkspaceDeletion,
+  startWorkspaceDeletionRecovery,
+} from './privacyApi'
 import { WorkspacePrivacyPanel } from './WorkspacePrivacyPanel'
 
 const apiMocks = vi.hoisted(() => ({
@@ -23,6 +29,15 @@ const apiMocks = vi.hoisted(() => ({
   getWorkspaceDeletion: vi.fn(),
   requestAccountDeletion: vi.fn(),
   getAccountDeletion: vi.fn(),
+}))
+
+const recoveryMocks = vi.hoisted(() => ({ get: vi.fn(), purge: vi.fn(async () => undefined) }))
+vi.mock('../../api/client', async (original) => ({
+  ...(await original<typeof ApiClientModule>()),
+  coreApi: () => ({ GET: recoveryMocks.get }),
+}))
+vi.mock('../espace/matrix/encryptedCache', () => ({
+  purgeOrganisationEncryptedCache: recoveryMocks.purge,
 }))
 
 vi.mock('./privacyApi', async (importOriginal) => {
@@ -40,6 +55,8 @@ beforeEach(async () => {
   await i18n.changeLanguage('fr')
   vi.spyOn(window, 'open').mockReturnValue(null)
   for (const fn of Object.values(apiMocks)) fn.mockReset()
+  recoveryMocks.get.mockReset()
+  recoveryMocks.purge.mockClear()
 })
 
 afterEach(async () => {
@@ -186,7 +203,13 @@ describe('WorkspacePrivacyPanel GDPR Art. 20 exports & Art. 17 erasure', () => {
     expect(confirmButton).toBeEnabled()
 
     await user.click(confirmButton)
-    await waitFor(() => expect(apiMocks.requestWorkspaceDeletion).toHaveBeenCalledWith('org-1', {}))
+    await waitFor(() =>
+      expect(apiMocks.requestWorkspaceDeletion).toHaveBeenCalledWith(
+        'org-1',
+        {},
+        expect.any(String)
+      )
+    )
     expect(
       await screen.findByText('Contenu purgé · Rétention légale comptable active')
     ).toBeVisible()
@@ -253,7 +276,7 @@ describe('WorkspacePrivacyPanel GDPR Art. 20 exports & Art. 17 erasure', () => {
     )
     await user.type(slugInputs[0]!, 'acme-sa')
     await user.click(screen.getByRole('button', { name: 'Confirmer la suppression de l’espace' }))
-    expect(await screen.findByText(/Suppression refusée \(HTTP 409\)/)).toBeVisible()
+    expect(await screen.findByText(/La suppression est bloquée/)).toBeVisible()
     expect(hasTelemetryConsent()).toBe(true)
     expect(localStorage.getItem('kodera.telemetry.consent.v1:["person-1","org-1"]')).toBe('yes')
 
@@ -350,4 +373,803 @@ it.each(['fr', 'en'])('gives a direct GDPR contact for held requests in %s', asy
   expect(await screen.findByText(/support@kodera.io/)).toHaveTextContent(
     locale === 'fr' ? /actuellement suspendues/ : /currently on hold/
   )
+})
+
+it('hides community workspace deletion even from its owner', () => {
+  render(<WorkspacePrivacyPanel org="community" organisationId="org-community" role={ownerRole} />)
+  expect(
+    screen.queryByRole('button', { name: 'Supprimer définitivement l’espace' })
+  ).not.toBeInTheDocument()
+  expect(screen.queryByLabelText(/slug/i)).not.toBeInTheDocument()
+})
+
+it('reuses a deletion key after a lost response and resets it when the reason changes', async () => {
+  const user = userEvent.setup()
+  apiMocks.requestWorkspaceDeletion.mockRejectedValue(new TypeError('Network failure'))
+  render(<WorkspacePrivacyPanel org="acme-sa" organisationId="org-1" role={ownerRole} />)
+  const slug = screen.getAllByLabelText('Saisissez « acme-sa » pour confirmer la suppression')[0]!
+  await user.type(slug, 'acme-sa')
+  const submit = screen.getByRole('button', { name: 'Confirmer la suppression de l’espace' })
+  await user.click(submit)
+  await waitFor(() => expect(apiMocks.requestWorkspaceDeletion).toHaveBeenCalledTimes(1))
+  await user.click(submit)
+  await waitFor(() => expect(apiMocks.requestWorkspaceDeletion).toHaveBeenCalledTimes(2))
+  const firstKey = apiMocks.requestWorkspaceDeletion.mock.calls[0]![2]
+  expect(apiMocks.requestWorkspaceDeletion.mock.calls[1]![2]).toBe(firstKey)
+  const reason = screen.getAllByRole('textbox').find((input) => input.tagName === 'TEXTAREA')
+  // The optional reason is a text input in the shared TextField.
+  const inputs = screen.getAllByRole('textbox')
+  const reasonInput = reason ?? inputs[1]!
+  await user.type(reasonInput, 'Changed reason')
+  await user.click(submit)
+  await waitFor(() => expect(apiMocks.requestWorkspaceDeletion).toHaveBeenCalledTimes(3))
+  expect(apiMocks.requestWorkspaceDeletion.mock.calls[2]![2]).not.toBe(firstKey)
+})
+
+it('shows the ownership message only for a last-owner-protected problem', async () => {
+  const user = userEvent.setup()
+  apiMocks.requestWorkspaceDeletion.mockRejectedValueOnce(
+    new ApiProblem({
+      type: 'https://kodera.io/problems/conflict',
+      title: 'Commercial hold',
+      status: 409,
+    })
+  )
+  render(<WorkspacePrivacyPanel org="acme-sa" organisationId="org-1" role={ownerRole} />)
+  await user.type(
+    screen.getAllByLabelText('Saisissez « acme-sa » pour confirmer la suppression')[0]!,
+    'acme-sa'
+  )
+  await user.click(screen.getByRole('button', { name: 'Confirmer la suppression de l’espace' }))
+  expect(await screen.findByText(/facture impayée/)).toBeVisible()
+  expect(screen.queryByText(/transférez la propriété/)).not.toBeInTheDocument()
+})
+
+it.each([409, 422, 503, 408, 429])(
+  'uses the expected deletion retry key after HTTP %s',
+  async (status) => {
+    const user = userEvent.setup()
+    apiMocks.requestWorkspaceDeletion.mockRejectedValue(
+      new ApiProblem({
+        type: `https://kodera.io/problems/${status === 409 ? 'conflict' : 'service-unavailable'}`,
+        title: 'Synthetic refusal',
+        status,
+      })
+    )
+    render(<WorkspacePrivacyPanel org="acme-sa" organisationId="org-1" role={ownerRole} />)
+    await user.type(
+      screen.getAllByLabelText('Saisissez « acme-sa » pour confirmer la suppression')[0]!,
+      'acme-sa'
+    )
+    const submit = screen.getByRole('button', { name: 'Confirmer la suppression de l’espace' })
+    await user.click(submit)
+    await waitFor(() => expect(apiMocks.requestWorkspaceDeletion).toHaveBeenCalledTimes(1))
+    await user.click(submit)
+    await waitFor(() => expect(apiMocks.requestWorkspaceDeletion).toHaveBeenCalledTimes(2))
+    const first = apiMocks.requestWorkspaceDeletion.mock.calls[0]![2]
+    const second = apiMocks.requestWorkspaceDeletion.mock.calls[1]![2]
+    if (status === 409 || status === 422) expect(second).not.toBe(first)
+    else expect(second).toBe(first)
+  }
+)
+
+it('discovers a queued deletion on a fresh panel mount after reload', async () => {
+  const organisationId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const requestId = '33333333-3333-4333-8333-333333333333'
+  localStorage.setItem(`kodera.workspace-deletion.v1.${organisationId}`, requestId)
+  apiMocks.getWorkspaceDeletion.mockResolvedValue({
+    id: requestId,
+    scope: 'workspace',
+    kind: 'deletion',
+    status: 'running',
+    requestedAt: '2026-11-13T12:00:00Z',
+    updatedAt: '2026-11-14T12:00:00Z',
+    expiresAt: null,
+    purgeAfter: null,
+    failureCode: null,
+  })
+  render(<WorkspacePrivacyPanel org="acme-sa" organisationId={organisationId} role={ownerRole} />)
+  await waitFor(() =>
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledWith(organisationId, requestId)
+  )
+})
+
+it('checks another persisted deletion after one request fails', async () => {
+  const organisationId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const first = '33333333-3333-4333-8333-333333333333'
+  const second = '44444444-4444-4444-8444-444444444444'
+  localStorage.setItem(
+    'kodera.workspace-deletion.v1.' + organisationId,
+    JSON.stringify([second, first])
+  )
+  apiMocks.getWorkspaceDeletion.mockImplementation(async (_org, id) => ({
+    id,
+    scope: 'workspace',
+    kind: 'deletion',
+    status: id === second ? 'failed' : 'running',
+    requestedAt: '2026-11-13T12:00:00Z',
+    updatedAt: '2026-11-13T12:00:00Z',
+    expiresAt: null,
+    purgeAfter: null,
+    failureCode: null,
+  }))
+  const { unmount } = render(
+    <WorkspacePrivacyPanel org="example" organisationId={organisationId} role={ownerRole} />
+  )
+  await waitFor(() =>
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledWith(organisationId, first)
+  )
+  expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledWith(organisationId, second)
+  unmount()
+})
+
+it('polls two delayed queued requests once per minute without a render feedback loop', async () => {
+  vi.useFakeTimers()
+  const organisationId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const first = '33333333-3333-4333-8333-333333333333'
+  const second = '44444444-4444-4444-8444-444444444444'
+  for (const id of [first, second])
+    localStorage.setItem(`kodera:workspace-deletion:${organisationId}:${id}`, '1')
+  apiMocks.getWorkspaceDeletion.mockImplementation(async (_org, id) => {
+    await new Promise((resolve) => setTimeout(resolve, 10))
+    return {
+      id,
+      scope: 'workspace',
+      kind: 'deletion',
+      status: 'queued',
+      requestedAt: '2026-11-13T12:00:00Z',
+      updatedAt: '2026-11-13T12:00:00Z',
+      expiresAt: null,
+      purgeAfter: null,
+      failureCode: null,
+    }
+  })
+  const { unmount } = render(
+    <WorkspacePrivacyPanel org="example" organisationId={organisationId} role={ownerRole} />
+  )
+  try {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(350)
+    })
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledTimes(2)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(59_649)
+    })
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledTimes(2)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(30)
+    })
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledTimes(4)
+  } finally {
+    unmount()
+    vi.useRealTimers()
+  }
+})
+
+it('polls a submitted request every minute when storage refuses tracking', async () => {
+  const organisationId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const requestId = '33333333-3333-4333-8333-333333333333'
+  const deletion = {
+    id: requestId,
+    scope: 'workspace',
+    kind: 'deletion',
+    status: 'queued',
+    requestedAt: '2026-11-13T12:00:00Z',
+    updatedAt: '2026-11-13T12:00:00Z',
+    expiresAt: null,
+    purgeAfter: null,
+    failureCode: null,
+  } as const
+  vi.useFakeTimers()
+  apiMocks.requestWorkspaceDeletion.mockImplementation(async () => {
+    trackWorkspaceDeletion(organisationId, deletion)
+    return deletion
+  })
+  apiMocks.getWorkspaceDeletion.mockResolvedValue(deletion)
+  const refusal = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new DOMException('Storage quota reached', 'QuotaExceededError')
+  })
+  const { unmount } = render(
+    <WorkspacePrivacyPanel org="acme-sa" organisationId={organisationId} role={ownerRole} />
+  )
+  try {
+    fireEvent.change(
+      screen.getAllByLabelText('Saisissez « acme-sa » pour confirmer la suppression')[0]!,
+      { target: { value: 'acme-sa' } }
+    )
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Confirmer la suppression de l’espace' }))
+    })
+    expect(screen.getByText('En file d’attente')).toBeVisible()
+    expect(refusal).toHaveBeenCalled()
+    expect(pendingWorkspaceDeletions()).toEqual([])
+    expect(apiMocks.getWorkspaceDeletion).not.toHaveBeenCalled()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000)
+    })
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledTimes(2)
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenLastCalledWith(organisationId, requestId)
+  } finally {
+    unmount()
+    vi.useRealTimers()
+    refusal.mockRestore()
+  }
+})
+
+it('keeps polling after running removes its tracker until completed, then stops', async () => {
+  vi.useFakeTimers()
+  const organisationId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const requestId = '33333333-3333-4333-8333-333333333333'
+  const key = `kodera:workspace-deletion:${organisationId}:${requestId}`
+  localStorage.setItem(key, '1')
+  const deletion = {
+    id: requestId,
+    scope: 'workspace',
+    kind: 'deletion',
+    status: 'running',
+    requestedAt: '2026-11-13T12:00:00Z',
+    updatedAt: '2026-11-13T12:00:00Z',
+    expiresAt: null,
+    purgeAfter: null,
+    failureCode: null,
+  }
+  apiMocks.getWorkspaceDeletion
+    .mockImplementationOnce(async () => {
+      // The API removes trackers after confirmed cutoff and successful local cleanup.
+      localStorage.removeItem(key)
+      return deletion
+    })
+    .mockResolvedValueOnce({ ...deletion, status: 'completed' })
+  const { unmount } = render(
+    <WorkspacePrivacyPanel org="acme-sa" organisationId={organisationId} role={ownerRole} />
+  )
+  try {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledTimes(1)
+    expect(pendingWorkspaceDeletions()).toEqual([])
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+    })
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledTimes(2)
+    expect(screen.getByText('Effacement terminé')).toBeVisible()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+    })
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledTimes(2)
+  } finally {
+    unmount()
+    vi.useRealTimers()
+  }
+})
+
+it('resets the active request when switching organisations', async () => {
+  vi.useFakeTimers()
+  const organisationId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const other = '22222222-2222-4222-8222-222222222222'
+  const requestId = '33333333-3333-4333-8333-333333333333'
+  localStorage.setItem(`kodera:workspace-deletion:${organisationId}:${requestId}`, '1')
+  apiMocks.getWorkspaceDeletion.mockImplementation(async () => {
+    localStorage.clear()
+    return {
+      id: requestId,
+      scope: 'workspace',
+      kind: 'deletion',
+      status: 'running',
+      requestedAt: '2026-11-13T12:00:00Z',
+      updatedAt: '2026-11-13T12:00:00Z',
+      expiresAt: null,
+      purgeAfter: null,
+      failureCode: null,
+    }
+  })
+  const { unmount, rerender } = render(
+    <WorkspacePrivacyPanel org="acme-sa" organisationId={organisationId} role={ownerRole} />
+  )
+  try {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledTimes(1)
+    rerender(<WorkspacePrivacyPanel org="other" organisationId={other} role={ownerRole} />)
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000)
+    })
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledTimes(1)
+  } finally {
+    unmount()
+    vi.useRealTimers()
+  }
+})
+
+it('preserves a quota-refused submission when an older in-flight poll resolves', async () => {
+  const organisationId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const oldId = '22222222-2222-4222-8222-222222222222'
+  const newId = '33333333-3333-4333-8333-333333333333'
+  const deletion = {
+    id: newId,
+    scope: 'workspace',
+    kind: 'deletion',
+    status: 'queued',
+    requestedAt: '2026-11-13T12:00:00Z',
+    updatedAt: '2026-11-13T12:00:00Z',
+    expiresAt: null,
+    purgeAfter: null,
+    failureCode: null,
+  } as const
+  trackWorkspaceDeletion(organisationId, { ...deletion, id: oldId })
+  let finishOld!: (value: unknown) => void
+  apiMocks.getWorkspaceDeletion
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishOld = resolve
+        })
+    )
+    .mockResolvedValue(deletion)
+  apiMocks.requestWorkspaceDeletion.mockImplementation(async () => {
+    trackWorkspaceDeletion(organisationId, deletion)
+    return deletion
+  })
+  const refusal = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new DOMException('Storage quota reached', 'QuotaExceededError')
+  })
+  vi.useFakeTimers()
+  const { unmount } = render(
+    <WorkspacePrivacyPanel org="acme-sa" organisationId={organisationId} role={ownerRole} />
+  )
+  try {
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledWith(organisationId, oldId)
+    fireEvent.change(
+      screen.getAllByLabelText('Saisissez « acme-sa » pour confirmer la suppression')[0]!,
+      { target: { value: 'acme-sa' } }
+    )
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Confirmer la suppression de l’espace' }))
+    })
+    // Mimic the API's completed cleanup before releasing its older response.
+    localStorage.removeItem(`kodera:workspace-deletion:${organisationId}:${oldId}`)
+    await act(async () => {
+      finishOld({ ...deletion, id: oldId, status: 'cancelled' })
+    })
+    expect(screen.getByText('En file d’attente')).toBeVisible()
+    expect(refusal).toHaveBeenCalled()
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000)
+    })
+    expect(apiMocks.getWorkspaceDeletion.mock.calls.slice(1)).toEqual([
+      [organisationId, newId],
+      [organisationId, newId],
+    ])
+    apiMocks.getWorkspaceDeletion.mockResolvedValue({ ...deletion, status: 'completed' })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+    })
+    expect(screen.getByText('Effacement terminé')).toBeVisible()
+    const count = apiMocks.getWorkspaceDeletion.mock.calls.length
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+    })
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledTimes(count)
+  } finally {
+    unmount()
+    vi.useRealTimers()
+    refusal.mockRestore()
+  }
+})
+
+it('retries a memory-only deletion after its lookup fails beside an older cancellation', async () => {
+  const organisationId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+  const oldId = '22222222-2222-4222-8222-222222222222'
+  const newId = '33333333-3333-4333-8333-333333333333'
+  const deletion = {
+    id: newId,
+    scope: 'workspace',
+    kind: 'deletion',
+    status: 'queued',
+    requestedAt: '2026-11-13T12:00:00Z',
+    updatedAt: '2026-11-13T12:00:00Z',
+    expiresAt: null,
+    purgeAfter: null,
+    failureCode: null,
+  } as const
+  trackWorkspaceDeletion(organisationId, { ...deletion, id: oldId })
+  apiMocks.getWorkspaceDeletion.mockResolvedValue({ ...deletion, id: oldId })
+  apiMocks.requestWorkspaceDeletion.mockImplementation(async () => {
+    trackWorkspaceDeletion(organisationId, deletion)
+    return deletion
+  })
+  const refusal = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+    throw new DOMException('Storage quota reached', 'QuotaExceededError')
+  })
+  vi.useFakeTimers()
+  const { unmount } = render(
+    <WorkspacePrivacyPanel org="acme-sa" organisationId={organisationId} role={ownerRole} />
+  )
+  try {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    fireEvent.change(
+      screen.getAllByLabelText('Saisissez « acme-sa » pour confirmer la suppression')[0]!,
+      { target: { value: 'acme-sa' } }
+    )
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Confirmer la suppression de l’espace' }))
+    })
+    apiMocks.getWorkspaceDeletion.mockImplementation(async (_org, id) => {
+      if (id === oldId) return { ...deletion, id: oldId, status: 'cancelled' }
+      throw new Error('Transient lookup failure')
+    })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+    })
+    const count = apiMocks.getWorkspaceDeletion.mock.calls.length
+    localStorage.removeItem(`kodera:workspace-deletion:${organisationId}:${oldId}`)
+    apiMocks.getWorkspaceDeletion.mockResolvedValue({ ...deletion, status: 'completed' })
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+    })
+    expect(apiMocks.getWorkspaceDeletion.mock.calls.slice(count)).toEqual([[organisationId, newId]])
+    expect(screen.getByText('Effacement terminé')).toBeVisible()
+    const completedCount = apiMocks.getWorkspaceDeletion.mock.calls.length
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000)
+    })
+    expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledTimes(completedCount)
+  } finally {
+    unmount()
+    vi.useRealTimers()
+    refusal.mockRestore()
+  }
+})
+
+it.each(['failed', 'cancelled'])(
+  'adopts another tab’s running cutoff request when the in-memory request becomes %s',
+  async (terminalStatus) => {
+    vi.useFakeTimers()
+    const organisationId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const oldId = '22222222-2222-4222-8222-222222222222'
+    const cutoffId = '33333333-3333-4333-8333-333333333333'
+    const deletion = {
+      id: oldId,
+      scope: 'workspace',
+      kind: 'deletion',
+      status: 'queued',
+      requestedAt: '2026-11-13T12:00:00Z',
+      updatedAt: '2026-11-13T12:00:00Z',
+      expiresAt: null,
+      purgeAfter: null,
+      failureCode: null,
+    } as const
+    apiMocks.getWorkspaceDeletion.mockResolvedValueOnce(deletion)
+    const { unmount } = render(
+      <WorkspacePrivacyPanel
+        org="acme-sa"
+        organisationId={organisationId}
+        role={ownerRole}
+        initialWorkspaceDeletion={deletion}
+      />
+    )
+    try {
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      // A is tracked in memory and storage; another tab subsequently persists B.
+      trackWorkspaceDeletion(organisationId, { ...deletion, id: cutoffId })
+      apiMocks.getWorkspaceDeletion.mockImplementation(async (_org, id) => {
+        if (id === oldId) {
+          localStorage.removeItem(`kodera:workspace-deletion:${organisationId}:${oldId}`)
+          return { ...deletion, status: terminalStatus }
+        }
+        localStorage.clear() // The API's successful cutoff cleanup drops B's tracker too.
+        return { ...deletion, id: cutoffId, status: 'running' }
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(apiMocks.getWorkspaceDeletion.mock.calls.slice(1)).toEqual([
+        [organisationId, oldId],
+        [organisationId, cutoffId],
+      ])
+      expect(pendingWorkspaceDeletions()).toEqual([])
+      const count = apiMocks.getWorkspaceDeletion.mock.calls.length
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(apiMocks.getWorkspaceDeletion.mock.calls.slice(count)).toEqual([
+        [organisationId, cutoffId],
+      ])
+      apiMocks.getWorkspaceDeletion.mockResolvedValue({
+        ...deletion,
+        id: cutoffId,
+        status: 'completed',
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(screen.getByText('Effacement terminé')).toBeVisible()
+      const completedCount = apiMocks.getWorkspaceDeletion.mock.calls.length
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledTimes(completedCount)
+    } finally {
+      unmount()
+      vi.useRealTimers()
+    }
+  }
+)
+
+it.each(['running', 'retention_pending', 'completed'] as const)(
+  'adopts a background focus recovery at %s before tracker cleanup and ignores a stale panel poll',
+  async (status) => {
+    vi.useFakeTimers()
+    const organisationId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+    const oldId = '22222222-2222-4222-8222-222222222222'
+    const cutoffId = '33333333-3333-4333-8333-333333333333'
+    const deletion = {
+      id: oldId,
+      scope: 'workspace',
+      kind: 'deletion',
+      status: 'queued',
+      requestedAt: '2026-11-13T12:00:00Z',
+      updatedAt: '2026-11-13T12:00:00Z',
+      expiresAt: null,
+      purgeAfter: null,
+      failureCode: null,
+    } as const
+    let finishOldPoll!: (value: unknown) => void
+    apiMocks.getWorkspaceDeletion.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishOldPoll = resolve
+        })
+    )
+    const { unmount } = render(
+      <WorkspacePrivacyPanel
+        org="acme-sa"
+        organisationId={organisationId}
+        role={ownerRole}
+        initialWorkspaceDeletion={deletion}
+      />
+    )
+    let canRecover = false
+    const stopRecovery = startWorkspaceDeletionRecovery(() => canRecover)
+    try {
+      trackWorkspaceDeletion(organisationId, { ...deletion, id: cutoffId })
+      recoveryMocks.get.mockImplementation(async (_path, options) => ({
+        data:
+          options.params.path.request_id === oldId
+            ? { ...deletion, status: 'failed' }
+            : { ...deletion, id: cutoffId, status },
+      }))
+      canRecover = true
+      await act(async () => {
+        window.dispatchEvent(new Event('focus'))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(recoveryMocks.get).toHaveBeenCalledTimes(2)
+      expect(pendingWorkspaceDeletions()).toEqual([])
+      await act(async () => {
+        finishOldPoll({ ...deletion, status: 'failed' })
+      })
+      const expected =
+        status === 'running'
+          ? 'Purge en cours'
+          : status === 'retention_pending'
+            ? 'Contenu purgé · Rétention légale comptable active'
+            : 'Effacement terminé'
+      expect(screen.getByText(expected)).toBeVisible()
+      const count = apiMocks.getWorkspaceDeletion.mock.calls.length
+      apiMocks.getWorkspaceDeletion.mockResolvedValue({
+        ...deletion,
+        id: cutoffId,
+        status: 'completed',
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(apiMocks.getWorkspaceDeletion.mock.calls.slice(count)).toEqual(
+        status === 'completed' ? [] : [[organisationId, cutoffId]]
+      )
+      expect(screen.getByText('Effacement terminé')).toBeVisible()
+      const completedCount = apiMocks.getWorkspaceDeletion.mock.calls.length
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(apiMocks.getWorkspaceDeletion).toHaveBeenCalledTimes(completedCount)
+    } finally {
+      stopRecovery()
+      unmount()
+      vi.useRealTimers()
+    }
+  }
+)
+
+it('ignores a slower manual refresh after a cutoff request is published in-tab or via BroadcastChannel', async () => {
+  vi.useFakeTimers()
+  const organisationId = 'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa'
+  const oldId = '22222222-2222-4222-8222-222222222222'
+  const cutoffId = '33333333-3333-4333-8333-333333333333'
+  const deletion = {
+    id: oldId,
+    scope: 'workspace',
+    kind: 'deletion',
+    status: 'queued',
+    requestedAt: '2026-11-13T12:00:00Z',
+    updatedAt: '2026-11-13T12:00:00Z',
+    expiresAt: null,
+    purgeAfter: null,
+    failureCode: null,
+  } as const
+  let finishManual!: (value: unknown) => void
+  apiMocks.getWorkspaceDeletion
+    .mockResolvedValueOnce(deletion)
+    .mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          finishManual = resolve
+        })
+    )
+    .mockResolvedValue({ ...deletion, id: cutoffId, status: 'completed' })
+
+  const { unmount } = render(
+    <WorkspacePrivacyPanel
+      org="acme-sa"
+      organisationId={organisationId}
+      role={ownerRole}
+      initialWorkspaceDeletion={deletion}
+    />
+  )
+  const sender =
+    typeof BroadcastChannel !== 'undefined'
+      ? new BroadcastChannel('kodera:workspace-deletion')
+      : null
+  try {
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0)
+    })
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Actualiser l’état' }))
+    })
+    if (sender) {
+      await act(async () => {
+        sender.postMessage({
+          organisationId,
+          deletion: {
+            ...deletion,
+            id: cutoffId,
+            status: 'running',
+          },
+        })
+        await vi.advanceTimersByTimeAsync(0)
+      })
+    }
+    await act(async () => {
+      finishManual({ ...deletion, status: 'failed' })
+    })
+    if (sender) {
+      expect(screen.getByText('Purge en cours')).toBeVisible()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(screen.getByText('Effacement terminé')).toBeVisible()
+      // Out-of-order older running event for the same request cannot regress completed state.
+      await act(async () => {
+        sender.postMessage({
+          organisationId,
+          deletion: {
+            ...deletion,
+            id: cutoffId,
+            status: 'running',
+            updatedAt: '2026-11-13T11:59:00Z',
+          },
+        })
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(screen.getByText('Effacement terminé')).toBeVisible()
+      // Stale manual/poll GET returning an older running or queued status cannot regress either.
+      apiMocks.getWorkspaceDeletion.mockResolvedValueOnce({
+        ...deletion,
+        id: cutoffId,
+        status: 'queued',
+        updatedAt: '2026-11-13T11:58:00Z',
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(screen.getByText('Effacement terminé')).toBeVisible()
+    }
+  } finally {
+    sender?.close()
+    unmount()
+    vi.useRealTimers()
+  }
+})
+
+it('rejects stale poll and delayed create responses when a newer request status was already observed', async () => {
+  const organisationId = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+  const reqId = '77777777-7777-4777-8777-777777777777'
+  const baseDeletion = {
+    id: reqId,
+    scope: 'workspace',
+    kind: 'deletion',
+    status: 'retention_pending',
+    requestedAt: '2026-11-13T12:00:00Z',
+    updatedAt: '2026-11-13T12:05:00Z',
+    expiresAt: null,
+    purgeAfter: null,
+    failureCode: null,
+  } as const
+  apiMocks.getWorkspaceDeletion.mockResolvedValueOnce({
+    ...baseDeletion,
+    status: 'running',
+    updatedAt: '2026-11-13T12:01:00Z',
+  })
+  const view = render(
+    <WorkspacePrivacyPanel
+      org="acme-sa"
+      organisationId={organisationId}
+      role={ownerRole}
+      initialWorkspaceDeletion={baseDeletion}
+    />
+  )
+  await act(async () => {
+    await Promise.resolve()
+  })
+  expect(screen.getByText('Contenu purgé · Rétention légale comptable active')).toBeVisible()
+  view.unmount()
+
+  // Delayed POST create returning queued after BroadcastChannel already published completed.
+  const sender =
+    typeof BroadcastChannel !== 'undefined'
+      ? new BroadcastChannel('kodera:workspace-deletion')
+      : null
+  const secondView = render(
+    <WorkspacePrivacyPanel org="acme-sa" organisationId={organisationId} role={ownerRole} />
+  )
+  try {
+    let resolveCreate!: (value: unknown) => void
+    apiMocks.requestWorkspaceDeletion.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveCreate = resolve
+        })
+    )
+    const slugInputs = screen.getAllByLabelText(/acme-sa/i)
+    fireEvent.change(slugInputs[0]!, { target: { value: 'acme-sa' } })
+    const submitButtons = secondView.container.querySelectorAll('button[type="submit"]')
+    fireEvent.click(submitButtons[0]!)
+    if (sender) {
+      await act(async () => {
+        sender.postMessage({
+          organisationId,
+          deletion: {
+            ...baseDeletion,
+            status: 'completed',
+            updatedAt: '2026-11-13T12:10:00Z',
+          },
+        })
+        await new Promise((resolve) => setTimeout(resolve, 20))
+      })
+    }
+    await act(async () => {
+      resolveCreate({
+        ...baseDeletion,
+        id: '88888888-8888-4888-8888-888888888888',
+        status: 'queued',
+        updatedAt: '2026-11-13T12:00:00Z',
+      })
+      await Promise.resolve()
+    })
+    if (sender) {
+      expect(screen.getByText('Effacement terminé')).toBeVisible()
+      expect(pendingWorkspaceDeletions()).toEqual([])
+    }
+  } finally {
+    sender?.close()
+    secondView.unmount()
+  }
 })

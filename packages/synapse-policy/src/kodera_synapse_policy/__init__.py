@@ -102,7 +102,7 @@ class KoderaPolicy:
             for entry in config.get("ai_user_ids", ())
             if isinstance(entry, str) and entry.strip()
         )
-        self._authority = Authority(api, config["core_authority_origin"], config["core_authority_token"]) if config.get("core_authority_origin") else None
+        self._authority = Authority(api, config["core_authority_origin"], config["core_authority_token"], self._agent) if config.get("core_authority_origin") else None
         self._api = api
         self._server = self._agent.partition(":")[2]
         self._federation_servers = frozenset(config.get("federation_domain_allowlist", ()))

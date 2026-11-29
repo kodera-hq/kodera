@@ -378,7 +378,12 @@ def parse_template_customization(
 
 
 def workspace_slug_is_reserved(slug: str) -> bool:
-    return slug in RESERVED_SLUGS or is_reserved_slug(slug) or tenant_slug_is_reserved(slug)
+    return (
+        slug.startswith("ret-")
+        or slug in RESERVED_SLUGS
+        or is_reserved_slug(slug)
+        or tenant_slug_is_reserved(slug)
+    )
 
 
 def parse_instant_claim_request(

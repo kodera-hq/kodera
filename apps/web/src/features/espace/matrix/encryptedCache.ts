@@ -2523,6 +2523,10 @@ export class EspaceVault {
     this.#coordinator.releaseOwner(this.#ownerKey)
   }
 
+  belongsToOrganisation(organisationId: string): boolean {
+    return this.#principal.organisationId === organisationId
+  }
+
   matchesIdbFactory(target: IDBFactory | undefined): boolean {
     return target === undefined || this.#idb === target
   }
@@ -2689,6 +2693,62 @@ export function openEspaceVault(
   options?: OpenEspaceVaultOptions
 ): Promise<EspaceVault> {
   return EspaceVault.open(principal, options)
+}
+
+/** Revoke one organisation's keys and records while preserving sibling principals. */
+export async function purgeOrganisationEncryptedCache(
+  organisationId: string,
+  idb: IDBFactory | undefined = globalThis.indexedDB
+): Promise<void> {
+  if (!organisationId || !vaultSupported(idb) || idb === undefined) return
+  const coordinator = getVaultCoordinator(idb, ESPACE_VAULT_DATABASE)
+  // Abort queued and in-flight writes before acquiring the purge transaction.
+  for (const vault of [...openVaultInstances]) {
+    if (vault.matchesIdbFactory(idb) && vault.belongsToOrganisation(organisationId)) {
+      vault.closeImmediate()
+    }
+  }
+  await coordinator.runExclusive(async () => {
+    const db = await openVaultDatabase(idb, { createIfMissing: false })
+    if (db === null) return
+    try {
+      await runVaultTx(db, 'readwrite', async (tx) => {
+        const owners = tx.objectStore('owners')
+        const rows = (await idbRequest(owners.getAll())) as VaultOwnerRow[]
+        for (const row of rows) {
+          if (row.organisationId !== organisationId) continue
+          coordinator.updateOwner({
+            ...row,
+            key: undefined,
+            indexKey: undefined,
+            status: 'revoked',
+          })
+          notifyVaultSearchEviction({ kind: 'all', ownerKey: row.ownerKey })
+          // Keep a durable fence so stale handles in another tab cannot restore data.
+          await idbRequest(
+            owners.put({
+              ownerKey: row.ownerKey,
+              ownerId: row.ownerId,
+              organisationId: row.organisationId,
+              membershipId: row.membershipId,
+              deviceId: row.deviceId,
+              incarnation: row.incarnation,
+              purgeEpoch: (row.purgeEpoch ?? 0) + 1,
+              status: 'revoked',
+            } satisfies VaultOwnerRow)
+          )
+          for (const name of ['rooms', 'outbox', 'drafts', 'quarantine', 'search_index'] as const) {
+            const store = tx.objectStore(name)
+            const records = await idbRequest(store.index('ownerKey').getAll(row.ownerKey))
+            for (const record of records as { id: string }[])
+              await idbRequest(store.delete(record.id))
+          }
+        }
+      })
+    } finally {
+      db.close()
+    }
+  })
 }
 
 function deleteDatabaseAsync(idb: IDBFactory, name: string): Promise<void> {

@@ -6,11 +6,16 @@ extend these source guards with model reflection while preserving every refusal 
 """
 
 import ast
+import hashlib
+import importlib.machinery
+import importlib.metadata
 import json
 import math
 import re
+import sys
 import tempfile
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from fractions import Fraction
 from functools import partial
 from pathlib import Path
@@ -38,9 +43,9 @@ def load_yaml(source: str) -> Any:
 
 def compose_yaml(source: str) -> yaml.Node | None:
     try:
-        return _compose_yaml(source)
+        return cast(yaml.Node | None, _compose_yaml(source))
     except yaml.YAMLError:
-        return yaml.compose(source)
+        return cast(yaml.Node | None, yaml.compose(source))
 
 
 def dump_yaml(value: object, *, sort_keys: bool = True) -> str:
@@ -1933,6 +1938,138 @@ def delivery_expiry_default_is_inspectable(root: Path) -> bool:
         return False
 
 
+# Reviewed configuration AST: both Stripe defaults read only django.conf.settings,
+# use scalar/regex checks, and return a boolean or a configured/constant account ID.
+# Pin WHOLE modules, including imports, decorators, globals and other definitions:
+# checking just the two bodies would miss import-time effects or dependency rebinding.
+# discovery_input imports only the standard library; all importing packages are inert.
+# This closes the repository-owned import chain. Any new dependency changes a pinned AST
+# and is refused until the entire chain is reviewed and its fingerprints extended.
+PURE_STRIPE_IMPORT_AST_SHA256 = {
+    "apps/billing/configuration.py": (
+        "962472c51197e25753ea347eda19099c2a8b51502e268d2712e95be469eaeac0"
+    ),
+    "services/identity/discovery_input.py": (
+        "760ba613092c2a2c1b6e5991e6e83a349a32791d8045d128b23d80a5ca08352a"
+    ),
+}
+
+
+def _selected_source_spec_matches(
+    fullname: str, search_path: Path, expected_origin: Path, *, package_dir: Path | None
+) -> bool:
+    importlib.machinery.PathFinder.invalidate_caches()
+    spec = importlib.machinery.PathFinder.find_spec(fullname, [str(search_path)])
+    if spec is None or not isinstance(spec.loader, importlib.machinery.SourceFileLoader):
+        return False
+    if spec.origin is None or Path(spec.origin) != expected_origin:
+        return False
+    if package_dir is None:
+        return spec.submodule_search_locations is None
+    return list(spec.submodule_search_locations or ()) == [str(package_dir)]
+
+
+def stripe_defaults_are_inspectable(root: Path) -> bool:
+    """Prove the reviewed import chain, loader origin, and non-shadowed external imports."""
+    try:
+        root = root.resolve(strict=True)
+        external_top_levels: set[str] = set()
+        for relative, expected_digest in PURE_STRIPE_IMPORT_AST_SHA256.items():
+            parent_dir = root
+            module_path = Path(relative)
+            parts = module_path.parts
+            for depth, component in enumerate(parts[:-1]):
+                package_dir = parent_dir / component
+                if package_dir.is_symlink() or not package_dir.is_dir():
+                    return False
+                initializer = package_dir / "__init__.py"
+                if initializer.is_symlink() or not initializer.is_file():
+                    return False
+                fullname = ".".join(parts[: depth + 1])
+                if not _selected_source_spec_matches(
+                    fullname, parent_dir, initializer, package_dir=package_dir
+                ):
+                    return False
+                statements = ast.parse(initializer.read_bytes()).body
+                if statements and not (
+                    len(statements) == 1
+                    and isinstance(statements[0], ast.Expr)
+                    and isinstance(statements[0].value, ast.Constant)
+                    and isinstance(statements[0].value.value, str)
+                ):
+                    return False
+                parent_dir = package_dir
+            helper = parent_dir / module_path.name
+            if helper.is_symlink() or not helper.is_file():
+                return False
+            package = helper.with_suffix("")
+            if package.is_symlink() or package.exists():
+                return False
+            module_fullname = ".".join((*parts[:-1], module_path.stem))
+            if not _selected_source_spec_matches(
+                module_fullname, parent_dir, helper, package_dir=None
+            ):
+                return False
+            tree = ast.parse(helper.read_bytes())
+            digest = hashlib.sha256(ast.dump(tree).encode("utf-8")).hexdigest()
+            if digest != expected_digest:
+                return False
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        top = alias.name.split(".", 1)[0]
+                        if top not in {"apps", "services"}:
+                            external_top_levels.add(top)
+                elif isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
+                    top = node.module.split(".", 1)[0]
+                    if top not in {"apps", "services"}:
+                        external_top_levels.add(top)
+        importlib.machinery.PathFinder.invalidate_caches()
+        installed_package_tops = {
+            pkg.casefold() for pkg in importlib.metadata.packages_distributions()
+        }
+        reviewed_external_deps = {"django", "asgiref", "sqlparse"}
+        forbidden_shadows = (
+            {name.casefold() for name in sys.stdlib_module_names}
+            | {name.casefold() for name in external_top_levels}
+            | reviewed_external_deps
+            | installed_package_tops
+        )
+        module_suffixes = tuple(
+            sorted(
+                (suffix.casefold() for suffix in importlib.machinery.all_suffixes()),
+                key=len,
+                reverse=True,
+            )
+        )
+        for entry in root.iterdir():
+            if entry.name.startswith(".") or entry.name == "__pycache__":
+                continue
+            lowered_name = entry.name.casefold()
+            matched_suffix = next(
+                (sfx for sfx in module_suffixes if lowered_name.endswith(sfx)),
+                None,
+            )
+            if entry.is_dir():
+                if not lowered_name.isidentifier():
+                    continue
+                stem = lowered_name
+            elif matched_suffix is not None:
+                stem = lowered_name[: -len(matched_suffix)]
+            elif entry.is_symlink() and not entry.exists() and lowered_name.isidentifier():
+                stem = lowered_name
+            else:
+                continue
+            if stem in forbidden_shadows:
+                return False
+        for top in sorted(external_top_levels | reviewed_external_deps):
+            if importlib.machinery.PathFinder.find_spec(top, [str(root)]) is not None:
+                return False
+        return True
+    except (OSError, UnicodeError, SyntaxError, DeprecationWarning, SyntaxWarning):
+        return False
+
+
 def migration_create_model_names(
     root: Path = ROOT, *, within: str | None = None, outside: str | None = None
 ) -> set[str]:
@@ -1941,6 +2078,7 @@ def migration_create_model_names(
     names = set()
     projections = set(NON_PERSISTED_MODEL_PROJECTIONS)
     verified_expiry_default = delivery_expiry_default_is_inspectable(root)
+    verified_stripe_defaults = stripe_defaults_are_inspectable(root)
     for path in sorted(root.glob("apps/**/migrations/*.py")):
         relative = path.relative_to(root).as_posix()
 
@@ -2435,7 +2573,7 @@ def migration_create_model_names(
                         if _unresolved not in args and _unresolved not in kwargs.values():
                             try:
                                 return receiver.format(*args, **kwargs)
-                            except (IndexError, KeyError, ValueError):
+                            except (AttributeError, TypeError, KeyError, IndexError, ValueError):
                                 return _unresolved
                 if isinstance(node.func, ast.Name) and node.func.id in _functions:
                     return static_function_call(node, _functions[node.func.id], bindings, seen)
@@ -2779,7 +2917,40 @@ def migration_create_model_names(
                         )
                     )
                 else:
-                    output.append("''")
+                    execute = re.search(r"\bEXECUTE\s*$", prefix, re.IGNORECASE)
+                    body = sql[body_start : index - 1].replace("''", "'")
+                    # A fixed SELECT EXISTS with bound values is inspectable SQL,
+                    # even when EXECUTE delays relation resolution until runtime.
+                    # Computed SQL and arbitrary USING expressions stay fail-closed.
+                    identifier = r"[A-Za-z_][A-Za-z_0-9]*"
+                    reference = rf"{identifier}(?:\.{identifier})?"
+                    result_binding = re.match(
+                        rf"\s+INTO\s+{identifier}\s+USING\s+{reference}"
+                        rf"(?:\s*,\s*{reference})*\s*;",
+                        sql[index:],
+                        re.IGNORECASE,
+                    )
+                    fixed_read = (
+                        execute is not None
+                        and not prefix_length
+                        and "\\" not in body
+                        and ";" not in body
+                        and re.match(r"\s*SELECT\s+EXISTS\s*\(", body, re.IGNORECASE)
+                        and result_binding is not None
+                    )
+                    if fixed_read and execute is not None and result_binding is not None:
+                        output = [prefix[: execute.start()]]
+                        output.append(
+                            mask_sql_string_literals(
+                                strip_sql_comments(body), preserve_procedural_bodies=False
+                            )
+                        )
+                        # INTO binds a PL/pgSQL local, not a new table. Consume
+                        # that proven tail before inspecting the inner SELECT.
+                        output.append(";")
+                        index += result_binding.end()
+                    else:
+                        output.append("''")
             return "".join(output)
 
         def mask_nonprocedural_dollar_literals(sql: str) -> str:
@@ -3189,6 +3360,7 @@ def migration_create_model_names(
 
         imported_callable_names = set(imported_names)
         approved_operation_import_sources = {
+            "django.db.models:Q",
             "datetime",
             "datetime:timedelta",
             "core.db.ids",
@@ -3201,15 +3373,27 @@ def migration_create_model_names(
             "django.db.models",
             "django.db.models.deletion",
             "django.db.models.expressions",
+            "django.db.models.functions",
             "django.db.models.functions.text",
             "django.db.models.functions:Length",
+            "django.db.models.functions:Now",
+            "django.utils.timezone",
+            "django.utils.timezone:now",
             "django.db.models.lookups:GreaterThan",
         }
         if verified_expiry_default:
             approved_operation_import_sources.add("apps.extensions.expiry")
-        verified_by_value_defaults = (
-            {"apps.extensions.expiry.delivery_expiry"} if verified_expiry_default else set()
-        )
+        verified_by_value_defaults: set[str] = {"django.utils.timezone.now"}
+        if verified_stripe_defaults:
+            approved_operation_import_sources.add("apps.billing.configuration")
+            verified_by_value_defaults.update(
+                {
+                    "apps.billing.configuration.default_stripe_livemode",
+                    "apps.billing.configuration.default_stripe_platform_account_id",
+                }
+            )
+        if verified_expiry_default:
+            verified_by_value_defaults.add("apps.extensions.expiry.delivery_expiry")
         trusted_operation_value_names = {
             name
             for name, sources in module_import_sources.items()
@@ -3240,6 +3424,7 @@ def migration_create_model_names(
             "django.db.models.OneToOneField",
             "django.db.models.PositiveBigIntegerField",
             "django.db.models.PositiveIntegerField",
+            "django.db.models.PositiveSmallIntegerField",
             "django.db.models.Q",
             "django.db.models.RESTRICT",
             "django.db.models.SET_NULL",
@@ -3253,6 +3438,7 @@ def migration_create_model_names(
             "django.db.models.deletion.SET_NULL",
             "django.db.models.expressions.CombinedExpression",
             "django.db.models.functions.Length",
+            "django.db.models.functions.Now",
             "django.db.models.functions.text.Concat",
             "django.db.models.lookups.GreaterThan",
         }
@@ -3268,6 +3454,7 @@ def migration_create_model_names(
         )
         approved_operation_by_value_slots = {
             "core.db.ids.new_uuid7": {("django.db.models.UUIDField", "default")},
+            "django.utils.timezone.now": {("django.db.models.DateTimeField", "default")},
             "django.db.models.Deferrable.DEFERRED": {
                 ("django.db.models.UniqueConstraint", "deferrable")
             },
@@ -3296,6 +3483,17 @@ def migration_create_model_names(
                 ("django.db.models.OneToOneField", "on_delete"),
             },
         }
+        if verified_stripe_defaults:
+            approved_operation_by_value_slots.update(
+                {
+                    "apps.billing.configuration.default_stripe_livemode": {
+                        ("django.db.models.BooleanField", "default")
+                    },
+                    "apps.billing.configuration.default_stripe_platform_account_id": {
+                        ("django.db.models.TextField", "default")
+                    },
+                }
+            )
         if verified_expiry_default:
             approved_operation_by_value_slots["apps.extensions.expiry.delivery_expiry"] = {
                 ("django.db.models.DateTimeField", "default")
@@ -3359,6 +3557,7 @@ def migration_create_model_names(
 
         def uses_unapproved_operation_import_access(
             node: ast.AST,
+            _allow_local_callback: bool = False,
             _trusted_names: set[str] = trusted_operation_value_names,
             _trusted_factories: set[str] = trusted_operation_factory_names,
             _approved_paths: set[str] = approved_operation_attribute_paths,
@@ -3507,6 +3706,10 @@ def migration_create_model_names(
                 if isinstance(parent, ast.Attribute) and parent.value is child:
                     continue
                 if child.id in _trusted_factories:
+                    # RunPython callbacks are passed, not invoked while building the
+                    # operation list. Their executable bodies are scanned below.
+                    if _allow_local_callback and child is node:
+                        continue
                     if not (isinstance(parent, ast.Call) and parent.func is child):
                         return True
                     call_parent = parents.get(id(parent))
@@ -4350,6 +4553,69 @@ def migration_create_model_names(
                 ):
                     return True
             return False
+
+        def pure_string_helper(
+            name: str,
+            _functions: dict[str, ast.FunctionDef] = functions,
+            _assignments: dict[str, list[ast.AST]] = assignment_nodes,
+        ) -> bool:
+            """Prove a local scalar formatter without trusting arbitrary callback helpers."""
+            helper = _functions.get(name)
+            if helper is None or helper.decorator_list or name in _assignments:
+                return False
+            parameters = {arg.arg for arg in helper.args.args}
+            if helper.args.vararg or helper.args.kwarg or helper.args.defaults:
+                return False
+            nodes = [child for statement in helper.body for child in ast.walk(statement)]
+            allowed_nodes = (
+                ast.Assign,
+                ast.Name,
+                ast.Load,
+                ast.Store,
+                ast.If,
+                ast.UnaryOp,
+                ast.Not,
+                ast.Return,
+                ast.Constant,
+                ast.ListComp,
+                ast.comprehension,
+                ast.Call,
+                ast.Attribute,
+                ast.Compare,
+                ast.In,
+                ast.JoinedStr,
+                ast.FormattedValue,
+            )
+            if any(not isinstance(child, allowed_nodes) for child in nodes):
+                return False
+            local_names = parameters | {
+                child.id
+                for child in nodes
+                if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Store)
+            }
+            for child in nodes:
+                if isinstance(child, ast.Name) and isinstance(child.ctx, ast.Load):
+                    if child.id not in local_names and not (
+                        len(_assignments.get(child.id, [])) == 1
+                        and isinstance(static_value(child), str)
+                    ):
+                        return False
+                if isinstance(child, ast.Attribute) and not (
+                    child.attr == "split"
+                    and isinstance(child.value, ast.Name)
+                    and child.value.id in parameters
+                ):
+                    return False
+                if isinstance(child, ast.Call) and not (
+                    isinstance(child.func, ast.Attribute)
+                    and child.func.attr == "split"
+                    and len(child.args) == 1
+                    and isinstance(child.args[0], ast.Constant)
+                    and isinstance(child.args[0].value, str)
+                    and not child.keywords
+                ):
+                    return False
+            return True
 
         migration_class_aliases = {"Migration"}
         safe_migration_base_aliases = set(django_migration_class_aliases)
@@ -5449,7 +5715,9 @@ def migration_create_model_names(
                             expression,
                             _additional_trusted=trusted_operation_value_names,
                         )
-                        or uses_unapproved_operation_import_access(expression)
+                        or uses_unapproved_operation_import_access(
+                            expression, _allow_local_callback=operation_kind == "RunPython"
+                        )
                         or binding_in_expression(expression, unsafe_operation_value_aliases)
                         or uses_restricted_operation_value_unsafely(
                             expression,
@@ -6071,10 +6339,19 @@ def migration_create_model_names(
                         )
 
                     def produces_schema_authority(
-                        expression: ast.AST, _tainted_names: set[str] = tainted_names
+                        expression: ast.AST,
+                        _tainted_names: set[str] = tainted_names,
+                        _positional_arguments: list[ast.arg] = positional_arguments,
                     ) -> bool:
                         if isinstance(expression, ast.Name):
                             return expression.id in _tainted_names
+                        if len(_positional_arguments) >= 2 and attribute_path(expression) == (
+                            _positional_arguments[1].arg,
+                            "connection",
+                            "alias",
+                        ):
+                            # Django's database alias is a string, not an editor or cursor.
+                            return False
                         if isinstance(expression, (ast.Attribute, ast.Subscript)):
                             return produces_schema_authority(expression.value)
                         if isinstance(expression, (ast.Tuple, ast.List, ast.Set)):
@@ -6178,14 +6455,49 @@ def migration_create_model_names(
                         for child in ast.walk(callback)
                     ):
                         names.update(projections)
+
+                    class PredicateValues(ast.NodeTransformer):
+                        """A constructed Q is query data, not imported schema authority."""
+
+                        def visit_Call(  # noqa: N802 - AST visitor
+                            self,
+                            node: ast.Call,
+                            _trusted_names: set[str] = trusted_operation_value_names,
+                        ) -> ast.AST:
+                            path = attribute_path(node.func)
+                            if (
+                                path is not None
+                                and canonical_import_paths(path) == {"django.db.models.Q"}
+                                and path[0] in _trusted_names
+                            ):
+                                return ast.Constant(value=None)
+                            return self.generic_visit(node)
+
                     for callback_call in (
                         child for child in ast.walk(callback) if isinstance(child, ast.Call)
                     ):
+                        callback_path = attribute_path(callback_call.func)
+                        pure_predicate = callback_path is not None and canonical_import_paths(
+                            callback_path
+                        ) == {"django.db.models.Q"}
+                        pure_formatter = isinstance(
+                            callback_call.func, ast.Name
+                        ) and pure_string_helper(callback_call.func.id)
+                        if (pure_predicate or pure_formatter) and not any(
+                            uses_tainted_name(argument)
+                            for argument in (
+                                *callback_call.args,
+                                *(keyword.value for keyword in callback_call.keywords),
+                            )
+                        ):
+                            continue
                         if (
                             isinstance(callback_call.func, ast.Name)
                             and callback_call.func.id in functions
                             and callback_call.func.id != callback.name
-                        ) or uses_imported_binding(callback_call.func):
+                        ) or uses_imported_binding(
+                            PredicateValues().visit(deepcopy(callback_call.func))
+                        ):
                             # A module helper can acquire a connection independently of the
                             # callback's editor argument, so its side effects are not inspectable.
                             names.update(projections)
@@ -12475,6 +12787,47 @@ def test_new_normative_table_requires_explicit_scope_classification(
     )
 
 
+def test_migration_scanner_admits_by_value_timezone_now_and_refuses_import_time_call(
+    tmp_path: Path,
+) -> None:
+    migrations = tmp_path / "apps" / "probe" / "migrations"
+    migrations.mkdir(parents=True)
+    header = (
+        "from django.db import migrations, models\n"
+        "from django.db.models.functions import Now\n"
+        "from django.utils.timezone import now\n"
+        "class Migration(migrations.Migration):\n"
+    )
+    (migrations / "0001_valid.py").write_text(
+        header
+        + "    operations = [migrations.CreateModel(name='ProbeRow', fields=["
+        + "('attempts', models.PositiveSmallIntegerField(default=0, db_default=0)), "
+        + "('created_at', models.DateTimeField(default=now, db_default=Now()))])]\n",
+        encoding="utf-8",
+    )
+    assert migration_create_model_names(tmp_path, within="apps/probe/migrations/0001_valid.py") == {
+        "ProbeRow"
+    }
+    (migrations / "0002_called_at_import.py").write_text(
+        header
+        + "    operations = [migrations.CreateModel(name='ProbeCalled', fields=["
+        + "('created_at', models.DateTimeField(default=now()))])]\n",
+        encoding="utf-8",
+    )
+    assert migration_create_model_names(
+        tmp_path, within="apps/probe/migrations/0002_called_at_import.py"
+    ) & set(NON_PERSISTED_MODEL_PROJECTIONS)
+    (migrations / "0003_wrong_slot.py").write_text(
+        header
+        + "    operations = [migrations.CreateModel(name='ProbeWrongSlot', fields=["
+        + "('label', models.CharField(max_length=32, default=now))])]\n",
+        encoding="utf-8",
+    )
+    assert migration_create_model_names(
+        tmp_path, within="apps/probe/migrations/0003_wrong_slot.py"
+    ) & set(NON_PERSISTED_MODEL_PROJECTIONS)
+
+
 def test_computed_projections_have_no_runtime_model_or_migration_table() -> None:
     assert non_persisted_projection_runtime_refusals() == []
 
@@ -16451,7 +16804,7 @@ def test_generation_cleanup_rechecks_late_registration_closure_and_cutoff(
         "head_at_lock": 12,
         "head_at_recheck": 12,
     }
-    kwargs.update(late_reference)
+    kwargs = {**kwargs, **late_reference}
     assert not generation_cleanup_allowed(**kwargs)
     assert generation_cleanup_allowed(**kwargs, use_final_child_recheck=False)
 
@@ -17558,7 +17911,9 @@ def test_pure_delivery_expiry_proof_rejects_symlinked_source(
     assert set(NON_PERSISTED_MODEL_PROJECTIONS) <= migration_create_model_names(tmp_path)
 
 
-def test_delivery_expiry_runtime_and_model_alias_retain_the_seven_day_clock(monkeypatch) -> None:
+def test_delivery_expiry_runtime_and_model_alias_retain_the_seven_day_clock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     from datetime import UTC, datetime, timedelta
 
     from apps.extensions import expiry, models
@@ -17684,3 +18039,368 @@ def test_migration_projection_scanner_uses_the_actual_declared_source_encoding(
     migration.write_bytes(ENCODED_DDL_COMMENT + migration.read_bytes())
     assert delivery_expiry_default_is_inspectable(tmp_path)
     assert set(NON_PERSISTED_MODEL_PROJECTIONS) <= migration_create_model_names(tmp_path)
+
+
+@pytest.mark.parametrize("alias", ["Q", "predicate"])
+def test_migration_projection_scanner_accepts_direct_q_imports(tmp_path: Path, alias: str) -> None:
+    _migration(
+        tmp_path,
+        "probe",
+        "0001_constraint.py",
+        "migrations.AddConstraint(model_name='probe', constraint=models.CheckConstraint("
+        f"condition={alias}(value__isnull=True) | {alias}(value='valid'), name='valid_probe'))",
+    )
+    path = tmp_path / "apps/probe/migrations/0001_constraint.py"
+    path.write_text(f"from django.db.models import Q as {alias}\n" + path.read_text())
+    assert migration_create_model_names(tmp_path) == set()
+
+
+@pytest.mark.parametrize(
+    ("expression", "expected"),
+    [
+        ("'SELECT EXISTS (SELECT 1 FROM optional_table WHERE id = $1)'", set()),
+        (
+            "'SELECT EXISTS (SELECT 1 FROM optional_table)' || extra",
+            set(NON_PERSISTED_MODEL_PROJECTIONS),
+        ),
+        ("format('SELECT EXISTS (%s)', extra)", set(NON_PERSISTED_MODEL_PROJECTIONS)),
+        (
+            "'SELECT EXISTS (SELECT 1); CREATE TABLE entitlement(id bigint)'",
+            set(NON_PERSISTED_MODEL_PROJECTIONS),
+        ),
+        ("'SELECT EXISTS (SELECT 1 INTO entitlement)'", {"Entitlement"}),
+    ],
+)
+def test_migration_projection_scanner_inspects_only_fixed_execute_reads(
+    tmp_path: Path, expression: str, expected: set[str]
+) -> None:
+    sql = f"DO $$ BEGIN EXECUTE {expression} INTO present USING OLD.id; END $$;"
+    _migration(tmp_path, "probe", "0001_read.py", f"migrations.RunSQL({sql!r})")
+    assert migration_create_model_names(tmp_path) == expected
+
+
+@pytest.mark.parametrize(
+    ("field", "default", "expected"),
+    [
+        ("BooleanField", "default_stripe_livemode", set()),
+        ("TextField", "default_stripe_platform_account_id", set()),
+        ("TextField", "default_stripe_livemode", set(NON_PERSISTED_MODEL_PROJECTIONS)),
+        ("BooleanField", "default_stripe_livemode()", set(NON_PERSISTED_MODEL_PROJECTIONS)),
+    ],
+)
+def test_stripe_defaults_are_allowed_only_as_matching_field_default_references(
+    tmp_path: Path, field: str, default: str, expected: set[str]
+) -> None:
+    _migration(
+        tmp_path,
+        "probe",
+        "0001_default.py",
+        "migrations.AddField(model_name='probe', name='binding', "
+        f"field=models.{field}(default=apps.billing.configuration.{default}))",
+    )
+    _pure_stripe_configuration(tmp_path)
+    path = tmp_path / "apps/probe/migrations/0001_default.py"
+    path.write_text("import apps.billing.configuration\n" + path.read_text())
+    assert migration_create_model_names(tmp_path) == expected
+
+
+@pytest.mark.parametrize(
+    ("source", "expected"),
+    [
+        ("schema_editor.connection.alias", set()),
+        ("schema_editor.connection", set(NON_PERSISTED_MODEL_PROJECTIONS)),
+        ("schema_editor.connection.cursor()", set(NON_PERSISTED_MODEL_PROJECTIONS)),
+    ],
+)
+def test_callback_database_alias_is_data_while_connections_remain_authority(
+    tmp_path: Path, source: str, expected: set[str]
+) -> None:
+    _migration(tmp_path, "probe", "0001_data.py", "migrations.RunPython(callback)")
+    path = tmp_path / "apps/probe/migrations/0001_data.py"
+    callback = (
+        "from django.db.models import Q\n"
+        "def callback(apps, schema_editor):\n"
+        f"    db = {source}\n"
+        "    Row = apps.get_model('probe', 'Row')\n"
+        "    list(Row.objects.using(db).filter(Q(state='closed')).values('id'))\n"
+    )
+    path.write_text(path.read_text().replace("class Migration", callback + "class Migration"))
+    assert migration_create_model_names(tmp_path) == expected
+
+
+@pytest.mark.parametrize("malicious", [False, True])
+def test_callback_scalar_formatter_proof_rejects_independent_database_helpers(
+    tmp_path: Path, malicious: bool
+) -> None:
+    _migration(tmp_path, "probe", "0001_helper.py", "migrations.RunPython(callback)")
+    path = tmp_path / "apps/probe/migrations/0001_helper.py"
+    formatter = (
+        "def format_reason(existing):\n"
+        "    if not existing:\n        return 'reason'\n"
+        "    parts = [part for part in existing.split(';') if part]\n"
+        "    if 'reason' in parts:\n        return existing\n"
+        "    return f'{existing};reason'\n"
+    )
+    if malicious:
+        formatter = (
+            "def format_reason(existing):\n    return __import__('sqlite3').connect(existing)\n"
+        )
+    callback = "def callback(apps, schema_editor):\n    format_reason('previous')\n"
+    path.write_text(
+        path.read_text().replace("class Migration", formatter + callback + "class Migration")
+    )
+    assert migration_create_model_names(tmp_path) == (
+        set(NON_PERSISTED_MODEL_PROJECTIONS) if malicious else set()
+    )
+
+
+def _pure_stripe_configuration(root: Path) -> Path:
+    for relative in (
+        "apps/__init__.py",
+        "apps/billing/__init__.py",
+        "apps/billing/configuration.py",
+        "services/__init__.py",
+        "services/identity/__init__.py",
+        "services/identity/discovery_input.py",
+    ):
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes((ROOT / relative).read_bytes())
+    return root / "apps/billing/configuration.py"
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "missing",
+        "orm",
+        "network",
+        "import_effect",
+        "rebind",
+        "package_effect",
+        "symlink",
+        "invalid_encoding",
+        "encoded_effect",
+    ],
+)
+def test_stripe_default_source_proof_refuses_missing_or_impure_authority(
+    tmp_path: Path, mutation: str
+) -> None:
+    helper = _pure_stripe_configuration(tmp_path)
+    _migration(
+        tmp_path,
+        "probe",
+        "0001_default.py",
+        "migrations.AddField(model_name='probe', name='binding', "
+        "field=models.BooleanField(default=apps.billing.configuration.default_stripe_livemode))",
+    )
+    migration = tmp_path / "apps/probe/migrations/0001_default.py"
+    migration.write_text("import apps.billing.configuration\n" + migration.read_text())
+    assert stripe_defaults_are_inspectable(tmp_path)
+    assert migration_create_model_names(tmp_path) == set()
+    source = helper.read_text()
+    if mutation == "missing":
+        helper.unlink()
+    elif mutation == "orm":
+        helper.write_text(source.replace("return expected_live", "return Row.objects.exists()"))
+    elif mutation == "network":
+        helper.write_text(source.replace("return configured", "return urlopen(configured).read()"))
+    elif mutation == "import_effect":
+        helper.write_text(source + "\n__import__('sqlite3').connect(':memory:')\n")
+    elif mutation == "rebind":
+        helper.write_text(source + "\ndefault_stripe_livemode = lambda: False\n")
+    elif mutation == "package_effect":
+        (helper.parent / "__init__.py").write_text("__import__('socket').socket()\n")
+    elif mutation == "symlink":
+        target = tmp_path / "redirected_configuration.py"
+        helper.rename(target)
+        helper.symlink_to(target)
+    elif mutation == "invalid_encoding":
+        helper.write_bytes(b"# coding: utf-8\n\xff")
+    else:
+        helper.write_bytes(ENCODED_DDL_COMMENT + helper.read_bytes())
+    assert not stripe_defaults_are_inspectable(tmp_path)
+    assert set(NON_PERSISTED_MODEL_PROJECTIONS) <= migration_create_model_names(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "relative", ["apps/billing/configuration.py", "services/identity/discovery_input.py"]
+)
+@pytest.mark.parametrize("initializer", [False, True])
+def test_stripe_default_source_proof_refuses_package_shadowing(
+    tmp_path: Path, relative: str, initializer: bool
+) -> None:
+    _pure_stripe_configuration(tmp_path)
+    assert stripe_defaults_are_inspectable(tmp_path)
+    module = tmp_path / relative
+    source = module.read_bytes()
+    package = module.with_suffix("")
+    package.mkdir()
+    if initializer:
+        (package / "__init__.py").write_text("__import__('sqlite3').connect(':memory:')\n")
+    assert module.read_bytes() == source
+    assert not stripe_defaults_are_inspectable(tmp_path)
+
+
+@pytest.mark.parametrize("relative", ["apps", "apps/billing", "services", "services/identity"])
+def test_stripe_default_source_proof_refuses_symlinked_package_paths(
+    tmp_path: Path, relative: str
+) -> None:
+    _pure_stripe_configuration(tmp_path)
+    assert stripe_defaults_are_inspectable(tmp_path)
+    package = tmp_path / relative
+    target = tmp_path / "redirected_package"
+    package.rename(target)
+    package.symlink_to(target, target_is_directory=True)
+    assert not stripe_defaults_are_inspectable(tmp_path)
+
+
+@pytest.mark.parametrize(
+    "relative",
+    [
+        "services/__init__.py",
+        "services/identity/__init__.py",
+        "services/identity/discovery_input.py",
+    ],
+)
+@pytest.mark.parametrize(
+    "mutation",
+    ["missing", "symlink", "import_effect", "rebind", "transitive_import", "invalid_encoding"],
+)
+def test_stripe_default_source_proof_refuses_dependency_mutations(
+    tmp_path: Path, relative: str, mutation: str
+) -> None:
+    configuration = _pure_stripe_configuration(tmp_path)
+    _migration(
+        tmp_path,
+        "probe",
+        "0001_default.py",
+        "migrations.AddField(model_name='probe', name='binding', "
+        "field=models.BooleanField(default=apps.billing.configuration.default_stripe_livemode))",
+    )
+    migration = tmp_path / "apps/probe/migrations/0001_default.py"
+    migration.write_text("import apps.billing.configuration\n" + migration.read_text())
+    configuration_source = configuration.read_bytes()
+    assert stripe_defaults_are_inspectable(tmp_path)
+    assert migration_create_model_names(tmp_path) == set()
+    dependency = tmp_path / relative
+    if mutation == "missing":
+        dependency.unlink()
+    elif mutation == "symlink":
+        target = tmp_path / "redirected_dependency.py"
+        dependency.rename(target)
+        dependency.symlink_to(target)
+    elif mutation == "invalid_encoding":
+        dependency.write_bytes(b"# coding: utf-8\n\xff")
+    else:
+        if mutation == "import_effect":
+            extra = "__import__('sqlite3').connect(':memory:')\n"
+        elif mutation == "rebind":
+            extra = "allowed_origins = lambda *args, **kwargs: frozenset()\n"
+        else:
+            (tmp_path / "services/identity/unreviewed.py").write_text(
+                "__import__('sqlite3').connect(':memory:')\n"
+            )
+            extra = "from services.identity import unreviewed\n"
+        dependency.write_bytes(dependency.read_bytes() + b"\n" + extra.encode("utf-8"))
+    assert configuration.read_bytes() == configuration_source
+    assert not stripe_defaults_are_inspectable(tmp_path)
+    assert set(NON_PERSISTED_MODEL_PROJECTIONS) <= migration_create_model_names(tmp_path)
+
+
+@pytest.mark.parametrize("result_variable", ["present", "has_entitlement", "support_ticket"])
+@pytest.mark.parametrize("create_table", [False, True])
+def test_fixed_execute_read_strips_only_the_local_result_binding(
+    tmp_path: Path, result_variable: str, create_table: bool
+) -> None:
+    query = (
+        "SELECT EXISTS (SELECT 1 INTO entitlement)"
+        if create_table
+        else "SELECT EXISTS (SELECT 1 FROM optional_table WHERE id = $1)"
+    )
+    sql = f"DO $$ BEGIN EXECUTE '{query}' INTO {result_variable} USING OLD.id; END $$;"
+    _migration(tmp_path, "probe", "0001_read.py", f"migrations.RunSQL({sql!r})")
+    assert migration_create_model_names(tmp_path) == ({"Entitlement"} if create_table else set())
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        "'{0.missing}'.format(1)",
+        "'{0[bad]}'.format(1)",
+        "'{missing}'.format()",
+        "'{1}'.format(0)",
+        "'{'.format()",
+    ],
+)
+def test_static_sql_format_errors_fail_closed(tmp_path: Path, expression: str) -> None:
+    _migration(tmp_path, "probe", "0001_format.py", f"migrations.RunSQL({expression})")
+    assert set(NON_PERSISTED_MODEL_PROJECTIONS) <= migration_create_model_names(tmp_path)
+
+
+def test_fixed_execute_result_binding_does_not_hide_select_into_table(tmp_path: Path) -> None:
+    _migration(tmp_path, "probe", "0001_table.py", "migrations.RunSQL('SELECT 1 INTO entitlement')")
+    assert migration_create_model_names(tmp_path) == {"Entitlement"}
+
+
+@pytest.mark.parametrize(
+    "shadow_relative",
+    [
+        "json.py",
+        "json/__init__.py",
+        "copy.py",
+        "COPY.py",
+        "functools/__init__.py",
+        "re.py",
+        "django/__init__.py",
+        "asgiref/__init__.py",
+        "services/identity/discovery_input.so",
+        "services/identity/__init__.so",
+        "apps/billing/configuration.so",
+        "apps/billing/__init__.so",
+    ],
+)
+def test_stripe_default_source_proof_refuses_stdlib_and_extension_shadows(
+    tmp_path: Path, shadow_relative: str
+) -> None:
+    _pure_stripe_configuration(tmp_path)
+    _migration(
+        tmp_path,
+        "probe",
+        "0001_default.py",
+        "migrations.AddField(model_name='probe', name='binding', "
+        "field=models.BooleanField(default=apps.billing.configuration.default_stripe_livemode))",
+    )
+    migration = tmp_path / "apps/probe/migrations/0001_default.py"
+    migration.write_text("import apps.billing.configuration\n" + migration.read_text())
+    assert stripe_defaults_are_inspectable(tmp_path)
+    assert migration_create_model_names(tmp_path) == set()
+
+    shadow = tmp_path / shadow_relative
+    shadow.parent.mkdir(parents=True, exist_ok=True)
+    shadow.write_bytes(b"__import__('sqlite3').connect(':memory:')\n")
+
+    assert not stripe_defaults_are_inspectable(tmp_path)
+    assert set(NON_PERSISTED_MODEL_PROJECTIONS) <= migration_create_model_names(tmp_path)
+
+
+def test_stripe_default_source_proof_ignores_non_module_lockfiles_and_refuses_asgiref_without_site_packages(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _pure_stripe_configuration(tmp_path)
+    lock_target = tmp_path / ".uv-lock-target"
+    lock_target.write_text("version = 1\n")
+    (tmp_path / "uv.lock").symlink_to(lock_target)
+    (tmp_path / "uv.cache").mkdir()
+    monkeypatch.setattr(
+        importlib.metadata,
+        "packages_distributions",
+        lambda: {"uv": ["uv"], "pytest": ["pytest"]},
+    )
+    monkeypatch.setattr(sys, "path", ["."])
+    assert stripe_defaults_are_inspectable(tmp_path)
+
+    asgiref_pkg = tmp_path / "asgiref"
+    asgiref_pkg.mkdir()
+    (asgiref_pkg / "__init__.py").write_text("")
+    assert not stripe_defaults_are_inspectable(tmp_path)

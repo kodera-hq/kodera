@@ -152,16 +152,28 @@ export function switchWorkspaceDestination(
   const origin = context.origin ?? window.location.origin
   const target = resolveWorkspaceDestination(entry, origin)
   if (!target) return false
-  const href = prepareWorkspaceSwitch(entry, target, context.realm)
-  if (!target.sameOrigin) {
+  const rawArea = context.pathname.split('/')[2] ?? ''
+  const preservedArea = /^[a-z0-9-]+$/.test(rawArea) ? rawArea : 'home'
+  const area =
+    (entry.realm === 'community') !== (context.realm === 'community') || entry.slug === 'community'
+      ? 'workspace'
+      : preservedArea
+  const routedTarget =
+    area === 'workspace'
+      ? target
+      : {
+          ...target,
+          path: `/${entry.slug}/${area}`,
+          href: target.sameOrigin
+            ? `/${entry.slug}/${area}`
+            : new URL(`/${entry.slug}/${area}`, target.href).href,
+        }
+  const href = prepareWorkspaceSwitch(entry, routedTarget, context.realm)
+  if (!routedTarget.sameOrigin) {
     const assign = context.assign ?? ((href: string) => window.location.assign(href))
     assign(href)
   } else {
-    const area =
-      entry.realm !== context.realm || entry.slug === 'community'
-        ? 'workspace'
-        : context.pathname.split('/')[2] || 'home'
-    context.navigate(`/${entry.slug}/${area}`)
+    context.navigate(routedTarget.path)
   }
   return true
 }

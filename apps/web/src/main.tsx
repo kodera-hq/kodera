@@ -67,6 +67,9 @@ export async function boot(entry?: BootEntry): Promise<void> {
     }
   }
 
+  const { startWorkspaceDeletionRecovery } = await import('./features/workspace/privacyApi')
+  startWorkspaceDeletionRecovery(() => authAdapter.getAccessToken() !== undefined)
+
   document.title = i18n.t('console.common.app-title')
 
   const rootElement = document.getElementById('root')

@@ -27,13 +27,14 @@ from config.environment import (
     ee_audit_signing_seed,
     intake_admitted,
     matrix_replay_transport_factory,
+    ops_discord_webhook_url,
     staff_issuer,
     synapse_admin_token,
     synapse_server_name,
     synapse_url,
     tenant_app_urls,
 )
-from config.workspace_features import calendar_seal_key
+from config.workspace_features import calendar_seal_key, media_gateway_socket
 from core.sealing import key_from_environment as contact_key_from_environment
 
 from .base import (
@@ -80,6 +81,10 @@ INSTALLED_APPS = [
     "apps.calendar",
     "core.idempotency",
 ]
+
+KODERA_GOVERNANCE_AUTHORITY_CONFIGURED = (
+    os.environ.get("KODERA_GOVERNANCE_AUTHORITY_CONFIGURED") == "true"
+)
 
 KODERA_LOOPBACK_ISSUERS = False
 KODERA_APP_ORIGIN = app_origin(os.environ)
@@ -142,3 +147,7 @@ KODERA_SYNAPSE_URL = synapse_url(os.environ)
 KODERA_SYNAPSE_ADMIN_TOKEN = synapse_admin_token(os.environ)
 KODERA_SYNAPSE_SERVER_NAME = synapse_server_name(os.environ)
 KODERA_MATRIX_REPLAY_TRANSPORT_FACTORY = matrix_replay_transport_factory(os.environ)
+
+KODERA_OPS_DISCORD_WEBHOOK_URL = ops_discord_webhook_url(os.environ)
+
+KODERA_MEDIA_GATEWAY_SOCKET = media_gateway_socket(os.environ)

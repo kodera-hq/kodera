@@ -6,6 +6,8 @@
 // SDK gets an in-memory store, never the browser's storage. What a room last showed is kept on
 // the device (`timelineCache.ts`): sent message views only, no token, wiped at sign-out.
 
+import { reportWorkspaceMatrixActivity } from './activity'
+
 import {
   ATTACHMENTS_FIELD,
   attachmentsFallback,
@@ -661,18 +663,19 @@ export class EspaceStore {
   #joinCooldownTimer: ReturnType<typeof setTimeout> | null = null
   #pumpingJoins = false
 
+  #activityOrganisationId: string | undefined
+
   constructor(
     session: EspaceSession,
     base: typeof fetch = globalThis.fetch.bind(globalThis),
     options: EspaceStoreOptions = {}
   ) {
+    this.#activityOrganisationId = session.organisationId ?? options.principal?.organisationId
     this.#cache = options.cache ?? undefined
     this.#vault = options.vault ?? undefined
     this.#vaultDisabled =
       options.vault === null ||
-      (options.vault === undefined &&
-        options.vaultIdb === undefined &&
-        options.cache !== undefined)
+      (options.vault === undefined && options.vaultIdb === undefined && options.cache !== undefined)
     this.#vaultIdb = options.vaultIdb ?? globalThis.indexedDB
     this.#principal = resolveSessionVaultPrincipal(session, options.principal)
     this.#workspaceChannelIds = options.workspaceChannelIds ?? new Set()
@@ -878,6 +881,8 @@ export class EspaceStore {
       // (`Prepared` / `Syncing`). `Catchup` fires *before* the recovery `/sync` HTTP response!
       if (state === SyncState.Prepared || state === SyncState.Syncing) {
         this.#liveSyncEpoch += 1
+        if (this.#activityOrganisationId)
+          void reportWorkspaceMatrixActivity(this.#activityOrganisationId)
         this.#hydratedSidebarRooms = []
       }
       // The first full sync: every room is new, and any cached room no longer joined is evicted.
@@ -1897,7 +1902,11 @@ export class EspaceStore {
         .then((vault) => vault?.quarantineRoom(roomId))
       return
     }
-    if (this.#stopped || this.#forbiddenRooms.has(roomId) || this.getRoomBoundary(roomId) === 'invalid') {
+    if (
+      this.#stopped ||
+      this.#forbiddenRooms.has(roomId) ||
+      this.getRoomBoundary(roomId) === 'invalid'
+    ) {
       return
     }
     this.#unlockedEncryptedRooms.set(roomId, { epoch })
@@ -2776,7 +2785,10 @@ export class EspaceStore {
 
     let persistedToVault = false
     const queuedAt = Date.now()
-    if (vault !== undefined && (this.#outbox.has(clientTxnId) || this.#outbox.size < MAX_OUTBOX_ITEMS)) {
+    if (
+      vault !== undefined &&
+      (this.#outbox.has(clientTxnId) || this.#outbox.size < MAX_OUTBOX_ITEMS)
+    ) {
       try {
         await vault.putOutbox({
           clientTxnId,
@@ -2972,9 +2984,7 @@ export class EspaceStore {
     }
   }
 
-  #revalidateOutboxEntry(
-    entry: InternalOutboxEntry
-  ):
+  #revalidateOutboxEntry(entry: InternalOutboxEntry):
     | { readonly ok: true }
     | { readonly ok: false; readonly hold: true }
     | {
@@ -3008,8 +3018,7 @@ export class EspaceStore {
     // 2. Boundary & Epoch (`0`) check (checked before policy so confidential rooms quarantine first)
     const boundary = this.getRoomBoundary(entry.roomId)
     const createContent = room.currentState.getStateEvents('m.room.create', '')?.getContent() as
-      | Record<string, unknown>
-      | undefined
+      Record<string, unknown> | undefined
     const hasEncryptionState =
       room.currentState.getStateEvents('m.room.encryption', '') != null ||
       room.currentState.getStateEvents('io.kodera.room.confidential' as never, '') != null ||
@@ -3072,7 +3081,9 @@ export class EspaceStore {
       if (earliestPendingWaitMs !== null) {
         this.#armOutboxRetryTimer(earliestPendingWaitMs)
       }
-      candidates.sort((a, b) => a.queuedAt - b.queuedAt || a.clientTxnId.localeCompare(b.clientTxnId))
+      candidates.sort(
+        (a, b) => a.queuedAt - b.queuedAt || a.clientTxnId.localeCompare(b.clientTxnId)
+      )
 
       for (const item of candidates) {
         if (this.#stopped || this.#status !== 'live') break
@@ -3144,13 +3155,7 @@ export class EspaceStore {
                 : forbidden
                   ? 'membership-revoked'
                   : 'send-failed'
-            this.#recordOutboxOutcome(
-              item.clientTxnId,
-              item.roomId,
-              state,
-              reason,
-              item.queuedAt
-            )
+            this.#recordOutboxOutcome(item.clientTxnId, item.roomId, state, reason, item.queuedAt)
             if (error instanceof ConfidentialRoomUnavailable) {
               this.markConfidentialRoom(item.roomId)
             } else if (forbidden) {

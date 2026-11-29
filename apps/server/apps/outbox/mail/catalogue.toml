@@ -370,3 +370,37 @@ This single-use link stays valid until ${expires_at}. If you did not request it,
 
 The Kodera team
 """
+
+[freemium_inactivity_warning]
+copy = "approved"
+approved = true
+link = false
+params = ["organisation_name", "organisation_slug", "deletion_date", "workspace_url"]
+
+[freemium_inactivity_warning.fr]
+subject = "Votre espace ${organisation_name} sera supprimé pour inactivité"
+body = """
+Bonjour,
+
+L'espace gratuit ${organisation_name} (${organisation_slug}) est inactif depuis au moins 23 jours. Sa suppression définitive est prévue le ${deletion_date}, après au moins 7 jours de préavis.
+
+Pour conserver cet espace et ses données, reconnectez-vous et utilisez-le avant cette date : ${workspace_url}
+
+Sans nouvelle activité, ses documents, fichiers et conversations seront supprimés. Contactez support@kodera.io si vous avez besoin d'aide.
+
+L'équipe Kodera
+"""
+
+[freemium_inactivity_warning.en]
+subject = "Your ${organisation_name} workspace is scheduled for deletion due to inactivity"
+body = """
+Hello,
+
+The free ${organisation_name} workspace (${organisation_slug}) has been inactive for at least 23 days. Permanent deletion is scheduled for ${deletion_date}, after at least 7 days of notice.
+
+To keep this workspace and its data, sign in and use it before that date: ${workspace_url}
+
+Without new activity, its documents, files and conversations will be deleted. Contact support@kodera.io if you need help.
+
+The Kodera team
+"""

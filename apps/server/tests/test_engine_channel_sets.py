@@ -195,6 +195,7 @@ def test_a_success_marks_every_channel_ready_and_its_notices_posted(org, reporte
             "ready": {a["channel_id"]: '"a1"', b["channel_id"]: '"b7"'},
             "failed": [],
             "notices_posted": [notice["notice_id"]],
+            "channel_rooms": None,
         }
     ]
     applied = apps.get_model("audit", "AuditEvent").objects.get(action="engine_channel_set.applied")

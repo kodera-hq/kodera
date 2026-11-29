@@ -30,6 +30,7 @@ export interface ChannelSearchEntry {
 }
 
 export interface ChannelSearchProps {
+  onOpen?: (() => void) | undefined
   onDismiss?: (() => void) | undefined
   hiddenTrigger?: boolean
   openEvent?: string
@@ -103,6 +104,7 @@ export function ChannelSearch({
   entries,
   dynamicEntries,
   onChoose,
+  onOpen,
   shortcut,
   title,
   queryLabel,
@@ -145,6 +147,7 @@ export function ChannelSearch({
     setQuery('')
     setActive(0)
     setOpen(true)
+    onOpen?.()
   }
 
   // Read at the key press, so the listener is not re-added on every render.
@@ -167,7 +170,7 @@ export function ChannelSearch({
 
   useEffect(() => {
     if (!openEvent) return
-    const listener = () => show(document.activeElement)
+    const listener = () => onShortcut()
     window.addEventListener(openEvent, listener)
     return () => window.removeEventListener(openEvent, listener)
   }, [openEvent])

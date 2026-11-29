@@ -1402,3 +1402,19 @@ def test_confidential_audio_admits_human_members_only_with_explicit_sframe_v1_an
         assert identity(ALICE, "DEV1") in livekit.removed
     finally:
         TOKENS.pop("tok-ai-bot", None)
+
+
+def test_room_access_activity_uses_trusted_channel_binding(monkeypatch):
+    from unittest.mock import Mock
+
+    from room_access import clients
+
+    request = Mock(return_value=(200, {"allowed": True}))
+    monkeypatch.setattr(clients, "_request", request)
+    authority = clients.CoreAuthority("https://core.example.test", "synthetic")
+    authority.touch_activity("@person:example.test", "!room:example.test", "synthetic-channel")
+    from urllib.parse import parse_qs, urlsplit
+
+    query = parse_qs(urlsplit(request.call_args.args[0]).query)
+    assert query["channel_id"] == ["synthetic-channel"]
+    assert query["room_id"] == ["!room:example.test"]
