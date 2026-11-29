@@ -176,19 +176,22 @@ data class MatrixRoomAlias private constructor(
     }
 }
 
-/** Validated Matrix room identifier (`!opaque:domain`), bounded to 255 UTF-8 bytes. */
+/** Validated Matrix room identifier (`!opaque` or `!opaque:server`), bounded to 255 ASCII bytes. */
 @ConsistentCopyVisibility
 data class MatrixRoomId private constructor(
     val opaqueId: String,
-    val serverName: MatrixServerName,
+    /** Syntactic suffix only; room IDs are opaque identifiers, not trusted routing authorities. */
+    val serverName: String?,
 ) {
-    val rawValue: String get() = "!$opaqueId:${serverName.rawValue}"
-    val matrixUriPath: String get() = "$opaqueId:${serverName.rawValue}"
+    val rawValue: String get() = "!$matrixUriPath"
+    val matrixUriPath: String get() = opaqueId + (serverName?.let { ":$it" } ?: "")
 
     override fun toString(): String = rawValue
 
     companion object {
         const val MAXIMUM_BYTES: Int = 255
+        // Match Web ROOM_ID exactly; homeservers, alias domains and via servers use MatrixServerName.
+        private val serverPattern = Regex("""(?:[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?)*|\[[0-9A-Fa-f:.]+\])(?::[0-9]{1,5})?""")
 
         fun parse(raw: String): MatrixRoomId {
             if (raw.isEmpty()) throw MatrixInvitationFailure(MatrixInvitationError.EMPTY_INPUT)
@@ -201,18 +204,14 @@ data class MatrixRoomId private constructor(
             if (!raw.startsWith('!')) {
                 throw MatrixInvitationFailure(MatrixInvitationError.MISSING_SIGIL)
             }
-            val remainder = raw.substring(1)
-            val colon = remainder.indexOf(':')
-            if (colon < 0) throw MatrixInvitationFailure(MatrixInvitationError.INVALID_DOMAIN)
-            val opaque = remainder.substring(0, colon)
-            val domain = remainder.substring(colon + 1)
-            if (opaque.isEmpty() || !isValidOpaqueId(opaque)) {
+            val parts = raw.substring(1).split(':', limit = 2)
+            val opaque = parts[0]
+            if (opaque.isEmpty() || ".." in raw || !isValidOpaqueId(opaque)) {
                 throw MatrixInvitationFailure(MatrixInvitationError.INVALID_LOCALPART)
             }
-            val server = MatrixServerName.parse(domain)
-            val normalized = "!$opaque:${server.rawValue}"
-            if (normalized.toByteArray(Charsets.UTF_8).size > MAXIMUM_BYTES) {
-                throw MatrixInvitationFailure(MatrixInvitationError.EXCEEDS_MAXIMUM_LENGTH)
+            val server = parts.getOrNull(1)
+            if (server != null && !serverPattern.matches(server)) {
+                throw MatrixInvitationFailure(MatrixInvitationError.INVALID_DOMAIN)
             }
             return MatrixRoomId(opaque, server)
         }

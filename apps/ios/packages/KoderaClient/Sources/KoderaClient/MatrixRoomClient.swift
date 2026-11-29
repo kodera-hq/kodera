@@ -309,13 +309,22 @@ public actor MatrixRoomClient {
     public static let syncTimelineLimit = 25
     public static let syncResponseByteLimit = 262_144
 
-    public static func boundedSyncFilterJSON(roomId: String) -> String {
+    public static func boundedSyncFilterJSON(roomId: String) throws(MatrixClientFailure) -> String {
         let filter: [String: Any] = ["room": [
             "rooms": [roomId],
             "state": ["types": ["m.room.encryption", "io.kodera.room.security", "io.kodera.room.confidential"], "limit": 16],
             "timeline": ["limit": syncTimelineLimit], "ephemeral": ["types": []], "account_data": ["types": []],
         ], "presence": ["types": []], "account_data": ["types": []]]
-        return String(decoding: try! JSONSerialization.data(withJSONObject: filter, options: [.sortedKeys]), as: UTF8.self)
+        return try serializeSyncFilter(filter)
+    }
+
+    static func serializeSyncFilter(_ filter: [String: Any]) throws(MatrixClientFailure) -> String {
+        guard JSONSerialization.isValidJSONObject(filter) else { throw .invalidInput }
+        do {
+            return String(decoding: try JSONSerialization.data(withJSONObject: filter, options: [.sortedKeys]), as: UTF8.self)
+        } catch {
+            throw .invalidInput
+        }
     }
 
     // Actors are reentrant across HTTP waits; serialize the complete room-knowledge transaction.
@@ -563,7 +572,7 @@ public actor MatrixRoomClient {
             if !completed { security[securityKey(homeserverOrigin, roomId)]?.matrixKnown = false }
         }
         if since == nil { security[securityKey(homeserverOrigin, roomId)]?.matrixKnown = false }
-        let encodedFilter = Self.percentEncodeQueryComponent(Self.boundedSyncFilterJSON(roomId: roomId))
+        let encodedFilter = Self.percentEncodeQueryComponent(try Self.boundedSyncFilterJSON(roomId: roomId))
         var query = "filter=\(encodedFilter)&timeout=0"
         if let since {
             query += "&since=\(Self.percentEncodeQueryComponent(since))"

@@ -2,6 +2,49 @@ import XCTest
 @testable import KoderaDomain
 
 final class MatrixInvitationTests: XCTestCase {
+    private func roomIdFixtures() throws -> [(valid: Bool, raw: String)] {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<5 { root.deleteLastPathComponent() }
+        return try String(contentsOf: root.appendingPathComponent("fixtures/matrix-room-ids.tsv"), encoding: .utf8)
+            .split(separator: "\n").filter { !$0.hasPrefix("# ") }.map {
+                let parts = $0.split(separator: "\t", maxSplits: 1, omittingEmptySubsequences: false)
+                return (parts[1] == "valid", String(parts[0]).replacingOccurrences(of: "\\u202E", with: "\u{202E}"))
+            }
+    }
+
+    func testRoomIdGrammarAndInvitationRoundTripsMatchSharedFixtures() throws {
+        for (valid, raw) in try roomIdFixtures() {
+            if valid {
+                let id = try MatrixRoomId(raw)
+                XCTAssertEqual(id.rawValue, raw)
+                XCTAssertEqual(id.matrixURIPath, String(raw.dropFirst()))
+                XCTAssertEqual(id.serverName, raw.firstIndex(of: ":").map { String(raw[raw.index(after: $0)...]) })
+                let invite = try UniversalMatrixInvitation.parse(raw)
+                XCTAssertEqual(invite.canonicalIdentifier, raw)
+                XCTAssertEqual(try UniversalMatrixInvitation.parse(invite.matrixURIString), invite)
+                XCTAssertEqual(try UniversalMatrixInvitation.parse(invite.matrixToURLString), invite)
+            } else {
+                XCTAssertThrowsError(try MatrixRoomId(raw), raw)
+                if raw.hasPrefix("!") { XCTAssertThrowsError(try UniversalMatrixInvitation.parse(raw), raw) }
+            }
+        }
+        for raw in ["!a\n", "!a\r", "!a\t", "!a\0", "!a:kodera.test\n"] {
+            XCTAssertThrowsError(try MatrixRoomId(raw))
+        }
+    }
+
+    func testDomainlessRoomInvitationsStillValidateRoutingServers() throws {
+        let id = try MatrixRoomId("!opaque_v12")
+        XCTAssertNil(id.serverName)
+        let server = try MatrixServerName("community.kodera.io")
+        let invite = try UniversalMatrixInvitation.forRoom(
+            roomId: id, canonicalAlias: nil, channelSlug: "General", serverName: server)
+        XCTAssertEqual(invite.canonicalIdentifier, id.rawValue)
+        XCTAssertEqual(try UniversalMatrixInvitation.parse(invite.matrixURIString).viaServers, [server])
+        XCTAssertThrowsError(try UniversalMatrixInvitation.parse("matrix:roomid/opaque_v12?action=join&via=localhost"))
+        XCTAssertThrowsError(try MatrixRoomAlias("#general"))
+    }
+
     func testDirectMatrixUserIdAcceptsValidFederatedIdentifiersAndPorts() throws {
         let simple = try MatrixUserId("@alice:community.kodera.io")
         XCTAssertEqual(simple.localpart, "alice")

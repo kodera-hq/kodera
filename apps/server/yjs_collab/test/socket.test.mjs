@@ -443,7 +443,10 @@ test('confidential rooms replay opaque KDE1 frames without Y.Doc/Awareness and c
       const ws = new WebSocket(value.url, { origin: 'https://community.example.org' })
       ws.on('error', () => {})
       const inbox = []
-      ws.on('message', bytes => inbox.push(new Uint8Array(bytes)))
+      ws.on('message', (bytes, binary) => {
+        if (binary) inbox.push(new Uint8Array(bytes))
+        else assert.deepEqual(JSON.parse(bytes.toString()), {type: 'admitted', confidential: true, epoch: claims.epoch})
+      })
       await once(ws, 'open')
       ws.send(JSON.stringify({ type: 'auth', token: token(claims, value.key) }))
       sockets.push(ws)
@@ -541,7 +544,10 @@ test('new-epoch editor is refused when attempting to compact over withheld prior
     const ws = new WebSocket(value.url, { origin: 'https://community.example.org' })
     ws.on('error', () => {})
     const inbox = []
-    ws.on('message', bytes => inbox.push(new Uint8Array(bytes)))
+    ws.on('message', (bytes, binary) => {
+        if (binary) inbox.push(new Uint8Array(bytes))
+        else assert.deepEqual(JSON.parse(bytes.toString()), {type: 'admitted', confidential: true, epoch: claims.epoch})
+      })
     await once(ws, 'open')
     ws.send(JSON.stringify({ type: 'auth', token: token(claims, value.key) }))
     sockets.push(ws)
@@ -584,7 +590,10 @@ test('same-epoch editor compacts delivered updates and late joiner receives comp
       const ws = new WebSocket(value.url, { origin: 'https://community.example.org' })
       ws.on('error', () => {})
       const inbox = []
-      ws.on('message', bytes => inbox.push(new Uint8Array(bytes)))
+      ws.on('message', (bytes, binary) => {
+        if (binary) inbox.push(new Uint8Array(bytes))
+        else assert.deepEqual(JSON.parse(bytes.toString()), {type: 'admitted', confidential: true, epoch: claims.epoch})
+      })
       await once(ws, 'open')
       ws.send(JSON.stringify({ type: 'auth', token: token(claims, value.key) }))
       sockets.push(ws)
@@ -612,3 +621,53 @@ test('same-epoch editor compacts delivered updates and late joiner receives comp
     await value.close()
   }
 })
+
+
+for (const snapshotOnly of [false, true]) {
+  test(`confidential admission acknowledges ${snapshotOnly ? 'snapshot-only' : 'empty'} viewers on every new ticket`, async () => {
+    const value = await fixture()
+    value.store.confidential = true
+    value.store.epoch = 5
+    const snapshot = makeKde1Frame({epoch: 5, sender: 'checkpoint', sequence: 1, kind: 3})
+    if (snapshotOnly) {
+      value.store.confidentialSnapshot = Buffer.from(snapshot)
+      value.store.base = 1
+    }
+    const sockets = []
+    try {
+      for (let lifetime = 0; lifetime < 4; lifetime += 1) {
+        const claims = value.store.claims('viewer', {confidential: true, epoch: 5})
+        const ws = new WebSocket(value.url, {origin: 'https://community.example.org'})
+        sockets.push(ws)
+        const controls = [], envelopes = []
+        ws.on('message', (bytes, binary) => {
+          if (binary) envelopes.push(new Uint8Array(bytes))
+          else controls.push(JSON.parse(bytes.toString()))
+        })
+        await once(ws, 'open')
+        assert.equal(controls.length, 0)
+        ws.send(JSON.stringify({type: 'auth', token: token(claims, value.key)}))
+        await until(() => controls.length === 1)
+        assert.deepEqual(controls, [{type: 'admitted', confidential: true, epoch: 5}])
+        assert.deepEqual(envelopes, snapshotOnly ? [snapshot] : [])
+        await value.service.notify(value.store.document)
+        assert.equal(controls.length, 1) // Polling never fabricates another admission.
+        const closed = once(ws, 'close')
+        ws.close()
+        await closed
+      }
+      const refused = new WebSocket(value.url, {origin: 'https://community.example.org'})
+      sockets.push(refused)
+      const frames = []
+      refused.on('message', bytes => frames.push(bytes))
+      await once(refused, 'open')
+      const closed = once(refused, 'close')
+      refused.send(JSON.stringify({type: 'auth', token: 'invalid-ticket'}))
+      assert.equal((await closed)[0], 4401)
+      assert.equal(frames.length, 0)
+    } finally {
+      for (const ws of sockets) ws.terminate()
+      await value.close()
+    }
+  })
+}

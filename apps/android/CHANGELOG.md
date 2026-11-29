@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Accept domainless Matrix room version 12 IDs alongside legacy IDs without changing their wire values.
+
 - Discard out-of-range attachment metadata without dropping the surrounding message.
 
 - Arrivals now precedes every channel across translated labels and category positions; workspace profile additions remain compatible.

@@ -5,7 +5,7 @@ import * as Y from 'yjs'
 import '@/i18n'
 import { WorkspaceCollaborativeDocs } from './WorkspaceCollaborativeDocs'
 import { DriveWorkspaceContext, type DriveWorkspaceContextValue } from './DriveWorkspaceContext'
-import { buildDocsOfflineDatabaseName } from './collabSession'
+import { CollabSessionController, buildDocsOfflineDatabaseName } from './collabSession'
 import { DOCUMENT_KIND_MARKERS, writeDriveCollectionRows } from './driveKinds'
 import * as docsApi from './workspaceDocumentsApi'
 import { createDefaultCollectionSchema } from './collectionSchema'
@@ -949,3 +949,47 @@ it.each(['root', 'files'] as const)(
     expect(screen.queryByTestId('docs-drive-explorer')).toBeNull()
   }
 )
+
+it('destroys controller documents and awareness timers on page switches and unmount', async () => {
+  vi.useFakeTimers()
+  vi.stubGlobal('indexedDB', { open: vi.fn(), deleteDatabase: vi.fn() })
+  const baseline = vi.getTimerCount()
+  const destroyed: { doc: Y.Doc; awareness: boolean }[] = []
+  const originalDestroy = CollabSessionController.prototype.destroy
+  vi.spyOn(CollabSessionController.prototype, 'destroy').mockImplementation(function (
+    this: CollabSessionController
+  ) {
+    const entry = { doc: this.ydoc, awareness: false }
+    this.awareness.on('destroy', () => {
+      entry.awareness = true
+    })
+    destroyed.push(entry)
+    originalDestroy.call(this)
+  })
+  const pages = [page, { ...page, id: 'second-page', title: 'Second page' }]
+  const panel = (id: string) => (
+    <WorkspaceCollaborativeDocs activeDocumentId={id} localDocuments={pages} />
+  )
+  try {
+    const view = render(panel(page.id))
+    expect(persistence.instances).toHaveLength(1)
+    const first = persistence.instances[0]!.doc
+    expect(first.isDestroyed).toBe(false)
+    view.rerender(panel('second-page'))
+    expect(first.isDestroyed).toBe(true)
+    expect(persistence.instances).toHaveLength(2)
+    const second = persistence.instances[1]!.doc
+    expect(second.isDestroyed).toBe(false)
+    view.unmount()
+    expect(second.isDestroyed).toBe(true)
+    expect(destroyed).toHaveLength(2)
+    expect(destroyed.every((entry) => entry.awareness && entry.doc.isDestroyed)).toBe(true)
+    // Flush editor teardown tasks; a leaked awareness interval would remain active.
+    await act(async () => {
+      await vi.runOnlyPendingTimersAsync()
+    })
+    expect(vi.getTimerCount()).toBe(baseline)
+  } finally {
+    vi.useRealTimers()
+  }
+})

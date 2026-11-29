@@ -422,11 +422,13 @@ function inspectKde1Header(bytes: Uint8Array): Kde1OuterHeader | null {
 export class CollabSessionController {
   readonly ydoc: Y.Doc
   readonly awareness: Awareness
+  private readonly ownsDoc: boolean
 
   private status: CollabConnectionStatus = 'local'
   private role: DocumentAccessRole
   private offlineSynced = false
   private reconnectAttempt = 0
+  private recoveringFromPolicyClose = false
   private refreshedAfter4401 = false
   private destroyed = false
   private readonly confidential: ConfidentialCollabPolicy | undefined
@@ -470,6 +472,7 @@ export class CollabSessionController {
     this.documentId = options.documentId
     this.role = options.initialRole ?? 'editor'
     this.user = options.user
+    this.ownsDoc = options.ydoc === undefined
     this.ydoc = options.ydoc ?? new Y.Doc()
     this.awareness = new Awareness(this.ydoc)
     this.fetchSession = options.fetchSession
@@ -931,8 +934,8 @@ export class CollabSessionController {
               (highest !== undefined && header.sequence <= highest)
             ) {
               if (header.kind === 0) {
-                this.refreshedAfter4401 = false
-                this.transitionStatus('synced')
+                this.recoveringFromPolicyClose = false
+                this.confirmAdmission()
                 if (
                   this.role === 'editor' &&
                   this.uncompactedUpdates >= CONFIDENTIAL_COMPACT_THRESHOLD
@@ -960,8 +963,10 @@ export class CollabSessionController {
           }
         }
         this.handleBinaryFrame(plaintext, socket)
+        this.refreshedAfter4401 = false
         if (header !== null && (header.kind === 0 || header.kind === 3)) {
-          this.transitionStatus('synced')
+          this.recoveringFromPolicyClose = false
+          this.confirmAdmission()
         }
         if (this.role === 'editor' && this.uncompactedUpdates >= CONFIDENTIAL_COMPACT_THRESHOLD) {
           this.compactConfidentialCheckpoint()
@@ -1061,7 +1066,6 @@ export class CollabSessionController {
         this.quarantine()
         return
       }
-      this.reconnectAttempt = 0
       try {
         // First frame carries the short-lived session ticket — never in URL query or logs.
         socket.send(JSON.stringify({ type: 'auth', token: grant.token }))
@@ -1076,10 +1080,7 @@ export class CollabSessionController {
           )
         }
         this.sendFrame(encodeAwarenessFrame(this.awareness, [this.ydoc.clientID]), socket)
-        if (this.confidential) {
-          this.transitionStatus('synced')
-        }
-        // For plaintext sessions, `synced` waits for the server's state (sync step 2).
+        // Admission waits for a server snapshot/update or confidential acknowledgement.
       } catch {
         socket.close()
       }
@@ -1087,6 +1088,28 @@ export class CollabSessionController {
 
     socket.onmessage = (event: MessageEvent) => {
       if (this.destroyed || this.ws !== socket) return
+      if (typeof event.data === 'string') {
+        if (!this.confidential || !this.currentSocket(socket) || event.data.length > 256) return
+        try {
+          const control: unknown = JSON.parse(event.data)
+          if (
+            control !== null &&
+            typeof control === 'object' &&
+            'type' in control &&
+            control.type === 'admitted' &&
+            'confidential' in control &&
+            control.confidential === true &&
+            'epoch' in control &&
+            control.epoch === this.confidential.epoch
+          ) {
+            this.recoveringFromPolicyClose = false
+            this.confirmAdmission()
+          }
+        } catch {
+          // Unknown or malformed control frames do not establish admission.
+        }
+        return
+      }
       const bytes = toUint8Array(event.data)
       if (!bytes || bytes.byteLength === 0) return
       this.receiveFrame(bytes, socket)
@@ -1100,6 +1123,7 @@ export class CollabSessionController {
       if (this.destroyed || this.ws !== socket) return
       this.ws = null
 
+      if (event.code === 1008) this.recoveringFromPolicyClose = true
       if (event.code === 4403) {
         this.transitionStatus('forbidden')
         return
@@ -1128,32 +1152,41 @@ export class CollabSessionController {
         const syncKind = decoding.readVarUint(decoder)
         if (syncKind === syncProtocol.messageYjsSyncStep1) {
           // Only editors answer SyncStep1 with SyncStep2; viewers never transmit document updates.
+          const peerVector = decoding.readVarUint8Array(decoder)
           if (this.role === 'editor') {
-            if (this.confidential) {
-              const peerVector = decoding.readVarUint8Array(decoder)
-              const diff = Y.encodeStateAsUpdate(this.ydoc, peerVector)
-              const isEmptyDiff = diff.byteLength === 2 && diff[0] === 0 && diff[1] === 0
-              if (!isEmptyDiff && socket.readyState === 1) {
+            const diff = Y.encodeStateAsUpdate(this.ydoc, peerVector)
+            const isEmptyDiff = diff.byteLength === 2 && diff[0] === 0 && diff[1] === 0
+            if (!isEmptyDiff) {
+              if (socket.readyState === 1) {
                 const reply = encodeSyncFrame((encoder) => {
                   encoding.writeVarUint(encoder, syncProtocol.messageYjsSyncStep2)
                   encoding.writeVarUint8Array(encoder, diff)
                 })
                 this.sendFrame(reply, socket)
               }
-            } else {
-              const reply = encodeSyncFrame((encoder) => {
-                syncProtocol.readSyncStep1(decoder, encoder, this.ydoc)
-              })
-              if (reply.byteLength > 1 && socket.readyState === 1) {
-                this.sendFrame(reply, socket)
-              }
+              return
             }
           }
-        } else if (syncKind === syncProtocol.messageYjsSyncStep2) {
-          this.applyServerUpdate(decoder)
-          this.transitionStatus('synced')
-        } else if (syncKind === syncProtocol.messageYjsUpdate) {
-          this.applyServerUpdate(decoder)
+          if (this.recoveringFromPolicyClose) {
+            this.recoveringFromPolicyClose = false
+            this.confirmAdmission()
+          }
+        } else if (
+          syncKind === syncProtocol.messageYjsSyncStep2 ||
+          syncKind === syncProtocol.messageYjsUpdate
+        ) {
+          const update = decoding.readVarUint8Array(decoder)
+          Y.applyUpdate(this.ydoc, update, REMOTE_SYNC_ORIGIN)
+          if (this.recoveringFromPolicyClose) this.serverDoc ??= new Y.Doc()
+          if (this.serverDoc) Y.applyUpdate(this.serverDoc, update, REMOTE_SYNC_ORIGIN)
+          if (
+            this.recoveringFromPolicyClose &&
+            (this.role === 'viewer' ||
+              (syncKind === syncProtocol.messageYjsUpdate && this.serverHasLocalState()))
+          ) {
+            this.recoveringFromPolicyClose = false
+          }
+          this.confirmAdmission()
         }
       } else if (messageType === MSG_AWARENESS) {
         const update = decoding.readVarUint8Array(decoder)
@@ -1164,11 +1197,24 @@ export class CollabSessionController {
     }
   }
 
-  private applyServerUpdate(decoder: decoding.Decoder): void {
-    const update = decoding.readVarUint8Array(decoder)
-    Y.applyUpdate(this.ydoc, update, REMOTE_SYNC_ORIGIN)
-    if (this.serverDoc) Y.applyUpdate(this.serverDoc, update, REMOTE_SYNC_ORIGIN)
+  private serverHasLocalState(): boolean {
+    // State vectors alone cannot confirm deletion-only edits. Compare delete sets too.
+    return (
+      this.serverDoc !== null &&
+      this.ydoc.store.pendingStructs === null &&
+      this.ydoc.store.pendingDs === null &&
+      Y.equalSnapshots(Y.snapshot(this.serverDoc), Y.snapshot(this.ydoc))
+    )
+  }
+
+  private confirmAdmission(): void {
     this.refreshedAfter4401 = false
+    // A snapshot admits the socket before the relay has checked our buffered diff.
+    if (!this.recoveringFromPolicyClose && this.reconnectAttempt > 0) {
+      this.reconnectAttempt = 0
+      if (this.status === 'synced') this.emit()
+    }
+    this.transitionStatus('synced')
   }
 
   private scheduleReconnect(): void {
@@ -1213,6 +1259,7 @@ export class CollabSessionController {
     } catch {
       // Ignore awareness cleanup failures.
     }
+    this.awareness.destroy()
     if (this.ws) {
       try {
         this.ws.close(1000, 'closed')
@@ -1236,18 +1283,12 @@ export class CollabSessionController {
     this.unregisterDocsCleanup?.()
     this.unregisterDocsCleanup = null
     if (this.serverDoc) {
-      // State vectors alone cannot confirm deletion-only edits. Compare both the
-      // clocks and delete sets against updates actually received from the relay.
-      this.releaseCacheWriter?.(
-        this.offlineSynced &&
-          this.ydoc.store.pendingStructs === null &&
-          this.ydoc.store.pendingDs === null &&
-          Y.equalSnapshots(Y.snapshot(this.serverDoc), Y.snapshot(this.ydoc))
-      )
+      this.releaseCacheWriter?.(this.offlineSynced && this.serverHasLocalState())
       this.releaseCacheWriter = undefined
       this.serverDoc.destroy()
       this.serverDoc = null
     }
+    if (this.ownsDoc) this.ydoc.destroy()
     this.status = 'closed'
     this.listeners.clear()
   }

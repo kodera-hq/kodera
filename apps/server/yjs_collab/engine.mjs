@@ -571,7 +571,41 @@ export function apply(doc, update) {
   } catch (error) { throw error instanceof Refused ? error : new Refused() }
 }
 
-export function inspect(doc) {
+const MAX_DIAGRAM_SOURCE_LENGTH = 16_384
+const MAX_DIAGRAM_LINE_LENGTH = 512
+
+function* oversizedDiagrams(fragment) {
+  // Walk native Y nodes before recursive conversion, bounding nesting and attributes.
+  const pending = fragment.toArray().map(node => [node, 1])
+  let count = 0
+  while (pending.length) {
+    const [node, depth] = pending.pop()
+    if (++count > MAX_BLOCKS || depth > 32) throw new Refused('document block bounds exceeded')
+    if (node instanceof Y.XmlElement) {
+      if (Object.keys(node.getAttributes()).length > 16) throw new Refused()
+      if (node.nodeName === 'diagramBlock') {
+        const source = node.getAttribute('source')
+        if (source !== undefined) {
+          if (typeof source !== 'string') throw new Refused('diagram source exceeds limit')
+          const maxLine = source.split('\n').reduce((max, line) => Math.max(max, line.length), 0)
+          if (source.length > MAX_DIAGRAM_SOURCE_LENGTH || maxLine > MAX_DIAGRAM_LINE_LENGTH) {
+            yield { node, length: source.length, maxLine }
+          }
+        }
+      }
+      for (const child of node.toArray()) pending.push([child, depth + 1])
+    } else if (!(node instanceof Y.XmlText)) throw new Refused()
+  }
+}
+
+export function collectLegacyDiagramAllowances(doc) {
+  const field = selectFragmentName(doc)
+  if (!field || !doc.share.has(field)) return []
+  return [...oversizedDiagrams(doc.getXmlFragment(field))]
+    .sort((a, b) => b.length - a.length || b.maxLine - a.maxLine)
+}
+
+export function inspect(doc, options = {}) {
   if (doc.store.pendingStructs !== null || doc.store.pendingDs !== null) throw new Refused('incomplete causal state requires resynchronization')
   const field = selectFragmentName(doc, false)
   const hasWhiteboard = doc.share.has('whiteboard') || doc.share.has('whiteboard_elements')
@@ -584,16 +618,13 @@ export function inspect(doc) {
       return { markdown: '', state, links: [] }
     }
     const fragment = doc.getXmlFragment(field)
-    // Walk native Y nodes before recursive conversion, bounding nesting and attributes.
-    const pending = fragment.toArray().map(node => [node, 1])
-    let count = 0
-    while (pending.length) {
-      const [node, depth] = pending.pop()
-      if (++count > MAX_BLOCKS || depth > 32) throw new Refused('document block bounds exceeded')
-      if (node instanceof Y.XmlElement) {
-        if (Object.keys(node.getAttributes()).length > 16) throw new Refused()
-        for (const child of node.toArray()) pending.push([child, depth + 1])
-      } else if (!(node instanceof Y.XmlText)) throw new Refused()
+    const allowances = new Map((options.legacyDiagramAllowances ?? []).map(entry => [entry.node, entry]))
+    for (const entry of oversizedDiagrams(fragment)) {
+      const prior = allowances.get(entry.node)
+      if (!prior || prior.length < entry.length || prior.maxLine < entry.maxLine) {
+        throw new Refused(entry.length > MAX_DIAGRAM_SOURCE_LENGTH ? 'diagram source exceeds limit' : 'diagram line exceeds limit')
+      }
+      allowances.delete(entry.node)
     }
     const native = collabSchema.nodeFromJSON(yDocToProsemirrorJSON(doc, field))
     native.check()

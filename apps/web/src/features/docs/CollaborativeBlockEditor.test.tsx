@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { Editor } from '@tiptap/react'
 import * as Y from 'yjs'
@@ -63,6 +63,45 @@ describe('CollaborativeBlockEditor and WorkspaceCollaborativeDocs', () => {
       nextDoc.destroy()
     }
   )
+
+  it('commits only bounded edits or repairs to the same persisted diagram', async () => {
+    const ydoc = new Y.Doc()
+    const diagram = new Y.XmlElement('diagramBlock')
+    const original = 'x'.repeat(600) + '\nold'
+    diagram.setAttribute('source', original)
+    ydoc.getXmlFragment('content').push([diagram])
+    const view = render(
+      <CollaborativeBlockEditor
+        documentId="legacy"
+        markdown=""
+        ydoc={ydoc}
+        onMarkdownChange={vi.fn()}
+      />
+    )
+    try {
+      const figure = await screen.findByTestId('docs-diagram-block')
+      fireEvent.click(within(figure).getByRole('button'))
+      const source = within(figure).getByRole('textbox')
+      expect(source).toHaveAttribute('maxlength', '16384')
+      const input = (value: string) => fireEvent.input(source, { target: { value } })
+      for (const invalid of [original + '!', 'x'.repeat(601)]) {
+        input(invalid)
+        expect(diagram.getAttribute('source')).toBe(original)
+        expect(figure.querySelector('svg, style, [style]')).toBeNull()
+      }
+      const smaller = 'x'.repeat(550)
+      input(smaller)
+      expect(diagram.getAttribute('source')).toBe(smaller)
+      input('A -> B')
+      expect(diagram.getAttribute('source')).toBe('A -> B')
+      input('x'.repeat(513))
+      expect(diagram.getAttribute('source')).toBe('A -> B')
+      expect(figure.querySelector('svg, style, [style]')).toBeNull()
+    } finally {
+      view.unmount()
+      ydoc.destroy()
+    }
+  })
 
   it('inserts rich blocks via the / slash menu including task lists, callouts, tables, and CSP-safe SVG diagrams', async () => {
     const user = userEvent.setup()

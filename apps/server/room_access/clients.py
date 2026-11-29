@@ -375,8 +375,9 @@ class LiveKit:
             {"roomCreate": True},
         )
 
-    def rooms(self) -> list[dict[str, Any]]:
-        return list(self._post("ListRooms", {}, {"roomList": True}).get("rooms", []))
+    def rooms(self, name: str | None = None) -> list[dict[str, Any]]:
+        query = {"names": [name]} if name is not None else {}
+        return list(self._post("ListRooms", query, {"roomList": True}).get("rooms", []))
 
     def participants(self, room: str) -> list[dict[str, Any]]:
         answer = self._post("ListParticipants", {"room": room}, {"roomAdmin": True, "room": room})

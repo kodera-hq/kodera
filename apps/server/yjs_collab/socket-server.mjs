@@ -217,6 +217,11 @@ export function createCollabServer({key, store, origins, pollMilliseconds = 1000
             socket.expiry = setTimeout(() => close(socket, 4401), Math.max(1, claims.expires * 1000 - Date.now()))
             if (claims.confidential) {
               applyConfidentialDelivery(socket, payload)
+              // Admission must be observable even when there is no current-epoch content.
+              const acknowledgement = JSON.stringify({type: 'admitted', confidential: true, epoch: claims.epoch})
+              if (socket.readyState === WebSocket.OPEN) {
+                socket.send(acknowledgement, {binary: false}, error => { if (error) close(socket, 1013) })
+              }
               return
             }
             send(socket, snapshotFrame(payload.state))

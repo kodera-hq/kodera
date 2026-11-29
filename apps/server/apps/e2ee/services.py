@@ -20,7 +20,7 @@ from django.utils import timezone
 from apps.audit.services import record_workspace_resource_event
 from apps.identity.selectors import current_identity, current_identity_for_organisation
 from apps.orgs.actor_selectors import TenantCaller
-from apps.workspaces.channel_access import Access, may_view, resolve
+from apps.workspaces.channel_access import Access, may_perform, may_view, resolve
 from apps.workspaces.channel_sets import lock_workspace
 from apps.workspaces.moderation import (
     RefusalError as WorkspaceRefusal,
@@ -531,10 +531,15 @@ def _room(
 
 def _write_allowed(principal: TenantCaller, workspace: UUID, access: Access) -> None:
     _, muted = member_restrictions(workspace, principal.membership_id)
-    if (
-        access.lifecycle != "active"
-        or muted
-        or ("message.post" in access.denied and principal.role not in ADMINS)
+    if access.lifecycle != "active" or muted:
+        raise RefusalError(403)
+    if not may_perform(
+        access,
+        action="message.post",
+        organisation_id=principal.organisation_id,
+        membership_id=principal.membership_id,
+        member_org_role=principal.role,
+        authority_revision=principal.authority_revision,
     ):
         raise RefusalError(403)
 
@@ -1002,9 +1007,11 @@ def retire_device(
     device = _device(body.get("deviceId"), principal, workspace)
     _proof(bytes(device.signing_key), "retire-room-device", principal, room_id, body)
     target = _uuid(body.get("targetDeviceId"))
-    room, _, active = _room(
+    room, access, active = _room(
         room_id, principal, workspace, device, allow_self_retire=(target == device.id)
     )
+    if target != device.id:
+        _write_allowed(principal, workspace, access)
     _epoch(body.get("epoch"), room.epoch)
     if target not in active or (target != device.id and principal.role not in ADMINS):
         raise RefusalError(404)

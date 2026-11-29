@@ -85,7 +85,7 @@ export class Store {
         }
         return {confidential: true, envelopes, head: state.head, base: state.base, revision: state.revision}
       }
-      const value = await work({operation: 'inspect', snapshot: state.snapshot.toString('base64'), updates: state.updates.map(part => part.toString('base64')), nonce: randomUUID()})
+      const value = await work({operation: 'inspect-persisted', snapshot: state.snapshot.toString('base64'), updates: state.updates.map(part => part.toString('base64')), nonce: randomUUID()})
       return {state: Buffer.from(value.snapshot, 'base64'), revision: state.revision}
     })
   }
@@ -193,7 +193,7 @@ export class Store {
         return
       }
       if (knownMarker !== null && state.revision === knownMarker) return
-      const value = await work({operation: 'inspect', snapshot: state.snapshot.toString('base64'), updates: state.updates.map(part => part.toString('base64')), nonce: randomUUID()})
+      const value = await work({operation: 'inspect-persisted', snapshot: state.snapshot.toString('base64'), updates: state.updates.map(part => part.toString('base64')), nonce: randomUUID()})
       alive(claims)
       // The synchronous socket enqueue happens while membership, identity and
       // workspace policy fences are still held. No network await crosses this boundary.
