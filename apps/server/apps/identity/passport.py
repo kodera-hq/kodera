@@ -10,6 +10,7 @@ Implements Track 2 (`Kodera Passport`):
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 from collections.abc import Callable
@@ -366,9 +367,28 @@ def purge_expired_passport_tokens(
     }
 
 
+def _normalize_peer_bucket(peer: str) -> str:
+    """Collapse IPv6 addresses to `/64` subscriber prefixes so a single `/64` cannot bypass
+    per-IP limits or exhaust the global rate-event table."""
+    if not isinstance(peer, str):
+        return "unknown"
+    trimmed = peer.strip()
+    if not trimmed or len(trimmed) > 45 or "%" in trimmed:
+        return "unknown"
+    try:
+        address = ipaddress.ip_address(trimmed)
+    except ValueError:
+        return "unknown"
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.IPv6Network((address, 64), strict=False))
+    return str(address)
+
+
 def _charge_rate_limits(*, peer: str, email_normalized: str) -> PassportRateQuota:
     secret = passport_secret()
-    ip_digest = rate_limit_digest(secret=secret, scope="ip", value=peer or "unknown")
+    ip_digest = rate_limit_digest(secret=secret, scope="ip", value=_normalize_peer_bucket(peer))
     email_digest = rate_limit_digest(secret=secret, scope="email", value=email_normalized)
     ip_limit = _configured_int("KODERA_PASSPORT_IP_RATE_LIMIT", DEFAULT_IP_LIMIT)
     email_limit = _configured_int("KODERA_PASSPORT_EMAIL_RATE_LIMIT", DEFAULT_EMAIL_LIMIT)
@@ -434,7 +454,7 @@ def _charge_rate_limits(*, peer: str, email_normalized: str) -> PassportRateQuot
                     "DELETE FROM identity_passportratelimitevent WHERE id IN ("
                     " SELECT id FROM identity_passportratelimitevent"
                     " WHERE occurred_at <= %s ORDER BY occurred_at, id"
-                    " LIMIT 512 FOR UPDATE SKIP LOCKED)",
+                    " LIMIT 4096 FOR UPDATE SKIP LOCKED)",
                     [horizon],
                 )
                 cursor.execute(

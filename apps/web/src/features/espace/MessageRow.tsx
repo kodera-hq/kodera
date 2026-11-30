@@ -179,12 +179,20 @@ function MessageRowView({
   const authoritativeByUser = new Map<string, string>()
   const authoritativeByLowerName = new Map<string, string>()
   const effectiveMembers: MentionMember[] = []
+  const normalizeMentionKey = (value: string) =>
+    value
+      .normalize('NFKC')
+      .replace(/\p{Default_Ignorable_Code_Point}/gu, '')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .toLowerCase()
   const registerAuthoritative = (userId: string, name: string | undefined) => {
     const clean = name?.trim()
     if (!clean || authoritativeByUser.has(userId)) return
     authoritativeByUser.set(userId, clean)
-    if (!authoritativeByLowerName.has(clean.toLowerCase())) {
-      authoritativeByLowerName.set(clean.toLowerCase(), userId)
+    const normalized = normalizeMentionKey(clean)
+    if (normalized !== '' && !authoritativeByLowerName.has(normalized)) {
+      authoritativeByLowerName.set(normalized, userId)
     }
     effectiveMembers.push({ userId, name: clean })
   }
@@ -194,7 +202,7 @@ function MessageRowView({
     if (!isMatrixUserId(candidate.userId)) continue
     const label = candidate.label.trim()
     if (label === '') continue
-    const owner = authoritativeByLowerName.get(label.toLowerCase())
+    const owner = authoritativeByLowerName.get(normalizeMentionKey(label))
     if (owner !== undefined && owner !== candidate.userId) continue
     const knownName = authoritativeByUser.get(candidate.userId)
     if (knownName !== undefined) continue

@@ -290,6 +290,10 @@ export function clearLocalSessionStorage(options?: ClearLocalSessionOptions): vo
           key.startsWith('kodera.web.') ||
           key.startsWith('kodera.profile.') ||
           key.startsWith('kodera.muted-channels.') ||
+          key.startsWith('kodera.favorite-channels.') ||
+          key.startsWith('kodera.onboarding.') ||
+          key.startsWith('kodera.workspace-deletion.') ||
+          key.startsWith('kodera:workspace-deletion:') ||
           key.startsWith('kodera:drafts:') ||
           key.startsWith('kodera:last-channel:') ||
           key.startsWith('order-draft:') ||

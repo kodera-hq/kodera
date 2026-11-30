@@ -870,10 +870,17 @@ def pull(credential: EngineAgentCredential, *, kinds: tuple[str, ...] | None, li
     refresh_community_member_set(credential.organisation_id)
     now = timezone.now()
     with transaction.atomic():
-        # One pull per credential at a time: two concurrent pulls never issue the set twice.
-        EngineAgentCredential.objects.select_for_update().filter(id=credential.id).first()
+        # One pull per credential at a time: two concurrent pulls never issue the set twice,
+        # and a concurrent revocation between authenticate() and row lock halts issuance.
+        locked_credential = (
+            EngineAgentCredential.objects.select_for_update()
+            .filter(id=credential.id, state="active", revoked_at__isnull=True)
+            .first()
+        )
+        if locked_credential is None:
+            return Pulled([])
         for kind in served:
-            _ensure_latest(credential, now, kind)
+            _ensure_latest(locked_credential, now, kind)
         only = Q()
         if len(served) == 1:
             only = Q(channel_set__isnull=served[0] is MEMBERS)

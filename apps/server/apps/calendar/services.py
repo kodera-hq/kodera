@@ -1237,22 +1237,6 @@ def reserve_public_booking_slot(
     if unlocked_page is None:
         raise CalendarRefusalError(404, None, "not-found")
 
-    host_user_id = membership_user_id(membership_id=unlocked_page.host_membership_id)
-    lock_erasure_cutoff_fences(
-        organisation_id=unlocked_page.organisation_id,
-        user_id=host_user_id,
-    )
-    with connection.cursor() as cursor:
-        cursor.execute(
-            "SELECT 1 FROM orgs_membership WHERE id = %s FOR UPDATE",
-            [unlocked_page.host_membership_id],
-        )
-
-    page = BookingPage.objects.select_for_update().filter(id=unlocked_page.id, active=True).first()
-    if page is None:
-        raise CalendarRefusalError(404, None, "not-found")
-    _ensure_public_host_active(page)
-
     guest_name = body.get("guestName")
     if (
         not isinstance(guest_name, str)
@@ -1275,11 +1259,27 @@ def reserve_public_booking_slot(
         raise CalendarRefusalError(422, "invalid_guest_notes", "validation-error")
 
     starts_at = _parse_iso_utc(body.get("startsAt"), "starts_at")
-    ends_at = starts_at + timedelta(minutes=page.duration_minutes)
     now = datetime.now(tz=UTC)
-
     if starts_at > now + timedelta(days=MAX_HORIZON_DAYS):
         raise CalendarRefusalError(422, "booking_horizon_exceeded", "validation-error")
+
+    host_user_id = membership_user_id(membership_id=unlocked_page.host_membership_id)
+    lock_erasure_cutoff_fences(
+        organisation_id=unlocked_page.organisation_id,
+        user_id=host_user_id,
+    )
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT 1 FROM orgs_membership WHERE id = %s FOR UPDATE",
+            [unlocked_page.host_membership_id],
+        )
+
+    page = BookingPage.objects.select_for_update().filter(id=unlocked_page.id, active=True).first()
+    if page is None:
+        raise CalendarRefusalError(404, None, "not-found")
+    _ensure_public_host_active(page)
+
+    ends_at = starts_at + timedelta(minutes=page.duration_minutes)
 
     active_guest_count = BookingSlotReservation.objects.filter(
         booking_page_id=page.id,

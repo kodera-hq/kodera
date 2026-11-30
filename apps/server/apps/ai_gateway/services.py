@@ -249,6 +249,8 @@ def _build_adapter(
                 )
             except SealError as exc:
                 raise AiGatewayRefusalError(403, "ai_byom_seal_invalid") from exc
+            if cfg.provider not in (None, "mistral"):
+                raise AiGatewayRefusalError(403, "ai_byom_provider_mismatch")
             if policy.eu_sovereign_only and cfg.region != "eu":
                 raise AiGatewayRefusalError(403, "ai_provider_non_eu_forbidden")
             return MistralAdapter(credential=ApiBearerSecret(api_key=cfg.api_key))
@@ -570,6 +572,8 @@ def update_workspace_ai_policy(
         if clear_byom or ("byomConfig" in body and body["byomConfig"] is None):
             sealed_bytes = b""
         elif "byomConfig" in body and body["byomConfig"] is not None:
+            if provider not in {"byom", "mistral"}:
+                raise AiGatewayRefusalError(422, "invalid_byom_config", "validation-error")
             raw_byom = body["byomConfig"]
             if (
                 not isinstance(raw_byom, dict)
@@ -593,6 +597,7 @@ def update_workspace_ai_policy(
                     model=raw_byom["model"],
                     api_key=raw_byom["apiKey"],
                     region=byom_region,
+                    provider=provider,
                 )
                 sealed_bytes = seal_byom_config(
                     master_key,
@@ -602,21 +607,26 @@ def update_workspace_ai_policy(
                 )
             except (ByomConfigError, SealError) as exc:
                 raise AiGatewayRefusalError(422, "invalid_byom_config", "validation-error") from exc
-        elif eu_sovereign_only and sealed_bytes:
-            master_key = getattr(settings, "KODERA_AI_SEAL_KEY", None)
-            if isinstance(master_key, bytes):
-                try:
-                    existing_cfg = unseal_byom_config(
-                        master_key,
-                        organisation_id=principal.organisation_id,
-                        workspace_id=workspace_id,
-                        sealed_value=sealed_bytes,
-                    )
-                except SealError as exc:
-                    raise AiGatewayRefusalError(403, "ai_byom_seal_invalid") from exc
-                if existing_cfg.region != "eu":
-                    raise AiGatewayRefusalError(403, "ai_provider_non_eu_forbidden")
-                _validate_public_https_endpoint(existing_cfg.endpoint, eu_sovereign_only=True)
+        else:
+            if provider not in {"byom", "mistral"} or (
+                policy is not None and policy.provider != provider
+            ):
+                sealed_bytes = b""
+            elif eu_sovereign_only and sealed_bytes:
+                master_key = getattr(settings, "KODERA_AI_SEAL_KEY", None)
+                if isinstance(master_key, bytes):
+                    try:
+                        existing_cfg = unseal_byom_config(
+                            master_key,
+                            organisation_id=principal.organisation_id,
+                            workspace_id=workspace_id,
+                            sealed_value=sealed_bytes,
+                        )
+                    except SealError as exc:
+                        raise AiGatewayRefusalError(403, "ai_byom_seal_invalid") from exc
+                    if existing_cfg.region != "eu":
+                        raise AiGatewayRefusalError(403, "ai_provider_non_eu_forbidden")
+                    _validate_public_https_endpoint(existing_cfg.endpoint, eu_sovereign_only=True)
 
         policy = upsert_workspace_ai_policy(
             organisation_id=principal.organisation_id,

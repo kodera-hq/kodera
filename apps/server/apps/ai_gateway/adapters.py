@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import secrets
 import time
 from collections.abc import Sequence
 from dataclasses import dataclass, field
@@ -158,10 +159,23 @@ def _post_json(
 def _build_multipart_audio(
     request: AiTranscriptionRequest,
     *,
-    boundary: str = "koderaAiVoiceBoundary7f9a2c",
+    boundary: str | None = None,
 ) -> tuple[bytes, str]:
     if not 1 <= len(request.audio_bytes) <= MAX_AUDIO_BYTES:
         raise AiGatewayRefusalError(422, "invalid_audio_size", "validation-error")
+    if boundary is None:
+        while True:
+            candidate = f"koderaAiVoice{secrets.token_hex(24)}"
+            if candidate.encode("ascii") not in request.audio_bytes:
+                boundary = candidate
+                break
+    elif (
+        not 1 <= len(boundary) <= 70
+        or not boundary.isascii()
+        or any(ord(ch) <= 32 or ord(ch) == 127 or ch in {'"', "\\", ";"} for ch in boundary)
+        or boundary.encode("ascii") in request.audio_bytes
+    ):
+        raise AiGatewayRefusalError(422, "invalid_multipart_boundary", "validation-error")
     safe_name = (
         "".join(
             ch for ch in request.filename if 32 <= ord(ch) < 127 and ch not in {'"', "\\", ";"}
@@ -440,6 +454,8 @@ class ByomAdapter:
             )
         except SealError as exc:
             raise AiGatewayRefusalError(403, "ai_byom_seal_invalid") from exc
+        if cfg.provider not in (None, "byom"):
+            raise AiGatewayRefusalError(403, "ai_byom_provider_mismatch")
         dest = _resolve_endpoint(cfg.endpoint, "/v1/chat/completions")
         if self.eu_sovereign_only and (cfg.region != "eu" or dest.host in NON_EU_KNOWN_HOSTS):
             raise AiGatewayRefusalError(403, "ai_provider_non_eu_forbidden")

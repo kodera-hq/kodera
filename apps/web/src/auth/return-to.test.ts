@@ -39,4 +39,20 @@ describe('rememberReturnTo / consumeReturnTo', () => {
     expect(hasReturnTo()).toBe(false)
     expect(consumeReturnTo()).toBe('/')
   })
+
+  it('rejects scheme-relative, cross-origin, backslash, and control-character returnTo targets', () => {
+    for (const unsafe of [
+      '//evil.example/phish',
+      'https://evil.example/phish',
+      'javascript:alert(1)',
+      '/\\evil.example',
+      'acme-sa/no-leading-slash',
+      '/acme-sa/\nheader',
+    ]) {
+      window.sessionStorage.setItem('kodera.web.auth.returnTo', unsafe)
+      expect(hasReturnTo()).toBe(false)
+      expect(consumeReturnTo()).toBe('/')
+      expect(window.sessionStorage.getItem('kodera.web.auth.returnTo')).toBeNull()
+    }
+  })
 })

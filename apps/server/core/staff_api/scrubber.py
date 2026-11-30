@@ -24,7 +24,15 @@ SECRET_PREFIX_RE = re.compile(
 )
 URI_CREDENTIAL_RE = re.compile(r"\b([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
 QUERY_SECRET_RE = re.compile(
-    r"([?&](?:token|access_token|id_token|refresh_token|code|secret|api_key|key)=)[^&\s#]+",
+    r"([?&](?:token|access_token|id_token|refresh_token|code|secret|client_secret|api_key|apikey|key|password|passwd)=)[^&\s#]+",
+    re.IGNORECASE,
+)
+INLINE_SECRET_KV_RE = re.compile(
+    r"((?:['\"](?:(?:[A-Za-z0-9]{1,24}_)?(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret)|token)['\"]"
+    r"|\b(?:(?:[A-Za-z0-9]{1,24}_)?(?:password|passwd|api_key|apikey|access_token|refresh_token|client_secret|secret)|token)\b)\s*[:=]\s*)"
+    r"(?:'(?:\\.|[^'\\\r\n])+'|'(?:\\.|[^'\\\r\n]|\\(?=\r|\n|\Z))+(?=\r|\n|\Z)"
+    r"|\"(?:\\.|[^\"\\\r\n])+\"|\"(?:\\.|[^\"\\\r\n]|\\(?=\r|\n|\Z))+(?=\r|\n|\Z)"
+    r"|[^\s,;\"'&}\]]{4,})",
     re.IGNORECASE,
 )
 EMAIL_RE = re.compile(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}\b")
@@ -85,6 +93,7 @@ def scrub_c1_text(raw: str) -> str:
     text = SECRET_PREFIX_RE.sub("[REDACTED_SECRET]", text)
     text = URI_CREDENTIAL_RE.sub(r"\1[REDACTED_SECRET]@", text)
     text = QUERY_SECRET_RE.sub(r"\1[REDACTED_SECRET]", text)
+    text = INLINE_SECRET_KV_RE.sub(r"\1[REDACTED_SECRET]", text)
     text = EMAIL_RE.sub("[REDACTED_EMAIL]", text)
     text = UUID_RE.sub("[REDACTED_UUID]", text)
     text, _ = _scrub_ipv6_literals(text)

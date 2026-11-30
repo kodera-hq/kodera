@@ -671,3 +671,155 @@ for (const snapshotOnly of [false, true]) {
     }
   })
 }
+
+test('refused 5th socket for same identity does not leak an empty room and per-org room cap preserves capacity for other tenants', async () => {
+  const key = randomBytes(32)
+  const store = new MemoryStore()
+  store.guard = function (claims) {
+    this.guards += 1
+    if (claims.expires <= Math.floor(Date.now() / 1000)) throw new TicketRefused()
+    if (this.roles.get(claims.membership) !== claims.role) throw new TicketRefused(4403)
+  }
+  const service = createCollabServer({
+    key,
+    store,
+    origins: new Set(['https://community.example.org']),
+    pollMilliseconds: 100000,
+    maxRoomsPerOrg: 4,
+  })
+  service.server.listen(0, '127.0.0.1')
+  await once(service.server, 'listening')
+  const url = 'ws://127.0.0.1:' + service.server.address().port + '/documents/collab'
+  const sockets = []
+  try {
+    const sharedIdentity = randomUUID()
+    const baseDoc = store.document
+    for (let i = 0; i < 4; i += 1) {
+      const claims = store.claims('viewer', { identity: sharedIdentity, document: baseDoc })
+      const ws = new WebSocket(url, { origin: 'https://community.example.org' })
+      ws.on('error', () => {})
+      sockets.push(ws)
+      await once(ws, 'open')
+      ws.send(JSON.stringify({ type: 'auth', token: token(claims, key) }))
+    }
+    await until(() => service.rooms.get(baseDoc)?.connections.size === 4)
+
+    // 5th socket from the same identity targeting a brand-new document must be refused WITHOUT leaking a room!
+    const leakedDoc = randomUUID()
+    const fifthClaims = store.claims('viewer', { identity: sharedIdentity, document: leakedDoc })
+    const fifth = new WebSocket(url, { origin: 'https://community.example.org' })
+    fifth.on('error', () => {})
+    sockets.push(fifth)
+    const fifthClosed = once(fifth, 'close')
+    await once(fifth, 'open')
+    fifth.send(JSON.stringify({ type: 'auth', token: token(fifthClaims, key) }))
+    assert.equal((await fifthClosed)[0], 1013)
+    assert.equal(service.rooms.has(leakedDoc), false)
+    assert.equal(service.rooms.size, 1)
+
+    // Org A fills its 4-room per-org quota (1 already open + 3 more), then 5th room for Org A is refused,
+    // while Org B can still open its own room!
+    for (let r = 0; r < 3; r += 1) {
+      const c = store.claims('viewer', { document: randomUUID() })
+      const ws = new WebSocket(url, { origin: 'https://community.example.org' })
+      ws.on('error', () => {})
+      sockets.push(ws)
+      await once(ws, 'open')
+      ws.send(JSON.stringify({ type: 'auth', token: token(c, key) }))
+    }
+    await until(() => service.rooms.size === 4)
+
+    const orgAOverflowClaims = store.claims('viewer', { document: randomUUID() })
+    const overflowWs = new WebSocket(url, { origin: 'https://community.example.org' })
+    overflowWs.on('error', () => {})
+    sockets.push(overflowWs)
+    const overflowClosed = once(overflowWs, 'close')
+    await once(overflowWs, 'open')
+    overflowWs.send(JSON.stringify({ type: 'auth', token: token(orgAOverflowClaims, key) }))
+    assert.equal((await overflowClosed)[0], 1013)
+    assert.equal(service.rooms.size, 4)
+
+    const orgBDoc = randomUUID()
+    const orgBClaims = store.claims('viewer', { organisation: randomUUID(), document: orgBDoc })
+    const orgBWs = new WebSocket(url, { origin: 'https://community.example.org' })
+    orgBWs.on('error', () => {})
+    sockets.push(orgBWs)
+    await once(orgBWs, 'open')
+    orgBWs.send(JSON.stringify({ type: 'auth', token: token(orgBClaims, key) }))
+    await until(() => service.rooms.get(orgBDoc)?.connections.size === 1)
+  } finally {
+    for (const ws of sockets) ws.terminate()
+    await service.shutdown()
+    store.doc.destroy()
+  }
+})
+
+test('viewer vector sync flood closes 1008 before exhausting persisted inspection workers', async () => {
+  const value = await fixture()
+  let viewer
+  let deliverCount = 0
+  const origDeliver = value.store.deliver.bind(value.store)
+  value.store.deliver = async function (...args) {
+    deliverCount += 1
+    return origDeliver(...args)
+  }
+  try {
+    viewer = await connect(value, value.store.claims('viewer'))
+    await until(viewer.synced)
+    const afterAdmitDeliveries = deliverCount
+    const closed = once(viewer.socket, 'close')
+    const vectorPacket = (() => {
+      const enc = encoding.createEncoder()
+      encoding.writeVarUint(enc, 0)
+      encoding.writeVarUint(enc, 0)
+      encoding.writeVarUint8Array(enc, Y.encodeStateVector(viewer.doc))
+      return encoding.toUint8Array(enc)
+    })()
+    for (let i = 0; i < 5; i += 1) {
+      viewer.socket.send(vectorPacket)
+      await pause(30)
+    }
+    assert.equal((await closed)[0], 1008)
+    assert.equal(deliverCount - afterAdmitDeliveries, 4)
+  } finally {
+    viewer?.doc.destroy()
+    await value.close()
+  }
+})
+
+test('rapid awareness updates reuse short authz cache and coalesce room fan-out', async () => {
+  const value = await fixture(60_000)
+  const peers = []
+  try {
+    const claimsA = value.store.claims('viewer')
+    const claimsB = value.store.claims('viewer')
+    const first = await connect(value, claimsA);peers.push(first)
+    const second = await connect(value, claimsB);peers.push(second)
+    await until(() => first.synced() && second.synced())
+    const beforeGuards = value.store.guards
+    const clientId = first.doc.clientID
+    function presenceAt(clock) {
+      const body = encoding.createEncoder()
+      encoding.writeVarUint(body, 1)
+      encoding.writeVarUint(body, clientId)
+      encoding.writeVarUint(body, clock)
+      encoding.writeVarString(body, JSON.stringify({ cursor: { index: clock } }))
+      const packet = encoding.createEncoder()
+      encoding.writeVarUint(packet, 1)
+      encoding.writeVarUint8Array(packet, encoding.toUint8Array(body))
+      return encoding.toUint8Array(packet)
+    }
+    for (let clock = 1; clock <= 10; clock += 1) {
+      first.socket.send(presenceAt(clock))
+      await pause(15)
+    }
+    const room = value.service.rooms.get(claimsA.document)
+    await until(() => room.awareness.getStates().get(clientId)?.cursor?.index === 10)
+    await pause(30)
+    const guardDelta = value.store.guards - beforeGuards
+    assert.ok(guardDelta <= 3, `expected bounded guard checks (<= 3), got ${guardDelta}`)
+  } finally {
+    for (const peer of peers) peer.doc.destroy()
+    await value.close()
+  }
+})

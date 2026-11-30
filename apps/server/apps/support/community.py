@@ -1,6 +1,6 @@
 """Community support tickets with database-serialized per-person quotas and safe triage."""
 
-from django.db import transaction
+from django.db import connection, transaction
 from django.utils import timezone
 
 from apps.audit.services import record_support_ticket_opened
@@ -16,8 +16,13 @@ from .tickets import (
     TicketInputError,
     TicketRateLimitedError,
     TicketRequest,
+    _recent,
+    _retry_after,
+    is_address,
 )
 from .triage import classify_support_ticket
+
+PER_COMMUNITY_ORGANISATION = 200
 
 
 class CommunitySupportForbiddenError(Exception):
@@ -32,8 +37,13 @@ def open_community_ticket(
     if caller is None:
         raise CommunitySupportForbiddenError()
     principal, member = caller
-    # One lock covers every issuer identity of the same persisted person.
+    # Serialize per-person and community-wide hourly quotas in deterministic lock order.
     lock_person(principal.user_id)
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT pg_advisory_xact_lock(hashtextextended('support_tickets:' || %s::text, 0))",
+            [str(member.organisation_id)],
+        )
     if community_member(verified=verified) is None:
         raise CommunitySupportForbiddenError()
     if (
@@ -41,13 +51,24 @@ def open_community_ticket(
         or request.tenant_id is not None
     ):
         raise TicketInputError()
-    if (
-        SupportTicket.objects.filter(
-            created_by__user_id=principal.user_id, created_at__gte=timezone.now() - WINDOW
-        ).count()
-        >= PER_IDENTITY
-    ):
-        raise TicketRateLimitedError(int(WINDOW.total_seconds()))
+    now = timezone.now()
+    since = now - WINDOW
+    waits = [
+        _retry_after(
+            _recent(SupportTicket.objects.filter(created_by__user_id=principal.user_id), since),
+            PER_IDENTITY,
+            now,
+        ),
+        _retry_after(
+            _recent(SupportTicket.objects.filter(organisation_id=member.organisation_id), since),
+            PER_COMMUNITY_ORGANISATION,
+            now,
+        ),
+    ]
+    if any(wait is not None for wait in waits):
+        raise TicketRateLimitedError(max(wait for wait in waits if wait is not None))
+    raw_email = principal.user.email
+    safe_reply_to = raw_email if isinstance(raw_email, str) and is_address(raw_email) else None
     ticket = SupportTicket.objects.create(
         organisation_id=member.organisation_id,
         created_by_id=principal.id,
@@ -56,7 +77,7 @@ def open_community_ticket(
         category=request.category,
         severity=request.severity,
         locale=request.locale,
-        reply_to_email=principal.user.email,
+        reply_to_email=safe_reply_to,
         contact_email=request.contact_email,
     )
     record_support_ticket_opened(

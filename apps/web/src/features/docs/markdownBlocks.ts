@@ -38,7 +38,7 @@ export function parseInlineMarkdownToNodes(text: string): JSONContent[] {
 function parseInlineFormatting(segment: string): JSONContent[] {
   if (!segment) return []
   const out: JSONContent[] = []
-  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|_[^_]+_|\[[^\]]+\]\(https?:\/\/[^\s()]+\))/g
+  const pattern = /(`[^`]+`|\*\*[^*]+\*\*|~~[^~]+~~|_[^_]+_|\[[^[\]]+\]\(https?:\/\/[^\s()]+\))/g
   let lastIndex = 0
   let match: RegExpExecArray | null = pattern.exec(segment)
 
@@ -72,7 +72,7 @@ function parseInlineFormatting(segment: string): JSONContent[] {
         marks: [{ type: 'italic' }],
       })
     } else {
-      const linkMatch = /^\[([^\]]+)\]\((.+)\)$/.exec(token)
+      const linkMatch = /^\[([^[\]]+)\]\((.+)\)$/.exec(token)
       const href = linkMatch?.[2] ?? ''
       if (linkMatch?.[1] && safeDocumentLink(href)) {
         out.push({
