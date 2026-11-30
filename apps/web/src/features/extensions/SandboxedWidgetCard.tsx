@@ -123,7 +123,7 @@ function WidgetBlockView({
             <div
               data-testid={`widget-progress-fill-${widgetId}`}
               ref={cssProperty('width', `${clamped}%`)}
-              className={`h-2 rounded-full transition-all duration-fast ${PROGRESS_BAR_FILL[tone]}`}
+              className={`h-2 rounded-full transition-colors duration-fast ${PROGRESS_BAR_FILL[tone]}`}
             />
           </div>
         </div>

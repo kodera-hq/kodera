@@ -250,7 +250,7 @@ export function AugmentAvatarStudioPanel({
                       >
                         <div
                           ref={cssProperty('width', `${val}%`)}
-                          className="h-full rounded-full bg-c-action transition-all"
+                          className="h-full rounded-full bg-c-action transition-colors"
                         />
                       </div>
                     </div>

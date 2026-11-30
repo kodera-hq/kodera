@@ -1,6 +1,6 @@
 # `kodera-server` (`apps/server`)
 
-Status: Active (`AGPL-3.0-or-later`, OpenAPI `0.64.0`)
+Status: Active (`AGPL-3.0-or-later`, OpenAPI `0.65.0`)
 
 `apps/server` is the control-plane API, real-time Yjs collaboration relay, LiveKit room-access sidecar, Matrix tenant-agent reconciler, proximity check-in broker, and background job queue of the `kodera-hq/kodera` monorepo. Server architectural decisions live in [`docs/adr/`](docs/adr/README.md); cross-stack trust boundaries and database role separation are documented in [`docs/security/THREAT_MODEL_AND_CRYPTOGRAPHY.md`](../../docs/security/THREAT_MODEL_AND_CRYPTOGRAPHY.md) and [`docs/security/README.md`](docs/security/README.md).
 
@@ -50,7 +50,7 @@ flowchart TB
 
 ## Domain Applications & Services
 
-- **Identity, Discovery & Organisations (`apps/identity`, `apps/orgs`, `apps/tenancy`):** Offline JWT verification (`KODERA_AUTH_TRUST`), `.well-known` realm discovery, `Kodera Passport` PKCE cross-workspace magic-link sign-in, shared-realm vs per-organisation realm binding, invitations, reusable invite links, and GDPR Art. 17/20 export and erasure (`PrivateVolume` `O_NOFOLLOW`).
+- **Identity, Discovery & Organisations (`apps/identity`, `apps/orgs`, `apps/tenancy`):** Offline JWT verification (`KODERA_AUTH_TRUST`), `.well-known` realm discovery, `Kodera Passport` PKCE cross-workspace magic-link sign-in, shared-realm vs per-organisation realm binding, `org_billing` billing-administrator role separation, automated `freemium_pme` Lifecycle & FinOps Guard (`J+23` owner warning -> `J+30` workspace-scoped inactivity erasure, `ret-<sha256>` slug retirement and atomic Matrix Room v12 + legacy dispute fences), invitations, reusable invite links, and GDPR Art. 17/20 export and erasure (`PrivateVolume` `O_NOFOLLOW`).
 - **Workspaces, Self-Serve & Governance (`apps/workspaces`, `apps/engine_intents`, `tenant_agent`, `room_access`):** Cardless shared-realm SMB workspace creation (`POST /api/v1/workspaces/self-serve`, `<= 5` seats, `< 5 s`), channel/category trees, moderation, bilateral `PartnerChannelAgreement` bridges, `single_channel_guest` grants, transactional `WorkspaceQuota` enforcement, Matrix intent reconciliation ([`tenant_agent/README.md`](tenant_agent/README.md)), and isolated LiveKit token minting ([`room_access/README.md`](room_access/README.md)).
 - **Collaborative Pages, Collections & Media (`apps/docs`, `yjs_collab`, `apps/media`, `apps/notifications`):** Document trees/roles, single-use collaboration tickets, binary Yjs sync + `KDE1` confidential collaboration admission ([`yjs_collab/protocol.mjs`](yjs_collab/protocol.mjs)), typed Collections (`Table`, `Kanban`, `List`), checksum-bound S3 attachments, pinned-IP SSRF-guarded link previews, sanitized RIFF/WebP custom emojis, scheduled messages, reminders, notification inbox, and payload-free Web Push.
 - **Confidentiality & Proximity (`apps/e2ee`, `apps/confidential`, `apps/proximity`):** HPKE KeyPackage & opaque envelope relays, participating-device room discovery, consecutive MLS epoch provisioning, proof-bound cross-signing bundles, opaque `KVKB1` key-backup capsules, and the RAM-only `/run/proximity/broker.sock` 15-minute HKDF epoch-lease broker (not an emergency service).
@@ -60,7 +60,7 @@ flowchart TB
 
 ## Contracts Owned Here
 
-- **Customer & Agent OpenAPI 3.1 Contracts:** [`contracts/core-api.openapi.yaml`](contracts/core-api.openapi.yaml) (`0.64.0`), [`contracts/agent-api.openapi.yaml`](contracts/agent-api.openapi.yaml) (`0.13.0`), and [`contracts/staff-api.openapi.yaml`](contracts/staff-api.openapi.yaml) (`0.2.0`); see [`contracts/README.md`](contracts/README.md).
+- **Customer & Agent OpenAPI 3.1 Contracts:** [`contracts/core-api.openapi.yaml`](contracts/core-api.openapi.yaml) (`0.65.0`), [`contracts/agent-api.openapi.yaml`](contracts/agent-api.openapi.yaml) (`0.13.0`), and [`contracts/staff-api.openapi.yaml`](contracts/staff-api.openapi.yaml) (`0.2.0`); see [`contracts/README.md`](contracts/README.md).
 
 ## Local Development & Verification
 
@@ -76,9 +76,10 @@ env -i PATH="$PATH" HOME="$HOME" uv run mypy .
 env -i PATH="$PATH" HOME="$HOME" uv run python scripts/ci/check-authz-matrix.py
 env -i PATH="$PATH" HOME="$HOME" uv run python contracts/check_wave_surfaces.py --selftest
 
-# PostgreSQL test suite & Yjs collaboration license/unit tests
-env -u SOPS_AGE_KEY_FILE -u SSH_AUTH_SOCK uv run pytest
-(cd yjs_collab && node --test)
+# PostgreSQL test suite (starts disposable PG on 127.0.0.1:5434) & Yjs collaboration tests
+make test-db
+env -i PATH="$PATH" HOME="$HOME" make test
+(cd yjs_collab && npm ci --ignore-scripts && node --test)
 ```
 
 Workspace destinations use `KODERA_APP_ORIGIN`; optional `KODERA_COMMUNITY_ORIGIN` selects the public Community surface. When unset, Community uses the app origin; without either origin the API returns absolute workspace paths. Engine URL templates remain independent.

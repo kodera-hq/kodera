@@ -69,7 +69,7 @@ Write the input file from the stack's `journey.json`. The script prints the `SMO
 stack expects:
 
 ```bash
-node scripts/smoke-input-from-journey.mjs ../kodera-server/dev/e2e/rendered/journey.json "$TMPDIR/smoke-input.json"
+node scripts/smoke-input-from-journey.mjs ../server/dev/e2e/rendered/journey.json "$TMPDIR/smoke-input.json"
 ```
 
 ```bash

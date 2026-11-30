@@ -12,10 +12,10 @@ You never need to boot every service at once to work on a single layer:
 | :--- | :--- | :--- |
 | **Slash-command / Webhook Extension** (`extensions/*`, `packages/extension-sdk`) | Node.js `22.22.2+` LTS (`.nvmrc`) | `npm ci --ignore-scripts && npm run test:sdk` |
 | **Design Tokens** (`packages/design-tokens`) | Node.js `22.22.2+` LTS (`.nvmrc`) | `npm --workspace @kodera/design-tokens run test` |
-| **Web Client** (`apps/web`) | Node.js `22.22.2+` LTS (`.nvmrc`) | `npm ci --ignore-scripts && npm run typecheck && npm run test:web` |
-| **Rust Core & Desktop Shell** (`packages/kodera-rs`, `apps/desktop`) | Rust `>= 1.88` (`1.94+` for optional OpenMLS backports), Node `22.22.2+` LTS | `cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo test --locked --workspace && npm --workspace @kodera/desktop run typecheck` |
+| **Web Client** (`apps/web`) | Node.js `22.22.2+` LTS (`.nvmrc`) | `npm ci --ignore-scripts && (cd apps/server/yjs_collab && npm ci --ignore-scripts) && npm run typecheck && npm run test:web` |
+| **Rust Core & Desktop Shell** (`packages/kodera-rs`, `apps/desktop`) | Rust `>= 1.88` (`1.94+` for optional OpenMLS backports), Node `22.22.2+` LTS (plus `pkg-config`, `libwebkit2gtk-4.1-dev`, `libgtk-3-dev`, `libayatana-appindicator3-dev`, `librsvg2-dev` on Linux) | `npm ci --ignore-scripts && cargo fmt --all -- --check && cargo clippy --locked --workspace --all-targets -- -D warnings && cargo test --locked --workspace && npm --workspace @kodera/desktop run typecheck` |
 | **Server Static & Contract Gates** (`apps/server`, zero Docker) | Python `3.12`, `uv` | `(cd apps/server && uv sync --locked && env -i PATH="$PATH" HOME="$HOME" uv run ruff check . && env -i PATH="$PATH" HOME="$HOME" uv run mypy . && env -i PATH="$PATH" HOME="$HOME" uv run python scripts/ci/check-authz-matrix.py)` |
-| **Server Full DB Test Suite** (`apps/server`, Docker `test-db`) | Python `3.12`, `uv`, Docker | `(cd apps/server && uv sync --locked && make test-db && make test)` |
+| **Server Full DB Test Suite** (`apps/server`, Docker `test-db`) | Python `3.12`, `uv`, Docker | `(cd apps/server && uv sync --locked && make test-db && env -i PATH="$PATH" HOME="$HOME" make test)` |
 
 > **Note on `ADR-0003` Clean Environment:** `apps/server` refuses ambient `SSH_*`, `AWS_*`, `SCW_*`, `SOPS_*`, `AGE_*`, `TF_*`, and `GOOGLE_*` variables by design so infrastructure credentials can never leak into application processes. Use `env -i PATH="$PATH" HOME="$HOME"` when invoking `uv run` in `apps/server`.
 

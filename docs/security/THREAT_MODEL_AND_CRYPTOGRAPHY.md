@@ -50,7 +50,7 @@ flowchart TB
   CoreAPI <--> Prox
 ```
 
-- **Startup Environment Hardening (`SRV-ADR-0003`):** [`apps/server/config/environment.py`](../../apps/server/config/environment.py) refuses process startup if cloud or infrastructure credentials (`SCW_*`, `AWS_*`, `TF_*`, `SSH_*`, `SOPS_*`, `AGE_*`, `KUBECONFIG`) or any secret-shaped environment variable outside `ADMITTED_SECRET_NAMES` is present.
+- **Startup Environment Hardening (`SRV-ADR-0003`):** [`apps/server/config/environment.py`](../../apps/server/config/environment.py) refuses process startup if cloud or infrastructure credential prefixes (`SCW_*`, `AWS_*`, `TF_*`, `SSH_*`, `SOPS_*`, `AGE_*`, `GOOGLE_*`), the deployed-profile `KUBECONFIG` selector, or any secret-shaped environment variable outside `ADMITTED_SECRET_NAMES` is present.
 - **Deny-By-Default Container Context:** [`apps/server/.dockerignore`](../../apps/server/.dockerignore) defaults to `**` (deny-all) and admits only the runtime API file allowlist, excluding operator commands, migration runners, test suites, and [`ee/`](../../ee/README.md) from the Community image ([`apps/server/tests/test_development_boundary.py`](../../apps/server/tests/test_development_boundary.py)).
 - **Symlink-Safe Secret Mounts:** Runtime secret files are read through `PrivateVolume` (`O_NOFOLLOW` descriptor walks rejecting symlinks and world-readable modes).
 

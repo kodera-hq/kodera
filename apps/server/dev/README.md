@@ -1,6 +1,6 @@
 # The development stack
 
-Status: Local runtime bootstrap; business API, authentication and jobs remain unimplemented.
+Status: Isolated container health/readiness bootstrap harness (`/health/live` and `/health/ready` probes only; full routed customer API, OIDC authentication, and worker suites run via `pytest` in `apps/server/tests/`).
 
 The reproducible bootstrap acceptance uses a private image build context,
 uniquely named containers, loopback ephemeral ports and synthetic PostgreSQL.

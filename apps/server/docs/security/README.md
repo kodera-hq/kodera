@@ -6,7 +6,7 @@ This directory holds the security architecture, threat model, supply-chain polic
 
 ## Reporting a vulnerability
 
-Never open a public GitHub issue for a security vulnerability. Follow the root [SECURITY.md](../../../../SECURITY.md) policy (GitHub Private Vulnerability Reporting or `support@kodera.io`).
+Never open a public GitHub issue for a security vulnerability. Follow the root [SECURITY.md](../../../../SECURITY.md) policy (`support@kodera.io`, matching `https://kodera.io/.well-known/security.txt`).
 
 ## Documents in this directory
 

@@ -6,7 +6,7 @@ Status: Active
 
 - **Questions, Self-Host Setup & Ideas:** Use [GitHub Discussions](https://github.com/kodera-hq/kodera/discussions).
 - **Reproducible Bugs:** Open a [Bug Report Issue](https://github.com/kodera-hq/kodera/issues/new/choose) with version, OS, and minimal reproduction steps.
-- **Security Vulnerabilities:** Never report publicly — follow [`SECURITY.md`](./SECURITY.md) (`support@kodera.io` or GitHub Private Vulnerability Reporting).
+- **Security Vulnerabilities:** Never report publicly — follow [`SECURITY.md`](./SECURITY.md) (`support@kodera.io`, matching `https://kodera.io/.well-known/security.txt`).
 
 ## Managed Cloud, Autopilot & Enterprise Support
 

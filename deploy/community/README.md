@@ -40,7 +40,9 @@ cp .env.example .env
 # 2. Set KODERA_OIDC_PROVIDER_ORIGIN and KODERA_AUTH_TRUST (see "Sign-in").
 #    For the canonical shared workspace, complete "Canonical Community" below first.
 # 3. Generate hex secrets (database passwords, DJANGO_SECRET_KEY,
-#    KODERA_MEMBERSHIP_CURSOR_KEY, ROOM_ACCESS_MATRIX_TOKEN, LIVEKIT_API_SECRET):
+#    KODERA_MEMBERSHIP_CURSOR_KEY, LIVEKIT_API_SECRET, and a temporary preflight
+#    placeholder for ROOM_ACCESS_MATRIX_TOKEN until you replace it with the issued
+#    @kodera-rooms:<domain> Synapse access token after Synapse first starts):
 #      openssl rand -hex 32
 # 4. Generate the 32-byte standard base64 discovery HMAC key (KODERA_DISCOVERY_HMAC_KEY):
 #      openssl rand -base64 32
@@ -49,7 +51,9 @@ cp .env.example .env
 #      openssl rand -base64 32 | tr '+/' '-_'
 # 6. Check your .env before starting: it names keys only, never prints a value.
 python3 ../../scripts/ci/check-community-deploy.py --preflight .env
-docker compose --profile community-governance up -d
+# Start the isolated self-host stack (add --profile community-governance only after
+# completing "Canonical Community" agent enrollment below):
+docker compose up -d
 ```
 
 The preflight refuses to pass while any key of `.env.example` is missing or empty, while any `CHANGE_ME_` placeholder is left, while a 32-byte standard base64 or base64url key has the wrong encoding or length, or while `KODERA_AUTH_TRUST` and `KODERA_OIDC_PROVIDER_ORIGIN` do not name a public `https` issuer. Compose itself also refuses to start without `KODERA_AUTH_TRUST` and `KODERA_OIDC_PROVIDER_ORIGIN`.
@@ -268,7 +272,7 @@ continue to reject open-by-default profiles.
 
 - `migrate` runs schema migrations in a dedicated one-shot container (`Dockerfile.migrator`) before `server` starts, keeping the customer-facing API container migration-free.
 - `server` runs with `KODERA_BILLING_ENABLED=false` and receives **only** the application keys admitted by `ADMITTED_SECRET_NAMES`.
-- `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` and `ROOM_ACCESS_MATRIX_TOKEN` are isolated inside `room-access` and `livekit`.
+- `LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET` and `ROOM_ACCESS_MATRIX_TOKEN` never enter `server` or `migrate`: `ROOM_ACCESS_MATRIX_TOKEN` stays inside `room-access`, while `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` are held only by `room-access`, `livekit` and (when `--profile community-governance` is enabled) `tenant-agent` for room/participant reconciliation.
 - `SYNAPSE_POSTGRES_PASSWORD` is isolated inside `synapse` and `synapse-db`.
 - Licensed under [`Apache-2.0`](./LICENSE) (orchestration files); container images keep their own component licences (`Apache-2.0` for `@kodera/web`, `AGPL-3.0-or-later` for `apps/server`).
 
@@ -457,13 +461,20 @@ Only `/documents/collab` is public. `/internal/transform` stays on the internal
 Compose network and requires the signed, short-lived application request MAC.
 
 Re-run bootstrap after the real owner is bound and the agent is enrolled; this
-emits the desired member/channel sets again. In the running profile, verify the
-agent's one-shot convergence with:
+emits the desired member/channel sets again. Stop the background `tenant-agent`
+daemon first so two processes never write the shared state volume concurrently,
+run the one-shot convergence check, and then start `tenant-agent` back up:
 
 ```bash
 docker compose --env-file /secure/kodera-community.conf \
   -f deploy/community/docker-compose.yml --profile community-governance \
-  run --rm tenant-agent python -m tenant_agent reapply
+  stop tenant-agent
+docker compose --env-file /secure/kodera-community.conf \
+  -f deploy/community/docker-compose.yml --profile community-governance \
+  run --rm --no-deps tenant-agent python -m tenant_agent reapply
+docker compose --env-file /secure/kodera-community.conf \
+  -f deploy/community/docker-compose.yml --profile community-governance \
+  up -d tenant-agent
 ```
 
 This exit status alone is insufficient when no command has been consumed yet.
@@ -489,7 +500,7 @@ python manage.py tenant_status --settings config.settings.deploy_operator set \
 
 This existing operator command requires the `staff_operator` grant and audits the
 transition. Confirm `tenant_status list` reports the canonical tenant as `active`,
-then verify an ordinary verified user's `/api/v1/auth/me` tenant entry is ready
+then verify an ordinary verified user's `/api/v1/me` membership entry is ready
 and the real web client opens the Community workspace. An inactive tenant must
 keep the workspace readiness gate closed; do not bypass it with a fixture or
 manual database update.
