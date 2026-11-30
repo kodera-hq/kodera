@@ -111,18 +111,22 @@ def test_other_tenant_reserved_recovery_never_holds_this_workspace(world, api):
 @pytest.mark.parametrize("state", ["draft", "issued", "countersigned", "invoiced"])
 def test_enterprise_purchase_order_holds_even_without_core_invoice(world, api, state):
     org = shared(world)
-    with connection.cursor() as cursor:
-        cursor.execute(
-            """INSERT INTO ee_billing_purchase_orders
-        (po_id,po_number,organisation_id,customer_po_reference,plan_code,billing_months,
-        committed_seats,committed_storage_gb,subtotal_excl_vat_minor,vat_rate_bps,vat_amount_minor,
-        total_incl_vat_minor,estimated_cogs_minor,gross_margin_bps,currency,state,created_at,expires_at,countersigned_at)
-        VALUES (%s,%s,%s,'synthetic-ref','enterprise',12,10,10,100,2000,20,120,10,9000,'EUR',%s,now(),now()+interval '30 days',now())""",
-            [uuid4().hex, uuid4().hex, str(org.id), state],
-        )
-    assert api("workspace", "deletions", body={"confirmation": "delete"}).status_code == 409
-    old_activity(org, days=40, warned=True)
-    assert reap_one(org.id) == "skipped"
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute(
+                """INSERT INTO ee_billing_purchase_orders
+            (po_id,po_number,organisation_id,customer_po_reference,plan_code,billing_months,
+            committed_seats,committed_storage_gb,subtotal_excl_vat_minor,vat_rate_bps,vat_amount_minor,
+            total_incl_vat_minor,estimated_cogs_minor,gross_margin_bps,currency,state,created_at,expires_at,countersigned_at)
+            VALUES (%s,%s,%s,'synthetic-ref','enterprise',12,10,10,100,2000,20,120,10,9000,'EUR',%s,now(),now()+interval '30 days',now())""",
+                [uuid4().hex, uuid4().hex, str(org.id), state],
+            )
+        assert api("workspace", "deletions", body={"confirmation": "delete"}).status_code == 409
+        old_activity(org, days=40, warned=True)
+        assert reap_one(org.id) == "skipped"
+    finally:
+        with connection.cursor() as cursor:
+            cursor.execute("TRUNCATE TABLE ee_billing_purchase_orders CASCADE")
 
 
 def test_final_commercial_conflict_is_replayed_after_hold_clears(world, api):
