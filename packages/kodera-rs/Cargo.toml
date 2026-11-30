@@ -44,4 +44,4 @@ getrandom = { version = "0.4", optional = true }
 wasm-bindgen = { version = "=0.2.130", optional = true, default-features = false, features = ["std"] }
 js-sys = { version = "=0.3.107", optional = true, default-features = false, features = ["std"] }
 getrandom-legacy = { package = "getrandom", version = "=0.2.17", optional = true, features = ["js"] }
-sha2 = { version = "=0.11.1", optional = true, default-features = false }
+sha2 = { version = "=0.11.2", optional = true, default-features = false }
