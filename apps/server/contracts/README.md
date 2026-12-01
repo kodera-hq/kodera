@@ -557,3 +557,4 @@ the `security-added` failure proof still requires the breaking-change label refu
 `response-required-property-became-write-only` is also a built-in ERR in this release.
 Its redundant override is removed, while a dedicated real-contract-pair self-test retains
 the error and label-refusal assertions. Every remaining override has a deletion mutation.
+- `core-api.openapi.yaml` 0.65.0 → 0.65.1, patch, examples only: refreshes `DownloadLink` and `PaymentLink` example `expires_at` timestamps so generated console MSW fixtures stay ahead of wall-clock `usableLink()` validation.

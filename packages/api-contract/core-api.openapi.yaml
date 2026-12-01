@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Kodera Core API
-  version: 0.65.0
+  version: 0.65.1
   summary: Control plane of kodera.io, consumed by kodera-web and by staff operators.
   description: |
     The Core API is the only backend of `kodera-web` (console ADR-0003) and the system of
@@ -17959,7 +17959,7 @@ components:
         size_bytes: { type: [integer, 'null'], minimum: 0 }
       examples:
         - url: https://s3.fr-par.scw.cloud/kodera-invoices/2026/INV-2026-0142.pdf?X-Amz-Signature=redacted
-          expires_at: '2026-12-01T10:05:00Z'
+          expires_at: '2030-12-31T23:59:59Z'
           content_type: application/pdf
           filename: INV-2026-0142.pdf
           sha256: 000000000000000000000000000000000000000000000000000000000000d10c
@@ -20327,7 +20327,7 @@ components:
             amount:
               amount_minor: 538560
               currency: EUR
-            expires_at: '2026-12-31T23:59:59Z'
+            expires_at: '2030-12-31T23:59:59Z'
             used_at: null
             created_at: '2026-12-01T09:42:05Z'
           dpa:
@@ -20626,7 +20626,7 @@ components:
           url: https://pay.example.invalid/xJ8kQ2mR7t
           state: active
           amount: { amount_minor: 538560, currency: EUR }
-          expires_at: '2026-12-31T23:59:59Z'
+          expires_at: '2030-12-31T23:59:59Z'
           used_at: null
           created_at: '2026-12-01T09:42:05Z'
 
