@@ -21,7 +21,7 @@ dependencies = [
 [project.optional-dependencies]
 billing-documents = [
     "factur-x==7.10",
-    "reportlab==5.1.0",
+    "reportlab==5.1.2",
     "saxonche==13.1.1",
 ]
 
@@ -40,7 +40,7 @@ dev = [
   # Validates the workspace operations' responses against the contract's schemas
   # (tests/test_workspace_onboarding.py, WS-14). Already locked through schemathesis;
   # declared because a test imports it.
-  "jsonschema-rs==0.61.2",
+  "jsonschema-rs==0.63.2",
   "ruff>=0.6",
   "mypy>=1.11",
   "pytest>=8.3",
