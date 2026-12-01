@@ -173,7 +173,7 @@ def deterministic_matrix_txn_id(workspace_id: UUID, source: str, external_key: s
 
 def _validate_source_and_raw(source: str, raw: bytes) -> None:
     if (
-        source not in {"slack", "discord", "notion"}
+        source not in {"slack", "discord", "notion", "markdown"}
         or not isinstance(raw, bytes)
         or not 0 < len(raw) <= MAX_ARCHIVE
     ):
@@ -283,7 +283,7 @@ def preview(
         collection_rows_total = sum(1 for item in parsed.items if item.collection_key is not None)
         docs_pages_total = (
             sum(1 for item in parsed.items if item.collection_key is None)
-            if source == "notion"
+            if source in {"notion", "markdown"}
             else 0
         )
 

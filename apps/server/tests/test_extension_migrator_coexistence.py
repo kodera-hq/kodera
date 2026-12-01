@@ -2435,3 +2435,128 @@ def test_ten_thousand_slack_users_return_bounded_preview_execute_and_replay(
     assert len(json.dumps(replay).encode()) < 128 * 1024
     assert len(replay["member_mappings"]) == imports.MAX_RESPONSE_MEMBER_MAPPINGS
     assert "member-09999" in json.dumps(transport.calls)
+
+
+def test_generic_markdown_http_preview_resumable_execute_and_edit_preservation(
+    world, native_engine, http_signer, settings
+) -> None:
+    org, workspace, _members, tokens = world
+    now = int(time.time())
+    configure(settings, [trust_entry(http_signer, org.issuer, expires_at=now + 600)])
+    bearer = token(
+        http_signer,
+        org.issuer,
+        subject=tokens[0].subject,
+        email_verified=True,
+        iat=now,
+        nbf=now,
+        exp=now + 300,
+    )
+    raw = archive(
+        {
+            "Handbook.md": "# Engineering Handbook\nInitial content",
+            "Handbook/Security.md": "## Security\nZero trust baseline",
+            "Handbook/logo.png": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+        }
+    )
+    encoded = base64.b64encode(raw).decode("ascii")
+    client = Client()
+
+    batches_before = ImportBatch.objects.filter(workspace=workspace).count()
+    objects_before = ImportedObject.objects.filter(workspace=workspace).count()
+
+    preview_resp = client.post(
+        f"/api/v1/organisations/{org.id}/workspace/imports/preview",
+        data=json.dumps({"source": "markdown", "inlineArchiveBase64": encoded}),
+        content_type="application/json",
+        HTTP_AUTHORIZATION=f"Bearer {bearer}",
+    )
+    assert preview_resp.status_code == 200, preview_resp.content
+    preview_body = preview_resp.json()
+    assert preview_body["source"] == "markdown"
+    assert preview_body["dry_run"] is True
+    assert preview_body["counts"]["docs_pages_total"] == 2
+    assert preview_body["counts"]["collections_total"] == 0
+    assert preview_body["counts"]["omitted_assets"] == 1
+    assert "unsupported_assets_omitted" in preview_body["warnings"]
+    assert ImportBatch.objects.filter(workspace=workspace).count() == batches_before
+    assert ImportedObject.objects.filter(workspace=workspace).count() == objects_before
+
+    key1 = f"markdown-import-step-1-{uuid.uuid4().hex}"
+    step1 = client.post(
+        f"/api/v1/organisations/{org.id}/workspace/imports/execute",
+        data=json.dumps(
+            {"source": "markdown", "inlineArchiveBase64": encoded, "dryRun": False, "limit": 1}
+        ),
+        content_type="application/json",
+        HTTP_AUTHORIZATION=f"Bearer {bearer}",
+        HTTP_IDEMPOTENCY_KEY=key1,
+    )
+    assert step1.status_code == 200, step1.content
+    step1_body = step1.json()
+    assert step1_body["source"] == "markdown"
+    assert step1_body["state"] == "partial"
+    assert step1_body["imported"] == 1
+    assert step1_body["remaining"] == 1
+
+    # Same Idempotency-Key replays cached HTTP response without advancing remaining items.
+    step1_replay = client.post(
+        f"/api/v1/organisations/{org.id}/workspace/imports/execute",
+        data=json.dumps(
+            {"source": "markdown", "inlineArchiveBase64": encoded, "dryRun": False, "limit": 1}
+        ),
+        content_type="application/json",
+        HTTP_AUTHORIZATION=f"Bearer {bearer}",
+        HTTP_IDEMPOTENCY_KEY=key1,
+    )
+    assert step1_replay.status_code == 200
+    assert step1_replay.json() == step1_body
+
+    # Fresh Idempotency-Key resumes and completes hierarchy, reusing step 1's root page.
+    step2 = client.post(
+        f"/api/v1/organisations/{org.id}/workspace/imports/execute",
+        data=json.dumps(
+            {"source": "markdown", "inlineArchiveBase64": encoded, "dryRun": False, "limit": 5}
+        ),
+        content_type="application/json",
+        HTTP_AUTHORIZATION=f"Bearer {bearer}",
+        HTTP_IDEMPOTENCY_KEY=f"markdown-import-step-2-{uuid.uuid4().hex}",
+    )
+    assert step2.status_code == 200, step2.content
+    step2_body = step2.json()
+    assert step2_body["state"] == "complete"
+    assert step2_body["complete"] is True
+    assert step2_body["imported"] == 1
+    assert step2_body["reused"] == 1
+    assert step2_body["remaining"] == 0
+
+    from apps.docs import services as documents
+    from apps.docs.models import Document
+
+    root_id = uuid.UUID(step1_body["objects"][0]["document_id"])
+    child_id = uuid.UUID(step2_body["objects"][1]["document_id"])
+    assert Document.objects.get(id=child_id).parent_id == root_id
+
+    # Local native edits survive a subsequent full import replay of the same archive.
+    current_root = documents.read(verified=tokens[0], organisation_id=org.id, document_id=root_id)
+    documents.patch(
+        verified=tokens[0],
+        organisation_id=org.id,
+        document_id=root_id,
+        changes={"markdown": "# Locally Refined Handbook\nPreserved user edit"},
+        if_match=documents.tag(current_root),
+        request_id="local-edit-check",
+    )
+    step3 = client.post(
+        f"/api/v1/organisations/{org.id}/workspace/imports/execute",
+        data=json.dumps(
+            {"source": "markdown", "inlineArchiveBase64": encoded, "dryRun": False, "limit": 5}
+        ),
+        content_type="application/json",
+        HTTP_AUTHORIZATION=f"Bearer {bearer}",
+        HTTP_IDEMPOTENCY_KEY=f"markdown-import-step-3-{uuid.uuid4().hex}",
+    )
+    assert step3.status_code == 200, step3.content
+    assert step3.json()["reused"] == 2
+    after_replay = documents.read(verified=tokens[0], organisation_id=org.id, document_id=root_id)
+    assert "Preserved user edit" in after_replay["markdown"]
