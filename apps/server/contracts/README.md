@@ -302,6 +302,8 @@ secrets and CA key, and green CI in its own repository (ADR-0001).
 
 ## Changelog
 
+- `core-api.openapi.yaml` 0.66.0 → 0.67.0, breaking (`contract:breaking`): `WorkspaceTemplateId` adds hackathon, higher-education, and nonprofit-foundation.
+
 - First version. Ownership, semver plus `contracts/vX.Y.Z` tags, the CI gates, where
   `x-kodera.schema.json` lives, and the conformance outline for the agent implementation.
 - Adds the `Status` / `Owner` header every document in this repository carries (`docs/INDEX.md`),

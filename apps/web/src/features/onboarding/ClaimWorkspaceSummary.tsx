@@ -2,6 +2,7 @@ import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '../../ui/Button/Button'
 import { LinkButton } from '../../ui/LinkButton/LinkButton'
+import { KoderaIcon } from '../../ui/icons/KoderaIcons'
 import { HostingOfferPanel } from '../workspace/HostingOfferPanel'
 import type { ClaimedWorkspace } from './instantClaimClient'
 import { OnboardingActivationChecklist } from './OnboardingActivationChecklist'
@@ -75,8 +76,9 @@ export function ClaimWorkspaceSummary({
       <p className="font-mono text-xs">{workspace.workspaceId}</p>
       <ul>
         {workspace.channels.map((c) => (
-          <li key={c.id}>
-            {c.kind === 'audio' ? '🔊' : '#'} {c.name}
+          <li key={c.id} className="flex items-center gap-1">
+            {c.kind === 'audio' ? <KoderaIcon name="calls" /> : <span aria-hidden="true">#</span>}
+            {c.name}
           </li>
         ))}
       </ul>

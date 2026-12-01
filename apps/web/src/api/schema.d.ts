@@ -6792,13 +6792,17 @@ export interface components {
          *     exists, resolves it to the same template as `proximity`, and never answers it differently.
          *     A new client sends `proximity`; a value stored as `crisis-cell` is read as `proximity`.
          *
-         *     WorkspaceTemplate v2 (`0.52.0`) covers the six customizable onboarding personas
-         *     (`tech-studio`, `b2b-advisory`, `association-coop`, `open-source-community`,
-         *     `public-sector`, `blank`) alongside `audiovisual-production` and `proximity`.
+         *     WorkspaceTemplate v2 covers nine customizable onboarding personas: `tech-studio`,
+         *     `b2b-advisory`, `association-coop`, `open-source-community`, `public-sector`, `blank`,
+         *     and the vertical templates added in `0.67.0`: `hackathon` (Hackathon & Innovation
+         *     Sprint), `higher-education` (Higher Education & Research Lab), and
+         *     `nonprofit-foundation` (Non-Profit & Foundation). Each vertical includes text and
+         *     audio channels, collaborative starter Pages, and a typed collection with table and
+         *     board views. `audiovisual-production` and `proximity` remain official templates.
          * @example proximity
          * @enum {string}
          */
-        WorkspaceTemplateId: "audiovisual-production" | "tech-studio" | "b2b-advisory" | "association-coop" | "open-source-community" | "public-sector" | "blank" | "proximity" | "crisis-cell";
+        WorkspaceTemplateId: "audiovisual-production" | "tech-studio" | "b2b-advisory" | "association-coop" | "open-source-community" | "public-sector" | "blank" | "hackathon" | "higher-education" | "nonprofit-foundation" | "proximity" | "crisis-cell";
         /**
          * ThemeId
          * @description The unified theme vocabulary, the same identifier on every client and in Core: `light`,

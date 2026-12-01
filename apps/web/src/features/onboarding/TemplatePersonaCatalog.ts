@@ -1,3 +1,4 @@
+import type { KoderaIconName } from '../../ui/icons/KoderaIcons'
 import {
   canonicalTemplateId,
   CONNECTOR_IDS,
@@ -22,6 +23,9 @@ export const CUSTOMIZABLE_PERSONA_IDS = [
   'open-source-community',
   'public-sector',
   'blank',
+  'hackathon',
+  'higher-education',
+  'nonprofit-foundation',
 ] as const satisfies readonly CanonicalTemplateId[]
 
 export type CustomizablePersonaId = (typeof CUSTOMIZABLE_PERSONA_IDS)[number]
@@ -35,6 +39,9 @@ export type TemplateSelectionId =
   | 'secteur-public'
   | 'blank'
   | 'proximity'
+  | 'hackathon'
+  | 'higher-education'
+  | 'nonprofit-foundation'
 
 export type StarterChannelDescriptor = TemplateChannelBlueprint
 
@@ -46,8 +53,10 @@ export interface LocalizedText {
 export interface TemplatePersonaMetadata {
   readonly templateId: CanonicalTemplateId
   readonly selectionId: TemplateSelectionId
+  readonly icon: KoderaIconName
   readonly isCustomizablePersona: boolean
   readonly previewOnly?: boolean | undefined
+  readonly terminalDeploymentAvailable: boolean
   readonly estimatedSetupSeconds: 45
   readonly categoryKeys: readonly string[]
   readonly defaultCategoryKey: string
@@ -122,7 +131,9 @@ function validatedConnectors(ids: readonly ClaimConnectorId[]): readonly ClaimCo
 export const TEMPLATE_PERSONA_CATALOG: Record<CanonicalTemplateId, TemplatePersonaMetadata> = {
   'audiovisual-production': {
     templateId: 'audiovisual-production',
+    terminalDeploymentAvailable: true,
     selectionId: 'audiovisual',
+    icon: 'files',
     isCustomizablePersona: false,
     estimatedSetupSeconds: 45,
     defaultCategoryKey: 'production',
@@ -148,7 +159,9 @@ export const TEMPLATE_PERSONA_CATALOG: Record<CanonicalTemplateId, TemplatePerso
   },
   'tech-studio': {
     templateId: 'tech-studio',
+    terminalDeploymentAvailable: true,
     selectionId: 'studio-tech',
+    icon: 'grid',
     isCustomizablePersona: true,
     estimatedSetupSeconds: 45,
     defaultCategoryKey: 'engineering',
@@ -174,7 +187,9 @@ export const TEMPLATE_PERSONA_CATALOG: Record<CanonicalTemplateId, TemplatePerso
   },
   'b2b-advisory': {
     templateId: 'b2b-advisory',
+    terminalDeploymentAvailable: true,
     selectionId: 'conseil-b2b',
+    icon: 'workspace',
     isCustomizablePersona: true,
     estimatedSetupSeconds: 45,
     defaultCategoryKey: 'missions',
@@ -204,7 +219,9 @@ export const TEMPLATE_PERSONA_CATALOG: Record<CanonicalTemplateId, TemplatePerso
   },
   'association-coop': {
     templateId: 'association-coop',
+    terminalDeploymentAvailable: true,
     selectionId: 'association-coop',
+    icon: 'roles',
     isCustomizablePersona: true,
     estimatedSetupSeconds: 45,
     defaultCategoryKey: 'vie-collective',
@@ -230,7 +247,9 @@ export const TEMPLATE_PERSONA_CATALOG: Record<CanonicalTemplateId, TemplatePerso
   },
   'open-source-community': {
     templateId: 'open-source-community',
+    terminalDeploymentAvailable: false,
     selectionId: 'open-source',
+    icon: 'integrations',
     isCustomizablePersona: true,
     previewOnly: true,
     estimatedSetupSeconds: 45,
@@ -257,7 +276,9 @@ export const TEMPLATE_PERSONA_CATALOG: Record<CanonicalTemplateId, TemplatePerso
   },
   'public-sector': {
     templateId: 'public-sector',
+    terminalDeploymentAvailable: true,
     selectionId: 'secteur-public',
+    icon: 'shield',
     isCustomizablePersona: true,
     estimatedSetupSeconds: 45,
     defaultCategoryKey: 'collectivite',
@@ -283,7 +304,9 @@ export const TEMPLATE_PERSONA_CATALOG: Record<CanonicalTemplateId, TemplatePerso
   },
   blank: {
     templateId: 'blank',
+    terminalDeploymentAvailable: true,
     selectionId: 'blank',
+    icon: 'docs',
     isCustomizablePersona: true,
     estimatedSetupSeconds: 45,
     defaultCategoryKey: 'general',
@@ -307,9 +330,95 @@ export const TEMPLATE_PERSONA_CATALOG: Record<CanonicalTemplateId, TemplatePerso
     },
     defaultConnectors: [],
   },
+  hackathon: {
+    templateId: 'hackathon',
+    terminalDeploymentAvailable: false,
+    selectionId: 'hackathon',
+    icon: 'spark',
+    isCustomizablePersona: true,
+    estimatedSetupSeconds: 45,
+    defaultCategoryKey: 'projects',
+    defaultAudioCategoryKey: 'voice',
+    summary: {
+      fr: 'Formez les équipes, mobilisez les mentors et passez du défi à la démo.',
+      en: 'Build teams, connect with mentors and take your challenge through to demo day.',
+    },
+    ...buildStarterChannels('hackathon'),
+    recommendedRoles: {
+      fr: ['Organisateur', 'Mentor', 'Participant', 'Jury'],
+      en: ['Organizer', 'Mentor', 'Participant', 'Judge'],
+    },
+    starterDocsSummary: {
+      fr: 'Règlement & Programme du hackathon · Guide de soumission',
+      en: 'Hackathon Rules & Schedule · Submission Guide',
+    },
+    starterCollectionsSummary: {
+      fr: 'Projets soumis · Équipe, démo et préparation du jury (Table & Kanban)',
+      en: 'Project Submissions · Team, demo and judging readiness (Table & Board)',
+    },
+    defaultConnectors: validatedConnectors(['github-webhook', 'calcom-booking-sync']),
+  },
+  'higher-education': {
+    templateId: 'higher-education',
+    terminalDeploymentAvailable: false,
+    selectionId: 'higher-education',
+    icon: 'docs',
+    isCustomizablePersona: true,
+    estimatedSetupSeconds: 45,
+    defaultCategoryKey: 'learning-research',
+    defaultAudioCategoryKey: 'voice',
+    summary: {
+      fr: 'Réunissez cours, séminaires, équipes de recherche et permanences pédagogiques.',
+      en: 'Bring courses, seminars, research groups and faculty office hours together.',
+    },
+    ...buildStarterChannels('higher-education'),
+    recommendedRoles: {
+      fr: ['Direction de département', 'Enseignant', 'Chercheur', 'Étudiant'],
+      en: ['Department Lead', 'Faculty', 'Researcher', 'Student'],
+    },
+    starterDocsSummary: {
+      fr: 'Guide du département · Notes de séminaire',
+      en: 'Department Handbook · Seminar Notes',
+    },
+    starterCollectionsSummary: {
+      fr: 'Suivi des cours & Laboratoires · Responsable, séance et format (Table & Kanban)',
+      en: 'Course & Lab Tracker · Lead, next session and format (Table & Board)',
+    },
+    defaultConnectors: validatedConnectors(['nextcloud-drive-notifier', 'calcom-booking-sync']),
+  },
+  'nonprofit-foundation': {
+    templateId: 'nonprofit-foundation',
+    terminalDeploymentAvailable: false,
+    selectionId: 'nonprofit-foundation',
+    icon: 'roles',
+    isCustomizablePersona: true,
+    estimatedSetupSeconds: 45,
+    defaultCategoryKey: 'programs',
+    defaultAudioCategoryKey: 'voice',
+    summary: {
+      fr: 'Coordonnez gouvernance, programmes terrain, bénévoles et partenariats à impact.',
+      en: 'Coordinate board governance, field programs, volunteers and impact partnerships.',
+    },
+    ...buildStarterChannels('nonprofit-foundation'),
+    recommendedRoles: {
+      fr: ['Administrateur', 'Responsable de programme', 'Bénévole', 'Responsable partenariats'],
+      en: ['Board Member', 'Program Lead', 'Volunteer', 'Partnership Lead'],
+    },
+    starterDocsSummary: {
+      fr: 'Charte & Gouvernance de la fondation · Guide de l’impact',
+      en: 'Foundation Charter & Governance · Impact Playbook',
+    },
+    starterCollectionsSummary: {
+      fr: 'Suivi des subventions & Programmes · Responsable, budget et bilan (Table & Kanban)',
+      en: 'Grant & Program Tracker · Owner, budget and reporting date (Table & Board)',
+    },
+    defaultConnectors: validatedConnectors(['nextcloud-drive-notifier', 'calcom-booking-sync']),
+  },
   proximity: {
     templateId: 'proximity',
+    terminalDeploymentAvailable: true,
     selectionId: 'proximity',
+    icon: 'pin',
     isCustomizablePersona: false,
     estimatedSetupSeconds: 45,
     defaultCategoryKey: 'proximity',
@@ -343,6 +452,9 @@ const SELECTION_TO_TEMPLATE: Record<TemplateSelectionId, CanonicalTemplateId> = 
   'open-source': 'open-source-community',
   'secteur-public': 'public-sector',
   blank: 'blank',
+  hackathon: 'hackathon',
+  'higher-education': 'higher-education',
+  'nonprofit-foundation': 'nonprofit-foundation',
   proximity: 'proximity',
 }
 

@@ -4,6 +4,7 @@ import { expect, it } from 'vitest'
 import '../../i18n'
 import { FirstRunOnboardingModal } from './FirstRunOnboardingModal'
 import { localClaim, TEMPLATE_CHANNELS, type TemplateId } from './instantClaimClient'
+import { getTemplatePersona } from './TemplatePersonaCatalog'
 
 it.each([
   ['audiovisual', 'audiovisual-production'],
@@ -11,6 +12,9 @@ it.each([
   ['conseil-b2b', 'b2b-advisory'],
   ['secteur-public', 'public-sector'],
   ['proximity', 'proximity'],
+  ['hackathon', 'hackathon'],
+  ['higher-education', 'higher-education'],
+  ['nonprofit-foundation', 'nonprofit-foundation'],
 ] as const)('previews the channels claimed for %s', async (selection, templateId: TemplateId) => {
   const user = userEvent.setup()
   render(
@@ -26,6 +30,14 @@ it.each([
   await user.type(within(modal).getByRole('textbox', { name: 'Nom de l’espace' }), 'Studio')
   await user.click(within(modal).getByRole('button', { name: 'Continuer' }))
   await user.selectOptions(within(modal).getByRole('combobox'), selection)
+  const persona = getTemplatePersona(templateId)
+  const card = modal.querySelector(`[data-persona-card="${templateId}"]`)!
+  expect(card).toHaveAttribute('aria-pressed', 'true')
+  expect(card).toHaveTextContent(persona.summary.fr)
+  if (['hackathon', 'higher-education', 'nonprofit-foundation'].includes(templateId)) {
+    expect(modal).toHaveTextContent(persona.starterDocsSummary.fr)
+    expect(modal).toHaveTextContent(persona.starterCollectionsSummary.fr)
+  }
   const rows = within(modal)
     .getAllByRole('listitem')
     .map((row) => row.textContent)

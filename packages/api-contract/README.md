@@ -2,12 +2,23 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.66.0` and `agent-api.openapi.yaml` at `0.13.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.67.0` and `agent-api.openapi.yaml` at `0.13.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
 
 Licensed under `Apache-2.0`.
+
+## Vertical workspace templates 0.67.0
+
+Status: Implemented in source. `WorkspaceTemplateId` adds `hackathon`, `higher-education`,
+and `nonprofit-foundation`. Each vertical has text and audio channels, collaborative
+starter Pages, and a typed collection with table and board views. All three use the
+existing v2 customization, warm-pool claim and resumable application pipeline, with
+`dark` as their default theme. The onboarding selector includes French and English copy.
+
+This expands a closed enum and requires `contract:breaking`. Generated clients and
+contract pins must be refreshed together with the byte-identical server and web copies.
 
 ## Agent increment 0.13.0
 

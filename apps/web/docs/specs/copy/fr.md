@@ -2138,6 +2138,27 @@ Source: `src/features/espace/EspaceLiveView.tsx`, the call dock and the audio ro
 | `console.onboarding.tour.proximity-badge` | Présence |
 
 
+## Vertical template message maps
+
+Source: `src/features/onboarding/onboardingMessages.ts` and
+`src/features/onboarding/TemplatePersonaCatalog.ts`. These message maps supply
+the template cards and their starter-content previews.
+
+| Key | Text |
+|---|---|
+| `onboardingMessages.hackathonTemplate` | Hackathon & Sprint d’innovation |
+| `TEMPLATE_PERSONA_CATALOG.hackathon.summary` | Formez les équipes, mobilisez les mentors et passez du défi à la démo. |
+| `TEMPLATE_PERSONA_CATALOG.hackathon.starterDocsSummary` | Règlement & Programme du hackathon · Guide de soumission |
+| `TEMPLATE_PERSONA_CATALOG.hackathon.starterCollectionsSummary` | Projets soumis · Équipe, démo et préparation du jury (Table & Kanban) |
+| `onboardingMessages.higherEducationTemplate` | Enseignement supérieur & Laboratoire de recherche |
+| `TEMPLATE_PERSONA_CATALOG.higher-education.summary` | Réunissez cours, séminaires, équipes de recherche et permanences pédagogiques. |
+| `TEMPLATE_PERSONA_CATALOG.higher-education.starterDocsSummary` | Guide du département · Notes de séminaire |
+| `TEMPLATE_PERSONA_CATALOG.higher-education.starterCollectionsSummary` | Suivi des cours & Laboratoires · Responsable, séance et format (Table & Kanban) |
+| `onboardingMessages.nonprofitFoundationTemplate` | Organisation à but non lucratif & Fondation |
+| `TEMPLATE_PERSONA_CATALOG.nonprofit-foundation.summary` | Coordonnez gouvernance, programmes terrain, bénévoles et partenariats à impact. |
+| `TEMPLATE_PERSONA_CATALOG.nonprofit-foundation.starterDocsSummary` | Charte & Gouvernance de la fondation · Guide de l’impact |
+| `TEMPLATE_PERSONA_CATALOG.nonprofit-foundation.starterCollectionsSummary` | Suivi des subventions & Programmes · Responsable, budget et bilan (Table & Kanban) |
+
 ## Matrix channel invitations
 
 | Key | Text |

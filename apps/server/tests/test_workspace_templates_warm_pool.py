@@ -55,7 +55,7 @@ def _errors(payload: dict) -> list[tuple[str, str]]:
     return exc_info.value.errors
 
 
-def test_catalogue_exposes_all_five_official_templates() -> None:
+def test_catalogue_exposes_all_official_templates() -> None:
     expected_ids = {
         "audiovisual-production",
         "tech-studio",
@@ -64,6 +64,9 @@ def test_catalogue_exposes_all_five_official_templates() -> None:
         "open-source-community",
         "public-sector",
         "blank",
+        "hackathon",
+        "higher-education",
+        "nonprofit-foundation",
         "proximity",
     }
     assert set(TEMPLATES.keys()) == expected_ids
@@ -75,6 +78,9 @@ def test_catalogue_exposes_all_five_official_templates() -> None:
         "open-source-community",
         "public-sector",
         "blank",
+        "hackathon",
+        "higher-education",
+        "nonprofit-foundation",
     )
     assert [TEMPLATES[pid].persona for pid in PERSONA_TEMPLATE_IDS] == [
         "startup-product",
@@ -83,6 +89,9 @@ def test_catalogue_exposes_all_five_official_templates() -> None:
         "open-source-community",
         "public-sector",
         "blank",
+        "hackathon",
+        "higher-education",
+        "nonprofit-foundation",
     ]
 
 
@@ -156,6 +165,131 @@ def test_every_template_satisfies_database_template_key_and_channel_constraints(
                     [dict(p) for p in col_by_key[doc.collection_key].properties],
                     dict(doc.collection_values),
                 )
+
+
+@pytest.mark.parametrize(
+    ("template_id", "text_channels", "audio_channel", "page_titles", "collection_title", "types"),
+    [
+        (
+            "hackathon",
+            [
+                "announcements",
+                "general",
+                "team-formation",
+                "mentor-helpdesk",
+                "project-submissions",
+            ],
+            "stage-demos",
+            ["Hackathon Rules & Schedule", "Submission Guide"],
+            "Project Submissions",
+            {"status": "select", "team": "text", "demo_url": "url", "ready": "checkbox"},
+        ),
+        (
+            "higher-education",
+            ["campus-announcements", "courses-seminars", "research-groups", "student-qna"],
+            "office-hours",
+            ["Department Handbook", "Seminar Notes"],
+            "Course & Lab Tracker",
+            {"status": "select", "lead": "text", "next_session": "date", "format": "select"},
+        ),
+        (
+            "nonprofit-foundation",
+            [
+                "announcements",
+                "governance-board",
+                "field-programs",
+                "volunteers",
+                "grants-partnerships",
+            ],
+            "townhall",
+            ["Foundation Charter & Governance", "Impact Playbook"],
+            "Grant & Program Tracker",
+            {"status": "select", "owner": "text", "budget": "number", "due_date": "date"},
+        ),
+    ],
+)
+def test_vertical_templates_include_ready_to_use_pages_trackers_and_warm_pool_plans(
+    template_id, text_channels, audio_channel, page_titles, collection_title, types
+) -> None:
+    tpl = resolve_template(template_id)
+    assert templates.canonical_template_id(template_id) == template_id
+    assert tpl.id == tpl.persona == template_id
+    assert tpl.version == 2
+    assert tpl.default_theme_id == "dark"
+    assert tpl.label_en and tpl.label_fr and tpl.recommended_roles
+    assert [ch.name for ch in tpl.channels if ch.kind == Channel.Kind.TEXT] == text_channels
+    assert [ch.name for ch in tpl.channels if ch.kind == Channel.Kind.AUDIO] == [audio_channel]
+    assert [doc.title for doc in tpl.documents[:2]] == page_titles
+    assert all(len(doc.markdown.split()) >= 30 for doc in tpl.documents)
+    [collection] = tpl.collections
+    assert collection.title == collection_title
+    assert {prop["id"]: prop["type"] for prop in collection.properties} == types
+    assert [view["type"] for view in collection.views] == ["table", "board"]
+    [sample] = [doc for doc in tpl.documents if doc.collection_key == collection.key]
+    assert sample.title.startswith("Example ")
+    collection_schema.values(list(collection.properties), dict(sample.collection_values))
+
+    payload = {
+        "organizationName": "Vertical Template Preview",
+        "slug": "vertical-preview",
+        "hostingMode": "cloud",
+        "templateId": template_id,
+    }
+    req = _parse(payload)
+    assert req.template_id == template_id
+    assert req.theme_id == "dark"
+    assert req.enabled_connectors == tpl.default_connectors
+    legacy_plan = build_instant_claim_plan(req)
+    assert legacy_plan["warm_pool_eligible"] is True
+    assert "collections" not in legacy_plan
+    assert "documents" not in legacy_plan
+    assert (
+        build_instant_claim_plan(_parse({**payload, "operationKey": "vertical:claim"}))
+        == legacy_plan
+    )
+    assert templates.canonical_plan(legacy_plan) == legacy_plan
+
+    customized = {**payload, "customization": {}}
+    plan = build_instant_claim_plan(_parse(customized))
+    assert plan == build_instant_claim_plan(_parse(customized))
+    assert plan["template_id"] == template_id
+    assert plan["template_version"] == 2
+    assert [col["key"] for col in plan["collections"]] == [collection.key]
+    assert [doc["key"] for doc in plan["documents"]] == [doc.key for doc in tpl.documents]
+    assert [ch["name"] for ch in plan["channels"]] == [ch.name for ch in tpl.channels]
+    for group in ("categories", "channels", "collections", "documents"):
+        for item in plan[group]:
+            assert re.fullmatch(TEMPLATE_KEY, item["db_template_key"])
+
+    stripped = build_instant_claim_plan(
+        _parse(
+            {
+                **payload,
+                "customization": {
+                    "includeAudioChannels": False,
+                    "includeCollections": False,
+                    "includeStarterDocs": False,
+                },
+            }
+        )
+    )
+    assert [ch["name"] for ch in stripped["channels"]] == text_channels
+    assert stripped["collections"] == stripped["documents"] == []
+    docs_without_collection = build_instant_claim_plan(
+        _parse({**payload, "customization": {"includeCollections": False}})
+    )
+    assert len(docs_without_collection["documents"]) == len(tpl.documents)
+    assert all(doc["collection_key"] is None for doc in docs_without_collection["documents"])
+
+    response = build_instant_claim_response(
+        req,
+        workspace_id="vertical-workspace",
+        workspace_url="https://vertical-preview.example.org",
+        invitation_url="https://vertical-preview.example.org/invite?signed=example",
+    )
+    assert [(ch["name"], ch["kind"]) for ch in response["channels"]] == [
+        (ch.name, ch.kind) for ch in tpl.channels
+    ]
 
 
 def test_resolve_template_refuses_unknown_identifier() -> None:

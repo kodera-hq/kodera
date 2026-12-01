@@ -15,6 +15,7 @@ import {
   TEMPLATE_CHANNELS,
   type InstantClaimPayload,
 } from './instantClaimClient'
+import { onboardingCopy } from './onboardingMessages'
 import { OnboardingActivationChecklist } from './OnboardingActivationChecklist'
 import {
   ACTIVATION_STORAGE_PREFIX,
@@ -41,10 +42,10 @@ beforeEach(() => {
   post.mockReset()
 })
 
-describe('TemplatePersonaCatalog 6-persona contract', () => {
-  it('provides 1:1 blueprint keys, explicit text/audio kinds, < 45 s setup badge, roles, Docs/Collections, and valid connectors for all 6 personas', () => {
+describe('TemplatePersonaCatalog 9-persona contract', () => {
+  it('provides 1:1 blueprint keys, explicit text/audio kinds, < 45 s setup badge, roles, Docs/Collections, and valid connectors for all 9 personas', () => {
     const personas = listCustomizablePersonas()
-    expect(personas).toHaveLength(6)
+    expect(personas).toHaveLength(9)
     expect(personas.map((p) => p.templateId)).toEqual([...CUSTOMIZABLE_PERSONA_IDS])
 
     for (const persona of personas) {
@@ -81,6 +82,34 @@ describe('TemplatePersonaCatalog 6-persona contract', () => {
       'audio:pairing',
     ])
   })
+
+  it.each([
+    ['hackathon', 'hackathonTemplate', 'spark', 'Hackathon Rules & Schedule'],
+    ['higher-education', 'higherEducationTemplate', 'docs', 'Department Handbook'],
+    [
+      'nonprofit-foundation',
+      'nonprofitFoundationTemplate',
+      'roles',
+      'Foundation Charter & Governance',
+    ],
+  ] as const)(
+    'provides launch-ready localized metadata for %s',
+    (templateId, titleKey, icon, page) => {
+      const persona = getTemplatePersona(templateId)
+      expect(persona.previewOnly).not.toBe(true)
+      expect(persona.terminalDeploymentAvailable).toBe(false)
+      expect(persona.icon).toBe(icon)
+      expect(persona.starterDocsSummary.en).toContain(page)
+      for (const locale of ['fr', 'en'] as const) {
+        expect(onboardingCopy(locale)[titleKey].length).toBeGreaterThan(10)
+        expect(persona.summary[locale].length).toBeGreaterThan(30)
+        expect(persona.starterCollectionsSummary[locale]).toContain('Table')
+      }
+      expect(persona.starterAudioChannels).toHaveLength(1)
+      expect(persona.categoryKeys).toContain(persona.defaultCategoryKey)
+      expect(persona.categoryKeys).toContain(persona.defaultAudioCategoryKey)
+    }
+  )
 
   it('validates and normalizes custom channel names 1:1 with Core rules at both UI and instantClaimClient boundaries', async () => {
     expect(slugifyChannelKey('ø')).toBeNull()
@@ -243,8 +272,8 @@ describe('TemplatePersonaCatalog 6-persona contract', () => {
   })
 })
 
-describe('FirstRunOnboardingModal 6-persona customizer', () => {
-  it('syncs interactive persona cards with the combobox across all 6 personas in preview mode', async () => {
+describe('FirstRunOnboardingModal 9-persona customizer', () => {
+  it('syncs interactive persona cards with the combobox across all 9 personas in preview mode', async () => {
     const user = userEvent.setup()
     render(
       <FirstRunOnboardingModal
@@ -270,12 +299,16 @@ describe('FirstRunOnboardingModal 6-persona customizer', () => {
       ['open-source-community', 'open-source'],
       ['public-sector', 'secteur-public'],
       ['blank', 'blank'],
+      ['hackathon', 'hackathon'],
+      ['higher-education', 'higher-education'],
+      ['nonprofit-foundation', 'nonprofit-foundation'],
     ] as const) {
       const card = personaGroup.querySelector<HTMLButtonElement>(
         `[data-persona-card="${templateId}"]`
       )!
       expect(card).not.toBeNull()
       expect(card).toHaveTextContent('< 45 s')
+      expect(card.querySelector('[data-kodera-icon]')).not.toBeNull()
       await user.click(card)
       expect(card).toHaveAttribute('aria-pressed', 'true')
       expect(combobox).toHaveValue(selection)
@@ -294,8 +327,57 @@ describe('FirstRunOnboardingModal 6-persona customizer', () => {
       within(modal)
         .getAllByRole('listitem')
         .map((li) => li.textContent)
-    ).toContain('🔊 foyer')
+    ).toContain('foyer')
   })
+
+  it.each(['hackathon', 'higher-education', 'nonprofit-foundation'] as const)(
+    'starts durable Page and Collection provisioning when claiming %s from the selector',
+    async (templateId) => {
+      const user = userEvent.setup()
+      const persona = getTemplatePersona(templateId)
+      post.mockResolvedValue({
+        response: { status: 201 },
+        data: {
+          workspaceId: 'ws-vertical',
+          workspaceUrl: 'https://vertical-group.kodera.io',
+          invitationUrl: 'https://vertical-group.kodera.io/invite?signed=example',
+          channels: persona.starterChannels.map((channel) => ({
+            id: `vertical-${channel.templateKey}`,
+            name: channel.name,
+            kind: channel.kind,
+          })),
+          enabledConnectors: [...persona.defaultConnectors],
+        },
+      })
+      render(
+        <FirstRunOnboardingModal
+          open
+          claimMode="cloud"
+          isDarkTheme={false}
+          onSelectTheme={() => {}}
+          onComplete={() => {}}
+          onDismiss={() => {}}
+        />
+      )
+      const modal = screen.getByRole('dialog')
+      await user.type(
+        within(modal).getByRole('textbox', { name: 'Nom de l’espace' }),
+        'Vertical Group'
+      )
+      await user.click(within(modal).getByRole('button', { name: 'Continuer' }))
+      await user.selectOptions(within(modal).getByRole('combobox'), templateId)
+      await user.click(within(modal).getByRole('button', { name: 'Continuer' }))
+      await user.click(within(modal).getByRole('button', { name: 'Ouvrir l’espace' }))
+      expect(await screen.findByText('Espace Cloud attribué')).toBeInTheDocument()
+      expect(post).toHaveBeenCalledTimes(1)
+      const init = post.mock.calls[0]?.[1] as {
+        body: { templateId: string; operationKey: string }
+        params: { header: { 'Idempotency-Key': string } }
+      }
+      expect(init.body.templateId).toBe(templateId)
+      expect(init.body.operationKey).toBe(`template:${init.params.header['Idempotency-Key']}`)
+    }
+  )
 
   it('customizes starter channels, protects the last true text channel even with audio enabled, rejects non-ASCII-alphanumeric names, and sends validated payload on finish', async () => {
     const user = userEvent.setup()
@@ -341,7 +423,7 @@ describe('FirstRunOnboardingModal 6-persona customizer', () => {
       within(modal)
         .getAllByRole('listitem')
         .map((li) => li.textContent)
-    ).toEqual(['#general', '#releases', '#incidents', '🔊 standup', '🔊 pairing'])
+    ).toEqual(['#general', '#releases', '#incidents', 'standup', 'pairing'])
 
     // Toggle off 'releases' and 'incidents'; 'general' is now the last text channel and must stay enabled even though 2 audio channels are active
     const channelChips = within(modal).getByRole('group', { name: 'Salons de départ' })
@@ -379,7 +461,7 @@ describe('FirstRunOnboardingModal 6-persona customizer', () => {
       within(modal)
         .getAllByRole('listitem')
         .map((li) => li.textContent)
-    ).toEqual(['#general', '#incidents', '🔊 standup', '🔊 pairing', '🔊 design-sync'])
+    ).toEqual(['#general', '#incidents', 'standup', 'pairing', 'design-sync'])
 
     // Customize connectors: disable linear-sync & sentry-alerts, enable calcom-booking-sync
     const connectorGroup = within(modal).getByRole('group', { name: 'Connecteurs du template' })
