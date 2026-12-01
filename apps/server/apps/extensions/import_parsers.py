@@ -263,15 +263,17 @@ def _convert_aside_callouts(value: str) -> str:
     return "".join(out)
 
 
-def clean_notion_markdown(value: Any, maximum: int = 60000) -> str:
-    """Preserve headings, fenced code blocks, and `> ` callouts while neutralizing active HTML/SVG/links."""
+def _reject_unsafe_text(value: Any, maximum: int) -> None:
     if (
         not isinstance(value, str)
         or len(value) > maximum
         or any(0xD800 <= ord(c) <= 0xDFFF for c in value)
     ):
         raise ExtensionRefusedError("import_text_bound")
-    prepared = _convert_aside_callouts(value)
+
+
+def _sanitize_markdown_lines(prepared: str, maximum: int) -> str:
+    """Preserve headings, fenced code blocks, and `> ` callouts while neutralizing active HTML/SVG/links."""
     lines = prepared.splitlines()
     out_lines: list[str] = []
     in_fence = False
@@ -327,6 +329,21 @@ def clean_notion_markdown(value: Any, maximum: int = 60000) -> str:
         out_lines.append("```")
 
     return "\n".join(out_lines).strip()
+
+
+def clean_notion_markdown(value: Any, maximum: int = 60000) -> str:
+    """Notion body sanitizer: rewrite `<aside>` callouts, then keep headings/fences/`> ` callouts
+    while neutralizing active HTML/SVG/links."""
+    _reject_unsafe_text(value, maximum)
+    return _sanitize_markdown_lines(_convert_aside_callouts(value), maximum)
+
+
+def clean_markdown(value: Any, maximum: int = 60000) -> str:
+    """Generic Markdown body sanitizer: keep native headings, lists, paragraphs, fenced code blocks,
+    and `> ` callouts while neutralizing active HTML, scripts, and links. No Notion-specific
+    `<aside>` rewriting, so disguised markup is inertly escaped rather than reinterpreted."""
+    _reject_unsafe_text(value, maximum)
+    return _sanitize_markdown_lines(value, maximum)
 
 
 def detect_magic_mime(raw: bytes) -> str | None:
@@ -944,6 +961,12 @@ def _notion_title(stem: str) -> str:
     return clean(candidate, 200)
 
 
+def _markdown_title(stem: str) -> str:
+    """Clean a generic Markdown page/folder name. Unlike Notion, the 32-hex export suffix is NOT
+    stripped; an empty cleaned stem falls back deterministically so a page is never title-less."""
+    return clean(stem, 200) or "Untitled"
+
+
 def notion(source: bytes | BinaryIO) -> Parsed:
     files = archive(source)
     _validate_archive_embedded_assets(files)
@@ -1063,13 +1086,90 @@ def notion(source: bytes | BinaryIO) -> Parsed:
     return Parsed(tuple(ordered), len(files) - len(paths))
 
 
+def markdown(source: bytes | BinaryIO) -> Parsed:
+    """Generic bounded Markdown ZIP -> native document hierarchy.
+
+    Only `.md` files become pages; every other admitted entry (binary media or inert non-Markdown
+    file) is counted in `omitted_assets`. No Notion CSV collections and no 32-hex title stripping.
+    Exact case-sensitive paths resolve page-backed directories so `Guide.md` and `guide/Install.md`
+    never collide, and `MAX_ITEMS` is enforced before sanitizing page bodies.
+    """
+    files = archive(source)
+    _validate_archive_embedded_assets(files)
+    paths = sorted(path for path in files if path.lower().endswith(".md"))
+    if not paths:
+        raise ExtensionRefusedError("import_markdown_no_pages")
+    if len(paths) > MAX_ITEMS:
+        raise ExtensionRefusedError("import_item_bound", 413)
+    markdown_pages = {path[:-3]: path for path in paths}
+
+    def directory_key(directory: str) -> str | None:
+        if directory == ".":
+            return None
+        match = markdown_pages.get(directory)
+        return "markdown:page:" + match if match is not None else "markdown:folder:" + directory
+
+    folder_directories: set[str] = set()
+    for path in paths:
+        for parent in PurePosixPath(path).parents:
+            directory = str(parent)
+            if directory == "." or directory in markdown_pages:
+                continue
+            folder_directories.add(directory)
+            if len(paths) + len(folder_directories) > MAX_ITEMS:
+                raise ExtensionRefusedError("import_item_bound", 413)
+
+    items: list[Item] = [
+        Item(
+            "markdown:folder:" + directory,
+            _markdown_title(PurePosixPath(directory).name),
+            "Imported Markdown folder",
+            directory_key(str(PurePosixPath(directory).parent)),
+        )
+        for directory in sorted(folder_directories)
+    ]
+    for path in sorted(paths, key=lambda value: (len(PurePosixPath(value).parts), value)):
+        location = PurePosixPath(path)
+        items.append(
+            Item(
+                "markdown:page:" + path,
+                _markdown_title(location.stem),
+                clean_markdown(text_file(files[path])),
+                directory_key(str(location.parent)),
+            )
+        )
+    ordered: list[Item] = []
+    pending = {item.external_key: item for item in items}
+    while pending:
+        done = {item.external_key for item in ordered}
+        ready = sorted(
+            (
+                item
+                for item in pending.values()
+                if item.parent_key is None or item.parent_key in done
+            ),
+            key=lambda item: item.external_key,
+        )
+        if not ready:
+            raise ExtensionRefusedError("import_markdown_parent_cycle")
+        for item in ready:
+            ordered.append(item)
+            del pending[item.external_key]
+    return Parsed(tuple(ordered), len(files) - len(paths))
+
+
 def parse(source: str, raw: bytes | BinaryIO) -> Parsed:
     try:
         if not isinstance(raw, bytes) and not hasattr(raw, "read"):
             raise ExtensionRefusedError("import_archive_bound", 413)
         if isinstance(raw, bytes) and (not raw or len(raw) > MAX_ARCHIVE):
             raise ExtensionRefusedError("import_archive_bound", 413)
-        parser = {"slack": slack, "discord": discord, "notion": notion}.get(source)
+        parser = {
+            "slack": slack,
+            "discord": discord,
+            "notion": notion,
+            "markdown": markdown,
+        }.get(source)
         if parser is None:
             raise ExtensionRefusedError("import_source_unknown")
         result = parser(raw)

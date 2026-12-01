@@ -1,6 +1,5 @@
 """Resume a bounded source archive import as its authenticated current owner/admin."""
 
-from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -14,29 +13,39 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser: CommandParser) -> None:
         parser.add_argument("--organisation", type=UUID, required=True)
-        parser.add_argument("--source", choices=("slack", "discord", "notion"), required=True)
-        parser.add_argument("--archive", type=Path, required=True)
+        parser.add_argument(
+            "--source", choices=("slack", "discord", "notion", "markdown"), required=True
+        )
+        parser.add_argument("--archive", type=str, required=True)
         parser.add_argument("--max-objects", type=int, default=25)
+        parser.add_argument(
+            "--dry-run",
+            action="store_true",
+            default=False,
+            help="Validate and preview the archive without persisting import records or dispatching external events.",
+        )
 
     def handle(self, *args: Any, **options: Any) -> None:
         require_operator_profile()
         import json
 
         from apps.docs.errors import RefusalError
+        from apps.extensions.import_archive_io import read_archive
+        from apps.extensions.import_parsers import MAX_ARCHIVE
         from apps.extensions.imports import execute
         from apps.extensions.management.caller import caller
         from apps.extensions.wire import ExtensionRefusedError
 
         verified = caller()
         try:
-            with options["archive"].open("rb") as stream:
-                raw = stream.read(20 * 1024 * 1024 + 1)
+            capture = read_archive(options["archive"], max_bytes=MAX_ARCHIVE)
             result = execute(
                 verified=verified,
                 organisation_id=options["organisation"],
                 source=options["source"],
-                raw=raw,
+                raw=capture.data,
                 limit=options["max_objects"],
+                dry_run=options["dry_run"],
             )
         except (OSError, ExtensionRefusedError, RefusalError):
             raise CommandError(

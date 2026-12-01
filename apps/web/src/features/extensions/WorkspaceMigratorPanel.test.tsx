@@ -313,4 +313,42 @@ describe('WorkspaceMigratorPanel & lazy ExtensionsCatalogPanel integration', () 
     await user.upload(fileInput, zipFile)
     expect(within(panel).queryByTestId('migrator-import-error')).not.toBeInTheDocument()
   })
+
+  it('supports generic Markdown .zip archives and suppresses stale channelMap on document sources', async () => {
+    const user = userEvent.setup()
+    const transport = makeTransport()
+    render(
+      <WorkspaceMigratorPanel
+        organisationId={ORG_ID}
+        channels={[{ id: PLAIN_CH_ID, label: 'general', isConfidential: false }]}
+        transport={transport}
+      />
+    )
+
+    const sourceSelect = screen.getByTestId('migrator-source-select')
+    const fileInput = screen.getByTestId('migrator-archive-file')
+    const zipFile = new File([minimalZipBytes()], 'docs-vault.zip', {
+      type: 'application/zip',
+    })
+    await user.upload(fileInput, zipFile)
+
+    // Configure a channel mapping while on Slack, then switch to Markdown.
+    await user.selectOptions(screen.getByTestId('migrator-map-channel'), PLAIN_CH_ID)
+    await user.selectOptions(sourceSelect, 'markdown')
+    expect(screen.queryByTestId('migrator-map-channel')).not.toBeInTheDocument()
+
+    await user.click(screen.getByRole('button', { name: /Simuler à blanc/i }))
+    expect(transport.previewImport).toHaveBeenCalledWith(ORG_ID, {
+      source: 'markdown',
+      inlineArchiveBase64: expect.any(String),
+    })
+
+    await user.click(screen.getByRole('button', { name: /Exécuter un lot borné/i }))
+    expect(transport.executeImport).toHaveBeenCalledWith(ORG_ID, {
+      source: 'markdown',
+      inlineArchiveBase64: expect.any(String),
+      dryRun: false,
+      limit: 25,
+    })
+  })
 })

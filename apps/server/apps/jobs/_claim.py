@@ -5,6 +5,7 @@ rolls back; the live advisory locks it took are session locks, which a rollback 
 that does not commit a claim releases them explicitly.
 """
 
+from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime
 from uuid import UUID
@@ -17,7 +18,7 @@ from apps.outbox.selectors import realm_change_open
 from core.db.ids import new_uuid7
 
 from . import locks, mutants, sql
-from .kinds import REALM_KINDS, Lock, lock_set
+from .kinds import KINDS, REALM_KINDS, Lock, lock_set
 from .transactions import queue_atomic
 from .types import Claim, ClaimRefused
 
@@ -79,12 +80,16 @@ def promote(function: str = "claim_job") -> None:
         cursor.execute(statement)
 
 
-def _scan() -> list[UUID]:
+def _scan(served_kinds: frozenset[str] | None = None) -> list[UUID]:
+    if served_kinds is not None and not served_kinds:
+        return []
     only = ""
     if mutants.on("scan_skips_subjobs"):
         only = sql.SCAN_TOP_LEVEL_ONLY
     elif mutants.on("scan_skips_dependency_failed"):
         only = sql.SCAN_PLACED_ONLY
+    if served_kinds is not None:
+        only += " AND kind = ANY(%(served_kinds)s::text[])"
     statement = sql.SCAN.format(
         only=only,
         sub_jobs=(
@@ -92,7 +97,9 @@ def _scan() -> list[UUID]:
         ),
     )
     with queue_atomic("claim_job"), connection.cursor() as cursor:
-        cursor.execute(statement)
+        cursor.execute(
+            statement, None if served_kinds is None else {"served_kinds": sorted(served_kinds)}
+        )
         return [job_id for (job_id,) in cursor.fetchall()]
 
 
@@ -181,8 +188,10 @@ def _check_session(wanted: tuple[Lock, ...]) -> None:
             raise _Refused("session_holds_lock")
 
 
-def _check_request_order(job: _Row, wanted: tuple[Lock, ...]) -> None:
-    """Check 2: no earlier, still claimable and unclaimed request needs a conflicting lock."""
+def _check_request_order(
+    job: _Row, wanted: tuple[Lock, ...], served_kinds: frozenset[str] | None = None
+) -> None:
+    """Check 2: no earlier unclaimed request in the served set needs a conflicting lock."""
     if mutants.on("no_request_order"):
         return
     compared = wanted
@@ -196,6 +205,7 @@ def _check_request_order(job: _Row, wanted: tuple[Lock, ...]) -> None:
                 "placed": job.lock_requested_at,
                 "organisation": job.organisation_id,
                 "tenant": job.tenant_id,
+                "served_kinds": None if served_kinds is None else sorted(served_kinds),
             },
         )
         earlier = cursor.fetchall()
@@ -316,10 +326,17 @@ def _commit(job: _Row, runner_id: str, reserved: tuple[Lock, ...]) -> Claim:
     return Claim(job_id=job.id, fence=fence, runner_id=runner_id)
 
 
-def _claim_locked(job_id: UUID, runner_id: str, taken: list[Lock]) -> Claim | ClaimRefused:
+def _claim_locked(
+    job_id: UUID,
+    runner_id: str,
+    taken: list[Lock],
+    served_kinds: frozenset[str] | None = None,
+) -> Claim | ClaimRefused:
     """Steps 1 to 5 of §4.2, inside the claim's transaction."""
     job = _read_row(job_id)
     if job is None or job.status not in CLAIMABLE:
+        raise _Refused("not_claimable")
+    if served_kinds is not None and job.kind not in served_kinds:
         raise _Refused("not_claimable")
     if not job.due and not mutants.on("claim_ignores_not_before"):
         raise _Refused("not_claimable")
@@ -346,7 +363,7 @@ def _claim_locked(job_id: UUID, runner_id: str, taken: list[Lock]) -> Claim | Cl
     wanted = lock_set(job.kind, job.organisation_id, job.tenant_id)
     _check_session(wanted)
     if mutants.on("interleave_reservation_and_live"):
-        _check_request_order(job, wanted)
+        _check_request_order(job, wanted, served_kinds)
         _take_checking_each(job, wanted, taken)
         _check_deliveries(job)
     else:
@@ -356,18 +373,20 @@ def _claim_locked(job_id: UUID, runner_id: str, taken: list[Lock]) -> Claim | Cl
         else:
             _check_reservations(job, wanted)
             _check_deliveries(job)
-        _check_request_order(job, wanted)
+        _check_request_order(job, wanted, served_kinds)
         _take(wanted, taken)
     _check_again(job, wanted, taken)
     return _commit(job, runner_id, wanted)
 
 
-def _claim_one(job_id: UUID, runner_id: str) -> Claim | ClaimRefused:
+def _claim_one(
+    job_id: UUID, runner_id: str, served_kinds: frozenset[str] | None = None
+) -> Claim | ClaimRefused:
     taken: list[Lock] = []
     committed = False
     try:
         with queue_atomic("claim_job"):
-            result = _claim_locked(job_id, runner_id, taken)
+            result = _claim_locked(job_id, runner_id, taken, served_kinds)
         committed = True
         return result
     except _Refused as refused:
@@ -377,15 +396,27 @@ def _claim_one(job_id: UUID, runner_id: str) -> Claim | ClaimRefused:
             locks.unlock(taken)
 
 
-def claim_job(*, runner_id: str, job_id: UUID | None = None) -> Claim | ClaimRefused | None:
+def claim_job(
+    *,
+    runner_id: str,
+    job_id: UUID | None = None,
+    served_kinds: Collection[str] | None = None,
+) -> Claim | ClaimRefused | None:
     """§4.2: commit the promotion, then claim the named job, or scan for the first claimable one."""
+    if isinstance(served_kinds, (str, bytes)):
+        raise TypeError("served_kinds must be a collection of job kinds, not str or bytes")
+    scope = None if served_kinds is None else frozenset(served_kinds)
+    if scope is not None:
+        for kind in scope:
+            if kind not in KINDS:
+                raise ValueError(f"{kind!r} is not a job kind")
     require_no_transaction("claim_job", allowed=mutants.on("claim_inside_transaction_allowed"))
     if not mutants.on("claim_skips_promotion"):
         promote()
     if job_id is not None:
-        return _claim_one(job_id, runner_id)
-    for candidate in _scan():
-        result = _claim_one(candidate, runner_id)
+        return _claim_one(job_id, runner_id, scope)
+    for candidate in _scan(scope):
+        result = _claim_one(candidate, runner_id, scope)
         if isinstance(result, Claim):
             return result
     return None

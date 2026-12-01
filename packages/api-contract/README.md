@@ -2,7 +2,7 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.65.1` and `agent-api.openapi.yaml` at `0.13.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.66.0` and `agent-api.openapi.yaml` at `0.13.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
@@ -120,3 +120,7 @@ Status: Implemented in `apps/server` and `apps/web` (`core-api.openapi.yaml` `0.
 ## Workspace invite privacy binding 0.65.0
 
 Status: Implemented. Invite previews include an optional `organisationId` response field, emitted by Core and retained in replay responses so workspace erasure can resolve their ownership without retaining invite codes.
+
+## Generic Markdown import source 0.66.0
+
+Status: Implemented. `WorkspaceImportSource` gains `markdown`, a bounded Markdown ZIP archive that previews and imports as native documents. Only `.md` files become pages (no Notion CSV collections and no 32-hex title stripping); every other admitted entry is counted as an omitted asset, and the same archive, active-content, and path-traversal bounds as the other sources apply. The channel-mapping Matrix replay path remains restricted to `slack` and `discord`.

@@ -244,3 +244,72 @@ def test_large_slack_member_report_is_bounded_without_truncating_attribution():
     assert len(matched.mappings) == matched.unmatched_count == 10_000
     assert report["member_mappings"][0]["external_id"] == "U00000"
     assert report["member_mappings"][-1]["external_id"] == "U00249"
+
+
+def test_generic_markdown_archive_preserves_hex_titles_ignores_csv_and_enforces_bounds():
+    raw = archive(
+        {
+            "Overview 0123456789abcdef0123456789abcdef.md": (
+                "# Overview\nSafe [guide](https://example.org/guide) and <script>evil()</script>"
+            ),
+            "Guides/Install.md": "## Steps\n- Step 1\n- Step 2",
+            "Guides/metrics.csv": "Name,Count\nAlpha,1\nBeta,2\n",
+            "Guides/diagram.png": b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR",
+        }
+    )
+    parsed = parse("markdown", raw)
+    keys = [item.external_key for item in parsed.items]
+    assert keys == [
+        "markdown:folder:Guides",
+        "markdown:page:Overview 0123456789abcdef0123456789abcdef.md",
+        "markdown:page:Guides/Install.md",
+    ]
+    by_key = {item.external_key: item for item in parsed.items}
+    # Unlike Notion, generic Markdown preserves 32-hex suffixes and never synthesizes CSV collections.
+    assert (
+        by_key["markdown:page:Overview 0123456789abcdef0123456789abcdef.md"].title
+        == "Overview 0123456789abcdef0123456789abcdef"
+    )
+    assert (
+        "<script>"
+        not in by_key["markdown:page:Overview 0123456789abcdef0123456789abcdef.md"].markdown
+    )
+    assert by_key["markdown:page:Guides/Install.md"].parent_key == "markdown:folder:Guides"
+    assert all(item.collection_key is None and not item.properties for item in parsed.items)
+    assert parsed.omitted_assets == 2
+
+    no_md = archive({"notes.txt": "plain text", "table.csv": "A,B\n1,2\n"})
+    with pytest.raises(ExtensionRefusedError, match="import_markdown_no_pages"):
+        parse("markdown", no_md)
+
+    disguised = archive(
+        {
+            "Safe.md": "# Safe",
+            "evil.png": b"<html><script>bad()</script></html>",
+        }
+    )
+    with pytest.raises(ExtensionRefusedError, match="import_asset_mime_mismatch"):
+        parse("markdown", disguised)
+
+    # Case-distinct `Guide.md` and `guide/Install.md` must keep `guide` as its own folder.
+    case_distinct = parse(
+        "markdown",
+        archive({"Guide.md": "# Root Guide", "guide/Install.md": "# Lowercase Folder Child"}),
+    )
+    by_case_key = {item.external_key: item for item in case_distinct.items}
+    assert "markdown:folder:guide" in by_case_key
+    assert by_case_key["markdown:page:guide/Install.md"].parent_key == "markdown:folder:guide"
+
+    # Exactly MAX_ITEMS (including synthetic folders) succeeds; MAX_ITEMS + 1 refuses 413 before body sanitization.
+    at_limit = archive(
+        {"Folder/Page000.md": "# Zero"} | {f"Page{i:03d}.md": f"# Page {i}" for i in range(1, 499)}
+    )
+    parsed_limit = parse("markdown", at_limit)
+    assert len(parsed_limit.items) == 500
+    over_limit = archive(
+        {"Folder/Page000.md": "".join(f"Line {k:05d}\n" for k in range(6_000))}
+        | {f"Page{i:03d}.md": f"# Page {i}" for i in range(1, 500)}
+    )
+    with pytest.raises(ExtensionRefusedError) as over_exc:
+        parse("markdown", over_limit)
+    assert (over_exc.value.status, str(over_exc.value)) == (413, "import_item_bound")

@@ -8,11 +8,11 @@ const MESSAGES = {
   fr: {
     toggleOpen: 'Migrateur & coexistence',
     toggleClose: 'Masquer le migrateur',
-    toggleBadge: 'Slack · Discord · Notion',
+    toggleBadge: 'Slack · Discord · Notion · Markdown',
     loadingPanel: 'Chargement du migrateur…',
     heading: 'Migration d’espace (simulation sans écriture) & pont de coexistence',
     subtitle:
-      'Prévisualisez une archive Slack, Discord ou Notion sans aucune mutation base/Matrix, rejouez l’historique de façon idempotente et reliez un salon non confidentiel pendant la transition.',
+      'Prévisualisez une archive Slack, Discord, Notion ou Markdown sans aucune mutation base/Matrix, rejouez l’historique de façon idempotente et reliez un salon non confidentiel pendant la transition.',
     noOrgHint:
       'Ouvrez ce panneau depuis un espace d’organisation actif (propriétaire ou administrateur) pour exécuter la simulation ou créer un pont.',
     tabImport: 'Simulation & import d’archive',
@@ -22,6 +22,7 @@ const MESSAGES = {
       slack: 'Archive Slack (.zip)',
       discord: 'Export Discord (.zip ou .json)',
       notion: 'Espace Notion (.zip)',
+      markdown: 'Archive Markdown (.zip)',
     },
     archiveModeLabel: 'Mode de chargement de l’archive',
     modeInline: 'Aperçu rapide (< 512 Kio)',
@@ -118,11 +119,11 @@ const MESSAGES = {
   en: {
     toggleOpen: 'Migrator & coexistence',
     toggleClose: 'Hide migrator',
-    toggleBadge: 'Slack · Discord · Notion',
+    toggleBadge: 'Slack · Discord · Notion · Markdown',
     loadingPanel: 'Loading workspace migrator…',
     heading: 'Workspace migrator (zero-mutation dry-run) & coexistence bridge',
     subtitle:
-      'Simulate a Slack, Discord, or Notion archive with zero database or Matrix writes, replay room and thread history idempotently, and bridge non-confidential channels during transition.',
+      'Simulate a Slack, Discord, Notion, or Markdown archive with zero database or Matrix writes, replay room and thread history idempotently, and bridge non-confidential channels during transition.',
     noOrgHint:
       'Open this panel inside an active organisation workspace (owner or admin) to run dry-run simulations or manage coexistence bridges.',
     tabImport: 'Archive dry-run & replay',
@@ -132,6 +133,7 @@ const MESSAGES = {
       slack: 'Slack archive (.zip)',
       discord: 'Discord export (.zip or .json)',
       notion: 'Notion workspace (.zip)',
+      markdown: 'Markdown archive (.zip)',
     },
     archiveModeLabel: 'Archive input mode',
     modeInline: 'Quick inline preview (< 512 KiB)',

@@ -173,7 +173,7 @@ def deterministic_matrix_txn_id(workspace_id: UUID, source: str, external_key: s
 
 def _validate_source_and_raw(source: str, raw: bytes) -> None:
     if (
-        source not in {"slack", "discord", "notion"}
+        source not in {"slack", "discord", "notion", "markdown"}
         or not isinstance(raw, bytes)
         or not 0 < len(raw) <= MAX_ARCHIVE
     ):
@@ -283,7 +283,7 @@ def preview(
         collection_rows_total = sum(1 for item in parsed.items if item.collection_key is not None)
         docs_pages_total = (
             sum(1 for item in parsed.items if item.collection_key is None)
-            if source == "notion"
+            if source in {"notion", "markdown"}
             else 0
         )
 
@@ -1096,6 +1096,8 @@ def execute(
 ) -> dict[str, Any]:
     if type(dry_run) is not bool:
         raise ExtensionRefusedError("import_dry_run_invalid")
+    if type(limit) is not int or not 1 <= limit <= 25:
+        raise ExtensionRefusedError("import_batch_limit")
     if dry_run:
         return preview(
             verified=verified,
@@ -1104,8 +1106,6 @@ def execute(
             raw=raw,
             channel_map=channel_map,
         )
-    if type(limit) is not int or not 1 <= limit <= 25:
-        raise ExtensionRefusedError("import_batch_limit")
     if channel_map is not None or matrix_transport is not None:
         if channel_map is None:
             raise ExtensionRefusedError("import_target_channel_missing")
