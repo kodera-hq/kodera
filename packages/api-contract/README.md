@@ -2,7 +2,7 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.65.0` and `agent-api.openapi.yaml` at `0.13.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.65.1` and `agent-api.openapi.yaml` at `0.13.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
@@ -107,7 +107,7 @@ current contract Git blob pin in [`apps/web/contracts/contract.lock.json`](../..
 
 ## Collaboration, Sovereignty, Extensions & Self-Serve increments 0.45.0–0.64.0
 
-Status: Implemented in `apps/server` and `apps/web` (`core-api.openapi.yaml` `0.65.0`); operator feature flags (`KODERA_E2EE_RELAY_ENABLED`, `KODERA_AI_GATEWAY_ENABLED`, `KODERA_CHANNEL_GOVERNANCE_ENABLED`, `KODERA_BILLING_ENABLED`) gate optional subsystems at runtime.
+Status: Implemented in `apps/server` and `apps/web` (`core-api.openapi.yaml` `0.65.1`); operator feature flags (`KODERA_E2EE_RELAY_ENABLED`, `KODERA_AI_GATEWAY_ENABLED`, `KODERA_CHANNEL_GOVERNANCE_ENABLED`, `KODERA_BILLING_ENABLED`) gate optional subsystems at runtime.
 
 - **`0.45.0–0.51.0` (Waves 6–9):** Outbound extension runtime v2, `Slack`/`Discord`/`Notion` workspace importers, `.well-known` discovery, `Kodera Passport` PKCE cross-workspace magic-link sessions, voluntary `#proximity` epoch-lease check-ins, and `/organisations/{organisation_id}/confidential/*` HPKE KeyPackage & opaque envelope relays.
 - **`0.52.0–0.58.0` (Wave 10 & Governance / Sovereignty):** Bilateral `PartnerChannelAgreement` bridges and `single_channel_guest` grants, operator-gated confidential room/session directory, consecutive MLS epoch provisioning and proof-bound cross-signing bundles, workspace identity/mode administration, sovereign `ai_gateway` (written translation and multi-party consent-gated live call captions), Community boosts, VIP passes and DAC7 reporting, CalDAV calendar sync and zero-PII `.ics` booking, and the `0–100` cybersecurity posture advisor.

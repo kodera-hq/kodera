@@ -7058,7 +7058,7 @@ export interface components {
          *     document bytes. Each issuance writes an audit event naming the subject that asked.
          * @example {
          *       "url": "https://s3.fr-par.scw.cloud/kodera-invoices/2026/INV-2026-0142.pdf?X-Amz-Signature=redacted",
-         *       "expires_at": "2026-12-01T10:05:00Z",
+         *       "expires_at": "2030-12-31T23:59:59Z",
          *       "content_type": "application/pdf",
          *       "filename": "INV-2026-0142.pdf",
          *       "sha256": "000000000000000000000000000000000000000000000000000000000000d10c",
@@ -9484,7 +9484,7 @@ export interface components {
          *           "amount_minor": 538560,
          *           "currency": "EUR"
          *         },
-         *         "expires_at": "2026-12-31T23:59:59Z",
+         *         "expires_at": "2030-12-31T23:59:59Z",
          *         "used_at": null,
          *         "created_at": "2026-12-01T09:42:05Z"
          *       },
@@ -9878,7 +9878,7 @@ export interface components {
          *         "amount_minor": 538560,
          *         "currency": "EUR"
          *       },
-         *       "expires_at": "2026-12-31T23:59:59Z",
+         *       "expires_at": "2030-12-31T23:59:59Z",
          *       "used_at": null,
          *       "created_at": "2026-12-01T09:42:05Z"
          *     }
