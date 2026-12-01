@@ -430,8 +430,8 @@ def later_operation(world: Any, boundary: str) -> tuple[Callable[[], Any], str, 
         _, state = prepare(world, "claim_job")
         job, fence = state["job"], 0
     _claim.promote()
-    calls = {
-        "scan": _claim._scan,
+    calls: dict[str, Callable[[], Any]] = {
+        "scan": lambda: _claim._scan(),
         "claim_one": lambda: _claim._claim_one(job, "later"),
         "sweep_one": lambda: _sweep._sweep_one(job, fence, True),
         "strand_one": lambda: _sweep._strand_one(job),
