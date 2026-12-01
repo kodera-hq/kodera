@@ -1096,6 +1096,8 @@ def execute(
 ) -> dict[str, Any]:
     if type(dry_run) is not bool:
         raise ExtensionRefusedError("import_dry_run_invalid")
+    if type(limit) is not int or not 1 <= limit <= 25:
+        raise ExtensionRefusedError("import_batch_limit")
     if dry_run:
         return preview(
             verified=verified,
@@ -1104,8 +1106,6 @@ def execute(
             raw=raw,
             channel_map=channel_map,
         )
-    if type(limit) is not int or not 1 <= limit <= 25:
-        raise ExtensionRefusedError("import_batch_limit")
     if channel_map is not None or matrix_transport is not None:
         if channel_map is None:
             raise ExtensionRefusedError("import_target_channel_missing")

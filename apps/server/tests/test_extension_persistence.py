@@ -582,7 +582,9 @@ def test_import_operator_command_admits_real_signed_owner_stdin_and_refuses_memb
     now = int(time.time())
     configure(settings, [trust_entry(http_signer, org.issuer, expires_at=now + 600)])
     raw = json.dumps({"channel": {"id": "1", "name": "studio"}, "messages": []}).encode()
-    archive_path = tmp_path / "synthetic-discord.json"
+    # Resolve the temp root: the hardened reader refuses symlinked ancestors, and platform
+    # temp roots (`/var` -> `/private/var`) are themselves symlinks.
+    archive_path = tmp_path.resolve() / "synthetic-discord.json"
     archive_path.write_bytes(raw)
 
     def credential(index):
