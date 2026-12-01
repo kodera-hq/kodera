@@ -77,3 +77,16 @@ describe("a message's reactions", () => {
     expect(screen.getByRole('img', { name: '🙏 1' })).toBeInTheDocument()
   })
 })
+
+describe("a message's actions button", () => {
+  it('draws a three-dot glyph, never typed dots, and keeps its accessible name', async () => {
+    await i18n.changeLanguage('fr')
+    row()
+    const trigger = document.querySelector<HTMLButtonElement>('button[data-message-actions]')!
+    expect(trigger).not.toBeNull()
+    expect(trigger.textContent).not.toContain('···')
+    expect(trigger.querySelector('svg[data-icon="more"][aria-hidden="true"]')).not.toBeNull()
+    expect(trigger.getAttribute('aria-label')).toMatch(/Bob/u)
+    expect(screen.getByRole('button', { name: trigger.getAttribute('aria-label')! })).toBe(trigger)
+  })
+})

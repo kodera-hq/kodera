@@ -2,6 +2,7 @@ import { holdTelemetryForConfidentialContext } from '../../analytics/telemetry/c
 import type { DriveDocumentRequest } from '../docs/DriveWorkspaceContext'
 import { SimpleMessagingSidebar } from './SimpleMessagingSidebar'
 import { KoderaIcon } from '../../ui/icons/KoderaIcons'
+import { unambiguousMentionLabel } from './mentions'
 import { uiModeCopy } from './uiModePreference'
 import {
   memo,
@@ -106,6 +107,8 @@ import { historicalMentionCandidates, inRoom, MessageComposer } from './MessageC
 import { MessageCueTracker } from './messageCues'
 import type { MessageRowActions } from './MessageRow'
 import { MessageTimeline, type MessageTimelineHandle } from './MessageTimeline'
+import type { ChannelStarterKind } from './ChannelStarters'
+import { dailyCraftCopy, pollStarter } from './dailyCraftMessages'
 import { mutedChannelsStorageKey, useMutedChannels } from './mutedChannels'
 import { channelAfter, channelMove } from './shortcuts'
 import { useEspaceJoinSync } from './useEspaceJoinSync'
@@ -407,7 +410,11 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
   const [sharedDocumentVisit, setSharedDocumentVisit] = useState(() =>
     new URLSearchParams(window.location.search).has('document')
   )
-  const uiMode = sharedDocumentVisit ? 'pro' : preferredUiMode
+  // Opening a page, a collection or another surface from Messages lays it out as in Pro for as
+  // long as it is open, without touching the mode the member chose: back in a conversation, the
+  // view is Messages again, and so is the next visit.
+  const [surfaceVisit, setSurfaceVisit] = useState(false)
+  const uiMode = sharedDocumentVisit || surfaceVisit ? 'pro' : preferredUiMode
   const [direct, setDirect] = useState<{ roomId: string; over: string | null | undefined } | null>(
     null
   )
@@ -425,6 +432,10 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
     setObservedCanvasMode(activeCanvasMode)
     setLocalCanvasMode(activeCanvasMode)
     setLocalCallsOpen(false)
+    if (activeCanvasMode === 'chat') {
+      if (surfaceVisit) setSurfaceVisit(false)
+      if (sharedDocumentVisit) setSharedDocumentVisit(false)
+    }
     if (activeCanvasMode !== 'chat') {
       setViewingCallStage(false)
       setFullStage(false)
@@ -504,6 +515,8 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
       setFullStage(false)
       setLocalCallsOpen(false)
       setLocalCanvasMode('chat')
+      setSurfaceVisit(false)
+      setSharedDocumentVisit(false)
       const targetBoundary = activeStore.getRoomBoundary?.(roomId) ?? 'unknown'
       onChangeCanvasMode?.('chat', permitsPlaintext(targetBoundary))
       setDirect({ roomId, over: selectedChannelId })
@@ -659,7 +672,27 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
       input !== null &&
       (input.selectionStart ?? 0) > 0 &&
       !/\s$/.test(input.value.slice(0, input.selectionStart ?? 0))
-    insertInComposer.current?.(`${needsSpace ? ' ' : ''}@${member.name} `)
+    const label = unambiguousMentionLabel(
+      { userId: member.userId, label: member.name },
+      mentionCandidates
+    )
+    insertInComposer.current?.(`${needsSpace ? ' ' : ''}@${label} `)
+  })
+  /** An empty channel's starters: the composer focused, or holding a poll to fill in. */
+  const startConversation = useStableHandler((kind: ChannelStarterKind) => {
+    let selection: { start: number; end: number } | null = null
+    if (kind === 'poll' && draft.read().text.trim() === '') {
+      const starter = pollStarter(dailyCraftCopy(i18n.resolvedLanguage))
+      draft.update({ text: starter.text })
+      selection = starter
+    }
+    // After the field has drawn the new text, so the selection lands on it.
+    requestAnimationFrame(() => {
+      const field = document.getElementById(composerInputId)
+      if (!(field instanceof HTMLTextAreaElement || field instanceof HTMLInputElement)) return
+      field.focus()
+      if (selection !== null) field.setSelectionRange(selection.start, selection.end)
+    })
   })
   function targetInShownRoom(eventId: string): RoomTarget | null {
     return activeRoomId === null ? null : { roomId: activeRoomId, eventId }
@@ -815,6 +848,8 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
       setFullStage(false)
       setLocalCallsOpen(false)
       setLocalCanvasMode('chat')
+      setSurfaceVisit(false)
+      setSharedDocumentVisit(false)
       const target = workspace.categories
         .flatMap((category) => category.channels)
         .concat(workspace.uncategorised_channels)
@@ -883,6 +918,8 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
       closeChannelChooser()
       setLocalCallsOpen(false)
       setLocalCanvasMode('chat')
+      setSurfaceVisit(false)
+      setSharedDocumentVisit(false)
       const boundary = room === undefined ? undefined : activeStore.getRoomBoundary?.(room.roomId)
       onChangeCanvasMode?.(
         'chat',
@@ -914,6 +951,8 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
     setViewingCallStage(true)
     setLocalCallsOpen(false)
     setLocalCanvasMode('chat')
+    setSurfaceVisit(false)
+    setSharedDocumentVisit(false)
     onChangeCanvasMode?.('chat')
   })
   const detachCall = useStableHandler(() => {
@@ -1047,6 +1086,7 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
   const handleSelectUiMode = useStableHandler(
     (next: WorkspaceUiMode, options?: { fromToggle?: boolean }) => {
       setSharedDocumentVisit(false)
+      setSurfaceVisit(false)
       pendingModeFocus.current = { mode: next, force: options?.fromToggle === true }
       setUiMode(next)
       if (next === 'messages') {
@@ -1059,6 +1099,7 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
   const handleToggleUiMode = useStableHandler(() => {
     const next = uiMode === 'messages' ? 'pro' : 'messages'
     setSharedDocumentVisit(false)
+    setSurfaceVisit(false)
     setUiMode(next)
     pendingModeFocus.current = { mode: next, force: false }
     if (next === 'messages') {
@@ -1097,7 +1138,11 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
   const changeCanvas = useStableHandler((mode: CanvasMode) => {
     if (mode === 'files' || mode === 'docs') setLocalNavigationRequestKey((key) => key + 1)
     pendingMessageJump.current = null
-    if (mode !== 'chat' && uiMode === 'messages') setUiMode('pro')
+    if (mode !== 'chat' && uiMode === 'messages') setSurfaceVisit(true)
+    if (mode === 'chat') {
+      setSurfaceVisit(false)
+      setSharedDocumentVisit(false)
+    }
     if (mode !== 'chat') {
       setDirect(null)
       setViewingCallStage(false)
@@ -1109,7 +1154,7 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
   })
   const openDocument = useStableHandler((doc: ChannelDoc) => {
     pendingMessageJump.current = null
-    if (uiMode === 'messages') setUiMode('pro')
+    if (uiMode === 'messages') setSurfaceVisit(true)
     setDirect(null)
     setViewingCallStage(false)
     setFullStage(false)
@@ -1141,7 +1186,7 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
   const openCollectionFromOmnibox = useStableHandler((id: string): HTMLElement | null => {
     pendingMessageJump.current = null
     if (onOpenCollection !== undefined) {
-      if (uiMode === 'messages') setUiMode('pro')
+      if (uiMode === 'messages') setSurfaceVisit(true)
       setDirect(null)
       setViewingCallStage(false)
       setFullStage(false)
@@ -1161,6 +1206,8 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
     setLocalCallsOpen(false)
     if (entry.kind === 'text') {
       setLocalCanvasMode('chat')
+      setSurfaceVisit(false)
+      setSharedDocumentVisit(false)
       onChangeCanvasMode?.('chat')
     }
     return openFromSearch(entry)
@@ -1173,6 +1220,11 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
   const switchCanvas = useStableHandler((mode: CanvasMode) => {
     if (mode === 'files' || mode === 'docs') setLocalNavigationRequestKey((key) => key + 1)
     pendingMessageJump.current = null
+    if (mode !== 'chat' && uiMode === 'messages') setSurfaceVisit(true)
+    if (mode === 'chat') {
+      setSurfaceVisit(false)
+      setSharedDocumentVisit(false)
+    }
     if (mode !== 'chat') {
       setDirect(null)
       setViewingCallStage(false)
@@ -2029,6 +2081,10 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
                   logRef={logRef}
                   onScroll={onLogScroll}
                   onLoadOlder={showOlder}
+                  onStartConversation={
+                    canWrite && !navigationUnsettled ? startConversation : undefined
+                  }
+                  attachmentStaged={attachmentStaged}
                 />
 
                 {!canWrite ? (

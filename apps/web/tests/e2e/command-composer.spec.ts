@@ -43,7 +43,7 @@ for (const theme of ['light', 'dark', 'black']) {
     await field.fill('/poll')
     await expect(page.getByRole('option', { name: /^\/poll/ })).toBeVisible()
     await field.press('Enter')
-    await expect(field).toHaveValue(/Question.*\n- Choix 1\n- Choix 2/)
+    await expect(field).toHaveValue('/poll "Question ?" "Choix 1" "Choix 2"')
     await page.locator('input[type="file"]').setInputFiles({
       name: 'notes.txt',
       mimeType: 'text/plain',

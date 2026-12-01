@@ -5,16 +5,58 @@
 
 import { mutate } from '../../../api/mutations'
 import { registerLocalSessionCleanup } from '../../../auth/localSession'
+import { forEachMarkdownInlineItem } from '../MarkdownText'
 import { safeHref, safeUnfurl, type SafeUnfurl } from './safeUnfurl'
 
-/** The first web address in a message's text, outside inline and fenced code; null when none. */
-export function firstLink(body: string): string | null {
-  const prose = body.replace(/```[\s\S]*?```/gu, ' ').replace(/`[^`\n]*`/gu, ' ')
-  for (const match of prose.matchAll(/https?:\/\/[^\s<>()"'`]+/giu)) {
-    const candidate = match[0].replace(/[.,;:!?…»]+$/u, '')
-    if (safeHref(candidate) !== null) return candidate
+function trimSentenceTail(candidate: string): string {
+  let end = candidate.length
+  const open = candidate.split('(').length - 1
+  let close = candidate.split(')').length - 1
+  for (;;) {
+    const last = candidate[end - 1]
+    if (last !== undefined && /[.,;:!?'»"”’\]}…]/u.test(last)) {
+      end -= 1
+      continue
+    }
+    if (last === ')' && open < close) {
+      end -= 1
+      close -= 1
+      continue
+    }
+    return candidate.slice(0, end)
   }
-  return null
+}
+
+/** The first web address in a message's text, outside inline and fenced code; null when none. */
+export function firstLink(
+  body: string,
+  skipUrl?: ((url: string) => boolean) | undefined
+): string | null {
+  let found: string | null = null
+  const consider = (raw: string) => {
+    const candidate = trimSentenceTail(raw)
+    if (candidate.startsWith('/')) return
+    if (safeHref(candidate) !== null && skipUrl?.(candidate) !== true) {
+      found = candidate
+    }
+  }
+  forEachMarkdownInlineItem(body, (item) => {
+    if (found !== null) return
+    if (item.kind === 'link') {
+      consider(item.href)
+      return
+    }
+    if (item.insideLink) return
+    for (const token of item.text.matchAll(/\S+/gu)) {
+      const unquoted = token[0].replace(/^[([{'«„“‘"<]+/u, '')
+      if (unquoted.startsWith('/')) continue
+      const sub = /\bhttps?:\/\/[^\s<>"]+/iu.exec(unquoted)
+      if (sub === null || unquoted.slice(0, sub.index).includes('/')) continue
+      consider(sub[0])
+      if (found !== null) return
+    }
+  })
+  return found
 }
 
 type Entry = { state: 'loading' } | { state: 'done'; card: SafeUnfurl | null }

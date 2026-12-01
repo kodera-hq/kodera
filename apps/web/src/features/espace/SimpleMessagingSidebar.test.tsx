@@ -12,7 +12,12 @@ import { EspaceLiveView, type AudioCallLike, type EspaceStoreLike } from './Espa
 import type { EspaceSnapshot } from './matrix/store'
 import type { MessageView } from './matrix/timeline'
 import { compareSimpleFeedItems, type SimpleFeedItem } from './SimpleMessagingSidebar'
-import { favoriteChannelsStorageKey, setUiMode } from './uiModePreference'
+import {
+  favoriteChannelsStorageKey,
+  getUiModeSnapshot,
+  setUiMode,
+  UI_MODE_STORAGE_KEY,
+} from './uiModePreference'
 
 const GENERAL = 'ch-general-uuid'
 const OPS = 'ch-ops-uuid'
@@ -693,5 +698,119 @@ describe('SimpleMessagingSidebar & Workspace UI Mode', () => {
     const menu = await screen.findByRole('menu')
     expect(within(menu).queryByRole('menuitem', { name: /Inviter/i })).toBeNull()
     view.unmount()
+  })
+
+  it('opens a document from Messages without changing the chosen mode, and is back in Messages in a conversation', async () => {
+    const user = userEvent.setup()
+    setUiMode('messages')
+    const store = createFixtureStore()
+    const onOpenDoc = vi.fn()
+    const docs: readonly ChannelDoc[] = [
+      {
+        id: 'doc-slo',
+        channelId: OPS,
+        title: 'Runbook Basculement',
+        content: 'Procédure failover PostgreSQL multi-région avec objectif RTO court.',
+        role: 'editor',
+      },
+    ]
+    render(
+      <PaletteProvider>
+        <ShellShortcuts org="acme" />
+        <EspaceLiveView
+          org="acme"
+          organisationName="Acme SA"
+          workspace={WORKSPACE}
+          channelId={GENERAL}
+          store={store}
+          documents={docs}
+          onOpenDocument={onOpenDoc}
+        />
+      </PaletteProvider>
+    )
+    expect(screen.getByTestId('simple-messaging-sidebar')).toBeInTheDocument()
+
+    await user.keyboard('{Control>}k{/Control}')
+    await user.type(await screen.findByRole('combobox'), 'failover PostgreSQL')
+    expect((await screen.findAllByText('Collections'))[0]).toBeVisible()
+    await user.keyboard('{Enter}')
+    await waitFor(() => expect(onOpenDoc).toHaveBeenCalledWith(docs[0]))
+
+    // The member's choice is untouched: still stored, and read back, as Messages.
+    expect(window.localStorage.getItem(UI_MODE_STORAGE_KEY)).toBe('messages')
+    expect(getUiModeSnapshot()).toBe('messages')
+    // The page is laid out as in Pro while it is open.
+    await waitFor(() => expect(screen.queryByTestId('simple-messaging-sidebar')).toBeNull())
+
+    // Back in a conversation, the view is Messages again.
+    await user.click(screen.getByRole('link', { name: 'archives-silencieuses' }))
+    expect(await screen.findByTestId('simple-messaging-sidebar')).toBeInTheDocument()
+    expect(getUiModeSnapshot()).toBe('messages')
+    expect(window.localStorage.getItem(UI_MODE_STORAGE_KEY)).toBe('messages')
+  })
+
+  it('still switches modes on an explicit choice', async () => {
+    const user = userEvent.setup()
+    setUiMode('messages')
+    render(
+      <EspaceLiveView
+        org="acme"
+        organisationName="Acme SA"
+        workspace={WORKSPACE}
+        channelId={GENERAL}
+        store={createFixtureStore()}
+      />
+    )
+    await user.click(
+      within(screen.getByTestId('simple-messaging-sidebar')).getByTestId('workspace-ui-mode-pro')
+    )
+    expect(getUiModeSnapshot()).toBe('pro')
+    expect(screen.queryByTestId('simple-messaging-sidebar')).toBeNull()
+    await user.click(screen.getByTestId('workspace-ui-mode-messages'))
+    expect(getUiModeSnapshot()).toBe('messages')
+    expect(await screen.findByTestId('simple-messaging-sidebar')).toBeInTheDocument()
+  })
+
+  it('offers an empty channel its first steps beside the welcome, and none to a channel with messages', async () => {
+    const user = userEvent.setup()
+    const store = createFixtureStore()
+    const view = render(
+      <EspaceLiveView
+        org="acme"
+        organisationName="Acme SA"
+        workspace={WORKSPACE}
+        channelId={PINNED_EMPTY}
+        store={store}
+      />
+    )
+    const starters = screen.getByRole('group', { name: 'Lancer la conversation' })
+    const composer = screen.getByRole('textbox', {
+      name: /annonces-direction/,
+    }) as HTMLTextAreaElement
+
+    await user.click(within(starters).getByRole('button', { name: 'Écrire un premier message' }))
+    await waitFor(() => expect(composer).toHaveFocus())
+    expect(composer).toHaveValue('')
+
+    await user.click(within(starters).getByRole('button', { name: 'Lancer un /poll' }))
+    expect(composer).toHaveValue('/poll "Question ?" "Choix A" "Choix B"')
+    await waitFor(() => expect(composer).toHaveFocus())
+    await waitFor(() =>
+      expect([composer.selectionStart, composer.selectionEnd]).toEqual([7, 7 + 'Question ?'.length])
+    )
+    // Only the composer is prepared: nothing was sent.
+    expect(store.send).not.toHaveBeenCalled()
+    view.unmount()
+
+    render(
+      <EspaceLiveView
+        org="acme"
+        organisationName="Acme SA"
+        workspace={WORKSPACE}
+        channelId={GENERAL}
+        store={createFixtureStore()}
+      />
+    )
+    expect(screen.queryByTestId('channel-starters')).toBeNull()
   })
 })

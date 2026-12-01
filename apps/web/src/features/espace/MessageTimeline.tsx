@@ -37,6 +37,7 @@ import {
   type EspaceStoreLike,
   type TimelineInsert,
 } from './liveViewModel'
+import { ChannelStarters, type ChannelStarterKind } from './ChannelStarters'
 import type { History } from './matrix/store'
 import type { MessageView } from './matrix/timeline'
 import { MemberAvatar } from './MemberAvatar'
@@ -174,6 +175,10 @@ export interface MessageTimelineProps {
   onLoadOlder: () => void
   /** Filled with what the view can ask of the log (`MessageTimelineHandle`). */
   handleRef?: Ref<MessageTimelineHandle> | undefined
+  /** An empty log's first steps, which prepare the composer; none where the member cannot write. */
+  onStartConversation?: ((kind: ChannelStarterKind) => void) | undefined
+  /** Whether an attachment is staged in the composer, which prevents sending a `/poll`. */
+  attachmentStaged?: boolean | undefined
 }
 
 function MessageTimelineView({
@@ -200,6 +205,8 @@ function MessageTimelineView({
   onScroll,
   onLoadOlder,
   handleRef,
+  onStartConversation,
+  attachmentStaged = false,
 }: MessageTimelineProps) {
   const { t, i18n } = useTranslation()
   const locale = i18n.resolvedLanguage === 'en' ? 'en' : 'fr'
@@ -409,6 +416,15 @@ function MessageTimelineView({
                 ? t('console.workspace.directs.live-empty', { name: channelName })
                 : t('console.workspace.channel.live-empty', { channel: channelName })}
             </p>
+          ) : null}
+          {timeline.length === 0 &&
+          !archived &&
+          canWrite !== false &&
+          onStartConversation !== undefined ? (
+            <ChannelStarters
+              onStart={onStartConversation}
+              allowPolls={plaintextPermitted && !attachmentStaged}
+            />
           ) : null}
         </div>
       ) : null}
