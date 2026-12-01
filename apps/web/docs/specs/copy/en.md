@@ -2124,6 +2124,27 @@ Source: `src/features/espace/EspaceLiveView.tsx`, the call dock and the audio ro
 | `console.onboarding.tour.proximity-badge` | Presence |
 
 
+## Vertical template message maps
+
+Source: `src/features/onboarding/onboardingMessages.ts` and
+`src/features/onboarding/TemplatePersonaCatalog.ts`. These message maps supply
+the template cards and their starter-content previews.
+
+| Key | Text |
+|---|---|
+| `onboardingMessages.hackathonTemplate` | Hackathon & Innovation Sprint |
+| `TEMPLATE_PERSONA_CATALOG.hackathon.summary` | Build teams, connect with mentors and take your challenge through to demo day. |
+| `TEMPLATE_PERSONA_CATALOG.hackathon.starterDocsSummary` | Hackathon Rules & Schedule · Submission Guide |
+| `TEMPLATE_PERSONA_CATALOG.hackathon.starterCollectionsSummary` | Project Submissions · Team, demo and judging readiness (Table & Board) |
+| `onboardingMessages.higherEducationTemplate` | Higher Education & Research Lab |
+| `TEMPLATE_PERSONA_CATALOG.higher-education.summary` | Bring courses, seminars, research groups and faculty office hours together. |
+| `TEMPLATE_PERSONA_CATALOG.higher-education.starterDocsSummary` | Department Handbook · Seminar Notes |
+| `TEMPLATE_PERSONA_CATALOG.higher-education.starterCollectionsSummary` | Course & Lab Tracker · Lead, next session and format (Table & Board) |
+| `onboardingMessages.nonprofitFoundationTemplate` | Non-Profit & Foundation |
+| `TEMPLATE_PERSONA_CATALOG.nonprofit-foundation.summary` | Coordinate board governance, field programs, volunteers and impact partnerships. |
+| `TEMPLATE_PERSONA_CATALOG.nonprofit-foundation.starterDocsSummary` | Foundation Charter & Governance · Impact Playbook |
+| `TEMPLATE_PERSONA_CATALOG.nonprofit-foundation.starterCollectionsSummary` | Grant & Program Tracker · Owner, budget and reporting date (Table & Board) |
+
 ## Matrix channel invitations
 
 | Key | Text |

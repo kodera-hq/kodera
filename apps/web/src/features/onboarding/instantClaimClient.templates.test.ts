@@ -106,7 +106,7 @@ describe('the proximity template and its alias', () => {
     expect(post).not.toHaveBeenCalled()
   })
 
-  it('accepts all six WorkspaceTemplate v2 customizable personas in cloud claims', async () => {
+  it('accepts all nine WorkspaceTemplate v2 customizable personas in cloud claims', async () => {
     const personas: readonly TemplateId[] = [
       'tech-studio',
       'b2b-advisory',
@@ -114,6 +114,9 @@ describe('the proximity template and its alias', () => {
       'open-source-community',
       'public-sector',
       'blank',
+      'hackathon',
+      'higher-education',
+      'nonprofit-foundation',
     ]
     for (const persona of personas) {
       expect(await sentFor(persona)).toEqual({ sent: persona, kept: persona })
@@ -165,4 +168,89 @@ describe('the alias check refuses a reader that dropped the alias', () => {
       'the alias `crisis-cell` is no longer read as `proximity`'
     )
   })
+})
+
+describe('vertical template claims', () => {
+  it.each([
+    [
+      'hackathon',
+      ['announcements', 'general', 'team-formation', 'mentor-helpdesk', 'project-submissions'],
+      'stage-demos',
+    ],
+    [
+      'higher-education',
+      ['campus-announcements', 'courses-seminars', 'research-groups', 'student-qna'],
+      'office-hours',
+    ],
+    [
+      'nonprofit-foundation',
+      ['announcements', 'governance-board', 'field-programs', 'volunteers', 'grants-partnerships'],
+      'townhall',
+    ],
+  ] as const)(
+    'preserves %s across storage, preview, customization and cloud claims',
+    async (templateId, textChannels, audioChannel) => {
+      expect(readTemplateId(templateId)).toBe(templateId)
+      expect(canonicalTemplateId(templateId)).toBe(templateId)
+      const channels = [
+        ...textChannels.map((name) => ({ id: `vertical-${name}`, name, kind: 'text' as const })),
+        { id: `vertical-${audioChannel}`, name: audioChannel, kind: 'audio' as const },
+      ]
+      const payload = { ...base, templateId }
+      const preview = localClaim(payload)
+      expect(preview.payload.templateId).toBe(templateId)
+      expect(preview.channels.map(({ name, kind }) => ({ name, kind }))).toEqual(
+        channels.map(({ name, kind }) => ({ name, kind }))
+      )
+      const customized = localClaim({
+        ...payload,
+        customization: {
+          includeAudioChannels: false,
+          includeCollections: true,
+          includeStarterDocs: true,
+        },
+      })
+      expect(customized.channels.map((channel) => channel.name)).toEqual(textChannels)
+      const post = vi.fn().mockResolvedValue({
+        ...assigned,
+        data: { ...assigned.data, channels },
+      })
+      const idempotencyKey = '00000000-0000-4000-8000-000000000067'
+      const claimed = await instantClaimWorkspace(payload, { post, idempotencyKey })
+      await instantClaimWorkspace(payload, { post, idempotencyKey })
+      expect(post).toHaveBeenCalledTimes(2)
+      expect(post.mock.calls[0]?.[1].body).toEqual(post.mock.calls[1]?.[1].body)
+      expect(post).toHaveBeenCalledWith(
+        '/workspaces/instant-claim',
+        expect.objectContaining({
+          body: expect.objectContaining({ templateId, operationKey: `template:${idempotencyKey}` }),
+          headers: { 'Idempotency-Key': idempotencyKey },
+        })
+      )
+      expect(claimed.channels).toEqual(channels)
+      expect(claimed.payload.templateId).toBe(templateId)
+    }
+  )
+})
+
+describe('durable vertical operation keys', () => {
+  it('preserves an explicit operation key when resuming under a fresh HTTP key', async () => {
+    const post = vi.fn().mockResolvedValue(assigned)
+    await instantClaimWorkspace(
+      { ...base, templateId: 'hackathon', operationKey: 'hackathon:resume:01' },
+      { post, idempotencyKey: '00000000-0000-4000-8000-000000000068' }
+    )
+    expect(post.mock.calls[0]?.[1].body.operationKey).toBe('hackathon:resume:01')
+  })
+
+  it.each(['bad key', 'trailing\n', '', 'x'.repeat(129)])(
+    'rejects invalid operation key %j before sending',
+    async (operationKey) => {
+      const post = vi.fn()
+      await expect(
+        instantClaimWorkspace({ ...base, templateId: 'hackathon', operationKey }, { post })
+      ).rejects.toMatchObject({ kind: 'refused' })
+      expect(post).not.toHaveBeenCalled()
+    }
+  )
 })

@@ -23,6 +23,12 @@ type TemplateAlias = keyof typeof TEMPLATE_ALIASES
 /** A template identifier as this client writes it: never the alias. */
 export type CanonicalTemplateId = Exclude<TemplateId, TemplateAlias>
 
+export const VERTICAL_TEMPLATE_IDS = [
+  'hackathon',
+  'higher-education',
+  'nonprofit-foundation',
+] as const satisfies readonly CanonicalTemplateId[]
+
 export interface TemplateChannelBlueprint {
   readonly categoryKey: string
   readonly templateKey: string
@@ -146,6 +152,114 @@ export const TEMPLATE_CHANNEL_BLUEPRINTS: Record<
     { categoryKey: 'permanence', templateKey: 'permanence', name: 'permanence', kind: 'audio' },
   ],
   blank: [{ categoryKey: 'general', templateKey: 'general', name: 'general', kind: 'text' }],
+  hackathon: [
+    {
+      categoryKey: 'event-hub',
+      templateKey: 'announcements',
+      name: 'announcements',
+      kind: 'text',
+    },
+    {
+      categoryKey: 'event-hub',
+      templateKey: 'general',
+      name: 'general',
+      kind: 'text',
+    },
+    {
+      categoryKey: 'projects',
+      templateKey: 'team-formation',
+      name: 'team-formation',
+      kind: 'text',
+    },
+    {
+      categoryKey: 'projects',
+      templateKey: 'mentor-helpdesk',
+      name: 'mentor-helpdesk',
+      kind: 'text',
+    },
+    {
+      categoryKey: 'projects',
+      templateKey: 'project-submissions',
+      name: 'project-submissions',
+      kind: 'text',
+    },
+    {
+      categoryKey: 'voice',
+      templateKey: 'stage-demos',
+      name: 'stage-demos',
+      kind: 'audio',
+    },
+  ],
+  'higher-education': [
+    {
+      categoryKey: 'campus',
+      templateKey: 'campus-announcements',
+      name: 'campus-announcements',
+      kind: 'text',
+    },
+    {
+      categoryKey: 'learning-research',
+      templateKey: 'courses-seminars',
+      name: 'courses-seminars',
+      kind: 'text',
+    },
+    {
+      categoryKey: 'learning-research',
+      templateKey: 'research-groups',
+      name: 'research-groups',
+      kind: 'text',
+    },
+    {
+      categoryKey: 'learning-research',
+      templateKey: 'student-qna',
+      name: 'student-qna',
+      kind: 'text',
+    },
+    {
+      categoryKey: 'voice',
+      templateKey: 'office-hours',
+      name: 'office-hours',
+      kind: 'audio',
+    },
+  ],
+  'nonprofit-foundation': [
+    {
+      categoryKey: 'foundation',
+      templateKey: 'announcements',
+      name: 'announcements',
+      kind: 'text',
+    },
+    {
+      categoryKey: 'foundation',
+      templateKey: 'governance-board',
+      name: 'governance-board',
+      kind: 'text',
+    },
+    {
+      categoryKey: 'programs',
+      templateKey: 'field-programs',
+      name: 'field-programs',
+      kind: 'text',
+    },
+    {
+      categoryKey: 'programs',
+      templateKey: 'volunteers',
+      name: 'volunteers',
+      kind: 'text',
+    },
+    {
+      categoryKey: 'programs',
+      templateKey: 'grants-partnerships',
+      name: 'grants-partnerships',
+      kind: 'text',
+    },
+    {
+      categoryKey: 'voice',
+      templateKey: 'townhall',
+      name: 'townhall',
+      kind: 'audio',
+    },
+  ],
   proximity: PROXIMITY_BLUEPRINTS,
 }
 
@@ -157,6 +271,9 @@ export const TEMPLATE_CATEGORY_KEYS: Record<CanonicalTemplateId, readonly string
   'open-source-community': ['community', 'contributors', 'voice'],
   'public-sector': ['collectivite', 'deliberations', 'permanence'],
   blank: ['general'],
+  hackathon: ['event-hub', 'projects', 'voice'],
+  'higher-education': ['campus', 'learning-research', 'voice'],
+  'nonprofit-foundation': ['foundation', 'programs', 'voice'],
   proximity: ['proximity'],
 }
 
@@ -184,6 +301,9 @@ export const TEMPLATE_CHANNELS: Record<TemplateId, readonly string[]> = {
   ),
   'public-sector': TEMPLATE_CHANNEL_BLUEPRINTS['public-sector'].map((ch) => ch.name),
   blank: TEMPLATE_CHANNEL_BLUEPRINTS.blank.map((ch) => ch.name),
+  hackathon: TEMPLATE_CHANNEL_BLUEPRINTS['hackathon'].map((ch) => ch.name),
+  'higher-education': TEMPLATE_CHANNEL_BLUEPRINTS['higher-education'].map((ch) => ch.name),
+  'nonprofit-foundation': TEMPLATE_CHANNEL_BLUEPRINTS['nonprofit-foundation'].map((ch) => ch.name),
   proximity: PROXIMITY_CHANNELS,
   'crisis-cell': PROXIMITY_CHANNELS,
 }
@@ -237,6 +357,9 @@ const CLOUD_TEMPLATES: Record<WorkspaceTemplateId, true> = {
   'open-source-community': true,
   'public-sector': true,
   blank: true,
+  hackathon: true,
+  'higher-education': true,
+  'nonprofit-foundation': true,
   proximity: true,
   'crisis-cell': true,
 }
@@ -446,6 +569,7 @@ export interface InstantClaimPayload {
   soundPackId: ClaimSoundPackId
   enabledConnectors: readonly ClaimConnectorId[]
   customization?: ClaimCustomization | undefined
+  operationKey?: ClaimRequest['operationKey'] | undefined
 }
 export interface ClaimedChannel {
   id: string
@@ -571,10 +695,19 @@ export async function instantClaimWorkspace(
     payload.enabledConnectors.length > 10 ||
     new Set(payload.enabledConnectors).size !== payload.enabledConnectors.length ||
     !payload.enabledConnectors.every((id) => listed(CONNECTORS, id)) ||
-    normalizedCustomization === null
+    normalizedCustomization === null ||
+    (payload.operationKey !== undefined &&
+      (typeof payload.operationKey !== 'string' ||
+        !/^[A-Za-z0-9._:-]{1,128}(?![\s\S])/u.test(payload.operationKey)))
   )
     throw new InstantClaimError('refused')
 
+  const requestKey = options.idempotencyKey ?? crypto.randomUUID()
+  // Vertical starter Pages and Collections use the durable v2 application path. Retrying
+  // the same HTTP intent also resumes the same operation after partial provisioning.
+  const operationKey =
+    payload.operationKey ??
+    (VERTICAL_TEMPLATE_IDS.some((id) => id === template) ? `template:${requestKey}` : undefined)
   const normalizedPayload: InstantClaimPayload = {
     organizationName: payload.organizationName,
     slug: payload.slug,
@@ -583,6 +716,7 @@ export async function instantClaimWorkspace(
     themeId: payload.themeId,
     soundPackId: payload.soundPackId,
     enabledConnectors: payload.enabledConnectors,
+    ...(operationKey === undefined ? {} : { operationKey }),
     ...(normalizedCustomization === undefined ? {} : { customization: normalizedCustomization }),
   }
 
@@ -616,6 +750,9 @@ export async function instantClaimWorkspace(
             themeId: init.body.themeId,
             soundPackId: init.body.soundPackId,
             enabledConnectors: [...init.body.enabledConnectors],
+            ...(init.body.operationKey === undefined
+              ? {}
+              : { operationKey: init.body.operationKey }),
             ...(init.body.customization === undefined
               ? {}
               : { customization: init.body.customization }),
@@ -628,7 +765,7 @@ export async function instantClaimWorkspace(
         parseAs: 'stream',
         body: normalizedPayload,
         signal: controller.signal,
-        headers: { 'Idempotency-Key': options.idempotencyKey ?? crypto.randomUUID() },
+        headers: { 'Idempotency-Key': requestKey },
       })
       if (response.status !== 200 && response.status !== 201)
         throw new InstantClaimError(

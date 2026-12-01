@@ -5,6 +5,7 @@ import { track } from '../../analytics/track'
 import { isOrganisationSlug } from '../../api/organisationSlug'
 import { Button } from '../../ui/Button/Button'
 import { cx } from '../../ui/cx'
+import { KoderaIcon } from '../../ui/icons/KoderaIcons'
 import { soundEngine } from '../sounds/SoundEngine'
 import { ClaimWorkspaceSummary } from './ClaimWorkspaceSummary'
 import {
@@ -370,6 +371,9 @@ export function FirstRunOnboardingModal({
     ['association-coop', copy.associationTemplate],
     ['secteur-public', copy.publicTemplate],
     ['blank', copy.blankTemplate],
+    ['hackathon', copy.hackathonTemplate],
+    ['higher-education', copy.higherEducationTemplate],
+    ['nonprofit-foundation', copy.nonprofitFoundationTemplate],
     ['proximity', t('console.onboarding.studio.proximity')],
     ...(previewMode ? ([['open-source', copy.communityTemplate]] as const) : []),
   ]
@@ -523,7 +527,10 @@ export function FirstRunOnboardingModal({
                           )}
                         >
                           <span className="flex w-full items-center justify-between gap-2">
-                            <span className="text-sm font-semibold">{label}</span>
+                            <span className="flex items-center gap-2 text-sm font-semibold">
+                              <KoderaIcon name={cardPersona.icon} />
+                              {label}
+                            </span>
                             <span className="rounded-full bg-c-sunken px-2 py-1 font-mono text-xs text-c-accent-ink">
                               {copy.setupBadge}
                             </span>
@@ -560,7 +567,11 @@ export function FirstRunOnboardingModal({
                                 : 'border-c-border bg-c-muted text-c-ink-3'
                             )}
                           >
-                            <span aria-hidden="true">{channel.kind === 'audio' ? '🔊' : '#'}</span>
+                            {channel.kind === 'audio' ? (
+                              <KoderaIcon name="calls" />
+                            ) : (
+                              <span aria-hidden="true">#</span>
+                            )}
                             <span>{channelDisplayName(channel.name)}</span>
                           </button>
                         )
@@ -581,9 +592,11 @@ export function FirstRunOnboardingModal({
                                   : 'border-c-border bg-c-muted text-c-ink-3'
                               )}
                             >
-                              <span aria-hidden="true">
-                                {channel.kind === 'audio' ? '🔊' : '#'}
-                              </span>
+                              {channel.kind === 'audio' ? (
+                                <KoderaIcon name="calls" />
+                              ) : (
+                                <span aria-hidden="true">#</span>
+                              )}
                               <span>{channel.name}</span>
                             </button>
                             <button
@@ -650,7 +663,10 @@ export function FirstRunOnboardingModal({
                               : 'border-c-border bg-c-surface text-c-ink-2'
                           )}
                         >
-                          🔊 {copy.customChannelAudio}
+                          <span className="inline-flex items-center gap-1">
+                            <KoderaIcon name="calls" />
+                            {copy.customChannelAudio}
+                          </span>
                         </button>
                       </div>
                       <Button
@@ -697,8 +713,12 @@ export function FirstRunOnboardingModal({
                   >
                     <ul>
                       {enabledChannels.map((channel) => (
-                        <li key={channel.templateKey}>
-                          {channel.kind === 'audio' ? '🔊 ' : '#'}
+                        <li key={channel.templateKey} className="flex items-center gap-1">
+                          {channel.kind === 'audio' ? (
+                            <KoderaIcon name="calls" />
+                          ) : (
+                            <span aria-hidden="true">#</span>
+                          )}
                           {channelDisplayName(channel.name)}
                         </li>
                       ))}
@@ -777,9 +797,7 @@ export function FirstRunOnboardingModal({
                   )}
                 </div>
               )}
-              {step === 2 &&
-              hosting === 'selfhost' &&
-              canonicalTemplate !== 'open-source-community' ? (
+              {step === 2 && hosting === 'selfhost' && persona.terminalDeploymentAvailable ? (
                 <TerminalDeployCommand template={canonicalTemplate} />
               ) : null}
               {result?.mode === 'cloud' ? null : (

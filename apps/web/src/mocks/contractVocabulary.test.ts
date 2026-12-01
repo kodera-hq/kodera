@@ -141,6 +141,9 @@ const TEMPLATES = [
   'open-source-community',
   'public-sector',
   'blank',
+  'hackathon',
+  'higher-education',
+  'nonprofit-foundation',
   'proximity',
   'crisis-cell',
 ]
@@ -468,4 +471,22 @@ describe('the three workspace copies of each contract', () => {
       'apps/server/contracts/core-api.openapi.yaml byte parity'
     )
   })
+})
+
+describe('vertical workspace template vocabulary', () => {
+  it.each(['hackathon', 'higher-education', 'nonprofit-foundation'])(
+    'declares and documents %s in contract 0.67.0',
+    (templateId) => {
+      expect(object(pinned['info'])['version']).toBe('0.67.0')
+      const template = schema(pinned, 'WorkspaceTemplateId')
+      expect(list(template['enum'], 'template identifiers')).toContain(templateId)
+      expect(prose(template['description'], 'template description')).toContain(`\`${templateId}\``)
+      const mutated = structuredClone(pinned)
+      schema(mutated, 'WorkspaceTemplateId')['enum'] = list(
+        template['enum'],
+        'template identifiers'
+      ).filter((id) => id !== templateId)
+      expect(() => checkProximity(mutated)).toThrow('template identifiers as decided')
+    }
+  )
 })

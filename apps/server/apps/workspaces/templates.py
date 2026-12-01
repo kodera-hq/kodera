@@ -147,9 +147,7 @@ def canonical_plan(plan: Any) -> Any:
     return canonical
 
 
-# The six canonical customizable onboarding personas in WorkspaceTemplate v2 (0.52.0):
-# Startup/Product, Agency/Clients, Association/Coop, Open-Source Community,
-# Public Sector / Collectivité, and Blank / Vierge.
+# The customizable onboarding personas, including the three vertical templates in 0.67.0.
 PERSONA_TEMPLATE_IDS = (
     "tech-studio",
     "b2b-advisory",
@@ -157,6 +155,9 @@ PERSONA_TEMPLATE_IDS = (
     "open-source-community",
     "public-sector",
     "blank",
+    "hackathon",
+    "higher-education",
+    "nonprofit-foundation",
 )
 
 _STATUS_PROPERTY: dict[str, Any] = {
@@ -188,6 +189,26 @@ _DEFAULT_TABLE_VIEW: dict[str, Any] = {
 _DEFAULT_BOARD_VIEW: dict[str, Any] = {
     "id": "kanban",
     "name": "Tableau par statut",
+    "type": "board",
+    "groupByPropertyId": "status",
+    "showEmptyGroups": True,
+}
+
+
+# Shared workflow for the vertical trackers; each collection adds its own typed fields.
+_VERTICAL_STATUS_PROPERTY: dict[str, Any] = {
+    "id": "status",
+    "name": "Status",
+    "type": "select",
+    "options": [
+        {"id": "planned", "label": "Planned"},
+        {"id": "active", "label": "Active"},
+        {"id": "completed", "label": "Completed"},
+    ],
+}
+_VERTICAL_BOARD_VIEW: dict[str, Any] = {
+    "id": "workflow",
+    "name": "By status",
     "type": "board",
     "groupByPropertyId": "status",
     "showEmptyGroups": True,
@@ -666,6 +687,382 @@ TEMPLATES: dict[str, WorkspaceTemplate] = {
         default_connectors=(),
         recommended_roles=(),
         default_theme_id="light",
+    ),
+    "hackathon": WorkspaceTemplate(
+        id="hackathon",
+        label_fr="Hackathon & Sprint d’innovation",
+        label_en="Hackathon & Innovation Sprint",
+        persona="hackathon",
+        categories=(
+            CategoryBlueprint("event-hub", "Event Hub"),
+            CategoryBlueprint("projects", "Teams & Projects"),
+            CategoryBlueprint("voice", "Live Demos & Mentoring"),
+        ),
+        channels=(
+            ChannelBlueprint(
+                "event-hub",
+                "announcements",
+                "announcements",
+                Channel.Kind.TEXT,
+                "Official schedule updates, challenge briefs and judging announcements",
+            ),
+            ChannelBlueprint(
+                "event-hub",
+                "general",
+                "general",
+                Channel.Kind.TEXT,
+                "Participant introductions, event logistics and shared discoveries",
+            ),
+            ChannelBlueprint(
+                "projects",
+                "team-formation",
+                "team-formation",
+                Channel.Kind.TEXT,
+                "Pitch an idea, share your skills and find teammates",
+            ),
+            ChannelBlueprint(
+                "projects",
+                "mentor-helpdesk",
+                "mentor-helpdesk",
+                Channel.Kind.TEXT,
+                "Ask a focused question and request a mentor review",
+            ),
+            ChannelBlueprint(
+                "projects",
+                "project-submissions",
+                "project-submissions",
+                Channel.Kind.TEXT,
+                "Share your project page, repository and demo before the submission cutoff",
+            ),
+            ChannelBlueprint(
+                "voice",
+                "stage-demos",
+                "stage-demos",
+                Channel.Kind.AUDIO,
+                "Live project demos, mentor feedback and closing presentations",
+            ),
+        ),
+        default_connectors=("github-webhook", "calcom-booking-sync"),
+        recommended_roles=("Organizer", "Mentor", "Participant", "Judge"),
+        default_theme_id="dark",
+        collections=(
+            CollectionBlueprint(
+                key="project-submissions",
+                title="Project Submissions",
+                properties=(
+                    _VERTICAL_STATUS_PROPERTY,
+                    {"id": "team", "name": "Team", "type": "text"},
+                    {"id": "demo_url", "name": "Demo URL", "type": "url"},
+                    {"id": "ready", "name": "Ready for judging", "type": "checkbox"},
+                ),
+                views=(
+                    {
+                        "id": "overview",
+                        "name": "All projects",
+                        "type": "table",
+                        "columns": ["status", "team", "demo_url", "ready"],
+                    },
+                    _VERTICAL_BOARD_VIEW,
+                ),
+            ),
+        ),
+        documents=(
+            DocumentBlueprint(
+                key="hackathon-rules",
+                title="Hackathon Rules & Schedule",
+                markdown=(
+                    "# Hackathon Rules & Schedule\n\n"
+                    "## Challenge and eligibility\nDefine the problem, eligible participants and team size. "
+                    "Publish the code of conduct and an organizer contact.\n\n"
+                    "## Sprint schedule\nSet the kickoff, team formation, mentor sessions, "
+                    "submission cutoff and demo order with an explicit time zone.\n\n"
+                    "## Judging\nConfirm criteria for impact, originality, execution and presentation. "
+                    "Declare conflicts of interest before assigning judges.\n"
+                ),
+                channel_key="announcements",
+            ),
+            DocumentBlueprint(
+                key="submission-guide",
+                title="Submission Guide",
+                markdown=(
+                    "# Submission Guide\n\n"
+                    "1. Create a project page in Project Submissions and name your team.\n"
+                    "2. Explain the problem, intended users and what you built during the sprint.\n"
+                    "3. Link the repository and a working demo; document setup and dependencies.\n"
+                    "4. Check licenses, remove credentials and obtain consent for shared media.\n"
+                    "5. Mark Ready for judging and post the page in #project-submissions.\n"
+                ),
+                channel_key="project-submissions",
+            ),
+            DocumentBlueprint(
+                key="sample-project",
+                title="Example Project — Accessible Campus Map",
+                markdown=(
+                    "# Accessible Campus Map\n\n"
+                    "Starter example: replace this page with your team's submission.\n\n"
+                    "## Problem\nHelp visitors find step-free routes between event spaces.\n\n"
+                    "## Prototype and demo\nDescribe the route prototype, evidence and limitations.\n\n"
+                    "## Next steps\nValidate routes with accessibility volunteers before publishing.\n"
+                ),
+                channel_key="project-submissions",
+                collection_key="project-submissions",
+                collection_values=(
+                    ("status", {"type": "select", "value": "planned"}),
+                    ("team", {"type": "text", "value": "Example team"}),
+                    ("ready", {"type": "checkbox", "value": False}),
+                ),
+            ),
+        ),
+    ),
+    "higher-education": WorkspaceTemplate(
+        id="higher-education",
+        label_fr="Enseignement supérieur & Laboratoire de recherche",
+        label_en="Higher Education & Research Lab",
+        persona="higher-education",
+        categories=(
+            CategoryBlueprint("campus", "Campus & Department"),
+            CategoryBlueprint("learning-research", "Learning & Research"),
+            CategoryBlueprint("voice", "Office Hours"),
+        ),
+        channels=(
+            ChannelBlueprint(
+                "campus",
+                "campus-announcements",
+                "campus-announcements",
+                Channel.Kind.TEXT,
+                "Department notices, academic calendar updates and campus resources",
+            ),
+            ChannelBlueprint(
+                "learning-research",
+                "courses-seminars",
+                "courses-seminars",
+                Channel.Kind.TEXT,
+                "Course materials, seminar agendas and reading discussions",
+            ),
+            ChannelBlueprint(
+                "learning-research",
+                "research-groups",
+                "research-groups",
+                Channel.Kind.TEXT,
+                "Research methods, lab coordination and reproducibility reviews",
+            ),
+            ChannelBlueprint(
+                "learning-research",
+                "student-qna",
+                "student-qna",
+                Channel.Kind.TEXT,
+                "Student questions, peer support and teaching assistant guidance",
+            ),
+            ChannelBlueprint(
+                "voice",
+                "office-hours",
+                "office-hours",
+                Channel.Kind.AUDIO,
+                "Live faculty office hours, supervision and small-group tutorials",
+            ),
+        ),
+        default_connectors=("nextcloud-drive-notifier", "calcom-booking-sync"),
+        recommended_roles=("Department Lead", "Faculty", "Researcher", "Student"),
+        default_theme_id="dark",
+        collections=(
+            CollectionBlueprint(
+                key="course-lab-tracker",
+                title="Course & Lab Tracker",
+                properties=(
+                    _VERTICAL_STATUS_PROPERTY,
+                    {"id": "lead", "name": "Course or lab lead", "type": "text"},
+                    {"id": "next_session", "name": "Next session", "type": "date"},
+                    {
+                        "id": "format",
+                        "name": "Format",
+                        "type": "select",
+                        "options": [
+                            {"id": "course", "label": "Course"},
+                            {"id": "seminar", "label": "Seminar"},
+                            {"id": "lab", "label": "Research lab"},
+                        ],
+                    },
+                ),
+                views=(
+                    {
+                        "id": "overview",
+                        "name": "Courses and labs",
+                        "type": "table",
+                        "columns": ["status", "lead", "next_session", "format"],
+                    },
+                    _VERTICAL_BOARD_VIEW,
+                ),
+            ),
+        ),
+        documents=(
+            DocumentBlueprint(
+                key="department-handbook",
+                title="Department Handbook",
+                markdown=(
+                    "# Department Handbook\n\n"
+                    "## Welcome and contacts\nList department services, student support and lab contacts.\n\n"
+                    "## Teaching and supervision\nDescribe course access, office hours, "
+                    "assessment expectations and accommodations.\n\n"
+                    "## Research practice\nRecord ethics review, data management, authorship "
+                    "and reproducibility requirements. Share restricted research only with authorized groups.\n"
+                ),
+                channel_key="campus-announcements",
+            ),
+            DocumentBlueprint(
+                key="seminar-notes",
+                title="Seminar Notes",
+                markdown=(
+                    "# Seminar Notes\n\n"
+                    "## Session details\nAdd the speaker, topic, date, time zone and reading links.\n\n"
+                    "## Discussion\nCapture key arguments, evidence and open questions together.\n\n"
+                    "## Follow-up\nAssign reading or experiments, an owner and the next review. "
+                    "Ask permission before sharing a recording or participant details.\n"
+                ),
+                channel_key="courses-seminars",
+            ),
+            DocumentBlueprint(
+                key="sample-lab",
+                title="Example Lab — Reproducible Research",
+                markdown=(
+                    "# Reproducible Research Lab\n\n"
+                    "Starter example: replace the lead and session details before sharing.\n\n"
+                    "## Objective\nReproduce a published result using an openly licensed dataset.\n\n"
+                    "## Preparation\nList readings, environment requirements and accessibility needs.\n\n"
+                    "## Deliverable\nShare methods, results and limitations in #research-groups.\n"
+                ),
+                channel_key="research-groups",
+                collection_key="course-lab-tracker",
+                collection_values=(
+                    ("status", {"type": "select", "value": "planned"}),
+                    ("format", {"type": "select", "value": "lab"}),
+                    ("next_session", {"type": "date", "value": None}),
+                ),
+            ),
+        ),
+    ),
+    "nonprofit-foundation": WorkspaceTemplate(
+        id="nonprofit-foundation",
+        label_fr="Organisation à but non lucratif & Fondation",
+        label_en="Non-Profit & Foundation",
+        persona="nonprofit-foundation",
+        categories=(
+            CategoryBlueprint("foundation", "Foundation & Governance"),
+            CategoryBlueprint("programs", "Programs & Partnerships"),
+            CategoryBlueprint("voice", "Community Meetings"),
+        ),
+        channels=(
+            ChannelBlueprint(
+                "foundation",
+                "announcements",
+                "announcements",
+                Channel.Kind.TEXT,
+                "Foundation updates, key decisions and community notices",
+            ),
+            ChannelBlueprint(
+                "foundation",
+                "governance-board",
+                "governance-board",
+                Channel.Kind.TEXT,
+                "Board agendas, approved minutes and governance actions",
+            ),
+            ChannelBlueprint(
+                "programs",
+                "field-programs",
+                "field-programs",
+                Channel.Kind.TEXT,
+                "Program delivery, field coordination and impact evidence",
+            ),
+            ChannelBlueprint(
+                "programs",
+                "volunteers",
+                "volunteers",
+                Channel.Kind.TEXT,
+                "Volunteer onboarding, available shifts and peer support",
+            ),
+            ChannelBlueprint(
+                "programs",
+                "grants-partnerships",
+                "grants-partnerships",
+                Channel.Kind.TEXT,
+                "Funding opportunities, grant applications and partner commitments",
+            ),
+            ChannelBlueprint(
+                "voice",
+                "townhall",
+                "townhall",
+                Channel.Kind.AUDIO,
+                "Live community townhalls, volunteer briefings and program reviews",
+            ),
+        ),
+        default_connectors=("nextcloud-drive-notifier", "calcom-booking-sync"),
+        recommended_roles=("Board Member", "Program Lead", "Volunteer", "Partnership Lead"),
+        default_theme_id="dark",
+        collections=(
+            CollectionBlueprint(
+                key="grant-program-tracker",
+                title="Grant & Program Tracker",
+                properties=(
+                    _VERTICAL_STATUS_PROPERTY,
+                    {"id": "owner", "name": "Program owner", "type": "text"},
+                    {"id": "budget", "name": "Budget amount", "type": "number"},
+                    {"id": "due_date", "name": "Next reporting date", "type": "date"},
+                ),
+                views=(
+                    {
+                        "id": "overview",
+                        "name": "Grants and programs",
+                        "type": "table",
+                        "columns": ["status", "owner", "budget", "due_date"],
+                    },
+                    _VERTICAL_BOARD_VIEW,
+                ),
+            ),
+        ),
+        documents=(
+            DocumentBlueprint(
+                key="foundation-charter",
+                title="Foundation Charter & Governance",
+                markdown=(
+                    "# Foundation Charter & Governance\n\n"
+                    "## Purpose\nState the mission, communities served and intended public benefit.\n\n"
+                    "## Decision process\nRecord board responsibilities, quorum, delegated authority "
+                    "and how conflicts of interest are declared.\n\n"
+                    "## Transparency\nPublish approved decisions and reporting practices. "
+                    "Set restricted access before sharing confidential board or beneficiary records.\n"
+                ),
+                channel_key="governance-board",
+            ),
+            DocumentBlueprint(
+                key="impact-playbook",
+                title="Impact Playbook",
+                markdown=(
+                    "# Impact Playbook\n\n"
+                    "## Outcomes\nDefine the change each program seeks and how participants shape it.\n\n"
+                    "## Delivery\nAssign a program owner, volunteer briefing and escalation contact.\n\n"
+                    "## Evidence and reporting\nAgree indicators, a reporting cadence and a learning review. "
+                    "Collect only necessary data and obtain consent before sharing stories or photos.\n"
+                ),
+                channel_key="field-programs",
+            ),
+            DocumentBlueprint(
+                key="sample-program",
+                title="Example Program — Community Learning",
+                markdown=(
+                    "# Community Learning Program\n\n"
+                    "Starter example: confirm the scope, owner, currency and budget before launch.\n\n"
+                    "## Outcome\nImprove access to community learning sessions.\n\n"
+                    "## Funding and delivery\nRecord the funding source, partner commitments and milestones.\n\n"
+                    "## Review\nTrack attendance in aggregate and discuss participant feedback.\n"
+                ),
+                channel_key="grants-partnerships",
+                collection_key="grant-program-tracker",
+                collection_values=(
+                    ("status", {"type": "select", "value": "planned"}),
+                    ("budget", {"type": "number", "value": None}),
+                    ("due_date", {"type": "date", "value": None}),
+                ),
+            ),
+        ),
     ),
     "proximity": WorkspaceTemplate(
         id="proximity",

@@ -88,7 +88,7 @@ def _create_isolated_org(slug_prefix: str) -> Organisation:
 def test_v2_personas_apply_end_to_end_with_1_to_1_matrix_rooms_collections_and_starter_docs(
     tmp_path, native_engine
 ) -> None:
-    assert len(PERSONA_TEMPLATE_IDS) == 6
+    assert len(PERSONA_TEMPLATE_IDS) == 9
     for persona_id in PERSONA_TEMPLATE_IDS:
         org = _create_isolated_org(f"p-{persona_id[:12]}")
         subject = org.identity_set.values_list("subject", flat=True).get()
@@ -141,6 +141,41 @@ def test_v2_personas_apply_end_to_end_with_1_to_1_matrix_rooms_collections_and_s
         for doc in docs:
             snap = DocumentSnapshot.objects.get(document=doc)
             assert len(bytes(snap.state)) > 2
+
+        row_count = sum(doc.collection_key is not None for doc in tpl.documents)
+        assert CollectionRow.objects.filter(collection__workspace=ws).count() == row_count
+        replay = apply_workspace_template(
+            organisation_id=org.id,
+            template_id=persona_id,
+            operation_key=f"init:{persona_id}:v2",
+            matrix_provisioner=provision,
+        )
+        assert replay.replayed is True
+        assert replay.channel_ids == result.channel_ids
+        assert replay.document_ids == result.document_ids
+        assert replay.collection_ids == result.collection_ids
+
+        # A fresh operation reuses the same resources and preserves edited starter content.
+        if docs:
+            Document.objects.filter(pk=docs[0].pk).update(markdown="# Edited starter content\n")
+        reconciled = apply_workspace_template(
+            organisation_id=org.id,
+            template_id=persona_id,
+            operation_key=f"reconcile:{persona_id}:v2",
+            matrix_provisioner=provision,
+        )
+        assert reconciled.channel_ids == result.channel_ids
+        assert reconciled.document_ids == result.document_ids
+        assert reconciled.collection_ids == result.collection_ids
+        assert Category.objects.filter(workspace=ws).count() == len(tpl.categories)
+        assert Channel.objects.filter(workspace=ws).count() == len(tpl.channels)
+        assert len(homeserver.rooms) == len(tpl.channels)
+        assert Collection.objects.filter(workspace=ws).count() == len(tpl.collections)
+        assert Document.objects.filter(workspace=ws).count() == len(tpl.documents)
+        assert CollectionRow.objects.filter(collection__workspace=ws).count() == row_count
+        if docs:
+            docs[0].refresh_from_db()
+            assert docs[0].markdown == "# Edited starter content\n"
 
 
 def test_mid_flight_matrix_room_failure_resumes_idempotently_without_duplicates(
@@ -205,9 +240,14 @@ def test_mid_flight_matrix_room_failure_resumes_idempotently_without_duplicates(
     assert Document.objects.filter(workspace=ws, deleted_at__isnull=True).count() == 2
 
 
+@pytest.mark.parametrize(
+    "template_id", ["tech-studio", "hackathon", "higher-education", "nonprofit-foundation"]
+)
 def test_mid_flight_starter_docs_failure_resumes_idempotently_without_duplicate_docs_or_rows(
-    tmp_path, native_engine
+    tmp_path, native_engine, template_id
 ) -> None:
+    tpl = resolve_template(template_id)
+    first_doc, second_doc = tpl.documents[:2]
     org = _create_isolated_org("resumable-docs")
     subject = org.identity_set.values_list("subject", flat=True).get()
     homeserver = FakeHomeserver(users=(subject,))
@@ -217,13 +257,13 @@ def test_mid_flight_starter_docs_failure_resumes_idempotently_without_duplicate_
     op_key = "op-docs-midflight-01"
 
     def fail_on_second_doc(step: str, item: str) -> None:
-        if step == "starter_docs" and item == "incident-runbook":
+        if step == "starter_docs" and item == second_doc.key:
             raise RuntimeError("simulated collab engine timeout on second starter doc")
 
     with pytest.raises(RuntimeError, match="simulated collab engine timeout"):
         apply_workspace_template(
             organisation_id=org.id,
-            template_id="tech-studio",
+            template_id=template_id,
             operation_key=op_key,
             matrix_provisioner=provision,
             step_hook=fail_on_second_doc,
@@ -239,13 +279,15 @@ def test_mid_flight_starter_docs_failure_resumes_idempotently_without_duplicate_
     first_docs = list(Document.objects.filter(workspace=ws, deleted_at__isnull=True))
     assert len(first_docs) == 1
     first_doc_id = first_docs[0].id
-    assert app_row.artefacts["documents"] == {"product-handbook": str(first_doc_id)}
-    assert CollectionRow.objects.filter(collection__workspace=ws).count() == 1
+    assert app_row.artefacts["documents"] == {first_doc.key: str(first_doc_id)}
+    assert CollectionRow.objects.filter(collection__workspace=ws).count() == sum(
+        doc.collection_key is not None for doc in tpl.documents[:1]
+    )
 
     # Resume without fault: first doc and collection row are reused, second doc is created cleanly.
     resumed = apply_workspace_template(
         organisation_id=org.id,
-        template_id="tech-studio",
+        template_id=template_id,
         operation_key=op_key,
         matrix_provisioner=provision,
         request_id="req-docs-2",
@@ -253,13 +295,15 @@ def test_mid_flight_starter_docs_failure_resumes_idempotently_without_duplicate_
 
     assert resumed.state == WorkspaceTemplateApplication.State.COMPLETED
     assert resumed.replayed is False
-    assert resumed.document_ids["product-handbook"] == first_doc_id
+    assert resumed.document_ids[first_doc.key] == first_doc_id
     assert Category.objects.filter(workspace=ws).count() == 3
-    assert Channel.objects.filter(workspace=ws).count() == 5
-    assert len(homeserver.rooms) == 5
+    assert Channel.objects.filter(workspace=ws).count() == len(tpl.channels)
+    assert len(homeserver.rooms) == len(tpl.channels)
     assert Collection.objects.filter(workspace=ws, deleted_at__isnull=True).count() == 1
     assert CollectionRow.objects.filter(collection__workspace=ws).count() == 1
-    assert Document.objects.filter(workspace=ws, deleted_at__isnull=True).count() == 2
+    assert Document.objects.filter(workspace=ws, deleted_at__isnull=True).count() == len(
+        tpl.documents
+    )
 
 
 def test_completed_replay_operation_key_conflict_and_legacy_alias_backward_compatibility(

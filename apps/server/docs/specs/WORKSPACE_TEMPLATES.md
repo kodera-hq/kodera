@@ -14,6 +14,38 @@ An identifier is ASCII, is what a client sends and what Core stores, and is neve
 A label is what a person reads; it comes from a message catalogue, and is never sent or stored as an
 identifier. Core owns a label only where it says so below.
 
+## Vertical workspace templates (0.67.0)
+
+Status: Implemented in source.
+
+The official catalogue contains `audiovisual-production`, `tech-studio`, `b2b-advisory`,
+`association-coop`, `open-source-community`, `public-sector`, `blank`, `hackathon`,
+`higher-education`, `nonprofit-foundation` and `proximity`. `crisis-cell` remains an alias.
+The three verticals are customizable v2 personas and default to `dark`.
+
+| Identifier | Text channels | LiveKit audio channel | Starter Pages | Typed collection |
+|---|---|---|---|---|
+| `hackathon` | `announcements`, `general`, `team-formation`, `mentor-helpdesk`, `project-submissions` | `stage-demos` | Hackathon Rules & Schedule; Submission Guide | Project Submissions: status, team, demo URL, judging readiness |
+| `higher-education` | `campus-announcements`, `courses-seminars`, `research-groups`, `student-qna` | `office-hours` | Department Handbook; Seminar Notes | Course & Lab Tracker: status, lead, next session, format |
+| `nonprofit-foundation` | `announcements`, `governance-board`, `field-programs`, `volunteers`, `grants-partnerships` | `townhall` | Foundation Charter & Governance; Impact Playbook | Grant & Program Tracker: status, owner, budget, reporting date |
+
+Every collection includes table and board views and one clearly marked example row backed
+by an editable Page. Sample dates and budgets remain unset. Templates provide starting
+content; owners configure access before sharing confidential records.
+
+Category, channel, collection and document keys normalize hyphens to underscores for
+`TEMPLATE_KEY`. Document channel references and typed collection values resolve against
+the same blueprint. Claims preserve canonical identifiers; plans without customization
+keep their legacy shape, while v2 customization includes collections and Pages.
+Application reuses the existing operation journal, structure template keys and
+collection/document title reconciliation so retries preserve resource identities. A new
+operation also reuses resources whose template keys or starter titles still match,
+preserving their edited content.
+
+Acceptance extends the catalogue schema and warm-pool checks in
+`tests/test_workspace_templates_warm_pool.py` and the real document/Matrix application
+and replay checks in `tests/test_workspace_template_v2_resumable.py` to all nine personas.
+
 ## 2. The proximity template
 
 | | |
