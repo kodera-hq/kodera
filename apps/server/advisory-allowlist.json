@@ -6,8 +6,8 @@
       "advisory": "GHSA-3g3m-2fjr-6pw4",
       "package": "glob",
       "severity": "moderate",
-      "range": ">=9.0.0 <=14.0.1",
-      "reason": "glob 13.0.5 is bundled in the integrity-pinned @redocly/cli 2.72.1 contract linter. The reviewed glob importer passes cwd but no AbortSignal; the repository invokes only lint and --version, including its declarative-config lint probes, with no executable plugin or cancellation activity. The advisory's AbortSignal cancellation path is not used by that reviewed activity; this does not claim expensive traversal is impossible. Reassessed by hand at the 2.72.1 bump: it still bundles glob 13.0.5 and the activity is unchanged. Reassess on any @redocly/cli bump (a reviewer check, not gated: nothing enforces this binding), and remove this exception when the CLI removes glob or bundles fixed glob >=14.0.2."
+      "range": ">=9.0.0 <13.0.7",
+      "reason": "glob 13.0.5 is bundled in the integrity-pinned @redocly/cli 2.72.1 contract linter. The reviewed glob importer passes cwd but no AbortSignal; the repository invokes only lint and --version, including its declarative-config lint probes, with no executable plugin or cancellation activity. The advisory's AbortSignal cancellation path is not used by that reviewed activity; this does not claim expensive traversal is impossible. Reassessed on upstream GHSA-3g3m-2fjr-6pw4 range narrowing (>=9.0.0 <=14.0.1 -> >=9.0.0 <13.0.7 after the 13.0.7 backport): @redocly/cli 2.72.1 still bundles glob 13.0.5 and the reviewed CLI activity is unchanged. Reassess on any @redocly/cli bump (a reviewer check, not gated: nothing enforces this binding), and remove this exception when the CLI removes glob or bundles fixed glob >=13.0.7."
     }
   ]
 }

@@ -29,7 +29,7 @@ from django.utils import timezone
 
 from apps.workspaces.services import sync_subscription_quota
 
-from . import events
+from . import events, vat
 from .actors import Actor
 from .configuration import Issuer
 from .documents import Line as DocumentLine, Party as DocumentParty, Snapshot
@@ -762,6 +762,7 @@ def create_boost_checkout(
     vat_number_validated: bool = False,
     quantity: int = 1,
     locale: str = "fr",
+    corroborated_country: str | None = None,
 ) -> tuple[WorkspaceBoostGrant, Invoice, ProviderLink]:
     """Create a pending `WorkspaceBoostGrant`, issue Core's `Factur-X 380` `Invoice` via the narrow
     SQL authority helper, and issue a card-only Checkout session outside `transaction.atomic()`."""
@@ -817,7 +818,12 @@ def create_boost_checkout(
                 "vat_number": profile.vat_number,
             }
         elif customer_kind == "b2c":
-            eff_country = customer_country.strip().upper()
+            try:
+                eff_country = vat.validate_b2c_checkout_country(
+                    customer_country, corroborated_country=corroborated_country
+                )
+            except ValueError as exc:
+                raise BoostValidationError(str(exc)) from exc
             server_vies_valid = False
             eff_exempt = False
             customer_payload = {

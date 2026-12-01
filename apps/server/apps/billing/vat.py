@@ -97,6 +97,34 @@ def oss_regime_for(*, country: str) -> Regime:
     return REGIMES["outside_eu"]
 
 
+def validate_b2c_checkout_country(
+    declared_country: str,
+    *,
+    corroborated_country: str | None = None,
+) -> str:
+    """Validate B2C consumer country and fail closed on uncorroborated non-EU 0% VAT claims.
+
+    Under EU Implementing Regulation (EU) No 282/2011 Art. 24a/24b and CGI Art. 259 B/259 D,
+    Core must never issue a 0% `outside_eu` B2C invoice or fixed-amount Checkout session from a
+    single uncorroborated buyer-declared country code. Until a server-side location evidence source
+    passes a matching `corroborated_country`, non-EU B2C checkouts are deterministically refused,
+    whereas EU member-state B2C declarations apply statutory FR (20%) or Union OSS (17%–27%) VAT.
+    """
+    country = declared_country.strip().upper()
+    if not ALPHA_2.match(country):
+        raise ValueError(f"{declared_country!r} is not an ISO 3166-1 alpha-2 country code")
+    if corroborated_country is not None:
+        corroborated = corroborated_country.strip().upper()
+        if not ALPHA_2.match(corroborated) or corroborated != country:
+            raise ValueError("B2C declared country conflicts with corroborated location evidence")
+        return country
+    if country not in EU_MEMBER_STATES:
+        raise ValueError(
+            "B2C non-EU 0% VAT checkout requires corroborated non-EU location evidence"
+        )
+    return country
+
+
 def regime(code: str, *, country: str | None = None) -> Regime:
     if code == EU_OSS_REGIME_CODE:
         if country is None:

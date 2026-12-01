@@ -48,6 +48,7 @@ MAX_COEXISTENCE_BODY = 256 * 1024
 MAX_BRIDGES_PER_WORKSPACE = 50
 FRESHNESS_WINDOW_SECONDS = 300
 REPLAY_TTL_DAYS = 7
+ECHO_LOOP_TTL_SECONDS = 60
 
 _DEFAULT_OUTBOUND_ADDRESSES = outbound.addresses
 _DEFAULT_OUTBOUND_REQUEST = outbound.request
@@ -698,6 +699,7 @@ def receive_webhook(
             bridge_id=bridge_id,
             direction="outbound",
             expires_at__gt=pre_now,
+            updated_at__gte=pre_now - timedelta(seconds=ECHO_LOOP_TTL_SECONDS),
             event_sha256__in=(echo_digest, raw_digest),
         )
         .exclude(state="obsolete")
@@ -740,6 +742,7 @@ def receive_webhook(
                     bridge=locked_bridge,
                     direction="outbound",
                     expires_at__gt=now,
+                    updated_at__gte=now - timedelta(seconds=ECHO_LOOP_TTL_SECONDS),
                     event_sha256__in=(echo_digest, raw_digest),
                 )
                 .exclude(state="obsolete")
@@ -811,6 +814,7 @@ def receive_webhook(
                 bridge=locked_bridge,
                 direction="outbound",
                 expires_at__gt=now,
+                updated_at__gte=now - timedelta(seconds=ECHO_LOOP_TTL_SECONDS),
                 event_sha256__in=(echo_digest, raw_digest),
             )
             .exclude(state="obsolete")

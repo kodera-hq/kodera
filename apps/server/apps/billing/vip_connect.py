@@ -36,7 +36,7 @@ from apps.workspaces.vip_entitlements import (
 )
 from core.sealing import SealError, seal, unseal
 
-from . import events
+from . import events, vat
 from .actors import Actor
 from .boosts import (
     WithdrawalWaiverRequiredError,
@@ -887,6 +887,7 @@ def create_vip_pass_checkout(
     withdrawal_waiver_statement: str | None,
     vat_number_validated: bool = False,
     locale: str = "fr",
+    corroborated_country: str | None = None,
 ) -> tuple[VipMembershipEntitlement, ProviderLink, VipCheckoutQuote]:
     """Create a pending `VipMembershipEntitlement` (reserving any negative-balance recovery into
     Stripe's `application_fee_amount` under row lock) and issue a card-only Connect Checkout session
@@ -935,7 +936,12 @@ def create_vip_pass_checkout(
             eff_country = profile.country
             eff_exempt = profile.vat_exempt
         elif customer_kind == "b2c":
-            eff_country = buyer_country.strip().upper()
+            try:
+                eff_country = vat.validate_b2c_checkout_country(
+                    buyer_country, corroborated_country=corroborated_country
+                )
+            except ValueError as exc:
+                raise VipConnectValidationError(str(exc)) from exc
             server_vies_valid = False
             eff_exempt = False
         else:

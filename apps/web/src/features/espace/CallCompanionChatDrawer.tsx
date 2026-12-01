@@ -563,6 +563,10 @@ function CallCompanionChatDrawerView({
     if (!protectionUnavailable) store.loadMembers?.(channel.roomId)
   })
 
+  useEffect(() => {
+    if (!protectionUnavailable) store.loadMembers?.(channel.roomId)
+  }, [store, channel.roomId, protectionUnavailable])
+
   const mentionMember = useStableHandler((member: MemberProfile) => {
     if (!canWrite) return
     store.loadMembers?.(channel.roomId)

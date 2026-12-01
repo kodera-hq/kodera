@@ -28,6 +28,7 @@ class ByomSecretConfig:
     model: str
     api_key: str = field(repr=False)
     region: str = "eu"
+    provider: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -39,6 +40,7 @@ class ByomSecretConfig:
             or not 1 <= len(self.api_key) <= 512
             or any(ord(ch) < 32 or ord(ch) == 127 for ch in self.api_key)
             or self.region not in {"eu", "non_eu"}
+            or self.provider not in {None, "byom", "mistral"}
         ):
             raise ByomConfigError("invalid BYOM secret configuration")
         try:
@@ -83,13 +85,16 @@ def seal_byom_config(
 ) -> bytes:
     subkey = derive_byom_subkey(master_key, organisation_id=organisation_id)
     aad = byom_aad(organisation_id=organisation_id, workspace_id=workspace_id)
+    body: dict[str, Any] = {
+        "endpoint": config.endpoint,
+        "model": config.model,
+        "api_key": config.api_key,
+        "region": config.region,
+    }
+    if config.provider is not None:
+        body["provider"] = config.provider
     payload = json.dumps(
-        {
-            "endpoint": config.endpoint,
-            "model": config.model,
-            "api_key": config.api_key,
-            "region": config.region,
-        },
+        body,
         sort_keys=True,
         separators=(",", ":"),
     ).encode("utf-8")
@@ -121,14 +126,20 @@ def unseal_byom_config(
         decoded = json.loads(plaintext.decode("utf-8"), object_pairs_hook=_unique_json_pairs)
     except (UnicodeDecodeError, ValueError) as exc:
         raise SealError("sealed BYOM config JSON is malformed") from exc
-    if not isinstance(decoded, dict) or set(decoded) != {"endpoint", "model", "api_key", "region"}:
+    if not isinstance(decoded, dict) or set(decoded) not in (
+        {"endpoint", "model", "api_key", "region"},
+        {"endpoint", "model", "api_key", "region", "provider"},
+    ):
         raise SealError("sealed BYOM config fields are invalid")
+    if "provider" in decoded and decoded["provider"] not in {"byom", "mistral"}:
+        raise SealError("sealed BYOM config provider is invalid")
     try:
         return ByomSecretConfig(
             endpoint=decoded["endpoint"],
             model=decoded["model"],
             api_key=decoded["api_key"],
             region=decoded["region"],
+            provider=decoded.get("provider"),
         )
     except ByomConfigError as exc:
         raise SealError("sealed BYOM config failed validation") from exc

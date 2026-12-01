@@ -19,7 +19,15 @@ import { LockBusy } from './store.mjs'
 import { receive, awarenessFrame } from './presence.mjs'
 const MAX_BUFFER = 2 * 1024 * 1024 + 32
 
-export function createCollabServer({key, store, origins, pollMilliseconds = 1000}) {
+export function createCollabServer({
+  key,
+  store,
+  origins,
+  pollMilliseconds = 1000,
+  awarenessAuthCacheMs = 2000,
+  maxRooms = 32,
+  maxRoomsPerOrg = 16,
+}) {
   const server = createTransformServer(key)
   const wss = new WebSocketServer({noServer: true, maxPayload: MAX_BUFFER, perMessageDeflate: false})
   const rooms = new Map(), connections = new Set()
@@ -44,15 +52,32 @@ export function createCollabServer({key, store, origins, pollMilliseconds = 1000
     else if (error instanceof LockBusy) close(socket, 1013, 'lock-busy')
     else close(socket, 1013)
   }
-  function roomFor(document, confidential = false) {
+  async function emitAwareness(socket, work) {
+    const now = performance.now()
+    if (socket.authorizedAt !== undefined && now - socket.authorizedAt < awarenessAuthCacheMs) {
+      return work()
+    }
+    const result = await store.emit(socket.claims, work)
+    socket.authorizedAt = performance.now()
+    return result
+  }
+  function roomFor(document, confidential = false, organisation = null) {
     let room = rooms.get(document)
     if (room) {
       if (room.confidential !== Boolean(confidential)) throw new TicketRefused(4403)
       return room
     }
-    if (rooms.size >= 32) throw new Error('room capacity reached')
+    if (rooms.size >= maxRooms) throw new Error('room capacity reached')
+    if (organisation !== null) {
+      let orgRooms = 0
+      for (const active of rooms.values()) {
+        if (active.organisation === organisation) orgRooms += 1
+      }
+      if (orgRooms >= maxRoomsPerOrg) throw new Error('organisation room capacity reached')
+    }
     if (confidential) {
       room = {
+        organisation,
         confidential: true,
         doc: null,
         awareness: null,
@@ -68,6 +93,7 @@ export function createCollabServer({key, store, origins, pollMilliseconds = 1000
     awareness._checkInterval?.unref?.()
     awareness.setLocalState(null)
     room = {
+      organisation,
       confidential: false,
       doc,
       awareness,
@@ -75,17 +101,31 @@ export function createCollabServer({key, store, origins, pollMilliseconds = 1000
       owners: new Map(),
       senders: new Map(),
       refreshing: false,
+      pendingAwareness: new Set(),
+      flushingAwareness: false,
     }
     rooms.set(document, room)
     awareness.on('update', ({added, updated, removed}) => {
-      const changed = [...added, ...updated, ...removed]
-      const packet = awarenessFrame(encodeAwarenessUpdate(awareness, changed))
+      for (const id of added) room.pendingAwareness.add(id)
+      for (const id of updated) room.pendingAwareness.add(id)
+      for (const id of removed) room.pendingAwareness.add(id)
+      if (room.flushingAwareness) return
+      room.flushingAwareness = true
       void (async () => {
-        for (const target of [...room.connections]) {
-          if (target.readyState !== WebSocket.OPEN) continue
-          try { await store.emit(target.claims, () => send(target, packet)) } catch (error) { failure(target, error) }
+        try {
+          while (room.pendingAwareness.size > 0 && rooms.get(document) === room) {
+            const changed = [...room.pendingAwareness]
+            room.pendingAwareness.clear()
+            const packet = awarenessFrame(encodeAwarenessUpdate(awareness, changed))
+            for (const target of [...room.connections]) {
+              if (target.readyState !== WebSocket.OPEN) continue
+              try { await emitAwareness(target, () => send(target, packet)) } catch (error) { failure(target, error) }
+            }
+          }
+        } finally {
+          room.flushingAwareness = false
         }
-      })()
+      })().catch(() => {})
     })
     return room
   }
@@ -180,13 +220,13 @@ export function createCollabServer({key, store, origins, pollMilliseconds = 1000
     socket.deliveredSnapshotEpoch = null;socket.deliveredSnapshotSeq = null;socket.epochBootstrapped = false
     socket.downlinkHeads = [];socket.deliveryChain = Promise.resolve()
     socket.confidentialSender = null;socket.confidentialSequences = new Map();socket.anonymous = true
-    let chain = Promise.resolve(), queued = 0, window = performance.now(), frames = 0, bytes = 0
+    let chain = Promise.resolve(), queued = 0, window = performance.now(), frames = 0, bytes = 0, vectorFrames = 0
     const firstFrame = setTimeout(() => close(socket, 4401), 5000)
     socket.on('error', () => close(socket, 1013))
     socket.on('message', (data, binary) => {
       if (socket.readyState !== WebSocket.OPEN) return
       const now = performance.now()
-      if (now - window >= 1000) { window = now;frames = 0;bytes = 0 }
+      if (now - window >= 1000) { window = now;frames = 0;bytes = 0;vectorFrames = 0 }
       frames += 1;bytes += data.byteLength
       if (frames > 60 || bytes > 4 * 1024 * 1024 || queued >= 8 || pendingBytes + data.byteLength > 16 * 1024 * 1024) { close(socket, 1008);return }
       queued += 1;pendingBytes += data.byteLength
@@ -209,8 +249,15 @@ export function createCollabServer({key, store, origins, pollMilliseconds = 1000
           }
           await enqueueDelivery(socket, () => store.admit(claims, payload => {
             if (socket.readyState !== WebSocket.OPEN) return
-            const room = roomFor(claims.document, claims.confidential)
-            if (room.connections.size >= 32 || [...connections].filter(peer => peer.claims?.identity === claims.identity).length >= 4) throw new Error('connection capacity reached')
+            if ([...connections].filter(peer => peer.claims?.identity === claims.identity).length >= 4) {
+              throw new Error('connection capacity reached')
+            }
+            const existingRoom = rooms.get(claims.document)
+            if (existingRoom) {
+              if (existingRoom.confidential !== Boolean(claims.confidential)) throw new TicketRefused(4403)
+              if (existingRoom.connections.size >= 32) throw new Error('connection capacity reached')
+            }
+            const room = roomFor(claims.document, claims.confidential, claims.organisation)
             socket.claims = claims;socket.revision = payload.revision
             socket.anonymous = false;unauthenticated -= 1;clearTimeout(firstFrame)
             room.connections.add(socket)
@@ -395,6 +442,8 @@ export function createCollabServer({key, store, origins, pollMilliseconds = 1000
         const room = rooms.get(socket.claims.document)
         if (!room) throw new TicketRefused(4403)
         if (message.kind === 'vector') {
+          vectorFrames += 1
+          if (vectorFrames > 4) { close(socket, 1008);return }
           await store.deliver(socket.claims, ({state, revision}) => {
             send(socket, snapshotFrame(storedDiff(state, message.body)));socket.revision = revision
           })
@@ -407,9 +456,9 @@ export function createCollabServer({key, store, origins, pollMilliseconds = 1000
             catch (error) { failure(target, error) }
           }
         } else if (message.kind === 'awareness') {
-          await store.emit(socket.claims, () => applyAwarenessUpdate(room.awareness, receive(message.body, socket, room), socket))
+          await emitAwareness(socket, () => applyAwarenessUpdate(room.awareness, receive(message.body, socket, room), socket))
         } else {
-          await store.emit(socket.claims, () => send(socket, awarenessFrame(encodeAwarenessUpdate(room.awareness, [...room.awareness.getStates().keys()]))))
+          await emitAwareness(socket, () => send(socket, awarenessFrame(encodeAwarenessUpdate(room.awareness, [...room.awareness.getStates().keys()]))))
         }
       }).catch(error => failure(socket, error)).finally(() => { queued -= 1;pendingBytes -= data.byteLength })
     })

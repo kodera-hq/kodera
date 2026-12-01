@@ -14,6 +14,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useSyncExternalStore,
 } from 'react'
@@ -211,13 +212,27 @@ function MessageTimelineView({
   const unnamed = t('console.workspace.members.unnamed')
   const rawMembers =
     roomId !== null ? (store.getRoster?.(roomId) ?? store.getMembers?.(roomId)) : undefined
-  const mentionMembers: readonly MentionMember[] | undefined =
-    rawMembers === undefined
-      ? undefined
-      : rawMembers.map((member) => ({
-          userId: member.userId,
-          name: safeDisplayName(member.name, member.userId, unnamed),
-        }))
+  const mentionMembers: readonly MentionMember[] | undefined = useMemo(
+    () =>
+      rawMembers === undefined
+        ? undefined
+        : rawMembers.map((member) => ({
+            userId: member.userId,
+            name: safeDisplayName(member.name, member.userId, unnamed),
+          })),
+    [rawMembers, unnamed]
+  )
+  const needsRosterForMentionPills = useMemo(() => {
+    if (roomId === null) return false
+    const known = new Set((mentionMembers ?? []).map((member) => member.userId))
+    return timeline.some((msg) => {
+      if (msg.mentionPills === undefined || msg.mentionPills.length === 0) return false
+      return msg.mentionPills.some((pill) => pill.userId !== msg.sender && !known.has(pill.userId))
+    })
+  }, [roomId, timeline, mentionMembers])
+  useEffect(() => {
+    if (roomId !== null && needsRosterForMentionPills) store.loadMembers?.(roomId)
+  }, [store, roomId, needsRosterForMentionPills])
   /** A day divider's label: « Aujourd’hui », « Hier », or the date, with its year if not this one. */
   const today = useCalendarToday()
   function dayLabel(day: string, ts: number): string {

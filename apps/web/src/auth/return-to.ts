@@ -6,7 +6,18 @@
 
 const RETURN_TO_KEY = 'kodera.web.auth.returnTo'
 
+function isSafeReturnToPath(path: string | null): path is string {
+  if (path === null || path.length === 0) return false
+  if (!path.startsWith('/') || path.startsWith('//') || path.includes('\\')) return false
+  for (let i = 0; i < path.length; i += 1) {
+    const code = path.charCodeAt(i)
+    if (code < 0x20 || code === 0x7f) return false
+  }
+  return true
+}
+
 export function rememberReturnTo(path: string): void {
+  if (!isSafeReturnToPath(path)) return
   try {
     window.sessionStorage.setItem(RETURN_TO_KEY, path)
   } catch {
@@ -17,7 +28,7 @@ export function rememberReturnTo(path: string): void {
 export function hasReturnTo(): boolean {
   try {
     const path = window.sessionStorage.getItem(RETURN_TO_KEY)
-    return path !== null && path.length > 0
+    return isSafeReturnToPath(path)
   } catch {
     return false
   }
@@ -30,7 +41,7 @@ export function consumeReturnTo(): string {
   try {
     const path = window.sessionStorage.getItem(RETURN_TO_KEY)
     window.sessionStorage.removeItem(RETURN_TO_KEY)
-    return path ?? '/'
+    return isSafeReturnToPath(path) ? path : '/'
   } catch {
     return '/'
   }

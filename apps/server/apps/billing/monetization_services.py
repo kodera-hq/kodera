@@ -20,7 +20,7 @@ from apps.orgs.actor_selectors import TenantCaller
 from apps.workspaces.selectors import workspace_id_for
 from services.identity.access_tokens import VerifiedAccessToken
 
-from . import boosts, dac7, payments as payments_pkg, vip_connect
+from . import boosts, dac7, payments as payments_pkg, vat, vip_connect
 from .access import READERS
 from .callers import BillingNotFoundError, require_role, tenant_caller
 from .models import (
@@ -477,6 +477,7 @@ def issue_marketplace_connect_checkout_link(
     provider_idempotency_key: str | None = None,
     checkout_expires_at: datetime | None = None,
     provider: Any | None = None,
+    corroborated_country: str | None = None,
 ) -> dict[str, Any]:
     """Quote EU OSS / B2B VAT and issue a web-only Stripe Connect Checkout link outside `transaction.atomic()`."""
     if connection.in_atomic_block:
@@ -500,7 +501,12 @@ def issue_marketplace_connect_checkout_link(
         eff_country = profile.country
         eff_exempt = profile.vat_exempt
     elif customer_kind == "b2c":
-        eff_country = buyer_country.strip().upper()
+        try:
+            eff_country = vat.validate_b2c_checkout_country(
+                buyer_country, corroborated_country=corroborated_country
+            )
+        except ValueError as exc:
+            raise vip_connect.VipConnectValidationError(str(exc)) from exc
         server_vies_valid = False
         eff_exempt = False
     else:
