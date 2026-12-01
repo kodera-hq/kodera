@@ -546,11 +546,12 @@ finishes the job `failed` with `step_failed` under its new claim and fence. Deat
 projection is safe to resume in the same way. The existing attempt budget and exhausted-orphan
 rule (§5.2) still take precedence over a new claim; recovery does not override exhaustion.
 
-The real-worker acceptance in `tests/worker/test_failed_dispatch_recovery.py` kills a synthetic
-backup worker after failed-dispatch closure and again after claim recovery, and must prove
-convergence without another provider call. The gap `worker:resume-failed-dispatch` remains listed until that
-PostgreSQL, SIGKILL and recovery-removal acceptance has passed in CI. This source change binds no
-production kind; the other G1.5-C gaps and empty production registry remain in force.
+Status: Implemented and covered by `tests/worker/test_failed_dispatch_projection.py` and
+`test_failed_dispatch_recovery.py`. The real-worker acceptance kills a synthetic backup worker
+after failed-dispatch closure and again after claim recovery, proving higher-fence convergence
+without another provider call, immutable terminal proof and stale-writer refusal. A recovery-removal
+mutation fails convergence. The gap `worker:resume-failed-dispatch` is retired from
+`worker/registry.py`; no production kind is bound.
 
 The live advisory locks a claim takes stay held by the calling session until the runner calls
 `release_live_locks` or finishes the job, or the session ends. On any exit that does not commit a
@@ -744,7 +745,14 @@ A write that names a step or a dispatch refuses one the job does not have: `reco
   An exception has an unknown commit outcome and never grants replay permission. A subsequent
   legitimate claim reads retained state. Historical already-succeeded rows with absent/conflicting
   output and operator-completed history are not rewritten; exhausted-orphan policy is unchanged.
-  The production registry and all gap IDs remain unchanged pending measured remote acceptance.
+  Status: Implemented and covered by `tests/worker/test_completed_dispatch_projection.py` and
+  `test_completed_dispatch_recovery.py`, including worker deaths, lost commit acknowledgements,
+  higher-fence recovery, immutable terminal proof, stale-writer refusal and retained reservations
+  for unresolved effects. The gap `worker:completed-dispatch-step-refused` is retired from
+  `worker/registry.py`. `PRODUCTION = Registry(())` remains empty: descendant termination
+  (`worker:kill-all-descendants`), kind-filter starvation (`worker:kind-claim-starvation`) and external
+  provider idempotency (`worker:provider-idempotency`) remain open and independently refusal-tested
+  in `tests/worker/test_worker_execution.py`.
 - `finish_job(succeeded)` requires every step `succeeded` or `skipped`, no open dispatch and no
   non-terminal sub-job. `finish_job(failed)` requires an `error_code`, no open dispatch and no
   non-terminal sub-job; with either, the runner holds for reconciliation instead. Either ends the

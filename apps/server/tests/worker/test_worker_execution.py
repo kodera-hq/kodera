@@ -1987,10 +1987,8 @@ def production_refusals(tree: Path) -> list[str]:
 
 def test_no_kind_is_served_in_production_while_a_g15c_gap_is_open() -> None:
     assert G15C_GAPS == (
-        "worker:resume-failed-dispatch",
         "worker:kill-all-descendants",
         "worker:kind-claim-starvation",
-        "worker:completed-dispatch-step-refused",
         "worker:provider-idempotency",
     )
     assert production_refusals(ROOT) == []
@@ -2008,10 +2006,41 @@ def test_the_production_check_sees_a_kind_registered_while_gaps_are_open(tmp_pat
     )
     assert production_refusals(tree) == [
         "the production registry serves backup while G1.5-C gaps are open: "
-        "worker:resume-failed-dispatch, worker:kill-all-descendants, "
-        "worker:kind-claim-starvation, worker:completed-dispatch-step-refused, "
+        "worker:kill-all-descendants, worker:kind-claim-starvation, "
         "worker:provider-idempotency"
     ]
+
+
+@pytest.mark.parametrize(
+    "remaining",
+    [
+        ("worker:kill-all-descendants",),
+        ("worker:kind-claim-starvation",),
+        ("worker:provider-idempotency",),
+        (),
+    ],
+)
+def test_each_remaining_gap_independently_refuses_production_registration(
+    tmp_path: Path, remaining: tuple[str, ...]
+) -> None:
+    # Model closing every other gap in a disposable copy. The empty case proves the check
+    # refuses because a blocker remains, rather than unconditionally rejecting every kind.
+    tree = weakened_worker(
+        tmp_path / "tree",
+        "worker/registry.py",
+        "PRODUCTION = Registry(())",
+        f"G15C_GAPS = {remaining!r}\n"
+        "PRODUCTION = Registry(\n"
+        "    StepPlan('backup', seq, spec.name, convergent=False)\n"
+        "    for seq, spec in enumerate(KINDS['backup'].steps, start=1)\n"
+        ")",
+    )
+    assert production_refusals(tree) == (
+        [f"the production registry serves backup while G1.5-C gaps are open: {remaining[0]}"]
+        if remaining
+        else []
+    )
+    assert PRODUCTION.kinds == frozenset()
 
 
 # ------------------------------------------------------------------ files read while written ----
