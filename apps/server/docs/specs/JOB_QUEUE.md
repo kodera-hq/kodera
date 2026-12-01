@@ -382,7 +382,12 @@ class IdempotencyKeyReuse(Exception): ...
 
 
 def enqueue_job(*, request: JobRequest, apply_desired_state: Callable[[], None]) -> Enqueued: ...
-def claim_job(*, runner_id: str, job_id: UUID | None = None) -> Claim | ClaimRefused | None: ...
+def claim_job(
+    *,
+    runner_id: str,
+    job_id: UUID | None = None,
+    served_kinds: Collection[str] | None = None,
+) -> Claim | ClaimRefused | None: ...
 def renew_lease(*, claim: Claim) -> bool: ...
 def record_step(
     *,
@@ -441,10 +446,11 @@ on a constraint or a trigger raising, even where the database guards the same ru
 (§7). `ClaimRefused.reason` is one of `not_claimable`,
 `waiting_on_dependency`, `prerequisite_failed`, `session_holds_lock`, `reservation_conflict`,
 `delivery_in_flight`, `earlier_request`, `live_lock_busy` and `parent_not_running`;
-`DecisionRefused.reason` is one of §3.3's. `not_claimable` covers four causes — a status other than
-`queued` or `orphaned`, a `not_before` still ahead, a row another transaction holds, and a top-level
-job with no place yet — and telling them apart in the reason is left to the implementation change
-(§9.3). A `ReconciliationDecision` whose `exit` or `operation_outcome` is outside its closed set is a
+`DecisionRefused.reason` is one of §3.3's. `not_claimable` covers five causes — a status other than
+`queued` or `orphaned`, a `not_before` still ahead, a row another transaction holds, a top-level
+job with no place yet, or a kind outside the caller's `served_kinds` — and telling them apart in the
+reason is left to the implementation change (§9.3). A `ReconciliationDecision` whose `exit` or
+`operation_outcome` is outside its closed set is a
 programming error: the decision functions raise `ValueError` for it, before anything else, and
 return no refusal.
 
@@ -479,12 +485,23 @@ transaction. A domain `AuditEvent` of the caller's own is written by the caller 
 
 ### 4.2 Claiming
 
-`claim_job` first commits the promotion of §5.3. It then claims the named job, or with no `job_id`
+When `served_kinds` is supplied, `claim_job` rejects a bare `str` or `bytes` with `TypeError` and
+any unknown kind with `ValueError`, before caller-transaction validation or any SQL statement. It
+freezes the collection as a `frozenset[str]` for the whole call. `None` retains global FIFO.
+
+For valid arguments, `claim_job` first commits the promotion of §5.3, including when the served
+set is empty. Promotion covers all due jobs, regardless of the served set. It then claims the named
+job, or with no `job_id`
 **scans**: it reads the rows with `status IN ('queued', 'orphaned')` and `not_before <=
 clock_timestamp()` and `cancellation_requested_by_job_id IS NULL`, ordered
 `(parent_job_id IS NULL, lock_requested_at NULLS FIRST, id)`, runs the
 claim below on each in turn, and returns the first claim that succeeds, or `None` when none does.
-That order reads sub-jobs first: they take no lock, and their parent is holding its locks for them.
+With `served_kinds` supplied, the scan includes only `kind = ANY(served_kinds)`; an empty set
+scans nothing and returns `None`. A named job outside the supplied set is refused `not_claimable`
+after its row is locked, before dependency handling or any lock checks. The worker passes its
+registry's entire served set, including when it offers a candidate by id.
+
+That scan order reads sub-jobs first: they take no lock, and their parent is holding its locks for them.
 It then reads the top-level rows that hold no place — a dependent whose dependency is not terminal
 is refused and passed over, and one whose dependency failed is failed `prerequisite_failed` by this
 read, which is how such a job ever gets its `job.failed` — and last the placed rows in request
@@ -592,6 +609,12 @@ the session itself and the future cutoff-ownership fence. A refusal carries the 
 2. **Request order.** No top-level job with an earlier `(lock_requested_at, id)` that is still
    claimable and unclaimed needs a lock, of either class, that conflicts with the set
    (`earlier_request`). Sub-jobs never carry `lock_requested_at` and never count here.
+   With `served_kinds` supplied, only earlier jobs in that entire set compete: an earlier
+   conflicting job of another served kind retains priority, while an unserved queued kind cannot
+   starve the served kinds. `None` keeps global request order. This scope affects only candidates
+   and this request-order check: session locks, the cancellation cutoff, active reservations,
+   deliveries, live advisory locks and check 4 retain their full checks across all kinds. An
+   already-claimed excluded kind still blocks conflicting work through its reservations or live locks.
 3. **Live locks, never waiting.** Each lock is taken with `pg_try_advisory_lock` or
    `pg_try_advisory_lock_shared`, in the fixed order organisation then tenant. If one is refused,
    every lock this claim took is released before it returns (`live_lock_busy`).

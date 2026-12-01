@@ -499,8 +499,8 @@ def test_second_claim_transaction_is_checked(
     original = _claim._claim_one
     visited: list[Any] = []
 
-    def after_first(job: Any, runner: str) -> Any:
-        result = original(job, runner)
+    def after_first(job: Any, runner: str, served_kinds: frozenset[str] | None = None) -> Any:
+        result = original(job, runner, served_kinds)
         visited.append(job)
         if len(visited) == 1 and change:
             with connection.cursor() as cursor:

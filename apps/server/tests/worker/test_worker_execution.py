@@ -1240,7 +1240,32 @@ def check_no_realm_kind_is_served_before_g15c(tmp: Path) -> None:
             raise AssertionError(f"the registry serves {kind} before G1.5-C (lane decision W4)")
 
 
+def check_claim_uses_the_entire_served_set(tmp: Path) -> None:
+    served = Registry([*_complete_plans("backup"), *_complete_plans("provision")])
+    runner = Runner(runner_id="scoped", registry=served, provider=mock.Mock())
+    claim = Claim(uuid.uuid4(), 1, runner.runner_id)
+    with (
+        mock.patch(
+            "apps.jobs.runner_selectors.claimable_job_ids", return_value=[claim.job_id]
+        ) as scan,
+        mock.patch("apps.jobs._claim.claim_job", return_value=claim) as claiming,
+    ):
+        result = runner._claim()
+    assert claiming.call_args.kwargs.get("served_kinds") == frozenset({"backup", "provision"}), (
+        "the claim did not carry the registry's entire served set"
+    )
+    claiming.assert_called_once_with(
+        runner_id=runner.runner_id, job_id=claim.job_id, served_kinds=served.kinds
+    )
+    scan.assert_called_once_with(kinds=served.kinds)
+    assert result is not None and result[0] == claim
+
+
 OWNERS: dict[str, tuple[Callable[[Path], None], str]] = {
+    "claim_unscoped_to_served_kinds": (
+        check_claim_uses_the_entire_served_set,
+        "the claim did not carry the registry's entire served set",
+    ),
     "lease_survives_failed_renewals": (
         check_two_failed_renewals_lose_the_lease,
         "the lease was not given up after two failed renewals in a row",
@@ -1421,6 +1446,69 @@ def test_every_worker_mutant_has_an_owning_check() -> None:
     runner_tests = (HERE / "test_worker_runner.py").read_text()
     for flag, owner in DATABASE_OWNED.items():
         assert owner.split("::")[1] in runner_tests and f'"{flag}"' in runner_tests, owner
+
+
+@pytest.mark.parametrize(
+    "scope", ["provision", b"provision", ("unknown_kind",), ("provision", "unknown_kind")]
+)
+def test_invalid_claim_scope_is_rejected_before_transaction_checks_or_sql(scope: Any) -> None:
+    from apps.jobs import _claim
+
+    with (
+        mock.patch.object(_claim, "require_no_transaction") as nesting,
+        mock.patch.object(_claim, "connection") as connection,
+        mock.patch.object(_claim, "promote") as promotion,
+    ):
+        with pytest.raises((TypeError, ValueError)):
+            _claim.claim_job(runner_id="invalid", served_kinds=scope)
+    nesting.assert_not_called()
+    connection.cursor.assert_not_called()
+    promotion.assert_not_called()
+
+
+@pytest.mark.parametrize("by_id", [False, True])
+def test_claim_freezes_scope_before_promotion_and_passes_it_to_each_candidate(by_id: bool) -> None:
+    from apps.jobs import _claim
+
+    job_id = uuid.uuid4()
+    claim = Claim(job_id, 1, "frozen")
+    scope = ["provision"]
+    with (
+        mock.patch.object(_claim, "require_no_transaction"),
+        mock.patch.object(_claim, "promote", side_effect=lambda: scope.append("realm_update")),
+        mock.patch.object(_claim, "_scan", return_value=[job_id]) as scan,
+        mock.patch.object(_claim, "_claim_one", return_value=claim) as claiming,
+    ):
+        assert (
+            _claim.claim_job(
+                runner_id="frozen", job_id=job_id if by_id else None, served_kinds=scope
+            )
+            == claim
+        )
+    claiming.assert_called_once_with(job_id, "frozen", frozenset({"provision"}))
+    if by_id:
+        scan.assert_not_called()
+    else:
+        scan.assert_called_once_with(frozenset({"provision"}))
+
+
+def test_empty_scope_still_promotes_before_scanning_nothing() -> None:
+    from apps.jobs import _claim
+
+    with (
+        mock.patch.object(_claim, "require_no_transaction"),
+        mock.patch.object(_claim, "promote") as promotion,
+        mock.patch.object(_claim, "_scan", wraps=_claim._scan) as scan,
+        mock.patch.object(_claim, "_claim_one") as claiming,
+        mock.patch.object(_claim, "connection") as connection,
+    ):
+        calls = mock.Mock()
+        calls.attach_mock(promotion, "promote")
+        calls.attach_mock(scan, "scan")
+        assert _claim.claim_job(runner_id="empty", served_kinds=()) is None
+    assert calls.mock_calls == [mock.call.promote(), mock.call.scan(frozenset())]
+    claiming.assert_not_called()
+    connection.cursor.assert_not_called()
 
 
 # --------------------------------------------------------------------- the lease keeper ----
@@ -1988,7 +2076,6 @@ def production_refusals(tree: Path) -> list[str]:
 def test_no_kind_is_served_in_production_while_a_g15c_gap_is_open() -> None:
     assert G15C_GAPS == (
         "worker:kill-all-descendants",
-        "worker:kind-claim-starvation",
         "worker:provider-idempotency",
     )
     assert production_refusals(ROOT) == []
@@ -2006,8 +2093,7 @@ def test_the_production_check_sees_a_kind_registered_while_gaps_are_open(tmp_pat
     )
     assert production_refusals(tree) == [
         "the production registry serves backup while G1.5-C gaps are open: "
-        "worker:kill-all-descendants, worker:kind-claim-starvation, "
-        "worker:provider-idempotency"
+        "worker:kill-all-descendants, worker:provider-idempotency"
     ]
 
 
@@ -2015,7 +2101,6 @@ def test_the_production_check_sees_a_kind_registered_while_gaps_are_open(tmp_pat
     "remaining",
     [
         ("worker:kill-all-descendants",),
-        ("worker:kind-claim-starvation",),
         ("worker:provider-idempotency",),
         (),
     ],
