@@ -105,7 +105,8 @@ DISCOVERY_SCHEMAS = (
 # Rebound at 0.63.0: receiveStripeWebhook api_version enum gains 2025-02-24.acacia and samourai_project prose; discovery unchanged (APPROVED_SHA invariant; UNCHANGED_SHA hashes non-discovery surfaces).
 # Rebound at 0.64.0: additive workspace destinations; discovery schemas and operation unchanged.
 # Rebound at 0.65.0: optional invite preview ownership; discovery is unchanged.
-UNCHANGED_SHA = "870d0ca22b17087c5215f79f6921a55a00ca368437c90e55f8e2e08395f6d620"
+# Rebound at 0.65.1: link expiry example timestamps refreshed; discovery is unchanged.
+UNCHANGED_SHA = "a0e8c2f1cabddc073fedee7b9561b456f102eedadf28a548dcc8564788d4db63"
 # Approved schema/key semantics; prose is removed before hashing.
 # Rebound at 0.26.0: discoverRealm declares 403 forbidden, a browser request refused from its
 # headers before any quota charge; the rest of the discovery wire is unchanged.
