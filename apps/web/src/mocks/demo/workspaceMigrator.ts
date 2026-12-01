@@ -27,7 +27,13 @@ const DEMO_BRIDGE_ID = '01950000-0000-7000-8000-000000000903'
 const DEMO_BATCH_ID = '01950000-0000-7000-8000-000000000904'
 
 function parseImportSource(value: unknown): ImportSource {
-  return value === 'discord' || value === 'notion' ? value : 'slack'
+  return value === 'discord' || value === 'notion' || value === 'markdown' ? value : 'slack'
+}
+
+// Notion and Markdown both import as native documents (no channels/messages); only Notion
+// carries CSV collections, so collection counts stay Notion-only.
+function isNativeDocumentSource(source: ImportSource): boolean {
+  return source === 'notion' || source === 'markdown'
 }
 
 function parseBridgeSource(value: unknown): BridgeSource {
@@ -44,18 +50,19 @@ export function workspaceMigratorDemoHandlers(
     http.post(`${workspace}/imports/preview`, async ({ request }) => {
       const raw = (await request.json().catch(() => ({}))) as Record<string, unknown>
       const source = parseImportSource(raw['source'])
+      const docSource = isNativeDocumentSource(source)
       const owner = seed.memberships(new Date())[0]
       const body = {
         source,
         archive_sha256: DEMO_ARCHIVE_SHA256,
         dry_run: true,
         counts: {
-          channels_total: source === 'notion' ? 0 : 3,
-          channels_existing: 1,
-          channels_to_create: source === 'notion' ? 0 : 2,
-          messages_total: source === 'notion' ? 0 : 24,
-          thread_replies_total: source === 'notion' ? 0 : 6,
-          docs_pages_total: source === 'notion' ? 8 : 0,
+          channels_total: docSource ? 0 : 3,
+          channels_existing: docSource ? 0 : 1,
+          channels_to_create: docSource ? 0 : 2,
+          messages_total: docSource ? 0 : 24,
+          thread_replies_total: docSource ? 0 : 6,
+          docs_pages_total: docSource ? 8 : 0,
           collections_total: source === 'notion' ? 1 : 0,
           collection_rows_total: source === 'notion' ? 5 : 0,
           members_matched: 1,
@@ -79,6 +86,7 @@ export function workspaceMigratorDemoHandlers(
     http.post(`${workspace}/imports/execute`, async ({ request }) => {
       const raw = (await request.json().catch(() => ({}))) as Record<string, unknown>
       const source = parseImportSource(raw['source'])
+      const docSource = isNativeDocumentSource(source)
       const owner = seed.memberships(new Date())[0]
       const hasChannelMap =
         typeof raw['channelMap'] === 'object' &&
@@ -91,7 +99,7 @@ export function workspaceMigratorDemoHandlers(
         dry_run: false,
         archive_sha256: DEMO_ARCHIVE_SHA256,
         complete: !hasChannelMap,
-        imported: source === 'notion' ? 8 : 0,
+        imported: docSource ? 8 : 0,
         reused: 0,
         remaining: 0,
         omitted_assets: 0,

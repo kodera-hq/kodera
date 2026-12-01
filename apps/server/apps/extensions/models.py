@@ -128,7 +128,7 @@ class ImportBatch(StoredModel):
             ),
             models.CheckConstraint(
                 name="extension_import_source",
-                condition=Q(source__in=("slack", "discord", "notion")),
+                condition=Q(source__in=("slack", "discord", "notion", "markdown")),
             ),
             models.CheckConstraint(
                 name="extension_import_state",

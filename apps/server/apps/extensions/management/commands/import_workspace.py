@@ -13,7 +13,9 @@ class Command(BaseCommand):
 
     def add_arguments(self, parser: CommandParser) -> None:
         parser.add_argument("--organisation", type=UUID, required=True)
-        parser.add_argument("--source", choices=("slack", "discord", "notion"), required=True)
+        parser.add_argument(
+            "--source", choices=("slack", "discord", "notion", "markdown"), required=True
+        )
         parser.add_argument("--archive", type=str, required=True)
         parser.add_argument("--max-objects", type=int, default=25)
         parser.add_argument(

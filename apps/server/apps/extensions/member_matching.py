@@ -16,6 +16,7 @@ SOURCE_LABELS: dict[str, str] = {
     "slack": "Slack",
     "discord": "Discord",
     "notion": "Notion",
+    "markdown": "Markdown",
 }
 
 

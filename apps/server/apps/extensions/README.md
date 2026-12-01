@@ -48,14 +48,16 @@ attempt. That attestation is labelled as such and is retained immutably with its
 
 ## Offline native imports
 
-`import_workspace --organisation UUID --source slack|discord|notion --archive PATH` takes its
+`import_workspace --organisation UUID --source slack|discord|notion|markdown --archive PATH` takes its
 customer token on stdin and processes at most 25 new/refused objects per invocation. Repeated
 invocations resume using durable workspace/source/object digest mappings. Exact reruns reuse
 native ids and preserve local edits; changed source objects conflict. Current access is checked
 on every item and replay. Quota or permission refusals never leave a partially written page/row.
 
 Supported inputs are Slack channel exports with users/channel manifests and dated JSON files;
-a Discord channel JSON export; and Notion Markdown/CSV ZIP trees. Native pages retain source
+a Discord channel JSON export; Notion Markdown/CSV ZIP trees; and generic Markdown ZIP archives
+(`source=markdown`, where `.md` entries become native page hierarchies without Notion 32-hex title
+stripping or CSV collection inference, and admitted non-Markdown entries report as omitted assets). Native pages retain source
 author names/ids and timestamps as explicit imported attribution; the actual Core creator stays
 the authenticated member. Folder/channel hierarchy becomes native parent links. CSV columns
 infer bounded text/number/checkbox/date properties and create real table Collections with native

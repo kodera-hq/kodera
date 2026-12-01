@@ -14132,7 +14132,7 @@ export interface components {
             envelopes: components["schemas"]["ConfidentialEnvelope"][];
         };
         /** @enum {string} */
-        WorkspaceImportSource: "slack" | "discord" | "notion";
+        WorkspaceImportSource: "slack" | "discord" | "notion" | "markdown";
         WorkspaceImportPreviewRequest: {
             source: components["schemas"]["WorkspaceImportSource"];
             /** @description Inline base64-encoded ZIP archive strictly smaller than 512 KiB; mutually exclusive with attachmentId. */
