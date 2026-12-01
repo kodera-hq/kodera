@@ -198,7 +198,13 @@ class Runner:
 
         for job_id in claimable_job_ids(kinds=self.registry.kinds):
             asked = time.monotonic()
-            result = claim_job(runner_id=self.runner_id, job_id=job_id)
+            result = claim_job(
+                runner_id=self.runner_id,
+                job_id=job_id,
+                served_kinds=(
+                    None if mutants.on("claim_unscoped_to_served_kinds") else self.registry.kinds
+                ),
+            )
             if isinstance(result, Claim):
                 return result, asked
         return None

@@ -76,14 +76,15 @@ WHERE ended_at IS NULL AND job_id <> %(job)s AND lock_class = %(class)s AND lock
 LIMIT 1
 """
 
-# Check 2: earlier placed, claimable, unclaimed top-level jobs sharing a key. Whether one conflicts
-# is decided from its lock set.
+# Check 2: earlier placed, claimable, unclaimed top-level jobs sharing a key, across the caller's
+# entire served set (or all kinds when unrestricted). Whether one conflicts is decided from its lock set.
 EARLIER_REQUESTS = """
 SELECT e.kind, e.organisation_id, e.tenant_id FROM jobs_job e
 LEFT JOIN jobs_job d ON d.id = e.depends_on_job_id
 WHERE e.id <> %(job)s AND e.parent_job_id IS NULL AND e.status IN ('queued', 'orphaned')
   AND e.lock_requested_at IS NOT NULL AND e.not_before <= clock_timestamp()
   AND (e.depends_on_job_id IS NULL OR d.status = 'succeeded')
+  AND (%(served_kinds)s::text[] IS NULL OR e.kind = ANY(%(served_kinds)s::text[]))
   AND (e.lock_requested_at, e.id) < (%(placed)s, %(job)s)
   AND (e.organisation_id = %(organisation)s OR e.tenant_id = %(tenant)s)
 """

@@ -21,6 +21,8 @@ from core import faults
 
 FLAGS: frozenset[str] = frozenset(
     {
+        # worker/runner.py: FIFO competitors include kinds the registry cannot serve.
+        "claim_unscoped_to_served_kinds",
         # worker/lease.py: the runner keeps working after two failed renewals in a row.
         "lease_survives_failed_renewals",
         # worker/lease.py: a renewal the database refused counts as one failure, not a loss.

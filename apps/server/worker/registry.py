@@ -103,12 +103,11 @@ class Registry:
 # non-empty PRODUCTION until this tuple is empty, and deleting an id is the act that says it closed.
 # Failed-dispatch projection/recovery and completed-dispatch acknowledgement/recovery are covered
 # by tests/worker/test_failed_dispatch_*.py and test_completed_dispatch_*.py; they are no longer gaps.
+# Kind-scoped claim fairness is covered by tests/worker/test_kind_claim_starvation.py.
 G15C_GAPS: tuple[str, ...] = (
     # The kill reaches the step's process group only: a setsid() descendant escapes it. With it,
     # PR_SET_DUMPABLE 0 in boot.enter().
     "worker:kill-all-descendants",
-    # A kind-filtered claim can starve behind an unserved earlier kind of the same organisation.
-    "worker:kind-claim-starvation",
     # A provider call duplicated when a worker dies after its send (the handoff's lock ends at the
     # send, the call runs on) is closed only by provider-side idempotency keyed by (job, step),
     # never by the fence, which a reclaim moves.
