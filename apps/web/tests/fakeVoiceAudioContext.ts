@@ -20,7 +20,11 @@ export class FakeVoiceAudioContext {
   sources: ReturnType<typeof fakeSource>[] = []
   resume = vi.fn().mockResolvedValue(undefined)
   close = vi.fn().mockResolvedValue(undefined)
-  decodeAudioData = vi.fn(async (_bytes: ArrayBuffer) => ({ duration: 10 }))
+  decodeAudioData = vi.fn(async (_bytes: ArrayBuffer) => ({
+    duration: 10,
+    length: 480_000,
+    numberOfChannels: 1,
+  }))
 
   constructor() {
     FakeVoiceAudioContext.instances.push(this)

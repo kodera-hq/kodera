@@ -146,9 +146,15 @@ const CALENDAR_DAY = new Intl.DateTimeFormat('en-GB', {
   timeZone: TIME_ZONE,
 })
 
+const MAX_DATE_MS = 8_640_000_000_000_000
+
+export function clampTimestamp(ms: number): number {
+  return Number.isFinite(ms) ? Math.max(-MAX_DATE_MS, Math.min(MAX_DATE_MS, ms)) : 0
+}
+
 export function calendarDay(ms: number): string {
   const parts = Object.fromEntries(
-    CALENDAR_DAY.formatToParts(new Date(ms)).map((part) => [part.type, part.value])
+    CALENDAR_DAY.formatToParts(new Date(clampTimestamp(ms))).map((part) => [part.type, part.value])
   )
   return `${parts.year}-${parts.month}-${parts.day}`
 }
@@ -179,6 +185,6 @@ export function formatDayDivider(ms: number, locale: Locale, withYear: boolean):
     })
     DAY_DIVIDER.set(key, format)
   }
-  const text = format.format(new Date(ms))
+  const text = format.format(new Date(clampTimestamp(ms)))
   return text.charAt(0).toLocaleUpperCase(LOCALE_TAG[locale]) + text.slice(1)
 }

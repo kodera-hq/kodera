@@ -650,3 +650,59 @@ def test_cancelled_or_inactive_booking_reservations_release_host_slots(world, op
         calendar_services._collect_host_busy_intervals(pages[1], range_start=start, range_end=end)
         == []
     )
+
+
+def test_non_organizer_admin_cannot_relax_busy_only_event_visibility(world):
+    org, workspace, members, tokens = world
+    start = (timezone.now() + timedelta(days=1)).replace(hour=14, minute=0, second=0, microsecond=0)
+    end = start + timedelta(minutes=45)
+    ev = CalendarEvent.objects.create(
+        organisation=org,
+        workspace=workspace,
+        organizer_membership=members[3],
+        uid="busy-privacy-guard@kodera.calendar",
+        title="Confidential Medical Appointment",
+        description="Private notes",
+        location="Clinic",
+        visibility="busy_only",
+        starts_at=start,
+        ends_at=end,
+        timezone="UTC",
+    )
+    for target_vis in ("workspace", "private"):
+        with pytest.raises(calendar_services.CalendarRefusalError) as refused:
+            calendar_services.update_calendar_event(
+                verified=tokens[1],
+                organisation_id=org.id,
+                event_id=ev.id,
+                expected_rev=ev.revision,
+                body={"visibility": target_vis},
+                request_id=str(uuid4()),
+            )
+        assert refused.value.status == 403
+    ev.refresh_from_db()
+    assert ev.visibility == "busy_only"
+    # Non-organizer admin status update remains redacted in the response payload.
+    serialized, _ = calendar_services.update_calendar_event(
+        verified=tokens[1],
+        organisation_id=org.id,
+        event_id=ev.id,
+        expected_rev=ev.revision,
+        body={"status": "cancelled"},
+        request_id=str(uuid4()),
+    )
+    assert serialized["title"] == "Occupé"
+    assert serialized["description"] == ""
+    assert serialized["location"] == ""
+    # Event organizer can relax their own busy_only visibility.
+    ev.refresh_from_db()
+    own_serialized, _ = calendar_services.update_calendar_event(
+        verified=tokens[3],
+        organisation_id=org.id,
+        event_id=ev.id,
+        expected_rev=ev.revision,
+        body={"visibility": "workspace"},
+        request_id=str(uuid4()),
+    )
+    assert own_serialized["visibility"] == "workspace"
+    assert own_serialized["title"] == "Confidential Medical Appointment"

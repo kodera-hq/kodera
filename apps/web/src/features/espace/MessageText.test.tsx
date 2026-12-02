@@ -3,7 +3,13 @@ import userEvent from '@testing-library/user-event'
 import { describe, expect, it, vi } from 'vitest'
 import '../../i18n'
 import { MessageRow } from './MessageRow'
-import { MessageText, linkSegments, mentionSegments, permalinkUser } from './MessageText'
+import {
+  MessageText,
+  linkSegments,
+  mentionSegments,
+  handleSegments,
+  permalinkUser,
+} from './MessageText'
 import type { MessageView } from './matrix/timeline'
 
 describe('the web addresses in a message', () => {
@@ -369,4 +375,31 @@ describe('markdown formatting and mention anti-spoofing', () => {
     expect(elapsed).toBeLessThan(50)
     expect(container.textContent).toHaveLength(65_536)
   })
+})
+
+it.each([' @'.repeat(32_000), ' @a.'.repeat(16_000)])(
+  'segments mention-heavy messages within the rendering budget (%#)',
+  (text) => {
+    const started = performance.now()
+    const mentions = mentionSegments(text, [{ userId: '@alice:example.test', name: 'Alice' }])
+    const handles = handleSegments(text)
+    const elapsed = performance.now() - started
+    expect(elapsed).toBeLessThan(100)
+    expect(mentions).toEqual([{ text }])
+    expect(handles.map((segment) => segment.text).join('')).toBe(text)
+  }
+)
+
+it('checks formatted mentions without rescanning the remaining message', () => {
+  const after = ' @a'.repeat(16_000)
+  const members = [{ userId: '@a:example.test', name: 'a' }]
+  let matched = 0
+  const started = performance.now()
+  for (let cursor = 0; cursor < after.length; cursor += 3) {
+    const segments = mentionSegments('@a', members, { before: '', after: after.slice(cursor) })
+    if ('userId' in segments[0]!) matched += 1
+  }
+  const elapsed = performance.now() - started
+  expect(matched).toBe(16_000)
+  expect(elapsed).toBeLessThan(100)
 })

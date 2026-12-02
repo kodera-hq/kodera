@@ -1930,3 +1930,64 @@ def test_multi_org_distinct_per_realm_user_rows_unite_under_verified_email(
         "realm-one",
         "realm-two",
     ]
+
+
+@pytest.mark.parametrize("unmatched", ["unknown", "fenced", "no-memberships"])
+def test_unmatched_magic_link_seals_without_delivery_state(
+    passport_world, settings, monkeypatch, unmatched
+):
+    from unittest.mock import patch
+
+    from django.test.utils import CaptureQueriesContext
+
+    from apps.identity import passport
+    from apps.identity.models import PassportOutboxBinding
+
+    settings.KODERA_PASSPORT_DELIVERY_SINK = None
+    settings.KODERA_OUTBOX_SEAL_KEY = bytes(range(32))
+    email = "unknown.person@acme.fr"
+    if unmatched != "unknown":
+        email = passport_world.person.email
+        if unmatched == "fenced":
+            monkeypatch.setattr(passport, "_acquire_passport_fence", lambda **kwargs: None)
+        else:
+            passport_world.models.Membership.objects.filter(user=passport_world.person).update(
+                state="removed"
+            )
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT count(*) FROM outbox_outboxdelivery")
+        deliveries_before = cursor.fetchone()[0]
+        cursor.execute("SELECT count(*) FROM outbox_message")
+        messages_before = cursor.fetchone()[0]
+    bindings_before = PassportOutboxBinding.objects.count()
+    contexts_before = PassportWorkspaceContext.objects.count()
+    with (
+        patch.object(
+            passport,
+            "seal_passport_magic_link_payload",
+            wraps=passport.seal_passport_magic_link_payload,
+        ) as seal_payload,
+        CaptureQueriesContext(connection) as queries,
+    ):
+        passport.request_magic_link(
+            raw_body=json.dumps({"email": email, "code_challenge": PKCE_CHALLENGE}).encode(),
+            content_type="application/json",
+            peer="127.0.0.1",
+        )
+    seal_payload.assert_called_once()
+    assert seal_payload.call_args.kwargs["recipient"] == email
+    assert seal_payload.call_args.kwargs["seal_key"] == bytes(range(32))
+    assert any(
+        'FROM "identity_passportworkspacecontext"' in query["sql"] and "ORDER BY" in query["sql"]
+        for query in queries
+    )
+    assert PassportOutboxBinding.objects.count() == bindings_before
+    assert PassportWorkspaceContext.objects.count() == contexts_before
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT count(*) FROM outbox_outboxdelivery")
+        assert cursor.fetchone()[0] == deliveries_before
+        cursor.execute("SELECT count(*) FROM outbox_message")
+        assert cursor.fetchone()[0] == messages_before
+    stored = PassportMagicLinkToken.objects.get(email_normalized=email)
+    assert stored.delivery_id is None
+    assert stored.token_sha256 == hash_magic_link_token(seal_payload.call_args.kwargs["raw_token"])

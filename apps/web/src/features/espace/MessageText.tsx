@@ -19,7 +19,7 @@ import { InternalLinkPreviews } from './InternalLinkPreview'
 import { internalLink, MAX_INTERNAL_PREVIEWS, type InternalLink } from './internalLinks'
 import { withGlyphs } from './KoderaEmoji'
 import { LINK_TEXT } from '../../ui/linkText'
-import { hasMentionBoundaryAfter, LEADING_MXID_TOKEN_RE } from './mentions'
+import { LEADING_MXID_TOKEN_RE } from './mentions'
 import { isMatrixUserId } from './roomInvitations'
 
 export type TextSegment = { text: string } | { text: string; href: string }
@@ -93,6 +93,7 @@ export type MentionSegment =
 
 /** A full Matrix user id, `@localpart:server`, matching `mentions.ts` and `isMatrixUserId`. */
 const USER_ID = new RegExp(`^@${LEADING_MXID_TOKEN_RE.source.slice(1)}`, 'iu')
+const MAX_MXID_LEN = 255
 /** The words that name the whole room. */
 const ROOM_WORD = /^@(salon|room)/iu
 
@@ -100,6 +101,46 @@ const ROOM_WORD = /^@(salon|room)/iu
 export const permalinkUser = matrixPermalinkUser
 
 const EMPTY_CONTEXT: InlineRunContext = { before: '', after: '' }
+
+/** Whether the next non-whitespace tail contains only safe sentence punctuation. */
+function punctuationTail(text: string, start: number): boolean {
+  for (let at = start; at < text.length;) {
+    const char = String.fromCodePoint(text.codePointAt(at)!)
+    if (/\s/u.test(char)) return true
+    if (!/\p{P}/u.test(char) || /[_/\-[\\@#%&*:]/u.test(char)) return false
+    at += char.length
+  }
+  return true
+}
+
+/** Remember valid punctuation tails once, including tails crossing inline formatting. */
+function mentionBoundaries(text: string, after: string): (end: number) => boolean {
+  // Inline context is the remaining visible message. Stop at its first word or whitespace.
+  const afterPunctuation = after[0] !== ':' && punctuationTail(after, 0)
+  const afterBoundary = after[0] === ':' ? punctuationTail(after, 1) : afterPunctuation
+  const punctuation = new Uint8Array(text.length + 1)
+  punctuation[text.length] = afterPunctuation ? 1 : 0
+  for (let end = text.length; end > 0;) {
+    const last = text.charCodeAt(end - 1)
+    const paired =
+      last >= 0xdc00 &&
+      last <= 0xdfff &&
+      end > 1 &&
+      text.charCodeAt(end - 2) >= 0xd800 &&
+      text.charCodeAt(end - 2) <= 0xdbff
+    const start = end - (paired ? 2 : 1)
+    const char = text.slice(start, end)
+    punctuation[start] =
+      /\s/u.test(char) ||
+      (/\p{P}/u.test(char) && !/[_/\-[\\@#%&*:]/u.test(char) && punctuation[end] === 1)
+        ? 1
+        : 0
+    end = start
+  }
+  // A colon may start sentence punctuation, but may not occur later in that tail.
+  return (end) =>
+    end === text.length ? afterBoundary : punctuation[text[end] === ':' ? end + 1 : end] === 1
+}
 
 /**
  * The text cut into plain runs and mentions, in order, nothing lost or added: « @Name » of a
@@ -115,35 +156,30 @@ export function mentionSegments(
   const named = members
     .filter((member): member is { userId: string; name: string } => Boolean(member.name?.trim()))
     .sort((a, b) => b.name.length - a.name.length)
+  const boundaryAfter = mentionBoundaries(text, context.after)
   const segments: MentionSegment[] = []
   let from = 0
   for (let at = text.indexOf('@'); at !== -1; at = text.indexOf('@', at + 1)) {
     if (at < from) continue
     const prevChar = at > 0 ? text[at - 1]! : context.before.at(-1)
     if (prevChar !== undefined && !/[\s([{«]/u.test(prevChar)) continue
-    const rest = text.slice(at)
-    const afterAt = rest.slice(1)
-    const afterAtWithContext = afterAt + context.after
+    const rest = text.slice(at, at + MAX_MXID_LEN + 1)
     let found: MentionSegment | null = null
     const room = ROOM_WORD.exec(rest)
-    if (room !== null && hasMentionBoundaryAfter(afterAtWithContext, room[1]!)) {
+    if (room !== null && boundaryAfter(at + room[0].length)) {
       found = { text: room[0], room: true }
     }
     if (found === null) {
       const id = USER_ID.exec(rest)
       // A trailing full stop ends the sentence, not the server name.
       const raw = id?.[0].replace(/\.+$/u, '')
-      if (
-        raw !== undefined &&
-        isMatrixUserId(raw) &&
-        hasMentionBoundaryAfter(afterAtWithContext, raw.slice(1))
-      ) {
+      if (raw !== undefined && isMatrixUserId(raw) && boundaryAfter(at + raw.length)) {
         found = { text: raw, userId: raw }
       }
     }
     if (found === null) {
       const member = named.find(
-        ({ name }) => afterAt.startsWith(name) && hasMentionBoundaryAfter(afterAtWithContext, name)
+        ({ name }) => text.startsWith(name, at + 1) && boundaryAfter(at + 1 + name.length)
       )
       if (member !== undefined) {
         const distinctIds = new Set(
@@ -245,7 +281,7 @@ export function handleSegments(
     const match = HANDLE.exec(text)
     if (match === null) continue
     const end = at + 1 + match[0].length
-    const tail = text.slice(end) + context.after
+    const tail = text.slice(end, end + 4) + (end + 4 > text.length ? context.after.slice(0, 4) : '')
     HANDLE_CONTINUED.lastIndex = 0
     if (HANDLE_CONTINUED.test(tail) || /^\.[\p{L}\p{N}\p{M}]/u.test(tail)) continue
     if (end === text.length && context.after !== '') {

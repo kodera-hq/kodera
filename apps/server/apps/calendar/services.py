@@ -568,6 +568,11 @@ def update_calendar_event(
     if "visibility" in body:
         if body["visibility"] not in ALLOWED_VISIBILITIES:
             raise CalendarRefusalError(422, "invalid_visibility", "validation-error")
+        if row.organizer_membership_id != principal.membership_id and (
+            (row.visibility == "busy_only" and body["visibility"] != "busy_only")
+            or body["visibility"] == "private"
+        ):
+            raise CalendarRefusalError(403, None, "forbidden")
         row.visibility = body["visibility"]
         update_fields.append("visibility")
     if "rrule" in body:

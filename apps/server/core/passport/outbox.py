@@ -173,6 +173,18 @@ def resolve_passport_outbox_config() -> tuple[bytes, str]:
     )
 
 
+def seal_passport_magic_link_payload(
+    *, seal_key: bytes, delivery_id: UUID, recipient: str, raw_token: str
+) -> bytes:
+    """Seal a delivery payload in memory without persisting any outbox state."""
+    plaintext = json.dumps(
+        {"recipient": recipient, "secret": raw_token},
+        separators=(",", ":"),
+        sort_keys=True,
+    ).encode("utf-8")
+    return seal(seal_key, OUTBOX_MESSAGE_DOMAIN + delivery_id.bytes, plaintext)
+
+
 def enqueue_passport_magic_link(
     *,
     seal_key: bytes,
@@ -195,12 +207,12 @@ def enqueue_passport_magic_link(
 
     lang = locale if locale in _MONTHS else "fr"
     actual_delivery_id = delivery_id if delivery_id is not None else new_uuid7()
-    plaintext = json.dumps(
-        {"recipient": recipient, "secret": raw_token},
-        separators=(",", ":"),
-        sort_keys=True,
-    ).encode("utf-8")
-    sealed_payload = seal(seal_key, OUTBOX_MESSAGE_DOMAIN + actual_delivery_id.bytes, plaintext)
+    sealed_payload = seal_passport_magic_link_payload(
+        seal_key=seal_key,
+        delivery_id=actual_delivery_id,
+        recipient=recipient,
+        raw_token=raw_token,
+    )
     params = {
         "organisation_name": _clean_organisation_name(organisation_name),
         "expires_at": format_paris_instant(expires_at, lang),

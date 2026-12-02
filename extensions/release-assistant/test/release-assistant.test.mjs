@@ -13,6 +13,7 @@ import {
   TELEMETRY_ENABLED,
   buildSelfHostedSummarizerRequest,
   createDurableReplayStore,
+  DEFAULT_TIMELESS_REPLAY_RETENTION_SECONDS,
   createReleaseAssistantWebhookHandler,
   extensionManifest,
   formatBilingualReleaseNotes,
@@ -465,3 +466,136 @@ test('release-assistant BUG-0064 requires durable backing independently of NODE_
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+for (const kind of ['durable', 'ephemeral']) {
+  test(`${kind} timeless records survive has, claim, ordinary prune and clock jumps`, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kodera-retention-'));
+    try {
+      const backing = kind === 'durable' ? join(dir, 'entries') : new Map();
+      const store = createDurableReplayStore(backing, { timelessRetentionSeconds: 60 });
+      store.set('timeless', { recordedAt: 100, expiresAt: null });
+      for (const now of [null, NaN, Infinity, -Infinity, 99, 160, 161, 10000]) {
+        assert.equal(store.has('timeless', now), true);
+        assert.equal(store.claim('timeless', { recordedAt: now, expiresAt: null }, now), false);
+        store.prune(now);
+        assert.deepEqual(store.get('timeless'), { recordedAt: 100, expiresAt: null });
+      }
+      store.set('legacy', { recordedAt: 0, expiresAt: null });
+      store.set('expired', { recordedAt: 150, expiresAt: 160 });
+      store.set('future', { recordedAt: 100, expiresAt: 200 });
+      store.prune(161);
+      assert.equal(store.has('expired'), false);
+      assert.equal(store.has('legacy'), true);
+      assert.equal(store.has('future'), true);
+      if (kind === 'durable') {
+        const restarted = createDurableReplayStore(backing, { timelessRetentionSeconds: 60 });
+        assert.equal(restarted.has('timeless', 10000), true);
+        assert.equal(restarted.claim('timeless', { recordedAt: 10000, expiresAt: null }, 10000), false);
+      }
+      const defaults = createDurableReplayStore(new Map());
+      defaults.set('default', { recordedAt: 100, expiresAt: null });
+      assert.equal(defaults.has('default', 101 + DEFAULT_TIMELESS_REPLAY_RETENTION_SECONDS), true);
+      defaults.prune(101 + DEFAULT_TIMELESS_REPLAY_RETENTION_SECONDS);
+      assert.equal(defaults.size, 1);
+      for (const invalid of [0, -1, 1.5, NaN, Infinity, '60', null]) {
+        assert.throws(() => createDurableReplayStore(backing, { timelessRetentionSeconds: invalid }), RangeError);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  test(`${kind} capacity pruning removes expired timestamps before the minimum oldest timeless records`, () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kodera-retention-'));
+    try {
+      const store = createDurableReplayStore(kind === 'durable' ? join(dir, 'entries') : new Map(), {
+        timelessRetentionSeconds: 60,
+      });
+      for (const [key, recordedAt] of [['newer', 110], ['oldest', 100], ['excluded', 90], ['fresh', 121], ['legacy', 0]]) {
+        store.set(key, { recordedAt, expiresAt: null });
+      }
+      store.set('expired', { recordedAt: 150, expiresAt: 160 });
+      store.prune(181, { maxEntries: 5, excludeKeys: ['excluded'] });
+      assert.equal(store.has('expired'), false);
+      assert.equal(store.has('oldest'), true);
+      for (const now of [NaN, Infinity, -Infinity, 160]) {
+        store.prune(now, { maxEntries: 4, excludeKeys: ['excluded'] });
+        assert.equal(store.size, 5);
+      }
+      store.prune(181, { maxEntries: 4, excludeKeys: ['excluded'] });
+      assert.equal(store.size, 4);
+      assert.equal(store.has('oldest'), false);
+      for (const key of ['newer', 'excluded', 'fresh', 'legacy']) {
+        assert.equal(store.has(key, 181), true);
+      }
+      store.prune(181, { maxEntries: 0, excludeKeys: ['excluded'] });
+      assert.equal(store.has('newer'), false);
+      assert.equal(store.size, 3);
+      for (const key of ['excluded', 'fresh', 'legacy']) {
+        assert.equal(store.has(key, 181), true);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}
+
+for (const [kind, reclaimAt] of [['durable', 161], ['durable', 181], ['ephemeral', 161], ['ephemeral', 181]]) {
+  test(`${kind} webhook cache at ${reclaimAt} rejects aged replays and reclaims only the oldest delivery under pressure`, async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'kodera-replay-capacity-'));
+    try {
+      const store = createDurableReplayStore(kind === 'durable' ? join(dir, 'entries') : new Map(), {
+        timelessRetentionSeconds: 60,
+      });
+      const client = {
+        async postChannelMessage() { return { id: 'message' }; },
+        async postThreadReply() { return { id: 'reply' }; },
+      };
+      const handler = createReleaseAssistantWebhookHandler({
+        secret: TEST_SECRET, replayStore: store, maxReplayEntries: 3,
+        allowEphemeralReplayStore: true, client, defaultChannelId: 'chan_releases', optInChannels: ['chan_releases'],
+      });
+      const request = (index, nowUnixSeconds) => {
+        const rawBody = JSON.stringify({ type: 'release.published', channelId: 'chan_releases', repository: 'kodera-hq/kodera', versionTag: `v9.0.${index}`, commits: ['Retention capacity recovery'] });
+        return {
+          rawBody, nowUnixSeconds, client,
+          headers: {  'x-release-signature-256': signReleaseWebhookPayload(TEST_SECRET, rawBody), 'x-release-delivery': `capacity_${index}` },
+        };
+      };
+      const snapshot = () => Array.from(store.entries()).sort(([a], [b]) => a.localeCompare(b));
+      await handler(request(1, 100));
+      const first = snapshot();
+      for (const now of [161, 10000]) {
+        await assert.rejects(() => handler(request(1, now)),
+          (err) => err.code === 'REPLAY_DETECTED');
+        assert.deepEqual(snapshot(), first);
+      }
+      await handler(request(2, 110));
+      await handler(request(3, 120));
+      const full = snapshot();
+      assert.equal(store.size, 9);
+      for (const now of [161, 10000]) {
+        await assert.rejects(() => handler(request(1, now)),
+          (err) => err.code === 'REPLAY_DETECTED');
+        assert.deepEqual(snapshot(), full);
+      }
+      await assert.rejects(() => handler(request(4, 160)),
+        (err) => err.code === 'REPLAY_CAPACITY_EXCEEDED');
+      assert.deepEqual(snapshot(), full);
+      await handler(request(4, reclaimAt));
+      assert.equal(store.size, 9);
+      for (const [key] of first) assert.equal(store.has(key), false);
+      for (const [key, rec] of full.filter(([, rec]) => rec.recordedAt > 100)) {
+        assert.deepEqual(store.get(key), rec);
+      }
+      const reclaimed = snapshot();
+      for (const index of [2, 3, 4]) {
+        await assert.rejects(() => handler(request(index, 10000)),
+          (err) => err.code === 'REPLAY_DETECTED');
+        assert.deepEqual(snapshot(), reclaimed);
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+}

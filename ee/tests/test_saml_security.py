@@ -788,3 +788,92 @@ def test_saml_xml_prolog_linear_time_no_redos_and_sanitized_errors(
             assert body["code"] == expected_code
             assert "Traceback" not in body["detail"]
             assert "ExpatError" not in body["detail"]
+
+
+@pytest.mark.parametrize(
+    "field", ["public_key_pem", "idp_entity_id", "idp_sso_url", "verified_domains"]
+)
+@pytest.mark.parametrize("role,expected_status", [("org_admin", 403), ("org_owner", 201)])
+def test_existing_idp_trust_anchor_rotation_requires_owner(
+    enterprise_client: Client,
+    tenant_principal_factory: Callable[..., ProvisionedTestPrincipal],
+    rsa_idp_keypair: tuple[rsa.RSAPrivateKey, str, str],
+    field: str,
+    role: str,
+    expected_status: int,
+) -> None:
+    import json
+
+    from cryptography.hazmat.primitives import serialization
+
+    actor = tenant_principal_factory("acme-corp", role=role)
+    cert_pem = rsa_idp_keypair[2]
+    cfg = SamlIdpConfig(
+        tenant_slug="acme-corp",
+        idp_id="primary",
+        idp_entity_id="https://idp.acme-corp.test/saml2",
+        idp_sso_url="https://idp.acme-corp.test/sso",
+        public_key_pem=cert_pem,
+        verified_domains=frozenset({"acme.fr"}),
+        organisation_id=actor.organisation_id,
+    )
+    default_saml_service.register_idp(cfg)
+    for domain in ("acme.fr", "subsidiary.acme.fr"):
+        challenge = default_saml_service.build_domain_challenge(
+            tenant_slug=cfg.tenant_slug, domain=domain, organisation_id=actor.organisation_id
+        )
+        default_saml_service.seed_dns_txt_record(
+            str(challenge["dns_record_name"]), str(challenge["txt_value"])
+        )
+        default_saml_service.verify_domain_challenge(
+            tenant_slug=cfg.tenant_slug, domain=domain, organisation_id=actor.organisation_id
+        )
+    replacement_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    replacements: dict[str, object] = {
+        "public_key_pem": replacement_key.public_key()
+        .public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo)
+        .decode("ascii"),
+        "idp_entity_id": "https://replacement.acme-corp.test/saml2",
+        "idp_sso_url": "https://replacement.acme-corp.test/sso",
+        "verified_domains": [" Subsidiary.Acme.fr "],
+    }
+    payload: dict[str, object] = {
+        "idp_id": cfg.idp_id,
+        "public_key_pem": cert_pem,
+        "idp_entity_id": cfg.idp_entity_id,
+        "idp_sso_url": cfg.idp_sso_url,
+        "verified_domains": ["acme.fr"],
+        field: replacements[field],
+    }
+    response = enterprise_client.post(
+        "/api/v1/ee/sso/saml/acme-corp/providers",
+        data=json.dumps(payload),
+        content_type="application/json",
+        headers=actor.headers,
+    )
+    assert response.status_code == expected_status, response.content
+    stored = default_saml_service.list_idps(cfg.tenant_slug)[0]
+    if expected_status == 403:
+        assert response.json()["code"] == "insufficient_role"
+        assert getattr(stored, field) == getattr(cfg, field)
+        # Grantable settings and new providers remain available with an unchanged trust anchor.
+        payload[field] = getattr(cfg, field)
+        payload["public_key_pem"] = f"\n{cert_pem}\n"
+        payload["idp_entity_id"] = f" {cfg.idp_entity_id} "
+        payload["idp_sso_url"] = f" {cfg.idp_sso_url} "
+        payload["verified_domains"] = [" Acme.FR ", "acme.fr"]
+        payload["default_role"] = "org_admin"
+        payload["group_role_mapping"] = {"members": "org_member"}
+        for idp_id in ("primary", "secondary"):
+            payload["idp_id"] = idp_id
+            allowed = enterprise_client.post(
+                "/api/v1/ee/sso/saml/acme-corp/providers",
+                data=json.dumps(payload),
+                content_type="application/json",
+                headers=actor.headers,
+            )
+            assert allowed.status_code == 201, allowed.content
+    elif field == "verified_domains":
+        assert stored.verified_domains == frozenset({"subsidiary.acme.fr"})
+    else:
+        assert getattr(stored, field) == replacements[field]

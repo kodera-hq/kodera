@@ -326,7 +326,12 @@ def providers_view(request: HttpRequest, tenant_slug: str) -> HttpResponse:
                         return _saml_error_response("insufficient_role")
                     for existing_cfg in default_saml_service.list_idps(fenced.tenant_slug):
                         if existing_cfg.idp_id == cleaned_idp_id and (
-                            existing_cfg.default_role not in _ADMIN_GRANTABLE_SAML_ROLES
+                            existing_cfg.public_key_pem.strip() != raw_pub_pem.strip()
+                            or existing_cfg.idp_entity_id != raw_entity_id.strip()
+                            or existing_cfg.idp_sso_url != raw_sso_url.strip()
+                            or frozenset(d.strip().lower() for d in existing_cfg.verified_domains)
+                            != frozenset(d.strip().lower() for d in raw_domains if d.strip())
+                            or existing_cfg.default_role not in _ADMIN_GRANTABLE_SAML_ROLES
                             or any(
                                 m not in _ADMIN_GRANTABLE_SAML_ROLES
                                 for m in existing_cfg.group_role_mapping.values()
@@ -624,9 +629,7 @@ def acs_view(request: HttpRequest, tenant_slug: str) -> HttpResponse:
         raise
 
     accept_hdr = (request.META.get("HTTP_ACCEPT") or "").lower()
-    want_redirect = (
-        request.GET.get("redirect", "").strip() == "1" or "text/html" in accept_hdr
-    )
+    want_redirect = request.GET.get("redirect", "").strip() == "1" or "text/html" in accept_hdr
     if want_redirect:
         redirect_resp = HttpResponse(status=303)
         redirect_resp["Location"] = handoff_url
@@ -660,19 +663,11 @@ def oidc_handoff_view(request: HttpRequest, tenant_slug: str) -> HttpResponse:
         resp["Allow"] = "GET, POST"
         return resp
 
-    handoff_token = (
-        request.GET.get("handoff_token") or request.GET.get("state") or ""
-    ).strip()
-    authorization_code: str | None = (
-        request.GET.get("code") if "code" in request.GET else None
-    )
-    provider_error: str | None = (
-        request.GET.get("error", "") if "error" in request.GET else None
-    )
+    handoff_token = (request.GET.get("handoff_token") or request.GET.get("state") or "").strip()
+    authorization_code: str | None = request.GET.get("code") if "code" in request.GET else None
+    provider_error: str | None = request.GET.get("error", "") if "error" in request.GET else None
     provider_error_description: str | None = (
-        request.GET.get("error_description", "")
-        if "error_description" in request.GET
-        else None
+        request.GET.get("error_description", "") if "error_description" in request.GET else None
     )
     code_verifier: str | None = request.GET.get("code_verifier")
 
@@ -714,9 +709,9 @@ def oidc_handoff_view(request: HttpRequest, tenant_slug: str) -> HttpResponse:
                 )
             except (UnicodeDecodeError, ValueError):
                 return _json({"detail": "Invalid form payload", "code": "invalid_form"}, status=400)
-            form_tok = (
-                parsed_form.get("handoff_token") or parsed_form.get("state") or [""]
-            )[0].strip()
+            form_tok = (parsed_form.get("handoff_token") or parsed_form.get("state") or [""])[
+                0
+            ].strip()
             if form_tok:
                 handoff_token = form_tok
             if "code" in parsed_form:

@@ -1,16 +1,21 @@
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import '../../../i18n'
 import {
   FakeVoiceAudioContext,
   installVoiceAudioContext,
 } from '../../../../tests/fakeVoiceAudioContext'
-import { VoiceNotePlayer } from './VoiceNotePlayer'
+import {
+  MAX_DECODED_VOICE_NOTE_SAMPLES,
+  MAX_VOICE_NOTE_DURATION_SECONDS,
+  VoiceNotePlayer,
+} from './VoiceNotePlayer'
 
 const { get, load } = vi.hoisted(() => ({ get: vi.fn(), load: vi.fn() }))
 vi.mock('../../../api/client', () => ({ coreApi: () => ({ GET: get }) }))
 vi.mock('./audioPreview', () => ({ loadVoiceNoteBlob: load }))
 
+beforeEach(() => vi.clearAllMocks())
 afterEach(() => vi.unstubAllGlobals())
 
 const attachment = {
@@ -71,7 +76,7 @@ it('plays, pauses, seeks and changes rate using decoded buffers without media UR
 
 it('closes an in-flight decoder on unmount and never starts its completed buffer', async () => {
   installVoiceAudioContext()
-  let finish!: (value: { duration: number }) => void
+  let finish!: (value: { duration: number; length: number; numberOfChannels: number }) => void
   const decode = vi.spyOn(FakeVoiceAudioContext.prototype, 'createBufferSource')
   get.mockResolvedValue({ data: { downloadUrl: 'https://storage.example.test/note.ogg' } })
   load.mockResolvedValue(new Blob(['bytes']))
@@ -87,7 +92,76 @@ it('closes an in-flight decoder on unmount and never starts its completed buffer
   )
   await waitFor(() => expect(context.decodeAudioData).toHaveBeenCalledOnce())
   view.unmount()
-  await act(async () => finish({ duration: 10 }))
+  await act(async () => finish({ duration: 10, length: 480_000, numberOfChannels: 1 }))
   expect(context.close).toHaveBeenCalledOnce()
   expect(decode).not.toHaveBeenCalled()
+})
+
+it('refuses oversized duration metadata before fetching or creating a decoder', async () => {
+  installVoiceAudioContext()
+  render(
+    <VoiceNotePlayer
+      organisationId="org"
+      attachment={{
+        ...attachment,
+        durationMs: MAX_VOICE_NOTE_DURATION_SECONDS * 1000 + 1,
+      }}
+    />
+  )
+  fireEvent.click(screen.getByTestId('voice-note-play-toggle'))
+  expect(await screen.findByRole('status')).toBeVisible()
+  expect(get).not.toHaveBeenCalled()
+  expect(load).not.toHaveBeenCalled()
+  expect(FakeVoiceAudioContext.instances).toHaveLength(0)
+})
+
+it.each([
+  { duration: NaN, length: 1, numberOfChannels: 1 },
+  { duration: Infinity, length: 1, numberOfChannels: 1 },
+  { duration: -Infinity, length: 1, numberOfChannels: 1 },
+  { duration: 0, length: 1, numberOfChannels: 1 },
+  { duration: -1, length: 1, numberOfChannels: 1 },
+  { duration: MAX_VOICE_NOTE_DURATION_SECONDS + 1, length: 1, numberOfChannels: 1 },
+  { duration: 10, length: MAX_DECODED_VOICE_NOTE_SAMPLES / 2 + 1, numberOfChannels: 2 },
+  { duration: 10, length: MAX_DECODED_VOICE_NOTE_SAMPLES + 1, numberOfChannels: 0 },
+])('rejects invalid decoded PCM before caching or playback (%#)', async (buffer) => {
+  installVoiceAudioContext()
+  get.mockResolvedValue({ data: { downloadUrl: 'https://storage.example.test/note.ogg' } })
+  load.mockResolvedValue(new Blob(['bytes']))
+  render(<VoiceNotePlayer organisationId="org" attachment={attachment} />)
+  const toggle = screen.getByTestId('voice-note-play-toggle')
+  fireEvent.click(toggle)
+  const context = FakeVoiceAudioContext.instances[0]!
+  context.decodeAudioData.mockResolvedValue(buffer)
+  expect(await screen.findByRole('status')).toBeVisible()
+  expect(context.sources).toHaveLength(0)
+  expect(screen.getByTestId('voice-note-seek')).toBeDisabled()
+  fireEvent.click(toggle)
+  await waitFor(() => expect(context.decodeAudioData).toHaveBeenCalledTimes(2))
+  expect(context.sources).toHaveLength(0)
+})
+
+it('accepts duration and sample counts at their exact limits', async () => {
+  installVoiceAudioContext()
+  get.mockResolvedValue({ data: { downloadUrl: 'https://storage.example.test/note.ogg' } })
+  load.mockResolvedValue(new Blob(['bytes']))
+  render(
+    <VoiceNotePlayer
+      organisationId="org"
+      attachment={{
+        ...attachment,
+        durationMs: MAX_VOICE_NOTE_DURATION_SECONDS * 1000,
+      }}
+    />
+  )
+  const toggle = screen.getByTestId('voice-note-play-toggle')
+  fireEvent.click(toggle)
+  const context = FakeVoiceAudioContext.instances[0]!
+  context.decodeAudioData.mockResolvedValue({
+    duration: MAX_VOICE_NOTE_DURATION_SECONDS,
+    length: MAX_DECODED_VOICE_NOTE_SAMPLES / 2,
+    numberOfChannels: 2,
+  })
+  await waitFor(() => expect(toggle).toHaveAccessibleName(/pause/i))
+  expect(context.sources).toHaveLength(1)
 })
