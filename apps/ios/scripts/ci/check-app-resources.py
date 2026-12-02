@@ -483,6 +483,25 @@ def store_distribution_findings(root, info):
             errors.append("App/PrivacyInfo.xcprivacy must declare NSPrivacyTracking = false")
         if privacy_manifest.get("NSPrivacyTrackingDomains") != []:
             errors.append("App/PrivacyInfo.xcprivacy must declare empty NSPrivacyTrackingDomains")
+        collected = privacy_manifest.get("NSPrivacyCollectedDataTypes")
+        want_collected_types = [
+            "NSPrivacyCollectedDataTypeEmailAddress",
+            "NSPrivacyCollectedDataTypeUserID",
+            "NSPrivacyCollectedDataTypeEmailsOrTextMessages",
+            "NSPrivacyCollectedDataTypeOtherUserContent",
+        ]
+        if (
+            not isinstance(collected, list)
+            or [item.get("NSPrivacyCollectedDataType") for item in collected if isinstance(item, dict)] != want_collected_types
+            or any(
+                item.get("NSPrivacyCollectedDataTypeLinked") is not True
+                or item.get("NSPrivacyCollectedDataTypeTracking") is not False
+                or item.get("NSPrivacyCollectedDataTypePurposes") != ["NSPrivacyCollectedDataTypePurposeAppFunctionality"]
+                for item in collected
+                if isinstance(item, dict)
+            )
+        ):
+            errors.append("App/PrivacyInfo.xcprivacy must declare non-tracking AppFunctionality collected data types")
         want_api = [{
             "NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryUserDefaults",
             "NSPrivacyAccessedAPITypeReasons": ["CA92.1"],

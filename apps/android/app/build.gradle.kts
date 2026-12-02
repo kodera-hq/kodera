@@ -28,7 +28,7 @@ android {
         applicationId = "io.kodera.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 3
+        versionCode = (providers.gradleProperty("kodera.versionCode").orNull?.toIntOrNull()?.takeIf { it > 0 }) ?: 3
         versionName = "0.2.0"
         buildConfigField("String", "KODERA_CORE_ORIGIN", buildConfigString("kodera.coreOrigin"))
         buildConfigField("String", "KODERA_ISSUER_ORIGINS", buildConfigString("kodera.issuerOrigins"))

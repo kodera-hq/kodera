@@ -20,6 +20,11 @@ on:
         options:
           - draft
           - completed
+      build_number:
+        description: Optional monotonic integer build number / versionCode (defaults to 1000 + github.run_number)
+        required: false
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -37,6 +42,7 @@ jobs:
     environment: release
     permissions:
       contents: read
+      actions: read
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
       XCODEGEN_VERSION: "2.44.1"
@@ -83,6 +89,7 @@ jobs:
           ASC_API_KEY_ID: ${{ secrets.ASC_API_KEY_ID }}
           ASC_ISSUER_ID: ${{ secrets.ASC_ISSUER_ID }}
           ASC_API_PRIVATE_KEY_B64: ${{ secrets.ASC_API_PRIVATE_KEY_B64 }}
+          REQUESTED_BUILD_NUMBER: ${{ inputs.build_number }}
         run: |
           set -euo pipefail
           umask 077
@@ -90,15 +97,19 @@ jobs:
           : "${ASC_ISSUER_ID:?ASC_ISSUER_ID secret required in release environment}"
           : "${ASC_API_PRIVATE_KEY_B64:?ASC_API_PRIVATE_KEY_B64 secret required in release environment}"
 
+          BUILD_NUMBER="${REQUESTED_BUILD_NUMBER:-$((1000 + GITHUB_RUN_NUMBER))}"
+          [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] && [ "$BUILD_NUMBER" -gt 3 ]
+
           KEY_DIR="$RUNNER_TEMP/asc-keys"
           KEY_PATH="$KEY_DIR/AuthKey_${ASC_API_KEY_ID}.p8"
           ARCHIVE_PATH="$RUNNER_TEMP/Kodera.xcarchive"
           EXPORT_DIR="$RUNNER_TEMP/ipa-export"
-          trap 'rm -rf "$KEY_DIR" Config/Local.xcconfig' EXIT
+          trap 'rm -rf "$KEY_DIR" Config/Local.xcconfig && git checkout -- App/Info.plist' EXIT
 
           mkdir -p "$KEY_DIR" "$EXPORT_DIR"
           printf '%s' "$ASC_API_PRIVATE_KEY_B64" | tr -d ' \t\r\n' | base64 --decode > "$KEY_PATH"
           chmod 600 "$KEY_PATH"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleVersion $BUILD_NUMBER" App/Info.plist
 
           escape_xcconfig_url() {
             printf '%s' "$1" | sed 's|://|:/$()/|g'
@@ -158,6 +169,7 @@ jobs:
     environment: release
     permissions:
       contents: read
+      actions: read
     steps:
       - name: Require protected release environment
         env:
@@ -197,6 +209,7 @@ jobs:
           ANDROID_SIGNING_STORE_PASSWORD: ${{ secrets.ANDROID_SIGNING_STORE_PASSWORD }}
           GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_B64: ${{ secrets.GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_B64 }}
           PLAY_RELEASE_STATUS: ${{ inputs.play_release_status }}
+          REQUESTED_BUILD_NUMBER: ${{ inputs.build_number }}
         run: |
           set -euo pipefail
           umask 077
@@ -204,6 +217,9 @@ jobs:
           : "${ANDROID_SIGNING_KEY_ALIAS:?ANDROID_SIGNING_KEY_ALIAS required in release environment}"
           : "${ANDROID_SIGNING_STORE_PASSWORD:?ANDROID_SIGNING_STORE_PASSWORD required in release environment}"
           : "${GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_B64:?GOOGLE_PLAY_SERVICE_ACCOUNT_JSON_B64 required in release environment}"
+
+          BUILD_NUMBER="${REQUESTED_BUILD_NUMBER:-$((1000 + GITHUB_RUN_NUMBER))}"
+          [[ "$BUILD_NUMBER" =~ ^[1-9][0-9]*$ ]] && [ "$BUILD_NUMBER" -gt 3 ]
 
           KEYSTORE_PATH="$RUNNER_TEMP/kodera-release.p12"
           trap 'rm -f "$KEYSTORE_PATH"' EXIT
@@ -213,6 +229,7 @@ jobs:
           (
             cd apps/android
             ./gradlew :app:bundleRelease :app:processReleaseMainManifest --no-daemon \
+              -Pkodera.versionCode="$BUILD_NUMBER" \
               -Pkodera.coreOrigin="$KODERA_ANDROID_CORE_ORIGIN" \
               -Pkodera.issuerOrigins="$KODERA_ANDROID_ISSUER_ORIGINS" \
               -Pkodera.clientId="$KODERA_ANDROID_CLIENT_ID" \

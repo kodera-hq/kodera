@@ -677,6 +677,10 @@ fresh; edit_plist PrivacyInfo.xcprivacy 'd["NSPrivacyTracking"] = True'
 expect_refusal "NSPrivacyTracking enabled in PrivacyInfo.xcprivacy" 1 \
   "App/PrivacyInfo.xcprivacy must declare NSPrivacyTracking = false"
 
+fresh; edit_plist PrivacyInfo.xcprivacy 'd["NSPrivacyCollectedDataTypes"] = []'
+expect_refusal "missing collected data types in PrivacyInfo.xcprivacy" 1 \
+  "App/PrivacyInfo.xcprivacy must declare non-tracking AppFunctionality collected data types"
+
 fresh; edit_plist PrivacyInfo.xcprivacy 'd["NSPrivacyAccessedAPITypes"] = []'
 expect_refusal "missing UserDefaults CA92.1 declaration in PrivacyInfo.xcprivacy" 1 \
   "App/PrivacyInfo.xcprivacy must declare NSPrivacyAccessedAPICategoryUserDefaults with reason CA92.1"
@@ -754,6 +758,6 @@ fresh
 expect_clean "the copy passes again once restored"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=131
+expected_cases=132
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"
