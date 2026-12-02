@@ -109,7 +109,20 @@ def test_valid_action_filters(value):
 @pytest.mark.parametrize("state", ["active", "suspended", "removed"])
 @pytest.mark.parametrize("requested", [None, "org_member", "org_admin", "org_owner", "org_billing"])
 def test_scim_cannot_restore_a_locally_demoted_member(state, requested):
-    assert _scim_local_role_ceiling("org_member", state, requested) == "org_member"
+    assert (
+        _scim_local_role_ceiling("org_member", state, requested, prior_scim_role="org_admin")
+        == "org_member"
+    )
+    assert (
+        _scim_local_role_ceiling("org_member", state, requested, role_capped=True) == "org_member"
+    )
+
+
+def test_scim_can_promote_uncapped_active_scim_member_to_admin():
+    assert (
+        _scim_local_role_ceiling("org_member", "active", "org_admin", prior_scim_role="org_member")
+        == "org_admin"
+    )
 
 
 @pytest.mark.parametrize("state", ["suspended", "removed"])
