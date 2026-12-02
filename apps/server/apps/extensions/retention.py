@@ -13,8 +13,10 @@ from django.db import connection, transaction
 from django.db.models import Q
 
 from .models import (
+    AgentPrincipal,
     CoexistenceBridge,
     CoexistenceReplayGuard,
+    CommunityAutomationRule,
     Delivery,
     DeliveryAttempt,
     DigestConsent,
@@ -137,6 +139,8 @@ def receiver_inventory(*, organisation_id: UUID) -> tuple[str, ...]:
 def metadata_absent(*, organisation_id: UUID) -> bool:
     return not any(
         (
+            AgentPrincipal.objects.filter(organisation_id=organisation_id).exists(),
+            CommunityAutomationRule.objects.filter(organisation_id=organisation_id).exists(),
             Installation.objects.filter(workspace__organisation_id=organisation_id).exists(),
             CoexistenceBridge.objects.filter(workspace__organisation_id=organisation_id).exists(),
             CoexistenceReplayGuard.objects.filter(

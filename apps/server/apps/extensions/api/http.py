@@ -30,13 +30,16 @@ Handler = Callable[[VerifiedAccessToken, str], HttpResponse]
 PROBLEM_KINDS: dict[int, str] = {
     400: "malformed-request",
     401: "unauthenticated",
+    402: "payment-required",
     403: "forbidden",
     404: "not-found",
     405: "method-not-allowed",
     409: "conflict",
     410: "gone",
+    412: "precondition-failed",
     413: "payload-too-large",
     422: "validation-error",
+    428: "precondition-required",
     429: "rate-limited",
     502: "service-unavailable",
     503: "service-unavailable",
@@ -64,9 +67,66 @@ def finish(response: HttpResponse, req_id: str) -> HttpResponse:
     return response
 
 
-def json_response(payload: Any, status: int = 200) -> HttpResponse:
+def json_response(payload: Any, status: int = 200, *, etag: str | None = None) -> HttpResponse:
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    return HttpResponse(encoded, status=status, content_type="application/json")
+    response = HttpResponse(encoded, status=status, content_type="application/json")
+    if etag is not None:
+        response["ETag"] = etag
+    return response
+
+
+def _is_etagc(ch: str) -> bool:
+    code = ord(ch)
+    return code == 0x21 or (0x23 <= code <= 0x7E) or (0x80 <= code <= 0xFF)
+
+
+def require_if_match(request: HttpRequest) -> tuple[str, ...]:
+    raw = request.headers.get("If-Match")
+    if raw is None:
+        raise ExtensionRefusedError("precondition_required", 428)
+    ows = " \t"
+    trimmed = raw.strip(ows)
+    if not trimmed:
+        raise ExtensionRefusedError("invalid_if_match", 400)
+    if trimmed == "*":
+        return ("*",)
+    tokens: list[str] = []
+    n = len(trimmed)
+    idx = 0
+    while idx < n:
+        while idx < n and trimmed[idx] in ows:
+            idx += 1
+        if idx < n and trimmed[idx] == ",":
+            idx += 1
+            continue
+        if idx >= n:
+            break
+        weak = False
+        if trimmed.startswith("W/", idx):
+            weak = True
+            idx += 2
+        if idx >= n or trimmed[idx] != '"':
+            raise ExtensionRefusedError("invalid_if_match", 400)
+        idx += 1
+        start = idx
+        while idx < n and trimmed[idx] != '"':
+            if not _is_etagc(trimmed[idx]):
+                raise ExtensionRefusedError("invalid_if_match", 400)
+            idx += 1
+        if idx >= n or trimmed[idx] != '"':
+            raise ExtensionRefusedError("invalid_if_match", 400)
+        opaque = trimmed[start:idx]
+        idx += 1
+        tokens.append(f'W/"{opaque}"' if weak else f'"{opaque}"')
+        while idx < n and trimmed[idx] in ows:
+            idx += 1
+        if idx < n:
+            if trimmed[idx] != ",":
+                raise ExtensionRefusedError("invalid_if_match", 400)
+            idx += 1
+    if not tokens:
+        raise ExtensionRefusedError("invalid_if_match", 400)
+    return tuple(tokens)
 
 
 def problem(

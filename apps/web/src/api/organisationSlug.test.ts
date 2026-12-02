@@ -219,6 +219,19 @@ const EXTENSION_MARKETPLACE_SLUG_LOCATIONS: readonly [string, Segments][] = [
     'ChannelWidgetActionResult.widgetId',
     ['components', 'schemas', 'ChannelWidgetActionResult', 'properties', 'widgetId'],
   ],
+  ['AgentPrincipal.slug', ['components', 'schemas', 'AgentPrincipal', 'properties', 'slug']],
+  [
+    'AgentPrincipalSecret.slug',
+    ['components', 'schemas', 'AgentPrincipalSecret', 'properties', 'slug'],
+  ],
+  [
+    'AgentPrincipalCreateRequest.slug',
+    ['components', 'schemas', 'AgentPrincipalCreateRequest', 'properties', 'slug'],
+  ],
+  [
+    'AgentPrincipalDeliveryReceipt.slug',
+    ['components', 'schemas', 'AgentPrincipalDeliveryReceipt', 'properties', 'slug'],
+  ],
 ]
 
 describe('ORGANISATION_SLUG_PATTERN', () => {

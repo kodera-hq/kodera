@@ -302,7 +302,7 @@ secrets and CA key, and green CI in its own repository (ADR-0001).
 
 ## Changelog
 
-- `core-api.openapi.yaml` 0.67.0 → 0.68.0, breaking (`contract:breaking`): `CoexistenceBridgeSource` adds controlled external Matrix bridges and bounded server/room identifiers.
+- `core-api.openapi.yaml` 0.67.0 → 0.69.0, breaking (`contract:breaking`): `CoexistenceBridgeSource` adds controlled external Matrix bridges and bounded server/room identifiers.
 
 - `core-api.openapi.yaml` 0.66.0 → 0.67.0, breaking (`contract:breaking`): `WorkspaceTemplateId` adds hackathon, higher-education, and nonprofit-foundation.
 

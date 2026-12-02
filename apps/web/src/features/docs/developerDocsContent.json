@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/kodera-hq/kodera",
   "versions": {
-    "core": "0.68.0",
+    "core": "0.69.0",
     "agent": "0.13.0",
     "policy": "0.1.8",
     "sdk": "0.2.0"
@@ -185,7 +185,9 @@
         "sources": [
           "packages/extension-sdk/README.md",
           "extensions/frameio-review-bridge/README.md",
-          "extensions/git-tracker/README.md"
+          "extensions/git-tracker/README.md",
+          "apps/server/apps/extensions/agent_principals.py",
+          "apps/server/apps/extensions/community_automation.py"
         ],
         "sections": [
           {
@@ -221,6 +223,15 @@
             "callout": "HTTPS syntax checks and disabled redirects do not pin DNS. Production egress must also enforce resolved-address and network policy.",
             "language": "",
             "code": ""
+          },
+          {
+            "id": "scoped-automation",
+            "title": "Scoped agents and declarative community rules",
+            "paragraphs": [
+              "AgentPrincipal kda_ bearer tokens are shown only on creation or rotation. The server stores their SHA-256 digest and rechecks the active human owner/admin sponsor, workspace cutoff, granted message/thread scopes, channel allowlist and current confidentiality on each dispatch. Rotation and revocation immediately retire the old token; per-minute counters are atomic. Room-wide mentions are neutralized and agent actions retain sponsor attribution.",
+              "Community Automation accepts only bounded onboarding, literal moderation, scheduled_digest and slash_command configurations. Rules cannot contain regex patterns, executable code or external webhooks, and cannot access confidential channels or assign privileged roles. The simulator evaluates member_joined, message_posted and slash_command events without writing data or delivering messages. Scheduled digest execution is separate from this configuration and simulation API.",
+              "Community self-hosting opens all 25 active rules. Hosted workspaces include three starter rules; additional rules require an active entitlement or subscription. Only workspace owners and administrators manage agents, rules and simulations."
+            ]
           }
         ],
         "locale": "en"
@@ -241,7 +252,7 @@
             "id": "contracts",
             "title": "Two separate API boundaries",
             "paragraphs": [
-              "Core API 0.68.0 is the customer-console contract. Agent API 0.13.0 is the tenant-agent contract; its authentication and operations are a separate boundary. Both use OpenAPI 3.1.",
+              "Core API 0.69.0 is the customer-console contract. Agent API 0.13.0 is the tenant-agent contract; its authentication and operations are a separate boundary. Both use OpenAPI 3.1.",
               "The console uses its authenticated Core transport. It does not call identity providers, infrastructure providers or tenant control endpoints directly."
             ],
             "callout": "Configure KODERA_CORE_API_BASE to the real Core base ending in /api/v1. Supply an authorized token through your own terminal session. The example is copied, never executed here.",
@@ -296,7 +307,9 @@
           "packages/kodera-rs/README.md",
           "packages/kodera-rs/docs/native-crypto.md",
           "packages/synapse-policy/README.md",
-          "apps/web/src/features/sounds/synth.ts"
+          "apps/web/src/features/sounds/synth.ts",
+          "apps/server/apps/extensions/agent_principals.py",
+          "apps/server/apps/extensions/community_automation.py"
         ],
         "sections": [
           {
@@ -331,6 +344,15 @@
             "callout": "Only example templates belong in version control. Never commit environment secrets, private keys or live tenant identifiers.",
             "language": "",
             "code": ""
+          },
+          {
+            "id": "scoped-automation",
+            "title": "Scoped agents and declarative community rules",
+            "paragraphs": [
+              "AgentPrincipal kda_ bearer tokens are shown only on creation or rotation. The server stores their SHA-256 digest and rechecks the active human owner/admin sponsor, workspace cutoff, granted message/thread scopes, channel allowlist and current confidentiality on each dispatch. Rotation and revocation immediately retire the old token; per-minute counters are atomic. Room-wide mentions are neutralized and agent actions retain sponsor attribution.",
+              "Community Automation accepts only bounded onboarding, literal moderation, scheduled_digest and slash_command configurations. Rules cannot contain regex patterns, executable code or external webhooks, and cannot access confidential channels or assign privileged roles. The simulator evaluates member_joined, message_posted and slash_command events without writing data or delivering messages. Scheduled digest execution is separate from this configuration and simulation API.",
+              "Community self-hosting opens all 25 active rules. Hosted workspaces include three starter rules; additional rules require an active entitlement or subscription. Only workspace owners and administrators manage agents, rules and simulations."
+            ]
           }
         ],
         "locale": "en"
@@ -402,7 +424,9 @@
         "sources": [
           "packages/extension-sdk/README.md",
           "extensions/frameio-review-bridge/README.md",
-          "extensions/git-tracker/README.md"
+          "extensions/git-tracker/README.md",
+          "apps/server/apps/extensions/agent_principals.py",
+          "apps/server/apps/extensions/community_automation.py"
         ],
         "sections": [
           {
@@ -438,6 +462,15 @@
             "callout": "Les contrôles de syntaxe HTTPS et le refus des redirections ne figent pas le DNS. L’egress de production doit aussi contrôler les adresses résolues et le réseau.",
             "language": "",
             "code": ""
+          },
+          {
+            "id": "scoped-automation",
+            "title": "Agents limités et règles communautaires déclaratives",
+            "paragraphs": [
+              "Les jetons AgentPrincipal kda_ ne sont affichés qu’à la création ou au renouvellement. Le serveur conserve leur empreinte SHA-256 et revérifie le responsable humain actif, propriétaire ou administrateur, la clôture de l’espace, les autorisations de message et de fil, les salons autorisés et leur confidentialité à chaque envoi. Le renouvellement et la révocation invalident immédiatement l’ancien jeton ; le quota par minute est atomique. Les mentions collectives sont neutralisées et les actions sont attribuées au responsable.",
+              "L’automatisation communautaire accepte uniquement des configurations limitées d’accueil, de modération littérale, de résumé planifié et de commande slash. Aucun motif regex, code exécutable ou webhook externe n’est accepté. Les salons confidentiels et les rôles privilégiés sont exclus. Le simulateur évalue les arrivées, messages et commandes sans modifier de données ni envoyer de message. L’exécution planifiée des résumés est séparée de cette API de configuration et simulation.",
+              "L’auto-hébergement Community ouvre les 25 règles actives. Les espaces hébergés incluent trois règles ; les suivantes nécessitent un droit ou abonnement actif. Seuls les propriétaires et administrateurs de l’espace gèrent les agents, règles et simulations."
+            ]
           }
         ],
         "locale": "fr"
@@ -458,7 +491,7 @@
             "id": "contracts",
             "title": "Deux frontières API distinctes",
             "paragraphs": [
-              "Core API 0.68.0 est le contrat de la console client. Agent API 0.13.0 est celui de l’agent locataire ; ses opérations et son authentification constituent une frontière distincte. Les deux utilisent OpenAPI 3.1.",
+              "Core API 0.69.0 est le contrat de la console client. Agent API 0.13.0 est celui de l’agent locataire ; ses opérations et son authentification constituent une frontière distincte. Les deux utilisent OpenAPI 3.1.",
               "La console utilise son transport Core authentifié. Elle n’appelle pas directement les fournisseurs d’identité, d’infrastructure ou les endpoints de contrôle locataires."
             ],
             "callout": "Renseignez KODERA_CORE_API_BASE avec la vraie base Core terminant par /api/v1. Fournissez un token autorisé via votre propre session terminal. Cet exemple est copié, jamais exécuté ici.",
@@ -513,7 +546,9 @@
           "packages/kodera-rs/README.md",
           "packages/kodera-rs/docs/native-crypto.md",
           "packages/synapse-policy/README.md",
-          "apps/web/src/features/sounds/synth.ts"
+          "apps/web/src/features/sounds/synth.ts",
+          "apps/server/apps/extensions/agent_principals.py",
+          "apps/server/apps/extensions/community_automation.py"
         ],
         "sections": [
           {
@@ -548,6 +583,15 @@
             "callout": "Seuls les exemples de configuration appartiennent au contrôle de version. Ne commitez jamais de secrets d’environnement, clés privées ou identifiants locataires réels.",
             "language": "",
             "code": ""
+          },
+          {
+            "id": "scoped-automation",
+            "title": "Agents limités et règles communautaires déclaratives",
+            "paragraphs": [
+              "Les jetons AgentPrincipal kda_ ne sont affichés qu’à la création ou au renouvellement. Le serveur conserve leur empreinte SHA-256 et revérifie le responsable humain actif, propriétaire ou administrateur, la clôture de l’espace, les autorisations de message et de fil, les salons autorisés et leur confidentialité à chaque envoi. Le renouvellement et la révocation invalident immédiatement l’ancien jeton ; le quota par minute est atomique. Les mentions collectives sont neutralisées et les actions sont attribuées au responsable.",
+              "L’automatisation communautaire accepte uniquement des configurations limitées d’accueil, de modération littérale, de résumé planifié et de commande slash. Aucun motif regex, code exécutable ou webhook externe n’est accepté. Les salons confidentiels et les rôles privilégiés sont exclus. Le simulateur évalue les arrivées, messages et commandes sans modifier de données ni envoyer de message. L’exécution planifiée des résumés est séparée de cette API de configuration et simulation.",
+              "L’auto-hébergement Community ouvre les 25 règles actives. Les espaces hébergés incluent trois règles ; les suivantes nécessitent un droit ou abonnement actif. Seuls les propriétaires et administrateurs de l’espace gèrent les agents, règles et simulations."
+            ]
           }
         ],
         "locale": "fr"

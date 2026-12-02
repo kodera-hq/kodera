@@ -23,12 +23,14 @@ import {
   validateExtensionWebhookUrl,
 } from './catalog'
 
+const LazyCommunityAutomationPanel = lazy(() => import('./CommunityAutomationPanel'))
+
 const LazyWorkspaceMigratorPanel = lazy(async () => {
   const mod = await import('./WorkspaceMigratorPanel')
   return { default: mod.WorkspaceMigratorPanel }
 })
 
-export type ExtensionsPanelTab = 'catalog' | 'marketplace'
+export type ExtensionsPanelTab = 'catalog' | 'marketplace' | 'automation'
 
 export interface ExtensionsCatalogPanelProps {
   readonly organisationId?: string | undefined
@@ -83,6 +85,7 @@ const PANEL_COPY = {
     tabsLabel: "Sections d'extensions",
     tabCatalog: 'Catalogue de référence',
     tabMarketplace: 'Marketplace Web',
+    tabAutomation: 'Automatisation',
   },
   en: {
     targetChannel: 'Destination channel',
@@ -120,6 +123,7 @@ const PANEL_COPY = {
     tabsLabel: 'Extension sections',
     tabCatalog: 'Reference catalogue',
     tabMarketplace: 'Web marketplace',
+    tabAutomation: 'Automation',
   },
 } as const
 
@@ -259,9 +263,27 @@ export function ExtensionsCatalogPanel({
             >
               {copy.tabMarketplace}
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={activeTab === 'automation'}
+              data-testid="extensions-tab-automation"
+              onClick={() => setActiveTab('automation')}
+              className={
+                activeTab === 'automation'
+                  ? 'rounded-md border border-c-accent-ink bg-c-accent-soft px-3 py-1 text-xs font-medium text-c-accent-ink focus-visible:ring focus-visible:outline-hidden'
+                  : 'rounded-md border border-c-border-soft bg-c-surface px-3 py-1 text-xs font-medium text-c-ink-2 hover:bg-c-muted focus-visible:ring focus-visible:outline-hidden'
+              }
+            >
+              {copy.tabAutomation}
+            </button>
           </div>
 
-          {activeTab === 'marketplace' ? (
+          {activeTab === 'automation' ? (
+            <Suspense fallback={null}>
+              <LazyCommunityAutomationPanel organisationId={organisationId} channels={channels} />
+            </Suspense>
+          ) : activeTab === 'marketplace' ? (
             <ExtensionMarketplacePanel
               organisationId={organisationId}
               channels={channels}

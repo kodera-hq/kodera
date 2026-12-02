@@ -162,12 +162,14 @@ TENANT_SLUG_PATTERN = r"^[a-z0-9][a-z0-9-]{1,30}[a-z0-9](?![\s\S])"
 WORKSPACE_ROLE_SLUG_PATTERN = r"^[a-z][a-z0-9_-]{0,63}$"
 BOOKING_PAGE_SLUG_PATTERN = r"^[a-z0-9][a-z0-9-]{1,78}[a-z0-9](?![\s\S])"
 EXTENSION_MARKETPLACE_SLUG_PATTERN = r"^[a-z0-9][a-z0-9-]{0,61}[a-z0-9](?![\s\S])"
+AGENT_PRINCIPAL_SLUG_PATTERN = EXTENSION_MARKETPLACE_SLUG_PATTERN
 SLUG_RULES = {
     "organisation": ORGANISATION_SLUG_PATTERN,
     "tenant": TENANT_SLUG_PATTERN,
     "workspace_role": WORKSPACE_ROLE_SLUG_PATTERN,
     "booking_page": BOOKING_PAGE_SLUG_PATTERN,
     "extension_marketplace": EXTENSION_MARKETPLACE_SLUG_PATTERN,
+    "agent_principal": AGENT_PRINCIPAL_SLUG_PATTERN,
 }
 SLUG_CASES = {
     "organisation": [
@@ -233,6 +235,8 @@ SLUG_CASES = {
     ],
 }
 
+SLUG_CASES["agent_principal"] = SLUG_CASES["extension_marketplace"]
+
 # A field carries a slug when its pattern has the slug shape, whatever its
 # bounds and however its repetition is grouped, or when its property, parameter
 # or header name says so, in any case and any spelling (`org_slug`,
@@ -263,6 +267,7 @@ TENANT_WORD = re.compile(r"tenant|slug[-_]?availability", re.IGNORECASE)
 ORGANISATION_WORD = re.compile(rf"organi[sz]ation|realm|{ORG_WORD}", re.IGNORECASE)
 WORKSPACE_ROLE_WORD = re.compile(r"workspace_role|document_role_grant", re.IGNORECASE)
 BOOKING_PAGE_WORD = re.compile(r"booking_page|public_booking|booking_slug", re.IGNORECASE)
+AGENT_PRINCIPAL_WORD = re.compile(r"agent_principal", re.IGNORECASE)
 EXTENSION_MARKETPLACE_WORD = re.compile(
     r"extension_marketplace|extension_widget|extension_manifest_widget|widget_id",
     re.IGNORECASE,
@@ -357,6 +362,17 @@ EXTENSION_MARKETPLACE_SLUG_LOCATIONS = (
 )
 
 
+AGENT_PRINCIPAL_SLUG_LOCATIONS = tuple(
+    ("core-api", ("components", "schemas", name, "properties", "slug"))
+    for name in (
+        "AgentPrincipal",
+        "AgentPrincipalSecret",
+        "AgentPrincipalCreateRequest",
+        "AgentPrincipalDeliveryReceipt",
+    )
+)
+
+
 def load_contracts():
     return {
         name: _load_yaml((ROOT / f"contracts/{name}.openapi.yaml").read_text())
@@ -404,6 +420,7 @@ def classify_slug(context):
                 ("workspace_role", WORKSPACE_ROLE_WORD),
                 ("booking_page", BOOKING_PAGE_WORD),
                 ("extension_marketplace", EXTENSION_MARKETPLACE_WORD),
+                ("agent_principal", AGENT_PRINCIPAL_WORD),
             )
             if word.search(words(token))
         }
@@ -652,6 +669,7 @@ def test_every_slug_field_in_both_contracts_carries_the_rule_its_context_names()
             *WORKSPACE_ROLE_SLUG_LOCATIONS,
             *BOOKING_PAGE_SLUG_LOCATIONS,
             *EXTENSION_MARKETPLACE_SLUG_LOCATIONS,
+            *AGENT_PRINCIPAL_SLUG_LOCATIONS,
         )
     }
     assert expected <= found, "the walk no longer finds: " + "; ".join(sorted(expected - found))
@@ -1152,8 +1170,9 @@ N4_PATH = "/organisations/{organisation_id}/bootstrap"
 # Rebound at 0.65.1: link expiry example timestamps refreshed; N4 assurance guards unchanged.
 # Rebound at 0.66.0: WorkspaceImportSource adds markdown; N4 assurance guards unchanged.
 # Rebound at 0.67.0: WorkspaceTemplateId adds hackathon, higher-education, and nonprofit-foundation; N4 assurance guards unchanged.
-# Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; N4 assurance guards unchanged.
-N4_VERSION = "0.68.0"
+# Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; N4 assurance guards unchanged.# Rebound at 0.69.0 for scoped agent principals and declarative automation; assurance is unchanged.
+# Rebound at 0.69.0 for scoped agent principals and declarative automation; assurance is unchanged.
+N4_VERSION = "0.69.0"
 # Rebound at 0.19.0 (2026-10-21, on top of 0.18.1): the notice-contacts delta and the Plan example's EU hosting.
 # Rebound at 0.22.0: the ten structure operations, their schemas and Problem.reason's first value;
 # then room_state on WorkspaceChannel, the starter's lounge (template version 2) and AppCode messaging;
@@ -1221,7 +1240,7 @@ N4_VERSION = "0.68.0"
 # Rebound at 0.66.0: WorkspaceImportSource adds markdown; N4 assurance guards unchanged.
 # Rebound at 0.67.0: WorkspaceTemplateId adds hackathon, higher-education, and nonprofit-foundation; N4 assurance guards unchanged.
 # Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; N4 assurance guards unchanged.
-N4_OLD_CONTRACT = "7b3ed5de128bfccaa77ad9113445fe9d709ffa5cf7852613b4e84d8db1b17947"
+N4_OLD_CONTRACT = "a056291ce80dc8251de0be074a4387f7c96c8f803a00df17c2035899e4935aa8"
 # Rebound at 0.20.0 (2026-10-22): CONVENTIONS.md §6 gains the order-in-progress and invoice-issued rows and a changelog line.
 # Rebound at 0.24.0 (2026-10-22): CONVENTIONS.md §6's invoice-issued row narrowed, and a changelog line.
 # Rebound at 0.28.0: CONVENTIONS.md §6 gains the identity-unknown row and a changelog line.

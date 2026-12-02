@@ -92,6 +92,11 @@
       "path": "/organisations/{organisation_id}/workspace/reports"
     },
     {
+      "operation_id": "createAgentPrincipal",
+      "method": "POST",
+      "path": "/organisations/{organisation_id}/workspace/agent-principals"
+    },
+    {
       "operation_id": "createAttachmentUpload",
       "method": "POST",
       "path": "/organisations/{organisation_id}/workspace/attachments/uploads"
@@ -130,6 +135,11 @@
       "operation_id": "createCoexistenceBridge",
       "method": "POST",
       "path": "/organisations/{organisation_id}/workspace/coexistence/bridges"
+    },
+    {
+      "operation_id": "createCommunityAutomationRule",
+      "method": "POST",
+      "path": "/organisations/{organisation_id}/workspace/automation/rules"
     },
     {
       "operation_id": "createCommunitySupportTicket",
@@ -295,6 +305,11 @@
       "operation_id": "discoverRealm",
       "method": "POST",
       "path": "/auth/discover"
+    },
+    {
+      "operation_id": "evaluateCommunityAutomationRules",
+      "method": "POST",
+      "path": "/organisations/{organisation_id}/workspace/automation/evaluate"
     },
     {
       "operation_id": "executeWorkspaceImport",
@@ -597,6 +612,11 @@
       "path": "/organisations/{organisation_id}/workspace/reports"
     },
     {
+      "operation_id": "listAgentPrincipals",
+      "method": "GET",
+      "path": "/organisations/{organisation_id}/workspace/agent-principals"
+    },
+    {
       "operation_id": "listBookingPages",
       "method": "GET",
       "path": "/organisations/{organisation_id}/workspace/calendar/booking-pages"
@@ -620,6 +640,11 @@
       "operation_id": "listCoexistenceBridges",
       "method": "GET",
       "path": "/organisations/{organisation_id}/workspace/coexistence/bridges"
+    },
+    {
+      "operation_id": "listCommunityAutomationRules",
+      "method": "GET",
+      "path": "/organisations/{organisation_id}/workspace/automation/rules"
     },
     {
       "operation_id": "listConfidentialEnvelopes",
@@ -947,9 +972,19 @@
       "path": "/organisations/{organisation_id}/confidential/rooms/{room_id}/participants/retire"
     },
     {
+      "operation_id": "revokeAgentPrincipal",
+      "method": "DELETE",
+      "path": "/organisations/{organisation_id}/workspace/agent-principals/{principal_id}"
+    },
+    {
       "operation_id": "revokeCoexistenceBridge",
       "method": "DELETE",
       "path": "/organisations/{organisation_id}/workspace/coexistence/bridges/{bridge_id}"
+    },
+    {
+      "operation_id": "revokeCommunityAutomationRule",
+      "method": "DELETE",
+      "path": "/organisations/{organisation_id}/workspace/automation/rules/{rule_id}"
     },
     {
       "operation_id": "revokeConfidentialDevice",
@@ -982,9 +1017,19 @@
       "path": "/organisations/{organisation_id}/workspace/moderators/{membership_id}"
     },
     {
+      "operation_id": "rotateAgentPrincipal",
+      "method": "POST",
+      "path": "/organisations/{organisation_id}/workspace/agent-principals/{principal_id}/rotate"
+    },
+    {
       "operation_id": "searchWorkspace",
       "method": "GET",
       "path": "/organisations/{organisation_id}/workspace/search"
+    },
+    {
+      "operation_id": "sendAgentPrincipalMessage",
+      "method": "POST",
+      "path": "/agent-principals/messages"
     },
     {
       "operation_id": "sendConfidentialEnvelope",
@@ -1050,6 +1095,11 @@
       "operation_id": "updateCalendarEvent",
       "method": "PATCH",
       "path": "/organisations/{organisation_id}/workspace/calendar/events/{event_id}"
+    },
+    {
+      "operation_id": "updateCommunityAutomationRule",
+      "method": "PATCH",
+      "path": "/organisations/{organisation_id}/workspace/automation/rules/{rule_id}"
     },
     {
       "operation_id": "updateLiveCallCaptionSession",

@@ -759,3 +759,9 @@ def closed_organisation_ids() -> QuerySet[Organisation, UUID]:
     return Organisation.objects.filter(Q(state="closed") | Q(deleted_at__isnull=False)).values_list(
         "id", flat=True
     )
+
+
+def membership_state_and_role(*, membership_id: UUID) -> tuple[str, str]:
+    """Return `(state, role)` for `membership_id` without exporting `Membership`."""
+    row = Membership.objects.values_list("state", "role").get(id=membership_id)
+    return str(row[0]), str(row[1])

@@ -28,7 +28,7 @@ from apps.orgs.selectors import (
 from core.db.ids import new_uuid7
 
 from .import_parsers import MAX_ARCHIVE
-from .models import Delivery, Installation, WorkspaceCutoff
+from .models import AgentPrincipal, CommunityAutomationRule, Delivery, Installation, WorkspaceCutoff
 from .wire import (
     EVENTS,
     MAX_GRACE_SECONDS,
@@ -555,6 +555,10 @@ def disarm_rehearsal_outbound(*, now: datetime) -> dict[str, int]:
     if not connection.in_atomic_block:
         raise RuntimeError("disarm_rehearsal_outbound requires an enclosing atomic transaction")
 
+    AgentPrincipal.objects.filter(revoked_at__isnull=True).update(revoked_at=now, updated_at=now)
+    CommunityAutomationRule.objects.filter(revoked_at__isnull=True).update(
+        revoked_at=now, updated_at=now
+    )
     installations_revoked = Installation.objects.filter(revoked_at__isnull=True).update(
         revoked_at=now,
         updated_at=now,
@@ -631,12 +635,19 @@ def disarm_rehearsal_outbound(*, now: datetime) -> dict[str, int]:
     }
 
 
+@transaction.atomic
 def record_workspace_cutoff(*, organisation_id: UUID, cutoff_at: datetime) -> bool:
     """Persist an anti-resurrection WorkspaceCutoff marker for an erased organisation."""
     _, created = WorkspaceCutoff.objects.get_or_create(
         organisation_id=organisation_id,
         defaults={"cutoff_at": cutoff_at},
     )
+    AgentPrincipal.objects.filter(organisation_id=organisation_id, revoked_at__isnull=True).update(
+        revoked_at=cutoff_at, updated_at=cutoff_at
+    )
+    CommunityAutomationRule.objects.filter(
+        organisation_id=organisation_id, revoked_at__isnull=True
+    ).update(revoked_at=cutoff_at, updated_at=cutoff_at)
     return created
 
 
@@ -699,7 +710,13 @@ def count_residual_extension_rows_for_organisation(*, organisation_id: UUID) -> 
         response_card__isnull=False,
     ).count()
     return (
-        active_installations
+        AgentPrincipal.objects.filter(
+            organisation_id=organisation_id, revoked_at__isnull=True
+        ).count()
+        + CommunityAutomationRule.objects.filter(
+            organisation_id=organisation_id, revoked_at__isnull=True
+        ).count()
+        + active_installations
         + unpurged_deliveries
         + active_or_secret_bridges
         + active_consents

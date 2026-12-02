@@ -136,6 +136,8 @@ Read as: what each role may do to each resource. `own` means "rows belonging to 
 | `ConfidentialEnvelope` | create, read own | create, read own | create, read own | create, read own | — | — | — | — |
 | `ConfidentialBackup` | create, read, delete self | create, read, delete self | create, read, delete self | create, read, delete self | — | — | — | — |
 | `WorkspaceImport` | create, read, act own | create, read, act own | — | — | — | — | — | — |
+| `AgentPrincipal` | full own | full own | — | — | — | — | — | — |
+| `CommunityAutomation` | full own | full own | — | — | — | — | — | — |
 | `CoexistenceBridge` | full own | full own | — | — | — | — | — | — |
 | `WorkspaceAi` | read, update, act own | read, update, act own | read, update, act own | read, update, act own | — | — | — | — |
 | `WorkspaceMonetization` | create, read, act own | create, read, act own | read, act own | read, act own | — | — | — | — |
@@ -458,3 +460,5 @@ channel creation is opt-in, excludes protected rooms and category selection, and
 under the workspace lock and before idempotent replays. Link previews respect workspace policy
 before network I/O and when returning a prepared response. Member invitation preferences never
 grant administrator roles or bypass existing invitation authority.
+
+Scoped agent delivery (`sendAgentPrincipalMessage`) is declared `anonymous` only with respect to OIDC. It requires a bearer `kda_` token, a live owner/admin sponsor, granted message/thread scopes, and a currently non-confidential workspace channel. It grants no interactive workspace administration authority. Community Automation CRUD and evaluation require `org_owner` or `org_admin` (`community_automation:read/create/update/delete/act`). Agent administration uses `agent_principal:read/create/act/delete`.

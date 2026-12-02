@@ -5520,10 +5520,481 @@ export interface paths {
         patch: operations["updateMyWorkspacePreferences"];
         trace?: never;
     };
+    "/organisations/{organisation_id}/workspace/agent-principals": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * listAgentPrincipals
+         * @description Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+         */
+        get: operations["listAgentPrincipals"];
+        put?: never;
+        /**
+         * createAgentPrincipal
+         * @description Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused. The one-time accessToken is never cached in persisted idempotency responses. Rotation immediately invalidates the previous token.
+         */
+        post: operations["createAgentPrincipal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisation_id}/workspace/agent-principals/{principal_id}/rotate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * rotateAgentPrincipal
+         * @description Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused. The one-time accessToken is never cached in persisted idempotency responses. Rotation immediately invalidates the previous token.
+         */
+        post: operations["rotateAgentPrincipal"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisation_id}/workspace/agent-principals/{principal_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * revokeAgentPrincipal
+         * @description Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+         */
+        delete: operations["revokeAgentPrincipal"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/agent-principals/messages": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * sendAgentPrincipalMessage
+         * @description Scoped agent bearer authentication with live human sponsor and non-confidential channel checks; atomic per-minute rate limit. Returns a sanitized local delivery receipt.
+         */
+        post: operations["sendAgentPrincipalMessage"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisation_id}/workspace/automation/rules": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * listCommunityAutomationRules
+         * @description Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+         */
+        get: operations["listCommunityAutomationRules"];
+        put?: never;
+        /**
+         * createCommunityAutomationRule
+         * @description Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+         */
+        post: operations["createCommunityAutomationRule"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisation_id}/workspace/automation/rules/{rule_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * revokeCommunityAutomationRule
+         * @description Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+         */
+        delete: operations["revokeCommunityAutomationRule"];
+        options?: never;
+        head?: never;
+        /**
+         * updateCommunityAutomationRule
+         * @description Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+         */
+        patch: operations["updateCommunityAutomationRule"];
+        trace?: never;
+    };
+    "/organisations/{organisation_id}/workspace/automation/evaluate": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * evaluateCommunityAutomationRules
+         * @description Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused. Zero-mutation dry-run: no idempotency record, message delivery, role assignment, audit write, or schedule execution. Bounded literal evaluation is linear in input length.
+         */
+        post: operations["evaluateCommunityAutomationRules"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
 }
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * @example {
+         *       "id": "01910000-0000-7000-8000-000000000001",
+         *       "workspaceId": "01910000-0000-7000-8000-000000000001",
+         *       "slug": "helper-agent",
+         *       "displayName": "Helper",
+         *       "description": "Scoped community helper",
+         *       "sponsorMembershipId": "01910000-0000-7000-8000-000000000001",
+         *       "allowedScopes": [
+         *         "messages:write"
+         *       ],
+         *       "allowedChannelIds": [
+         *         "01910000-0000-7000-8000-000000000001"
+         *       ],
+         *       "rateLimitPerMinute": 60,
+         *       "tokenPrefix": "kda_000000000000",
+         *       "lastUsedAt": null,
+         *       "revokedAt": null,
+         *       "createdAt": "2026-12-01T10:00:00Z"
+         *     }
+         */
+        AgentPrincipal: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            workspaceId: string;
+            slug: string;
+            displayName: string;
+            description: string;
+            /** Format: uuid */
+            sponsorMembershipId: string;
+            allowedScopes: ("messages:read" | "messages:write" | "threads:write" | "channels:read" | "docs:read" | "docs:write" | "ephemeral:write" | "commands:register")[];
+            allowedChannelIds: string[];
+            rateLimitPerMinute: number;
+            tokenPrefix: string;
+            /** Format: date-time */
+            lastUsedAt: string | null;
+            /** Format: date-time */
+            revokedAt: string | null;
+            /** Format: date-time */
+            createdAt: string;
+        };
+        /**
+         * @example {
+         *       "id": "01910000-0000-7000-8000-000000000001",
+         *       "workspaceId": "01910000-0000-7000-8000-000000000001",
+         *       "slug": "helper-agent",
+         *       "displayName": "Helper",
+         *       "description": "Scoped community helper",
+         *       "sponsorMembershipId": "01910000-0000-7000-8000-000000000001",
+         *       "allowedScopes": [
+         *         "messages:write"
+         *       ],
+         *       "allowedChannelIds": [
+         *         "01910000-0000-7000-8000-000000000001"
+         *       ],
+         *       "rateLimitPerMinute": 60,
+         *       "tokenPrefix": "kda_000000000000",
+         *       "lastUsedAt": null,
+         *       "revokedAt": null,
+         *       "createdAt": "2026-12-01T10:00:00Z",
+         *       "accessToken": "kda_000000000000000000000000000000000000000000000000"
+         *     }
+         */
+        AgentPrincipalSecret: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            workspaceId: string;
+            slug: string;
+            displayName: string;
+            description: string;
+            /** Format: uuid */
+            sponsorMembershipId: string;
+            allowedScopes: ("messages:read" | "messages:write" | "threads:write" | "channels:read" | "docs:read" | "docs:write" | "ephemeral:write" | "commands:register")[];
+            allowedChannelIds: string[];
+            rateLimitPerMinute: number;
+            tokenPrefix: string;
+            /** Format: date-time */
+            lastUsedAt: string | null;
+            /** Format: date-time */
+            revokedAt: string | null;
+            /** Format: date-time */
+            createdAt: string;
+            /** @description One-time bearer secret, never persisted or returned by list. Store securely before closing this response. */
+            accessToken: string;
+        };
+        AgentPrincipalCreateRequest: {
+            slug: string;
+            displayName: string;
+            description?: string;
+            allowedScopes: ("messages:read" | "messages:write" | "threads:write" | "channels:read" | "docs:read" | "docs:write" | "ephemeral:write" | "commands:register")[];
+            allowedChannelIds: string[];
+            rateLimitPerMinute?: number;
+        };
+        /**
+         * @example {
+         *       "principals": [
+         *         {
+         *           "id": "01910000-0000-7000-8000-000000000001",
+         *           "workspaceId": "01910000-0000-7000-8000-000000000001",
+         *           "slug": "helper-agent",
+         *           "displayName": "Helper",
+         *           "description": "Scoped community helper",
+         *           "sponsorMembershipId": "01910000-0000-7000-8000-000000000001",
+         *           "allowedScopes": [
+         *             "messages:write"
+         *           ],
+         *           "allowedChannelIds": [
+         *             "01910000-0000-7000-8000-000000000001"
+         *           ],
+         *           "rateLimitPerMinute": 60,
+         *           "tokenPrefix": "kda_000000000000",
+         *           "lastUsedAt": null,
+         *           "revokedAt": null,
+         *           "createdAt": "2026-12-01T10:00:00Z"
+         *         }
+         *       ]
+         *     }
+         */
+        AgentPrincipalListResponse: {
+            principals: components["schemas"]["AgentPrincipal"][];
+        };
+        AgentPrincipalMessageRequest: {
+            /** Format: uuid */
+            channelId: string;
+            body: string;
+            threadRootEventId?: string | null;
+        };
+        /**
+         * @example {
+         *       "id": "01910000-0000-7000-8000-000000000001",
+         *       "principalId": "01910000-0000-7000-8000-000000000001",
+         *       "slug": "helper-agent",
+         *       "sponsorMembershipId": "01910000-0000-7000-8000-000000000001",
+         *       "channelId": "01910000-0000-7000-8000-000000000001",
+         *       "sanitizedBody": "Welcome",
+         *       "createdAt": "2026-12-01T10:00:00Z"
+         *     }
+         */
+        AgentPrincipalDeliveryReceipt: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            principalId: string;
+            slug: string;
+            /** Format: uuid */
+            sponsorMembershipId: string;
+            /** Format: uuid */
+            channelId: string;
+            sanitizedBody: string;
+            /** Format: date-time */
+            createdAt: string;
+        };
+        /** @enum {string} */
+        CommunityAutomationKind: "onboarding" | "moderation" | "scheduled_digest" | "slash_command";
+        CommunityOnboardingConfig: {
+            welcomeTemplate: string;
+            checklistItems: string[];
+            assignableRoleIds: string[];
+        };
+        CommunityModerationConfig: {
+            blockedDomains: string[];
+            blockedTerms: string[];
+            maxLinksPerMessage: number;
+            maxMentionsPerMessage: number;
+            /** @enum {string} */
+            action: "flag" | "quarantine" | "reject";
+        };
+        CommunityScheduledDigestConfig: {
+            /** @enum {string} */
+            cadence: "daily" | "weekly";
+            hourUtc: number;
+            headline: string;
+            includeChannelIds: string[];
+        };
+        CommunitySlashCommandConfig: {
+            command: string;
+            description: string;
+            responseTemplate: string;
+            ephemeral: boolean;
+        };
+        /** @description Closed declarative configuration, at most 8192 canonical UTF-8 JSON bytes. No code, patterns, or webhooks. Kind must match this configuration. */
+        CommunityAutomationConfig: components["schemas"]["CommunityOnboardingConfig"] | components["schemas"]["CommunityModerationConfig"] | components["schemas"]["CommunityScheduledDigestConfig"] | components["schemas"]["CommunitySlashCommandConfig"];
+        /**
+         * @example {
+         *       "id": "01910000-0000-7000-8000-000000000001",
+         *       "workspaceId": "01910000-0000-7000-8000-000000000001",
+         *       "creatorMembershipId": "01910000-0000-7000-8000-000000000001",
+         *       "channelId": null,
+         *       "name": "Welcome",
+         *       "kind": "onboarding",
+         *       "enabled": true,
+         *       "config": {
+         *         "welcomeTemplate": "Welcome",
+         *         "checklistItems": [],
+         *         "assignableRoleIds": []
+         *       },
+         *       "revokedAt": null,
+         *       "createdAt": "2026-12-01T10:00:00Z"
+         *     }
+         */
+        CommunityAutomationRule: {
+            /** Format: uuid */
+            id: string;
+            /** Format: uuid */
+            workspaceId: string;
+            /** Format: uuid */
+            creatorMembershipId: string;
+            /** Format: uuid */
+            channelId: string | null;
+            name: string;
+            kind: components["schemas"]["CommunityAutomationKind"];
+            enabled: boolean;
+            config: components["schemas"]["CommunityAutomationConfig"];
+            /** Format: date-time */
+            revokedAt: string | null;
+            /** Format: date-time */
+            createdAt: string;
+            etag?: string;
+        };
+        CommunityAutomationCreateRequest: {
+            name: string;
+            kind: components["schemas"]["CommunityAutomationKind"];
+            enabled?: boolean;
+            config: components["schemas"]["CommunityAutomationConfig"];
+            /** Format: uuid */
+            channelId?: string | null;
+        };
+        CommunityAutomationUpdateRequest: {
+            name?: string;
+            enabled?: boolean;
+            config?: components["schemas"]["CommunityAutomationConfig"];
+            /** Format: uuid */
+            channelId?: string | null;
+        };
+        CommunityAutomationEntitlement: {
+            hostedBillingEnabled: boolean;
+            /** @constant */
+            starterLimit: 3;
+            /** @constant */
+            maxRules: 25;
+            activeCount: number;
+            unlimitedUnlocked: boolean;
+        };
+        /**
+         * @example {
+         *       "rules": [
+         *         {
+         *           "id": "01910000-0000-7000-8000-000000000001",
+         *           "workspaceId": "01910000-0000-7000-8000-000000000001",
+         *           "creatorMembershipId": "01910000-0000-7000-8000-000000000001",
+         *           "channelId": null,
+         *           "name": "Welcome",
+         *           "kind": "onboarding",
+         *           "enabled": true,
+         *           "config": {
+         *             "welcomeTemplate": "Welcome",
+         *             "checklistItems": [],
+         *             "assignableRoleIds": []
+         *           },
+         *           "revokedAt": null,
+         *           "createdAt": "2026-12-01T10:00:00Z"
+         *         }
+         *       ],
+         *       "entitlement": {
+         *         "hostedBillingEnabled": false,
+         *         "starterLimit": 3,
+         *         "maxRules": 25,
+         *         "activeCount": 1,
+         *         "unlimitedUnlocked": true
+         *       }
+         *     }
+         */
+        CommunityAutomationListResponse: {
+            rules: components["schemas"]["CommunityAutomationRule"][];
+            entitlement: components["schemas"]["CommunityAutomationEntitlement"];
+        };
+        CommunityAutomationEvaluateRequest: {
+            /** @enum {string} */
+            eventType: "member_joined" | "message_posted" | "slash_command";
+            /** Format: uuid */
+            channelId?: string | null;
+            messageBody?: string;
+            slashCommand?: string;
+        };
+        /**
+         * @example {
+         *       "decision": "allow",
+         *       "matchedRules": [],
+         *       "onboardingPreview": [],
+         *       "commandResponse": null
+         *     }
+         */
+        CommunityAutomationEvaluation: {
+            /** @enum {string} */
+            decision: "allow" | "flag" | "quarantine" | "reject";
+            matchedRules: {
+                /** Format: uuid */
+                id: string;
+                name: string;
+                kind: components["schemas"]["CommunityAutomationKind"];
+                /** @enum {string} */
+                action: "preview" | "respond" | "flag" | "quarantine" | "reject";
+            }[];
+            onboardingPreview: {
+                /** Format: uuid */
+                ruleId: string;
+                welcomeTemplate: string;
+                checklistItems: string[];
+                assignableRoleIds: string[];
+            }[];
+            commandResponse: null | {
+                /** Format: uuid */
+                ruleId: string;
+                body: string;
+                ephemeral: boolean;
+            };
+        };
         /**
          * @example {
          *       "partnerOrganisationId": "01950000-0000-7000-8000-0000000000a2",
@@ -31285,6 +31756,504 @@ export interface operations {
             428: components["responses"]["PreconditionRequired"];
             429: components["responses"]["RateLimited"];
             503: components["responses"]["WorkspaceBusy"];
+        };
+    };
+    listAgentPrincipals: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Operation completed. */
+            200: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentPrincipalListResponse"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description Workspace authority was cut off. */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    createAgentPrincipal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentPrincipalCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Operation completed. */
+            201: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentPrincipalSecret"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description Workspace authority was cut off. */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    rotateAgentPrincipal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+                principal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Operation completed. */
+            200: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentPrincipalSecret"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description Workspace authority was cut off. */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    revokeAgentPrincipal: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+                principal_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Operation completed. */
+            204: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description Workspace authority was cut off. */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    sendAgentPrincipalMessage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["AgentPrincipalMessageRequest"];
+            };
+        };
+        responses: {
+            /** @description Operation completed. */
+            201: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AgentPrincipalDeliveryReceipt"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description Workspace authority was cut off. */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    listCommunityAutomationRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Operation completed. */
+            200: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommunityAutomationListResponse"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description Workspace authority was cut off. */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    createCommunityAutomationRule: {
+        parameters: {
+            query?: never;
+            header: {
+                /**
+                 * @description Client-generated key that makes this `POST` safe to retry. Use a UUID v4 per user
+                 *     intention, not per HTTP attempt: the console generates it when the button is rendered and
+                 *     keeps it across retries. Retry with the **same** key only after a `5xx` or a network
+                 *     failure, when the outcome is unknown; after any `4xx` the answer is final for that key and
+                 *     is replayed as it was, so a new attempt, after the cause is fixed, takes a **new** key.
+                 *
+                 *     The API stores the key with a fingerprint of the request body for 24 hours. A replay with
+                 *     the same key and the same body returns the first response verbatim, including its status,
+                 *     with `Idempotency-Replayed: true`. A replay with the same key and a different body is
+                 *     refused with `idempotency-key-reuse`, carrying `first_seen_at`.
+                 *
+                 *     The key is 16 to 255 visible ASCII characters (`0x21`–`0x7E`: no space, no control
+                 *     character, nothing outside ASCII). A missing or empty header is
+                 *     `400 idempotency-key-missing`; any other value outside that rule is
+                 *     `400 malformed-request`, without `errors[]`, whose pointers address the body.
+                 *
+                 *     `x-kodera-client-generated` marks it as a value the **client** produces, not one the
+                 *     caller of a generated method has to pass in. A code generator that honours the extension
+                 *     emits a key per request instead of adding a mandatory argument to every `POST` method
+                 *     that takes it; one that ignores it still gets a required header, which is what the wire
+                 *     needs. The extension changes no wire behaviour and is documented in
+                 *     `docs/api/CONVENTIONS.md` §8.
+                 */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CommunityAutomationCreateRequest"];
+            };
+        };
+        responses: {
+            /** @description Operation completed. */
+            201: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    ETag: components["headers"]["ETag"];
+                    /**
+                     * @description `true` on a response replayed from the `Idempotency-Key` store (`docs/api/CONVENTIONS.md`
+                     *     §8), whatever its status, and sent on nothing else: never on a first answer, never on an
+                     *     operation that does not take `Idempotency-Key`. A shared response such as `Conflict`
+                     *     declares it because keyed `POST` operations use that response too; on a `GET`, `PATCH`,
+                     *     `DELETE`, `discoverRealm` or `previewInvitation` it is never present. Its value is never
+                     *     `false`.
+                     */
+                    "Idempotency-Replayed"?: "true";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommunityAutomationRule"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            /** @description Hosted starter quota requires an active entitlement or subscription. */
+            402: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    /**
+                     * @description `true` on a response replayed from the `Idempotency-Key` store (`docs/api/CONVENTIONS.md`
+                     *     §8), whatever its status, and sent on nothing else: never on a first answer, never on an
+                     *     operation that does not take `Idempotency-Key`. A shared response such as `Conflict`
+                     *     declares it because keyed `POST` operations use that response too; on a `GET`, `PATCH`,
+                     *     `DELETE`, `discoverRealm` or `previewInvitation` it is never present. Its value is never
+                     *     `false`.
+                     */
+                    "Idempotency-Replayed"?: "true";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description Workspace authority was cut off. */
+            410: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    /**
+                     * @description `true` on a response replayed from the `Idempotency-Key` store (`docs/api/CONVENTIONS.md`
+                     *     §8), whatever its status, and sent on nothing else: never on a first answer, never on an
+                     *     operation that does not take `Idempotency-Key`. A shared response such as `Conflict`
+                     *     declares it because keyed `POST` operations use that response too; on a `GET`, `PATCH`,
+                     *     `DELETE`, `discoverRealm` or `previewInvitation` it is never present. Its value is never
+                     *     `false`.
+                     */
+                    "Idempotency-Replayed"?: "true";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    revokeCommunityAutomationRule: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+                rule_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Operation completed. */
+            204: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description Workspace authority was cut off. */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    updateCommunityAutomationRule: {
+        parameters: {
+            query?: never;
+            header: {
+                /**
+                 * @description The `ETag` of the representation this change was computed against. Required on every
+                 *     conditional mutation (`docs/api/CONVENTIONS.md` §10 and §14). Absent: `428 precondition-required`.
+                 *     Stale: `412 precondition-failed`, carrying the current tag, and the client re-reads and
+                 *     re-applies rather than overwriting a change it never saw.
+                 *
+                 *     The example is the same value the `ETag` header returns, and is deliberately non-random
+                 *     for the reason given there.
+                 */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+                rule_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CommunityAutomationUpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Operation completed. */
+            200: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    ETag: components["headers"]["ETag"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommunityAutomationRule"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description Workspace authority was cut off. */
+            410: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            412: components["responses"]["PreconditionFailed"];
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["ValidationError"];
+            428: components["responses"]["PreconditionRequired"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    evaluateCommunityAutomationRules: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["CommunityAutomationEvaluateRequest"];
+            };
+        };
+        responses: {
+            /** @description Operation completed. */
+            200: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["CommunityAutomationEvaluation"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            /** @description Workspace authority was cut off. */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            413: components["responses"]["PayloadTooLarge"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
         };
     };
 }

@@ -377,3 +377,21 @@ it('clears a nonempty query before closing and exposes group headers', async () 
   await user.keyboard('{Escape}')
   expect(screen.queryByRole('dialog')).toBeNull()
 })
+
+it('offers agent principals to an explicitly allowed administrator', async () => {
+  const user = userEvent.setup()
+  render(
+    <OrganisationSwitchContext.Provider
+      value={{
+        memberships: [{ name: 'Studio', slug: 'studio', current: true }],
+        onSwitch: vi.fn(),
+        adminSections: ['agents'],
+      }}
+    >
+      <UniversalSearch entries={entries} shortcut onChoose={() => null} />
+    </OrganisationSwitchContext.Provider>
+  )
+  await user.keyboard('{Control>}k{/Control}')
+  await user.type(screen.getByRole('combobox'), 'Identités des agents')
+  expect(await screen.findByText('Identités des agents')).toBeVisible()
+})

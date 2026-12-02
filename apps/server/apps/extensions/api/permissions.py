@@ -28,3 +28,24 @@ INSTALL_MARKETPLACE_EXTENSION = Operation(
 INVOKE_CHANNEL_WIDGET_ACTION = Operation(
     "POST", "invokeChannelWidgetAction", "extension_widget:act"
 )
+
+LIST_AGENT_PRINCIPALS = Operation("GET", "listAgentPrincipals", "agent_principal:read")
+CREATE_AGENT_PRINCIPAL = Operation("POST", "createAgentPrincipal", "agent_principal:create")
+ROTATE_AGENT_PRINCIPAL = Operation("POST", "rotateAgentPrincipal", "agent_principal:act")
+REVOKE_AGENT_PRINCIPAL = Operation("DELETE", "revokeAgentPrincipal", "agent_principal:delete")
+SEND_AGENT_PRINCIPAL_MESSAGE = Operation("POST", "sendAgentPrincipalMessage", "agent_principal:act")
+LIST_COMMUNITY_AUTOMATION_RULES = Operation(
+    "GET", "listCommunityAutomationRules", "community_automation:read"
+)
+CREATE_COMMUNITY_AUTOMATION_RULE = Operation(
+    "POST", "createCommunityAutomationRule", "community_automation:create"
+)
+UPDATE_COMMUNITY_AUTOMATION_RULE = Operation(
+    "PATCH", "updateCommunityAutomationRule", "community_automation:update"
+)
+REVOKE_COMMUNITY_AUTOMATION_RULE = Operation(
+    "DELETE", "revokeCommunityAutomationRule", "community_automation:delete"
+)
+EVALUATE_COMMUNITY_AUTOMATION_RULES = Operation(
+    "POST", "evaluateCommunityAutomationRules", "community_automation:act"
+)

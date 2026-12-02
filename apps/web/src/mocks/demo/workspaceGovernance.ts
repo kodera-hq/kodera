@@ -33,6 +33,15 @@ export const GOVERNANCE_DEMO_ROUTES: readonly string[] = [
   'POST /organisations/:organisation_id/workspace/guest-grants/:grant_id/actions/revoke',
   'GET /organisations/:organisation_id/workspace/security-posture',
   'POST /organisations/:organisation_id/workspace/security-posture/actions/remediate',
+  'GET /organisations/:organisation_id/workspace/agent-principals',
+  'POST /organisations/:organisation_id/workspace/agent-principals',
+  'POST /organisations/:organisation_id/workspace/agent-principals/:principal_id/rotate',
+  'DELETE /organisations/:organisation_id/workspace/agent-principals/:principal_id',
+  'GET /organisations/:organisation_id/workspace/automation/rules',
+  'POST /organisations/:organisation_id/workspace/automation/rules',
+  'PATCH /organisations/:organisation_id/workspace/automation/rules/:rule_id',
+  'DELETE /organisations/:organisation_id/workspace/automation/rules/:rule_id',
+  'POST /organisations/:organisation_id/workspace/automation/evaluate',
 ]
 
 function demoSecurityPosture(rawOrganisationId: unknown): WorkspaceSecurityPosture {
@@ -170,5 +179,33 @@ export function governanceDemoHandlers(
       HttpResponse.json(demoSecurityPosture(params.organisation_id), { headers: headers() })
     ),
     http.post(`${workspace}/security-posture/actions/remediate`, refused),
+    http.get(`${workspace}/agent-principals`, () =>
+      HttpResponse.json(
+        { principals: [] } satisfies components['schemas']['AgentPrincipalListResponse'],
+        { headers: headers() }
+      )
+    ),
+    http.post(`${workspace}/agent-principals`, refused),
+    http.post(`${workspace}/agent-principals/:principal_id/rotate`, refused),
+    http.delete(`${workspace}/agent-principals/:principal_id`, refused),
+    http.get(`${workspace}/automation/rules`, () =>
+      HttpResponse.json(
+        {
+          rules: [],
+          entitlement: {
+            hostedBillingEnabled: true,
+            starterLimit: 3,
+            maxRules: 25,
+            activeCount: 0,
+            unlimitedUnlocked: true,
+          },
+        } satisfies components['schemas']['CommunityAutomationListResponse'],
+        { headers: headers() }
+      )
+    ),
+    http.post(`${workspace}/automation/rules`, refused),
+    http.patch(`${workspace}/automation/rules/:rule_id`, refused),
+    http.delete(`${workspace}/automation/rules/:rule_id`, refused),
+    http.post(`${workspace}/automation/evaluate`, refused),
   ]
 }

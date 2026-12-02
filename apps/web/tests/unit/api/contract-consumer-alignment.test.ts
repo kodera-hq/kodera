@@ -27,11 +27,11 @@ const contactType = 'https://kodera.io/problems/owner-claim-contact-unverified'
 const serviceType = 'https://kodera.io/problems/service-unavailable'
 const expectedLock = {
   repository: 'kodera-hq/kodera',
-  ref: 'blob:0241fcc59f6ab2e2aee2a2da4589af8f536443d8',
-  blob: '0241fcc59f6ab2e2aee2a2da4589af8f536443d8',
+  ref: 'blob:e417092a5d3a32e5fe1689a0405f434edccf514b',
+  blob: 'e417092a5d3a32e5fe1689a0405f434edccf514b',
   path: 'packages/api-contract/core-api.openapi.yaml',
-  version: '0.68.0',
-  sha256: '6602494945653e05ab3d858327c53f6c2c6813aac682df5329702fb715c4c060',
+  version: '0.69.0',
+  sha256: 'b2589e64942303462752ec494943b0f5b49185544b01ccf3e8a1cf08b7d0a435',
 }
 const blobOidPattern = /^[0-9a-f]{40}(?![\s\S])/
 const maxPinnedBlobBytes = 4 * 1024 * 1024
@@ -222,7 +222,7 @@ describe('the immutable contract consumer', () => {
       }))
     ).toThrow('pinned git blob bytes')
     const staleVersion = Buffer.from(
-      raw.toString('utf8').replace('  version: 0.68.0', '  version: 0.51.0'),
+      raw.toString('utf8').replace('  version: 0.69.0', '  version: 0.51.0'),
       'utf8'
     )
     expect(() =>
@@ -343,20 +343,20 @@ describe('the immutable contract consumer', () => {
 
   it('retains every operation, collection, schema, problem and protected mock byte', () => {
     const ops = operations(spec)
-    expect(ops).toHaveLength(273)
-    expect(new Set(ops.map((op) => op.operationId)).size).toBe(273)
+    expect(ops).toHaveLength(283)
+    expect(new Set(ops.map((op) => op.operationId)).size).toBe(283)
     expect(ops.filter((op) => op.isList)).toHaveLength(35)
-    expect(Object.keys(spec.components.schemas)).toHaveLength(429)
+    expect(Object.keys(spec.components.schemas)).toHaveLength(448)
     expect(problems(spec)).toHaveLength(44)
     expect(PROBLEM_TYPES).toHaveLength(44)
     const hashes = {
       'src/mocks/generated/problems.ts':
         '82377473578e293b1f7fcea3a987e250f4f58ef0a0e9d89bb959052a6266cc88',
       'src/mocks/generated/examples.ts':
-        '605218c89e017d2ec8342c74b4bc7c8e4fb8ab8cf7f18be016b05ce9d13d98e6',
+        '7271ed2c7517d5dd8318909d5ec626845f4a5239b8f8d73f27f58507c1146688',
       'src/mocks/generated/handlers.ts':
-        '09eab1b1611c7e4304be852bf883608c29837d47e62c785e1d14855c1e4dcc6e',
-      'src/api/schema.d.ts': '640c9b0db6df3fc1ddb5862a0a0c8ef8ffd763e28f8151996c59d9805b32cc58',
+        'c28bf1ae227d29ca83b4a98641848495798331edb08cb3f62460cada7f01544e',
+      'src/api/schema.d.ts': '1ce8caa7e8ef663a21936689b4f26bbb54af55de2c6aa92f5897df12ebdcf78a',
     }
     for (const [path, expected] of Object.entries(hashes)) {
       expect(sha(readFileSync(join(root, path)))).toBe(expected)

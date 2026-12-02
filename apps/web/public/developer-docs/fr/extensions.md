@@ -41,6 +41,14 @@ Les services externes hors de ces vingt-trois implémentations de référence re
 
 > Les contrôles de syntaxe HTTPS et le refus des redirections ne figent pas le DNS. L’egress de production doit aussi contrôler les adresses résolues et le réseau.
 
+## Agents limités et règles communautaires déclaratives
+
+Les jetons AgentPrincipal kda_ ne sont affichés qu’à la création ou au renouvellement. Le serveur conserve leur empreinte SHA-256 et revérifie le responsable humain actif, propriétaire ou administrateur, la clôture de l’espace, les autorisations de message et de fil, les salons autorisés et leur confidentialité à chaque envoi. Le renouvellement et la révocation invalident immédiatement l’ancien jeton ; le quota par minute est atomique. Les mentions collectives sont neutralisées et les actions sont attribuées au responsable.
+
+L’automatisation communautaire accepte uniquement des configurations limitées d’accueil, de modération littérale, de résumé planifié et de commande slash. Aucun motif regex, code exécutable ou webhook externe n’est accepté. Les salons confidentiels et les rôles privilégiés sont exclus. Le simulateur évalue les arrivées, messages et commandes sans modifier de données ni envoyer de message. L’exécution planifiée des résumés est séparée de cette API de configuration et simulation.
+
+L’auto-hébergement Community ouvre les 25 règles actives. Les espaces hébergés incluent trois règles ; les suivantes nécessitent un droit ou abonnement actif. Seuls les propriétaires et administrateurs de l’espace gèrent les agents, règles et simulations.
+
 ## Connecteurs
 
 - [Git Tracker](https://github.com/kodera-hq/kodera/blob/main/extensions/git-tracker/README.md): git-tracker
@@ -96,3 +104,7 @@ Les services externes hors de ces vingt-trois implémentations de référence re
 - [extensions/frameio-review-bridge/README.md](https://github.com/kodera-hq/kodera/blob/main/extensions/frameio-review-bridge/README.md)
 
 - [extensions/git-tracker/README.md](https://github.com/kodera-hq/kodera/blob/main/extensions/git-tracker/README.md)
+
+- [apps/server/apps/extensions/agent_principals.py](https://github.com/kodera-hq/kodera/blob/main/apps/server/apps/extensions/agent_principals.py)
+
+- [apps/server/apps/extensions/community_automation.py](https://github.com/kodera-hq/kodera/blob/main/apps/server/apps/extensions/community_automation.py)

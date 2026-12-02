@@ -674,3 +674,20 @@ def user_identity_organisation_ids(*, user_id: UUID) -> tuple[UUID, ...]:
         .values_list("organisation_id", flat=True)
         .distinct()
     )
+
+
+def organisation_user_identity_id(*, user_id: UUID, organisation_id: UUID) -> UUID | None:
+    """Return the identity UUID of `user_id` inside `organisation_id`, or `None`."""
+    return (
+        Identity.objects.filter(user_id=user_id, organisation_id=organisation_id)
+        .values_list("id", flat=True)
+        .first()
+    )
+
+
+def is_identity_and_user_enabled(*, identity_id: UUID, user_id: UUID) -> bool:
+    """Return True when both `identity_id` and `user_id` remain enabled."""
+    return (
+        Identity.objects.filter(id=identity_id, enabled=True).exists()
+        and User.objects.filter(id=user_id, enabled=True).exists()
+    )

@@ -63,6 +63,8 @@ import { WorkspaceMembersPanel } from './admin/WorkspaceMembersPanel'
 import { WorkspaceProfilePanel } from './admin/WorkspaceProfilePanel'
 import { WorkspaceRolesPanel, type RoleAuthority } from './admin/WorkspaceRolesPanel'
 
+const LazyAgentPrincipalsPanel = lazy(() => import('./admin/AgentPrincipalsPanel'))
+
 const LazyEnterpriseGovernancePanel = lazy(() => import('./admin/EnterpriseGovernancePanel'))
 
 const LazyChannelGovernancePanel = lazy(() => import('./admin/ChannelGovernancePanel'))
@@ -562,6 +564,20 @@ export default function WorkspaceSettings({
   const runtime = active?.org === org ? active : undefined
   const tenant = useWorkspaceTenantQuery(organisationId)
   const workspaceSummary = useWorkspaceQuery(organisationId)
+  const automationChannels = useMemo(() => {
+    const workspace = workspaceSummary.data?.workspace
+    if (workspace === undefined) return []
+    return [
+      ...workspace.categories.flatMap((category) => category.channels),
+      ...workspace.uncategorised_channels,
+    ]
+      .filter((channel) => channel.lifecycle === 'active' && !channel.is_confidential)
+      .map((channel) => ({
+        id: channel.id,
+        label: channel.name,
+        isConfidential: channel.is_confidential,
+      }))
+  }, [workspaceSummary.data])
   const shareTheme = useActiveThemeShare()
   const canManage = role === 'org_owner' || role === 'org_admin'
   const canBill = canManage || role === 'org_billing'
@@ -713,7 +729,18 @@ export default function WorkspaceSettings({
         )
       case 'extensions':
         return (
-          <ExtensionsCatalogPanel channels={runtime?.channels} organisationId={organisationId} />
+          <ExtensionsCatalogPanel channels={automationChannels} organisationId={organisationId} />
+        )
+      case 'agents':
+        return canManage ? (
+          <Suspense fallback={null}>
+            <LazyAgentPrincipalsPanel
+              organisationId={organisationId}
+              channels={automationChannels}
+            />
+          </Suspense>
+        ) : (
+          restricted
         )
       case 'enterprise':
         return canManage ? (

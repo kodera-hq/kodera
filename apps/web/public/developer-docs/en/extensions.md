@@ -41,6 +41,14 @@ External providers outside these twenty-three reference implementations remain p
 
 > HTTPS syntax checks and disabled redirects do not pin DNS. Production egress must also enforce resolved-address and network policy.
 
+## Scoped agents and declarative community rules
+
+AgentPrincipal kda_ bearer tokens are shown only on creation or rotation. The server stores their SHA-256 digest and rechecks the active human owner/admin sponsor, workspace cutoff, granted message/thread scopes, channel allowlist and current confidentiality on each dispatch. Rotation and revocation immediately retire the old token; per-minute counters are atomic. Room-wide mentions are neutralized and agent actions retain sponsor attribution.
+
+Community Automation accepts only bounded onboarding, literal moderation, scheduled_digest and slash_command configurations. Rules cannot contain regex patterns, executable code or external webhooks, and cannot access confidential channels or assign privileged roles. The simulator evaluates member_joined, message_posted and slash_command events without writing data or delivering messages. Scheduled digest execution is separate from this configuration and simulation API.
+
+Community self-hosting opens all 25 active rules. Hosted workspaces include three starter rules; additional rules require an active entitlement or subscription. Only workspace owners and administrators manage agents, rules and simulations.
+
 ## Connectors
 
 - [Git Tracker](https://github.com/kodera-hq/kodera/blob/main/extensions/git-tracker/README.md): git-tracker
@@ -96,3 +104,7 @@ External providers outside these twenty-three reference implementations remain p
 - [extensions/frameio-review-bridge/README.md](https://github.com/kodera-hq/kodera/blob/main/extensions/frameio-review-bridge/README.md)
 
 - [extensions/git-tracker/README.md](https://github.com/kodera-hq/kodera/blob/main/extensions/git-tracker/README.md)
+
+- [apps/server/apps/extensions/agent_principals.py](https://github.com/kodera-hq/kodera/blob/main/apps/server/apps/extensions/agent_principals.py)
+
+- [apps/server/apps/extensions/community_automation.py](https://github.com/kodera-hq/kodera/blob/main/apps/server/apps/extensions/community_automation.py)

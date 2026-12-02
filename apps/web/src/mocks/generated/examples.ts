@@ -8256,6 +8256,267 @@ export const EXAMPLES = {
     idempotent: false,
     requiresIfMatch: true,
   },
+  "listAgentPrincipals": {
+    operationId: "listAgentPrincipals",
+    method: "get",
+    path: "/organisations/{organisation_id}/workspace/agent-principals",
+    status: 200,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "principals": [
+        {
+          "id": "01910000-0000-7000-8000-000000000001",
+          "workspaceId": "01910000-0000-7000-8000-000000000001",
+          "slug": "helper-agent",
+          "displayName": "Helper",
+          "description": "Scoped community helper",
+          "sponsorMembershipId": "01910000-0000-7000-8000-000000000001",
+          "allowedScopes": [
+            "messages:write"
+          ],
+          "allowedChannelIds": [
+            "01910000-0000-7000-8000-000000000001"
+          ],
+          "rateLimitPerMinute": 60,
+          "tokenPrefix": "kda_000000000000",
+          "lastUsedAt": null,
+          "revokedAt": null,
+          "createdAt": "2026-12-01T10:00:00Z"
+        }
+      ]
+    },
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
+  "createAgentPrincipal": {
+    operationId: "createAgentPrincipal",
+    method: "post",
+    path: "/organisations/{organisation_id}/workspace/agent-principals",
+    status: 201,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "id": "01910000-0000-7000-8000-000000000001",
+      "workspaceId": "01910000-0000-7000-8000-000000000001",
+      "slug": "helper-agent",
+      "displayName": "Helper",
+      "description": "Scoped community helper",
+      "sponsorMembershipId": "01910000-0000-7000-8000-000000000001",
+      "allowedScopes": [
+        "messages:write"
+      ],
+      "allowedChannelIds": [
+        "01910000-0000-7000-8000-000000000001"
+      ],
+      "rateLimitPerMinute": 60,
+      "tokenPrefix": "kda_000000000000",
+      "lastUsedAt": null,
+      "revokedAt": null,
+      "createdAt": "2026-12-01T10:00:00Z",
+      "accessToken": "kda_000000000000000000000000000000000000000000000000"
+    },
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
+  "rotateAgentPrincipal": {
+    operationId: "rotateAgentPrincipal",
+    method: "post",
+    path: "/organisations/{organisation_id}/workspace/agent-principals/{principal_id}/rotate",
+    status: 200,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "id": "01910000-0000-7000-8000-000000000001",
+      "workspaceId": "01910000-0000-7000-8000-000000000001",
+      "slug": "helper-agent",
+      "displayName": "Helper",
+      "description": "Scoped community helper",
+      "sponsorMembershipId": "01910000-0000-7000-8000-000000000001",
+      "allowedScopes": [
+        "messages:write"
+      ],
+      "allowedChannelIds": [
+        "01910000-0000-7000-8000-000000000001"
+      ],
+      "rateLimitPerMinute": 60,
+      "tokenPrefix": "kda_000000000000",
+      "lastUsedAt": null,
+      "revokedAt": null,
+      "createdAt": "2026-12-01T10:00:00Z",
+      "accessToken": "kda_000000000000000000000000000000000000000000000000"
+    },
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
+  "revokeAgentPrincipal": {
+    operationId: "revokeAgentPrincipal",
+    method: "delete",
+    path: "/organisations/{organisation_id}/workspace/agent-principals/{principal_id}",
+    status: 204,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: null,
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
+  "sendAgentPrincipalMessage": {
+    operationId: "sendAgentPrincipalMessage",
+    method: "post",
+    path: "/agent-principals/messages",
+    status: 201,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "id": "01910000-0000-7000-8000-000000000001",
+      "principalId": "01910000-0000-7000-8000-000000000001",
+      "slug": "helper-agent",
+      "sponsorMembershipId": "01910000-0000-7000-8000-000000000001",
+      "channelId": "01910000-0000-7000-8000-000000000001",
+      "sanitizedBody": "Welcome",
+      "createdAt": "2026-12-01T10:00:00Z"
+    },
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
+  "listCommunityAutomationRules": {
+    operationId: "listCommunityAutomationRules",
+    method: "get",
+    path: "/organisations/{organisation_id}/workspace/automation/rules",
+    status: 200,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "rules": [
+        {
+          "id": "01910000-0000-7000-8000-000000000001",
+          "workspaceId": "01910000-0000-7000-8000-000000000001",
+          "creatorMembershipId": "01910000-0000-7000-8000-000000000001",
+          "channelId": null,
+          "name": "Welcome",
+          "kind": "onboarding",
+          "enabled": true,
+          "config": {
+            "welcomeTemplate": "Welcome",
+            "checklistItems": [],
+            "assignableRoleIds": []
+          },
+          "revokedAt": null,
+          "createdAt": "2026-12-01T10:00:00Z"
+        }
+      ],
+      "entitlement": {
+        "hostedBillingEnabled": false,
+        "starterLimit": 3,
+        "maxRules": 25,
+        "activeCount": 1,
+        "unlimitedUnlocked": true
+      }
+    },
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
+  "createCommunityAutomationRule": {
+    operationId: "createCommunityAutomationRule",
+    method: "post",
+    path: "/organisations/{organisation_id}/workspace/automation/rules",
+    status: 201,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562",
+      "ETag": "\"000000000000000000000000000000000000000000000000000000000000e7a9\""
+    },
+    body: {
+      "id": "01910000-0000-7000-8000-000000000001",
+      "workspaceId": "01910000-0000-7000-8000-000000000001",
+      "creatorMembershipId": "01910000-0000-7000-8000-000000000001",
+      "channelId": null,
+      "name": "Welcome",
+      "kind": "onboarding",
+      "enabled": true,
+      "config": {
+        "welcomeTemplate": "Welcome",
+        "checklistItems": [],
+        "assignableRoleIds": []
+      },
+      "revokedAt": null,
+      "createdAt": "2026-12-01T10:00:00Z"
+    },
+    isList: false,
+    idempotent: true,
+    requiresIfMatch: false,
+  },
+  "updateCommunityAutomationRule": {
+    operationId: "updateCommunityAutomationRule",
+    method: "patch",
+    path: "/organisations/{organisation_id}/workspace/automation/rules/{rule_id}",
+    status: 200,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562",
+      "ETag": "\"000000000000000000000000000000000000000000000000000000000000e7a9\""
+    },
+    body: {
+      "id": "01910000-0000-7000-8000-000000000001",
+      "workspaceId": "01910000-0000-7000-8000-000000000001",
+      "creatorMembershipId": "01910000-0000-7000-8000-000000000001",
+      "channelId": null,
+      "name": "Welcome",
+      "kind": "onboarding",
+      "enabled": true,
+      "config": {
+        "welcomeTemplate": "Welcome",
+        "checklistItems": [],
+        "assignableRoleIds": []
+      },
+      "revokedAt": null,
+      "createdAt": "2026-12-01T10:00:00Z"
+    },
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: true,
+  },
+  "revokeCommunityAutomationRule": {
+    operationId: "revokeCommunityAutomationRule",
+    method: "delete",
+    path: "/organisations/{organisation_id}/workspace/automation/rules/{rule_id}",
+    status: 204,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: null,
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
+  "evaluateCommunityAutomationRules": {
+    operationId: "evaluateCommunityAutomationRules",
+    method: "post",
+    path: "/organisations/{organisation_id}/workspace/automation/evaluate",
+    status: 200,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "decision": "allow",
+      "matchedRules": [],
+      "onboardingPreview": [],
+      "commandResponse": null
+    },
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
 } satisfies Record<string, OperationExample>
 
 export type OperationId = keyof typeof EXAMPLES
