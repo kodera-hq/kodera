@@ -149,7 +149,19 @@ def test_guest_restriction_requires_active_target_organisation_grant(world, stat
     )
     if state == "expired":
         monkeypatch.setattr(bridges.timezone, "now", lambda: now + timedelta(days=2))
-    assert bridges.is_guest_identity(identity_id=identity.id) is (state == "active")
+    if state in {"revoked", "expired"}:
+        # Pure guests without active membership stay fenced even after grant revocation/expiry.
+        assert bridges.is_guest_identity(identity_id=identity.id) is True
+        Membership.objects.create(
+            user=user,
+            organisation=org,
+            role="org_member",
+            state="active",
+            accepted_at=now,
+        )
+        assert bridges.is_guest_identity(identity_id=identity.id) is False
+    else:
+        assert bridges.is_guest_identity(identity_id=identity.id) is (state == "active")
 
 
 @pytest.mark.parametrize("operation", ["preview", "replay_matrix"])

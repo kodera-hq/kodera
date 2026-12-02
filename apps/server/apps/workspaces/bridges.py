@@ -13,7 +13,12 @@ from django.utils.dateparse import parse_datetime
 
 from apps.audit.services import record_workspace_resource_event
 from apps.identity.selectors import current_identities, current_identity_by_id
-from apps.orgs.selectors import active_organisation, has_privacy_cutoff, person_has_membership
+from apps.orgs.selectors import (
+    active_membership_id,
+    active_organisation,
+    has_privacy_cutoff,
+    person_has_membership,
+)
 from apps.tenancy.selectors import organisation_matrix_homeservers
 from services.identity.access_tokens import VerifiedAccessToken
 
@@ -417,16 +422,21 @@ def revoke_guest(
 
 def is_guest_identity(*, identity_id: UUID) -> bool:
     # The identity passed by the request resolver belongs to the target organisation.
-    # Guest access elsewhere must not restrict this identity's home membership.
+    # Guest access elsewhere must not restrict this identity's home membership, while
+    # revoked pure guests without active membership stay fenced by GuestScopeMiddleware.
     identity = current_identity_by_id(identity_id=identity_id)
     if identity is None:
         return False
-    return SingleChannelGuestGrant.objects.filter(
+    org_id = identity[1].organisation_id
+    grants = SingleChannelGuestGrant.objects.filter(
         guest_identity_id=identity_id,
-        organisation_id=identity[1].organisation_id,
-        revoked_at__isnull=True,
-        expires_at__gt=timezone.now(),
-    ).exists()
+        organisation_id=org_id,
+    )
+    if not grants.exists():
+        return False
+    if grants.filter(revoked_at__isnull=True, expires_at__gt=timezone.now()).exists():
+        return True
+    return active_membership_id(user_id=identity[0].id, organisation_id=org_id) is None
 
 
 def matrix_authority(
