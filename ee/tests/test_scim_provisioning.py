@@ -488,3 +488,70 @@ def test_scim_filter_and_patch_path_linear_time_no_redos_and_sanitized_errors(
         assert bad_patch.status_code == 400
         assert bad_patch.json()["scimType"] == "invalidPath"
         assert "type!" not in bad_patch.json()["detail"]
+
+
+@pytest.mark.parametrize("local_state", ["suspended", "demoted"])
+def test_local_suspension_or_demotion_caps_patch_reactivation_and_later_put(
+    enterprise_client, local_state
+):
+    from apps.identity.models import Identity
+    from apps.orgs.models import Membership
+
+    org_id = ensure_test_organisation("sec2b-scim")
+    with override_settings(KODERA_EDITION="enterprise"):
+        token, _ = default_scim_service.tokens.issue_token(
+            tenant_slug="sec2b-scim", organisation_id=org_id
+        )
+        payload = {
+            "schemas": [SCIM_USER_SCHEMA],
+            "userName": "synthetic@scim.example.org",
+            "roles": [{"value": "org_admin"}],
+            "active": True,
+        }
+        response = enterprise_client.post(
+            "/api/v1/ee/scim/v2/Users",
+            data=json.dumps(payload),
+            content_type="application/scim+json",
+            **_auth(token),
+        )
+        assert response.status_code == 201, response.content
+        path = "/api/v1/ee/scim/v2/Users/" + response.json()["id"]
+        identity = Identity.objects.get(organisation_id=org_id, email=payload["userName"])
+        membership = Membership.objects.get(organisation_id=org_id, user_id=identity.user_id)
+        assert membership.role == "org_admin"
+        Membership.objects.filter(pk=membership.pk).update(
+            **({"state": "suspended"} if local_state == "suspended" else {"role": "org_member"})
+        )
+        response = enterprise_client.patch(
+            path,
+            data=json.dumps(
+                {
+                    "schemas": [SCIM_PATCH_OP_SCHEMA],
+                    "Operations": [
+                        {"op": "replace", "path": "active", "value": True},
+                        {"op": "replace", "path": "roles", "value": [{"value": "org_admin"}]},
+                    ],
+                }
+            ),
+            content_type="application/scim+json",
+            **_auth(token),
+        )
+        assert response.status_code == 200, response.content
+        membership.refresh_from_db()
+        assert membership.state == "active" and membership.role == "org_member"
+        response = enterprise_client.put(
+            path, data=json.dumps(payload), content_type="application/scim+json", **_auth(token)
+        )
+        assert response.status_code == 200, response.content
+        membership.refresh_from_db()
+        assert membership.role == "org_member"
+        for forbidden_role in ["org_owner", "org_billing"]:
+            response = enterprise_client.put(
+                path,
+                data=json.dumps({**payload, "roles": [{"value": forbidden_role}]}),
+                content_type="application/scim+json",
+                **_auth(token),
+            )
+            assert response.status_code == 403, response.content
+            membership.refresh_from_db()
+            assert membership.role == "org_member"

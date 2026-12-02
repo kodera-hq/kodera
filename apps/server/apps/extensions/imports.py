@@ -190,6 +190,8 @@ def preview(
 ) -> dict[str, Any]:
     """Zero-mutation dry-run simulation; runs inside a PostgreSQL read-only transaction."""
     _validate_source_and_raw(source, raw)
+    with transaction.atomic():
+        read_admin(verified, organisation_id)
     parsed = parse(source, raw)
     archive_sha256 = hashlib.sha256(raw).hexdigest()
 
@@ -717,6 +719,8 @@ def replay_matrix(
     if not isinstance(channel_map, Mapping) or not channel_map:
         raise ExtensionRefusedError("import_target_channel_missing")
 
+    with transaction.atomic():
+        read_admin(verified, organisation_id)
     parsed: Parsed = parse(source, raw)
     # Pre-check every mapped channel under canonical lock BEFORE starting batch writes so
     # confidential targets refuse with 403 even when `matrix_transport` is None (`ADR-0003`).
@@ -971,12 +975,25 @@ def drain_queued_matrix_imports(
     qs = ImportedObject.objects.filter(replay_state="queued_matrix").order_by("created_at", "id")
     if organisation_id is not None:
         qs = qs.filter(workspace__organisation_id=organisation_id)
+    # Round-robin organisations before applying the global work bound. An unready
+    # tenant's oldest rows must not fill every pass ahead of other tenants.
+    from django.db.models import F, Window
+    from django.db.models.functions import RowNumber
+
+    qs = qs.annotate(
+        tenant_row=Window(
+            expression=RowNumber(),
+            partition_by=[F("workspace__organisation_id")],
+            order_by=[F("created_at").asc(), F("id").asc()],
+        )
+    ).order_by("tenant_row", "created_at", "id")
     candidates = list(qs.values_list("id", "channel_id")[:limit])
     resolved_rooms: dict[UUID, str] = dict(room_map) if room_map is not None else {}
 
     replayed = 0
     skipped_unready = 0
     obsoleted = 0
+    failed = 0
 
     for obj_id, ch_id in candidates:
         if ch_id is None:
@@ -1025,9 +1042,27 @@ def drain_queued_matrix_imports(
             skipped_unready += 1
             continue
 
-        sent_event_id = matrix_transport.send_message(
-            room_id=room_id, txn_id=txn_id, content=content
-        )
+        try:
+            sent_event_id = matrix_transport.send_message(
+                room_id=room_id, txn_id=txn_id, content=content
+            )
+        except Exception:
+            # Quarantine this row without retaining transport error text or payloads.
+            with transaction.atomic():
+                batch_id = ImportedObject.objects.values_list("batch_id", flat=True).get(id=obj_id)
+                batch = ImportBatch.objects.select_for_update().get(id=batch_id)
+                row = ImportedObject.objects.select_for_update().get(id=obj_id)
+                if row.replay_state == "queued_matrix":
+                    row.replay_state = "obsolete"
+                    row.replay_payload = None
+                    row.save(update_fields=["replay_state", "replay_payload", "updated_at"])
+                    report = dict(batch.report or {})
+                    report["failed_messages"] = report.get("failed_messages", 0) + 1
+                    report["complete"] = False
+                    batch.report = report
+                    batch.save(update_fields=["report", "updated_at"])
+                    failed += 1
+            continue
 
         try:
             with transaction.atomic():
@@ -1050,6 +1085,7 @@ def drain_queued_matrix_imports(
                         ).exists()
                         and isinstance(batch.report, dict)
                         and batch.report.get("remaining", 0) == 0
+                        and batch.report.get("failed_messages", 0) == 0
                     ):
                         updated_report = dict(batch.report)
                         updated_report["complete"] = True
@@ -1079,7 +1115,12 @@ def drain_queued_matrix_imports(
                 continue
             raise
 
-    return {"replayed": replayed, "skipped_unready": skipped_unready, "obsoleted": obsoleted}
+    return {
+        "replayed": replayed,
+        "skipped_unready": skipped_unready,
+        "obsoleted": obsoleted,
+        "failed": failed,
+    }
 
 
 def execute(

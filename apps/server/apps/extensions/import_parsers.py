@@ -25,6 +25,8 @@ MAX_ARCHIVE, MAX_EXPANDED, MAX_FILE, MAX_ITEMS = (
     2 * 1024 * 1024,
     500,
 )
+MAX_ARCHIVE_ENTRIES = 1000
+MAX_EXTERNAL_USERS = 10000
 CHUNK_SIZE = 65536
 ID = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
 EMAIL_SHAPE = re.compile(r"^[^\s@<>\"']{1,128}@[^\s@<>\"']{1,190}\Z")
@@ -472,10 +474,13 @@ def archive(source: bytes | BinaryIO) -> dict[str, bytes]:
         with zipfile.ZipFile(stream_source) as zf:
             files: dict[str, bytes] = {}
             seen: set[str] = set()
-            advertised_total = 0
             expanded_total = 0
             entries = zf.infolist()
-            if len(entries) > 1000:
+            if len(entries) > MAX_ARCHIVE_ENTRIES:
+                raise ExtensionRefusedError("import_archive_bound", 413)
+            # Reject the whole advertised budget before opening the first member. The
+            # streaming counter below independently checks actual decompression bytes.
+            if sum(info.file_size for info in entries) > MAX_EXPANDED:
                 raise ExtensionRefusedError("import_archive_bound", 413)
             # Other codecs can allocate an unbounded expansion/dictionary before ZipExtFile
             # slices to the advertised size. Preflight every entry before opening any member.
@@ -516,11 +521,9 @@ def archive(source: bytes | BinaryIO) -> dict[str, bytes]:
                 if not name or key in seen:
                     raise ExtensionRefusedError("import_archive_duplicate")
                 seen.add(key)
-                advertised_total += info.file_size
                 max_ratio_bytes = max(1, info.compress_size) * 100
                 if (
                     info.file_size > MAX_FILE
-                    or advertised_total > MAX_EXPANDED
                     or info.file_size > max_ratio_bytes
                     or (
                         info.compress_type == zipfile.ZIP_STORED
@@ -753,6 +756,8 @@ def _parse_discord_channel_doc(
             email = None if is_bot else _normalize_email(member.get("email"))
             existing_member = users_by_id.get(uid)
             if existing_member is None:
+                if len(users_by_id) >= MAX_EXTERNAL_USERS:
+                    raise ExtensionRefusedError("import_item_bound", 413)
                 users_by_id[uid] = ImportedExternalUser(
                     external_id=uid,
                     display_name=uname,
@@ -786,6 +791,8 @@ def _parse_discord_channel_doc(
         author_email = None if is_bot else _normalize_email(author.get("email"))
         existing = users_by_id.get(author_id)
         if existing is None:
+            if len(users_by_id) >= MAX_EXTERNAL_USERS:
+                raise ExtensionRefusedError("import_item_bound", 413)
             users_by_id[author_id] = ImportedExternalUser(
                 external_id=author_id,
                 display_name=name,

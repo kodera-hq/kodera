@@ -50,10 +50,11 @@ def test_a_pass_runs_the_revocation_first_and_the_mail_within_its_budget(closed)
         ("run_ops_webhooks", ("--once", "--budget-s", "10")),
         ("run_deliveries", ("--once", "--budget-s", "20")),
         ("purge_idempotency", ("--once",)),
+        ("converge_vip_entitlement_windows", ()),
     ]
-    assert (report.ok, report.failed) == (7, 0)
+    assert (report.ok, report.failed) == (8, 0)
     # A connection one run broke never fails the next.
-    assert len(closed) == 7
+    assert len(closed) == 8
 
 
 def test_a_refused_run_does_not_hold_back_the_next(caplog):
@@ -61,7 +62,7 @@ def test_a_refused_run_does_not_hold_back_the_next(caplog):
     outcomes = {"send_invitations": CommandError("no contact seal key")}
     report = command().run_pass(Never(), runner(outcomes, calls))
     assert [name for name, _ in calls] == NAMES
-    assert (report.ok, report.failed) == (6, 1)
+    assert (report.ok, report.failed) == (7, 1)
     assert "send_invitations refused: no contact seal key" in caplog.text
 
 
@@ -71,8 +72,8 @@ def test_a_deployment_without_a_support_mailbox_still_delivers_the_other_mails(c
     report = command().run_pass(Never(), runner({"send_support_tickets": refused}, calls))
     assert [name for name, _ in calls] == NAMES
     assert ("run_deliveries", ("--once", "--budget-s", "20")) in calls
-    assert calls[-1] == ("purge_idempotency", ("--once",))
-    assert (report.ok, report.failed) == (6, 1)
+    assert calls[-1] == ("converge_vip_entitlement_windows", ())
+    assert (report.ok, report.failed) == (7, 1)
     assert "send_support_tickets refused: support ticket mails refused" in caplog.text
 
 
@@ -133,3 +134,18 @@ def test_passes_bounds_the_loop(monkeypatch):
     ]
     # Each pass line carries the time it ended, which a staleness alert reads.
     assert all(re.search(r" at=\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$", line) for line in lines)
+
+
+def test_vip_schedule_dispatches_a_bounded_reconciliation(monkeypatch):
+    from apps.billing import vip_connect
+
+    limits = []
+    monkeypatch.setattr(
+        vip_connect,
+        "reconcile_vip_entitlement_expirations",
+        lambda **kw: limits.append(kw["limit"]) or 2,
+    )
+    output = StringIO()
+    schedule._run_scheduled_step("converge_vip_entitlement_windows", stdout=output, stderr=output)
+    assert limits == [100]
+    assert output.getvalue() == "reconciled=2\n"

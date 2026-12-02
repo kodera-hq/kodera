@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import io
 import ipaddress
+import re
 import tempfile
 from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
@@ -323,6 +324,28 @@ def canonical_export_row_input(row: Mapping[str, object]) -> dict[str, object]:
     }
 
 
+def spreadsheet_safe_cell(value: str) -> str:
+    """Prefix dangerous cells, including formulas hidden behind leading whitespace."""
+    stripped = value.lstrip()
+    if stripped.startswith(("=", "+", "-", "@")) or any(
+        ch in "\t\r\n" for ch in value[: len(value) - len(stripped)]
+    ):
+        return "'" + value
+    return value
+
+
+def validate_action_filter(value: object) -> str | None:
+    if value is None or value == "":
+        return None
+    if (
+        not isinstance(value, str)
+        or re.fullmatch(r"[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)*", value) is None
+        or len(value) > 200
+    ):
+        raise AuditExportError("invalid_action", "Invalid audit action filter")
+    return value
+
+
 def _iter_chained_export_rows(
     events: Iterable[ComplianceAuditEvent],
     *,
@@ -330,6 +353,7 @@ def _iter_chained_export_rows(
     organisation_id: UUID | None,
     framework: str,
     redact_pii: bool,
+    spreadsheet_safe: bool = False,
 ) -> Iterator[dict[str, object]]:
     controls = list(FRAMEWORK_CONTROL_CATALOG[framework])
     prev_hash = GENESIS_PREV_HASH
@@ -382,6 +406,12 @@ def _iter_chained_export_rows(
             "metadata": meta,
             "prev_hash": prev_hash,
         }
+        # Hash the actual exported representation so CSV safety preserves verification.
+        if spreadsheet_safe:
+            draft = {
+                key: spreadsheet_safe_cell(value) if isinstance(value, str) else value
+                for key, value in draft.items()
+            }
         entry_hash = compute_domain_sha256(
             EXPORT_ROW_HASH_DOMAIN,
             canonical_export_row_input(draft),
@@ -462,6 +492,7 @@ def export_compliance_bundle(
         )
 
     effective_filters = filters or AuditExportFilters()
+    validate_action_filter(effective_filters.action)
     if (
         effective_filters.from_timestamp is not None
         and effective_filters.to_timestamp is not None
@@ -521,6 +552,7 @@ def export_compliance_bundle(
             organisation_id=organisation_id,
             framework=fw,
             redact_pii=redact_pii,
+            spreadsheet_safe=fmt == "csv",
         ):
             record_count += 1
             head_entry_hash = str(row["entry_hash"])

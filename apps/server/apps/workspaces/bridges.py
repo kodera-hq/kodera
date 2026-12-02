@@ -416,8 +416,17 @@ def revoke_guest(
 
 
 def is_guest_identity(*, identity_id: UUID) -> bool:
-    # Expired and revoked grants remain restrictive; a normal membership is never inferred.
-    return SingleChannelGuestGrant.objects.filter(guest_identity_id=identity_id).exists()
+    # The identity passed by the request resolver belongs to the target organisation.
+    # Guest access elsewhere must not restrict this identity's home membership.
+    identity = current_identity_by_id(identity_id=identity_id)
+    if identity is None:
+        return False
+    return SingleChannelGuestGrant.objects.filter(
+        guest_identity_id=identity_id,
+        organisation_id=identity[1].organisation_id,
+        revoked_at__isnull=True,
+        expires_at__gt=timezone.now(),
+    ).exists()
 
 
 def matrix_authority(

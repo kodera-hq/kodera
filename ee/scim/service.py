@@ -2619,19 +2619,7 @@ def _sync_django_scim_provision(
                     )
                 prev_state = membership.state
                 prev_role = membership.role
-                # Never revive `REMOVED` `org_admin` onto `org_admin` automatically (`BUG-0063`).
-                if prev_state == Membership.State.REMOVED:
-                    effective_role = (
-                        prev_role
-                        if prev_role in {Membership.Role.OWNER, Membership.Role.BILLING}
-                        else Membership.Role.MEMBER
-                    )
-                elif prev_role in {Membership.Role.OWNER, Membership.Role.BILLING}:
-                    effective_role = prev_role
-                elif requested_role is not None:
-                    effective_role = requested_role
-                else:
-                    effective_role = prev_role
+                effective_role = _scim_local_role_ceiling(prev_role, prev_state, requested_role)
 
                 role_changed = prev_role != effective_role
                 state_changed = prev_state != target_state
@@ -2815,6 +2803,28 @@ def _enforce_scim_member_guard_and_sync_contact(
         )
 
 
+def _scim_local_role_ceiling(
+    current_role: str, current_state: str, requested_role: str | None
+) -> str:
+    """Existing local authority caps SCIM; reactivation never restores privileges."""
+    from apps.orgs.models import Membership
+
+    if current_state != Membership.State.ACTIVE:
+        if current_role in {Membership.Role.OWNER, Membership.Role.BILLING}:
+            raise ScimError(
+                "SCIM cannot reactivate a protected local role",
+                status=403,
+                scim_type="mutability",
+                code="protected_role_scim_forbidden",
+            )
+        return Membership.Role.MEMBER
+    if current_role in {Membership.Role.OWNER, Membership.Role.BILLING}:
+        return current_role
+    if current_role == Membership.Role.ADMIN and requested_role != Membership.Role.MEMBER:
+        return current_role
+    return Membership.Role.MEMBER
+
+
 def _sync_django_scim_attributes_and_role(
     *,
     organisation_id: UUID,
@@ -2879,10 +2889,11 @@ def _sync_django_scim_attributes_and_role(
                     continue
                 if m.role in {Membership.Role.OWNER, Membership.Role.BILLING}:
                     continue
-                if m.role != requested_role:
+                effective_role = _scim_local_role_ceiling(m.role, m.state, requested_role)
+                if m.role != effective_role:
                     old_role = m.role
                     Membership.objects.filter(id=m.id, organisation_id=organisation_id).update(
-                        role=requested_role,
+                        role=effective_role,
                         updated_at=now_ts,
                     )
                     if identity is not None:
@@ -2893,7 +2904,7 @@ def _sync_django_scim_attributes_and_role(
                             actor_id=identity.id,
                             request_id=req_id,
                             before={"role": old_role},
-                            after={"role": requested_role},
+                            after={"role": effective_role},
                         )
                     role_changed_any = True
             if role_changed_any:
@@ -2971,18 +2982,7 @@ def _sync_django_scim_reactivate(
                 prev_state = m.state
                 prev_role = m.role
                 was_non_active = prev_state != Membership.State.ACTIVE
-                if prev_state == Membership.State.REMOVED:
-                    effective_role = (
-                        prev_role
-                        if prev_role in {Membership.Role.OWNER, Membership.Role.BILLING}
-                        else Membership.Role.MEMBER
-                    )
-                elif prev_role in {Membership.Role.OWNER, Membership.Role.BILLING}:
-                    effective_role = prev_role
-                elif requested_role is not None:
-                    effective_role = requested_role
-                else:
-                    effective_role = prev_role
+                effective_role = _scim_local_role_ceiling(prev_role, prev_state, requested_role)
 
                 role_changed = prev_role != effective_role
                 if was_non_active or role_changed or m.accepted_at is None:

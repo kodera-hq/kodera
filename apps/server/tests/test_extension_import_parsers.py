@@ -313,3 +313,62 @@ def test_generic_markdown_archive_preserves_hex_titles_ignores_csv_and_enforces_
     with pytest.raises(ExtensionRefusedError) as over_exc:
         parse("markdown", over_limit)
     assert (over_exc.value.status, str(over_exc.value)) == (413, "import_item_bound")
+
+
+@pytest.mark.parametrize("source", ["slack", "discord", "notion", "markdown"])
+def test_aggregate_archive_bytes_rejected_before_any_member_opens(monkeypatch, source):
+    from apps.extensions import import_parsers
+
+    raw = archive({"one.json": "x" * 60, "two.json": "x" * 60}, compression=zipfile.ZIP_STORED)
+    monkeypatch.setattr(import_parsers, "MAX_EXPANDED", 100)
+    opened = []
+    monkeypatch.setattr(zipfile.ZipFile, "open", lambda *a, **k: opened.append(True))
+    with pytest.raises(ExtensionRefusedError, match="archive_bound"):
+        parse(source, raw)
+    assert not opened
+
+
+def test_archive_entry_count_includes_ignored_files_and_directories(monkeypatch):
+    from apps.extensions import import_parsers
+
+    monkeypatch.setattr(import_parsers, "MAX_ARCHIVE_ENTRIES", 2)
+    with pytest.raises(ExtensionRefusedError, match="archive_bound"):
+        parse("markdown", archive({"one/": "", "one/a.md": "a", "ignored.txt": "b"}))
+
+
+def test_discord_external_user_budget_is_shared_across_files(monkeypatch):
+    from apps.extensions import import_parsers
+
+    monkeypatch.setattr(import_parsers, "MAX_EXTERNAL_USERS", 1)
+    raw = archive(
+        {
+            f"{index}.json": json.dumps(
+                {
+                    "channel": {"id": str(index), "name": "team"},
+                    "members": [{"id": str(index), "name": "member"}],
+                    "messages": [],
+                }
+            )
+            for index in range(2)
+        }
+    )
+    with pytest.raises(ExtensionRefusedError, match="item_bound"):
+        parse("discord", raw)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_actual_aggregate_expansion_rejects_forged_multi_entry_sizes(monkeypatch, streamed):
+    from apps.extensions import import_parsers
+
+    raw = bytearray(archive({"first.txt": b"a" * 60, "second.txt": b"b" * 60}))
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        second = zf.infolist()[1]
+    # Advertise only 80 bytes total while the two deflate streams expand to 120.
+    # Both entries individually remain well below MAX_FILE and the ratio bound.
+    struct.pack_into("<I", raw, second.header_offset + 22, 20)
+    struct.pack_into("<I", raw, raw.rfind(b"PK\x01\x02") + 24, 20)
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        assert sum(entry.file_size for entry in zf.infolist()) == 80
+    monkeypatch.setattr(import_parsers, "MAX_EXPANDED", 100)
+    with pytest.raises(ExtensionRefusedError, match="archive_bound"):
+        parse("markdown", io.BytesIO(raw) if streamed else bytes(raw))
