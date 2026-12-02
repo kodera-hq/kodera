@@ -44,6 +44,7 @@ MAX_PAGE_SIZE = 200
 DEFAULT_PAGE_SIZE = 100
 MAX_SCIM_FILTER_LENGTH: Final[int] = 512
 MAX_SCIM_PATH_LENGTH: Final[int] = 256
+MEMBER_CAPPED_STATE: Final[str] = "active_member_capped"
 
 _FILTER_ATTR_CHARS: Final[frozenset[str]] = frozenset(
     "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.:-"
@@ -1392,9 +1393,10 @@ class ScimService:
             mapped_role = _resolve_scim_membership_role(roles)
             django_uid: str | None = None
             provisioned_by_scim = True
+            role_capped = False
             if effective_org_id is not None and can_use_postgres():
                 primary_email = _primary_email_value(emails, user_name)
-                django_uid, provisioned_by_scim = _sync_django_scim_provision(
+                django_uid, provisioned_by_scim, role_capped = _sync_django_scim_provision(
                     organisation_id=effective_org_id,
                     user_name=user_name,
                     external_id=external_id,
@@ -1416,7 +1418,9 @@ class ScimService:
                 active=active,
                 roles=roles,
                 department=department,
-                member_state="active" if active else "deprovisioned",
+                member_state=(MEMBER_CAPPED_STATE if active and role_capped else "active")
+                if active
+                else "deprovisioned",
                 version=1,
                 created_at=timestamp,
                 updated_at=timestamp,
@@ -1545,6 +1549,10 @@ class ScimService:
             user.given_name = given_name
             user.family_name = family_name
             user.display_name = display_name
+            prior_scim_role = _resolve_scim_membership_role(
+                user.roles, default_when_empty="org_member"
+            )
+            role_capped = user.member_state == MEMBER_CAPPED_STATE
             user.emails = _parse_emails(payload.get("emails"), new_user_name)
             user.roles = _parse_roles(payload.get("roles"))
             mapped_role = _resolve_scim_membership_role(user.roles, default_when_empty="org_member")
@@ -1580,32 +1588,39 @@ class ScimService:
                 )
             else:
                 if not was_active:
-                    user.member_state = "active"
                     user.deprovisioned_at = None
                     if (
                         effective_org_id is not None
                         and user.django_user_id is not None
                         and can_use_postgres()
                     ):
-                        _sync_django_scim_reactivate(
+                        role_capped = _sync_django_scim_reactivate(
                             effective_org_id,
                             UUID(user.django_user_id),
                             requested_role=mapped_role,
+                            prior_scim_role=prior_scim_role,
+                            role_capped=role_capped,
                             email=primary_email,
                             display_name=user.display_name,
                         )
+                    elif mapped_role == "org_admin" or prior_scim_role == "org_admin":
+                        role_capped = True
+                    user.member_state = MEMBER_CAPPED_STATE if role_capped else "active"
                 elif (
                     effective_org_id is not None
                     and user.django_user_id is not None
                     and can_use_postgres()
                 ):
-                    _sync_django_scim_attributes_and_role(
+                    role_capped = _sync_django_scim_attributes_and_role(
                         organisation_id=effective_org_id,
                         user_uuid=UUID(user.django_user_id),
                         requested_role=mapped_role,
+                        prior_scim_role=prior_scim_role,
+                        role_capped=role_capped,
                         email=primary_email,
                         display_name=user.display_name,
                     )
+                    user.member_state = MEMBER_CAPPED_STATE if role_capped else "active"
 
             groups = _groups_for_user(state, user.id)
             return user.to_scim_dict(base_url, groups)
@@ -1644,6 +1659,10 @@ class ScimService:
             if user is None:
                 raise ScimError(f"User {user_id!r} not found", status=404)
 
+            prior_scim_role = _resolve_scim_membership_role(
+                user.roles, default_when_empty="org_member"
+            )
+            role_capped = user.member_state == MEMBER_CAPPED_STATE
             deprovision_triggered = False
             reactivate_triggered = False
             active_true_requested = False
@@ -1717,20 +1736,24 @@ class ScimService:
                     now=timestamp,
                 )
             elif (reactivate_triggered or active_true_requested) and user.active:
-                user.member_state = "active"
                 user.deprovisioned_at = None
                 if (
                     effective_org_id is not None
                     and user.django_user_id is not None
                     and can_use_postgres()
                 ):
-                    _sync_django_scim_reactivate(
+                    role_capped = _sync_django_scim_reactivate(
                         effective_org_id,
                         UUID(user.django_user_id),
                         requested_role=reactivate_role,
+                        prior_scim_role=prior_scim_role,
+                        role_capped=role_capped,
                         email=primary_email,
                         display_name=user.display_name,
                     )
+                elif reactivate_role == "org_admin" or prior_scim_role == "org_admin":
+                    role_capped = True
+                user.member_state = MEMBER_CAPPED_STATE if role_capped else "active"
             elif (
                 effective_org_id is not None
                 and user.django_user_id is not None
@@ -1742,13 +1765,16 @@ class ScimService:
                     require_globally_enabled=user.active,
                 )
                 if user.active:
-                    _sync_django_scim_attributes_and_role(
+                    role_capped = _sync_django_scim_attributes_and_role(
                         organisation_id=effective_org_id,
                         user_uuid=UUID(user.django_user_id),
                         requested_role=mapped_role,
+                        prior_scim_role=prior_scim_role,
+                        role_capped=role_capped,
                         email=primary_email,
                         display_name=user.display_name,
                     )
+                    user.member_state = MEMBER_CAPPED_STATE if role_capped else "active"
 
             groups = _groups_for_user(state, user.id)
             return user.to_scim_dict(base_url, groups)
@@ -2417,7 +2443,7 @@ def _sync_django_scim_provision(
     display_name: str,
     active: bool,
     requested_role: str | None = None,
-) -> tuple[str, bool]:
+) -> tuple[str, bool, bool]:
     from apps.audit.models import AuditEvent
     from apps.audit.services import record_membership_event
     from apps.identity.models import Identity, User
@@ -2607,6 +2633,7 @@ def _sync_django_scim_provision(
                         organisation_id=org.id,
                         reason="scim_provisioned",
                     )
+                provision_capped = False
             else:
                 if membership.deleted_at is not None:
                     raise TenantCutoffError("tenant_cutoff_fenced", status=403)
@@ -2619,19 +2646,9 @@ def _sync_django_scim_provision(
                     )
                 prev_state = membership.state
                 prev_role = membership.role
-                # Never revive `REMOVED` `org_admin` onto `org_admin` automatically (`BUG-0063`).
-                if prev_state == Membership.State.REMOVED:
-                    effective_role = (
-                        prev_role
-                        if prev_role in {Membership.Role.OWNER, Membership.Role.BILLING}
-                        else Membership.Role.MEMBER
-                    )
-                elif prev_role in {Membership.Role.OWNER, Membership.Role.BILLING}:
-                    effective_role = prev_role
-                elif requested_role is not None:
-                    effective_role = requested_role
-                else:
-                    effective_role = prev_role
+                effective_role, provision_capped = _scim_local_role_decision(
+                    prev_role, prev_state, requested_role
+                )
 
                 role_changed = prev_role != effective_role
                 state_changed = prev_state != target_state
@@ -2674,7 +2691,7 @@ def _sync_django_scim_provision(
                             organisation_id=org.id,
                             reason=member_set_hooks.CHANNEL_SET_REASON,
                         )
-            return str(user.id), provisioned_by_scim
+            return str(user.id), provisioned_by_scim, provision_capped
     except DatabaseError as exc:
         if is_retriable_lock_contention(exc):
             raise ScimError(
@@ -2815,14 +2832,73 @@ def _enforce_scim_member_guard_and_sync_contact(
         )
 
 
+def _scim_local_role_decision(
+    current_role: str,
+    current_state: str,
+    requested_role: str | None,
+    *,
+    prior_scim_role: str | None = None,
+    role_capped: bool = False,
+) -> tuple[str, bool]:
+    """Resolve `(effective_role, capped)` keeping local revocations capped while allowing SCIM elevation."""
+    from apps.orgs.models import Membership
+
+    if current_state != Membership.State.ACTIVE:
+        if current_role in {Membership.Role.OWNER, Membership.Role.BILLING}:
+            raise ScimError(
+                "SCIM cannot reactivate a protected local role",
+                status=403,
+                scim_type="mutability",
+                code="protected_role_scim_forbidden",
+            )
+        capped = (
+            role_capped
+            or current_role == Membership.Role.ADMIN
+            or prior_scim_role == Membership.Role.ADMIN
+            or requested_role == Membership.Role.ADMIN
+        )
+        return Membership.Role.MEMBER, capped
+    if current_role in {Membership.Role.OWNER, Membership.Role.BILLING}:
+        return current_role, False
+    if current_role == Membership.Role.ADMIN:
+        if requested_role == Membership.Role.MEMBER:
+            return Membership.Role.MEMBER, False
+        return Membership.Role.ADMIN, False
+    if role_capped or prior_scim_role == Membership.Role.ADMIN:
+        return Membership.Role.MEMBER, True
+    if requested_role == Membership.Role.ADMIN:
+        return Membership.Role.ADMIN, False
+    return Membership.Role.MEMBER, False
+
+
+def _scim_local_role_ceiling(
+    current_role: str,
+    current_state: str,
+    requested_role: str | None,
+    *,
+    prior_scim_role: str | None = None,
+    role_capped: bool = False,
+) -> str:
+    """Existing local authority caps SCIM; reactivation never restores privileges."""
+    return _scim_local_role_decision(
+        current_role,
+        current_state,
+        requested_role,
+        prior_scim_role=prior_scim_role,
+        role_capped=role_capped,
+    )[0]
+
+
 def _sync_django_scim_attributes_and_role(
     *,
     organisation_id: UUID,
     user_uuid: UUID,
     requested_role: str | None = None,
+    prior_scim_role: str | None = None,
+    role_capped: bool = False,
     email: str | None = None,
     display_name: str | None = None,
-) -> None:
+) -> bool:
     """Sync SCIM `PUT`/`PATCH` attribute & role mutations onto Core `Membership` + engine hooks."""
     from apps.audit.services import record_membership_event
     from apps.identity.models import Identity
@@ -2869,20 +2945,47 @@ def _sync_django_scim_attributes_and_role(
                 )
 
             if requested_role is None:
-                return
+                any_capped = role_capped
+                for m in memberships:
+                    if m.state != Membership.State.ACTIVE:
+                        if (
+                            m.role == Membership.Role.ADMIN
+                            or prior_scim_role == Membership.Role.ADMIN
+                        ):
+                            any_capped = True
+                        continue
+                    if m.role == Membership.Role.ADMIN:
+                        any_capped = False
+                    elif (
+                        m.role == Membership.Role.MEMBER
+                        and prior_scim_role == Membership.Role.ADMIN
+                    ):
+                        any_capped = True
+                return any_capped
 
             now_ts = timezone.now()
             req_id = f"scim-{uuid7()}"
             role_changed_any = False
+            any_capped = False
             for m in memberships:
                 if m.state != Membership.State.ACTIVE:
+                    if m.role == Membership.Role.ADMIN or prior_scim_role == Membership.Role.ADMIN:
+                        any_capped = True
                     continue
                 if m.role in {Membership.Role.OWNER, Membership.Role.BILLING}:
                     continue
-                if m.role != requested_role:
+                effective_role, m_capped = _scim_local_role_decision(
+                    m.role,
+                    m.state,
+                    requested_role,
+                    prior_scim_role=prior_scim_role,
+                    role_capped=role_capped,
+                )
+                any_capped = any_capped or m_capped
+                if m.role != effective_role:
                     old_role = m.role
                     Membership.objects.filter(id=m.id, organisation_id=organisation_id).update(
-                        role=requested_role,
+                        role=effective_role,
                         updated_at=now_ts,
                     )
                     if identity is not None:
@@ -2893,7 +2996,7 @@ def _sync_django_scim_attributes_and_role(
                             actor_id=identity.id,
                             request_id=req_id,
                             before={"role": old_role},
-                            after={"role": requested_role},
+                            after={"role": effective_role},
                         )
                     role_changed_any = True
             if role_changed_any:
@@ -2901,6 +3004,7 @@ def _sync_django_scim_attributes_and_role(
                     organisation_id=organisation_id,
                     reason=member_set_hooks.CHANNEL_SET_REASON,
                 )
+            return any_capped
     except DatabaseError as exc:
         if is_retriable_lock_contention(exc):
             raise ScimError(
@@ -2916,9 +3020,11 @@ def _sync_django_scim_reactivate(
     user_uuid: UUID,
     *,
     requested_role: str | None = None,
+    prior_scim_role: str | None = None,
+    role_capped: bool = False,
     email: str | None = None,
     display_name: str | None = None,
-) -> None:
+) -> bool:
     from apps.audit.services import record_membership_event
     from apps.identity.models import Identity
     from apps.orgs import member_set_hooks
@@ -2967,22 +3073,19 @@ def _sync_django_scim_reactivate(
             req_id = f"scim-{uuid7()}"
             reactivated_any = False
             role_changed_any = False
+            any_capped = False
             for m in memberships:
                 prev_state = m.state
                 prev_role = m.role
                 was_non_active = prev_state != Membership.State.ACTIVE
-                if prev_state == Membership.State.REMOVED:
-                    effective_role = (
-                        prev_role
-                        if prev_role in {Membership.Role.OWNER, Membership.Role.BILLING}
-                        else Membership.Role.MEMBER
-                    )
-                elif prev_role in {Membership.Role.OWNER, Membership.Role.BILLING}:
-                    effective_role = prev_role
-                elif requested_role is not None:
-                    effective_role = requested_role
-                else:
-                    effective_role = prev_role
+                effective_role, m_capped = _scim_local_role_decision(
+                    prev_role,
+                    prev_state,
+                    requested_role,
+                    prior_scim_role=prior_scim_role,
+                    role_capped=role_capped,
+                )
+                any_capped = any_capped or m_capped
 
                 role_changed = prev_role != effective_role
                 if was_non_active or role_changed or m.accepted_at is None:
@@ -3022,6 +3125,7 @@ def _sync_django_scim_reactivate(
                     organisation_id=organisation_id,
                     reason=member_set_hooks.CHANNEL_SET_REASON,
                 )
+            return any_capped
     except DatabaseError as exc:
         if is_retriable_lock_contention(exc):
             raise ScimError(

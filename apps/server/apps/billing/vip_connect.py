@@ -24,6 +24,7 @@ from uuid import UUID
 
 from django.conf import settings
 from django.db import connection, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.workspaces.vip_entitlements import (
@@ -1230,6 +1231,57 @@ def _sync_member_vip_role_from_db(
         should_hold_role=should_hold,
         reason=reason,
     )
+
+
+def reconcile_vip_entitlement_expirations(*, limit: int = 100) -> int:
+    """Converge a bounded set of expired windows, advancing past processed rows."""
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise VipConnectValidationError("invalid VIP reconciliation limit")
+    now = timezone.now()
+    candidates = list(
+        VipMembershipEntitlement.objects.filter(state="active", expires_at__lte=now)
+        .order_by("expires_at", "id")
+        .values_list("id", flat=True)[:limit]
+    )
+    reconciled = 0
+    for entitlement_id in candidates:
+        with transaction.atomic():
+            _, entitlement = _lock_vip_settlement_order(entitlement_id)
+            if (
+                entitlement.state != "active"
+                or entitlement.expires_at is None
+                or entitlement.expires_at > now
+            ):
+                continue
+            entitlement.state = "expired"
+            entitlement.revoked_at = now
+            entitlement.revocation_reason = "expired"
+            entitlement.save(
+                update_fields=["state", "revoked_at", "revocation_reason", "updated_at"]
+            )
+            # Settlement writers take the same workspace lock. A bounded existence
+            # query can therefore check overlaps without loading historical passes.
+            should_hold = (
+                VipMembershipEntitlement.objects.filter(
+                    organisation_id=entitlement.organisation_id,
+                    workspace_id=entitlement.workspace_id,
+                    membership_id=entitlement.membership_id,
+                    tier__granted_workspace_role_id=entitlement.tier.granted_workspace_role_id,
+                    state="active",
+                )
+                .filter(Q(expires_at__isnull=True) | Q(expires_at__gt=now))
+                .exists()
+            )
+            sync_vip_member_entitlement(
+                organisation_id=entitlement.organisation_id,
+                workspace_id=entitlement.workspace_id,
+                membership_id=entitlement.membership_id,
+                role_id=entitlement.tier.granted_workspace_role_id,
+                should_hold_role=should_hold,
+                reason="vip_window_expired",
+            )
+            reconciled += 1
+    return reconciled
 
 
 def _lock_vip_settlement_order(

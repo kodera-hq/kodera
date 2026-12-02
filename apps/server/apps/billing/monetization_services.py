@@ -17,12 +17,14 @@ from django.utils import timezone
 
 from apps.identity.selectors import current_identity_for_organisation
 from apps.orgs.actor_selectors import TenantCaller
+from apps.workspaces.iam import authorize_role_delegation
+from apps.workspaces.moderation import RefusalError as IamRefusalError
 from apps.workspaces.selectors import workspace_id_for
 from services.identity.access_tokens import VerifiedAccessToken
 
 from . import boosts, dac7, payments as payments_pkg, vat, vip_connect
 from .access import READERS
-from .callers import BillingNotFoundError, require_role, tenant_caller
+from .callers import BillingForbiddenError, BillingNotFoundError, require_role, tenant_caller
 from .models import (
     CreatorConnectAccount,
     VipTierOffer,
@@ -278,13 +280,14 @@ def start_connect_onboarding_for_caller(
     }
 
 
+@transaction.atomic
 def create_vip_tier_for_caller(
     *,
     verified: VerifiedAccessToken,
     organisation_id: UUID,
     payload: dict[str, Any],
 ) -> dict[str, Any]:
-    _, _, ws_id = _resolve_monetization_writer(
+    caller, _, ws_id = _resolve_monetization_writer(
         verified=verified,
         organisation_id=organisation_id,
         scope="workspace_monetization:create",
@@ -295,6 +298,14 @@ def create_vip_tier_for_caller(
         raise vip_connect.VipConnectValidationError("granted_channel_ids must be a non-empty list")
     channel_ids = [UUID(str(cid)) for cid in raw_channels]
     role_id = UUID(str(payload.get("granted_workspace_role_id", "")))
+    try:
+        authorize_role_delegation(
+            verified=verified, organisation_id=organisation_id, role_id=role_id
+        )
+    except IamRefusalError as exc:
+        if exc.status == 404:
+            raise BillingNotFoundError() from None
+        raise BillingForbiddenError(caller, "workspace_monetization:create") from None
     tier = vip_connect.create_vip_tier_offer(
         organisation_id=organisation_id,
         workspace_id=ws_id,

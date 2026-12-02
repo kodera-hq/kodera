@@ -5,7 +5,7 @@ from typing import Any
 from uuid import UUID
 
 from django.core.exceptions import ValidationError
-from django.db import IntegrityError, transaction
+from django.db import IntegrityError, connection, transaction
 from django.db.models import Count, Q
 
 from apps.orgs.actor_selectors import TenantCaller
@@ -87,6 +87,7 @@ def check_manage(
     *,
     position: int | None = None,
     permissions: list[str] | None = None,
+    verified: VerifiedAccessToken | None = None,
 ) -> None:
     if caller.role == "org_owner":
         return
@@ -100,6 +101,47 @@ def check_manage(
         or (position is not None and position >= highest)
     ):
         raise RefusalError(403)
+    # Subteams carry resource grants as well as workspace capability strings. Use the
+    # canonical effective decision so ancestor/channel restrictions cap delegation too.
+    from apps.identity.selectors import current_identity_by_id
+
+    with connection.cursor() as cursor:
+        cursor.execute(
+            "SELECT DISTINCT g.document_id, g.role FROM docs_documentrolegrant g "
+            "JOIN docs_document d ON d.id=g.document_id "
+            "WHERE d.workspace_id=%s AND d.deleted_at IS NULL "
+            "AND g.workspace_role_id=ANY(%s::uuid[])",
+            [workspace.id, [role.id for role in roles]],
+        )
+        document_grants = cursor.fetchall()
+    if document_grants:
+        identity = current_identity_by_id(identity_id=caller.identity_id)
+        if identity is None or identity[1].organisation_id != workspace.organisation_id:
+            raise RefusalError(403)
+        # Existing internal callers have a resolved principal but no device-bearing
+        # token. Keep their ordinary document checks and fail closed for encryption.
+        issuer = verified.issuer if verified else identity[1].issuer
+        subject = verified.subject if verified else identity[1].subject
+        device_id = verified.device_id if verified else None
+        for document_id, grant_role in document_grants:
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT docs_document_role(%s,%s,%s,%s,%s,%s,%s)",
+                    [
+                        document_id,
+                        workspace.organisation_id,
+                        caller.membership_id,
+                        caller.identity_id,
+                        issuer,
+                        subject,
+                        device_id,
+                    ],
+                )
+                effective = cursor.fetchone()[0]
+            if effective not in {"viewer", "editor"} or (
+                grant_role == "editor" and effective != "editor"
+            ):
+                raise RefusalError(403)
     granted = capabilities(workspace, caller)
     if caller.role not in ADMINS:
         if "manage_roles" not in granted:
@@ -108,6 +150,21 @@ def check_manage(
             raise RefusalError(403)
         if any(not set(role.permissions) <= granted for role in roles):
             raise RefusalError(403)
+
+
+def authorize_role_delegation(
+    *, verified: VerifiedAccessToken, organisation_id: UUID, role_id: UUID
+) -> None:
+    """Check a billing role binding under the same workspace fence as IAM writes."""
+    workspace, caller = mutation_context(verified, organisation_id, admin=True)
+    roles = resolve_roles(workspace, [str(role_id)])
+    check_manage(
+        workspace,
+        caller,
+        roles,
+        permissions=_override_permissions(workspace, {role_id}),
+        verified=verified,
+    )
 
 
 def resolve_roles(workspace: Workspace, value: Any) -> list[WorkspaceRole]:
@@ -220,7 +277,14 @@ def create_role(
         raise RefusalError(422)
     role = WorkspaceRole(workspace=workspace, organisation_id=organisation_id, **data)
     _validate(role)
-    check_manage(workspace, caller, [], position=role.position, permissions=role.permissions)
+    check_manage(
+        workspace,
+        caller,
+        [],
+        position=role.position,
+        permissions=role.permissions,
+        verified=verified,
+    )
     try:
         with transaction.atomic():
             role.save(force_insert=True)
@@ -244,7 +308,7 @@ def update_role(
     role = WorkspaceRole.objects.filter(workspace=workspace, id=role_id).first()
     if role is None:
         raise RefusalError(404)
-    check_manage(workspace, caller, [role])
+    check_manage(workspace, caller, [role], verified=verified)
     token = if_match.strip()
     if not token:
         raise RefusalError(428)
@@ -256,7 +320,14 @@ def update_role(
     for field, value in data.items():
         setattr(role, field, value)
     _validate(role)
-    check_manage(workspace, caller, [], position=role.position, permissions=role.permissions)
+    check_manage(
+        workspace,
+        caller,
+        [],
+        position=role.position,
+        permissions=role.permissions,
+        verified=verified,
+    )
     try:
         with transaction.atomic():
             role.save(update_fields=[*data, "updated_at"])
@@ -304,7 +375,13 @@ def delete_role(
     role = WorkspaceRole.objects.filter(workspace=workspace, id=role_id).first()
     if role is None:
         raise RefusalError(404)
-    check_manage(workspace, caller, [role], permissions=_override_permissions(workspace, {role.id}))
+    check_manage(
+        workspace,
+        caller,
+        [role],
+        permissions=_override_permissions(workspace, {role.id}),
+        verified=verified,
+    )
     for link in WorkspaceInviteLink.objects.filter(
         workspace=workspace, auto_role_ids__contains=[str(role.id)]
     ):
@@ -346,6 +423,7 @@ def assign_roles(
         caller,
         [*current, *roles],
         permissions=_override_permissions(workspace, changed_ids),
+        verified=verified,
     )
     WorkspaceMemberRole.objects.filter(workspace=workspace, membership_id=target.id).delete()
     WorkspaceMemberRole.objects.bulk_create(

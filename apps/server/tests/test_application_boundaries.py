@@ -79,9 +79,19 @@ def test_deployed_stack_blocks_guest_membership_invites_and_directory(
         ("get", f"/api/v1/organisations/{org.id}/workspace/documents"),
         ("get", f"/api/v1/organisations/{org.id}/workspace/search"),
     ]:
-        response = getattr(client, method)(path)
-        assert response.status_code == 403
-        assert response.json()["type"] == "https://kodera.io/problems/forbidden"
+        if state == "active":
+            response = getattr(client, method)(path)
+            assert response.status_code == 403
+            assert response.json()["type"] == "https://kodera.io/problems/forbidden"
+        else:
+            # Inactive grants no longer classify a principal as a live guest. Core's
+            # ordinary identity and membership admission handles these requests.
+            downstream = HttpResponse(status=204)
+            middleware = guest_http.GuestScopeMiddleware(
+                lambda request, response=downstream: response
+            )
+            request = getattr(RequestFactory(), method)(path)
+            assert middleware(request) is downstream
     assert not Membership.objects.filter(user=user).exists()
     # The sole guest route still reaches its own live grant check.
     response = client.get(f"/api/v1/organisations/{org.id}/workspace/guest-channel")

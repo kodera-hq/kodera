@@ -4,7 +4,8 @@
 Each pass runs, in order, the realm deliveries, revocation included (`run_realm_deliveries`), the
 invitation mails (`send_invitations`), the support ticket mails (`send_support_tickets`) and the
 message deliveries (`run_deliveries`, within a time budget), each with `--once`, then sleeps until the next pass is due. It replaces the hand-made units that ran
-each `--once` command on a timer.
+each `--once` command on a timer. The pass also reconciles at most 100 expired VIP windows,
+preserving overlapping active passes while converging workspace roles and media access.
 
 A run that refuses or fails is logged with its name and its own message, and the next run of the
 pass still goes: an outage of the mail relay must not hold back a revocation. The process exits
@@ -42,9 +43,20 @@ RUNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("run_ops_webhooks", ("--once", "--budget-s", "10")),
     ("run_deliveries", ("--once", "--budget-s", str(DELIVERY_BUDGET_S))),
     ("purge_idempotency", ("--once",)),
+    ("converge_vip_entitlement_windows", ()),
 )
 MIN_INTERVAL_S = 10
 MAX_INTERVAL_S = 3600
+
+
+def _run_scheduled_step(name: str, *args: str, stdout: Any, stderr: Any) -> None:
+    if name == "converge_vip_entitlement_windows":
+        from apps.billing.vip_connect import reconcile_vip_entitlement_expirations
+
+        count = reconcile_vip_entitlement_expirations(limit=100)
+        stdout.write(f"reconciled={count}\n")
+    else:
+        call_command(name, *args, stdout=stdout, stderr=stderr)
 
 
 @dataclass
@@ -86,7 +98,9 @@ class Command(BaseCommand):
                 break
             stop.wait(started + interval - time.monotonic())
 
-    def run_pass(self, stop: "_Stop", run: Callable[..., object] = call_command) -> PassReport:
+    def run_pass(
+        self, stop: "_Stop", run: Callable[..., object] = _run_scheduled_step
+    ) -> PassReport:
         report = PassReport()
         for name, arguments in RUNS:
             if stop.requested:

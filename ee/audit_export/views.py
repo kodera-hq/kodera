@@ -32,6 +32,7 @@ from ee.audit_export.exporter import (
     AuditExportFilters,
     export_compliance_bundle,
     stream_compliance_bundle,
+    validate_action_filter,
 )
 from ee.audit_export.ledger import (
     MAX_EVENT_METADATA_BYTES,
@@ -89,6 +90,7 @@ _AUDIT_PUBLIC_ERRORS: Final[tuple[tuple[str, int, str], ...]] = (
     ("invalid_metadata", 400, "Audit event metadata must be a bounded JSON object (<= 32 KiB)"),
     ("missing_tenant_slug", 400, "tenant_slug is invalid"),
     ("invalid_event", 400, "Invalid compliance audit event parameters"),
+    ("invalid_action", 400, "Invalid audit action grammar"),
     ("invalid_export_request", 400, "Invalid compliance audit export parameters"),
     (
         "export_limit_exceeded",
@@ -150,7 +152,7 @@ def _build_filters_from_mapping(source: dict[str, object]) -> AuditExportFilters
 
     actor_id = source.get("actor_id")
     actor_type = source.get("actor_type")
-    action = source.get("action")
+    action = validate_action_filter(source.get("action"))
     raw_after_seq = source.get("after_seq")
     raw_limit = source.get("limit")
     after_seq: int | None = None
@@ -177,7 +179,7 @@ def _build_filters_from_mapping(source: dict[str, object]) -> AuditExportFilters
         actor_type=actor_type.strip()
         if isinstance(actor_type, str) and actor_type.strip()
         else None,
-        action=action.strip() if isinstance(action, str) and action.strip() else None,
+        action=action,
         after_seq=after_seq,
         limit=limit,
     )
@@ -251,6 +253,9 @@ def append_audit_event_view(request: HttpRequest) -> HttpResponse:
         ):
             raise AuditExportError("missing_fields", "action and target_urn are required")
 
+        clean_action = validate_action_filter(action)
+        if clean_action is None:
+            raise AuditExportError("missing_fields", "action and target_urn are required")
         try:
             clean_target_urn = validate_opaque_target_urn(target_urn)
         except ValueError as exc:
@@ -276,7 +281,7 @@ def append_audit_event_view(request: HttpRequest) -> HttpResponse:
                 actor_type="customer_user",
                 actor_id=expected_actor_id,
                 actor_label=fenced.actor_email,
-                action=action,
+                action=clean_action,
                 target_urn=clean_target_urn,
                 source_ip=client_ip,
                 metadata=metadata,
