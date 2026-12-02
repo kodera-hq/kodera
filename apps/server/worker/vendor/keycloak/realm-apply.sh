@@ -97,9 +97,14 @@ WORKER_CLIENT="kodera-identity-worker"
 # gives it to admin-cli and security-admin-console only, so step 3 gives it to the worker.
 ADMIN_API_SCOPE="kc-admin-api"
 # The native apps' public clients (REALMS.md, "Native clients"), organisation
-# realms only. Both apps share one bundle ID, so one redirect URI.
-NATIVE_CLIENTS='["kodera-ios","kodera-android"]'
+# realms only. Mobile apps share one bundle ID (`io.kodera.app:/oauth2redirect`);
+# `kodera-desktop` uses RFC 8252 loopback (`http://127.0.0.1/auth/callback`) and
+# `kodera://auth/callback`.
+NATIVE_CLIENTS='["kodera-ios","kodera-android","kodera-desktop"]'
 NATIVE_REDIRECT="io.kodera.app:/oauth2redirect"
+DESKTOP_CLIENT="kodera-desktop"
+DESKTOP_REDIRECTS='["http://127.0.0.1/auth/callback","kodera://auth/callback"]'
+DESKTOP_POST_LOGOUT="http://127.0.0.1/auth/callback##kodera://auth/callback"
 # Each native client's mappers, exactly as the template writes them: an extra
 # audience (included.client.audience) or claim in a config would otherwise pass.
 # userinfo.token.claim is the key Keycloak 26.0.7 adds on create, so the file states it.
@@ -281,6 +286,8 @@ check_rep() {
       --arg docs "$DOCS_CLIENT" --arg docs_origin "$docs_origin" --arg visio "$visio_host" \
       --arg worker "$WORKER_CLIENT" --arg admin_api "$ADMIN_API_SCOPE" --argjson builtins "$BUILTIN_CLIENTS" \
       --argjson natives "$NATIVE_CLIENTS" --arg native_redirect "$NATIVE_REDIRECT" \
+      --arg desktop "$DESKTOP_CLIENT" --argjson desktop_redirects "$DESKTOP_REDIRECTS" \
+      --arg desktop_logout "$DESKTOP_POST_LOGOUT" \
       --argjson native_mappers "$NATIVE_MAPPERS" \
       --arg admin "$ADMIN_CLIENT" --arg admin_origin "$admin_origin" --argjson admin_mappers "$ADMIN_MAPPERS" \
       --arg rf_provider "$RF_PROVIDER" --arg rf_name "$RF_NAME" --arg rf_claim "$RF_CLAIM" \
@@ -353,10 +360,31 @@ check_rep() {
     | ((.passwordPolicy // "") | [split(" and ")[] | capture("^(?<n>[A-Za-z]+)(\\((?<a>[^)]*)\\))?$")]) as $pp
     | {permanentLockout: false, failureFactor: 5, waitIncrementSeconds: 60, maxFailureWaitSeconds: 900,
        minimumQuickLoginWaitSeconds: 60, quickLoginCheckMilliSeconds: 1000, maxDeltaTimeSeconds: 43200} as $bf
+    | {contentSecurityPolicy: "frame-src '\''self'\''; frame-ancestors '\''self'\''; object-src '\''none'\''; base-uri '\''self'\''; img-src '\''self'\'' data:; font-src '\''self'\''; connect-src '\''self'\''; media-src '\''none'\''; worker-src '\''self'\''; manifest-src '\''self'\'';",
+       contentSecurityPolicyReportOnly: "",
+       xContentTypeOptions: "nosniff",
+       xRobotsTag: "none",
+       xFrameOptions: "SAMEORIGIN",
+       referrerPolicy: "no-referrer",
+       strictTransportSecurity: "max-age=63072000; includeSubDomains; preload"} as $bsh
     | [
         (if on("settings") then
           ($rf_leftovers[] | select($r.attributes[.]? != null)
            | "realm attribute \(.) is left over from the withdrawn producer switch; remove it (REALMS.md, \"Registered-factor mapper\")"),
+          (if (.browserSecurityHeaders | type) != "object"
+           then "browserSecurityHeaders must be set explicitly"
+           else
+             (if (.browserSecurityHeaders | has("xXSSProtection"))
+              then "browserSecurityHeaders must not retain xXSSProtection (purge _browser_header.xXSSProtection with tools/purge-xss-header.sh); keys must be \($bsh | keys | sort | tojson), are \((.browserSecurityHeaders | keys | sort) | tojson)"
+              elif ((.browserSecurityHeaders | keys | sort) != ($bsh | keys | sort))
+              then "browserSecurityHeaders keys must be \($bsh | keys | sort | tojson), are \((.browserSecurityHeaders | keys | sort) | tojson)"
+              else empty end),
+             (if ((.browserSecurityHeaders.contentSecurityPolicy // "") | tostring | test("unsafe-inline|unsafe-eval|\\*"))
+              then "browserSecurityHeaders.contentSecurityPolicy must not allow unsafe-inline, unsafe-eval or wildcards"
+              else empty end),
+             ($bsh | to_entries[] | select($r.browserSecurityHeaders[.key] != .value)
+              | "browserSecurityHeaders.\(.key) must be \(.value | tojson), is \($r.browserSecurityHeaders[.key] | tojson)")
+           end),
           (if .verifyEmail != true then "verifyEmail must be true" else empty end),
           (if .adminEventsEnabled != true or .adminEventsDetailsEnabled != true
            then "admin events must be on (adminEventsEnabled and adminEventsDetailsEnabled)" else empty end),
@@ -372,13 +400,17 @@ check_rep() {
            then "the staff realm must require TLS on every request (sslRequired all)"
            elif ([.sslRequired] | inside(["external", "all"])) | not
            then "sslRequired must be external or all" else empty end),
-          # The staff WebAuthn policy verifies its holder (PIN or biometric) without restricting
-          # attachment to hardware-only, so hardware keys, platform biometrics and passkey vaults work.
+          # The staff WebAuthn policy enforces cross-platform attachment, direct attestation
+          # conveyance, and required user verification; AcceptableAaguids remains [] so Keycloak
+          # does not enforce a cryptographic hardware-model AAGUID allowlist at registration.
           (if $is_staff and .webAuthnPolicyUserVerificationRequirement != "required"
            then "the staff realm'"'"'s WebAuthn policy must require user verification (webAuthnPolicyUserVerificationRequirement \"required\"), is \(.webAuthnPolicyUserVerificationRequirement | tojson)"
            else empty end),
-          (if $is_staff and .webAuthnPolicyAuthenticatorAttachment != "not specified"
-           then "the staff realm'"'"'s WebAuthn policy must allow any authenticator attachment (webAuthnPolicyAuthenticatorAttachment \"not specified\"), is \(.webAuthnPolicyAuthenticatorAttachment | tojson)"
+          (if $is_staff and .webAuthnPolicyAuthenticatorAttachment != "cross-platform"
+           then "the staff realm'"'"'s WebAuthn policy must require cross-platform hardware keys (webAuthnPolicyAuthenticatorAttachment \"cross-platform\"), is \(.webAuthnPolicyAuthenticatorAttachment | tojson)"
+           else empty end),
+          (if $is_staff and .webAuthnPolicyAttestationConveyancePreference != "direct"
+           then "the staff realm'"'"'s WebAuthn policy must require direct attestation (webAuthnPolicyAttestationConveyancePreference \"direct\"), is \(.webAuthnPolicyAttestationConveyancePreference | tojson)"
            else empty end),
           (if .bruteForceProtected != true then "brute-force protection must be on (bruteForceProtected)"
            else ($bf | to_entries[] | select($r[.key] != .value)
@@ -763,10 +795,12 @@ check_rep() {
                   (if $k.fullScopeAllowed != false
                    then "client \($n) must not carry the full scope (fullScopeAllowed false)" else empty end),
                   (if $k.attributes["pkce.code.challenge.method"] != "S256" then "client \($n) must require PKCE S256" else empty end),
-                  (if $k.redirectUris != [$native_redirect]
-                   then "client \($n) redirect URIs must be exactly [\($native_redirect | tojson)]" else empty end),
-                  (if $k.attributes["post.logout.redirect.uris"] != $native_redirect
-                   then "client \($n) post-logout redirect URI must be exactly \($native_redirect)" else empty end),
+                  ((if $n == $desktop then $desktop_redirects else [$native_redirect] end) as $want_redirects
+                   | if (if ($k.redirectUris | type) == "array" then $k.redirectUris | sort else $k.redirectUris end) != ($want_redirects | sort)
+                     then "client \($n) redirect URIs must be exactly \($want_redirects | tojson)" else empty end),
+                  ((if $n == $desktop then $desktop_logout else $native_redirect end) as $want_logout
+                   | if $k.attributes["post.logout.redirect.uris"] != $want_logout
+                     then "client \($n) post-logout redirect URI must be exactly \($want_logout)" else empty end),
                   (if ($k.webOrigins // []) != [] then "client \($n) webOrigins must be empty ([])" else empty end),
                   (if ($k.defaultClientScopes == null) or ($k.optionalClientScopes == null)
                    then "client \($n) must list its client scopes (defaultClientScopes, optionalClientScopes); left out, Keycloak gives it the default client scopes of the realm"
@@ -812,7 +846,7 @@ check_rep() {
                     and offers_offline)
            | "client \($id) must not offer offline_access, as a default or an optional scope; "
              + (if $is_staff then "the staff realm gives no offline session"
-                else "only \($natives | join(" and ")) may, as an optional scope" end)),
+                else "only \($natives[:-1] | join(", ")) and \($natives[-1]) may, as an optional scope" end)),
           (if $mode == "live" and ($is_staff | not) then
              (["defaultDefaultClientScopes", "defaultOptionalClientScopes"][] | . as $k | select($r | has($k) | not)
               | "the read lacks \(.): which scopes new clients get, offline_access among them, is unknown")
@@ -1130,11 +1164,105 @@ kc_read() {
   printf '%s\n' "$out"
 }
 
+# Plain-HTTP loopback tunnels share the host's TCP port namespace: before any
+# credential reaches a loopback listener, fail closed unless this user (or root)
+# holds the exact loopback address(es) the URL names and no visible foreign UID does.
+require_loopback_listener_owner() {
+  local url="$1" host raw_port port caller_uid hex_port uid line state local_addr local_ip table
+  local proc_net="${KC_PROC_NET_DIR:-/proc/net}"
+  local cur_uid="" cur_fam="" have_v4=0 have_v6=0 have_wild4=0 have_wild6=0 name_val addr_kind
+  [[ "$url" == http://* ]] || return 0
+  [[ "$url" =~ ^http://(localhost|127\.0\.0\.1|\[::1\])(:([0-9]{1,5}))?/?$ ]] ||
+    die "refused: plain-HTTP KC_SERVER '$url' is not a valid loopback tunnel"
+  host="${BASH_REMATCH[1]}"
+  raw_port="${BASH_REMATCH[3]:-80}"
+  port=$((10#$raw_port))
+  (( port >= 1 && port <= 65535 )) ||
+    die "refused: loopback port '$raw_port' is outside 1..65535; no credential was sent"
+  caller_uid="$(id -u)"
+  if [[ -r "$proc_net/tcp" || -r "$proc_net/tcp6" ]]; then
+    printf -v hex_port '%04X' "$port"
+    for table in "$proc_net/tcp" "$proc_net/tcp6"; do
+      [[ -r "$table" ]] || continue
+      while read -r _ local_addr _ state _ _ _ uid _; do
+        [[ "$state" == "0A" && "${local_addr##*:}" == "$hex_port" ]] || continue
+        local_ip="${local_addr%:*}"
+        addr_kind=""
+        case "$local_ip" in
+          0100007F|7F000001|0000000000000000FFFF00000100007F|0000000000000000FFFF00007F000001) addr_kind="v4" ;;
+          00000000) addr_kind="wild4" ;;
+          00000000000000000000000001000000|00000000000000000000000000000001) addr_kind="v6" ;;
+          00000000000000000000000000000000) addr_kind="wild6" ;;
+          *) continue ;;
+        esac
+        case "$host:$addr_kind" in
+          "127.0.0.1:v6") continue ;;
+          "[::1]:v4"|"[::1]:wild4") continue ;;
+        esac
+        [[ "$uid" == "$caller_uid" || "$uid" == "0" ]] ||
+          die "refused: loopback port $port is owned by uid $uid, not uid $caller_uid; no credential was sent"
+        case "$addr_kind" in
+          v4) have_v4=1 ;;
+          wild4) have_wild4=1 ;;
+          v6) have_v6=1 ;;
+          wild6) have_wild6=1 ;;
+        esac
+      done < <(tail -n +2 "$table")
+    done
+    case "$host" in
+      127.0.0.1) (( have_v4 == 1 || have_wild4 == 1 || have_wild6 == 1 )) ||
+        die "refused: no owned listener found on loopback port $port; no credential was sent" ;;
+      "[::1]")   (( have_v6 == 1 || have_wild6 == 1 )) ||
+        die "refused: no owned listener found on loopback port $port; no credential was sent" ;;
+      localhost) (( have_v4 == 1 || have_wild4 == 1 || have_v6 == 1 || have_wild6 == 1 )) ||
+        die "refused: no owned listener found on loopback port $port; no credential was sent" ;;
+    esac
+  elif command -v lsof >/dev/null 2>&1; then
+    while IFS= read -r line; do
+      case "$line" in
+        p*) cur_uid=""; cur_fam="" ;;
+        u*) cur_uid="${line#u}" ;;
+        t*) cur_fam="${line#t}" ;;
+        n*) name_val="${line#n}"
+            addr_kind=""
+            [[ "$name_val" == "127.0.0.1:$port" ]] && addr_kind="v4"
+            [[ "$name_val" == "[::1]:$port" ]] && addr_kind="v6"
+            [[ "$name_val" == "*:$port" && "$cur_fam" == "IPv4" ]] && addr_kind="wild4"
+            [[ "$name_val" == "*:$port" && "$cur_fam" == "IPv6" ]] && addr_kind="wild6"
+            [[ -n "$addr_kind" ]] || continue
+            case "$host:$addr_kind" in
+              "127.0.0.1:v6") continue ;;
+              "[::1]:v4"|"[::1]:wild4") continue ;;
+            esac
+            [[ "$cur_uid" == "$caller_uid" || "$cur_uid" == "0" ]] ||
+              die "refused: loopback port $port is owned by uid $cur_uid, not uid $caller_uid; no credential was sent"
+            case "$addr_kind" in
+              v4) have_v4=1 ;;
+              wild4) have_wild4=1 ;;
+              v6) have_v6=1 ;;
+              wild6) have_wild6=1 ;;
+            esac ;;
+      esac
+    done < <(lsof -nP -iTCP:"$port" -sTCP:LISTEN -F ptun 2>/dev/null)
+    case "$host" in
+      127.0.0.1) (( have_v4 == 1 || have_wild4 == 1 )) ||
+        die "refused: 127.0.0.1:$port is not held by uid $caller_uid; no credential was sent" ;;
+      "[::1]")   (( have_v6 == 1 || have_wild6 == 1 )) ||
+        die "refused: [::1]:$port is not held by uid $caller_uid; no credential was sent" ;;
+      localhost) (( (have_v4 == 1 || have_wild4 == 1) && (have_v6 == 1 || have_wild6 == 1) )) ||
+        die "refused: localhost:$port requires owned IPv4 and IPv6 listeners (or use http://127.0.0.1:$port); no credential was sent" ;;
+    esac
+  else
+    die "refused: cannot verify listener owner on loopback port $port; no credential was sent"
+  fi
+}
+
 # A tunnel endpoint says nothing about where it leads, so before any
 # credential is sent the server must answer as the target: the issuer of
 # IDENTITY_PROBE_REALM comes from the instance's own KC_HOSTNAME.
 require_target_identity() {
   local want got
+  require_loopback_listener_owner "$KC_URL"
   want="https://$(target_public_host "$TARGET")/realms/$IDENTITY_PROBE_REALM"
   got="$(curl -fsS --max-time 15 "${KC_URL%/}/realms/$IDENTITY_PROBE_REALM/.well-known/openid-configuration" 2>/dev/null |
     jq -r '.issuer // ""' 2>/dev/null)" || got=""
@@ -1186,6 +1314,7 @@ kc_login() {
 WITHHOLDING=0
 kc_sign_in() {
   local who="the admin user" ok=0
+  require_loopback_listener_owner "$KC_URL"
   if [[ -n "$KC_CLIENT" ]]; then
     who="client $KC_CLIENT"
     if read_secret_file SIGN_IN_SECRET "$KC_CLIENT_SECRET_FILE" &&
@@ -1247,11 +1376,12 @@ realm_exists() {
 }
 
 # Refuses unless the realm exists and carries the marker of its source file.
+MARKED_REALM_REP=""
 require_marked_realm() {  # require_marked_realm <realm> <source>
   realm_exists "$1" || die "realm '$1' does not exist (step 1 creates it)"
   local marker
-  marker="$(kc get "realms/$1")" || die "could not read realm '$1'"
-  marker="$(jq_read "realm '$1'" -r '.attributes.koderaRealmSource // ""' <<<"$marker")" || exit 1
+  MARKED_REALM_REP="$(kc get "realms/$1")" || die "could not read realm '$1'"
+  marker="$(jq_read "realm '$1'" -r '.attributes.koderaRealmSource // ""' <<<"$MARKED_REALM_REP")" || exit 1
   [[ "$marker" == "$2" ]] ||
     die "refused: realm '$1' is not marked koderaRealmSource=$2; this tool changes only the realms it created"
 }
@@ -1744,6 +1874,9 @@ step_1() {
     local settings
     settings="$(jq_read "$SOURCE, rendered" 'del(.clients, .authenticationFlows, .authenticatorConfig, .requiredActions, .users, .browserFlow,
             .directGrantFlow, .smtpServer, .loginTheme, .accountTheme, .emailTheme)' <<<"$BODY")" || exit 1
+    if jq_read "realm '$REALM' xXSSProtection" -e '((.browserSecurityHeaders.xXSSProtection // "") | tostring | length) > 0' <<<"$MARKED_REALM_REP" >/dev/null; then
+      settings="$(jq_read "$SOURCE, neutralize xXSSProtection" '.browserSecurityHeaders.xXSSProtection = ""' <<<"$settings")" || exit 1
+    fi
     kc update "realms/$REALM" -f - <<<"$settings" >/dev/null || die "could not update realm '$REALM'"
     note="realm existed with marker $SOURCE: settings updated"
   else

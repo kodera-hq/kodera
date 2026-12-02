@@ -179,29 +179,85 @@ class _BoundedHeaderStream:
         self._raw.close()
 
 
+def _client_ip_key(address: str) -> str:
+    ip = ipaddress.ip_address(address.split("%", 1)[0])
+    if isinstance(ip, ipaddress.IPv6Address):
+        if ip.ipv4_mapped is not None:
+            return str(ip.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+    return str(ip)
+
+
+_INTERNAL_PROXY_NETS = (
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+)
+
+
+def _is_proxy_peer(address: str) -> bool:
+    try:
+        ip = ipaddress.ip_address(address.split("%", 1)[0])
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
+        ip = ip.ipv4_mapped
+    return any(ip in net for net in _INTERNAL_PROXY_NETS)
+
+
 class _BoundedServer(ThreadingHTTPServer):
     """A thread per connection, never more than `workers` at once."""
 
     def __init__(
-        self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler], workers: int
+        self,
+        address: tuple[str, int],
+        handler: type[BaseHTTPRequestHandler],
+        workers: int,
+        max_per_ip: int = 8,
     ) -> None:
         self._slots = threading.BoundedSemaphore(workers)
+        self._max_per_ip = max_per_ip
+        self._ip_lock = threading.Lock()
+        self._active_by_ip: dict[str, int] = {}
         super().__init__(address, handler)
 
     def process_request(self, request: Any, client_address: Any) -> None:
-        if not self._slots.acquire(blocking=False):
+        raw_ip = client_address[0]
+        key = None if _is_proxy_peer(raw_ip) else _client_ip_key(raw_ip)
+        with self._ip_lock:
+            admitted = key is None or self._active_by_ip.get(key, 0) < self._max_per_ip
+            if admitted:
+                admitted = self._slots.acquire(blocking=False)
+            if admitted and key is not None:
+                self._active_by_ip[key] = self._active_by_ip.get(key, 0) + 1
+        if not admitted:
             self.shutdown_request(request)
             return
         try:
             super().process_request(request, client_address)
         except BaseException:
-            self._slots.release()
+            self._release_ip_slot(key)
             raise
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
+        raw_ip = client_address[0]
+        key = None if _is_proxy_peer(raw_ip) else _client_ip_key(raw_ip)
         try:
             super().process_request_thread(request, client_address)
         finally:
+            self._release_ip_slot(key)
+
+    def _release_ip_slot(self, key: str | None) -> None:
+        with self._ip_lock:
+            if key is not None:
+                remaining = self._active_by_ip[key] - 1
+                if remaining:
+                    self._active_by_ip[key] = remaining
+                else:
+                    del self._active_by_ip[key]
             self._slots.release()
 
 
@@ -317,9 +373,6 @@ def make_token_server(
         def do_POST(self) -> None:  # noqa: N802
             if self.path != "/token":
                 return self._send(404)
-            body = _read(self, MAX_TOKEN_BODY, timeout_s)
-            if isinstance(body, int):
-                return self._send(body)
             bearer = self.headers.get("Authorization", "")
             if not bearer.startswith("Bearer ") or len(bearer) > 2048:
                 return self._send(401, {"error": "unauthenticated"})
@@ -332,6 +385,9 @@ def make_token_server(
             wait = grants.credential(matrix_token)
             if wait is not None:
                 return self._rate_limited(wait)
+            body = _read(self, MAX_TOKEN_BODY, timeout_s)
+            if isinstance(body, int):
+                return self._send(body)
             try:
                 request = json.loads(body)
                 grant = service.grant(

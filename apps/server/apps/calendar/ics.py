@@ -17,6 +17,7 @@ MAX_ICS_UNFOLDED_LINE_BYTES = 16_384
 MAX_ICS_EVENTS = 500
 MAX_OCCURRENCE_EXPANSIONS = 366
 MAX_RRULE_ITERATIONS = 2_000
+MAX_RRULE_CANDIDATE_EVALS = 4096
 PRODID = "-//Kodera//Sovereign Smart Calendar//EN"
 
 TOKEN_NAME_RE = re.compile(r"[A-Za-z0-9-]{1,64}\Z")
@@ -435,6 +436,21 @@ def expand_event_occurrences(
     results: list[tuple[datetime, datetime]] = []
     emitted_total = 0
     iterations = 0
+    candidate_evals = 0
+    # Keep one local period before the earliest overlapping occurrence. This preserves
+    # interval alignment, weekday/month-day sets and DST transitions without replaying history.
+    near_date = (win_start - duration).astimezone(zone).date()
+    skip = 0
+    if rule.count is None and near_date > local_anchor.date():
+        if rule.freq == "DAILY":
+            skip = max(0, (near_date - local_anchor.date()).days // rule.interval - 1)
+        elif rule.freq == "WEEKLY":
+            skip = max(0, (near_date - local_anchor.date()).days // (7 * rule.interval) - 1)
+        elif rule.freq == "MONTHLY":
+            months = (
+                (near_date.year - local_anchor.year) * 12 + near_date.month - local_anchor.month
+            )
+            skip = max(0, months // rule.interval - 1)
 
     def maybe_emit(local_dt: datetime) -> bool:
         nonlocal emitted_total
@@ -453,10 +469,17 @@ def expand_event_occurrences(
             return False
         return True
 
+    def evaluate_candidate() -> None:
+        nonlocal candidate_evals
+        candidate_evals += 1
+        if candidate_evals > MAX_RRULE_CANDIDATE_EVALS:
+            raise IcsFormatError("RRULE candidate evaluation limit exceeded")
+
     if rule.freq == "DAILY":
-        cursor_date = local_anchor.date()
+        cursor_date = local_anchor.date() + timedelta(days=skip * rule.interval)
         while iterations < MAX_RRULE_ITERATIONS:
             iterations += 1
+            evaluate_candidate()
             if rule.byday and ALLOWED_WEEKDAYS[cursor_date.weekday()] not in rule.byday:
                 cursor_date += timedelta(days=rule.interval)
                 continue
@@ -470,11 +493,16 @@ def expand_event_occurrences(
             if rule.byday
             else [local_anchor.weekday()]
         )
-        week_monday = local_anchor.date() - timedelta(days=local_anchor.weekday())
+        week_monday = (
+            local_anchor.date()
+            - timedelta(days=local_anchor.weekday())
+            + timedelta(weeks=skip * rule.interval)
+        )
         while iterations < MAX_RRULE_ITERATIONS:
             iterations += 1
             stop = False
             for wd in target_weekdays:
+                evaluate_candidate()
                 day = week_monday + timedelta(days=wd)
                 if day < local_anchor.date():
                     continue
@@ -487,13 +515,16 @@ def expand_event_occurrences(
             week_monday += timedelta(days=7 * rule.interval)
     elif rule.freq == "MONTHLY":
         target_days = sorted(rule.bymonthday) if rule.bymonthday else [local_anchor.day]
-        year = local_anchor.year
-        month = local_anchor.month
+        year, month = divmod(
+            local_anchor.year * 12 + local_anchor.month - 1 + skip * rule.interval, 12
+        )
+        month += 1
         while iterations < MAX_RRULE_ITERATIONS:
             iterations += 1
             _, max_day = py_calendar.monthrange(year, month)
             stop = False
             for dom in target_days:
+                evaluate_candidate()
                 if dom > max_day:
                     continue
                 day = local_anchor.date().replace(year=year, month=month, day=dom)

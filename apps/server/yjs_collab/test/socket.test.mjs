@@ -144,9 +144,9 @@ class MemoryStore {
     return {v: 1, organisation: this.organisation, document: this.document, membership, identity: randomUUID(), issuer: 'https://identity.example.org/realms/community', subject: randomUUID(), role, issued: now, expires: now + 60, nonce: randomUUID(), ...extra}
   }
 }
-async function fixture(pollMilliseconds = 100000) {
+async function fixture(pollMilliseconds = 100000, options = {}) {
   const key = randomBytes(32), store = new MemoryStore()
-  const service = createCollabServer({key, store, origins: new Set(['https://community.example.org']), pollMilliseconds})
+  const service = createCollabServer({key, store, origins: new Set(['https://community.example.org']), pollMilliseconds, ...options})
   service.server.listen(0, '127.0.0.1');await once(service.server, 'listening')
   const url = 'ws://127.0.0.1:' + service.server.address().port + '/documents/collab'
   return {key, store, service, url, async close() { await service.shutdown();store.doc.destroy() }}
@@ -222,7 +222,7 @@ test('a redeemed ticket cannot admit a second socket, including another service 
 })
 
 test('unauthenticated sockets are capped and expire without receiving a first frame', {timeout: 9000}, async () => {
-  const value = await fixture()
+  const value = await fixture(100000, {maxUnauthenticated: 8, maxUnauthenticatedPerIp: 8})
   const sockets = []
   try {
     for (let index = 0; index < 8; index += 1) {

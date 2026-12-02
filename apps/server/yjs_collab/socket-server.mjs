@@ -1,5 +1,6 @@
 /** First-frame admission, current-policy emission fences and ephemeral room presence. */
 import * as Y from 'yjs'
+import { isIP } from 'node:net'
 import { WebSocket, WebSocketServer } from 'ws'
 import { Awareness, applyAwarenessUpdate, encodeAwarenessUpdate, removeAwarenessStates } from 'y-protocols/awareness'
 import { createTransformServer } from './transform-http.mjs'
@@ -19,19 +20,85 @@ import { LockBusy } from './store.mjs'
 import { receive, awarenessFrame } from './presence.mjs'
 const MAX_BUFFER = 2 * 1024 * 1024 + 32
 
+function parseIpWords(raw = '') {
+  const ip = String(raw).trim().split('%', 1)[0].toLowerCase()
+  const ver = isIP(ip)
+  if (ver === 4) {
+    const octets = ip.split('.').map(n => Number(n))
+    return { ver: 4, octets }
+  }
+  if (ver !== 6) return null
+  const canonical = new URL(`http://[${ip}]/`).hostname.slice(1, -1)
+  const [left, right = ''] = canonical.split('::')
+  const head = left ? left.split(':') : []
+  const tail = right ? right.split(':') : []
+  const words = canonical.includes('::') ? [...head, ...Array(8 - head.length - tail.length).fill('0'), ...tail] : head
+  const nums = words.map(word => parseInt(word, 16))
+  if (nums.slice(0, 5).every(n => n === 0) && nums[5] === 65535) {
+    return { ver: 4, octets: [nums[6] >> 8, nums[6] & 255, nums[7] >> 8, nums[7] & 255] }
+  }
+  return { ver: 6, nums }
+}
+
+function isInternalProxyPeer(parsed) {
+  if (!parsed) return false
+  if (parsed.ver === 4) {
+    const [a, b] = parsed.octets
+    return a === 127 || a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168)
+  }
+  const nums = parsed.nums
+  if (nums.slice(0, 7).every(n => n === 0) && nums[7] === 1) return true
+  return (nums[0] & 0xfe00) === 0xfc00
+}
+
+export function clientIpKey(address = '') {
+  const parsed = parseIpWords(address)
+  if (!parsed) return String(address).split('%', 1)[0].toLowerCase()
+  if (parsed.ver === 4) return parsed.octets.join('.')
+  return parsed.nums.slice(0, 4).map(n => n.toString(16)).join(':') + '::/64'
+}
+
+export function resolveUpgradeClientIp(remoteAddress = '', forwardedHeader = undefined) {
+  const peer = parseIpWords(remoteAddress)
+  if (!peer) return null
+  if (!isInternalProxyPeer(peer)) return clientIpKey(remoteAddress)
+  const rawForwarded = Array.isArray(forwardedHeader) ? forwardedHeader.join(',') : forwardedHeader
+  if (typeof rawForwarded !== 'string' || !rawForwarded.trim()) return null
+  const hops = rawForwarded.split(',').slice(-16).reverse()
+  for (const hop of hops) {
+    const parsedHop = parseIpWords(hop)
+    if (!parsedHop) return null
+    if (!isInternalProxyPeer(parsedHop)) return clientIpKey(hop)
+  }
+  return null
+}
+
 export function createCollabServer({
   key,
   store,
   origins,
   pollMilliseconds = 1000,
   awarenessAuthCacheMs = 2000,
+  maxUnauthenticated = 24,
+  maxUnauthenticatedPerIp = 2,
   maxRooms = 32,
   maxRoomsPerOrg = 16,
 }) {
   const server = createTransformServer(key)
   const wss = new WebSocketServer({noServer: true, maxPayload: MAX_BUFFER, perMessageDeflate: false})
   const rooms = new Map(), connections = new Set()
+  const unauthenticatedByIp = new Map()
   let unauthenticated = 0, pendingBytes = 0, polling = false
+  function releaseAnonymous(socket) {
+    if (!socket.anonymous) return
+    socket.anonymous = false
+    unauthenticated -= 1
+    if (socket.clientIp !== null) {
+      const count = unauthenticatedByIp.get(socket.clientIp) - 1
+      if (count > 0) unauthenticatedByIp.set(socket.clientIp, count)
+      else unauthenticatedByIp.delete(socket.clientIp)
+    }
+  }
   function close(socket, code = 4403, reason) {
     const label = reason ?? (code === 4401 ? 'ticket refused' : code === 1013 ? 'retry later' : 'operation refused')
     if (socket.readyState === WebSocket.OPEN) socket.close(code, label)
@@ -207,14 +274,17 @@ export function createCollabServer({
     finally { room.refreshing = false }
   }
   server.on('upgrade', (request, socket, head) => {
-    if (request.url !== '/documents/collab' || typeof request.headers.origin !== 'string' || !origins.has(request.headers.origin) || connections.size >= 64 || unauthenticated >= 8) {
+    const clientIp = resolveUpgradeClientIp(socket.remoteAddress, request.headers['x-forwarded-for'])
+    if (request.url !== '/documents/collab' || typeof request.headers.origin !== 'string' || !origins.has(request.headers.origin) || connections.size >= 64 || unauthenticated >= maxUnauthenticated || (clientIp !== null && (unauthenticatedByIp.get(clientIp) ?? 0) >= maxUnauthenticatedPerIp)) {
       socket.end('HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
       return
     }
-    try { wss.handleUpgrade(request, socket, head, webSocket => wss.emit('connection', webSocket)) }
+    try { wss.handleUpgrade(request, socket, head, webSocket => wss.emit('connection', webSocket, clientIp)) }
     catch { socket.destroy() }
   })
-  wss.on('connection', socket => {
+  wss.on('connection', (socket, clientIp) => {
+    socket.clientIp = clientIp
+    if (clientIp !== null) unauthenticatedByIp.set(clientIp, (unauthenticatedByIp.get(clientIp) ?? 0) + 1)
     connections.add(socket);unauthenticated += 1
     socket.claims = null;socket.presenceId = null;socket.revision = null;socket.storeHead = null;socket.deliveredHead = null
     socket.deliveredSnapshotEpoch = null;socket.deliveredSnapshotSeq = null;socket.epochBootstrapped = false
@@ -259,7 +329,7 @@ export function createCollabServer({
             }
             const room = roomFor(claims.document, claims.confidential, claims.organisation)
             socket.claims = claims;socket.revision = payload.revision
-            socket.anonymous = false;unauthenticated -= 1;clearTimeout(firstFrame)
+            releaseAnonymous(socket);clearTimeout(firstFrame)
             room.connections.add(socket)
             socket.expiry = setTimeout(() => close(socket, 4401), Math.max(1, claims.expires * 1000 - Date.now()))
             if (claims.confidential) {
@@ -465,7 +535,7 @@ export function createCollabServer({
     socket.on('close', () => {
       clearTimeout(firstFrame);clearTimeout(socket.expiry);clearTimeout(socket.forcedClose)
       connections.delete(socket)
-      if (socket.anonymous) { unauthenticated -= 1;socket.anonymous = false }
+      releaseAnonymous(socket)
       if (!socket.claims) return
       const room = rooms.get(socket.claims.document)
       if (!room) return

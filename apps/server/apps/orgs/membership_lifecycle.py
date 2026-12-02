@@ -33,8 +33,9 @@ from .actor_selectors import (
     organisation_state,
     read_tenant_caller,
 )
+from .invitations import GRANTABLE
 from .membership_selectors import discloses_private_facts
-from .models import Membership
+from .models import Invitation, Membership
 
 OWNER = Membership.Role.OWNER
 ACTIVE = Membership.State.ACTIVE
@@ -248,6 +249,8 @@ def change_membership(
             Membership.objects.filter(id=view.id).update(
                 role=role, state=state, updated_at=timezone.now()
             )
+            if role != view.role or state != ACTIVE:
+                _revoke_ungrantable_invitations(view, role if state == ACTIVE else None)
             _audit(caller, view, request_id, role=role, state=state)
             if (
                 role is not None
@@ -293,6 +296,17 @@ def change_membership(
         raise
 
 
+def _revoke_ungrantable_invitations(view: MembershipView, role: str | None) -> None:
+    now = timezone.now()
+    Invitation.objects.filter(
+        organisation_id=view.organisation_id,
+        invited_by_user_id=view.user_id,
+        state="pending",
+    ).exclude(role__in=GRANTABLE.get(role or "", frozenset())).update(
+        state="revoked", revoked_at=now, updated_at=now
+    )
+
+
 def remove_membership(
     *,
     verified: VerifiedAccessToken,
@@ -318,6 +332,7 @@ def remove_membership(
                 raise LastOwnerError(view.organisation_id)
             _check_not_self(caller, view)
             Membership.objects.filter(id=view.id).update(state=REMOVED, updated_at=timezone.now())
+            _revoke_ungrantable_invitations(view, None)
             _audit(caller, view, request_id, role=view.role, state=REMOVED)
             _enqueue_realm_access(view, ACCESS_OFF)
             if view.state == ACTIVE:
