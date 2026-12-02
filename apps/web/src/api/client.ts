@@ -281,6 +281,25 @@ export function coreApi(): CoreClient {
   return client
 }
 
+// Enterprise routes share the customer session, problem handling and native transport.
+// Their commercial schemas remain separate from the community OpenAPI surface.
+type EnterpriseResponse = { responses: { 200: { content: { 'application/json': unknown } } } }
+type EnterprisePaths = Record<
+  `/ee/${string}`,
+  {
+    get: EnterpriseResponse
+    post: EnterpriseResponse & { requestBody: { content: { 'application/json': unknown } } }
+    delete: EnterpriseResponse
+  }
+>
+
+export function enterpriseCoreApi() {
+  const bundled = typeof isDesktopBundledOrigin === 'function' && isDesktopBundledOrigin()
+  const client = createClient<EnterprisePaths>({ baseUrl: coreApiUrl(), ...coreTransport(bundled) })
+  client.use(middleware)
+  return client
+}
+
 type OwnerClaimConsume = operations['consumeOwnerClaim']
 type OwnerClaimBody = OwnerClaimConsume['requestBody']['content']['application/json']
 type OwnerClaimKey = OwnerClaimConsume['parameters']['header']['Idempotency-Key']

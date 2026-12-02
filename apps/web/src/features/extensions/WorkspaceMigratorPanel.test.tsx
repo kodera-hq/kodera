@@ -220,7 +220,9 @@ describe('WorkspaceMigratorPanel & lazy ExtensionsCatalogPanel integration', () 
     const panel = await screen.findByTestId('workspace-migrator-panel')
     await user.click(within(panel).getByTestId('migrator-tab-coexistence'))
 
+    expect(within(panel).getByRole('option', { name: /secret-room/ })).toBeDisabled()
     await user.selectOptions(within(panel).getByTestId('coexistence-channel-select'), CONF_CH_ID)
+    expect(within(panel).getByTestId('coexistence-channel-select')).toHaveValue('')
     await user.type(within(panel).getByTestId('coexistence-ext-workspace'), 'T01WORKSPACE')
     await user.type(within(panel).getByTestId('coexistence-ext-channel'), 'C01CHANNEL')
     await user.type(
@@ -230,9 +232,7 @@ describe('WorkspaceMigratorPanel & lazy ExtensionsCatalogPanel integration', () 
     await user.click(within(panel).getByRole('button', { name: /Générer un secret/i }))
     await user.click(within(panel).getByRole('button', { name: /Activer le pont/i }))
 
-    expect(within(panel).getByTestId('coexistence-bridge-error')).toHaveTextContent(
-      /salons confidentiels chiffrés/i
-    )
+    expect(within(panel).getByTestId('coexistence-bridge-error')).toHaveTextContent(/salon/i)
     expect(transport.createBridge).not.toHaveBeenCalled()
 
     await user.selectOptions(within(panel).getByTestId('coexistence-channel-select'), PLAIN_CH_ID)
@@ -245,6 +245,62 @@ describe('WorkspaceMigratorPanel & lazy ExtensionsCatalogPanel integration', () 
     await user.click(within(bridgesList).getByRole('button', { name: 'Révoquer' }))
     expect(transport.revokeBridge).toHaveBeenCalledOnce()
     expect(bridgesList).toHaveTextContent('Révoqué')
+  })
+
+  it('refuses mutable Matrix aliases in coexistence drafts', () => {
+    expect(
+      validateCoexistenceBridgeDraft({
+        source: 'matrix',
+        channelId: PLAIN_CH_ID,
+        isConfidentialChannel: false,
+        externalWorkspaceId: 'matrix.partner.org',
+        externalChannelId: '#alias:matrix.partner.org',
+        outboundEndpoint: 'https://hooks.example.com/bridge',
+        signingSecret: 's'.repeat(32),
+      })
+    ).toEqual({ ok: false, code: 'EXTERNAL_IDS_INVALID' })
+  })
+
+  it('creates external Matrix bridges with matching server and room hints', async () => {
+    await i18n.changeLanguage('en')
+    const user = userEvent.setup()
+    const transport = makeTransport()
+    render(
+      <WorkspaceMigratorPanel
+        organisationId={ORG_ID}
+        channels={[{ id: PLAIN_CH_ID, label: 'General', isConfidential: false }]}
+        transport={transport}
+      />
+    )
+    await user.click(screen.getByTestId('migrator-tab-coexistence'))
+    await user.selectOptions(screen.getByTestId('coexistence-source-select'), 'matrix')
+    expect(screen.getByRole('option', { name: 'Matrix (External Federation)' })).toBeVisible()
+    await user.selectOptions(screen.getByTestId('coexistence-channel-select'), PLAIN_CH_ID)
+    await user.type(screen.getByPlaceholderText('matrix.partner.org'), 'matrix.partner.org')
+    await user.type(screen.getByPlaceholderText('!room:matrix.partner.org'), '!room:other.example')
+    await user.type(
+      screen.getByTestId('coexistence-outbound-url'),
+      'https://hooks.example.com/coex'
+    )
+    await user.click(screen.getByRole('button', { name: 'Generate secret' }))
+    await user.click(screen.getByRole('button', { name: 'Enable bridge' }))
+    expect(transport.createBridge).not.toHaveBeenCalled()
+    await user.clear(screen.getByPlaceholderText('!room:matrix.partner.org'))
+    await user.type(
+      screen.getByPlaceholderText('!room:matrix.partner.org'),
+      '!room:matrix.partner.org'
+    )
+    await user.click(screen.getByRole('button', { name: 'Enable bridge' }))
+    expect(transport.createBridge).toHaveBeenCalledWith(
+      ORG_ID,
+      expect.objectContaining({
+        source: 'matrix',
+        externalWorkspaceId: 'matrix.partner.org',
+        externalChannelId: '!room:matrix.partner.org',
+      })
+    )
+    await i18n.changeLanguage('fr')
+    expect(screen.getByRole('option', { name: 'Matrix (fédération externe)' })).toBeVisible()
   })
 
   it('supports both raw .json and .zip Discord exports while enforcing ZIP headers on Slack and Notion', async () => {

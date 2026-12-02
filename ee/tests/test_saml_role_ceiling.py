@@ -366,7 +366,9 @@ def test_bug_0060_saml_atomic_acs_rollback_and_oidc_handoff(
     )
     assert r_browser.status_code == 303
     location = r_browser["Location"]
-    assert location.startswith("https://sso.kodera.test/realms/atomic-corp/protocol/openid-connect/auth?")
+    assert location.startswith(
+        "https://sso.kodera.test/realms/atomic-corp/protocol/openid-connect/auth?"
+    )
     parsed_q = urllib.parse.parse_qs(urllib.parse.urlsplit(location).query)
     assert parsed_q["client_id"] == ["console"]
     assert parsed_q["redirect_uri"] == [
@@ -1035,7 +1037,9 @@ def test_bug_0061_saml_role_ceiling_domain_ownership_and_audit_hooks(
     saml_subj_billing = _canonical_saml_subject_uuid(
         owner.organisation_id, "okta-ceil", "saml.bill@ceiling.fr"
     )
-    bill_u = User.objects.create(email="saml.bill@ceiling.fr", display_name="SAML Billing", enabled=True)
+    bill_u = User.objects.create(
+        email="saml.bill@ceiling.fr", display_name="SAML Billing", enabled=True
+    )
     Identity.objects.create(
         user=bill_u,
         organisation_id=owner.organisation_id,
@@ -1084,13 +1088,13 @@ def test_bug_0061_saml_role_ceiling_domain_ownership_and_audit_hooks(
         organisation_id=owner.organisation_id, action="membership.role_changed"
     ).count()
 
-    code_elevate, body_elevate = _run_acs(
-        "new.saml@ceiling.fr", "new.saml@ceiling.fr", ("admins",)
-    )
+    code_elevate, body_elevate = _run_acs("new.saml@ceiling.fr", "new.saml@ceiling.fr", ("admins",))
     assert code_elevate == 200
     assert body_elevate["role"] == "org_admin"
     assert (
-        Membership.objects.get(organisation_id=owner.organisation_id, user_id=jit_ident.user_id).role
+        Membership.objects.get(
+            organisation_id=owner.organisation_id, user_id=jit_ident.user_id
+        ).role
         == Membership.Role.ADMIN
     )
     assert (
@@ -1348,7 +1352,9 @@ def test_bug_0062_and_0063_scim_nonblocking_cutoff_tokens_attribute_sync_and_rev
     )
     assert r_deprov.status_code == 200
     assert Membership.objects.get(id=jane.membership_id).state == Membership.State.SUSPENDED
-    assert EngineMemberSetHead.objects.get(organisation_id=owner.organisation_id).revision > head_pre
+    assert (
+        EngineMemberSetHead.objects.get(organisation_id=owner.organisation_id).revision > head_pre
+    )
     assert OutboxRealmAccess.objects.filter(
         membership_id=jane.membership_id,
         operation=ACCESS_OFF,
@@ -1421,7 +1427,7 @@ def test_bug_0062_and_0063_scim_nonblocking_cutoff_tokens_attribute_sync_and_rev
     )
     assert _LOCALPART.fullmatch(bob_ident.subject) is not None
 
-    # `Mistral P2-2`: Even when `audit_auditevent.metadata` is scrubbed to `{}` by retention/erasure,
+    # Regression P2-2: Even when `audit_auditevent.metadata` is scrubbed to `{}` by retention/erasure,
     # durable `ee_scim_user.provisioned_by_scim = TRUE` still permits SCIM contact sync for Bob while
     # continuing to reject pre-existing non-SCIM identities (`jane`) and `org_owner` / `org_billing`!
     with transaction.atomic(), connection.cursor() as cur:
@@ -1528,7 +1534,9 @@ def test_bug_0062_and_0063_scim_nonblocking_cutoff_tokens_attribute_sync_and_rev
         organisation_id=owner.organisation_id, user_id=bob_ident.user_id
     )
     assert bob_memb.role == Membership.Role.ADMIN
-    assert EngineChannelSet.objects.filter(organisation_id=owner.organisation_id).count() > chan_before
+    assert (
+        EngineChannelSet.objects.filter(organisation_id=owner.organisation_id).count() > chan_before
+    )
 
     # `BUG-0062`: Untouched `roles` on `PATCH` preserves `org_admin`, while explicit `PATCH remove`
     # AND `PUT roles: []` revoke `org_admin -> org_member` + emit `AuditEvent` & `EngineChannelSet`,
@@ -1581,7 +1589,11 @@ def test_bug_0062_and_0063_scim_nonblocking_cutoff_tokens_attribute_sync_and_rev
                     {
                         "schemas": [SCIM_PATCH_OP_SCHEMA],
                         "Operations": [
-                            {"op": "replace", "path": "displayName", "value": "Bob Under KoderaApi"},
+                            {
+                                "op": "replace",
+                                "path": "displayName",
+                                "value": "Bob Under KoderaApi",
+                            },
                             {
                                 "op": "replace",
                                 "path": "emails",
@@ -1688,7 +1700,11 @@ def test_bug_0062_and_0063_scim_nonblocking_cutoff_tokens_attribute_sync_and_rev
                         {
                             "schemas": [SCIM_PATCH_OP_SCHEMA],
                             "Operations": [
-                                {"op": "replace", "path": "roles", "value": [{"value": "org_admin"}]}
+                                {
+                                    "op": "replace",
+                                    "path": "roles",
+                                    "value": [{"value": "org_admin"}],
+                                }
                             ],
                         }
                     ),
@@ -1942,8 +1958,14 @@ def test_bug_0054_0055_0056_audit_hmac_redaction_ingestion_erasure_and_paginatio
         )
     batch_queries = [0]
 
-    def _count_ledger_batch_queries(execute: Any, sql_txt: Any, params: Any, many: Any, ctx: Any) -> Any:
-        if isinstance(sql_txt, str) and "FROM public.ee_audit_ledger" in sql_txt and "ORDER BY seq ASC" in sql_txt:
+    def _count_ledger_batch_queries(
+        execute: Any, sql_txt: Any, params: Any, many: Any, ctx: Any
+    ) -> Any:
+        if (
+            isinstance(sql_txt, str)
+            and "FROM public.ee_audit_ledger" in sql_txt
+            and "ORDER BY seq ASC" in sql_txt
+        ):
             batch_queries[0] += 1
         return execute(sql_txt, params, many, ctx)
 
@@ -1960,7 +1982,9 @@ def test_bug_0054_0055_0056_audit_hmac_redaction_ingestion_erasure_and_paginatio
             )
     assert cap_exc.value.status == 413
     assert cap_exc.value.code == "export_limit_exceeded"
-    assert batch_queries[0] == 1, "Byte-capped export must abort on batch #1 without fetching batch #2!"
+    assert batch_queries[0] == 1, (
+        "Byte-capped export must abort on batch #1 without fetching batch #2!"
+    )
 
     # 4. `BUG-0055` end-to-end PostgreSQL test of `sync_from_django_audit` + automatically installed
     #    `0034_ee_audit_ledger_erasure` migration + historical `target_urn` PII scrubbing!

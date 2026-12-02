@@ -15,6 +15,7 @@ from .import_parsers import ImportedExternalUser, clean, identifier
 SOURCE_LABELS: dict[str, str] = {
     "slack": "Slack",
     "discord": "Discord",
+    "matrix": "Matrix",
     "notion": "Notion",
     "markdown": "Markdown",
 }

@@ -89,6 +89,7 @@ export function encodeInlineArchiveBase64(
 }
 
 export function validateCoexistenceBridgeDraft(input: {
+  readonly source?: CoexistenceBridgeSource
   readonly channelId: string
   readonly isConfidentialChannel: boolean
   readonly externalWorkspaceId: string
@@ -104,12 +105,17 @@ export function validateCoexistenceBridgeDraft(input: {
   if (input.isConfidentialChannel) {
     return { ok: false, code: 'CHANNEL_CONFIDENTIAL_FORBIDDEN' }
   }
-  if (
-    !EXTERNAL_ID_PATTERN.test(input.externalWorkspaceId.trim()) ||
-    !EXTERNAL_ID_PATTERN.test(input.externalChannelId.trim())
-  ) {
-    return { ok: false, code: 'EXTERNAL_IDS_INVALID' }
-  }
+  const server = input.externalWorkspaceId.trim().toLowerCase()
+  const room = input.externalChannelId.trim()
+  const validIds =
+    input.source === 'matrix'
+      ? /^[a-z0-9.-]{1,120}(?::[0-9]{1,5})?$/.test(server) &&
+        server.length <= 128 &&
+        /^![A-Za-z0-9_./=-]{1,64}:[a-z0-9.-]{1,60}(?::[0-9]{1,5})?$/.test(room) &&
+        room.length <= 128 &&
+        room.slice(room.indexOf(':') + 1) === server
+      : EXTERNAL_ID_PATTERN.test(input.externalWorkspaceId.trim()) && EXTERNAL_ID_PATTERN.test(room)
+  if (!validIds) return { ok: false, code: 'EXTERNAL_IDS_INVALID' }
   const urlCheck = validateExtensionWebhookUrl(input.outboundEndpoint)
   if (!urlCheck.ok) {
     return { ok: false, code: urlCheck.code }

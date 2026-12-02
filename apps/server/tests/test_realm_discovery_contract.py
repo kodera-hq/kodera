@@ -108,7 +108,8 @@ DISCOVERY_SCHEMAS = (
 # Rebound at 0.65.1: link expiry example timestamps refreshed; discovery is unchanged.
 # Rebound at 0.66.0: WorkspaceImportSource adds markdown; discovery is unchanged.
 # Rebound at 0.67.0: WorkspaceTemplateId adds hackathon, higher-education, and nonprofit-foundation; discovery is unchanged.
-UNCHANGED_SHA = "b8e038f7f9a274e9f22febb3a50a0d0dabc473e8218d12196a46ef50728c7742"
+# Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; discovery is unchanged.
+UNCHANGED_SHA = "4c9de11e37067388c45da4df23c17419f7eb36e14142c3ca61b9f55f8dd193e1"
 # Approved schema/key semantics; prose is removed before hashing.
 # Rebound at 0.26.0: discoverRealm declares 403 forbidden, a browser request refused from its
 # headers before any quota charge; the rest of the discovery wire is unchanged.

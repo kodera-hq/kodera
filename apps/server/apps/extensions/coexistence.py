@@ -7,13 +7,15 @@ import binascii
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
+import re
 import ssl
 import time
 from collections.abc import Mapping
 from contextlib import suppress
 from datetime import timedelta
-from typing import Any
+from typing import Any, NoReturn
 from uuid import UUID
 
 from django.conf import settings
@@ -177,6 +179,79 @@ def _verify_hmac_constant_time(
         raise ExtensionRefusedError("coexistence_signature_invalid", 401)
 
 
+MATRIX_SERVER_PATTERN = r"^[a-z0-9.-]{1,120}(?::[0-9]{1,5})?$"
+MATRIX_ROOM_PATTERN = r"^![A-Za-z0-9_./=-]{1,64}:[a-z0-9.-]{1,60}(?::[0-9]{1,5})?$"
+
+
+def _matrix_scope(workspace: Any, channel: Any) -> tuple[str, str]:
+    if not isinstance(workspace, str) or not isinstance(channel, str):
+        raise ExtensionRefusedError("coexistence_matrix_server_invalid", 422)
+    server = workspace.strip().lower()
+    host = server.split(":", 1)[0]
+    if len(server) > 128 or not re.fullmatch(MATRIX_SERVER_PATTERN, server):
+        raise ExtensionRefusedError("coexistence_matrix_server_invalid", 422)
+    labels = host.split(".")
+    if (
+        host == "localhost"
+        or host.endswith(".localhost")
+        or len(labels) < 2
+        or any(not label or label.startswith("-") or label.endswith("-") for label in labels)
+        or all(c in "0123456789." for c in host)
+    ):
+        raise ExtensionRefusedError("coexistence_matrix_server_invalid", 422)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        raise ExtensionRefusedError("coexistence_matrix_server_invalid", 422)
+    # Compare hostnames even when ports differ: neither the local homeserver nor any managed
+    # tenant homeserver under KODERA_MATRIX_DOMAIN_SUFFIX may create a self-relay loop.
+    own = str(getattr(settings, "KODERA_SYNAPSE_SERVER_NAME", "") or "").strip().lower()
+    suffix = (
+        str(getattr(settings, "KODERA_MATRIX_DOMAIN_SUFFIX", "") or "").strip().lower().lstrip(".")
+    )
+    own_host = own.split(":", 1)[0] if own else ""
+    suffix_host = suffix.split(":", 1)[0] if suffix else ""
+    if (
+        (not own_host and not suffix_host)
+        or (own_host and host == own_host)
+        or (suffix_host and (host == suffix_host or host.endswith("." + suffix_host)))
+    ):
+        raise ExtensionRefusedError("coexistence_self_homeserver_refused", 422)
+    room = channel.strip()
+    if len(room) > 128 or not re.fullmatch(MATRIX_ROOM_PATTERN, room):
+        raise ExtensionRefusedError("coexistence_matrix_room_invalid", 422)
+    if room.split(":", 1)[1] != server:
+        raise ExtensionRefusedError("coexistence_scope_mismatch", 422)
+    return server, room
+
+
+def _is_valid_matrix_user_id(value: Any) -> bool:
+    if (
+        not isinstance(value, str)
+        or len(value) < 4
+        or len(value) > 255
+        or not value.startswith("@")
+        or any(ch.isspace() for ch in value)
+    ):
+        return False
+    localpart, sep, domain = value[1:].partition(":")
+    return bool(sep and localpart and domain)
+
+
+def _matrix_identifier(value: Any) -> str:
+    # Hash the complete, bounded identifier rather than stripping punctuation and creating collisions.
+    if (
+        not isinstance(value, str)
+        or not value
+        or len(value) > 1024
+        or any(ord(c) < 33 for c in value)
+    ):
+        raise ExtensionRefusedError("coexistence_payload_invalid", 422)
+    return "matrix-" + hashlib.sha256(value.encode("utf-8")).hexdigest()
+
+
 def create_bridge(
     *,
     verified: Any,
@@ -188,10 +263,13 @@ def create_bridge(
     outbound_endpoint: str,
     signing_secret: str,
 ) -> CoexistenceBridge:
-    if source not in {"slack", "discord"}:
+    if source not in {"slack", "discord", "matrix"}:
         raise ExtensionRefusedError("coexistence_source_invalid", 422)
-    ext_ws = identifier(external_workspace_id)
-    ext_ch = identifier(external_channel_id)
+    if source == "matrix":
+        ext_ws, ext_ch = _matrix_scope(external_workspace_id, external_channel_id)
+    else:
+        ext_ws = identifier(external_workspace_id)
+        ext_ch = identifier(external_channel_id)
     try:
         canonical_endpoint = outbound.target(outbound_endpoint, https_only=True).url
     except outbound.BlockedTargetError:
@@ -379,6 +457,18 @@ def _has_echo_markers(payload: dict[str, Any]) -> bool:
         return True
     if payload.get("subtype") == "bot_message":
         return True
+    content = payload.get("content")
+    if isinstance(content, dict) and (
+        ("msgtype" in content and content["msgtype"] != "m.text")
+        or "io.kodera.bridge_id" in content
+    ):
+        return True
+    unsigned = payload.get("unsigned")
+    if isinstance(unsigned, dict) and "kodera_bridge_id" in unsigned:
+        return True
+    sender = payload.get("sender")
+    if isinstance(sender, str) and sender.lower().startswith(("@kodera-agent:", "@_kodera_")):
+        return True
     author = payload.get("author")
     if isinstance(author, dict) and bool(author.get("bot") or author.get("is_bot")):
         return True
@@ -436,29 +526,36 @@ def _verify_inbound_hmac_prelock(
 ) -> tuple[UUID, CoexistenceBridge]:
     """Authenticate HMAC-SHA256 before acquiring any advisory or row locks."""
     initial = CoexistenceBridge.objects.filter(id=bridge_id).first()
-    dummy_digest = hmac.new(
-        b"0" * 32, f"v1:{ts}:".encode("ascii") + raw_body, hashlib.sha256
-    ).hexdigest()
-    if initial is None:
-        hmac.compare_digest(dummy_digest, provided_sig)
+
+    def refuse_unauthenticated() -> NoReturn:
+        prefix = f"{ts}." if scheme == "v1" else f"v0:{ts}:"
+        dummy_sig = (
+            scheme + "=" + hmac.digest(b"0" * 32, prefix.encode("ascii") + raw_body, "sha256").hex()
+        )
+        hmac.compare_digest(dummy_sig.encode("ascii"), provided_sig.encode("ascii"))
         raise ExtensionRefusedError("coexistence_signature_invalid", 401)
+
+    if initial is None or not bytes(initial.sealed_signing_secret):
+        refuse_unauthenticated()
+    if scheme == "v0" and initial.source != "slack":
+        refuse_unauthenticated()
     org_id: UUID = workspaces.workspace_organisation(workspace_id=initial.workspace_id)
-    if WorkspaceCutoff.objects.filter(organisation_id=org_id).exists():
-        hmac.compare_digest(dummy_digest, provided_sig)
-        raise ExtensionRefusedError("extension_workspace_cut_off", 410)
-    if initial.revoked_at is not None or not bytes(initial.sealed_signing_secret):
-        hmac.compare_digest(dummy_digest, provided_sig)
-        raise ExtensionRefusedError("coexistence_bridge_revoked", 403)
-    key = coexistence_seal_key()
     try:
         secret = sealing.unseal(
-            key, coexistence_aad(org_id, initial.id), bytes(initial.sealed_signing_secret)
+            coexistence_seal_key(),
+            coexistence_aad(org_id, initial.id),
+            bytes(initial.sealed_signing_secret),
         ).decode("ascii")
-    except (UnicodeError, sealing.SealError):
-        raise ExtensionRefusedError("coexistence_seal_corrupted", 503) from None
+    except (UnicodeError, sealing.SealError, ExtensionRefusedError):
+        # An unreadable seal cannot authenticate callers or disclose lifecycle state.
+        refuse_unauthenticated()
     _verify_hmac_constant_time(
         scheme=scheme, provided_sig=provided_sig, secret=secret, ts=ts, raw_body=raw_body
     )
+    if WorkspaceCutoff.objects.filter(organisation_id=org_id).exists():
+        raise ExtensionRefusedError("extension_workspace_cut_off", 410)
+    if initial.revoked_at is not None:
+        raise ExtensionRefusedError("coexistence_bridge_revoked", 403)
     return org_id, initial
 
 
@@ -625,6 +722,20 @@ def receive_webhook(
         payload.get("external_workspace_id") or payload.get("team_id") or payload.get("guild_id")
     )
     ext_ch = inner.get("external_channel_id") or inner.get("channel") or inner.get("channel_id")
+    if initial_bridge.source == "matrix":
+        ext_ws = (
+            payload.get("external_workspace_id")
+            or payload.get("origin")
+            or inner.get("external_workspace_id")
+            or inner.get("origin")
+        )
+        ext_ch = (
+            inner.get("external_channel_id")
+            or inner.get("room_id")
+            or payload.get("external_channel_id")
+            or payload.get("room_id")
+        )
+        ext_ws, ext_ch = _matrix_scope(ext_ws, ext_ch)
     if (
         ext_ws != initial_bridge.external_workspace_id
         or ext_ch != initial_bridge.external_channel_id
@@ -634,19 +745,29 @@ def receive_webhook(
     raw_event_id = (
         payload.get("event_id") or inner.get("event_id") or inner.get("id") or inner.get("ts")
     )
-    external_event_id = identifier(raw_event_id)
+    is_matrix = initial_bridge.source == "matrix"
+    external_event_id = _matrix_identifier(raw_event_id) if is_matrix else identifier(raw_event_id)
     raw_author = inner.get("author")
     author_dict: dict[str, Any] = raw_author if isinstance(raw_author, dict) else {}
-    raw_author_id = inner.get("user") or author_dict.get("id") or "external"
-    author_id = identifier(raw_author_id)
+    raw_author_id = (
+        inner.get("sender")
+        if is_matrix
+        else inner.get("user") or author_dict.get("id") or "external"
+    )
+    if is_matrix and not _is_valid_matrix_user_id(raw_author_id):
+        raise ExtensionRefusedError("coexistence_payload_invalid", 422)
+    author_id = _matrix_identifier(raw_author_id) if is_matrix else identifier(raw_author_id)
     raw_author_name = (
-        inner.get("author_name")
+        inner.get("sender_display_name")
+        or inner.get("author_name")
         or author_dict.get("name")
         or author_dict.get("username")
         or author_id
     )
     author_name = clean(str(raw_author_name), 200) or author_id
-    cleaned_text = clean(inner.get("text") if "text" in inner else inner.get("content", ""))
+    content = inner.get("content", "")
+    body = content.get("body", "") if is_matrix and isinstance(content, dict) else content
+    cleaned_text = clean(inner.get("text") if "text" in inner else body)
 
     raw_attachments = inner.get("attachments")
     pending_remote_attachments: list[tuple[str, str, str | None]] = []
@@ -836,7 +957,7 @@ def receive_webhook(
         matrix_event_id = matrix_transport.send_message(
             room_id=resolved_room,
             txn_id=matrix_txn_id,
-            content={"msgtype": "m.text", "body": formatted_body},
+            content=_inbound_matrix_content(bridge_id, formatted_body),
         )
     except ExtensionRefusedError:
         _release_guard_retryable(guard.id, lease_id)
@@ -897,13 +1018,29 @@ def receive_webhook(
     }
 
 
+def _inbound_matrix_content(bridge_id: UUID, body: str) -> dict[str, Any]:
+    return {
+        "msgtype": "m.text",
+        "body": re.sub(r"@room", "@\u200broom", body, flags=re.IGNORECASE),
+        "m.mentions": {},
+        "io.kodera.bridge_id": str(bridge_id),
+    }
+
+
 def _is_agent_or_echo_sender(sender: str, msgtype: str, metadata: Mapping[str, Any] | None) -> bool:
     localpart = sender.split(":", 1)[0]
     return (
         localpart == "@kodera-agent"
+        or localpart.startswith("@_kodera_")
         or sender == "@kodera-agent"
         or msgtype == "m.notice"
-        or (metadata is not None and metadata.get("kodera_bridge_id") is not None)
+        or (
+            metadata is not None
+            and (
+                metadata.get("kodera_bridge_id") is not None
+                or metadata.get("io.kodera.bridge_id") is not None
+            )
+        )
     )
 
 
@@ -923,6 +1060,13 @@ def enqueue_outbound_coexistence(
     if not isinstance(sender, str) or not sender:
         raise ExtensionRefusedError("coexistence_sender_invalid", 422)
     if _is_agent_or_echo_sender(sender, msgtype, metadata):
+        return []
+    if CoexistenceReplayGuard.objects.filter(
+        bridge__workspace_id=workspace_id,
+        bridge__channel_id=channel_id,
+        direction="inbound",
+        matrix_event_id=matrix_event_id,
+    ).exists():
         return []
     channel = workspaces.channel_snapshot(channel_id=channel_id, workspace_id=workspace_id)
     if channel is None or channel.kind != "text" or channel.lifecycle != "active":
@@ -1281,7 +1425,7 @@ def drain_coexistence_inbound(
             sent_event_id = matrix_transport.send_message(
                 room_id=resolved_room,
                 txn_id=txn_id,
-                content={"msgtype": "m.text", "body": body_text},
+                content=_inbound_matrix_content(row.bridge_id, body_text),
             )
         except Exception:  # noqa: BLE001
             _release_guard_retryable(guard.id, lease_id)

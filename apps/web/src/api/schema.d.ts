@@ -4555,7 +4555,7 @@ export interface paths {
         put?: never;
         /**
          * Create a bounded live coexistence bridge on a non-confidential text channel
-         * @description Creates a sealed Slack or Discord coexistence bridge pairing one active non-confidential text channel with one external workspace/channel pair and a validated HTTPS outbound endpoint.
+         * @description Creates a sealed Slack, Discord or controlled external Matrix coexistence bridge pairing one active non-confidential text channel with one external workspace/channel pair and a validated HTTPS outbound endpoint. Matrix rooms require canonical !room:server IDs; mutable aliases and the local homeserver are refused.
          */
         post: operations["createCoexistenceBridge"];
         delete?: never;
@@ -4595,7 +4595,7 @@ export interface paths {
         put?: never;
         /**
          * Receive a signed external coexistence event for anti-echo Matrix delivery
-         * @description Public inbound endpoint exempt from OIDC bearer tokens and verified in constant time via HMAC-SHA256 within a 300-second replay window before JSON parsing. Enforces anti-echo loop guards, delivery-time owner/admin authority, and non-confidential target channel state.
+         * @description Public inbound endpoint exempt from OIDC bearer tokens and verified in constant time via HMAC-SHA256 within a 300-second replay window before JSON parsing or lifecycle disclosure. Matrix and Discord require v1; legacy v0 signatures are accepted only for Slack. Relays suppress room-wide mentions and mark bridged events. Enforces anti-echo loop guards, delivery-time owner/admin authority, and non-confidential target channel state.
          */
         post: operations["receiveCoexistenceEvent"];
         delete?: never;
@@ -14262,7 +14262,7 @@ export interface components {
             [key: string]: unknown;
         };
         /** @enum {string} */
-        CoexistenceBridgeSource: "slack" | "discord";
+        CoexistenceBridgeSource: "slack" | "discord" | "matrix";
         /**
          * @example {
          *       "id": "01950000-0000-7000-8000-0000000000c1",
@@ -14289,7 +14289,9 @@ export interface components {
             /** Format: uuid */
             creatorMembershipId: string;
             source: components["schemas"]["CoexistenceBridgeSource"];
+            /** @description Slack team or Discord guild ID, or canonical external Matrix server name (optional port); local homeservers are refused. */
             externalWorkspaceId: string;
+            /** @description Slack or Discord channel ID, or canonical Matrix room ID (!room) with a server suffix matching externalWorkspaceId. */
             externalChannelId: string;
             /** Format: uri */
             outboundEndpoint: string;
@@ -14328,13 +14330,15 @@ export interface components {
             /** Format: uuid */
             channelId: string;
             source: components["schemas"]["CoexistenceBridgeSource"];
+            /** @description Slack team or Discord guild ID, or canonical external Matrix server name (optional port); local homeservers are refused. */
             externalWorkspaceId: string;
+            /** @description Slack or Discord channel ID, or canonical Matrix room ID (!room) with a server suffix matching externalWorkspaceId. */
             externalChannelId: string;
             /** Format: uri */
             outboundEndpoint: string;
             signingSecret: string;
         };
-        /** @description Signed Slack Events API or Discord coexistence event payload verified via HMAC before parsing. */
+        /** @description Signed Slack Events API, Discord or external Matrix room bridge event payload verified via HMAC before parsing. Matrix events accept origin, room_id, event_id, sender and m.text content. */
         CoexistenceInboundEvent: {
             [key: string]: unknown;
         };

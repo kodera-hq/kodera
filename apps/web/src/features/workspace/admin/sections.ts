@@ -20,6 +20,7 @@ export const ADMIN_SECTIONS = [
   'invites',
   'extensions',
   'posture',
+  'enterprise',
   'moderation',
   'governance',
   'audit',
@@ -54,7 +55,7 @@ export const ADMIN_GROUPS: readonly {
 }[] = [
   { key: 'workspace', items: ['overview', 'community', 'channels', 'extensions'] },
   { key: 'people', items: ['members', 'roles', 'invites'] },
-  { key: 'safety', items: ['posture', 'moderation', 'governance', 'audit'] },
+  { key: 'safety', items: ['posture', 'enterprise', 'moderation', 'governance', 'audit'] },
   { key: 'platform', items: ['quotas', 'hosting'] },
 ]
 

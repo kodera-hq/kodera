@@ -233,6 +233,7 @@ it('gives owners a categorized administration rail and a switch back to personal
     'Rôles & Tags',
     'Invitations',
     'Posture de cybersécurité',
+    'Gouvernance entreprise',
     'Sécurité & modération',
     'Partenaires et invités',
     'Logs d’audit',

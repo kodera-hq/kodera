@@ -37,7 +37,7 @@ function isNativeDocumentSource(source: ImportSource): boolean {
 }
 
 function parseBridgeSource(value: unknown): BridgeSource {
-  return value === 'discord' ? 'discord' : 'slack'
+  return value === 'matrix' ? 'matrix' : value === 'discord' ? 'discord' : 'slack'
 }
 
 export function workspaceMigratorDemoHandlers(

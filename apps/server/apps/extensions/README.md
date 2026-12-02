@@ -157,3 +157,28 @@ Production remains held on central audit registry/contract cutover, app-secret p
 console/dead-letter contracts, digest preference UI and human copy approval, approved mail
 transport, complete external export/erasure providers and operational scheduling. The local
 backend and commands do not imply those integrations are deployed or certified.
+
+## Controlled external Matrix coexistence
+
+Matrix bridges bind one non-confidential text channel to an external server and a canonical
+`!room:server` room ID on that server. Mutable room aliases are refused. Server names are canonical lowercase DNS names, optionally with a
+port; IP literals, localhost and the local `KODERA_SYNAPSE_SERVER_NAME` host are refused.
+An unset local server name refuses Matrix bridge creation.
+Slack and Discord identifiers keep their existing bounded alphanumeric punctuation rules.
+
+Inbound Matrix events use the existing timestamped HMAC webhook envelope. Adapters may send
+`origin`, `room_id`, `$`-prefixed `event_id`, `sender`, `sender_display_name` and
+`content: {"msgtype": "m.text", "body": "..."}`. Full event and sender IDs are hashed into
+bounded, collision-resistant replay and attribution identifiers. Notice/non-text events,
+bridge content/unsigned markers and reserved bridge senders are rejected before delivery.
+Relayed messages carry an explicit bridge marker and an empty `m.mentions` object, with
+room-wide mentions neutralized. Inbound Matrix event IDs cannot be queued outbound, even
+without sender metadata. HMAC authentication precedes lifecycle checks; unverifiable secrets
+return 401, and the legacy `v0` scheme is restricted to Slack.
+The origin header and 60-second content echo fence remain active. This controlled relay does
+not enable unrestricted homeserver federation or import external roles.
+
+Migration 0017 admits Matrix identifiers. Downgrade first deletes Matrix replay guards and
+bridges, then restores the Slack/Discord-only constraints, with bounded database lock and
+statement timeouts in both directions. User triggers are disabled only for the transactional
+Matrix bridge/replay deletion and re-enabled before restoring constraints. Downgrade permanently removes Matrix bridge state.

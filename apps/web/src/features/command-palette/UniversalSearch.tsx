@@ -91,6 +91,7 @@ function SearchContents({
     'roles',
     'channels',
     'invites',
+    'enterprise',
     'moderation',
     'audit',
     'extensions',
