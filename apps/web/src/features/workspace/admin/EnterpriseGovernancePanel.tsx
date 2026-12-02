@@ -526,7 +526,7 @@ function SiemPanel({ org, role, copy }: { org: string; role: string; copy: Copy 
         </Button>
         {download && (
           <a
-            className="rounded-md px-3 py-2 text-sm text-c-ink underline focus-visible:ring"
+            className="inline-flex min-h-[44px] items-center rounded-md px-3 py-2 text-sm font-medium text-c-accent-ink hover:underline focus-visible:ring"
             href={download.url}
             download={download.filename}
           >
