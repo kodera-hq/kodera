@@ -778,6 +778,7 @@ def test_bug_0061_saml_role_ceiling_domain_ownership_and_audit_hooks(
     from apps.identity.models import Identity, User
     from apps.orgs.models import Membership
     from apps.workspaces.models import ResourcePolicy, Workspace
+
     from tenant_agent.synapse import _LOCALPART
 
     priv_key, _pub_pem, cert_pem = rsa_idp_keypair
@@ -1119,6 +1120,7 @@ def test_bug_0062_and_0063_scim_nonblocking_cutoff_tokens_attribute_sync_and_rev
     from apps.outbox.models import OutboxRealmAccess
     from apps.outbox.realm_enqueue import ACCESS_OFF
     from apps.workspaces.models import ResourcePolicy, Workspace
+
     from tenant_agent.synapse import _LOCALPART
 
     monkeypatch.setenv("KODERA_EDITION", "enterprise")

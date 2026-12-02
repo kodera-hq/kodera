@@ -217,6 +217,19 @@ def _matrix_scope(workspace: Any, channel: Any) -> tuple[str, str]:
     return server, room
 
 
+def _is_valid_matrix_user_id(value: Any) -> bool:
+    if (
+        not isinstance(value, str)
+        or len(value) < 4
+        or len(value) > 255
+        or not value.startswith("@")
+        or any(ch.isspace() for ch in value)
+    ):
+        return False
+    localpart, sep, domain = value[1:].partition(":")
+    return bool(sep and localpart and domain)
+
+
 def _matrix_identifier(value: Any) -> str:
     # Hash the complete, bounded identifier rather than stripping punctuation and creating collisions.
     if (
@@ -731,9 +744,7 @@ def receive_webhook(
         if is_matrix
         else inner.get("user") or author_dict.get("id") or "external"
     )
-    if is_matrix and (
-        not isinstance(raw_author_id, str) or not re.fullmatch(r"@[^\s:]+:[^\s]+", raw_author_id)
-    ):
+    if is_matrix and not _is_valid_matrix_user_id(raw_author_id):
         raise ExtensionRefusedError("coexistence_payload_invalid", 422)
     author_id = _matrix_identifier(raw_author_id) if is_matrix else identifier(raw_author_id)
     raw_author_name = (
