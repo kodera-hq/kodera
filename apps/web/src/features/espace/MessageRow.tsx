@@ -56,6 +56,33 @@ const LazyMessageTranslationBlock = lazy(() =>
   }))
 )
 
+/**
+ * Whether the message comes from a Kodera agent, judged by the authoritative Matrix sender ID
+ * alone: `@kodera-agent:<server>` or `@agent-<slug>:<server>`. A display name is chosen by its
+ * owner, so a member named « [AGENT] » never earns the badge.
+ *
+ * With `trustedServer`, the sender must also live on that exact homeserver — the tenant's own,
+ * where Kodera provisions its agents — so a federated `@kodera-agent:elsewhere.example` is refused.
+ */
+const VERIFIED_AGENT_SENDER = /^@(?:kodera-agent|agent-[a-z0-9][a-z0-9-]{0,61}):([^:\s]+)$/
+
+export function isVerifiedAgentSender(
+  userId: string,
+  trustedServer: string | null | undefined
+): boolean {
+  if (!trustedServer || userId.length > 255) return false
+  const match = VERIFIED_AGENT_SENDER.exec(userId)
+  if (match === null) return false
+  return match[1] === trustedServer
+}
+
+/** The homeserver of a Matrix user ID (`@me:kodera.io` → `kodera.io`), or null when it has none. */
+function homeserverOf(userId: string): string | null {
+  const colon = userId.indexOf(':')
+  if (!userId.startsWith('@') || colon < 2 || colon === userId.length - 1) return null
+  return userId.slice(colon + 1)
+}
+
 function uniqueThreadParticipants(replies: readonly MessageView[]): ThreadParticipant[] {
   const seen = new Set<string>()
   const result: ThreadParticipant[] = []
@@ -253,6 +280,9 @@ function MessageRowView({
           })
   const isoTime = new Date(msg.ts).toISOString()
   const isOwn = msg.sender === viewerId
+  // Bound to the viewer's own homeserver: without one to compare against, no badge is drawn.
+  const viewerServer = homeserverOf(viewerId)
+  const agentSender = viewerServer !== null && isVerifiedAgentSender(msg.sender, viewerServer)
   const allowWrite = !isReadOnlyChannel && canWrite
   const allowReact = !isReadOnlyChannel && canReact
   const canTranslate =
@@ -283,6 +313,7 @@ function MessageRowView({
           : undefined
       }
       author={authorName}
+      {...(agentSender ? { authorBadge: 'AGENT' } : {})}
       avatarIdentity={msg.sender}
       {...(avatarSrc === undefined ? {} : { avatarSrc })}
       avatarOnlineLabel={presence === 'offline' ? undefined : copy[presence]}
@@ -482,7 +513,13 @@ function MessageRowView({
           <LazyMessageAttachments refs={msg.attachments} plaintextPermitted={plaintextPermitted} />
         </Suspense>
       )}
-      {msg.redacted ? null : <UnfurlCard body={msg.body} skipUrl={isKoderaOriginHref} />}
+      {msg.redacted || !plaintextPermitted ? null : (
+        <UnfurlCard
+          body={msg.body}
+          plaintextPermitted={plaintextPermitted}
+          skipUrl={isKoderaOriginHref}
+        />
+      )}
       {reminderDialogOpen && canRemind && organisationId !== null ? (
         <Suspense fallback={null}>
           <LazyReminderCreateDialog

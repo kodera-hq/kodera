@@ -40,6 +40,13 @@ export function EspaceSidebarResizer({
     } else if (event.key === 'ArrowRight') {
       event.preventDefault()
       onChangeWidth((w) => (direction === 'left' ? Math.min(max, w + 16) : Math.max(min, w - 16)))
+    } else if (event.key === 'Home') {
+      // WAI-ARIA window splitter: Home and End move to the value's bounds.
+      event.preventDefault()
+      onChangeWidth(() => min)
+    } else if (event.key === 'End') {
+      event.preventDefault()
+      onChangeWidth(() => max)
     }
   }
   return (

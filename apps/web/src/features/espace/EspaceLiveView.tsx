@@ -75,7 +75,11 @@ import {
 import { createCommittedValue } from './committedValue'
 import { confidentialMessages } from './confidentialMessages'
 import { createLocalDrafts, useDraftChannel, useDraftSlice } from './draftChannel'
-import { EspaceCanvasPanes } from './EspaceCanvasPanes'
+import {
+  EspaceCanvasPanes,
+  EspaceSplitDocsPane,
+  type EspaceCanvasPanesProps,
+} from './EspaceCanvasPanes'
 import { EspaceChannelHeader } from './EspaceChannelHeader'
 import {
   useEspaceDraftMemory,
@@ -112,6 +116,7 @@ import { MessageTimeline, type MessageTimelineHandle } from './MessageTimeline'
 import type { ChannelStarterKind } from './ChannelStarters'
 import { dailyCraftCopy, pollStarter } from './dailyCraftMessages'
 import { mutedChannelsStorageKey, useMutedChannels } from './mutedChannels'
+import { splitDocsCopy } from './splitDocsMessages'
 import { channelAfter, channelMove } from './shortcuts'
 import { useEspaceJoinSync } from './useEspaceJoinSync'
 import { useEspacePassportAndProfile } from './useEspacePassportAndProfile'
@@ -127,6 +132,12 @@ export type { AudioCallLike, EspaceStoreLike, TimelineInsert } from './liveViewM
 export { mutedChannelsStorageKey, favoriteChannelsStorageKey }
 
 const NO_DOCUMENTS: readonly ChannelDoc[] = []
+/** The desktop split view's documents pane: its starting width and the bounds it is held to. */
+const SPLIT_DOCS_DEFAULT_WIDTH = 440
+const SPLIT_DOCS_MIN_WIDTH = 320
+const SPLIT_DOCS_MAX_WIDTH = 680
+const SPLIT_CHAT_MIN_WIDTH = 320
+const SPLIT_DOCS_MIN_CANVAS = SPLIT_DOCS_MIN_WIDTH + SPLIT_CHAT_MIN_WIDTH
 const NO_INSERTS: readonly TimelineInsert[] = []
 const NO_ARRIVALS: readonly ArrivalView[] = []
 
@@ -1321,6 +1332,65 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
     onActiveChannelBoundaryChange,
   ])
 
+  // The desktop split view: the chat beside the channel's documents, in the Pro layout only, for an
+  // ordinary text channel with enough canvas width to keep both panes readable. Anything else closes
+  // it — a cramped canvas, a narrow screen, the Messages layout, another canvas, a direct
+  // conversation, or a room whose boundary refuses plaintext.
+  const [splitDocsOpen, setSplitDocsOpen] = useState(false)
+  const [splitDocsWidth, setSplitDocsWidth] = useState(SPLIT_DOCS_DEFAULT_WIDTH)
+  const [canvasContentWidth, setCanvasContentWidth] = useState<number | null>(null)
+  useEffect(() => {
+    const el = channelColumn.current
+    if (el === null || typeof ResizeObserver === 'undefined') return
+    const observer = new ResizeObserver((entries) => {
+      const width = entries[0]?.contentRect.width ?? 0
+      setCanvasContentWidth(width > 0 ? Math.floor(width) : null)
+    })
+    observer.observe(el)
+    return () => observer.disconnect()
+  }, [])
+  const splitDocsMaxWidth =
+    canvasContentWidth === null
+      ? SPLIT_DOCS_MAX_WIDTH
+      : Math.max(
+          SPLIT_DOCS_MIN_WIDTH,
+          Math.min(SPLIT_DOCS_MAX_WIDTH, canvasContentWidth - SPLIT_CHAT_MIN_WIDTH)
+        )
+  const effectiveSplitDocsWidth = Math.min(splitDocsWidth, splitDocsMaxWidth)
+  const splitDocsAvailable =
+    !narrow &&
+    (canvasContentWidth === null || canvasContentWidth >= SPLIT_DOCS_MIN_CANVAS) &&
+    uiMode !== 'messages' &&
+    effectiveCanvasMode === 'chat' &&
+    activeChannel != null &&
+    activeChannel.kind === 'text' &&
+    directRoomId === null &&
+    !activeDocsIsConfidential &&
+    (activeDocsBoundary === undefined || permitsPlaintext(activeDocsBoundary))
+  if (splitDocsOpen && !splitDocsAvailable) setSplitDocsOpen(false)
+  const splitDocsActive = splitDocsOpen && splitDocsAvailable
+  const toggleSplitDocs = useStableHandler(() => {
+    if (!splitDocsOpen) setDocsEverOpened(true)
+    setSplitDocsOpen((open) => !open)
+  })
+  const changeSplitDocsWidth = useStableHandler((next: (current: number) => number) =>
+    setSplitDocsWidth((current) =>
+      Math.max(
+        SPLIT_DOCS_MIN_WIDTH,
+        Math.min(splitDocsMaxWidth, next(Math.min(current, splitDocsMaxWidth)))
+      )
+    )
+  )
+  function startSplitDocsResize(event: MouseEvent<HTMLDivElement>) {
+    const initial = effectiveSplitDocsWidth
+    // The documents pane is on the right: dragging the separator left widens it.
+    startSidebarResize(event, (delta) =>
+      setSplitDocsWidth(
+        Math.max(SPLIT_DOCS_MIN_WIDTH, Math.min(splitDocsMaxWidth, initial - delta))
+      )
+    )
+  }
+
   const callRoomId = useStoreSlice(
     activeCall?.subscribe ?? subscribeToNoCall,
     activeCall?.getSnapshot ?? noCallSnapshot,
@@ -1773,6 +1843,38 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
     }
   })
 
+  const canvasPaneProps: EspaceCanvasPanesProps = {
+    org,
+    signedOut,
+    onReconnect,
+    roomBoundary: activeDocsBoundary,
+    isConfidential: activeDocsIsConfidential,
+    requestedDocument: requestedDriveDocument,
+    navigationRequestKey: (canvasRequestKey ?? 0) + localNavigationRequestKey,
+    onDocumentRequestHandled: handleDriveDocumentRequest,
+    onUpdateChannelDocument,
+    docsEverOpened,
+    activeChannel,
+    directRoomId,
+    docsCanvasSlot,
+    effectiveCanvasMode,
+    searchEntries,
+    activeStore,
+    snapshot,
+    documents,
+    openStudioDocument,
+    onOpenDocument,
+    onSelectTextChannel: (nextId) => selectTextChannel(nextId),
+    onSelectDirect: selectDirect,
+    workspace,
+    activeCall,
+    callChannel,
+    deviceSettings,
+    onJoinAudioRoom: joinAudioRoom,
+    onOpenCallStage: openCallStage,
+  }
+  const splitCopy = splitDocsCopy(i18n.resolvedLanguage)
+
   const sidebarGridClass = narrow
     ? undefined
     : callPlacement === 'sidebar' && inLiveCall
@@ -2060,6 +2162,8 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
               audioRooms={audioRooms}
               simpleMode={uiMode === 'messages'}
               onStartQuickCall={startHeaderQuickCall}
+              splitDocsOpen={splitDocsActive}
+              onToggleSplitDocs={splitDocsAvailable ? toggleSplitDocs : undefined}
               onShowMessage={showMessage}
               onToggleMembers={() => setMembersOpen((open) => !open)}
               onOpenCalls={openCallsSurface}
@@ -2083,115 +2187,123 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
                 />
               </Suspense>
             ) : null}
-            <EspaceCanvasPanes
-              org={org}
-              signedOut={signedOut}
-              onReconnect={onReconnect}
-              roomBoundary={activeDocsBoundary}
-              isConfidential={activeDocsIsConfidential}
-              requestedDocument={requestedDriveDocument}
-              navigationRequestKey={(canvasRequestKey ?? 0) + localNavigationRequestKey}
-              onDocumentRequestHandled={handleDriveDocumentRequest}
-              onUpdateChannelDocument={onUpdateChannelDocument}
-              docsEverOpened={docsEverOpened}
-              activeChannel={activeChannel}
-              directRoomId={directRoomId}
-              docsCanvasSlot={docsCanvasSlot}
-              effectiveCanvasMode={effectiveCanvasMode}
-              searchEntries={searchEntries}
-              activeStore={activeStore}
-              snapshot={snapshot}
-              documents={documents}
-              openStudioDocument={openStudioDocument}
-              onOpenDocument={onOpenDocument}
-              onSelectTextChannel={(nextId) => selectTextChannel(nextId)}
-              onSelectDirect={selectDirect}
-              workspace={workspace}
-              activeCall={activeCall}
-              callChannel={callChannel}
-              deviceSettings={deviceSettings}
-              onJoinAudioRoom={joinAudioRoom}
-              onOpenCallStage={openCallStage}
-            />
+            <EspaceCanvasPanes {...canvasPaneProps} splitDocsActive={splitDocsActive} />
 
             {activeChannel == null || effectiveCanvasMode !== 'chat' ? null : (
-              <>
-                {isProximityChannel(activeChannel, proximityChannelIds) &&
-                renderProximityPanel !== undefined ? (
-                  <div data-testid="espace-proximity-room-surface" className="flex flex-col gap-3">
-                    <div data-testid="proximity-room-panel">
-                      {renderProximityPanel(activeChannel)}
+              // Without the split view both wrappers are `contents`: the layout is the column's own,
+              // and opening the split view keeps the timeline and composer mounted.
+              <div
+                data-testid="espace-split-docs"
+                data-split-docs={splitDocsActive ? 'open' : undefined}
+                className={splitDocsActive ? 'flex min-h-0 flex-1 gap-4' : 'contents'}
+              >
+                <div
+                  data-testid="espace-split-chat"
+                  className={
+                    splitDocsActive ? 'flex min-h-0 min-w-0 flex-1 flex-col gap-4' : 'contents'
+                  }
+                >
+                  {isProximityChannel(activeChannel, proximityChannelIds) &&
+                  renderProximityPanel !== undefined ? (
+                    <div
+                      data-testid="espace-proximity-room-surface"
+                      className="flex flex-col gap-3"
+                    >
+                      <div data-testid="proximity-room-panel">
+                        {renderProximityPanel(activeChannel)}
+                      </div>
                     </div>
-                  </div>
-                ) : null}
-                <MessageTimeline
-                  store={activeStore}
-                  roomId={activeRoomId}
-                  channelId={activeChannel.id}
-                  channelName={activeChannelName}
-                  direct={
-                    directRoomId === null
-                      ? undefined
-                      : {
-                          userId: activeDirect?.userIds[0] ?? directRoomId,
-                          avatarMxc: activeDirect?.avatarMxc,
-                        }
-                  }
-                  resolveMember={resolveMember}
-                  viewerId={viewerId}
-                  archived={isArchivedChannel}
-                  canWrite={canWrite}
-                  canReact={canReact}
-                  simulation={simulation}
-                  expandedEventId={openThreadRootId}
-                  unreadFrom={unreadFrom}
-                  menuContext={`${draftContext.generation}:${viewerId}:${activeRoomId}`}
-                  documents={documents}
-                  onOpenDocument={openStudioDocument}
-                  inserts={shownInserts}
-                  onMention={!canWrite || navigationUnsettled ? undefined : mentionMember}
-                  actions={rowActions}
-                  handleRef={timelineHandle}
-                  logRef={logRef}
-                  onScroll={onLogScroll}
-                  onLoadOlder={showOlder}
-                  onStartConversation={
-                    canWrite && !navigationUnsettled ? startConversation : undefined
-                  }
-                  attachmentStaged={attachmentStaged}
-                />
-
-                {!canWrite ? (
-                  paneNotice === undefined ? null : (
-                    <p className="border-t border-c-border-soft pt-3 text-sm text-c-ink-3">
-                      {paneNotice}
-                    </p>
-                  )
-                ) : (
-                  <MessageComposer
+                  ) : null}
+                  <MessageTimeline
                     store={activeStore}
                     roomId={activeRoomId}
-                    viewerId={viewerId}
-                    draft={draft}
+                    channelId={activeChannel.id}
                     channelName={activeChannelName}
-                    direct={directRoomId !== null}
+                    direct={
+                      directRoomId === null
+                        ? undefined
+                        : {
+                            userId: activeDirect?.userIds[0] ?? directRoomId,
+                            avatarMxc: activeDirect?.avatarMxc,
+                          }
+                    }
+                    resolveMember={resolveMember}
+                    viewerId={viewerId}
+                    archived={isArchivedChannel}
+                    canWrite={canWrite}
+                    canReact={canReact}
                     simulation={simulation}
-                    narrow={narrow}
-                    navigationUnsettled={navigationUnsettled}
-                    inputId={composerInputId}
-                    guidanceId={demoGuidanceId}
-                    members={mentionCandidates}
+                    expandedEventId={openThreadRootId}
+                    unreadFrom={unreadFrom}
+                    menuContext={`${draftContext.generation}:${viewerId}:${activeRoomId}`}
+                    documents={documents}
+                    onOpenDocument={openStudioDocument}
+                    inserts={shownInserts}
+                    onMention={!canWrite || navigationUnsettled ? undefined : mentionMember}
+                    actions={rowActions}
+                    handleRef={timelineHandle}
+                    logRef={logRef}
+                    onScroll={onLogScroll}
+                    onLoadOlder={showOlder}
+                    onStartConversation={
+                      canWrite && !navigationUnsettled ? startConversation : undefined
+                    }
                     attachmentStaged={attachmentStaged}
-                    onStagingChange={changeStaging}
-                    onInvite={canInvite ? openInvitation : undefined}
-                    onMentionStart={loadMembers}
-                    onEdit={editMessage}
-                    onAnnounce={setAnnouncement}
-                    mentionRef={startMention}
-                    insertRef={insertInComposer}
                   />
-                )}
-              </>
+
+                  {!canWrite ? (
+                    paneNotice === undefined ? null : (
+                      <p className="border-t border-c-border-soft pt-3 text-sm text-c-ink-3">
+                        {paneNotice}
+                      </p>
+                    )
+                  ) : (
+                    <MessageComposer
+                      store={activeStore}
+                      roomId={activeRoomId}
+                      viewerId={viewerId}
+                      draft={draft}
+                      channelName={activeChannelName}
+                      direct={directRoomId !== null}
+                      simulation={simulation}
+                      narrow={narrow}
+                      navigationUnsettled={navigationUnsettled}
+                      inputId={composerInputId}
+                      guidanceId={demoGuidanceId}
+                      members={mentionCandidates}
+                      attachmentStaged={attachmentStaged}
+                      onStagingChange={changeStaging}
+                      onInvite={canInvite ? openInvitation : undefined}
+                      onMentionStart={loadMembers}
+                      onEdit={editMessage}
+                      onAnnounce={setAnnouncement}
+                      mentionRef={startMention}
+                      insertRef={insertInComposer}
+                    />
+                  )}
+                </div>
+                {splitDocsActive ? (
+                  <>
+                    <EspaceSidebarResizer
+                      testId="espace-split-docs-resizer"
+                      ariaLabel={splitCopy.resize}
+                      value={effectiveSplitDocsWidth}
+                      min={SPLIT_DOCS_MIN_WIDTH}
+                      max={splitDocsMaxWidth}
+                      defaultWidth={Math.min(SPLIT_DOCS_DEFAULT_WIDTH, splitDocsMaxWidth)}
+                      direction="right"
+                      onMouseDown={startSplitDocsResize}
+                      onChangeWidth={changeSplitDocsWidth}
+                      className="w-1 shrink-0 cursor-col-resize bg-c-border-soft transition-colors hover:bg-c-action focus-visible:bg-c-action focus-visible:outline-hidden"
+                    />
+                    <EspaceSplitDocsPane
+                      {...canvasPaneProps}
+                      width={effectiveSplitDocsWidth}
+                      label={splitCopy.pane}
+                    />
+                  </>
+                ) : null}
+              </div>
             )}
           </section>
 
