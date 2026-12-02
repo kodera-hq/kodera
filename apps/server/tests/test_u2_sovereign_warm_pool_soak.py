@@ -24,7 +24,9 @@ import itertools
 import json
 import threading
 import time
+from collections.abc import Mapping
 from io import StringIO
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -67,7 +69,7 @@ _stripe_seq = itertools.count(1)
 
 class _StubStripeTransport:
     def __call__(
-        self, method: str, url: str, headers: dict[str, str], body: bytes
+        self, method: str, url: str, headers: Mapping[str, str], body: bytes
     ) -> tuple[int, bytes]:
         idx = next(_stripe_seq)
         return (
@@ -142,7 +144,7 @@ def _create_staff_identity(
     return ident
 
 
-def _setup_enterprise_sovereign_env(settings, monkeypatch, http_signer) -> tuple[object, object]:
+def _setup_enterprise_sovereign_env(settings, monkeypatch, http_signer) -> tuple[Any, Any]:
     _ensure_ee_importable()
     storage_mod = importlib.import_module("ee.billing.storage")
     wp_mod = importlib.import_module("ee.billing.warm_pool")
