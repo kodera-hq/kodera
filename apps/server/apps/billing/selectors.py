@@ -430,6 +430,11 @@ def tenant_has_order(*, tenant_id: UUID) -> bool:
     return Order.objects.filter(tenant_id=tenant_id).exists()
 
 
+def has_active_subscription(*, organisation_id: UUID) -> bool:
+    """Whether `organisation_id` holds at least one active subscription."""
+    return Subscription.objects.filter(organisation_id=organisation_id, state="active").exists()
+
+
 # --- the shell's status summary -----------------------------------------------------------------
 
 # The subscription states that put an organisation on the ladder, most severe first. Any other

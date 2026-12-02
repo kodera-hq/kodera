@@ -110,7 +110,7 @@ DISCOVERY_SCHEMAS = (
 # Rebound at 0.67.0: WorkspaceTemplateId adds hackathon, higher-education, and nonprofit-foundation; discovery is unchanged.
 # Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; discovery is unchanged.# Rebound at 0.69.0 for scoped agent principals and declarative automation; discovery is unchanged.
 # Rebound at 0.69.0 for scoped agent principals and declarative automation; discovery is unchanged.
-UNCHANGED_SHA = "a93731212e5fbaa92b9e0712bffbcd2d60b35fde2841f45e77167c377a2c49ad"
+UNCHANGED_SHA = "60585861ed2f9438ec8757ef74d1a98cef92e750799d7358dfe0a4ddaad064e9"
 # Approved schema/key semantics; prose is removed before hashing.
 # Rebound at 0.26.0: discoverRealm declares 403 forbidden, a browser request refused from its
 # headers before any quota charge; the rest of the discovery wire is unchanged.

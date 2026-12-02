@@ -637,9 +637,7 @@ def test_grant_does_not_wait_behind_slow_participant_refresh_and_bounds_lock_wai
         entry.lock.release()
 
 
-def test_simultaneous_grants_do_not_serialize_matrix_checks_under_room_lock(
-    world, monkeypatch
-):
+def test_simultaneous_grants_do_not_serialize_matrix_checks_under_room_lock(world, monkeypatch):
     matrix, _, service = world
     # 16 * 0.04s = 0.64s > 0.30s: serializing Matrix checks under entry.lock would hit 503.
     service.lock_timeout_s = 0.30

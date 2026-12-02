@@ -604,7 +604,44 @@ CASES = (
                 "post",
                 {**ORG, "listing_id": ROW},
             ),
+            ("listAgentPrincipals", "agent_principals", "get", ORG),
+            ("createAgentPrincipal", "agent_principals", "post", ORG),
+            (
+                "rotateAgentPrincipal",
+                "agent_principal_rotate",
+                "post",
+                {**ORG, "principal_id": ROW},
+            ),
+            (
+                "revokeAgentPrincipal",
+                "agent_principal",
+                "delete",
+                {**ORG, "principal_id": ROW},
+            ),
+            ("listCommunityAutomationRules", "community_automation_rules", "get", ORG),
+            ("createCommunityAutomationRule", "community_automation_rules", "post", ORG),
+            (
+                "revokeCommunityAutomationRule",
+                "community_automation_rule",
+                "delete",
+                {**ORG, "rule_id": ROW},
+            ),
+            (
+                "evaluateCommunityAutomationRules",
+                "community_automation_evaluate",
+                "post",
+                ORG,
+            ),
         )
+    ),
+    Case(
+        "updateCommunityAutomationRule",
+        EXTENSIONS + ".community_automation_rule",
+        "patch",
+        {**ORG, "rule_id": ROW},
+        "apps.extensions.wire.ExtensionIdentityUnknownError",
+        (EXTENSIONS_HTTP + "._admit_owner_or_admin",),
+        verifier=EXTENSIONS_HTTP,
     ),
     *(
         Case(
@@ -987,6 +1024,8 @@ def test_every_customer_operation_that_resolves_a_principal_is_listed():
         # Signed provider webhook: it authenticates the bridge HMAC, not a customer OIDC
         # principal, so it never answers identity-unknown.
         "receiveCoexistenceEvent",
+        # Scoped agent principal bearer token (`kda_...`), not a customer OIDC principal.
+        "sendAgentPrincipalMessage",
         "getPublicBookingPage",
         "reservePublicBookingSlot",
         "cancelPublicBookingReservation",

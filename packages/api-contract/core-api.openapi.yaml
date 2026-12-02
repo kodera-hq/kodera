@@ -14804,8 +14804,24 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           $ref: '#/components/responses/Conflict'
+        '402':
+          description: Hosted starter quota requires an active entitlement or subscription.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '410':
           description: Workspace authority was cut off.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
           content:
             application/problem+json:
               schema:
@@ -14816,12 +14832,6 @@ paths:
           $ref: '#/components/responses/ValidationError'
         '429':
           $ref: '#/components/responses/RateLimited'
-        '402':
-          description: Hosted starter quota requires an active entitlement or subscription.
-          content:
-            application/problem+json:
-              schema:
-                $ref: '#/components/schemas/Problem'
       requestBody:
         required: true
         content:

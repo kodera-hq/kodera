@@ -157,7 +157,9 @@ INVITATION_ROLES_SENTENCE = "Both operations also name the four organisation rol
 OVERRIDES: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
     "sendAgentPrincipalMessage": (
         frozenset({"anonymous"}),
-        ("Scoped agent delivery (`sendAgentPrincipalMessage`) is declared `anonymous` only with respect to OIDC.",),
+        (
+            "Scoped agent delivery (`sendAgentPrincipalMessage`) is declared `anonymous` only with respect to OIDC.",
+        ),
     ),
     "getSingleGuestChannel": (
         frozenset({"single_channel_guest"}),

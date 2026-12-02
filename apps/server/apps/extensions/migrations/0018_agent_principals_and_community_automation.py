@@ -9,14 +9,12 @@ import core.db.ids
 class Migration(migrations.Migration):
     dependencies = [
         ("extensions", "0017_matrix_coexistence_bridge"),
-        ("orgs", "0043_matrix_erasure_v1_completion_guard"),
-        ("workspaces", "0024_matrix_v12_room_id_guards"),
     ]
 
     operations = [
         migrations.RunSQL(
             sql="SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s';",
-            reverse_sql="SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s';",
+            reverse_sql="SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s'; SET CONSTRAINTS ALL DEFERRED;",
         ),
         migrations.CreateModel(
             name="AgentPrincipal",

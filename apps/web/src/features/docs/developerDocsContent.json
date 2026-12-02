@@ -124,19 +124,9 @@
         "id": "quickstart",
         "title": "Quickstart & self-hosting",
         "summary": "Prepare your workspace. Keep identity and deployment under your control.",
-        "keywords": [
-          "npx",
-          "CLI",
-          "Docker",
-          "OIDC",
-          "self-host"
-        ],
+        "keywords": ["npx", "CLI", "Docker", "OIDC", "self-host"],
         "supportChannel": "self-hosting",
-        "sources": [
-          "deploy/community/README.md",
-          "packages/create-kodera/README.md",
-          "README.md"
-        ],
+        "sources": ["deploy/community/README.md", "packages/create-kodera/README.md", "README.md"],
         "sections": [
           {
             "id": "prepare",
@@ -250,15 +240,7 @@
         "id": "api",
         "title": "API reference & webhooks",
         "summary": "Read the pinned contracts before sending a request.",
-        "keywords": [
-          "Core",
-          "API",
-          "OpenAPI",
-          "Agent",
-          "cURL",
-          "webhooks",
-          "errors"
-        ],
+        "keywords": ["Core", "API", "OpenAPI", "Agent", "cURL", "webhooks", "errors"],
         "supportChannel": "extensions",
         "sources": [
           "packages/api-contract/core-api.openapi.yaml",
@@ -381,19 +363,9 @@
         "id": "quickstart",
         "title": "Quickstart & auto-hébergement",
         "summary": "Préparez votre espace. Gardez la maîtrise de l’identité et du déploiement.",
-        "keywords": [
-          "npx",
-          "CLI",
-          "Docker",
-          "OIDC",
-          "auto-hébergement"
-        ],
+        "keywords": ["npx", "CLI", "Docker", "OIDC", "auto-hébergement"],
         "supportChannel": "self-hosting",
-        "sources": [
-          "deploy/community/README.md",
-          "packages/create-kodera/README.md",
-          "README.md"
-        ],
+        "sources": ["deploy/community/README.md", "packages/create-kodera/README.md", "README.md"],
         "sections": [
           {
             "id": "prepare",
@@ -507,15 +479,7 @@
         "id": "api",
         "title": "Référence API & webhooks",
         "summary": "Lisez les contrats épinglés avant d’envoyer une requête.",
-        "keywords": [
-          "Core",
-          "API",
-          "OpenAPI",
-          "Agent",
-          "cURL",
-          "webhooks",
-          "erreurs"
-        ],
+        "keywords": ["Core", "API", "OpenAPI", "Agent", "cURL", "webhooks", "erreurs"],
         "supportChannel": "extensions",
         "sources": [
           "packages/api-contract/core-api.openapi.yaml",

@@ -14,16 +14,20 @@ from django.db import transaction
 from django.utils import timezone
 
 from apps.e2ee import selectors as e2ee_selectors
-from apps.identity.models import Identity, User
-from apps.identity.selectors import lock_delivery_identity, lock_user_fence
-from apps.orgs.models import Membership
+from apps.identity.selectors import (
+    is_identity_and_user_enabled,
+    lock_delivery_identity,
+    lock_user_fence,
+    organisation_user_identity_id,
+)
 from apps.orgs.selectors import (
     lock_erasure_cutoff_fences,
     lock_membership_fence,
     lock_organisation,
+    membership_state_and_role,
     membership_user_id,
 )
-from apps.workspaces.models import Channel, Workspace
+from apps.workspaces.selectors import lock_workspace, lock_workspace_channels_confidentiality
 
 from . import services
 from .models import AgentPrincipal, WorkspaceCutoff
@@ -93,15 +97,11 @@ def public_channels(
 ) -> list[str]:
     ids = canonical_ids(value, maximum, reason)
     # Channel locks serialize confidentiality changes with dispatch and configuration writes.
-    channels = list(
-        Channel.objects.select_for_update()
-        .filter(workspace_id=workspace_id, id__in=ids)
-        .order_by("id")
-    )
+    channels = lock_workspace_channels_confidentiality(workspace_id=workspace_id, channel_ids=ids)
     if len(channels) != len(ids):
         raise ExtensionRefusedError(reason, 422)
-    for channel in channels:
-        if channel.is_confidential or e2ee_selectors.is_confidential_channel(channel_id=channel.id):
+    for ch_id, is_confidential in channels:
+        if is_confidential or e2ee_selectors.is_confidential_channel(channel_id=ch_id):
             raise ExtensionRefusedError(confidential_reason, 422)
     return ids
 
@@ -253,17 +253,18 @@ def dispatch_agent_message(
     user_id = membership_user_id(membership_id=initial.sponsor_membership_id)
     lock_erasure_cutoff_fences(organisation_id=initial.organisation_id, user_id=user_id)
     lock_membership_fence(membership_id=initial.sponsor_membership_id)
-    identity = Identity.objects.filter(
+    identity_id = organisation_user_identity_id(
         user_id=user_id, organisation_id=initial.organisation_id
-    ).first()
-    if identity is None:
+    )
+    if identity_id is None:
         raise ExtensionRefusedError("agent_principal_sponsor_inactive", 403)
-    lock_delivery_identity(identity_id=identity.id)
+    lock_delivery_identity(identity_id=identity_id)
     lock_user_fence(user_id=user_id)
-    sponsor = Membership.objects.get(id=initial.sponsor_membership_id)
-    identity.refresh_from_db()
+    sponsor_state, sponsor_role = membership_state_and_role(
+        membership_id=initial.sponsor_membership_id
+    )
     lock_organisation(organisation_id=initial.organisation_id)
-    Workspace.objects.select_for_update().get(id=initial.workspace_id)
+    lock_workspace(workspace_id=initial.workspace_id)
     row = AgentPrincipal.objects.select_for_update().filter(token_sha256=digest).first()
     if row is None or not hmac.compare_digest(row.token_sha256, digest):
         raise ExtensionRefusedError("agent_principal_token_invalid", 401)
@@ -272,10 +273,9 @@ def dispatch_agent_message(
     if row.revoked_at is not None:
         raise ExtensionRefusedError("agent_principal_token_invalid", 401)
     if (
-        sponsor.state != "active"
-        or sponsor.role not in {"org_owner", "org_admin"}
-        or not identity.enabled
-        or not User.objects.filter(id=user_id, enabled=True).exists()
+        sponsor_state != "active"
+        or sponsor_role not in {"org_owner", "org_admin"}
+        or not is_identity_and_user_enabled(identity_id=identity_id, user_id=user_id)
     ):
         raise ExtensionRefusedError("agent_principal_sponsor_inactive", 403)
     if "messages:write" not in row.allowed_scopes or (
@@ -311,12 +311,12 @@ def dispatch_agent_message(
 
     record_extension_event(
         action="agent_principal_acted",
-        identity_id=identity.id,
+        identity_id=identity_id,
         organisation_id=row.organisation_id,
         target_id=row.id,
         metadata={
             "principal_id": str(row.id),
-            "sponsor_membership_id": str(sponsor.id),
+            "sponsor_membership_id": str(initial.sponsor_membership_id),
             "channel_id": str(channel_id),
             "scope": "threads:write" if thread_root_event_id is not None else "messages:write",
         },
@@ -325,7 +325,7 @@ def dispatch_agent_message(
         "id": str(uuid5(row.id, f"{row.window_started_at.isoformat()}:{row.window_request_count}")),
         "principalId": str(row.id),
         "slug": row.slug,
-        "sponsorMembershipId": str(sponsor.id),
+        "sponsorMembershipId": str(initial.sponsor_membership_id),
         "channelId": str(channel_id),
         "sanitizedBody": sanitized,
         "createdAt": now.isoformat(),

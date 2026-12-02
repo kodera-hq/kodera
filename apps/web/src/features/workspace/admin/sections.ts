@@ -56,7 +56,10 @@ export const ADMIN_GROUPS: readonly {
 }[] = [
   { key: 'workspace', items: ['overview', 'community', 'channels', 'extensions'] },
   { key: 'people', items: ['members', 'roles', 'invites'] },
-  { key: 'safety', items: ['posture', 'enterprise', 'agents', 'moderation', 'governance', 'audit'] },
+  {
+    key: 'safety',
+    items: ['posture', 'enterprise', 'agents', 'moderation', 'governance', 'audit'],
+  },
   { key: 'platform', items: ['quotas', 'hosting'] },
 ]
 

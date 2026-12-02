@@ -11,9 +11,9 @@ from uuid import UUID
 from django.db import transaction
 from django.utils import timezone
 
-from apps.billing.models import Subscription
+from apps.billing.selectors import has_active_subscription
 from apps.billing.switch import billing_enabled
-from apps.workspaces.models import Workspace, WorkspaceRole
+from apps.workspaces.selectors import lock_workspace, workspace_role_policies
 
 from . import services
 from .agent_principals import canonical_ids, public_channels, text
@@ -94,15 +94,13 @@ def validate_config(*, workspace_id: UUID, kind: str, config: Any) -> dict[str, 
     out: dict[str, Any]
     if kind == "onboarding":
         roles = canonical_ids(config["assignableRoleIds"], 10, INVALID, minimum=0)
-        rows = list(WorkspaceRole.objects.filter(workspace_id=workspace_id, id__in=roles))
+        rows = workspace_role_policies(workspace_id=workspace_id, role_ids=roles)
         if len(rows) != len(roles) or any(
-            row.kind != "role"
-            or row.slug in {"admin", "owner", "moderator", "org_admin", "org_owner"}
-            or not isinstance(row.permissions, list)
-            or any(
-                not isinstance(p, str) or p not in ASSIGNABLE_PERMISSIONS for p in row.permissions
-            )
-            for row in rows
+            r_kind != "role"
+            or r_slug in {"admin", "owner", "moderator", "org_admin", "org_owner"}
+            or not isinstance(r_perms, list)
+            or any(not isinstance(p, str) or p not in ASSIGNABLE_PERMISSIONS for p in r_perms)
+            for _, r_kind, r_slug, r_perms in rows
         ):
             raise ExtensionRefusedError("community_automation_role_forbidden", 422)
         out = {
@@ -186,7 +184,7 @@ def entitlement(*, organisation_id: UUID, workspace_id: UUID) -> dict[str, Any]:
         or MarketplaceEntitlement.objects.filter(
             organisation_id=organisation_id, state="active", revoked_at__isnull=True
         ).exists()
-        or Subscription.objects.filter(organisation_id=organisation_id, state="active").exists()
+        or has_active_subscription(organisation_id=organisation_id)
     )
     return {
         "hostedBillingEnabled": hosted,
@@ -250,7 +248,7 @@ def create_rule(
     enabled: bool = True,
 ) -> dict[str, Any]:
     workspace_id, principal = services.admin(verified, organisation_id)
-    Workspace.objects.select_for_update().get(id=workspace_id)
+    lock_workspace(workspace_id=workspace_id)
     summary = entitlement(organisation_id=organisation_id, workspace_id=workspace_id)
     if summary["activeCount"] >= 25:
         raise ExtensionRefusedError("community_automation_rule_limit", 422)

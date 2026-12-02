@@ -144,6 +144,29 @@ def lock_workspace(*, workspace_id: UUID) -> None:
     Workspace.objects.select_for_update().get(id=workspace_id)
 
 
+def lock_workspace_channels_confidentiality(
+    *, workspace_id: UUID, channel_ids: list[str]
+) -> tuple[tuple[UUID, bool], ...]:
+    """Lock `channel_ids` inside `workspace_id` and return `(id, is_confidential)` ordered by `id`."""
+    return tuple(
+        Channel.objects.select_for_update()
+        .filter(workspace_id=workspace_id, id__in=channel_ids)
+        .order_by("id")
+        .values_list("id", "is_confidential")
+    )
+
+
+def workspace_role_policies(
+    *, workspace_id: UUID, role_ids: list[str]
+) -> tuple[tuple[UUID, str, str, Any], ...]:
+    """Return `(id, kind, slug, permissions)` for `role_ids` inside `workspace_id`."""
+    return tuple(
+        WorkspaceRole.objects.filter(workspace_id=workspace_id, id__in=role_ids).values_list(
+            "id", "kind", "slug", "permissions"
+        )
+    )
+
+
 def lock_workspace_if_present(*, workspace_id: UUID) -> bool:
     return (
         Workspace.objects.select_for_update().filter(id=workspace_id).order_by("id").first()
