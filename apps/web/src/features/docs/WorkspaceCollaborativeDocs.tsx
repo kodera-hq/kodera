@@ -373,9 +373,15 @@ export function WorkspaceCollaborativeDocs({
   const [shareFeedback, setShareFeedback] = useState('')
   const [publishFeedback, setPublishFeedback] = useState('')
   const [publishing, setPublishing] = useState(false)
+  const compactPane = Boolean(driveContext?.compactPane)
   const [treeOpen, setTreeOpen] = useState(
-    () => !(window.matchMedia?.(NARROW_LAYOUT_QUERY).matches ?? false)
+    () => !(window.matchMedia?.(NARROW_LAYOUT_QUERY).matches ?? false) && !compactPane
   )
+  const [wasCompactPane, setWasCompactPane] = useState(compactPane)
+  if (wasCompactPane !== compactPane) {
+    setWasCompactPane(compactPane)
+    if (compactPane) setTreeOpen(false)
+  }
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null)
   const lightboxReturnFocus = useRef<HTMLElement | null>(null)
   const [importedDocs, setImportedDocs] = useState<readonly WorkspacePageRecord[]>([])
@@ -2123,12 +2129,15 @@ export function WorkspaceCollaborativeDocs({
   return (
     <div
       data-testid="workspace-collaborative-docs"
-      className="flex min-h-0 flex-1 gap-4 narrow:flex-col"
+      className={cx('flex min-h-0 flex-1 gap-4 narrow:flex-col', compactPane && 'flex-col')}
     >
       {treeOpen ? (
         <aside
           aria-label={driveCopy.treeTitle}
-          className="flex w-shell-sidebar-width shrink-0 flex-col gap-3 rounded-md border border-c-border-soft bg-c-sunken p-3 narrow:w-full"
+          className={cx(
+            'flex w-shell-sidebar-width shrink-0 flex-col gap-3 rounded-md border border-c-border-soft bg-c-sunken p-3 narrow:w-full',
+            compactPane && 'w-full'
+          )}
         >
           <div className="flex items-center justify-between gap-2">
             <h2 className="text-sm font-semibold text-c-ink">{driveCopy.treeTitle}</h2>

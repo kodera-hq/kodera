@@ -28,6 +28,7 @@ import { HEADER_FACES, type RoomSummary } from './matrix/store'
 import { MemberAvatar } from './MemberAvatar'
 import { MessageSearch } from './MessageSearch'
 import { PinnedMessages } from './PinnedMessages'
+import { splitDocsCopy } from './splitDocsMessages'
 import { uiModeCopy } from './uiModePreference'
 import { useMessagingOrganisation } from '../messaging/organisationContext'
 
@@ -66,6 +67,10 @@ export interface EspaceChannelHeaderProps {
   audioRooms: readonly ChannelSearchEntry[]
   simpleMode?: boolean | undefined
   onStartQuickCall?: (() => void) | undefined
+  /** Whether the desktop split view (chat beside the channel's documents) is open. */
+  splitDocsOpen?: boolean | undefined
+  /** Offered only where the split view is allowed; absent, no toggle is drawn. */
+  onToggleSplitDocs?: (() => void) | undefined
   onShowMessage: (eventId: string) => boolean
   onToggleMembers: () => void
   onOpenCalls: () => void
@@ -101,6 +106,8 @@ export function EspaceChannelHeader({
   audioRooms,
   simpleMode = false,
   onStartQuickCall,
+  splitDocsOpen = false,
+  onToggleSplitDocs,
   onShowMessage,
   onToggleMembers,
   onOpenCalls,
@@ -110,6 +117,7 @@ export function EspaceChannelHeader({
   const organisationId = useMessagingOrganisation()
   const protectionCopy = confidentialMessages[i18n.resolvedLanguage === 'en' ? 'en' : 'fr']
   const modeCopy = uiModeCopy(i18n.resolvedLanguage)
+  const splitCopy = splitDocsCopy(i18n.resolvedLanguage)
 
   const memberCount =
     activeRoom?.joined === undefined
@@ -302,6 +310,19 @@ export function EspaceChannelHeader({
           ) : null}
           {<PinnedMessages store={activeStore} roomId={activeRoomId} onShow={onShowMessage} />}
         </>
+      )}
+      {onToggleSplitDocs === undefined ? null : (
+        <Button
+          variant="tertiary"
+          size="sm"
+          icon={<KoderaIcon name="docs" />}
+          data-testid="espace-split-docs-toggle"
+          aria-pressed={splitDocsOpen}
+          aria-label={splitCopy.toggleLabel}
+          onClick={onToggleSplitDocs}
+        >
+          {splitCopy.toggle}
+        </Button>
       )}
       {activeRoomId === null || focusedDocs ? null : (
         <Button

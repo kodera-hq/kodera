@@ -9,6 +9,7 @@
 
 import type { components } from '../../../api/schema'
 import { cleanText } from '../../../ui/safeText'
+import { developerUnfurl, type DeveloperUnfurlMeta } from './developerUnfurl'
 
 export type UnfurlResult = components['schemas']['UnfurlResult']
 
@@ -20,6 +21,8 @@ export interface SafeUnfurl {
   title: string
   description: string
   siteName: string
+  /** A pull request, merge request, issue or commit the address names (`developerUnfurl.ts`). */
+  developer?: DeveloperUnfurlMeta | undefined
 }
 
 const SAFE_PROTOCOLS = new Set(['https:', 'http:'])
@@ -75,11 +78,13 @@ export function safeUnfurl(result: unknown, sent: string): SafeUnfurl | null {
   const canonical = safeHref(card.canonicalUrl)
   // A canonical address in any other scheme refuses the card: the server should never return one.
   if (card.canonicalUrl !== undefined && canonical === null) return null
-  // Without a same-site canonical address the card leads where the message does, fragment included.
-  const target = canonical !== null && canonical.host === url.host ? canonical : asked
+  // Without a same-origin canonical address the card leads where the message does, fragment included.
+  const target = canonical !== null && canonical.origin === url.origin ? canonical : asked
   const title = cleanText(card.title, 120)
   const description = cleanText(card.description, 300)
   const siteName = cleanText(card.siteName, 80)
   if (title === '' && description === '') return null
-  return { href: target.href, host: target.host, title, description, siteName }
+  const safe: SafeUnfurl = { href: target.href, host: target.host, title, description, siteName }
+  const developer = developerUnfurl(target.href, { title, description })
+  return developer === null ? safe : { ...safe, developer }
 }

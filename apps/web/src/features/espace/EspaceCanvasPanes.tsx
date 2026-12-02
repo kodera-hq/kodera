@@ -6,6 +6,7 @@ import { lazy, Suspense, useEffect } from 'react'
 import type { ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '../../ui/Button/Button'
+import { cssProperty } from '../../ui/cssom'
 import { InlineAlert } from '../../ui/InlineAlert/InlineAlert'
 import { Skeleton } from '../../ui/Skeleton/Skeleton'
 import type { ChannelDoc } from '../docs/ChannelDocsEditor'
@@ -69,23 +70,25 @@ export interface EspaceCanvasPanesProps {
     categoryName: string | undefined
   ) => void
   onOpenCallStage: () => void
+  /** The desktop split view draws the documents beside the chat (`EspaceSplitDocsPane`). */
+  splitDocsActive?: boolean | undefined
 }
 
-export function EspaceCanvasPanes({
+/**
+ * The channel's documents, as the inline canvas and the split view both draw them. One instance
+ * at a time: two would open the same collaborative session twice.
+ */
+function InlineDocsCanvas({
   org,
+  compactPane = false,
   roomBoundary,
   isConfidential = false,
   requestedDocument,
   onDocumentRequestHandled,
   onUpdateChannelDocument,
   navigationRequestKey,
-  directRoomId,
-  signedOut,
-  onReconnect,
-  docsEverOpened,
   activeChannel,
   docsCanvasSlot,
-  effectiveCanvasMode,
   searchEntries,
   activeStore,
   snapshot,
@@ -93,12 +96,99 @@ export function EspaceCanvasPanes({
   onSelectTextChannel,
   onSelectDirect,
   workspace,
-  activeCall,
-  callChannel,
-  deviceSettings,
-  onJoinAudioRoom,
-  onOpenCallStage,
-}: EspaceCanvasPanesProps) {
+  canvasMode,
+}: EspaceCanvasPanesProps & { canvasMode: 'docs' | 'files'; compactPane?: boolean | undefined }) {
+  return (
+    <DriveWorkspaceContext.Provider
+      key={activeChannel?.id ?? 'workspace'}
+      value={{
+        orgSlug: org,
+        compactPane,
+        canvasMode,
+        navigationRequestKey,
+        onDocumentRequestHandled,
+        onUpdateChannelDocument,
+        workspaceId: `${workspace.organisation_id}:${workspace.id}`,
+        store: activeStore,
+        snapshot,
+        channels: searchEntries.map((entry) => ({
+          ...entry,
+          ...workspace.categories
+            .flatMap((category) => category.channels)
+            .concat(workspace.uncategorised_channels ?? [])
+            .find((channel) => channel.id === entry.id),
+        })),
+        documents:
+          documents.length > 0 ? documents : (activeStore.getInitialDocuments?.().docs ?? []),
+        activeChannelId: activeChannel?.id,
+        roomBoundary,
+        isConfidential,
+        requestedDocument,
+        onOpenChannel: onSelectTextChannel,
+        onOpenDirect: onSelectDirect,
+      }}
+    >
+      {docsCanvasSlot ?? (
+        <Suspense fallback={<Skeleton shape="block" />}>
+          <LazyWorkspaceCollaborativeDocs org={org} initialSurface="drive" />
+        </Suspense>
+      )}
+    </DriveWorkspaceContext.Provider>
+  )
+}
+
+/**
+ * The documents half of the desktop split view, `width` px wide beside the chat. It refuses to
+ * draw for a direct conversation or a room whose boundary refuses plaintext, whatever the caller
+ * decided: a confidential channel's documents never open beside its chat.
+ */
+export function EspaceSplitDocsPane({
+  width,
+  label,
+  ...props
+}: EspaceCanvasPanesProps & { width: number; label: string }) {
+  if (
+    props.directRoomId !== null ||
+    props.isConfidential === true ||
+    (props.roomBoundary !== undefined && !permitsPlaintext(props.roomBoundary))
+  ) {
+    return null
+  }
+  return (
+    <section
+      aria-label={label}
+      data-testid="espace-split-docs-pane"
+      ref={cssProperty('width', `${width}px`)}
+      className="canvas-enter flex min-h-0 min-w-0 shrink-0 flex-col overflow-y-auto"
+    >
+      <InlineDocsCanvas {...props} canvasMode="docs" compactPane={width < 620} />
+    </section>
+  )
+}
+
+export function EspaceCanvasPanes(props: EspaceCanvasPanesProps) {
+  const {
+    org,
+    roomBoundary,
+    isConfidential = false,
+    directRoomId,
+    signedOut,
+    onReconnect,
+    docsEverOpened,
+    activeChannel,
+    effectiveCanvasMode,
+    searchEntries,
+    activeStore,
+    snapshot,
+    documents,
+    workspace,
+    activeCall,
+    callChannel,
+    deviceSettings,
+    onJoinAudioRoom,
+    onOpenCallStage,
+    splitDocsActive = false,
+  } = props
   const { t } = useTranslation()
   useEffect(() => {
     const channels = workspace.categories
@@ -174,7 +264,8 @@ export function EspaceCanvasPanes({
         </div>
       ) : null}
 
-      {!(
+      {!splitDocsActive &&
+      !(
         (directRoomId !== null ||
           isConfidential ||
           (roomBoundary !== undefined && !permitsPlaintext(roomBoundary))) &&
@@ -187,40 +278,10 @@ export function EspaceCanvasPanes({
           data-testid="espace-inline-docs-canvas"
           className="canvas-enter flex min-h-0 flex-1 flex-col"
         >
-          <DriveWorkspaceContext.Provider
-            key={activeChannel?.id ?? 'workspace'}
-            value={{
-              orgSlug: org,
-              canvasMode: effectiveCanvasMode === 'files' ? 'files' : 'docs',
-              navigationRequestKey,
-              onDocumentRequestHandled,
-              onUpdateChannelDocument,
-              workspaceId: `${workspace.organisation_id}:${workspace.id}`,
-              store: activeStore,
-              snapshot,
-              channels: searchEntries.map((entry) => ({
-                ...entry,
-                ...workspace.categories
-                  .flatMap((category) => category.channels)
-                  .concat(workspace.uncategorised_channels ?? [])
-                  .find((channel) => channel.id === entry.id),
-              })),
-              documents:
-                documents.length > 0 ? documents : (activeStore.getInitialDocuments?.().docs ?? []),
-              activeChannelId: activeChannel?.id,
-              roomBoundary,
-              isConfidential,
-              requestedDocument,
-              onOpenChannel: onSelectTextChannel,
-              onOpenDirect: onSelectDirect,
-            }}
-          >
-            {docsCanvasSlot ?? (
-              <Suspense fallback={<Skeleton shape="block" />}>
-                <LazyWorkspaceCollaborativeDocs org={org} initialSurface="drive" />
-              </Suspense>
-            )}
-          </DriveWorkspaceContext.Provider>
+          <InlineDocsCanvas
+            {...props}
+            canvasMode={effectiveCanvasMode === 'files' ? 'files' : 'docs'}
+          />
         </div>
       ) : null}
       {effectiveCanvasMode === 'integrations' ? (

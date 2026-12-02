@@ -375,6 +375,10 @@ const notifications = applicationClosure(
   'kodera-notification-closure',
   [MAIN_MODULE_ID.replace('/main.tsx', '/features/espace/WorkspaceUiModeToggle.tsx')]
 )
+const onboarding = applicationClosure(
+  MAIN_MODULE_ID.replace('/main.tsx', '/features/onboarding/FirstRunOnboardingModal.tsx'),
+  'kodera-onboarding-closure'
+)
 
 const CATALOGUE = /[\\/]src[\\/]i18n[\\/]catalogues[\\/](fr|en)[\\/]([a-z]+)\.json$/
 
@@ -432,6 +436,13 @@ export default defineConfig({
               priority: 15,
               includeDependenciesRecursively: false,
             },
+            // Keep onboarding and hosting/monetization modals in their own deferred chunk.
+            {
+              name: 'onboarding',
+              test: onboarding.has,
+              priority: 12,
+              includeDependenciesRecursively: false,
+            },
             // What the lazy routes have in common and the application does not import: the
             // organisation layout every area hangs below, and the pieces three areas or more
             // use — a table, a select, a status pill. Filed strictly by which routes reach it,
@@ -471,6 +482,7 @@ export default defineConfig({
     entryBootstrapPlugin(),
     application.plugin,
     notifications.plugin,
+    onboarding.plugin,
   ],
   resolve: {
     // Mirrors `paths` in tsconfig.json. The two have to agree: TypeScript

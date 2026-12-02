@@ -127,6 +127,7 @@ export function EspaceThreadPane({
             repliedMessage={undefined}
             threadReplies={NO_MESSAGES}
             menuContextKey={`${draftGeneration}:${viewerId}:${activeRoomId}:${threadRootMessage.key}`}
+            plaintextPermitted={titlePermitted}
             {...rowActions}
           />
         }
@@ -166,6 +167,7 @@ export function EspaceThreadPane({
             repliedMessage={undefined}
             threadReplies={NO_MESSAGES}
             menuContextKey={`${draftGeneration}:${viewerId}:${activeRoomId}:${reply.key}`}
+            plaintextPermitted={titlePermitted}
             {...rowActions}
           />
         ))}
