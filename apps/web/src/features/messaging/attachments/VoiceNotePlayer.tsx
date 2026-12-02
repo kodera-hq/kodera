@@ -45,6 +45,9 @@ export interface VoiceNotePlayerProps {
   readonly organisationId: string | null
 }
 
+export const MAX_VOICE_NOTE_DURATION_SECONDS = 900
+export const MAX_DECODED_VOICE_NOTE_SAMPLES = 48_000 * 2 * 900
+
 export function VoiceNotePlayer({ attachment, organisationId }: VoiceNotePlayerProps) {
   return (
     <VoiceNotePlayerInner
@@ -203,6 +206,12 @@ function VoiceNotePlayerInner({ attachment, organisationId }: VoiceNotePlayerPro
     abortRef.current = abort
     setLoadingAudio(true)
     try {
+      if (
+        attachment.durationMs !== undefined &&
+        attachment.durationMs > MAX_VOICE_NOTE_DURATION_SECONDS * 1000
+      ) {
+        throw new Error('voice-note-oversized')
+      }
       // Create/resume during the user gesture, before fetching or decoding the attachment.
       const context = contextRef.current ?? new AudioContext()
       contextRef.current = context
@@ -222,6 +231,14 @@ function VoiceNotePlayerInner({ attachment, organisationId }: VoiceNotePlayerPro
         if (abort.signal.aborted || !mountedRef.current) return
         const buffer = await context.decodeAudioData(await blob.arrayBuffer())
         if (abort.signal.aborted || !mountedRef.current) return
+        if (
+          !Number.isFinite(buffer.duration) ||
+          buffer.duration <= 0 ||
+          buffer.duration > MAX_VOICE_NOTE_DURATION_SECONDS ||
+          buffer.length * Math.max(1, buffer.numberOfChannels) > MAX_DECODED_VOICE_NOTE_SAMPLES
+        ) {
+          throw new Error('voice-note-oversized')
+        }
         bufferRef.current = buffer
         setAudioReady(true)
       }

@@ -270,3 +270,18 @@ describe('cozy grouping', () => {
     ).toEqual([])
   })
 })
+
+it('clamps invalid timestamps before memoizing calendar quarters', () => {
+  const seen: number[] = []
+  const days = quarterHourDays((ts) => {
+    seen.push(ts)
+    return calendarDay(ts)
+  })
+  for (const ts of [NaN, Infinity, -Infinity, 0]) expect(days(ts)).toBe(calendarDay(0))
+  for (const sign of [-1, 1]) {
+    const bound = sign * 8_640_000_000_000_000
+    expect(days(sign * Number.MAX_VALUE)).toBe(calendarDay(bound))
+    expect(days(bound)).toBe(calendarDay(bound))
+  }
+  expect(seen).toEqual([0, -8_640_000_000_000_000, 8_640_000_000_000_000])
+})

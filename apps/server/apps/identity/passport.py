@@ -52,6 +52,7 @@ from core.passport import (
     verify_device_verifier,
     verify_pkce_verifier,
 )
+from core.passport.outbox import seal_passport_magic_link_payload
 from services.identity.access_tokens import TokenVerificationError, VerifiedAccessToken
 
 from .models import (
@@ -1069,13 +1070,15 @@ def request_magic_link(
                     expires_at=expires_at,
                 )
                 transaction.on_commit(lambda: sink(delivery))
-            elif outbox_config is not None and user is not None:
-                sibling_ids = _resolve_verified_email_user_ids(
-                    email_normalized, primary_user_id=user.id
-                )
-                fenced = _acquire_passport_fence(user_id=user.id, sibling_user_ids=sibling_ids)
+            elif outbox_config is not None:
+                fenced = None
+                if user is not None:
+                    sibling_ids = _resolve_verified_email_user_ids(
+                        email_normalized, primary_user_id=user.id
+                    )
+                    fenced = _acquire_passport_fence(user_id=user.id, sibling_user_ids=sibling_ids)
                 memberships = fenced.memberships if fenced is not None else ()
-                if memberships and fenced is not None:
+                if memberships and fenced is not None and user is not None:
                     stored_org_id = (
                         PassportWorkspaceContext.objects.filter(user_id__in=fenced.fenced_user_ids)
                         .order_by("-updated_at")
@@ -1105,9 +1108,19 @@ def request_magic_link(
                         expires_at=expires_at,
                         delivery_id=candidate_delivery_id,
                     )
+                if enqueued_delivery_id is None:
+                    PassportWorkspaceContext.objects.filter(user_id=new_uuid7()).order_by(
+                        "-updated_at"
+                    ).values_list("active_organisation_id", flat=True).first()
+                    seal_passport_magic_link_payload(
+                        seal_key=outbox_config[0],
+                        delivery_id=new_uuid7(),
+                        recipient=email_normalized,
+                        raw_token=raw_token,
+                    )
                 PassportMagicLinkToken.objects.create(
                     token_sha256=token_sha256,
-                    user_id=user.id if fenced is not None else None,
+                    user_id=user.id if fenced is not None and user is not None else None,
                     delivery_id=enqueued_delivery_id,
                     email_normalized=email_normalized,
                     domain_normalized=domain_normalized,

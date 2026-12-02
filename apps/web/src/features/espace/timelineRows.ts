@@ -4,6 +4,7 @@
 // rule is a unit test away; the view supplies the day of each message and where the unread
 // messages start, from the marker it noted when the room opened.
 
+import { clampTimestamp } from '../../i18n/format'
 import type { MessageView } from './matrix/timeline'
 
 export type TimelineRow =
@@ -75,7 +76,7 @@ const REMEMBERED_QUARTERS = 20_000
 export function quarterHourDays(dayOf: (ts: number) => string): (ts: number) => string {
   const known = new Map<number, string>()
   return (ts) => {
-    const quarter = Math.floor(ts / QUARTER_HOUR_MS)
+    const quarter = Math.floor(clampTimestamp(ts) / QUARTER_HOUR_MS)
     let day = known.get(quarter)
     if (day === undefined) {
       if (known.size >= REMEMBERED_QUARTERS) known.clear()

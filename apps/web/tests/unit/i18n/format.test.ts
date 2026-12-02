@@ -261,3 +261,18 @@ describe('formatDayDivider', () => {
     )
   })
 })
+
+it.each([NaN, Infinity, -Infinity, Number.MAX_VALUE, -Number.MAX_VALUE])(
+  'clamps malformed timeline timestamp %s before formatting',
+  (ts) => {
+    const expected = Number.isFinite(ts) ? Math.sign(ts) * 8_640_000_000_000_000 : 0
+    expect(calendarDay(ts)).toBe(calendarDay(expected))
+    for (const locale of ['en', 'fr'] as const) {
+      for (const withYear of [true, false]) {
+        expect(formatDayDivider(ts, locale, withYear)).toBe(
+          formatDayDivider(expected, locale, withYear)
+        )
+      }
+    }
+  }
+)

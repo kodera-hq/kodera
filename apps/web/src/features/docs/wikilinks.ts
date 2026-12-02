@@ -71,13 +71,19 @@ function stripFencedAndInlineCode(markdown: string): string {
 export function parseWikilinksInLine(line: string): ParsedWikilinkToken[] {
   const tokens: ParsedWikilinkToken[] = []
   let cursor = 0
+  let close = -1
 
   while (cursor < line.length - 3) {
     const open = line.indexOf('[[', cursor)
     if (open < 0) break
-    const close = line.indexOf(']]', open + 2)
+    if (close < open + 2) close = line.indexOf(']]', open + 2)
     if (close < 0) break
 
+    const nextOpen = line.indexOf('[[', open + 2)
+    if (nextOpen >= 0 && nextOpen < close) {
+      cursor = nextOpen
+      continue
+    }
     const inner = line.slice(open + 2, close)
     if (
       inner.length > 0 &&
@@ -112,16 +118,18 @@ export function parseWikilinksInLine(line: string): ParsedWikilinkToken[] {
  * ignoring fenced code blocks and inline code spans.
  */
 export function extractOutgoingWikilinks(markdown: string): string[] {
+  return [...outgoingWikilinkTitles(markdown).values()]
+}
+
+function outgoingWikilinkTitles(markdown: string): Map<string, string> {
   const cleaned = stripFencedAndInlineCode(markdown)
-  const seen = new Set<string>()
-  const targets: string[] = []
+  const targets = new Map<string, string>()
 
   for (const line of cleaned.split('\n')) {
     for (const token of parseWikilinksInLine(line)) {
       const key = normalizeWikilinkKey(token.targetTitle)
-      if (key && !seen.has(key)) {
-        seen.add(key)
-        targets.push(token.targetTitle)
+      if (key && !targets.has(key)) {
+        targets.set(key, token.targetTitle)
       }
     }
   }
@@ -158,8 +166,8 @@ export function computeLocalBacklinks(
   const backlinks: DocumentBacklinkItem[] = []
   for (const candidate of docs) {
     if (candidate.id === targetDocumentId) continue
-    const outgoing = extractOutgoingWikilinks(candidate.content)
-    if (outgoing.some((title) => normalizeWikilinkKey(title) === targetKey)) {
+    const outgoing = outgoingWikilinkTitles(candidate.content)
+    if (outgoing.has(targetKey)) {
       backlinks.push({ documentId: candidate.id, title: candidate.title })
     }
   }

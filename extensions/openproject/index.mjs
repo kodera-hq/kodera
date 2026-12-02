@@ -442,9 +442,29 @@ export function signWorkWebhookPayload(secret, rawBody, options) {
   return `sha256=${createHmac('sha256', secret).update(bodyBuf).digest('hex')}`;
 }
 
+export const DEFAULT_TIMELESS_REPLAY_RETENTION_SECONDS = 30 * 24 * 60 * 60;
 const DURABLE_STORE_BRAND = Symbol('kodera.durableReplayStore');
 
-function createEphemeralReplayMapStore(backingMap = new Map()) {
+function replayExpired(rec, nowSec) {
+  const expiresAt = typeof rec === 'number' ? null : rec?.expiresAt ?? null;
+  return expiresAt !== null && nowSec !== null && nowSec > expiresAt;
+}
+
+function reclaimTimelessReplayCapacity(store, nowSec, timelessRetentionSeconds, options) {
+  const { maxEntries = Infinity, excludeKeys = [] } = options;
+  const excess = store.size - maxEntries;
+  if (excess <= 0 || !Number.isFinite(nowSec)) return;
+  const excluded = new Set(excludeKeys);
+  const aged = Array.from(store.entries())
+    .filter(([key, rec]) => !excluded.has(key) && rec?.expiresAt === null &&
+      rec.recordedAt > 0 && nowSec - rec.recordedAt > timelessRetentionSeconds)
+    .sort(([, a], [, b]) => a.recordedAt - b.recordedAt);
+  for (const [key] of aged.slice(0, excess)) {
+    store.delete(key);
+  }
+}
+
+function createEphemeralReplayMapStore(backingMap, timelessRetentionSeconds) {
   return {
     get durable() {
       return false;
@@ -455,8 +475,7 @@ function createEphemeralReplayMapStore(backingMap = new Map()) {
     has(key, nowSec = null) {
       const rec = backingMap.get(String(key));
       if (!rec) return false;
-      const expiresAt = typeof rec === 'number' ? null : rec?.expiresAt ?? null;
-      if (expiresAt !== null && nowSec !== null && nowSec > expiresAt) {
+      if (replayExpired(rec, nowSec)) {
         backingMap.delete(String(key));
         return false;
       }
@@ -485,13 +504,13 @@ function createEphemeralReplayMapStore(backingMap = new Map()) {
     delete(key) {
       return backingMap.delete(String(key));
     },
-    prune(nowSec) {
+    prune(nowSec, options = {}) {
       for (const [k, rec] of Array.from(backingMap.entries())) {
-        const expiresAt = typeof rec === 'number' ? null : rec?.expiresAt ?? null;
-        if (expiresAt !== null && nowSec > expiresAt) {
+        if (replayExpired(rec, nowSec)) {
           backingMap.delete(k);
         }
       }
+      reclaimTimelessReplayCapacity(this, nowSec, timelessRetentionSeconds, options);
     },
     *entries() {
       yield* backingMap.entries();
@@ -503,11 +522,17 @@ function createEphemeralReplayMapStore(backingMap = new Map()) {
  * Creates a multi-writer atomic directory-backed durable replay deduplication store.
  *
  * @param {string | Map<string, { recordedAt: number, expiresAt: number | null }> | undefined} [backing]
- * @param {{ scopeNamespace?: string, allowEphemeral?: boolean }} [options]
+ * @param {{ scopeNamespace?: string, allowEphemeral?: boolean, timelessRetentionSeconds?: number }} [options]
  */
 export function createDurableReplayStore(backing, options = {}) {
+  const timelessRetentionSeconds = options.timelessRetentionSeconds === undefined
+    ? DEFAULT_TIMELESS_REPLAY_RETENTION_SECONDS
+    : options.timelessRetentionSeconds;
+  if (!Number.isInteger(timelessRetentionSeconds) || timelessRetentionSeconds <= 0) {
+    throw new RangeError('timelessRetentionSeconds must be a positive integer.');
+  }
   if (backing instanceof Map) {
-    return createEphemeralReplayMapStore(backing);
+    return createEphemeralReplayMapStore(backing, timelessRetentionSeconds);
   }
   if (
     backing &&
@@ -558,7 +583,7 @@ export function createDurableReplayStore(backing, options = {}) {
       options.scopeNamespace ?? 'default'
     );
   } else if (options.allowEphemeral === true) {
-    return createEphemeralReplayMapStore(new Map());
+    return createEphemeralReplayMapStore(new Map(), timelessRetentionSeconds);
   } else {
     throw new WebhookVerificationError(
       'REPLAY_STORE_NOT_DURABLE',
@@ -646,7 +671,7 @@ export function createDurableReplayStore(backing, options = {}) {
     has(key, nowSec = null) {
       const rec = readRecord(entryFile(key));
       if (!rec) return false;
-      if (rec.expiresAt !== null && nowSec !== null && nowSec > rec.expiresAt) {
+      if (replayExpired(rec, nowSec)) {
         try {
           unlinkSync(entryFile(key));
         } catch {
@@ -678,7 +703,7 @@ export function createDurableReplayStore(backing, options = {}) {
       }
       const filePath = entryFile(key);
       const existing = readRecord(filePath);
-      if (existing && existing.expiresAt !== null && nowSec > existing.expiresAt) {
+      if (existing && replayExpired(existing, nowSec)) {
         try {
           unlinkSync(filePath);
         } catch {
@@ -696,11 +721,11 @@ export function createDurableReplayStore(backing, options = {}) {
         return false;
       }
     },
-    prune(nowSec) {
+    prune(nowSec, options = {}) {
       for (const name of listFiles()) {
         const full = join(dirPath, name);
         const rec = readRecord(full);
-        if (rec && rec.expiresAt !== null && nowSec > rec.expiresAt) {
+        if (rec && replayExpired(rec, nowSec)) {
           try {
             unlinkSync(full);
           } catch {
@@ -708,6 +733,7 @@ export function createDurableReplayStore(backing, options = {}) {
           }
         }
       }
+      reclaimTimelessReplayCapacity(this, nowSec, timelessRetentionSeconds, options);
     },
     *entries() {
       for (const name of listFiles()) {
@@ -1007,7 +1033,7 @@ export function createOpenprojectWebhookHandler(config) {
     .slice(0, 32);
   const nativeReplayStore = createDurableReplayStore(
     config.replayStore ?? config.replayStoreDir ?? config.replayStorePath,
-    { scopeNamespace, allowEphemeral: true }
+    { scopeNamespace, allowEphemeral: true, timelessRetentionSeconds: config.timelessRetentionSeconds }
   );
   if (
     process.env.NODE_ENV === 'production' &&
@@ -1020,9 +1046,9 @@ export function createOpenprojectWebhookHandler(config) {
     );
   }
 
-  const pruneNativeReplay = (nowSec) => {
+  const pruneNativeReplay = (nowSec, options) => {
     if (typeof nativeReplayStore.prune === 'function') {
-      nativeReplayStore.prune(nowSec);
+      nativeReplayStore.prune(nowSec, options);
       return;
     }
     for (const [key, entry] of Array.from(nativeReplayStore.entries())) {
@@ -1104,12 +1130,21 @@ export function createOpenprojectWebhookHandler(config) {
       );
     }
 
-    pruneNativeReplay(nowSec);
     const keysToClaim = [`sig:${signature}`, `evt:${eventId}`];
     if (deliveryId !== undefined) {
       keysToClaim.push(`deliv:${deliveryId}`);
     }
-    if (nativeReplayStore.size + keysToClaim.length > maxReplayEntries * 3) {
+    if (keysToClaim.some((key) => nativeReplayStore.has(key, nowSec))) {
+      throw new WebhookVerificationError('REPLAY_DETECTED', 'Duplicate work tracker webhook delivery rejected.');
+    }
+    const capacityLimit = maxReplayEntries * 3;
+    if (nativeReplayStore.size + keysToClaim.length > capacityLimit) {
+      pruneNativeReplay(nowSec, {
+        maxEntries: capacityLimit - keysToClaim.length,
+        excludeKeys: keysToClaim,
+      });
+    }
+    if (nativeReplayStore.size + keysToClaim.length > capacityLimit) {
       throw new WebhookVerificationError('REPLAY_CAPACITY_EXCEEDED', 'Work tracker replay cache is full.');
     }
     const record = { recordedAt: nowSec, expiresAt };

@@ -74,3 +74,16 @@ describe('workspace wikilinks and backlink graph', () => {
     expect(candidates.map((c) => c.id)).toEqual(['2', '1'])
   })
 })
+
+it('scans nested opening delimiters in linear time', () => {
+  const line = '[['.repeat(20_000) + ']]'
+  const started = performance.now()
+  const tokens = parseWikilinksInLine(line)
+  const elapsed = performance.now() - started
+  expect(tokens).toEqual([])
+  expect(elapsed).toBeLessThan(50)
+  expect(parseWikilinksInLine('[[outer [[Inner|label]] then [[Next]]')).toEqual([
+    { raw: '[[Inner|label]]', targetTitle: 'Inner', displayLabel: 'label', start: 8, end: 23 },
+    { raw: '[[Next]]', targetTitle: 'Next', displayLabel: 'Next', start: 29, end: 37 },
+  ])
+})
