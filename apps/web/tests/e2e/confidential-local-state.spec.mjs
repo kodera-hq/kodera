@@ -9,23 +9,30 @@ import ts from 'typescript'
 
 let server, origin
 test.beforeAll(async () => {
-  const source = await readFile(
-    new URL('../../src/features/confidential/local-state.ts', import.meta.url),
-    'utf8'
-  )
-  const compiled = ts.transpileModule(source, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
-    reportDiagnostics: true,
-  })
-  assert.equal(compiled.diagnostics?.length ?? 0, 0)
-  server = createServer((req, res) => {
-    res.setHeader('Cache-Control', 'no-store')
-    res.setHeader('Content-Type', req.url === '/state.js' ? 'text/javascript' : 'text/html')
-    res.end(
-      req.url === '/state.js'
-        ? compiled.outputText
-        : '<!doctype html><title>Isolated storage unit test</title>'
+  const modules = new Map()
+  for (const [url, file] of [
+    ['/state.js', '../../src/features/confidential/local-state.ts'],
+    ['/auth/localSession', '../../src/auth/localSession.ts'],
+    ['/auth/sessionGeneration', '../../src/auth/sessionGeneration.ts'],
+    ['/auth/sharedRealmHints', '../../src/auth/sharedRealmHints.ts'],
+    ['/api/organisationSlug', '../../src/api/organisationSlug.ts'],
+  ]) {
+    const source = (await readFile(new URL(file, import.meta.url), 'utf8')).replaceAll(
+      'import.meta.env',
+      '({ MODE: "browser", BASE_URL: "/" })'
     )
+    const compiled = ts.transpileModule(source, {
+      compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.ES2022 },
+      reportDiagnostics: true,
+    })
+    assert.equal(compiled.diagnostics?.length ?? 0, 0)
+    modules.set(url, compiled.outputText)
+  }
+  server = createServer((req, res) => {
+    const module = modules.get(req.url)
+    res.setHeader('Cache-Control', 'no-store')
+    res.setHeader('Content-Type', module ? 'text/javascript' : 'text/html')
+    res.end(module ?? '<!doctype html><title>Isolated storage unit test</title>')
   })
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
   origin = `http://127.0.0.1:${server.address().port}`
@@ -41,6 +48,7 @@ async function pageFor(context) {
   await page.goto(origin)
   await page.evaluate(async () => {
     window.stateModule = await import('/state.js')
+    window.sessionModule = await import('/auth/localSession')
     window.ownerA = '01950000-0000-7000-8000-000000000001'
     window.ownerB = '01950000-0000-7000-8000-000000000002'
     window.roomA = '01950000-0000-7000-8000-000000000003'
@@ -1789,3 +1797,41 @@ test('restores an archive generation only into an absent unique device without o
   assert.equal(result.otherKey.ok, false)
   assert.equal(result.revoked.ok, false)
 })
+
+check(
+  'sign-out cancels a restore suspended in crypto and purges confidential storage',
+  async (page) => {
+    const result = await page.evaluate(async () => {
+      const store = await window.stateModule.initializeConfidentialState(window.ownerA)
+      window.holdCrypto('encrypt')
+      const restoring = store
+        .restoreUniqueDeviceVault(window.scope('device-vault'), {
+          generation: 1,
+          checkpoint: new Uint8Array([1, 2, 3]),
+          pendingSends: [],
+        })
+        .then(
+          () => 'persisted',
+          (error) => error.code
+        )
+      while (!window.cryptoEntered) await new Promise((resolve) => setTimeout(resolve, 1))
+      window.sessionModule.clearLocalSessionStorage()
+      window.releaseCrypto()
+      const outcome = await restoring
+      const closed = await store.readUniqueDeviceVault(window.deviceContext()).then(
+        () => false,
+        (error) => error.code === 'closed'
+      )
+      let remaining = []
+      for (let attempt = 0; attempt < 100; attempt++) {
+        remaining = await indexedDB.databases()
+        if (!remaining.some((db) => db.name === 'kodera.confidential-state.v1')) break
+        await new Promise((resolve) => setTimeout(resolve, 5))
+      }
+      return { outcome, closed, remaining: remaining.map((db) => db.name) }
+    })
+    assert.equal(result.outcome, 'closed')
+    assert.equal(result.closed, true)
+    assert.ok(!result.remaining.includes('kodera.confidential-state.v1'))
+  }
+)

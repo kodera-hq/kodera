@@ -765,7 +765,7 @@ pub(super) fn validate_yaml_port_entry(
     };
     let parts: Vec<&str> = without_proto.split(':').collect();
     match parts.as_slice() {
-        [published_raw, target_raw] => {
+        [published_raw, target_raw] | ["0.0.0.0", published_raw, target_raw] => {
             let (pub_lo, pub_hi) = parse_port_or_range(published_raw)
                 .ok_or(CommunityDeployError::ComposeConfigInvalid)?;
             let (tgt_lo, tgt_hi) = parse_port_or_range(target_raw)

@@ -30,9 +30,10 @@ _JWT_OR_BEARER_RE = re.compile(
     r"(?:Bearer\s+[A-Za-z0-9._~+/-]+=*|\beyJ[A-Za-z0-9_-]{4,}\.eyJ[A-Za-z0-9_-]{4,}\.[A-Za-z0-9_-]{4,}\b)",
     re.IGNORECASE,
 )
+# A single start per local-part run and possessive groups avoid suffix retries.
 _EMAIL_RE = re.compile(
-    r"\b[\w.%+-]+@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
-    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+\b"
+    r"(?<![\w.%+-])[\w.%+-]++@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?+"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?+)++\b"
 )
 _UUID_RE = re.compile(
     r"\b[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}\b"
@@ -41,7 +42,8 @@ _IPV4_RE = re.compile(
     r"\b(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\b"
 )
 _IPV6_RE = re.compile(r"(?<![\w:])(?:[0-9a-fA-F]*:){2,}[0-9a-fA-F:.]*(?:%[A-Za-z0-9_-]+)?(?![\w:])")
-_PHONE_RE = re.compile(r"(?<!\w)\+?\d(?:[ .()/-]*\d){6,14}(?!\w)")
+# Delimiters cannot consume a digit; never backtrack over a long punctuation run.
+_PHONE_RE = re.compile(r"(?<!\w)\+?\d(?:[ .()/-]*+\d){6,14}(?!\w)")
 _DIGITS_AND_PUNCT_RE = re.compile(r"[\d#/:;,.!?()\[\]{}\"'`~<>+=|\\\r\n\t-]+")
 
 # Ordered component keyword detectors: (component_id, regex).

@@ -381,8 +381,56 @@ function supported(): void {
   )
     fail('unavailable')
 }
+let storageGeneration = 0
+const databases = new Map<IDBDatabase, number>()
+const transactions = new Set<IDBTransaction>()
+const stores = new Set<ConfidentialStateStore>()
+function stopConfidentialState(): void {
+  storageGeneration++
+  for (const store of stores) store.close()
+  for (const tx of transactions) {
+    try {
+      tx.abort()
+    } catch {
+      /* Already completed. */
+    }
+  }
+  transactions.clear()
+  for (const db of databases.keys()) db.close()
+  databases.clear()
+}
+// Keep this module standalone for worker hosts. The session owner signals local
+// teardown synchronously; BroadcastChannel also reaches workers and other tabs.
+let localWipeSender: string | undefined
+globalThis.addEventListener?.('kodera.confidential-state.wipe.v1', (event: Event) => {
+  localWipeSender = (event as Event & { senderRealmId?: string }).senderRealmId
+  stopConfidentialState()
+})
+if (
+  (import.meta as { env?: { MODE?: string } }).env?.MODE !== 'test' &&
+  typeof BroadcastChannel === 'function'
+) {
+  try {
+    const channel = new BroadcastChannel('kodera.confidential-state.wipe.v1')
+    channel.onmessage = (event: MessageEvent<{ type?: string; senderRealmId?: string }>) => {
+      if (event.data?.type === 'wipe' && event.data.senderRealmId !== localWipeSender)
+        stopConfidentialState()
+    }
+    ;(channel as unknown as { unref?: () => void }).unref?.()
+  } catch {
+    /* Storage restrictions must not prevent synchronous local cleanup. */
+  }
+}
+function databaseAlive(db: IDBDatabase): void {
+  if (databases.get(db) !== storageGeneration) fail('closed')
+}
+function closeDatabase(db: IDBDatabase): void {
+  databases.delete(db)
+  db.close()
+}
 function openDatabase(): Promise<IDBDatabase> {
   supported()
+  const generation = storageGeneration
   return new Promise((resolve, reject) => {
     let refused = false
     const opening = indexedDB.open(CONFIDENTIAL_STATE_DATABASE, 1)
@@ -393,6 +441,10 @@ function openDatabase(): Promise<IDBDatabase> {
     opening.onerror = refuse
     opening.onblocked = refuse
     opening.onupgradeneeded = () => {
+      if (generation !== storageGeneration) {
+        opening.transaction?.abort()
+        return
+      }
       const db = opening.result
       db.createObjectStore('owners', { keyPath: 'ownerId' })
       db.createObjectStore('records', { keyPath: 'id' }).createIndex('ownerId', 'ownerId')
@@ -400,16 +452,18 @@ function openDatabase(): Promise<IDBDatabase> {
     }
     opening.onsuccess = () => {
       const db = opening.result
-      if (refused) {
+      if (refused || generation !== storageGeneration) {
         db.close()
+        reject(new ConfidentialStateError('closed'))
         return
       }
-      db.onversionchange = () => db.close()
+      db.onversionchange = () => closeDatabase(db)
       if (!STORES.every((name) => db.objectStoreNames.contains(name))) {
         db.close()
         refuse()
         return
       }
+      databases.set(db, generation)
       resolve(db)
     }
   })
@@ -421,7 +475,11 @@ async function transaction<T>(
   alive: () => void = () => {},
   tracked?: Set<IDBTransaction>
 ): Promise<T> {
-  alive()
+  const checkAlive = () => {
+    databaseAlive(db)
+    alive()
+  }
+  checkAlive()
   return new Promise<T>((resolve, reject) => {
     let tx: IDBTransaction
     try {
@@ -447,14 +505,16 @@ async function transaction<T>(
       reject(new ConfidentialStateError('unavailable'))
       return
     }
+    transactions.add(tx)
     tracked?.add(tx)
     let result: T,
       done = false,
       failure: unknown
     tx.oncomplete = () => {
+      transactions.delete(tx)
       tracked?.delete(tx)
       try {
-        alive()
+        checkAlive()
         if (!done) fail('storage')
         resolve(result)
       } catch (error) {
@@ -462,6 +522,7 @@ async function transaction<T>(
       }
     }
     tx.onabort = () => {
+      transactions.delete(tx)
       tracked?.delete(tx)
       reject(safeError(failure))
     }
@@ -491,9 +552,11 @@ export class ConfidentialStateStore {
   #closed = false
   /** Use initializeConfidentialState/openConfidentialState; the constructor is not an authority grant. */
   private constructor(db: IDBDatabase, owner: Owner) {
+    databaseAlive(db)
     this.#db = db
     this.#owner = owner
     db.onversionchange = () => this.close()
+    stores.add(this)
   }
   static async open(owner: string, initialize: boolean): Promise<ConfidentialStateStore> {
     ownerId(owner)
@@ -543,12 +606,13 @@ export class ConfidentialStateStore {
       })
       return new ConfidentialStateStore(db, result)
     } catch (error) {
-      db.close()
+      closeDatabase(db)
       throw safeError(error)
     }
   }
   #alive = (): void => {
     if (this.#closed) fail('closed')
+    databaseAlive(this.#db)
   }
   async #liveOwner(tx: IDBTransaction): Promise<Owner> {
     const current = readOwner(await request(tx.objectStore('owners').get(this.#owner.ownerId)))
@@ -843,7 +907,8 @@ export class ConfidentialStateStore {
       }
     }
     this.#transactions.clear()
-    this.#db.close()
+    stores.delete(this)
+    closeDatabase(this.#db)
     delete this.#owner.key
   }
 }
@@ -944,6 +1009,6 @@ export async function deleteConfidentialOwner(owner: string): Promise<void> {
       await request(tx.objectStore('metadata').put({ id: 'capacity', bytes }))
     })
   } finally {
-    db.close()
+    closeDatabase(db)
   }
 }

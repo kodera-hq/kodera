@@ -1244,6 +1244,8 @@ def check_community_deploy(
     # 6. Public config parity with SelfHostDeploymentPlan on caddy + Caddyfile
     caddy_svc = services.get("caddy")
     if caddy_svc is not None:
+        if section_entries(caddy_svc, "ports") != ['- "0.0.0.0:80:80"', '- "0.0.0.0:443:443"', '- "0.0.0.0:443:443/udp"']:
+            errors.append("Caddy published ports must bind explicitly to IPv4 to preserve per-client address buckets")
         for pub_key in ("KODERA_DOMAIN", "KODERA_ACME_EMAIL"):
             if pub_key not in caddy_svc.environment or pub_key not in caddy_svc.environment[pub_key]:
                 errors.append(f"service 'caddy' must consume public config key '{pub_key}'")
@@ -1529,7 +1531,7 @@ def compose_structure_errors(compose_text: str, file_name: str = "docker-compose
             elif not re.fullmatch(r"[a-z][a-z0-9_]*:/[A-Za-z0-9._/-]+", found.group(1)) and found.group(1) not in REVIEWED_BIND_MOUNTS and (service, found.group(1)) not in REVIEWED_MEDIA_MOUNTS:
                 errors.append(f"service '{service}' has an unreviewed bind mount (only the reviewed read-only mounts are admitted)")
         elif indent == 6 and section == "ports":
-            if not re.fullmatch(r"""- ["']?[0-9][0-9:/a-z-]*["']?""", stripped):
+            if not re.fullmatch(r"""- ["']?(?:0\.0\.0\.0:)?[0-9][0-9:/a-z-]*["']?""", stripped):
                 errors.append(f"{where(number)}: service '{service}' ports must be short 'host:container' entries")
         elif indent == 6 and section == "networks":
             if stripped not in {"default:", "edge:", "api_ingress:"}:
@@ -2177,6 +2179,9 @@ def check_synapse_config(source: str) -> list[str]:
         )
         for idp_id, environment, issuer in cases:
             signed = configure(_existing_homeserver(), environment)
+            deconfigured = configure(copy.deepcopy(signed), {})
+            if "oidc_providers" in deconfigured:
+                problems.append("Synapse must revoke persisted OIDC providers when its issuer is removed")
             providers = signed.get("oidc_providers") or []
             provider = providers[0] if len(providers) == 1 else {}
             mapping = (provider.get("user_mapping_provider") or {}).get("config") or {}
@@ -2940,6 +2945,9 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
         return 1
 
     mutations: list[tuple[str, MutationFn, str]] = [
+        ("Caddy implicit IPv6 publish", lambda c, e, cf: (c.replace('"0.0.0.0:80:80"', '"80:80"'), e, cf), "Caddy published ports must bind explicitly to IPv4"),
+        ("Caddy explicit IPv6 publish", lambda c, e, cf: (c.replace('"0.0.0.0:443:443"', '"[::]:443:443"'), e, cf), "Caddy published ports must bind explicitly to IPv4"),
+        ("Caddy implicit UDP publish", lambda c, e, cf: (c.replace('"0.0.0.0:443:443/udp"', '"443:443/udp"'), e, cf), "Caddy published ports must bind explicitly to IPv4"),
         ("global timeouts removed", lambda c, e, cf: (c, e, cf[cf.index("\n# Caddy"):]), "must set reviewed request timeouts"),
         ("idle timeout removed", lambda c, e, cf: (c, e, cf.replace("idle 120s", "")), "global options differ"),
         ("slow header timeout removed", lambda c, e, cf: (c, e, cf.replace("read_header 10s", "")), "global options differ"),
@@ -3993,6 +4001,8 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
 # Each entry breaks one hardening invariant in configure_synapse.py; the behavioural check must
 # then name that invariant. (label, text to replace, replacement, expected refusal)
 SYNAPSE_CONFIG_MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
+    ("persisted OIDC providers retained", 'document.pop("oidc_providers", None)', 'pass',
+     "Synapse must revoke persisted OIDC providers when its issuer is removed"),
     ("open federation loses rate control", 'document["rc_federation"] = copy.deepcopy(FEDERATION_RATE_LIMITS)', 'document["rc_federation"] = {"concurrent": 10000}',
      "Synapse open federation must retain rate, TLS and private-address abuse controls"),
     ("open federation loses TLS verification", 'document["federation_verify_certificates"] = True', 'document["federation_verify_certificates"] = False',

@@ -316,6 +316,67 @@ mod browser_launcher_tests {
     }
 
     #[test]
+    fn matrix_accepts_real_callback_after_invalid_connections() {
+        struct ProbedLauncher(Mutex<Option<std::thread::JoinHandle<()>>>);
+        impl NativeBrowserLauncher for ProbedLauncher {
+            fn open(&self, url: &str) -> NativeResult<Arc<AtomicBool>> {
+                let redirect = decode_query(url.split_once("redirectUrl=").unwrap().1).unwrap();
+                let worker = std::thread::spawn(move || {
+                    let authority = redirect
+                        .strip_prefix("http://")
+                        .unwrap()
+                        .split('/')
+                        .next()
+                        .unwrap();
+                    let state = redirect.split_once("state=").unwrap().1;
+                    // A browser preconnect, invalid target, then a different login's state.
+                    let preconnect = TcpStream::connect(authority).unwrap();
+                    drop(preconnect);
+                    for target in [
+                        "/",
+                        "/espace/callback?state=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb&loginToken=wrong",
+                    ] {
+                        let mut stream = TcpStream::connect(authority).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(3)))
+                            .unwrap();
+                        write!(stream, "GET {target} HTTP/1.1\r\nHost: {authority}\r\n\r\n")
+                            .unwrap();
+                        let mut reply = String::new();
+                        stream.read_to_string(&mut reply).unwrap();
+                        assert!(reply.starts_with("HTTP/1.1 400 Bad Request"));
+                    }
+                    let mut stream = TcpStream::connect(authority).unwrap();
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    write!(stream, "GET /espace/callback?state={state}&loginToken=real-token HTTP/1.1\r\nHost: {authority}\r\n\r\n").unwrap();
+                    let mut reply = String::new();
+                    stream.read_to_string(&mut reply).unwrap();
+                    assert!(reply.starts_with("HTTP/1.1 200 OK"));
+                });
+                *self.0.lock().unwrap() = Some(worker);
+                Ok(Arc::new(AtomicBool::new(false)))
+            }
+        }
+        let launcher = Arc::new(ProbedLauncher(Mutex::new(None)));
+        let services = NativeOidcServices {
+            browser: launcher.clone(),
+            timeout_ms: 3_000,
+            ..NativeOidcServices::default()
+        };
+        let reply = services.execute("desktop_matrix_sso_loopback",
+            r#"{"homeserver_origin":"https://community.kodera.io","state":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}"#,
+            &DeepLinkAdmissionPolicy::default(), 0).unwrap();
+        launcher.0.lock().unwrap().take().unwrap().join().unwrap();
+        assert_eq!(reply["ok"], true);
+        assert!(reply["callback_uri"]
+            .as_str()
+            .unwrap()
+            .contains("loginToken=real-token&state=aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    }
+
+    #[test]
     fn immediate_launcher_success_and_failure_are_reported() {
         for (script, expected) in [
             ("exit 0", Ok(false)),
@@ -1048,35 +1109,47 @@ impl NativeOidcServices {
             .map_err(|_| "matrix_loopback".to_string())?;
         let deadline = Instant::now()
             + Duration::from_millis(self.timeout_ms.clamp(50, INTERACTIVE_TIMEOUT_MS));
-        let (mut stream, peer) = loop {
+        let mut last_invalid: Option<String> = None;
+        loop {
             if launcher_failed.load(Ordering::SeqCst) {
                 return Err("oidc_browser".into());
             }
-            match listener.accept() {
-                Ok(conn) => break conn,
-                Err(e)
-                    if e.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
-                {
-                    std::thread::sleep(Duration::from_millis(10))
+            if Instant::now() >= deadline {
+                return Err(last_invalid.unwrap_or_else(|| "matrix_loopback".into()));
+            }
+            let (mut stream, peer) = match listener.accept() {
+                Ok(conn) => conn,
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                    continue;
                 }
                 _ => return Err("matrix_loopback".into()),
+            };
+            let callback = if peer.ip().is_loopback() {
+                read_matrix_callback(&mut stream, port, &args.state, deadline)
+            } else {
+                Err("matrix_invalid_callback".into())
+            };
+            let (status, text) = if callback.is_ok() {
+                (
+                    "200 OK",
+                    "Authentication complete. You may return to Kodera.",
+                )
+            } else {
+                ("400 Bad Request", "Authentication could not be completed.")
+            };
+            let _ = stream.set_write_timeout(Some(
+                deadline
+                    .saturating_duration_since(Instant::now())
+                    .max(Duration::from_millis(1))
+                    .min(Duration::from_secs(1)),
+            ));
+            let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}", text.len()).as_bytes());
+            match callback {
+                Ok(callback) => return Ok(json!({"ok":true,"callback_uri":callback})),
+                Err(err) => last_invalid = Some(err),
             }
-        };
-        drop(listener);
-        if !peer.ip().is_loopback() {
-            return Err("matrix_loopback".into());
         }
-        let callback = read_matrix_callback(&mut stream, port, &args.state);
-        let (status, text) = if callback.is_ok() {
-            (
-                "200 OK",
-                "Authentication complete. You may return to Kodera.",
-            )
-        } else {
-            ("400 Bad Request", "Authentication could not be completed.")
-        };
-        let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}", text.len()).as_bytes());
-        Ok(json!({"ok":true,"callback_uri":callback?}))
     }
 }
 
@@ -1104,8 +1177,10 @@ fn read_matrix_callback(
     stream: &mut TcpStream,
     port: u16,
     expected_state: &str,
+    login_deadline: Instant,
 ) -> NativeResult<String> {
     let invalid = || "matrix_invalid_callback".to_string();
+    stream.set_nonblocking(false).map_err(|_| invalid())?;
     stream
         .set_read_timeout(Some(Duration::from_secs(1)))
         .map_err(|_| invalid())?;
@@ -1114,7 +1189,7 @@ fn read_matrix_callback(
         .map_err(|_| invalid())?;
     let mut request = Zeroizing::new(Vec::new());
     let mut byte = [0u8; 1];
-    let deadline = Instant::now() + Duration::from_secs(1);
+    let deadline = login_deadline.min(Instant::now() + Duration::from_secs(1));
     while !request.ends_with(b"\r\n\r\n") {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {

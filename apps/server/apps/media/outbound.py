@@ -12,6 +12,7 @@ import ssl
 import struct
 import threading
 import time
+import unicodedata
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -154,6 +155,87 @@ class Target:
         )
 
 
+_IDNA_DOTS = str.maketrans({"\u3002": ".", "\uff0e": ".", "\uff61": "."})
+_DISALLOWED_PRE_CATEGORIES = frozenset({"Cc", "Cf", "Cs", "Co", "Cn", "Zs", "Zl", "Zp"})
+_PVALID_U_CATEGORIES = frozenset({"Ll", "Lo", "Lm", "Nd", "Mn", "Mc"})
+
+
+def _validate_idna2008_u_label(u_label: str) -> None:
+    if (
+        not u_label
+        or unicodedata.normalize("NFC", u_label) != u_label
+        or unicodedata.category(u_label[0]).startswith("M")
+        or u_label.startswith("-")
+        or u_label.endswith("-")
+        or u_label[2:4] == "--"
+    ):
+        raise BlockedTargetError()
+    for ch in u_label:
+        if ch == "-":
+            continue
+        if ch.isascii():
+            if not ("a" <= ch <= "z" or "0" <= ch <= "9"):
+                raise BlockedTargetError()
+        elif unicodedata.category(ch) not in _PVALID_U_CATEGORIES:
+            raise BlockedTargetError()
+
+
+def _encode_idna2008_host(raw_host: str) -> str:
+    normalized_dots = raw_host.translate(_IDNA_DOTS).removesuffix(".")
+    if not normalized_dots:
+        raise BlockedTargetError()
+    raw_labels = normalized_dots.split(".")
+    if len(raw_labels) < 2 or any(not part for part in raw_labels):
+        raise BlockedTargetError()
+    ascii_labels: list[str] = []
+    for raw_label in raw_labels:
+        mapped_chars: list[str] = []
+        for ch in raw_label:
+            if unicodedata.category(ch) in _DISALLOWED_PRE_CATEGORIES:
+                raise BlockedTargetError()
+            nfkc = unicodedata.normalize("NFKC", ch)
+            if not nfkc or "." in nfkc:
+                raise BlockedTargetError()
+            for sub in nfkc:
+                low = sub.lower()
+                if low.isascii() and not ("a" <= low <= "z" or "0" <= low <= "9" or low == "-"):
+                    raise BlockedTargetError()
+                mapped_chars.append(low)
+        label = unicodedata.normalize("NFC", "".join(mapped_chars))
+        if label.startswith("xn--"):
+            puny_body = label[4:]
+            if not puny_body or not puny_body.isascii():
+                raise BlockedTargetError()
+            try:
+                decoded = puny_body.encode("ascii").decode("punycode")
+            except UnicodeError:
+                raise BlockedTargetError() from None
+            if decoded.isascii():
+                raise BlockedTargetError()
+            _validate_idna2008_u_label(decoded)
+            if "xn--" + decoded.encode("punycode").decode("ascii") != label:
+                raise BlockedTargetError()
+            a_label = label
+        elif label.isascii():
+            _validate_idna2008_u_label(label)
+            a_label = label
+        else:
+            _validate_idna2008_u_label(label)
+            try:
+                a_label = "xn--" + label.encode("punycode").decode("ascii")
+            except UnicodeError:
+                raise BlockedTargetError() from None
+        if not LABEL.fullmatch(a_label):
+            raise BlockedTargetError()
+        ascii_labels.append(a_label)
+    host = ".".join(ascii_labels)
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        return host
+    raise BlockedTargetError()
+
+
 def target(url: str, *, https_only: bool = False) -> Target:
     if (
         not isinstance(url, str)
@@ -171,7 +253,11 @@ def target(url: str, *, https_only: bool = False) -> Target:
             or "@" in parts.netloc
         ):
             raise BlockedTargetError()
-        host = parts.hostname.removesuffix(".").encode("idna").decode("ascii").lower()
+        raw_host = parts.hostname.removesuffix(".")
+        try:
+            host = str(ipaddress.ip_address(raw_host))
+        except ValueError:
+            host = _encode_idna2008_host(raw_host)
         if "%" in host or len(host) > 253:
             raise BlockedTargetError()
         port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)

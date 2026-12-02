@@ -5,6 +5,7 @@ import type { AuthAdapter, AuthSessionSnapshot, AuthUser } from './AuthAdapter'
 import { AuthProvider, useAuth } from './AuthProvider'
 import {
   clearLocalSessionStorage,
+  CONFIDENTIAL_STATE_DATABASE,
   DOCS_COLLAB_DATABASE,
   DOCS_COLLAB_DATABASE_PREFIX,
   DOCS_COLLAB_REGISTRY_KEY,
@@ -34,6 +35,7 @@ describe('the local sign-out', () => {
     expect(deleteDatabase).toHaveBeenCalledWith(ESPACE_VAULT_DATABASE)
     expect(deleteDatabase).toHaveBeenCalledWith(ESPACE_TIMELINE_DATABASE)
     expect(deleteDatabase).toHaveBeenCalledWith(DOCS_COLLAB_DATABASE)
+    expect(deleteDatabase).toHaveBeenCalledWith(CONFIDENTIAL_STATE_DATABASE)
   })
 
   it('logout-purge: cryptographically revokes open EspaceVault CryptoKeys and deletes kodera.espace-vault.v1 + kodera-espace-timelines', async () => {

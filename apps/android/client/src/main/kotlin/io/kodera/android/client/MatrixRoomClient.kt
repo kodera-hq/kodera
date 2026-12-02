@@ -1321,8 +1321,8 @@ class MatrixRoomClient private constructor(
     companion object {
         const val SYNC_TIMELINE_LIMIT: Int = 25
         const val JSON_BYTE_LIMIT: Int = 65_536
-        const val DEFAULT_SSO_CALLBACK_URI: String = "io.kodera.app:/oauth2redirect"
-        const val SSO_CALLBACK_SCHEME: String = "io.kodera.app"
+        const val DEFAULT_SSO_CALLBACK_URI: String = "https://app.kodera.io/oauth2redirect"
+        const val SSO_CALLBACK_SCHEME: String = "https"
         const val SYNC_RESPONSE_BYTE_LIMIT = 262_144
         fun boundedSyncFilterJson(roomId: String): String = JsonObject().apply {
             add("room", JsonObject().apply {
@@ -1350,16 +1350,7 @@ class MatrixRoomClient private constructor(
             } catch (_: DomainFailure) {
                 throw MatrixClientException(MatrixClientError.INVALID_INPUT)
             }
-            val parsedCallback = try { URI(callbackBaseUri) } catch (_: Exception) {
-                throw MatrixClientException(MatrixClientError.INVALID_INPUT)
-            }
-            if (parsedCallback.scheme != SSO_CALLBACK_SCHEME ||
-                parsedCallback.rawAuthority != null ||
-                parsedCallback.path != "/oauth2redirect" ||
-                parsedCallback.rawFragment != null
-            ) {
-                throw MatrixClientException(MatrixClientError.INVALID_INPUT)
-            }
+            val parsedCallback = validatedSsoCallback(callbackBaseUri, MatrixClientError.INVALID_INPUT)
             val state = if (explicitState != null) {
                 if (!isValidSsoState(explicitState)) throw MatrixClientException(MatrixClientError.INVALID_INPUT)
                 explicitState
@@ -1374,7 +1365,7 @@ class MatrixRoomClient private constructor(
             val callbackQuery = keptPairs.joinToString("&") { (k, v) ->
                 "${percentEncodeSegment(k)}=${percentEncodeSegment(v)}"
             }
-            val callbackUri = "$SSO_CALLBACK_SCHEME:/oauth2redirect?$callbackQuery"
+            val callbackUri = "${parsedCallback.scheme}://${parsedCallback.rawAuthority}${parsedCallback.rawPath}?$callbackQuery"
             val ssoRedirectUrl =
                 "$homeserverOrigin/_matrix/client/v3/login/sso/redirect?redirectUrl=${percentEncodeSegment(callbackUri)}"
             return MatrixSsoRedirectRequest(
@@ -1383,6 +1374,23 @@ class MatrixRoomClient private constructor(
                 callbackUri = callbackUri,
                 state = state,
             )
+        }
+
+        // The platform must verify the HTTPS App Link for the configured callback host.
+        // Matrix login tokens are bearer credentials and have no PKCE interception protection.
+        private fun validatedSsoCallback(value: String, error: MatrixClientError): URI {
+            if (value.length > 4096) throw MatrixClientException(error)
+            try {
+                val uri = URI(value)
+                if (uri.scheme != SSO_CALLBACK_SCHEME ||
+                    uri.rawUserInfo != null || uri.rawFragment != null ||
+                    uri.rawPath !in setOf("/oauth2redirect", "/espace/callback")
+                ) throw MatrixClientException(error)
+                IssuerAdmission.validateOrigin("${uri.scheme}://${uri.rawAuthority}", LoopbackPolicy.REFUSE)
+                return uri
+            } catch (_: Exception) {
+                throw MatrixClientException(error)
+            }
         }
 
         /**
@@ -1396,28 +1404,21 @@ class MatrixRoomClient private constructor(
             if (!isValidSsoState(expectedState) || rawCallbackUri.length > 4096) {
                 throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
             }
-            val parsed = try { URI(rawCallbackUri) } catch (_: Exception) {
-                throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
-            }
-            if (parsed.scheme != SSO_CALLBACK_SCHEME ||
-                parsed.rawAuthority != null ||
-                parsed.path != "/oauth2redirect"
-            ) {
-                throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
-            }
+            val parsed = validatedSsoCallback(rawCallbackUri, MatrixClientError.PROTOCOL_VIOLATION)
             val pairs = parseRawQueryPairs(parsed.rawQuery)
             val loginToken = pairs.firstOrNull { it.first == "loginToken" }?.second
             val returnedState = pairs.firstOrNull { it.first == "state" }?.second
 
             // Immediately strip both `loginToken` and `state` before any further validation.
             val remaining = pairs.filter { it.first != "loginToken" && it.first != "state" }
+            val callbackBase = "${parsed.scheme}://${parsed.rawAuthority}${parsed.rawPath}"
             val redactedUri = if (remaining.isEmpty()) {
-                DEFAULT_SSO_CALLBACK_URI
+                callbackBase
             } else {
                 val q = remaining.joinToString("&") { (k, v) ->
                     "${percentEncodeSegment(k)}=${percentEncodeSegment(v)}"
                 }
-                "$SSO_CALLBACK_SCHEME:/oauth2redirect?$q"
+                "$callbackBase?$q"
             }
 
             if (returnedState == null ||

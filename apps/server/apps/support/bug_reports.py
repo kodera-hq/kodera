@@ -685,7 +685,7 @@ def parse_bug_report_request(
     validation: list[tuple[str, str]] = []
 
     build_id = body["build_id"]
-    if not isinstance(build_id, str):
+    if not isinstance(build_id, str) or not 1 <= len(build_id) <= 64:
         validation.append(("/build_id", "invalid_pattern"))
     else:
         build_reasons = find_forbidden_diagnostic_field_reasons(
@@ -696,7 +696,7 @@ def parse_bug_report_request(
         )
         for reason in build_reasons:
             validation.append(("/build_id", reason))
-        if not (1 <= len(build_id) <= 64) or BUILD_ID_RE.fullmatch(build_id) is None:
+        if BUILD_ID_RE.fullmatch(build_id) is None:
             validation.append(("/build_id", "invalid_pattern"))
 
     component = body["component"]
@@ -704,7 +704,7 @@ def parse_bug_report_request(
         validation.append(("/component", "invalid_enum"))
 
     error_code = body["error_code"]
-    if not isinstance(error_code, str):
+    if not isinstance(error_code, str) or not 1 <= len(error_code) <= 80:
         validation.append(("/error_code", "invalid_pattern"))
     else:
         code_reasons = find_forbidden_diagnostic_field_reasons(
@@ -715,7 +715,7 @@ def parse_bug_report_request(
         )
         for reason in code_reasons:
             validation.append(("/error_code", reason))
-        if not (1 <= len(error_code) <= 80) or ERROR_CODE_RE.fullmatch(error_code) is None:
+        if ERROR_CODE_RE.fullmatch(error_code) is None:
             validation.append(("/error_code", "invalid_pattern"))
 
     device_class = body["device_class"]
