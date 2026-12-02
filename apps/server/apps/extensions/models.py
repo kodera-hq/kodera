@@ -228,12 +228,22 @@ class CoexistenceBridge(StoredModel):
             ),
             models.CheckConstraint(
                 name="extension_coexistence_source",
-                condition=Q(source__in=("slack", "discord")),
+                condition=Q(source__in=("slack", "discord", "matrix")),
             ),
             models.CheckConstraint(
                 name="extension_coexistence_ext_ids",
-                condition=Q(external_workspace_id__regex=r"^[A-Za-z0-9_.-]{1,128}$")
-                & Q(external_channel_id__regex=r"^[A-Za-z0-9_.-]{1,128}$"),
+                condition=(
+                    Q(source__in=("slack", "discord"))
+                    & Q(external_workspace_id__regex=r"^[A-Za-z0-9_.-]{1,128}$")
+                    & Q(external_channel_id__regex=r"^[A-Za-z0-9_.-]{1,128}$")
+                )
+                | (
+                    Q(source="matrix")
+                    & Q(external_workspace_id__regex=r"^[a-z0-9.-]{1,120}(?::[0-9]{1,5})?$")
+                    & Q(
+                        external_channel_id__regex=r"^(?=.{1,128}$)![A-Za-z0-9_./=-]{1,64}:[a-z0-9.-]{1,60}(?::[0-9]{1,5})?$"
+                    )
+                ),
             ),
         ]
 

@@ -191,6 +191,7 @@ export function WorkspaceMigratorPanel({
     setBridgeError(null)
     const selectedChannel = channels.find((item) => item.id === bridgeChannelId)
     const check = validateCoexistenceBridgeDraft({
+      source: bridgeSource,
       channelId: bridgeChannelId,
       isConfidentialChannel: Boolean(selectedChannel?.isConfidential),
       externalWorkspaceId,
@@ -437,7 +438,7 @@ export function WorkspaceMigratorPanel({
                 >
                   <option value="">{copy.chooseTargetChannel}</option>
                   {channels.map((channel) => (
-                    <option key={channel.id} value={channel.id}>
+                    <option key={channel.id} value={channel.id} disabled={channel.isConfidential}>
                       {channel.label}
                       {channel.isConfidential ? ` ${copy.confidentialSuffix}` : ''}
                     </option>
@@ -591,6 +592,11 @@ export function WorkspaceMigratorPanel({
         <div className="flex flex-col gap-4">
           <div className="flex flex-col gap-1">
             <span className="text-sm font-semibold text-c-ink">{copy.coexistenceHeading}</span>
+            {bridgeSource === 'matrix' && (
+              <p id={`${baseId}-matrix-hint`} className="text-xs text-c-ink-2">
+                {copy.matrixHint}
+              </p>
+            )}
             <p className="text-xs text-c-ink-2">{copy.coexistenceSubtitle}</p>
           </div>
 
@@ -617,6 +623,7 @@ export function WorkspaceMigratorPanel({
               >
                 <option value="slack">Slack</option>
                 <option value="discord">Discord</option>
+                <option value="matrix">{copy.matrixSource}</option>
               </select>
             </div>
 
@@ -636,7 +643,7 @@ export function WorkspaceMigratorPanel({
               >
                 <option value="">{copy.chooseBridgeChannel}</option>
                 {channels.map((channel) => (
-                  <option key={channel.id} value={channel.id}>
+                  <option key={channel.id} value={channel.id} disabled={channel.isConfidential}>
                     {channel.label}
                     {channel.isConfidential ? ` ${copy.confidentialSuffix}` : ''}
                   </option>
@@ -654,6 +661,8 @@ export function WorkspaceMigratorPanel({
                 type="text"
                 maxLength={128}
                 spellCheck={false}
+                placeholder={bridgeSource === 'matrix' ? 'matrix.partner.org' : 'T01WORKSPACE'}
+                aria-describedby={bridgeSource === 'matrix' ? `${baseId}-matrix-hint` : undefined}
                 value={externalWorkspaceId}
                 onChange={(event) => {
                   setExternalWorkspaceId(event.target.value)
@@ -673,6 +682,8 @@ export function WorkspaceMigratorPanel({
                 type="text"
                 maxLength={128}
                 spellCheck={false}
+                placeholder={bridgeSource === 'matrix' ? '!room:matrix.partner.org' : 'C01CHANNEL'}
+                aria-describedby={bridgeSource === 'matrix' ? `${baseId}-matrix-hint` : undefined}
                 value={externalChannelId}
                 onChange={(event) => {
                   setExternalChannelId(event.target.value)

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Kodera Core API
-  version: 0.67.0
+  version: 0.68.0
   summary: Control plane of kodera.io, consumed by kodera-web and by staff operators.
   description: |
     The Core API is the only backend of `kodera-web` (console ADR-0003) and the system of
@@ -11421,8 +11421,9 @@ paths:
     post:
       operationId: createCoexistenceBridge
       summary: Create a bounded live coexistence bridge on a non-confidential text channel
-      description: 'Creates a sealed Slack or Discord coexistence bridge pairing one active non-confidential text
-        channel with one external workspace/channel pair and a validated HTTPS outbound endpoint.'
+      description: 'Creates a sealed Slack, Discord or controlled external Matrix coexistence bridge pairing one active non-confidential text
+        channel with one external workspace/channel pair and a validated HTTPS outbound endpoint. Matrix rooms require
+        canonical !room:server IDs; mutable aliases and the local homeserver are refused.'
       tags:
       - Workspace
       x-kodera-scope: coexistence_bridge:create
@@ -11503,7 +11504,9 @@ paths:
       operationId: receiveCoexistenceEvent
       summary: Receive a signed external coexistence event for anti-echo Matrix delivery
       description: 'Public inbound endpoint exempt from OIDC bearer tokens and verified in constant time via HMAC-SHA256
-        within a 300-second replay window before JSON parsing. Enforces anti-echo loop guards, delivery-time owner/admin
+        within a 300-second replay window before JSON parsing or lifecycle disclosure. Matrix and Discord require v1;
+        legacy v0 signatures are accepted only for Slack. Relays suppress room-wide mentions and mark bridged events.
+        Enforces anti-echo loop guards, delivery-time owner/admin
         authority, and non-confidential target channel state.'
       tags:
       - Workspace
@@ -26070,6 +26073,7 @@ components:
       enum:
       - slack
       - discord
+      - matrix
     CoexistenceBridge:
       type: object
       additionalProperties: false
@@ -26094,15 +26098,17 @@ components:
         source:
           $ref: '#/components/schemas/CoexistenceBridgeSource'
         externalWorkspaceId:
+          description: Slack team or Discord guild ID, or canonical external Matrix server name (optional port); local homeservers are refused.
           type: string
           minLength: 1
           maxLength: 128
-          pattern: ^[A-Za-z0-9_.-]{1,128}$
+          pattern: ^(?:[A-Za-z0-9_.-]{1,128}|[a-z0-9.-]{1,120}(?::[0-9]{1,5})?)$
         externalChannelId:
+          description: Slack or Discord channel ID, or canonical Matrix room ID (!room) with a server suffix matching externalWorkspaceId.
           type: string
           minLength: 1
           maxLength: 128
-          pattern: ^[A-Za-z0-9_.-]{1,128}$
+          pattern: ^(?:[A-Za-z0-9_.-]{1,128}|![A-Za-z0-9_./=-]{1,64}:[a-z0-9.-]{1,60}(?::[0-9]{1,5})?)$
         outboundEndpoint:
           type: string
           format: uri
@@ -26164,15 +26170,17 @@ components:
         source:
           $ref: '#/components/schemas/CoexistenceBridgeSource'
         externalWorkspaceId:
+          description: Slack team or Discord guild ID, or canonical external Matrix server name (optional port); local homeservers are refused.
           type: string
           minLength: 1
           maxLength: 128
-          pattern: ^[A-Za-z0-9_.-]{1,128}$
+          pattern: ^(?:[A-Za-z0-9_.-]{1,128}|[a-z0-9.-]{1,120}(?::[0-9]{1,5})?)$
         externalChannelId:
+          description: Slack or Discord channel ID, or canonical Matrix room ID (!room) with a server suffix matching externalWorkspaceId.
           type: string
           minLength: 1
           maxLength: 128
-          pattern: ^[A-Za-z0-9_.-]{1,128}$
+          pattern: ^(?:[A-Za-z0-9_.-]{1,128}|![A-Za-z0-9_./=-]{1,64}:[a-z0-9.-]{1,60}(?::[0-9]{1,5})?)$
         outboundEndpoint:
           type: string
           format: uri
@@ -26183,7 +26191,7 @@ components:
     CoexistenceInboundEvent:
       type: object
       additionalProperties: true
-      description: Signed Slack Events API or Discord coexistence event payload verified via HMAC before parsing.
+      description: Signed Slack Events API, Discord or external Matrix room bridge event payload verified via HMAC before parsing. Matrix events accept origin, room_id, event_id, sender and m.text content.
     CoexistenceEventReceipt:
       type: object
       additionalProperties: false

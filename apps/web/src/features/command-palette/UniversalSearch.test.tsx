@@ -263,6 +263,7 @@ describe('universal workspace palette', () => {
       roles: 'Rôles et permissions',
       channels: 'Salons et dérogations de permissions',
       invites: 'Invitations',
+      enterprise: 'Gouvernance entreprise',
       moderation: 'Modération',
       audit: 'Journal d’audit',
     }
@@ -298,6 +299,23 @@ describe('universal workspace palette', () => {
     } finally {
       window.removeEventListener(WORKSPACE_COMMAND_EVENT, command)
     }
+  })
+  it('offers the enterprise console only to an allowed administrator', async () => {
+    const user = userEvent.setup()
+    render(
+      <OrganisationSwitchContext.Provider
+        value={{
+          memberships: [{ name: 'My studio', slug: 'studio', current: true }],
+          onSwitch: vi.fn(),
+          adminSections: ['enterprise'],
+        }}
+      >
+        <UniversalSearch entries={entries} shortcut onChoose={() => null} />
+      </OrganisationSwitchContext.Provider>
+    )
+    await user.keyboard('{Control>}k{/Control}')
+    await user.type(screen.getByRole('combobox'), 'Gouvernance entreprise')
+    expect(await screen.findByText('Gouvernance entreprise')).toBeVisible()
   })
   it('lists workspace files in their own group and opens them', async () => {
     const user = userEvent.setup()

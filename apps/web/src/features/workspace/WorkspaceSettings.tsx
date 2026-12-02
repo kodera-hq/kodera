@@ -63,6 +63,8 @@ import { WorkspaceMembersPanel } from './admin/WorkspaceMembersPanel'
 import { WorkspaceProfilePanel } from './admin/WorkspaceProfilePanel'
 import { WorkspaceRolesPanel, type RoleAuthority } from './admin/WorkspaceRolesPanel'
 
+const LazyEnterpriseGovernancePanel = lazy(() => import('./admin/EnterpriseGovernancePanel'))
+
 const LazyChannelGovernancePanel = lazy(() => import('./admin/ChannelGovernancePanel'))
 
 const LazySecurityPosturePanel = lazy(() =>
@@ -712,6 +714,14 @@ export default function WorkspaceSettings({
       case 'extensions':
         return (
           <ExtensionsCatalogPanel channels={runtime?.channels} organisationId={organisationId} />
+        )
+      case 'enterprise':
+        return canManage ? (
+          <Suspense fallback={null}>
+            <LazyEnterpriseGovernancePanel org={org} role={role} />
+          </Suspense>
+        ) : (
+          restricted
         )
       case 'posture':
         return canManage ? (

@@ -73,6 +73,9 @@ const MESSAGES = {
     coexistenceHeading: 'Nouveau pont de coexistence borné',
     coexistenceSubtitle:
       'Signature HMAC-SHA256 en temps constant (fenêtre 300 s), garde anti-boucle d’écho et refus strict des salons confidentiels.',
+    matrixSource: 'Matrix (fédération externe)',
+    matrixHint:
+      'Serveur Matrix externe uniquement. L’identifiant canonique du salon (!room:server) doit appartenir à ce serveur. Les notifications et messages du pont sont refusés.',
     bridgeSourceLabel: 'Plateforme distante',
     bridgeChannelLabel: 'Salon Kodera associé (texte non confidentiel)',
     chooseBridgeChannel: 'Sélectionner un salon non confidentiel',
@@ -184,6 +187,9 @@ const MESSAGES = {
     coexistenceHeading: 'Create bounded coexistence bridge',
     coexistenceSubtitle:
       'Constant-time HMAC-SHA256 verification (300 s window), anti-echo loop guard, and strict refusal on confidential channels.',
+    matrixSource: 'Matrix (External Federation)',
+    matrixHint:
+      'External Matrix servers only. The canonical room ID (!room:server) must belong to this server. Notices and bridge messages are refused.',
     bridgeSourceLabel: 'Remote platform',
     bridgeChannelLabel: 'Paired Kodera channel (non-confidential text)',
     chooseBridgeChannel: 'Choose a non-confidential channel',

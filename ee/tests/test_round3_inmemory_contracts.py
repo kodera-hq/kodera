@@ -255,7 +255,7 @@ def test_inmemory_oidc_callback_rfc7636_pkce_exchange_and_provider_error_burn(
     assert r_bad_sub.status_code == 403
     assert r_bad_sub.json()["code"] == "oidc_identity_mismatch"
 
-    # 4. `Mistral P2-1`: Explicit empty or invalid `KODERA_SAML_ALLOWED_OIDC_CLIENT_IDS` fails
+    # 4. Regression P2-1: Explicit empty or invalid `KODERA_SAML_ALLOWED_OIDC_CLIENT_IDS` fails
     #    closed (`400 invalid_client_id`) even when `client_id` is omitted (`None`) or `""`!
     for empty_allowlist in ("", ["invalid client!", "   "]):
         with override_settings(KODERA_SAML_ALLOWED_OIDC_CLIENT_IDS=empty_allowlist):
