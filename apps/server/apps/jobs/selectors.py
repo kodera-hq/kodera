@@ -169,3 +169,36 @@ def succeeded_tenant_transition(
         finished_at__gte=not_before,
         finished_at__lte=not_after,
     ).exists()
+
+
+def sovereign_order_job_status(
+    *,
+    organisation_id: UUID,
+    kind: str,
+    idempotency_key: str,
+    tenant_id: UUID | None = None,
+) -> str | None:
+    """Return the status of the exact per-order orchestration job, or None."""
+    qs = Job.objects.filter(
+        organisation_id=organisation_id,
+        kind=kind,
+        idempotency_key=idempotency_key,
+    )
+    if tenant_id is not None:
+        qs = qs.filter(tenant_id=tenant_id)
+    status: str | None = qs.values_list("status", flat=True).first()
+    return status
+
+
+def has_unfinished_tenant_jobs(
+    *,
+    organisation_id: UUID,
+    tenant_id: UUID,
+    non_terminal_statuses: tuple[str, ...],
+) -> bool:
+    """Whether any job scoped to `(organisation_id, tenant_id)` is still non-terminal."""
+    return Job.objects.filter(
+        organisation_id=organisation_id,
+        tenant_id=tenant_id,
+        status__in=non_terminal_statuses,
+    ).exists()

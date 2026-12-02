@@ -109,6 +109,7 @@ COMMANDS = [
     # Isolated backup/restore rehearsal guards and Enterprise FinOps attribution reconciliation.
     "rehearse_restore_guards",
     "reconcile_finops_attribution",
+    "activate_sovereign_cell",
 ]
 
 

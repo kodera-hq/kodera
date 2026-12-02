@@ -124,6 +124,16 @@ class LockedSettlementTenant:
     profile_ref: str | None
 
 
+@dataclass(frozen=True, slots=True)
+class LockedSovereignTenant:
+    id: UUID
+    organisation_id: UUID
+    status: str
+    region: str
+    profile_ref: str | None
+    is_default_community: bool
+
+
 def tenant_slug_is_reserved(slug: str) -> bool:
     return is_reserved_tenant_slug(slug)
 
@@ -183,6 +193,21 @@ def lock_tenant_for_settlement(*, tenant_id: UUID) -> LockedSettlementTenant | N
         status=row.status,
         region=row.region,
         profile_ref=row.profile_ref,
+    )
+
+
+def lock_tenant_for_sovereign_cell(*, tenant_id: UUID) -> LockedSovereignTenant | None:
+    """Lock `Tenant` row for operator Sovereign cell handover or slot release."""
+    row = Tenant.objects.select_for_update().filter(id=tenant_id).first()
+    if row is None:
+        return None
+    return LockedSovereignTenant(
+        id=row.id,
+        organisation_id=row.organisation_id,
+        status=row.status,
+        region=row.region,
+        profile_ref=row.profile_ref,
+        is_default_community=row.is_default_community,
     )
 
 
