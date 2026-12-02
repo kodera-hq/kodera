@@ -511,7 +511,16 @@ struct ChannelConversationView: View {
     let onBack: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedPhotos: [PhotosPickerItem] = []
+
+    static func timelineSpring(reduceMotion: Bool) -> Animation? {
+        guard !reduceMotion else { return nil }
+        return .spring(
+            response: KoderaTokens.Motion.snappy.response,
+            dampingFraction: KoderaTokens.Motion.snappy.dampingRatio
+        )
+    }
 
     private var palette: KoderaTokens.Palette {
         KoderaTokens.activePalette(for: colorScheme)
@@ -655,10 +664,7 @@ struct ChannelConversationView: View {
             .scrollDismissesKeyboard(.interactively)
             .onChange(of: model.messages.last?.key) { latestKey in
                 guard let latestKey else { return }
-                withAnimation(.spring(
-                    response: KoderaTokens.Motion.snappy.response,
-                    dampingFraction: KoderaTokens.Motion.snappy.dampingRatio
-                )) {
+                withAnimation(Self.timelineSpring(reduceMotion: reduceMotion)) {
                     proxy.scrollTo(latestKey, anchor: .bottom)
                 }
             }
@@ -821,6 +827,7 @@ private struct ConversationMessageRow: View {
     let onSelectEmoji: (String) -> Void
     let onRetrySend: (String) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var swipeOffset: CGFloat = 0
     @State private var didTriggerSwipeHaptic = false
 
@@ -1011,10 +1018,7 @@ private struct ConversationMessageRow: View {
                 }
                 .onEnded { _ in
                     didTriggerSwipeHaptic = false
-                    withAnimation(.spring(
-                        response: KoderaTokens.Motion.snappy.response,
-                        dampingFraction: KoderaTokens.Motion.snappy.dampingRatio
-                    )) {
+                    withAnimation(ChannelConversationView.timelineSpring(reduceMotion: reduceMotion)) {
                         swipeOffset = 0
                     }
                 }

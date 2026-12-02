@@ -27,6 +27,7 @@ it('contains only workspaces, workspace creation, administration and personal se
     </OrganisationSwitchContext.Provider>
   )
   await user.click(screen.getByRole('button', { name: 'Workspace' }))
+  expect(screen.getByRole('menu')).toHaveClass('surface-pop')
   expect(screen.getAllByRole('menuitemradio')).toHaveLength(2)
   expect(screen.getAllByRole('menuitem')).toHaveLength(3)
   expect(screen.getByRole('menuitemradio', { name: /Kodera Community/ })).toHaveAttribute(

@@ -123,7 +123,7 @@ export const BaseButton = forwardRef<HTMLButtonElement, BaseButtonProps>(functio
     variant !== 'tertiary' && BOX_FOCUS,
     SIZE[size],
     iconOnly ? SQUARE[size] : variant === 'tertiary' ? 'px-3' : 'px-4',
-    inactive && 'cursor-not-allowed',
+    inactive ? 'cursor-not-allowed' : 'tactile',
     className
   )
 

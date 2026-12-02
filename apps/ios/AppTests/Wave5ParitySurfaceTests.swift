@@ -686,6 +686,11 @@ final class Wave5ParitySurfaceTests: XCTestCase {
         }
         XCTAssertNil(model.noticeKey)
     }
+
+    func testTimelineSpringRespectsAccessibilityReduceMotion() {
+        XCTAssertNil(ChannelConversationView.timelineSpring(reduceMotion: true))
+        XCTAssertNotNil(ChannelConversationView.timelineSpring(reduceMotion: false))
+    }
 }
 
 private final class FaultyVaultTokenStore: TokenStore, @unchecked Sendable {

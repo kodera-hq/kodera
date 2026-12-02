@@ -1,5 +1,12 @@
 package io.kodera.android.session
 
+import android.provider.Settings
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -31,6 +38,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.clearAndSetSemantics
@@ -56,6 +64,7 @@ import io.kodera.android.proximity.ProximityVoluntaryCheckInScreen
 import io.kodera.android.proximity.VoluntaryProximitySessionController
 import io.kodera.android.ui.theme.CielBadgePill
 import io.kodera.android.ui.theme.CielGlassCard
+import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
@@ -88,14 +97,34 @@ fun SignedInScreen(
     onOpenChannel: ((WorkspaceChannel, String) -> Unit)? = null,
     onCloseChannel: (() -> Unit)? = null,
 ) {
-    if (activeConversation != null && onCloseChannel != null) {
-        ChannelConversationScreen(
-            controller = activeConversation,
-            onBack = onCloseChannel,
-        )
-        return
+    val context = LocalContext.current
+    val animatorScale = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1.0f)
+        }.getOrDefault(1.0f)
     }
-    val palette = LocalKoderaPalette.current
+    val conversationTarget = if (activeConversation != null && onCloseChannel != null) activeConversation else null
+    AnimatedContent(
+        targetState = conversationTarget,
+        transitionSpec = {
+            if (KoderaMotion.shouldAnimate(animatorScale)) {
+                fadeIn(animationSpec = KoderaMotion.gentleSpring()) togetherWith
+                    fadeOut(animationSpec = KoderaMotion.snappySpring())
+            } else {
+                EnterTransition.None togetherWith ExitTransition.None
+            }
+        },
+        contentKey = { it?.scope?.key },
+        label = "signedInSurfaceTransition",
+    ) { targetConversation ->
+        if (targetConversation != null && onCloseChannel != null) {
+            ChannelConversationScreen(
+                controller = targetConversation,
+                onBack = onCloseChannel,
+            )
+            return@AnimatedContent
+        }
+        val palette = LocalKoderaPalette.current
     val loadedOrganisationId = (workspace as? WorkspaceViewState.Loaded)?.snapshot?.organisationId
     Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
         Box(modifier = Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing), contentAlignment = Alignment.TopCenter) {
@@ -192,6 +221,7 @@ fun SignedInScreen(
                     })
                 }
             }
+        }
         }
     }
 }

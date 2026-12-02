@@ -4,9 +4,12 @@ import android.content.Context
 import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.StringRes
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -88,6 +91,7 @@ import io.kodera.android.domain.ReactionKeyValidator
 import io.kodera.android.domain.TrustPolicy
 import io.kodera.android.domain.UuidV7Identifier
 import io.kodera.android.ui.theme.CielBadgePill
+import io.kodera.android.ui.theme.KoderaMotion
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
@@ -948,11 +952,27 @@ private fun ConversationMessageItem(
     onRetrySend: (String) -> Unit,
 ) {
     val palette = LocalKoderaPalette.current
+    val context = LocalContext.current
     val density = LocalDensity.current
     val maxSwipePx = with(density) { KoderaTokens.Space.s12.toPx() }
     val thresholdPx = maxSwipePx * 0.85f
     var dragOffsetPx by remember(message.key) { mutableFloatStateOf(0f) }
+    var isDragging by remember(message.key) { mutableStateOf(false) }
     var didTriggerSwipe by remember(message.key) { mutableStateOf(false) }
+    val animatorScale = remember(context) {
+        runCatching {
+            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1.0f)
+        }.getOrDefault(1.0f)
+    }
+    val renderedOffsetPx by animateFloatAsState(
+        targetValue = dragOffsetPx,
+        animationSpec = if (isDragging || !KoderaMotion.shouldAnimate(animatorScale)) {
+            snap()
+        } else {
+            KoderaMotion.snappySpring()
+        },
+        label = "swipeReplyOffset",
+    )
 
     val selectedDesc = stringResource(R.string.conversation_reaction_selected)
     val notSelectedDesc = stringResource(R.string.conversation_reaction_not_selected)
@@ -960,18 +980,23 @@ private fun ConversationMessageItem(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .offset { IntOffset(dragOffsetPx.roundToInt(), 0) }
+            .offset { IntOffset(renderedOffsetPx.roundToInt(), 0) }
             .clip(RoundedCornerShape(KoderaTokens.Radius.lg))
             .background(palette.surface)
             .border(BorderStroke(KoderaTokens.Space.s1 / 4, palette.borderSoft), RoundedCornerShape(KoderaTokens.Radius.lg))
             .pointerInput(message.key, message.isRedacted) {
                 if (!message.isRedacted) {
                     detectHorizontalDragGestures(
+                        onDragStart = {
+                            isDragging = true
+                        },
                         onDragEnd = {
+                            isDragging = false
                             dragOffsetPx = 0f
                             didTriggerSwipe = false
                         },
                         onDragCancel = {
+                            isDragging = false
                             dragOffsetPx = 0f
                             didTriggerSwipe = false
                         },

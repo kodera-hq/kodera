@@ -99,13 +99,13 @@ export const Drawer = forwardRef<HTMLDivElement, DrawerProps>(function Drawer(
       {trigger === undefined ? null : <RadixDialog.Trigger asChild>{trigger}</RadixDialog.Trigger>}
       <RadixDialog.Portal container={container}>
         {/* `z-40`, as in `Dialog`: above the narrow layout's sticky bars. */}
-        <RadixDialog.Overlay className="fixed inset-0 z-40 bg-c-scrim" />
+        <RadixDialog.Overlay className="scrim-fade fixed inset-0 z-40 bg-c-scrim" />
         <RadixDialog.Content
           ref={ref}
           className={cx(
             'fixed z-40 flex flex-col border-c-border bg-c-elevated shadow-pop shadow-c-shadow-2',
             // The edge only where the panel meets the page, not along the viewport.
-            side === 'right' ? 'border-l' : 'border-t',
+            side === 'right' ? 'drawer-slide-right border-l' : 'drawer-slide-bottom border-t',
             FOCUS_GROUND_ELEVATED,
             SIDE[side],
             side === 'right' ? SIZE[size] : 'safe-area-bottom'

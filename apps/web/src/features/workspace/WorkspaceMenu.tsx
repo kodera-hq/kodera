@@ -44,7 +44,7 @@ export function WorkspaceMenu({
           aria-label={t('console.workspace.sidebar.action-switch-organisation', { name })}
           align="start"
           sideOffset={4}
-          className="z-50 max-h-screen min-w-shell-sidebar-width overflow-y-auto rounded-lg border border-c-border bg-c-elevated p-1 shadow-pop shadow-c-shadow-2"
+          className="surface-pop z-50 max-h-screen min-w-shell-sidebar-width overflow-y-auto rounded-lg border border-c-border bg-c-elevated p-1 shadow-pop shadow-c-shadow-2"
         >
           <Menu.Label className="px-3 py-2 text-xs font-semibold text-c-ink-3">
             {copy.workspaces}

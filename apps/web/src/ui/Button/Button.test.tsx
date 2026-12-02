@@ -274,6 +274,15 @@ describe('Button', () => {
     const button = screen.getByRole('button', { name: 'Continuer' })
     expect(button).toHaveClass('w-full')
     expect(button).toHaveClass('inline-flex')
+    expect(button).toHaveClass('tactile')
+  })
+
+  it('omits tactile press feedback while disabled or loading', () => {
+    const { rerender } = render(<Button disabled>Indisponible</Button>)
+    expect(screen.getByRole('button', { name: 'Indisponible' })).not.toHaveClass('tactile')
+
+    rerender(<Button loading>Chargement</Button>)
+    expect(screen.getByRole('button', { name: 'Chargement' })).not.toHaveClass('tactile')
   })
 
   describe('iconOnly', () => {
