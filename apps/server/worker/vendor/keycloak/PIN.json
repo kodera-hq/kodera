@@ -1,10 +1,10 @@
 {
   "repository": "kodera-hq/kodera-ops",
-  "commit": "702085563709e79afc0c1ef5092d0c4621442d6f",
+  "commit": "68f65f57c4de84880f4ba997f710be9f651cd811",
   "files": {
     "realm-apply.sh": {
       "source": "keycloak-ops/tools/realm-apply.sh",
-      "sha256": "3ebbc78fff6d4299af0c5580c0dfbfe4a4a5f27b65ead309708dd19bea3f0c45"
+      "sha256": "422c987456e358eaf0c750ab9bd9531f145c442ee1e15c89d6b8e076e3c743db"
     },
     "org-realm-template.json": {
       "source": "keycloak-ops/deploy/keycloak/realms/org-realm-template.json",

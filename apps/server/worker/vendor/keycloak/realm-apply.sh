@@ -1214,8 +1214,8 @@ require_loopback_listener_owner() {
         die "refused: no owned listener found on loopback port $port; no credential was sent" ;;
       "[::1]")   (( have_v6 == 1 || have_wild6 == 1 )) ||
         die "refused: no owned listener found on loopback port $port; no credential was sent" ;;
-      localhost) (( (have_v4 == 1 || have_wild4 == 1 || have_wild6 == 1) && (have_v6 == 1 || have_wild6 == 1) )) ||
-        die "refused: localhost:$port requires owned IPv4 and IPv6 listeners (or use http://127.0.0.1:$port); no credential was sent" ;;
+      localhost) (( have_v4 == 1 || have_wild4 == 1 || have_v6 == 1 || have_wild6 == 1 )) ||
+        die "refused: no owned listener found on loopback port $port; no credential was sent" ;;
     esac
   elif command -v lsof >/dev/null 2>&1; then
     while IFS= read -r line; do

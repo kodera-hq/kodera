@@ -2269,7 +2269,7 @@ class SamlService:
                         DELETE FROM public.ee_saml_pending_request WHERE relay_state IN (
                             SELECT relay_state FROM public.ee_saml_pending_request
                             WHERE organisation_id = %s AND expires_at <= %s
-                            LIMIT %s FOR UPDATE SKIP LOCKED
+                            LIMIT %s
                         )
                         """,
                         [idp.organisation_id, issued_at, MAX_PENDING_PER_TENANT],
