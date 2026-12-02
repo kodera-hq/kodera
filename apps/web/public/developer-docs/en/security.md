@@ -26,6 +26,14 @@ A theme code carries visual metadata. Base64 is not encryption; do not put secre
 
 > Only example templates belong in version control. Never commit environment secrets, private keys or live tenant identifiers.
 
+## Scoped agents and declarative community rules
+
+AgentPrincipal kda_ bearer tokens are shown only on creation or rotation. The server stores their SHA-256 digest and rechecks the active human owner/admin sponsor, workspace cutoff, granted message/thread scopes, channel allowlist and current confidentiality on each dispatch. Rotation and revocation immediately retire the old token; per-minute counters are atomic. Room-wide mentions are neutralized and agent actions retain sponsor attribution.
+
+Community Automation accepts only bounded onboarding, literal moderation, scheduled_digest and slash_command configurations. Rules cannot contain regex patterns, executable code or external webhooks, and cannot access confidential channels or assign privileged roles. The simulator evaluates member_joined, message_posted and slash_command events without writing data or delivering messages. Scheduled digest execution is separate from this configuration and simulation API.
+
+Community self-hosting opens all 25 active rules. Hosted workspaces include three starter rules; additional rules require an active entitlement or subscription. Only workspace owners and administrators manage agents, rules and simulations.
+
 ## Sources
 
 - [ARCHITECTURE.md](https://github.com/kodera-hq/kodera/blob/main/ARCHITECTURE.md)
@@ -37,3 +45,7 @@ A theme code carries visual metadata. Base64 is not encryption; do not put secre
 - [packages/synapse-policy/README.md](https://github.com/kodera-hq/kodera/blob/main/packages/synapse-policy/README.md)
 
 - [apps/web/src/features/sounds/synth.ts](https://github.com/kodera-hq/kodera/blob/main/apps/web/src/features/sounds/synth.ts)
+
+- [apps/server/apps/extensions/agent_principals.py](https://github.com/kodera-hq/kodera/blob/main/apps/server/apps/extensions/agent_principals.py)
+
+- [apps/server/apps/extensions/community_automation.py](https://github.com/kodera-hq/kodera/blob/main/apps/server/apps/extensions/community_automation.py)

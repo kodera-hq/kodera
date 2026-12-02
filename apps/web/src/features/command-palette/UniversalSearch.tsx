@@ -92,6 +92,7 @@ function SearchContents({
     'channels',
     'invites',
     'enterprise',
+    'agents',
     'moderation',
     'audit',
     'extensions',

@@ -109,3 +109,8 @@ def workspace_confidential_posture(
         empty_rekey_room_ids=empty_rekey,
         active_rekey_room_ids=active_rekey,
     )
+
+
+def is_confidential_channel(*, channel_id: UUID) -> bool:
+    """An E2EE room binding always excludes a channel from server-side automation."""
+    return Room.objects.filter(channel_id=channel_id).exists()

@@ -155,6 +155,10 @@ NOT_ON_CORE = frozenset({"agent"})
 # granting both invitation operations the four organisation roles.
 INVITATION_ROLES_SENTENCE = "Both operations also name the four organisation roles, deliberately"
 OVERRIDES: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
+    "sendAgentPrincipalMessage": (
+        frozenset({"anonymous"}),
+        ("Scoped agent delivery (`sendAgentPrincipalMessage`) is declared `anonymous` only with respect to OIDC.",),
+    ),
     "getSingleGuestChannel": (
         frozenset({"single_channel_guest"}),
         ("`single_channel_guest` reaches only `getSingleGuestChannel` in Core",),

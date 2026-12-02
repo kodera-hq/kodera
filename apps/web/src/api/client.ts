@@ -15,7 +15,10 @@ import createClient from 'openapi-fetch'
 import type { Middleware } from 'openapi-fetch'
 import { coreApiUrl, isDesktopBundledOrigin } from '../config'
 import { PROBLEM_TYPES, type ProblemType } from './generated/problems'
-import type { operations, paths } from './schema'
+import type { components, operations, paths } from './schema'
+
+export type AgentPrincipalRecord = components['schemas']['AgentPrincipal']
+export type CommunityAutomationRuleRecord = components['schemas']['CommunityAutomationRule']
 import type { AuthLifetime } from '../auth/AuthProvider'
 import type { AuthSessionSnapshot } from '../auth/AuthAdapter'
 

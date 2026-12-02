@@ -913,6 +913,14 @@ def record_workspace_quota_configured(
 
 
 AUDIT_FIELDS = {
+    "agent_principal_created": frozenset({"principal_id", "sponsor_membership_id"}),
+    "agent_principal_rotated": frozenset({"principal_id", "sponsor_membership_id"}),
+    "agent_principal_revoked": frozenset({"principal_id", "sponsor_membership_id"}),
+    "agent_principal_acted": frozenset({"principal_id", "sponsor_membership_id", "channel_id", "scope"}),
+    "community_automation_rule_created": frozenset({"rule_id", "kind"}),
+    "community_automation_rule_updated": frozenset({"rule_id", "kind"}),
+    "community_automation_rule_revoked": frozenset({"rule_id", "kind"}),
+
     "installed": frozenset({"generation"}),
     "rotated": frozenset({"generation", "previous_generation", "grace_expires_at"}),
     "revoked": frozenset(),

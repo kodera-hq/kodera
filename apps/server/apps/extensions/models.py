@@ -558,3 +558,90 @@ class WidgetActionReceipt(StoredModel):
         indexes = [
             models.Index(fields=["expires_at"], name="extension_widget_act_exp_idx"),
         ]
+
+
+class AgentPrincipal(StoredModel):
+    """A revocable, channel-scoped authority sponsored by a human administrator."""
+
+    organisation = models.ForeignKey(
+        "orgs.Organisation", on_delete=models.RESTRICT, related_name="+"
+    )
+    workspace = models.ForeignKey(
+        "workspaces.Workspace", on_delete=models.RESTRICT, related_name="agent_principals"
+    )
+    sponsor_membership = models.ForeignKey(
+        "orgs.Membership", on_delete=models.RESTRICT, related_name="+"
+    )
+    slug = models.CharField(max_length=63)
+    display_name = models.CharField(max_length=80)
+    description = models.CharField(max_length=280, default="", blank=True)
+    allowed_scopes = models.JSONField(default=list)
+    allowed_channel_ids = models.JSONField(default=list)
+    rate_limit_per_minute = models.PositiveSmallIntegerField(default=60)
+    window_started_at = models.DateTimeField(null=True, blank=True)
+    window_request_count = models.PositiveSmallIntegerField(default=0)
+    token_prefix = models.CharField(max_length=24)
+    token_sha256 = models.CharField(max_length=64, unique=True)
+    last_used_at = models.DateTimeField(null=True, blank=True)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        app_label = "extensions"
+        db_table = "extensions_agentprincipal"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["workspace", "slug"],
+                condition=Q(revoked_at__isnull=True),
+                name="extension_agent_slug_active_once",
+            ),
+            models.CheckConstraint(
+                name="extension_agent_slug_shape",
+                condition=Q(slug__regex=r"^[a-z0-9][a-z0-9-]{0,61}[a-z0-9]$"),
+            ),
+            models.CheckConstraint(
+                name="extension_agent_rate_limit",
+                condition=Q(rate_limit_per_minute__gte=1, rate_limit_per_minute__lte=600),
+            ),
+            models.CheckConstraint(
+                name="extension_agent_digest",
+                condition=Q(token_sha256__regex=r"^[a-f0-9]{64}$"),  # noqa: S106 - digest shape
+            ),
+        ]
+
+
+class CommunityAutomationRule(StoredModel):
+    """Closed declarative configuration; it contains no executable callbacks."""
+
+    organisation = models.ForeignKey(
+        "orgs.Organisation", on_delete=models.RESTRICT, related_name="+"
+    )
+    workspace = models.ForeignKey(
+        "workspaces.Workspace", on_delete=models.RESTRICT, related_name="community_automation_rules"
+    )
+    creator = models.ForeignKey("orgs.Membership", on_delete=models.RESTRICT, related_name="+")
+    channel = models.ForeignKey(
+        "workspaces.Channel", on_delete=models.RESTRICT, related_name="+", null=True, blank=True
+    )
+    name = models.CharField(max_length=80)
+    kind = models.CharField(max_length=24)
+    enabled = models.BooleanField(default=True)
+    config = models.JSONField(default=dict)
+    revoked_at = models.DateTimeField(null=True, blank=True)
+
+    class Meta:
+        app_label = "extensions"
+        db_table = "extensions_communityautomationrule"
+        constraints = [
+            models.CheckConstraint(
+                name="extension_automation_kind",
+                condition=Q(
+                    kind__in=("onboarding", "moderation", "scheduled_digest", "slash_command")
+                ),
+            ),
+            models.UniqueConstraint(
+                "workspace",
+                models.F("config__command"),
+                condition=Q(kind="slash_command", revoked_at__isnull=True),
+                name="extension_automation_command_once",
+            ),
+        ]

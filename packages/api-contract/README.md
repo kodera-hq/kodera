@@ -2,14 +2,14 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.68.0` and `agent-api.openapi.yaml` at `0.13.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.69.0` and `agent-api.openapi.yaml` at `0.13.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
 
 Licensed under `Apache-2.0`.
 
-## Controlled external Matrix coexistence 0.68.0
+## Controlled external Matrix coexistence 0.69.0
 
 Status: Implemented in source. `CoexistenceBridgeSource` adds `matrix`; workspace and
 channel identifiers admit external Matrix server names and canonical room IDs (`!room:server`), bounded

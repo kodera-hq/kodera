@@ -182,3 +182,20 @@ Migration 0017 admits Matrix identifiers. Downgrade first deletes Matrix replay 
 bridges, then restores the Slack/Discord-only constraints, with bounded database lock and
 statement timeouts in both directions. User triggers are disabled only for the transactional
 Matrix bridge/replay deletion and re-enabled before restoring constraints. Downgrade permanently removes Matrix bridge state.
+
+## Scoped principals and community automation
+
+Status: Implemented
+
+Agent principals have a mandatory human owner/admin sponsor, explicit non-confidential channel
+allowlists and a closed scope vocabulary. Creation and rotation return a one-time `kda_` token;
+only its SHA-256 digest and display prefix are stored. These responses bypass persisted
+idempotency replay storage. Dispatch serializes rate counters, rechecks sponsor authority and
+channel confidentiality, neutralizes collective mentions and writes sponsor-attributed audit
+evidence. The returned receipt describes local acceptance; it does not assert remote delivery.
+
+Community rules use closed configuration schemas capped at 8192 canonical UTF-8 bytes and 25
+active rules per workspace. Hosted workspaces include three starter rules; Community mode opens
+all 25. Evaluation is a deterministic dry run with bounded literal scans and no mutations.
+Digest scheduling, message delivery and automatic role assignment are separate execution work.
+Both resources participate in cutoff revocation, guarded retention and approved erasure.

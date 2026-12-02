@@ -9,6 +9,9 @@ import type { ExtensionsCatalogPanelProps } from '../extensions/ExtensionsCatalo
 import type { ReactElement, ReactNode } from 'react'
 import '../../i18n'
 import WorkspaceSettings from './WorkspaceSettings'
+import type { WorkspaceRead } from './queries'
+import { requireWorkspace } from './workspace'
+import { EXAMPLES } from '../../mocks/generated/examples'
 import { getLocalProfile } from '../profile/localProfile'
 
 const runtime = {
@@ -21,8 +24,9 @@ const runtime = {
   memberRole: () => 'member',
 }
 vi.mock('./settingsRuntime', () => ({ useWorkspaceSettingsRuntime: () => runtime }))
+const workspaceState = vi.hoisted(() => ({ data: undefined as WorkspaceRead | undefined }))
 vi.mock('./queries', () => ({
-  useWorkspaceQuery: () => ({ data: undefined }),
+  useWorkspaceQuery: () => ({ data: workspaceState.data }),
   useWorkspaceTenantQuery: () => ({ data: { hostingMode: 'community' } }),
 }))
 vi.mock('@tanstack/react-router', () => ({
@@ -119,6 +123,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   iam.roles = { roles: [], assignments: [] }
   directory.rows = []
+  workspaceState.data = undefined
 })
 
 it('persists profile changes and allows clearing the display name before typing', async () => {
@@ -234,6 +239,7 @@ it('gives owners a categorized administration rail and a switch back to personal
     'Invitations',
     'Posture de cybersécurité',
     'Gouvernance entreprise',
+    'Identités des agents',
     'Sécurité & modération',
     'Partenaires et invités',
     'Logs d’audit',
@@ -452,4 +458,42 @@ it.each(['org_owner', 'org_admin', 'org_member'] as const)(
 it.each(['org_admin', 'org_member'] as const)('hides workspace deletion from %s', (role) => {
   render(<WorkspaceSettings {...props} org="example" role={role} mode="admin" />)
   expect(screen.queryByRole('button', { name: 'Supprimer cet espace' })).not.toBeInTheDocument()
+})
+
+it('offers scoped agents only in owner and administrator settings', async () => {
+  const user = userEvent.setup()
+  const owner = render(
+    <WorkspaceSettings {...props} {...{ role: 'org_owner' as const }} mode="admin" />
+  )
+  expect(screen.getByRole('tab', { name: 'Identités des agents' })).toBeVisible()
+  await user.click(screen.getByRole('tab', { name: 'Identités des agents' }))
+  expect(await screen.findByRole('region', { name: 'Identités des agents' })).toBeVisible()
+  owner.unmount()
+  render(<WorkspaceSettings {...props} {...{ role: 'org_member' as const }} mode="admin" />)
+  expect(screen.queryByRole('tab', { name: 'Identités des agents' })).not.toBeInTheDocument()
+})
+
+it('takes automation channel choices from the canonical confidentiality projection', async () => {
+  const workspace = requireWorkspace(structuredClone(EXAMPLES['getWorkspace'].body))
+  const confidential = workspace.categories[0]?.channels[0]
+  if (!confidential) throw new Error('Missing fixture channel')
+  confidential.name = 'Secret room'
+  confidential.is_confidential = true
+  workspaceState.data = { workspace, requestId: undefined }
+  const user = userEvent.setup()
+  extensionsSpy.useRealPanel = true
+  try {
+    render(<WorkspaceSettings {...props} {...{ role: 'org_owner' as const }} mode="admin" />)
+    await user.click(screen.getByRole('tab', { name: 'Identités des agents' }))
+    expect(await screen.findByRole('checkbox', { name: 'general' })).toBeVisible()
+    expect(screen.queryByRole('checkbox', { name: 'Secret room' })).not.toBeInTheDocument()
+    await user.click(screen.getByRole('tab', { name: /Extensions/i }))
+    await user.click(await screen.findByRole('tab', { name: 'Automatisation' }))
+    const forms = await screen.findAllByRole('form')
+    expect(forms.length).toBeGreaterThan(0)
+    expect(screen.queryByRole('option', { name: 'Secret room' })).not.toBeInTheDocument()
+    expect(screen.getAllByRole('option', { name: 'general' })).toHaveLength(2)
+  } finally {
+    extensionsSpy.useRealPanel = false
+  }
 })

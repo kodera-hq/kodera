@@ -246,4 +246,25 @@ fresh drop-claim-override-sentence
 edit "$work/drop-claim-override-sentence/AUTHZ.md" 's/That operation also names `org_owner`, deliberately/That operation also names `org_owner`/'
 expect_refusal drop-claim-override-sentence "consumeOwnerClaim" "its override is not stated in"
 
+# 21. Scoped agent bearer delivery cannot inherit an interactive role.
+fresh agent-delivery-widened
+python3 - "$work/agent-delivery-widened/core-api.openapi.yaml" <<'PYTHON'
+import sys
+from pathlib import Path
+path = Path(sys.argv[1])
+text = path.read_text()
+start = text.index('      operationId: sendAgentPrincipalMessage')
+end = text.index('      parameters:', start)
+part = text[start:end]
+assert '        - anonymous' in part
+text = text[:start] + part.replace('        - anonymous', '        - anonymous\n        - org_member') + text[end:]
+path.write_text(text)
+PYTHON
+expect_refusal agent-delivery-widened "sendAgentPrincipalMessage" "override in"
+
+# 22. The bearer exception must remain stated in the matrix documentation.
+fresh agent-delivery-sentence
+edit "$work/agent-delivery-sentence/AUTHZ.md" 's/Scoped agent delivery/Agent delivery/'
+expect_refusal agent-delivery-sentence "sendAgentPrincipalMessage" "its override is not stated in"
+
 echo "self-test passed: $caught mutations caught, each by the message that names it"

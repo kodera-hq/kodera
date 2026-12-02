@@ -11,23 +11,41 @@ from django.core.exceptions import RequestDataTooBig
 from django.http import HttpRequest, HttpResponse
 
 from core.api.scopes import declares
-from services.identity.access_tokens import VerifiedAccessToken
+from services.identity.access_tokens import TokenVerificationError, VerifiedAccessToken
 
-from .. import coexistence, imports, marketplace, services, widgets
+from .. import (
+    agent_principals as agents,
+    coexistence,
+    community_automation as automation,
+    imports,
+    marketplace,
+    services,
+    widgets,
+)
 from ..wire import ExtensionRefusedError
 from . import http
 from .permissions import (
     CHECKOUT_MARKETPLACE_EXTENSION,
+    CREATE_AGENT_PRINCIPAL,
     CREATE_COEXISTENCE_BRIDGE,
+    CREATE_COMMUNITY_AUTOMATION_RULE,
+    EVALUATE_COMMUNITY_AUTOMATION_RULES,
     EXECUTE_WORKSPACE_IMPORT,
     INSTALL_MARKETPLACE_EXTENSION,
     INVOKE_CHANNEL_WIDGET_ACTION,
+    LIST_AGENT_PRINCIPALS,
     LIST_COEXISTENCE_BRIDGES,
+    LIST_COMMUNITY_AUTOMATION_RULES,
     LIST_MARKETPLACE_EXTENSIONS,
     PREVIEW_WORKSPACE_IMPORT,
     PUBLISH_MARKETPLACE_EXTENSION,
     RECEIVE_COEXISTENCE_EVENT,
+    REVOKE_AGENT_PRINCIPAL,
     REVOKE_COEXISTENCE_BRIDGE,
+    REVOKE_COMMUNITY_AUTOMATION_RULE,
+    ROTATE_AGENT_PRINCIPAL,
+    SEND_AGENT_PRINCIPAL_MESSAGE,
+    UPDATE_COMMUNITY_AUTOMATION_RULE,
 )
 
 MAX_INLINE_ARCHIVE_BYTES = 512 * 1024  # Strictly < 512 KiB inline preview cap.
@@ -473,4 +491,211 @@ def channel_widget_actions(
         operations=(INVOKE_CHANNEL_WIDGET_ACTION,),
         idempotent_post=False,
         require_admin=False,
+    )
+
+
+@declares(LIST_AGENT_PRINCIPALS, CREATE_AGENT_PRINCIPAL)
+def agent_principals(request: HttpRequest, organisation_id: UUID) -> HttpResponse:
+    def get(verified: VerifiedAccessToken, _req_id: str) -> HttpResponse:
+        return http.json_response(
+            agents.list_principals(verified=verified, organisation_id=organisation_id)
+        )
+
+    def post(verified: VerifiedAccessToken, _req_id: str) -> HttpResponse:
+        body = http.parse_json_body(
+            request,
+            fields={
+                "slug",
+                "displayName",
+                "description",
+                "allowedScopes",
+                "allowedChannelIds",
+                "rateLimitPerMinute",
+            },
+            required={"slug", "displayName", "allowedScopes", "allowedChannelIds"},
+        )
+        return http.json_response(
+            agents.create_principal(
+                verified=verified,
+                organisation_id=organisation_id,
+                slug=body["slug"],
+                display_name=body["displayName"],
+                description=body.get("description", ""),
+                allowed_scopes=body["allowedScopes"],
+                allowed_channel_ids=body["allowedChannelIds"],
+                rate_limit_per_minute=body.get("rateLimitPerMinute", 60),
+            ),
+            201,
+        )
+
+    # One-time bearer secrets must never enter the stored idempotency response cache.
+    return http.serve_authenticated(
+        request,
+        organisation_id=organisation_id,
+        handlers={"GET": get, "POST": post},
+        operations=(LIST_AGENT_PRINCIPALS, CREATE_AGENT_PRINCIPAL),
+        idempotent_post=False,
+    )
+
+
+@declares(ROTATE_AGENT_PRINCIPAL)
+def agent_principal_rotate(
+    request: HttpRequest, organisation_id: UUID, principal_id: UUID
+) -> HttpResponse:
+    def post(verified: VerifiedAccessToken, _req_id: str) -> HttpResponse:
+        return http.json_response(
+            agents.rotate_principal_token(
+                verified=verified, organisation_id=organisation_id, principal_id=principal_id
+            )
+        )
+
+    return http.serve_authenticated(
+        request,
+        organisation_id=organisation_id,
+        handlers={"POST": post},
+        operations=(ROTATE_AGENT_PRINCIPAL,),
+        idempotent_post=False,
+    )
+
+
+@declares(REVOKE_AGENT_PRINCIPAL)
+def agent_principal(
+    request: HttpRequest, organisation_id: UUID, principal_id: UUID
+) -> HttpResponse:
+    def delete(verified: VerifiedAccessToken, _req_id: str) -> HttpResponse:
+        agents.revoke_principal(
+            verified=verified, organisation_id=organisation_id, principal_id=principal_id
+        )
+        return HttpResponse(status=204)
+
+    return http.serve_authenticated(
+        request,
+        organisation_id=organisation_id,
+        handlers={"DELETE": delete},
+        operations=(REVOKE_AGENT_PRINCIPAL,),
+    )
+
+
+@declares(SEND_AGENT_PRINCIPAL_MESSAGE)
+def agent_principal_messages(request: HttpRequest) -> HttpResponse:
+    req_id = http.request_id(request)
+    try:
+        if request.method != "POST":
+            return http.finish(http.problem(405, req_id, allowed=["POST"]), req_id)
+        raw_token = http.bearer(request)
+        body = http.parse_json_body(
+            request,
+            fields={"channelId", "body", "threadRootEventId"},
+            required={"channelId", "body"},
+        )
+        receipt = agents.dispatch_agent_message(
+            raw_token=raw_token,
+            channel_id=http.parse_uuid(body["channelId"]),
+            body=body["body"],
+            thread_root_event_id=body.get("threadRootEventId"),
+        )
+        response = http.json_response(receipt, 201)
+    except TokenVerificationError:
+        response = http.problem(401, req_id)
+    except RequestDataTooBig:
+        response = http.problem(413, req_id)
+    except ExtensionRefusedError as refused:
+        response = http.problem(refused.status, req_id, reason=refused.reason)
+        if refused.status == 429:
+            response["Retry-After"] = "60"
+    return http.finish(response, req_id)
+
+
+@declares(LIST_COMMUNITY_AUTOMATION_RULES, CREATE_COMMUNITY_AUTOMATION_RULE)
+def community_automation_rules(request: HttpRequest, organisation_id: UUID) -> HttpResponse:
+    def get(verified: VerifiedAccessToken, _req_id: str) -> HttpResponse:
+        return http.json_response(
+            automation.list_rules(verified=verified, organisation_id=organisation_id)
+        )
+
+    def post(verified: VerifiedAccessToken, _req_id: str) -> HttpResponse:
+        body = http.parse_json_body(
+            request,
+            fields={"name", "kind", "config", "channelId", "enabled"},
+            required={"name", "kind", "config"},
+        )
+        return http.json_response(
+            automation.create_rule(
+                verified=verified,
+                organisation_id=organisation_id,
+                name=body["name"],
+                kind=body["kind"],
+                config=body["config"],
+                channel_id=http.parse_uuid(body["channelId"])
+                if body.get("channelId") is not None
+                else None,
+                enabled=body.get("enabled", True),
+            ),
+            201,
+        )
+
+    return http.serve_authenticated(
+        request,
+        organisation_id=organisation_id,
+        handlers={"GET": get, "POST": post},
+        operations=(LIST_COMMUNITY_AUTOMATION_RULES, CREATE_COMMUNITY_AUTOMATION_RULE),
+    )
+
+
+@declares(UPDATE_COMMUNITY_AUTOMATION_RULE, REVOKE_COMMUNITY_AUTOMATION_RULE)
+def community_automation_rule(
+    request: HttpRequest, organisation_id: UUID, rule_id: UUID
+) -> HttpResponse:
+    def patch(verified: VerifiedAccessToken, _req_id: str) -> HttpResponse:
+        body = http.parse_json_body(
+            request, fields={"name", "config", "channelId", "enabled"}, required=set()
+        )
+        if "channelId" in body:
+            channel_id = body.pop("channelId")
+            body["channel_id"] = http.parse_uuid(channel_id) if channel_id is not None else None
+        return http.json_response(
+            automation.update_rule(
+                verified=verified, organisation_id=organisation_id, rule_id=rule_id, **body
+            )
+        )
+
+    def delete(verified: VerifiedAccessToken, _req_id: str) -> HttpResponse:
+        automation.revoke_rule(verified=verified, organisation_id=organisation_id, rule_id=rule_id)
+        return HttpResponse(status=204)
+
+    return http.serve_authenticated(
+        request,
+        organisation_id=organisation_id,
+        handlers={"PATCH": patch, "DELETE": delete},
+        operations=(UPDATE_COMMUNITY_AUTOMATION_RULE, REVOKE_COMMUNITY_AUTOMATION_RULE),
+    )
+
+
+@declares(EVALUATE_COMMUNITY_AUTOMATION_RULES)
+def community_automation_evaluate(request: HttpRequest, organisation_id: UUID) -> HttpResponse:
+    def post(verified: VerifiedAccessToken, _req_id: str) -> HttpResponse:
+        body = http.parse_json_body(
+            request,
+            fields={"eventType", "channelId", "messageBody", "slashCommand"},
+            required={"eventType"},
+        )
+        return http.json_response(
+            automation.evaluate_rules(
+                verified=verified,
+                organisation_id=organisation_id,
+                event_type=body["eventType"],
+                channel_id=http.parse_uuid(body["channelId"])
+                if body.get("channelId") is not None
+                else None,
+                message_body=body.get("messageBody", ""),
+                slash_command=body.get("slashCommand", ""),
+            )
+        )
+
+    return http.serve_authenticated(
+        request,
+        organisation_id=organisation_id,
+        handlers={"POST": post},
+        operations=(EVALUATE_COMMUNITY_AUTOMATION_RULES,),
+        idempotent_post=False,
     )

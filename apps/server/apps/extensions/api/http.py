@@ -30,6 +30,7 @@ Handler = Callable[[VerifiedAccessToken, str], HttpResponse]
 PROBLEM_KINDS: dict[int, str] = {
     400: "malformed-request",
     401: "unauthenticated",
+    402: "payment-required",
     403: "forbidden",
     404: "not-found",
     405: "method-not-allowed",

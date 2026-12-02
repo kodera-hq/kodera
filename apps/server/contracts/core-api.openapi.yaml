@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Kodera Core API
-  version: 0.68.0
+  version: 0.69.0
   summary: Control plane of kodera.io, consumed by kodera-web and by staff operators.
   description: |
     The Core API is the only backend of `kodera-web` (console ADR-0003) and the system of
@@ -14468,6 +14468,526 @@ paths:
         '503':
           $ref: '#/components/responses/WorkspaceBusy'
 
+  /organisations/{organisation_id}/workspace/agent-principals:
+    get:
+      operationId: listAgentPrincipals
+      summary: listAgentPrincipals
+      description: Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+      tags:
+      - Workspace
+      x-kodera-scope: agent_principal:read
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      responses:
+        '200':
+          description: Operation completed.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentPrincipalListResponse'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          description: Workspace authority was cut off.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    post:
+      operationId: createAgentPrincipal
+      summary: createAgentPrincipal
+      description: Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+        The one-time accessToken is never cached in persisted idempotency responses. Rotation immediately
+        invalidates the previous token.
+      tags:
+      - Workspace
+      x-kodera-scope: agent_principal:create
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      responses:
+        '201':
+          description: Operation completed.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentPrincipalSecret'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          description: Workspace authority was cut off.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentPrincipalCreateRequest'
+  /organisations/{organisation_id}/workspace/agent-principals/{principal_id}/rotate:
+    post:
+      operationId: rotateAgentPrincipal
+      summary: rotateAgentPrincipal
+      description: Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+        The one-time accessToken is never cached in persisted idempotency responses. Rotation immediately
+        invalidates the previous token.
+      tags:
+      - Workspace
+      x-kodera-scope: agent_principal:act
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      - name: principal_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Operation completed.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentPrincipalSecret'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          description: Workspace authority was cut off.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /organisations/{organisation_id}/workspace/agent-principals/{principal_id}:
+    delete:
+      operationId: revokeAgentPrincipal
+      summary: revokeAgentPrincipal
+      description: Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+      tags:
+      - Workspace
+      x-kodera-scope: agent_principal:delete
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      - name: principal_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: Operation completed.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          description: Workspace authority was cut off.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /agent-principals/messages:
+    post:
+      operationId: sendAgentPrincipalMessage
+      summary: sendAgentPrincipalMessage
+      description: Scoped agent bearer authentication with live human sponsor and non-confidential channel
+        checks; atomic per-minute rate limit. Returns a sanitized local delivery receipt.
+      tags:
+      - Workspace
+      x-kodera-scope: agent_principal:act
+      x-kodera-authz:
+        roles:
+        - anonymous
+      parameters: []
+      responses:
+        '201':
+          description: Operation completed.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AgentPrincipalDeliveryReceipt'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          description: Workspace authority was cut off.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+      security:
+      - agentPrincipalBearer: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/AgentPrincipalMessageRequest'
+  /organisations/{organisation_id}/workspace/automation/rules:
+    get:
+      operationId: listCommunityAutomationRules
+      summary: listCommunityAutomationRules
+      description: Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+      tags:
+      - Workspace
+      x-kodera-scope: community_automation:read
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      responses:
+        '200':
+          description: Operation completed.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommunityAutomationListResponse'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          description: Workspace authority was cut off.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    post:
+      operationId: createCommunityAutomationRule
+      summary: createCommunityAutomationRule
+      description: Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+      tags:
+      - Workspace
+      x-kodera-scope: community_automation:create
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '201':
+          description: Operation completed.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommunityAutomationRule'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          description: Workspace authority was cut off.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '402':
+          description: Hosted starter quota requires an active entitlement or subscription.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommunityAutomationCreateRequest'
+  /organisations/{organisation_id}/workspace/automation/rules/{rule_id}:
+    patch:
+      operationId: updateCommunityAutomationRule
+      summary: updateCommunityAutomationRule
+      description: Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+      tags:
+      - Workspace
+      x-kodera-scope: community_automation:update
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      - name: rule_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Operation completed.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommunityAutomationRule'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          description: Workspace authority was cut off.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommunityAutomationUpdateRequest'
+    delete:
+      operationId: revokeCommunityAutomationRule
+      summary: revokeCommunityAutomationRule
+      description: Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+      tags:
+      - Workspace
+      x-kodera-scope: community_automation:delete
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      - name: rule_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '204':
+          description: Operation completed.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          description: Workspace authority was cut off.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+  /organisations/{organisation_id}/workspace/automation/evaluate:
+    post:
+      operationId: evaluateCommunityAutomationRules
+      summary: evaluateCommunityAutomationRules
+      description: 'Owner/admin only. Workspace-scoped, revocable authority; confidential channels are refused.
+        Zero-mutation dry-run: no idempotency record, message delivery, role assignment, audit write, or
+        schedule execution. Bounded literal evaluation is linear in input length.'
+      tags:
+      - Workspace
+      x-kodera-scope: community_automation:act
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      responses:
+        '200':
+          description: Operation completed.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/CommunityAutomationEvaluation'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '410':
+          description: Workspace authority was cut off.
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '413':
+          $ref: '#/components/responses/PayloadTooLarge'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/CommunityAutomationEvaluateRequest'
+
 components:
   x-audit-action-registry:
     description: Normative closed keys for the future Core writer guard in `docs/domain/AUDIT_TAXONOMY.md` §3; the current runtime does not yet reject an unregistered action, and this extension does not narrow the public AuditEvent wire schema.
@@ -14675,6 +15195,11 @@ components:
       - enduser.session_observed
 
   securitySchemes:
+    agentPrincipalBearer:
+      type: http
+      scheme: bearer
+      bearerFormat: kda_<48 lowercase hex>
+      description: Scoped agent secret verified against live sponsor and channel confidentiality.
     keycloakTenant:
       type: openIdConnect
       openIdConnectUrl: https://auth.kodera.io/realms/%7Brealm%7D/.well-known/openid-configuration
@@ -15190,6 +15715,767 @@ components:
         organisation_id: 6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f
 
   schemas:
+    AgentPrincipal:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - workspaceId
+      - slug
+      - displayName
+      - description
+      - sponsorMembershipId
+      - allowedScopes
+      - allowedChannelIds
+      - rateLimitPerMinute
+      - tokenPrefix
+      - lastUsedAt
+      - revokedAt
+      - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        workspaceId:
+          type: string
+          format: uuid
+        slug:
+          type: string
+          pattern: ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9](?![\s\S])
+        displayName:
+          type: string
+          maxLength: 80
+          minLength: 1
+        description:
+          type: string
+          maxLength: 280
+        sponsorMembershipId:
+          type: string
+          format: uuid
+        allowedScopes:
+          type: array
+          items:
+            type: string
+            enum:
+            - messages:read
+            - messages:write
+            - threads:write
+            - channels:read
+            - docs:read
+            - docs:write
+            - ephemeral:write
+            - commands:register
+          minItems: 1
+          maxItems: 8
+          uniqueItems: true
+        allowedChannelIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 1
+          maxItems: 50
+          uniqueItems: true
+        rateLimitPerMinute:
+          type: integer
+          minimum: 1
+          maximum: 600
+        tokenPrefix:
+          type: string
+          pattern: ^kda_[0-9a-f]{12}(?![\s\S])
+        lastUsedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        revokedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+      examples:
+      - id: 01910000-0000-7000-8000-000000000001
+        workspaceId: 01910000-0000-7000-8000-000000000001
+        slug: helper-agent
+        displayName: Helper
+        description: Scoped community helper
+        sponsorMembershipId: 01910000-0000-7000-8000-000000000001
+        allowedScopes:
+        - messages:write
+        allowedChannelIds:
+        - 01910000-0000-7000-8000-000000000001
+        rateLimitPerMinute: 60
+        tokenPrefix: kda_000000000000
+        lastUsedAt: null
+        revokedAt: null
+        createdAt: '2026-12-01T10:00:00Z'
+    AgentPrincipalSecret:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - workspaceId
+      - slug
+      - displayName
+      - description
+      - sponsorMembershipId
+      - allowedScopes
+      - allowedChannelIds
+      - rateLimitPerMinute
+      - tokenPrefix
+      - lastUsedAt
+      - revokedAt
+      - createdAt
+      - accessToken
+      properties:
+        id:
+          type: string
+          format: uuid
+        workspaceId:
+          type: string
+          format: uuid
+        slug:
+          type: string
+          pattern: ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9](?![\s\S])
+        displayName:
+          type: string
+          maxLength: 80
+          minLength: 1
+        description:
+          type: string
+          maxLength: 280
+        sponsorMembershipId:
+          type: string
+          format: uuid
+        allowedScopes:
+          type: array
+          items:
+            type: string
+            enum:
+            - messages:read
+            - messages:write
+            - threads:write
+            - channels:read
+            - docs:read
+            - docs:write
+            - ephemeral:write
+            - commands:register
+          minItems: 1
+          maxItems: 8
+          uniqueItems: true
+        allowedChannelIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 1
+          maxItems: 50
+          uniqueItems: true
+        rateLimitPerMinute:
+          type: integer
+          minimum: 1
+          maximum: 600
+        tokenPrefix:
+          type: string
+          pattern: ^kda_[0-9a-f]{12}(?![\s\S])
+        lastUsedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        revokedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        accessToken:
+          type: string
+          pattern: ^kda_[0-9a-f]{48}(?![\s\S])
+          description: One-time bearer secret, never persisted or returned by list. Store securely before
+            closing this response.
+      examples:
+      - id: 01910000-0000-7000-8000-000000000001
+        workspaceId: 01910000-0000-7000-8000-000000000001
+        slug: helper-agent
+        displayName: Helper
+        description: Scoped community helper
+        sponsorMembershipId: 01910000-0000-7000-8000-000000000001
+        allowedScopes:
+        - messages:write
+        allowedChannelIds:
+        - 01910000-0000-7000-8000-000000000001
+        rateLimitPerMinute: 60
+        tokenPrefix: kda_000000000000
+        lastUsedAt: null
+        revokedAt: null
+        createdAt: '2026-12-01T10:00:00Z'
+        accessToken: kda_000000000000000000000000000000000000000000000000
+    AgentPrincipalCreateRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - slug
+      - displayName
+      - allowedScopes
+      - allowedChannelIds
+      properties:
+        slug:
+          type: string
+          pattern: ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9](?![\s\S])
+        displayName:
+          type: string
+          maxLength: 80
+          minLength: 1
+        description:
+          type: string
+          maxLength: 280
+        allowedScopes:
+          type: array
+          items:
+            type: string
+            enum:
+            - messages:read
+            - messages:write
+            - threads:write
+            - channels:read
+            - docs:read
+            - docs:write
+            - ephemeral:write
+            - commands:register
+          minItems: 1
+          maxItems: 8
+          uniqueItems: true
+        allowedChannelIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 1
+          maxItems: 50
+          uniqueItems: true
+        rateLimitPerMinute:
+          type: integer
+          minimum: 1
+          maximum: 600
+    AgentPrincipalListResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - principals
+      properties:
+        principals:
+          type: array
+          items:
+            $ref: '#/components/schemas/AgentPrincipal'
+      examples:
+      - principals:
+        - id: 01910000-0000-7000-8000-000000000001
+          workspaceId: 01910000-0000-7000-8000-000000000001
+          slug: helper-agent
+          displayName: Helper
+          description: Scoped community helper
+          sponsorMembershipId: 01910000-0000-7000-8000-000000000001
+          allowedScopes:
+          - messages:write
+          allowedChannelIds:
+          - 01910000-0000-7000-8000-000000000001
+          rateLimitPerMinute: 60
+          tokenPrefix: kda_000000000000
+          lastUsedAt: null
+          revokedAt: null
+          createdAt: '2026-12-01T10:00:00Z'
+    AgentPrincipalMessageRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - channelId
+      - body
+      properties:
+        channelId:
+          type: string
+          format: uuid
+        body:
+          type: string
+          maxLength: 4000
+          minLength: 1
+        threadRootEventId:
+          type:
+          - string
+          - 'null'
+          minLength: 1
+          maxLength: 255
+    AgentPrincipalDeliveryReceipt:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - principalId
+      - slug
+      - sponsorMembershipId
+      - channelId
+      - sanitizedBody
+      - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        principalId:
+          type: string
+          format: uuid
+        slug:
+          type: string
+          pattern: ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9](?![\s\S])
+        sponsorMembershipId:
+          type: string
+          format: uuid
+        channelId:
+          type: string
+          format: uuid
+        sanitizedBody:
+          type: string
+          maxLength: 4800
+          minLength: 1
+        createdAt:
+          type: string
+          format: date-time
+      examples:
+      - id: 01910000-0000-7000-8000-000000000001
+        principalId: 01910000-0000-7000-8000-000000000001
+        slug: helper-agent
+        sponsorMembershipId: 01910000-0000-7000-8000-000000000001
+        channelId: 01910000-0000-7000-8000-000000000001
+        sanitizedBody: Welcome
+        createdAt: '2026-12-01T10:00:00Z'
+    CommunityAutomationKind:
+      type: string
+      enum:
+      - onboarding
+      - moderation
+      - scheduled_digest
+      - slash_command
+    CommunityOnboardingConfig:
+      type: object
+      additionalProperties: false
+      required:
+      - welcomeTemplate
+      - checklistItems
+      - assignableRoleIds
+      properties:
+        welcomeTemplate:
+          type: string
+          maxLength: 1000
+          minLength: 1
+        checklistItems:
+          type: array
+          items:
+            type: string
+            maxLength: 140
+            minLength: 1
+          minItems: 0
+          maxItems: 8
+        assignableRoleIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 0
+          maxItems: 10
+          uniqueItems: true
+    CommunityModerationConfig:
+      type: object
+      additionalProperties: false
+      required:
+      - blockedDomains
+      - blockedTerms
+      - maxLinksPerMessage
+      - maxMentionsPerMessage
+      - action
+      properties:
+        blockedDomains:
+          type: array
+          items:
+            type: string
+            maxLength: 253
+            minLength: 1
+          minItems: 0
+          maxItems: 50
+          uniqueItems: true
+        blockedTerms:
+          type: array
+          items:
+            type: string
+            minLength: 2
+            maxLength: 64
+          minItems: 0
+          maxItems: 50
+          uniqueItems: true
+        maxLinksPerMessage:
+          type: integer
+          minimum: 0
+          maximum: 20
+        maxMentionsPerMessage:
+          type: integer
+          minimum: 0
+          maximum: 20
+        action:
+          type: string
+          enum:
+          - flag
+          - quarantine
+          - reject
+    CommunityScheduledDigestConfig:
+      type: object
+      additionalProperties: false
+      required:
+      - cadence
+      - hourUtc
+      - headline
+      - includeChannelIds
+      properties:
+        cadence:
+          type: string
+          enum:
+          - daily
+          - weekly
+        hourUtc:
+          type: integer
+          minimum: 0
+          maximum: 23
+        headline:
+          type: string
+          maxLength: 140
+          minLength: 1
+        includeChannelIds:
+          type: array
+          items:
+            type: string
+            format: uuid
+          minItems: 1
+          maxItems: 20
+          uniqueItems: true
+    CommunitySlashCommandConfig:
+      type: object
+      additionalProperties: false
+      required:
+      - command
+      - description
+      - responseTemplate
+      - ephemeral
+      properties:
+        command:
+          type: string
+          pattern: ^/[a-z][a-z0-9-]{1,31}(?![\s\S])
+        description:
+          type: string
+          maxLength: 140
+          minLength: 1
+        responseTemplate:
+          type: string
+          maxLength: 1000
+          minLength: 1
+        ephemeral:
+          type: boolean
+    CommunityAutomationConfig:
+      oneOf:
+      - $ref: '#/components/schemas/CommunityOnboardingConfig'
+      - $ref: '#/components/schemas/CommunityModerationConfig'
+      - $ref: '#/components/schemas/CommunityScheduledDigestConfig'
+      - $ref: '#/components/schemas/CommunitySlashCommandConfig'
+      description: Closed declarative configuration, at most 8192 canonical UTF-8 JSON bytes. No code, patterns,
+        or webhooks. Kind must match this configuration.
+    CommunityAutomationRule:
+      type: object
+      additionalProperties: false
+      required:
+      - id
+      - workspaceId
+      - creatorMembershipId
+      - channelId
+      - name
+      - kind
+      - enabled
+      - config
+      - revokedAt
+      - createdAt
+      properties:
+        id:
+          type: string
+          format: uuid
+        workspaceId:
+          type: string
+          format: uuid
+        creatorMembershipId:
+          type: string
+          format: uuid
+        channelId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        name:
+          type: string
+          maxLength: 80
+          minLength: 1
+        kind:
+          $ref: '#/components/schemas/CommunityAutomationKind'
+        enabled:
+          type: boolean
+        config:
+          $ref: '#/components/schemas/CommunityAutomationConfig'
+        revokedAt:
+          type:
+          - string
+          - 'null'
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+      examples:
+      - id: 01910000-0000-7000-8000-000000000001
+        workspaceId: 01910000-0000-7000-8000-000000000001
+        creatorMembershipId: 01910000-0000-7000-8000-000000000001
+        channelId: null
+        name: Welcome
+        kind: onboarding
+        enabled: true
+        config:
+          welcomeTemplate: Welcome
+          checklistItems: []
+          assignableRoleIds: []
+        revokedAt: null
+        createdAt: '2026-12-01T10:00:00Z'
+    CommunityAutomationCreateRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - name
+      - kind
+      - config
+      properties:
+        name:
+          type: string
+          maxLength: 80
+          minLength: 1
+        kind:
+          $ref: '#/components/schemas/CommunityAutomationKind'
+        enabled:
+          type: boolean
+        config:
+          $ref: '#/components/schemas/CommunityAutomationConfig'
+        channelId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+    CommunityAutomationUpdateRequest:
+      type: object
+      additionalProperties: false
+      required: []
+      properties:
+        name:
+          type: string
+          maxLength: 80
+          minLength: 1
+        enabled:
+          type: boolean
+        config:
+          $ref: '#/components/schemas/CommunityAutomationConfig'
+        channelId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+      minProperties: 1
+    CommunityAutomationEntitlement:
+      type: object
+      additionalProperties: false
+      required:
+      - hostedBillingEnabled
+      - starterLimit
+      - maxRules
+      - activeCount
+      - unlimitedUnlocked
+      properties:
+        hostedBillingEnabled:
+          type: boolean
+        starterLimit:
+          type: integer
+          const: 3
+        maxRules:
+          type: integer
+          const: 25
+        activeCount:
+          type: integer
+          minimum: 0
+          maximum: 25
+        unlimitedUnlocked:
+          type: boolean
+    CommunityAutomationListResponse:
+      type: object
+      additionalProperties: false
+      required:
+      - rules
+      - entitlement
+      properties:
+        rules:
+          type: array
+          items:
+            $ref: '#/components/schemas/CommunityAutomationRule'
+        entitlement:
+          $ref: '#/components/schemas/CommunityAutomationEntitlement'
+      examples:
+      - rules:
+        - id: 01910000-0000-7000-8000-000000000001
+          workspaceId: 01910000-0000-7000-8000-000000000001
+          creatorMembershipId: 01910000-0000-7000-8000-000000000001
+          channelId: null
+          name: Welcome
+          kind: onboarding
+          enabled: true
+          config:
+            welcomeTemplate: Welcome
+            checklistItems: []
+            assignableRoleIds: []
+          revokedAt: null
+          createdAt: '2026-12-01T10:00:00Z'
+        entitlement:
+          hostedBillingEnabled: false
+          starterLimit: 3
+          maxRules: 25
+          activeCount: 1
+          unlimitedUnlocked: true
+    CommunityAutomationEvaluateRequest:
+      type: object
+      additionalProperties: false
+      required:
+      - eventType
+      properties:
+        eventType:
+          type: string
+          enum:
+          - member_joined
+          - message_posted
+          - slash_command
+        channelId:
+          type:
+          - string
+          - 'null'
+          format: uuid
+        messageBody:
+          type: string
+          maxLength: 4000
+        slashCommand:
+          type: string
+          maxLength: 33
+    CommunityAutomationEvaluation:
+      type: object
+      additionalProperties: false
+      required:
+      - decision
+      - matchedRules
+      - onboardingPreview
+      - commandResponse
+      properties:
+        decision:
+          type: string
+          enum:
+          - allow
+          - flag
+          - quarantine
+          - reject
+        matchedRules:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+            - id
+            - name
+            - kind
+            - action
+            properties:
+              id:
+                type: string
+                format: uuid
+              name:
+                type: string
+                maxLength: 80
+                minLength: 1
+              kind:
+                $ref: '#/components/schemas/CommunityAutomationKind'
+              action:
+                type: string
+                enum:
+                - preview
+                - respond
+                - flag
+                - quarantine
+                - reject
+        onboardingPreview:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required:
+            - ruleId
+            - welcomeTemplate
+            - checklistItems
+            - assignableRoleIds
+            properties:
+              ruleId:
+                type: string
+                format: uuid
+              welcomeTemplate:
+                type: string
+                maxLength: 1000
+                minLength: 1
+              checklistItems:
+                type: array
+                items:
+                  type: string
+                  maxLength: 140
+                  minLength: 1
+                minItems: 0
+                maxItems: 8
+                uniqueItems: true
+              assignableRoleIds:
+                type: array
+                items:
+                  type: string
+                  format: uuid
+                minItems: 0
+                maxItems: 10
+                uniqueItems: true
+        commandResponse:
+          oneOf:
+          - type: 'null'
+          - type: object
+            additionalProperties: false
+            required:
+            - ruleId
+            - body
+            - ephemeral
+            properties:
+              ruleId:
+                type: string
+                format: uuid
+              body:
+                type: string
+                maxLength: 1000
+                minLength: 1
+              ephemeral:
+                type: boolean
+      examples:
+      - decision: allow
+        matchedRules: []
+        onboardingPreview: []
+        commandResponse: null
     PartnerChannelProposal:
       type: object
       additionalProperties: false
