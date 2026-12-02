@@ -1,6 +1,7 @@
 import type { RefObject } from 'react'
 import { useTranslation } from 'react-i18next'
 import { ThreadPanel } from '../../ui/ThreadPanel/ThreadPanel'
+import { permitsPlaintext } from '../confidential/room-boundary'
 import type { MemberProfile } from '../profile/UserProfilePopover'
 import type { DraftChannel } from './draftChannel'
 import { NO_MESSAGES, profileRoleIn, type EspaceStoreLike } from './liveViewModel'
@@ -8,6 +9,7 @@ import type { MessageView } from './matrix/timeline'
 import type { MentionCandidate } from './mentions'
 import { ThreadComposer } from './MessageComposer'
 import { MessageRow, type MessageRowActions } from './MessageRow'
+import { deriveThreadTitle } from './threadTitle'
 
 export interface EspaceThreadPaneProps {
   activeStore: EspaceStoreLike
@@ -67,6 +69,13 @@ export function EspaceThreadPane({
   rowActions,
 }: EspaceThreadPaneProps) {
   const { t } = useTranslation()
+  const fallbackTitle = t('console.workspace.thread.title')
+  const boundary = activeRoomId === null ? undefined : activeStore.getRoomBoundary?.(activeRoomId)
+  const titlePermitted = boundary === undefined || permitsPlaintext(boundary)
+  const derivedSubject = deriveThreadTitle(threadRootMessage.body, fallbackTitle, titlePermitted)
+  const showDerivedSubject =
+    derivedSubject !== fallbackTitle && derivedSubject !== threadRootMessage.body.trim()
+  const channelLabel = directRoomId === null ? `# ${activeChannelName}` : `@${activeChannelName}`
   const onlineLabelFor = (sender: string) =>
     activeStore.isOnline?.(sender)
       ? simulation
@@ -77,9 +86,26 @@ export function EspaceThreadPane({
   return (
     <div className="row-span-3 row-start-1 flex min-h-0 narrow:contents">
       <ThreadPanel
-        label={t('console.workspace.thread.title')}
-        title={t('console.workspace.thread.title')}
-        channel={directRoomId === null ? `# ${activeChannelName}` : `@${activeChannelName}`}
+        label={fallbackTitle}
+        title={fallbackTitle}
+        channel={
+          showDerivedSubject ? (
+            <span className="inline-flex min-w-0 items-baseline gap-1">
+              <span className="shrink-0">{channelLabel}</span>
+              <span aria-hidden="true" className="shrink-0">
+                ·
+              </span>
+              <span
+                data-testid="thread-derived-title"
+                className="min-w-0 truncate font-medium text-c-ink-2"
+              >
+                {derivedSubject}
+              </span>
+            </span>
+          ) : (
+            channelLabel
+          )
+        }
         closeLabel={t('console.common.action-close')}
         onClose={onClose}
         returnFocusTo={returnFocusTo}

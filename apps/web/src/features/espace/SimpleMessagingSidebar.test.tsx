@@ -349,6 +349,7 @@ describe('SimpleMessagingSidebar & Workspace UI Mode', () => {
       unread: 0,
       lastActivityTs: 100,
       selected: false,
+      permitted: true,
       quarantined: false,
       excerpt: '',
     }

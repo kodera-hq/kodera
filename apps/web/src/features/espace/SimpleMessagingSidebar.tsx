@@ -30,6 +30,7 @@ import { ChannelContextMenu, type ChannelMenuTarget } from './ChannelContextMenu
 import {
   nameOf,
   isProximityChannel,
+  occupantsForRoom,
   roomForChannel,
   roomRowId,
   type EspaceStoreLike,
@@ -55,6 +56,7 @@ export interface SimpleFeedItem {
   readonly unread: number
   readonly lastActivityTs: number
   readonly selected: boolean
+  readonly permitted: boolean
   readonly quarantined: boolean
   readonly excerpt: string
   readonly direct?: DirectSummary | undefined
@@ -260,6 +262,7 @@ function SimpleMessagingSidebarView({
         unread,
         lastActivityTs: ts,
         selected: activeDirectRoomId === dm.roomId,
+        permitted,
         quarantined: !permitted,
         excerpt: !permitted
           ? copy.confidentialExcerpt
@@ -310,10 +313,15 @@ function SimpleMessagingSidebarView({
     if (!permitted) {
       excerpt = copy.confidentialExcerpt
     } else if (channel.kind === 'audio' && occupantCount > 0) {
-      excerpt =
+      const occupantNames = occupantsForRoom(room, t('console.workspace.members.unnamed'))
+        .slice(0, 3)
+        .map((occ) => occ.name)
+        .join(', ')
+      const countLabel =
         occupantCount === 1
           ? copy.activeCallSingle
           : copy.activeCallMany.replace('{count}', String(occupantCount))
+      excerpt = occupantNames ? `${countLabel} · ${occupantNames}` : countLabel
     } else {
       const mentionMsg = mentions > 0 ? messages.findLast((msg) => msg.mentionsMe) : undefined
       const previewMessage = mentionMsg ?? latest
@@ -330,6 +338,7 @@ function SimpleMessagingSidebarView({
       unread,
       lastActivityTs: ts,
       selected: activeDirectRoomId === null && channel.id === activeChannelId,
+      permitted,
       quarantined: !permitted,
       excerpt,
       channel:
@@ -535,7 +544,14 @@ function SimpleMessagingSidebarView({
                         ) : item.kind === 'audio' ? (
                           <span
                             aria-hidden="true"
-                            className="flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full bg-c-muted text-c-ink-2"
+                            className={cx(
+                              'flex h-[44px] w-[44px] shrink-0 items-center justify-center rounded-full',
+                              item.permitted &&
+                                !item.quarantined &&
+                                (item.room?.occupancy?.participants.length ?? 0) > 0
+                                ? 'bg-c-ok-soft text-c-ok-ink ring-1 ring-c-ok'
+                                : 'bg-c-muted text-c-ink-2'
+                            )}
                           >
                             <KoderaIcon name="calls" className="h-4 w-4 shrink-0" />
                           </span>
@@ -595,6 +611,34 @@ function SimpleMessagingSidebarView({
                               ) : null}
                               <span className="truncate">{item.excerpt}</span>
                             </span>
+                            {item.kind === 'audio' &&
+                            item.permitted &&
+                            !item.quarantined &&
+                            (item.room?.occupancy?.participants.length ?? 0) > 0 ? (
+                              <span
+                                data-testid={`simple-feed-voice-occupancy-${item.key}`}
+                                aria-hidden="true"
+                                className="flex shrink-0 items-center gap-1"
+                              >
+                                {occupantsForRoom(item.room, t('console.workspace.members.unnamed'))
+                                  .slice(0, 3)
+                                  .map((occ) => (
+                                    <MemberAvatar
+                                      key={occ.id}
+                                      name={occ.name}
+                                      identity={occ.id}
+                                      mxc={item.room?.avatars?.[occ.id]}
+                                      size="xs"
+                                      className="h-5 w-5"
+                                    />
+                                  ))}
+                                {(item.room?.occupancy?.participants.length ?? 0) > 3 ? (
+                                  <span className="rounded-full bg-c-ok-soft px-1 font-mono text-xs font-semibold text-c-ok-ink tabular-nums">
+                                    +{(item.room?.occupancy?.participants.length ?? 0) - 3}
+                                  </span>
+                                ) : null}
+                              </span>
+                            ) : null}
                             {badgeCount > 0 ? (
                               <span className="min-w-5 shrink-0 rounded-full bg-c-action px-2 text-center text-xs font-bold text-c-on-inverse tabular-nums">
                                 <span className="sr-only">

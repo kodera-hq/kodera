@@ -175,6 +175,7 @@ it.each(['docs', 'files'] as const)(
   async (effectiveCanvasMode) => {
     const snapshot = { channels: new Map(), rooms: [] } as unknown as EspaceSnapshot
     const props: EspaceCanvasPanesProps = {
+      org: 'org',
       effectiveCanvasMode,
       directRoomId: '!direct',
       docsCanvasSlot: undefined,

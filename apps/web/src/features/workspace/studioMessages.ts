@@ -2,6 +2,7 @@ export const studioMessages = {
   en: {
     addComment: 'Add comment',
     commentBody: 'Your comment',
+    emptyQuoteHint: 'Select text on the page to anchor a quote.',
     resolve: 'Resolve',
     reopen: 'Reopen',
     resolved: 'Resolved',
@@ -75,6 +76,7 @@ export const studioMessages = {
   fr: {
     addComment: 'Ajouter un commentaire',
     commentBody: 'Votre commentaire',
+    emptyQuoteHint: 'Sélectionnez un passage sur la page pour y ancrer le commentaire.',
     resolve: 'Résoudre',
     reopen: 'Rouvrir',
     resolved: 'Résolu',

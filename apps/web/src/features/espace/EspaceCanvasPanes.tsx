@@ -1,5 +1,6 @@
 import { DriveWorkspaceContext, type DriveDocumentRequest } from '../docs/DriveWorkspaceContext'
 import { permitsPlaintext, type RoomBoundary } from '../confidential/room-boundary'
+import { defaultDocumentCommentsStore } from '../docs/documentCommentsStore'
 import { purgeProtectedDocsOfflineDatabases } from '../docs/collabSession'
 import { lazy, Suspense, useEffect } from 'react'
 import type { ReactNode } from 'react'
@@ -21,7 +22,10 @@ const LazyExtensionsCatalogPanel = lazy(() =>
     default: module.ExtensionsCatalogPanel,
   }))
 )
-const LazyWorkspaceCollaborativeDocs = lazy(() => import('../docs/WorkspaceCollaborativeDocs'))
+const LazyWorkspaceCollaborativeDocs = lazy(() => {
+  void import('../docs/CollaborativeBlockEditor')
+  return import('../docs/WorkspaceCollaborativeDocs')
+})
 const LazyCallsSurfaceView = lazy(() =>
   import('./CallsSurfaceView').then((module) => ({ default: module.CallsSurfaceView }))
 )
@@ -32,6 +36,7 @@ const LazyCalendarSurfaceView = lazy(() =>
 )
 
 export interface EspaceCanvasPanesProps {
+  org: string
   roomBoundary?: RoomBoundary | undefined
   isConfidential?: boolean | undefined
   requestedDocument?: DriveDocumentRequest | undefined
@@ -67,6 +72,7 @@ export interface EspaceCanvasPanesProps {
 }
 
 export function EspaceCanvasPanes({
+  org,
   roomBoundary,
   isConfidential = false,
   requestedDocument,
@@ -100,24 +106,41 @@ export function EspaceCanvasPanes({
       .concat(workspace.uncategorised_channels ?? [])
     const purgeProtectedDocuments = () => {
       const latestSnapshot = activeStore.getSnapshot?.() ?? snapshot
-      const protectedDocuments = (
-        documents.length > 0 ? documents : (activeStore.getInitialDocuments?.().docs ?? [])
-      ).filter((doc) => {
-        const channel = channels.find((item) => item.id === doc.channelId)
-        const room = latestSnapshot.channels.get(doc.channelId)
-        const boundary =
-          room?.state === 'resolved'
-            ? (activeStore.getRoomBoundary?.(room.roomId) ??
-              latestSnapshot.rooms.find((entry) => entry.roomId === room.roomId)?.confidentiality)
+      const channelProtected = (channelId: string): boolean => {
+        const channel = channels.find((item) => item.id === channelId)
+        const resolved = latestSnapshot.channels.get(channelId)
+        const room =
+          resolved?.state === 'resolved'
+            ? latestSnapshot.rooms.find((entry) => entry.roomId === resolved.roomId)
             : undefined
-        return (
+        const boundary =
+          resolved?.state === 'resolved'
+            ? activeStore.getRoomBoundary?.(resolved.roomId)
+            : undefined
+        return Boolean(
           (channel && 'isConfidential' in channel && channel.isConfidential === true) ||
           channel?.is_confidential ||
-          (doc.channelId === activeChannel?.id &&
+          (channelId === activeChannel?.id &&
             (isConfidential || (roomBoundary !== undefined && !permitsPlaintext(roomBoundary)))) ||
-          (boundary !== undefined && !permitsPlaintext(boundary))
+          (boundary !== undefined && !permitsPlaintext(boundary)) ||
+          (resolved?.state === 'resolved' &&
+            (activeStore.getUnlockedEncryptedRoomSearchAuthority?.(resolved.roomId) ?? null) !==
+              null) ||
+          (room?.confidentiality !== undefined && !permitsPlaintext(room.confidentiality)) ||
+          (room && 'encrypted' in room && room.encrypted === true)
         )
-      })
+      }
+      const protectedDocuments = (
+        documents.length > 0 ? documents : (activeStore.getInitialDocuments?.().docs ?? [])
+      ).filter((doc) => channelProtected(doc.channelId))
+      defaultDocumentCommentsStore.purgeWhere(
+        (bucket) =>
+          bucket.orgSlug !== org ||
+          (Boolean(bucket.channelId) && channelProtected(bucket.channelId!)) ||
+          protectedDocuments.some(
+            (doc) => bucket.documentId === doc.id || bucket.documentId === `channel:${doc.id}`
+          )
+      )
       for (const doc of protectedDocuments) {
         for (const scopeKey of new Set(['local-workspace', workspace.organisation_id])) {
           if (scopeKey) purgeProtectedDocsOfflineDatabases(scopeKey, `channel:${doc.id}`)
@@ -127,7 +150,16 @@ export function EspaceCanvasPanes({
     const unsubscribe = activeStore.subscribe?.(purgeProtectedDocuments)
     purgeProtectedDocuments()
     return unsubscribe
-  }, [activeChannel?.id, activeStore, documents, isConfidential, roomBoundary, snapshot, workspace])
+  }, [
+    activeChannel?.id,
+    activeStore,
+    documents,
+    isConfidential,
+    roomBoundary,
+    snapshot,
+    workspace,
+    org,
+  ])
 
   return (
     <>
@@ -158,6 +190,7 @@ export function EspaceCanvasPanes({
           <DriveWorkspaceContext.Provider
             key={activeChannel?.id ?? 'workspace'}
             value={{
+              orgSlug: org,
               canvasMode: effectiveCanvasMode === 'files' ? 'files' : 'docs',
               navigationRequestKey,
               onDocumentRequestHandled,
@@ -184,7 +217,7 @@ export function EspaceCanvasPanes({
           >
             {docsCanvasSlot ?? (
               <Suspense fallback={<Skeleton shape="block" />}>
-                <LazyWorkspaceCollaborativeDocs initialSurface="drive" />
+                <LazyWorkspaceCollaborativeDocs org={org} initialSurface="drive" />
               </Suspense>
             )}
           </DriveWorkspaceContext.Provider>

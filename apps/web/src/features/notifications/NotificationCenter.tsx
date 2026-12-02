@@ -215,6 +215,7 @@ export function NotificationCenter({
   onSelectInvite,
   onOpenRoom,
   onOpenNotification,
+  onOpenUnifiedInbox,
 }: {
   source?: NotificationFeed
   store?: EspaceStoreLike
@@ -223,8 +224,11 @@ export function NotificationCenter({
   onOpenRoom?: ((roomId: string) => void) | undefined
   /** Opens what one of Core's notifications is about; it is marked read as it is opened. */
   onOpenNotification?: ((item: Notification) => void) | undefined
+  /** Opens the full Unified Inbox modal (`Cmd+I`). */
+  onOpenUnifiedInbox?: (() => void) | undefined
 }) {
-  const { t } = useTranslation()
+  const { t, i18n } = useTranslation()
+  const isEnglish = i18n.resolvedLanguage?.startsWith('en') === true
   const [open, setOpen] = useState(false)
   usePolling(source)
   const snapshot = useSyncExternalStore(source.subscribe, source.getSnapshot)
@@ -322,6 +326,22 @@ export function NotificationCenter({
             ))}
           </ul>
         )}
+        {onOpenRoom !== undefined ||
+        onOpenNotification !== undefined ||
+        onOpenUnifiedInbox !== undefined ? (
+          <Button
+            variant="secondary"
+            size="sm"
+            data-testid="open-unified-inbox-button"
+            onClick={() => {
+              setOpen(false)
+              if (onOpenUnifiedInbox) onOpenUnifiedInbox()
+              else window.dispatchEvent(new CustomEvent('kodera:open-unified-inbox'))
+            }}
+          >
+            {isEnglish ? 'Unified inbox (⌘I)' : 'Boîte de réception unifiée (⌘I)'}
+          </Button>
+        ) : null}
         <PushSwitch />
       </div>
     </Popover>
