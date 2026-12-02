@@ -1109,12 +1109,13 @@ impl NativeOidcServices {
             .map_err(|_| "matrix_loopback".to_string())?;
         let deadline = Instant::now()
             + Duration::from_millis(self.timeout_ms.clamp(50, INTERACTIVE_TIMEOUT_MS));
+        let mut last_invalid: Option<String> = None;
         loop {
             if launcher_failed.load(Ordering::SeqCst) {
                 return Err("oidc_browser".into());
             }
             if Instant::now() >= deadline {
-                return Err("matrix_loopback".into());
+                return Err(last_invalid.unwrap_or_else(|| "matrix_loopback".into()));
             }
             let (mut stream, peer) = match listener.accept() {
                 Ok(conn) => conn,
@@ -1144,8 +1145,9 @@ impl NativeOidcServices {
                     .min(Duration::from_secs(1)),
             ));
             let _ = stream.write_all(format!("HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nCache-Control: no-store\r\nContent-Security-Policy: default-src 'none'\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{text}", text.len()).as_bytes());
-            if let Ok(callback) = callback {
-                return Ok(json!({"ok":true,"callback_uri":callback}));
+            match callback {
+                Ok(callback) => return Ok(json!({"ok":true,"callback_uri":callback})),
+                Err(err) => last_invalid = Some(err),
             }
         }
     }

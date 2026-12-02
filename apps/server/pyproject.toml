@@ -16,7 +16,6 @@ dependencies = [
   "PyJWT[crypto]==2.15.1",
   "cryptography==50.0.2",
   "uuid6==2025.0.1",
-  "idna==3.19",
 ]
 
 [project.optional-dependencies]

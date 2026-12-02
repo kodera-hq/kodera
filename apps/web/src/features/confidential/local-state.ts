@@ -406,7 +406,10 @@ globalThis.addEventListener?.('kodera.confidential-state.wipe.v1', (event: Event
   localWipeSender = (event as Event & { senderRealmId?: string }).senderRealmId
   stopConfidentialState()
 })
-if (import.meta.env?.MODE !== 'test' && typeof BroadcastChannel === 'function') {
+if (
+  (import.meta as { env?: { MODE?: string } }).env?.MODE !== 'test' &&
+  typeof BroadcastChannel === 'function'
+) {
   try {
     const channel = new BroadcastChannel('kodera.confidential-state.wipe.v1')
     channel.onmessage = (event: MessageEvent<{ type?: string; senderRealmId?: string }>) => {
