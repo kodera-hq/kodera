@@ -28,20 +28,25 @@ from typing import Any
 from uuid import UUID
 
 from django.db import transaction
-from django.utils import timezone
 
 from apps.audit.services import record_tenant_status_event
 from apps.billing.models import Invoice, Order, Subscription
-from apps.billing.sovereign_settlement import SOVEREIGN_PROFILE_REF
-from apps.engine_intents.models import EngineAgentCredential
+from apps.billing.sovereign_settlement import (
+    PLAN_TIER_ENTERPRISE,
+    PLAN_TIER_SOVEREIGN,
+    SOVEREIGN_PROFILE_REF,
+)
+from apps.engine_intents.selectors import has_active_tenant_agent_credential
 from apps.identity.selectors import current_staff_grant
 from apps.identity.staff import StaffPrincipal
-from apps.jobs.models import Job
-from apps.orgs.models import Organisation
-from apps.tenancy.models import Tenant
+from apps.jobs.selectors import has_unfinished_tenant_jobs, sovereign_order_job_status
+from apps.orgs.selectors import lock_organisation_for_sovereign_cell
+from apps.tenancy.selectors import tenant_owner
+from apps.tenancy.services import lock_tenant_for_sovereign_cell, transition_tenant_status
 from core.api.edition import ENTERPRISE_EDITION, _ensure_ee_importable, active_edition
 
 OPERATOR = "staff_operator"
+ORG_STATE_ACTIVE = "active"
 MAX_REASON = 500
 _NON_TERMINAL_JOB_STATUSES = (
     "queued",
@@ -127,7 +132,7 @@ def activate_sovereign_cell(
             .first()
         )
         if order is None:
-            if not Tenant.objects.filter(id=tenant_id).exists():
+            if tenant_owner(tenant_id) is None:
                 raise SovereignCellRefusedError("no tenant has that id")
             raise SovereignCellRefusedError(
                 "no order names this tenant; unbilled pilot tenants use manage.py tenant_status"
@@ -158,7 +163,7 @@ def activate_sovereign_cell(
         if sub is None or sub.state != "active":
             raise SovereignCellRefusedError("the order subscription is not active")
 
-        tenant = Tenant.objects.select_for_update().filter(id=tenant_id).first()
+        tenant = lock_tenant_for_sovereign_cell(tenant_id=tenant_id)
         if tenant is None or tenant.organisation_id != order.organisation_id:
             raise SovereignCellRefusedError("no tenant has that id")
         if tenant.is_default_community:
@@ -168,27 +173,20 @@ def activate_sovereign_cell(
                 f"the tenant is {tenant.status}; sovereign cell activation requires provisioning"
             )
 
-        org = (
-            Organisation.objects.select_for_update()
-            .filter(id=tenant.organisation_id, deleted_at__isnull=True)
-            .first()
-        )
-        if org is None or org.state != Organisation.State.ACTIVE:
+        org = lock_organisation_for_sovereign_cell(organisation_id=tenant.organisation_id)
+        if org is None or org.state != ORG_STATE_ACTIVE:
             raise SovereignCellRefusedError("the tenant organisation is not active")
         if org.is_default_community:
             raise SovereignCellRefusedError(
                 "the default community organisation cannot be activated here"
             )
-        if org.plan_tier not in (Organisation.PlanTier.SOVEREIGN, Organisation.PlanTier.ENTERPRISE):
+        if org.plan_tier not in (PLAN_TIER_SOVEREIGN, PLAN_TIER_ENTERPRISE):
             raise SovereignCellRefusedError("organisation plan_tier is not sovereign or enterprise")
 
-        has_active_agent = EngineAgentCredential.objects.filter(
+        if not has_active_tenant_agent_credential(
             organisation_id=org.id,
-            tenant_ref=tenant.id,
-            state="active",
-            revoked_at__isnull=True,
-        ).exists()
-        if not has_active_agent:
+            tenant_id=tenant.id,
+        ):
             raise SovereignCellRefusedError("no active tenant agent credential is enrolled")
 
         bound_slot_id: str | None = None
@@ -224,27 +222,27 @@ def activate_sovereign_cell(
             f"sovereign-provision-key:{order.id}".encode("ascii")
         ).hexdigest()
         if bound_slot_id is not None:
-            order_job = Job.objects.filter(
+            order_job_status = sovereign_order_job_status(
                 organisation_id=org.id,
                 kind="realm_create",
                 idempotency_key=realm_idem,
-            ).first()
+            )
         else:
-            order_job = Job.objects.filter(
+            order_job_status = sovereign_order_job_status(
                 organisation_id=org.id,
-                tenant_id=tenant.id,
                 kind="provision",
                 idempotency_key=prov_idem,
-            ).first()
-        if order_job is None or order_job.status != "succeeded":
+                tenant_id=tenant.id,
+            )
+        if order_job_status != "succeeded":
             raise SovereignCellRefusedError(
                 "required per-order realm_create or provision job has not succeeded yet"
             )
-        if Job.objects.filter(
+        if has_unfinished_tenant_jobs(
             organisation_id=org.id,
             tenant_id=tenant.id,
-            status__in=_NON_TERMINAL_JOB_STATUSES,
-        ).exists():
+            non_terminal_statuses=_NON_TERMINAL_JOB_STATUSES,
+        ):
             raise SovereignCellRefusedError(
                 "an orchestration job for this sovereign cell is still unfinished"
             )
@@ -254,13 +252,11 @@ def activate_sovereign_cell(
             ("provisioning", "ready", "tenant.ready"),
             ("ready", "active", "tenant.activated"),
         ):
-            now = timezone.now()
-            moved = Tenant.objects.filter(id=tenant.id, status=before).update(
-                status=after,
-                status_changed_at=now,
-                updated_at=now,
-            )
-            if moved != 1:
+            if not transition_tenant_status(
+                tenant_id=tenant.id,
+                expected_status=before,
+                next_status=after,
+            ):
                 raise RuntimeError(f"tenant {tenant.id} was not {before}; nothing written")
             meta: dict[str, object] = {
                 "from": before,
@@ -345,12 +341,15 @@ def release_sovereign_cell_slot(
                 raise SovereignCellRefusedError(
                     "claimed slot order or bound sovereign tenant cannot be verified"
                 )
-            tenant = Tenant.objects.select_for_update().filter(id=order.tenant_id).first()
+            tenant = lock_tenant_for_sovereign_cell(tenant_id=order.tenant_id)
             if tenant is None:
                 raise SovereignCellRefusedError(
                     "claimed slot order or bound sovereign tenant cannot be verified"
                 )
-            Organisation.objects.select_for_update().filter(id=tenant.organisation_id).first()
+            lock_organisation_for_sovereign_cell(
+                organisation_id=tenant.organisation_id,
+                include_deleted=True,
+            )
             if tenant.status not in ("deleted", "failed"):
                 raise SovereignCellRefusedError(
                     f"bound sovereign tenant is still {tenant.status}; cannot release slot"

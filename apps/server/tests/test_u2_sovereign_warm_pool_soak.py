@@ -434,8 +434,16 @@ def test_u2_sovereign_sub_60s_fast_claim_cell_activation_and_fail_closed_guards(
         )
 
     # Guard 5: Reversed/underpaid invoice is refused.
+    inv.refresh_from_db()
     orig_paid = inv.amount_paid_minor
-    Invoice.objects.filter(id=inv.id).update(state="issued", amount_paid_minor=0)
+    orig_paid_at = inv.paid_at
+    assert orig_paid == inv.total_incl_vat_minor
+    assert orig_paid_at is not None
+    Invoice.objects.filter(id=inv.id).update(
+        state="issued",
+        amount_paid_minor=0,
+        paid_at=None,
+    )
     with pytest.raises(CommandError, match="invoice is not settled in full"):
         call_command(
             cmd,
@@ -448,7 +456,11 @@ def test_u2_sovereign_sub_60s_fast_claim_cell_activation_and_fail_closed_guards(
             "pre-warmed cell verified",
             stdout=StringIO(),
         )
-    Invoice.objects.filter(id=inv.id).update(state="paid", amount_paid_minor=orig_paid)
+    Invoice.objects.filter(id=inv.id).update(
+        state="paid",
+        amount_paid_minor=orig_paid,
+        paid_at=orig_paid_at,
+    )
 
     # Happy Path: `< 60 s` Sovereign cell handover (`provisioning -> ready -> active`)!
     act_out = StringIO()

@@ -765,3 +765,31 @@ def membership_state_and_role(*, membership_id: UUID) -> tuple[str, str]:
     """Return `(state, role)` for `membership_id` without exporting `Membership`."""
     row = Membership.objects.values_list("state", "role").get(id=membership_id)
     return str(row[0]), str(row[1])
+
+
+@dataclass(frozen=True, slots=True)
+class LockedOrganisationState:
+    id: UUID
+    state: str
+    plan_tier: str
+    is_default_community: bool
+    deleted_at: datetime | None
+
+
+def lock_organisation_for_sovereign_cell(
+    *, organisation_id: UUID, include_deleted: bool = False
+) -> LockedOrganisationState | None:
+    """Lock `Organisation` row in the caller's transaction without exporting `Organisation`."""
+    qs = Organisation.objects.select_for_update().filter(id=organisation_id)
+    if not include_deleted:
+        qs = qs.filter(deleted_at__isnull=True)
+    row = qs.values_list("id", "state", "plan_tier", "is_default_community", "deleted_at").first()
+    if row is None:
+        return None
+    return LockedOrganisationState(
+        id=row[0],
+        state=str(row[1]),
+        plan_tier=str(row[2]),
+        is_default_community=bool(row[3]),
+        deleted_at=row[4],
+    )

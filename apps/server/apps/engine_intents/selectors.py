@@ -51,3 +51,13 @@ def latest_channel_set_had_moderation(*, organisation_id: UUID) -> bool:
         .first()
     )
     return bool(isinstance(latest, dict) and "banned_subjects" in latest)
+
+
+def has_active_tenant_agent_credential(*, organisation_id: UUID, tenant_id: UUID) -> bool:
+    """Whether an active, unrevoked credential is enrolled for `(organisation_id, tenant_id)`."""
+    return EngineAgentCredential.objects.filter(
+        organisation_id=organisation_id,
+        tenant_ref=tenant_id,
+        state="active",
+        revoked_at__isnull=True,
+    ).exists()
