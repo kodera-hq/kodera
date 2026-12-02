@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import {
   ExtensionSdkError,
   MANIFEST_SCHEMA_VERSION,
+  createWebhookHandler,
   defineSlashCommand,
   parseCommandInvocation,
   validateEndpointUrl,
@@ -281,7 +282,11 @@ export function verifyTeamsWebhookSignature({
 export const teamsSlashCommand = defineSlashCommand({
   name: 'teams-bridge',
   description: 'Share a Microsoft Teams thread summary or inspect channel coexistence status',
-  handler(rawText) {
+  handler(input) {
+    const rawText =
+      typeof input === 'string'
+        ? input
+        : `/teams-bridge ${String(input?.args ?? '')}`.trim();
     const parsed = parseCommandInvocation(rawText);
     const sub = parsed.args[0] ?? 'status';
     if (sub === 'status') {
@@ -296,3 +301,44 @@ export const teamsSlashCommand = defineSlashCommand({
     };
   },
 });
+
+export const slashCommand = teamsSlashCommand;
+
+export function createExtensionWebhookHandler(config) {
+  const defaultChannelId = config.defaultChannelId ?? 'chan_general';
+  return createWebhookHandler({
+    secret: config.secret,
+    client: config.client,
+    handlers: {
+      'message.created': async (payload, { client }) => {
+        const card = formatTeamsBridgeCard({
+          teamId: payload.teamId ?? 'team_default',
+          channelId: payload.teamsChannelId ?? '19:general@thread.tacv2',
+          authorName: payload.authorName ?? 'Teams Member',
+          body: payload.body ?? '',
+          replyToId: payload.replyToId ?? null,
+          webUrl: payload.webUrl ?? null,
+          isConfidentialChannel: payload.isConfidentialChannel === true,
+        });
+        const activeClient = client ?? config.client;
+        const targetChannel = String(payload.channelId ?? defaultChannelId);
+        if (activeClient) {
+          const delivery = await activeClient.postChannelMessage({
+            channelId: targetChannel,
+            text: card.formattedText,
+          });
+          return { posted: true, ...card, delivery };
+        }
+        return { posted: false, ...card };
+      },
+      'command.invoked': async (payload) => {
+        return teamsSlashCommand.handler({
+          command: 'teams-bridge',
+          args: String(payload.args ?? ''),
+          channelId: String(payload.channelId ?? defaultChannelId),
+          actorId: String(payload.actorId ?? 'usr_member'),
+        });
+      },
+    },
+  });
+}
