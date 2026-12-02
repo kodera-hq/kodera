@@ -1240,7 +1240,7 @@ N4_VERSION = "0.69.0"
 # Rebound at 0.66.0: WorkspaceImportSource adds markdown; N4 assurance guards unchanged.
 # Rebound at 0.67.0: WorkspaceTemplateId adds hackathon, higher-education, and nonprofit-foundation; N4 assurance guards unchanged.
 # Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; N4 assurance guards unchanged.
-N4_OLD_CONTRACT = "6ac2c2b44d217f82787296cf673ebcf51a9c7c79b82f85b22541c34bb1f34ea6"
+N4_OLD_CONTRACT = "a056291ce80dc8251de0be074a4387f7c96c8f803a00df17c2035899e4935aa8"
 # Rebound at 0.20.0 (2026-10-22): CONVENTIONS.md §6 gains the order-in-progress and invoice-issued rows and a changelog line.
 # Rebound at 0.24.0 (2026-10-22): CONVENTIONS.md §6's invoice-issued row narrowed, and a changelog line.
 # Rebound at 0.28.0: CONVENTIONS.md §6 gains the identity-unknown row and a changelog line.

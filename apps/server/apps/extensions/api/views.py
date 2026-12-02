@@ -619,20 +619,18 @@ def community_automation_rules(request: HttpRequest, organisation_id: UUID) -> H
             fields={"name", "kind", "config", "channelId", "enabled"},
             required={"name", "kind", "config"},
         )
-        return http.json_response(
-            automation.create_rule(
-                verified=verified,
-                organisation_id=organisation_id,
-                name=body["name"],
-                kind=body["kind"],
-                config=body["config"],
-                channel_id=http.parse_uuid(body["channelId"])
-                if body.get("channelId") is not None
-                else None,
-                enabled=body.get("enabled", True),
-            ),
-            201,
+        payload = automation.create_rule(
+            verified=verified,
+            organisation_id=organisation_id,
+            name=body["name"],
+            kind=body["kind"],
+            config=body["config"],
+            channel_id=http.parse_uuid(body["channelId"])
+            if body.get("channelId") is not None
+            else None,
+            enabled=body.get("enabled", True),
         )
+        return http.json_response(payload, 201, etag=payload["etag"])
 
     return http.serve_authenticated(
         request,
@@ -647,17 +645,21 @@ def community_automation_rule(
     request: HttpRequest, organisation_id: UUID, rule_id: UUID
 ) -> HttpResponse:
     def patch(verified: VerifiedAccessToken, _req_id: str) -> HttpResponse:
+        if_match = http.require_if_match(request)
         body = http.parse_json_body(
             request, fields={"name", "config", "channelId", "enabled"}, required=set()
         )
         if "channelId" in body:
             channel_id = body.pop("channelId")
             body["channel_id"] = http.parse_uuid(channel_id) if channel_id is not None else None
-        return http.json_response(
-            automation.update_rule(
-                verified=verified, organisation_id=organisation_id, rule_id=rule_id, **body
-            )
+        payload = automation.update_rule(
+            verified=verified,
+            organisation_id=organisation_id,
+            rule_id=rule_id,
+            if_match=if_match,
+            **body,
         )
+        return http.json_response(payload, etag=payload["etag"])
 
     def delete(verified: VerifiedAccessToken, _req_id: str) -> HttpResponse:
         automation.revoke_rule(verified=verified, organisation_id=organisation_id, rule_id=rule_id)

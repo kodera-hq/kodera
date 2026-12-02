@@ -571,12 +571,31 @@ def test_admin_http_one_time_secrets_and_zero_mutation_simulator(context, settin
     assert evaluated.status_code == 200 and evaluated.json()["onboardingPreview"]
     assert IdempotencyRecord.objects.count() == count
     assert AuditEvent.objects.count() == audit_count
+    assert (
+        client.patch(
+            root + "automation/rules/" + added.json()["id"],
+            data=json.dumps({"enabled": False}),
+            **headers,
+        ).status_code
+        == 428
+    )
+    assert (
+        client.patch(
+            root + "automation/rules/" + added.json()["id"],
+            data=json.dumps({"enabled": False}),
+            HTTP_IF_MATCH='"stale"',
+            **headers,
+        ).status_code
+        == 412
+    )
     updated = client.patch(
         root + "automation/rules/" + added.json()["id"],
         data=json.dumps({"enabled": False, "channelId": None}),
+        HTTP_IF_MATCH=added.headers["ETag"],
         **headers,
     )
     assert updated.status_code == 200 and updated.json()["enabled"] is False
+    assert updated.headers["ETag"] != added.headers["ETag"]
     assert (
         client.delete(root + "automation/rules/" + added.json()["id"], **headers).status_code == 204
     )

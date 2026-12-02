@@ -27,31 +27,42 @@ export interface AgentPrincipalsTransport {
   rotate(id: string): Promise<AgentSecret>
   revoke(id: string): Promise<void>
 }
-const path = '/organisations/{organisation_id}/workspace/agent-principals' as const
 export function agentPrincipalsTransport(organisationId: string): AgentPrincipalsTransport {
   const params = { path: { organisation_id: organisationId } }
   return {
     async list() {
-      const { data } = await coreApi().GET(path, { params })
+      const { data } = await coreApi().GET(
+        '/organisations/{organisation_id}/workspace/agent-principals',
+        { params }
+      )
       if (!data) throw new Error('Empty response')
       return data.principals
     },
     async create(body) {
-      const { data } = await coreApi().POST(path, { params, body })
+      const { data } = await coreApi().POST(
+        '/organisations/{organisation_id}/workspace/agent-principals',
+        { params, body }
+      )
       if (!data) throw new Error('Empty response')
       return data
     },
     async rotate(principal_id) {
-      const { data } = await coreApi().POST(`${path}/{principal_id}/rotate`, {
-        params: { path: { organisation_id: organisationId, principal_id } },
-      })
+      const { data } = await coreApi().POST(
+        '/organisations/{organisation_id}/workspace/agent-principals/{principal_id}/rotate',
+        {
+          params: { path: { organisation_id: organisationId, principal_id } },
+        }
+      )
       if (!data) throw new Error('Empty response')
       return data
     },
     async revoke(principal_id) {
-      await coreApi().DELETE(`${path}/{principal_id}`, {
-        params: { path: { organisation_id: organisationId, principal_id } },
-      })
+      await coreApi().DELETE(
+        '/organisations/{organisation_id}/workspace/agent-principals/{principal_id}',
+        {
+          params: { path: { organisation_id: organisationId, principal_id } },
+        }
+      )
     },
   }
 }

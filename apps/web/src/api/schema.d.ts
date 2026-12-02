@@ -5895,6 +5895,7 @@ export interface components {
             revokedAt: string | null;
             /** Format: date-time */
             createdAt: string;
+            etag?: string;
         };
         CommunityAutomationCreateRequest: {
             name: string;
@@ -32048,6 +32049,7 @@ export interface operations {
             201: {
                 headers: {
                     "X-Request-Id": components["headers"]["XRequestId"];
+                    ETag: components["headers"]["ETag"];
                     /**
                      * @description `true` on a response replayed from the `Idempotency-Key` store (`docs/api/CONVENTIONS.md`
                      *     §8), whatever its status, and sent on nothing else: never on a first answer, never on an
@@ -32153,7 +32155,18 @@ export interface operations {
     updateCommunityAutomationRule: {
         parameters: {
             query?: never;
-            header?: never;
+            header: {
+                /**
+                 * @description The `ETag` of the representation this change was computed against. Required on every
+                 *     conditional mutation (`docs/api/CONVENTIONS.md` §10 and §14). Absent: `428 precondition-required`.
+                 *     Stale: `412 precondition-failed`, carrying the current tag, and the client re-reads and
+                 *     re-applies rather than overwriting a change it never saw.
+                 *
+                 *     The example is the same value the `ETag` header returns, and is deliberately non-random
+                 *     for the reason given there.
+                 */
+                "If-Match": components["parameters"]["IfMatch"];
+            };
             path: {
                 organisation_id: components["parameters"]["OrganisationId"];
                 rule_id: string;
@@ -32170,6 +32183,7 @@ export interface operations {
             200: {
                 headers: {
                     "X-Request-Id": components["headers"]["XRequestId"];
+                    ETag: components["headers"]["ETag"];
                     [name: string]: unknown;
                 };
                 content: {
@@ -32184,14 +32198,17 @@ export interface operations {
             /** @description Workspace authority was cut off. */
             410: {
                 headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
                     [name: string]: unknown;
                 };
                 content: {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
+            412: components["responses"]["PreconditionFailed"];
             413: components["responses"]["PayloadTooLarge"];
             422: components["responses"]["ValidationError"];
+            428: components["responses"]["PreconditionRequired"];
             429: components["responses"]["RateLimited"];
         };
     };

@@ -390,7 +390,7 @@ export const handlers: HttpHandler[] = [
   http.post(BASE + "/agent-principals/messages", () => answer(EXAMPLES["sendAgentPrincipalMessage"])),
   http.get(BASE + "/organisations/:organisation_id/workspace/automation/rules", () => answer(EXAMPLES["listCommunityAutomationRules"])),
   http.post(BASE + "/organisations/:organisation_id/workspace/automation/rules", ({ request }) => answerIdempotent(EXAMPLES["createCommunityAutomationRule"], request)),
-  http.patch(BASE + "/organisations/:organisation_id/workspace/automation/rules/:rule_id", () => answer(EXAMPLES["updateCommunityAutomationRule"])),
+  http.patch(BASE + "/organisations/:organisation_id/workspace/automation/rules/:rule_id", ({ request }) => answerRequiringIfMatch(EXAMPLES["updateCommunityAutomationRule"], request)),
   http.delete(BASE + "/organisations/:organisation_id/workspace/automation/rules/:rule_id", () => answer(EXAMPLES["revokeCommunityAutomationRule"])),
   http.post(BASE + "/organisations/:organisation_id/workspace/automation/evaluate", () => answer(EXAMPLES["evaluateCommunityAutomationRules"])),
 ]

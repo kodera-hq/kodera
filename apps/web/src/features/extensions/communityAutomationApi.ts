@@ -16,38 +16,66 @@ export interface CommunityAutomationTransport {
   revoke(id: string): Promise<void>
   evaluate(input: EvaluationInput): Promise<AutomationEvaluation>
 }
-const path = '/organisations/{organisation_id}/workspace/automation' as const
 export function communityAutomationTransport(organisationId: string): CommunityAutomationTransport {
   const params = { path: { organisation_id: organisationId } }
+  const etags = new Map<string, string>()
+  const remember = (row: AutomationRule): AutomationRule => {
+    if (row.etag) etags.set(row.id, row.etag)
+    return row
+  }
   return {
     async list() {
-      const { data } = await coreApi().GET(`${path}/rules`, { params })
+      const { data } = await coreApi().GET(
+        '/organisations/{organisation_id}/workspace/automation/rules',
+        { params }
+      )
       if (!data) throw new Error('Empty response')
+      for (const row of data.rules) remember(row)
       return data
     },
     async create(body) {
-      const { data } = await coreApi().POST(`${path}/rules`, {
-        params: { ...params, header: { 'Idempotency-Key': crypto.randomUUID() } },
-        body,
-      })
+      const { data, response } = await coreApi().POST(
+        '/organisations/{organisation_id}/workspace/automation/rules',
+        {
+          params: { ...params, header: { 'Idempotency-Key': crypto.randomUUID() } },
+          body,
+        }
+      )
       if (!data) throw new Error('Empty response')
-      return data
+      const headerTag = response.headers.get('ETag')
+      if (headerTag) etags.set(data.id, headerTag)
+      return remember(data)
     },
     async update(rule_id, body) {
-      const { data } = await coreApi().PATCH(`${path}/rules/{rule_id}`, {
-        params: { path: { organisation_id: organisationId, rule_id } },
-        body,
-      })
+      const { data, response } = await coreApi().PATCH(
+        '/organisations/{organisation_id}/workspace/automation/rules/{rule_id}',
+        {
+          params: {
+            path: { organisation_id: organisationId, rule_id },
+            header: { 'If-Match': etags.get(rule_id) ?? '*' },
+          },
+          body,
+        }
+      )
       if (!data) throw new Error('Empty response')
-      return data
+      const headerTag = response.headers.get('ETag')
+      if (headerTag) etags.set(data.id, headerTag)
+      return remember(data)
     },
     async revoke(rule_id) {
-      await coreApi().DELETE(`${path}/rules/{rule_id}`, {
-        params: { path: { organisation_id: organisationId, rule_id } },
-      })
+      await coreApi().DELETE(
+        '/organisations/{organisation_id}/workspace/automation/rules/{rule_id}',
+        {
+          params: { path: { organisation_id: organisationId, rule_id } },
+        }
+      )
+      etags.delete(rule_id)
     },
     async evaluate(body) {
-      const { data } = await coreApi().POST(`${path}/evaluate`, { params, body })
+      const { data } = await coreApi().POST(
+        '/organisations/{organisation_id}/workspace/automation/evaluate',
+        { params, body }
+      )
       if (!data) throw new Error('Empty response')
       return data
     },

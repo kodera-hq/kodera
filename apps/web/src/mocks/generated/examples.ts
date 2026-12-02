@@ -8434,7 +8434,8 @@ export const EXAMPLES = {
     path: "/organisations/{organisation_id}/workspace/automation/rules",
     status: 201,
     headers: {
-      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562",
+      "ETag": "\"000000000000000000000000000000000000000000000000000000000000e7a9\""
     },
     body: {
       "id": "01910000-0000-7000-8000-000000000001",
@@ -8462,7 +8463,8 @@ export const EXAMPLES = {
     path: "/organisations/{organisation_id}/workspace/automation/rules/{rule_id}",
     status: 200,
     headers: {
-      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562",
+      "ETag": "\"000000000000000000000000000000000000000000000000000000000000e7a9\""
     },
     body: {
       "id": "01910000-0000-7000-8000-000000000001",
@@ -8482,7 +8484,7 @@ export const EXAMPLES = {
     },
     isList: false,
     idempotent: false,
-    requiresIfMatch: false,
+    requiresIfMatch: true,
   },
   "revokeCommunityAutomationRule": {
     operationId: "revokeCommunityAutomationRule",

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from typing import Any
@@ -162,6 +163,11 @@ def validate_config(*, workspace_id: UUID, kind: str, config: Any) -> dict[str, 
     return out
 
 
+def rule_etag(row: CommunityAutomationRule) -> str:
+    material = f"{row.id}:{row.updated_at.isoformat()}".encode()
+    return f'"{hashlib.sha256(material).hexdigest()[:32]}"'
+
+
 def serialize(row: CommunityAutomationRule) -> dict[str, Any]:
     return {
         "id": str(row.id),
@@ -174,6 +180,7 @@ def serialize(row: CommunityAutomationRule) -> dict[str, Any]:
         "config": row.config,
         "revokedAt": row.revoked_at.isoformat() if row.revoked_at else None,
         "createdAt": row.created_at.isoformat(),
+        "etag": rule_etag(row),
     }
 
 
@@ -288,12 +295,19 @@ def _active(workspace_id: UUID, rule_id: UUID) -> CommunityAutomationRule:
 
 @transaction.atomic
 def update_rule(
-    *, verified: Any, organisation_id: UUID, rule_id: UUID, **changes: Any
+    *,
+    verified: Any,
+    organisation_id: UUID,
+    rule_id: UUID,
+    if_match: tuple[str, ...] = ("*",),
+    **changes: Any,
 ) -> dict[str, Any]:
     workspace_id, principal = services.admin(verified, organisation_id)
     if not changes or changes.keys() - {"name", "config", "enabled", "channel_id"}:
         raise ExtensionRefusedError(INVALID, 422)
     row = _active(workspace_id, rule_id)
+    if "*" not in if_match and rule_etag(row) not in if_match:
+        raise ExtensionRefusedError("precondition_failed", 412)
     if "name" in changes:
         row.name = text(changes["name"], 80, "community_automation_name_invalid")
     if "enabled" in changes:

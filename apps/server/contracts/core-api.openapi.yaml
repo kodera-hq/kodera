@@ -14788,6 +14788,8 @@ paths:
           headers:
             X-Request-Id:
               $ref: '#/components/headers/XRequestId'
+            ETag:
+              $ref: '#/components/headers/ETag'
             Idempotency-Replayed:
               $ref: '#/components/headers/IdempotencyReplayed'
           content:
@@ -14858,12 +14860,15 @@ paths:
         schema:
           type: string
           format: uuid
+      - $ref: '#/components/parameters/IfMatch'
       responses:
         '200':
           description: Operation completed.
           headers:
             X-Request-Id:
               $ref: '#/components/headers/XRequestId'
+            ETag:
+              $ref: '#/components/headers/ETag'
           content:
             application/json:
               schema:
@@ -14880,14 +14885,21 @@ paths:
           $ref: '#/components/responses/Conflict'
         '410':
           description: Workspace authority was cut off.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
           content:
             application/problem+json:
               schema:
                 $ref: '#/components/schemas/Problem'
+        '412':
+          $ref: '#/components/responses/PreconditionFailed'
         '413':
           $ref: '#/components/responses/PayloadTooLarge'
         '422':
           $ref: '#/components/responses/ValidationError'
+        '428':
+          $ref: '#/components/responses/PreconditionRequired'
         '429':
           $ref: '#/components/responses/RateLimited'
       requestBody:
@@ -15751,6 +15763,8 @@ components:
           format: uuid
         slug:
           type: string
+          minLength: 2
+          maxLength: 63
           pattern: ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9](?![\s\S])
         displayName:
           type: string
@@ -15849,6 +15863,8 @@ components:
           format: uuid
         slug:
           type: string
+          minLength: 2
+          maxLength: 63
           pattern: ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9](?![\s\S])
         displayName:
           type: string
@@ -15937,6 +15953,8 @@ components:
       properties:
         slug:
           type: string
+          minLength: 2
+          maxLength: 63
           pattern: ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9](?![\s\S])
         displayName:
           type: string
@@ -16040,6 +16058,8 @@ components:
           format: uuid
         slug:
           type: string
+          minLength: 2
+          maxLength: 63
           pattern: ^[a-z0-9][a-z0-9-]{0,61}[a-z0-9](?![\s\S])
         sponsorMembershipId:
           type: string
@@ -16246,6 +16266,10 @@ components:
         createdAt:
           type: string
           format: date-time
+        etag:
+          type: string
+          maxLength: 80
+          minLength: 3
       examples:
       - id: 01910000-0000-7000-8000-000000000001
         workspaceId: 01910000-0000-7000-8000-000000000001
