@@ -19,6 +19,8 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
 
+import idna
+
 MAX_URL = 2048
 MAX_ADDRESSES = 32
 MAX_WIRE = 320 * 1024
@@ -171,7 +173,15 @@ def target(url: str, *, https_only: bool = False) -> Target:
             or "@" in parts.netloc
         ):
             raise BlockedTargetError()
-        host = parts.hostname.removesuffix(".").encode("idna").decode("ascii").lower()
+        raw_host = parts.hostname.removesuffix(".")
+        try:
+            host = str(ipaddress.ip_address(raw_host))
+        except ValueError:
+            host = (
+                idna.encode(raw_host, uts46=True, transitional=False, std3_rules=True)
+                .decode("ascii")
+                .lower()
+            )
         if "%" in host or len(host) > 253:
             raise BlockedTargetError()
         port = parts.port if parts.port is not None else (443 if parts.scheme == "https" else 80)

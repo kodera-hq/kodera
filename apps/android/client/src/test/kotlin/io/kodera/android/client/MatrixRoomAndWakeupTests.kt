@@ -852,6 +852,62 @@ class MatrixRoomAndWakeupTests {
     }
 
     @Test
+    fun matrixSsoAcceptsOnlyHttpsAppLinkCallbacks() {
+        val ssoRedirect = MatrixRoomClient.buildSsoRedirectRequest(
+            homeserverOrigin = "https://atelier.kodera.io",
+            explicitState = "fixed_state_0123456789abcdef",
+            loopback = LoopbackPolicy.REFUSE,
+        )
+        assertTrue(ssoRedirect.ssoRedirectUrl.startsWith("https://atelier.kodera.io/_matrix/client/v3/login/sso/redirect?redirectUrl="))
+        val parsedGrant = MatrixRoomClient.consumeSsoCallbackUri(
+            "https://app.kodera.io/oauth2redirect?state=fixed_state_0123456789abcdef&loginToken=syt_single_use_tok&keep=1",
+            ssoRedirect.state,
+        )
+        assertEquals("syt_single_use_tok", parsedGrant.loginToken)
+        assertEquals("https://app.kodera.io/oauth2redirect?keep=1", parsedGrant.redactedCallbackUri)
+        assertFalse(parsedGrant.redactedCallbackUri.contains("syt_single_use_tok"))
+        assertFalse(parsedGrant.redactedCallbackUri.contains("fixed_state"))
+
+        val stateMismatch = assertThrows(MatrixClientException::class.java) {
+            MatrixRoomClient.consumeSsoCallbackUri(
+                "https://app.kodera.io/oauth2redirect?state=wrong_state_0123456789abcdef&loginToken=syt_single_use_tok",
+                ssoRedirect.state,
+            )
+        }
+        assertEquals(MatrixClientError.FORBIDDEN, stateMismatch.reason)
+
+        for (base in listOf("https://app.kodera.io/oauth2redirect", "https://chat.example.org/espace/callback")) {
+            val request = MatrixRoomClient.buildSsoRedirectRequest(
+                "https://atelier.kodera.io", "$base?keep=1&state=stale&loginToken=stale",
+                ssoRedirect.state, LoopbackPolicy.REFUSE,
+            )
+            assertEquals("$base?keep=1&state=${ssoRedirect.state}", request.callbackUri)
+            val grant = MatrixRoomClient.consumeSsoCallbackUri(
+                "${request.callbackUri}&loginToken=single-use", request.state,
+            )
+            assertEquals("$base?keep=1", grant.redactedCallbackUri)
+            assertEquals(base, MatrixRoomClient.consumeSsoCallbackUri(
+                "$base?state=${request.state}&loginToken=single-use", request.state,
+            ).redactedCallbackUri)
+        }
+        for (base in listOf(
+            "io.kodera.app:/oauth2redirect", "http://app.kodera.io/oauth2redirect",
+            "https://user@app.kodera.io/oauth2redirect", "https://app.kodera.io/oauth2redirect#fragment",
+            "https://localhost/oauth2redirect", "https://127.0.0.1/oauth2redirect",
+            "https://app.kodera.io/other", "https://app.kodera.io/%6fauth2redirect",
+            "https://app.kodera.io:444/oauth2redirect", "https:///oauth2redirect",
+        )) {
+            assertEquals(MatrixClientError.INVALID_INPUT, assertThrows(MatrixClientException::class.java) {
+                MatrixRoomClient.buildSsoRedirectRequest("https://atelier.kodera.io", base,
+                    ssoRedirect.state, LoopbackPolicy.REFUSE)
+            }.reason)
+            assertEquals(MatrixClientError.PROTOCOL_VIOLATION, assertThrows(MatrixClientException::class.java) {
+                MatrixRoomClient.consumeSsoCallbackUri("$base?state=${ssoRedirect.state}&loginToken=token", ssoRedirect.state)
+            }.reason)
+        }
+    }
+
+    @Test
     fun editRedactionRecomputesPriorBodyPrunesReactionsHandlesLimitedGapAndFencesOidcLogin() {
         val reducer = MatrixTimelineReducer("@alice:atelier.kodera.io")
 
@@ -999,29 +1055,6 @@ class MatrixRoomAndWakeupTests {
         assertEquals(MatrixDeliveryStatus.FAILED, reducer.messages().last().deliveryStatus)
 
         // 4. SessionFence + Synapse OIDC SSO (`m.login.token`) + OIDC `sub` != MemberProfile.id + vault lock + logout.
-        val ssoRedirect = MatrixRoomClient.buildSsoRedirectRequest(
-            homeserverOrigin = "https://atelier.kodera.io",
-            explicitState = "fixed_state_0123456789abcdef",
-            loopback = LoopbackPolicy.REFUSE,
-        )
-        assertTrue(ssoRedirect.ssoRedirectUrl.startsWith("https://atelier.kodera.io/_matrix/client/v3/login/sso/redirect?redirectUrl="))
-        val parsedGrant = MatrixRoomClient.consumeSsoCallbackUri(
-            "io.kodera.app:/oauth2redirect?state=fixed_state_0123456789abcdef&loginToken=syt_single_use_tok&keep=1",
-            ssoRedirect.state,
-        )
-        assertEquals("syt_single_use_tok", parsedGrant.loginToken)
-        assertEquals("io.kodera.app:/oauth2redirect?keep=1", parsedGrant.redactedCallbackUri)
-        assertFalse(parsedGrant.redactedCallbackUri.contains("syt_single_use_tok"))
-        assertFalse(parsedGrant.redactedCallbackUri.contains("fixed_state"))
-
-        val stateMismatch = assertThrows(MatrixClientException::class.java) {
-            MatrixRoomClient.consumeSsoCallbackUri(
-                "io.kodera.app:/oauth2redirect?state=wrong_state_0123456789abcdef&loginToken=syt_single_use_tok",
-                ssoRedirect.state,
-            )
-        }
-        assertEquals(MatrixClientError.FORBIDDEN, stateMismatch.reason)
-
         val fence = SessionFence()
         val memberProfilePersonId = "11111111-2222-4333-8444-555555555555"
         val oidcSub = "oidc-sub-77777777-8888-4999-8000-aaaaaaaaaaaa"

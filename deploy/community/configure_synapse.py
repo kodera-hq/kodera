@@ -260,6 +260,8 @@ def configure(document, environment=None):
                 "confirm_localpart": False,
             }},
         }]
+    if issuer is None:
+        document.pop("oidc_providers", None)
     # Synapse matches prefixes. Rewrite existing grants too, so disabling the app
     # origin revokes it on a persistent volume, even if OIDC is also deconfigured.
     if issuer or "client_whitelist" in document["sso"]:

@@ -16,6 +16,8 @@ afterEach(() => {
 
 it('unconditionally sweeps comments and reminders before their lazy stores load', () => {
   const keys = [
+    'kodera.docs.pending-typed-creation',
+    'kodera.docs.future-private-state',
     'kodera.docs.anchored-comments.v1',
     'kodera.docs.anchored-comments.org-a',
     'kodera.inbox.reminders.v1',

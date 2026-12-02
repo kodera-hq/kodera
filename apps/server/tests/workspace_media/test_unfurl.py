@@ -460,3 +460,47 @@ def test_timed_out_udp_dns_lookups_release_slots_immediately_and_isolate_pools()
         silent.close()
         live.close()
         worker.join(timeout=1.0)
+
+
+@pytest.mark.parametrize(
+    "host,ascii_host",
+    [
+        ("faß.example", "xn--fa-hia.example"),
+        ("βόλος.example", "xn--nxasmm1c.example"),
+        ("ＥＸＡＭＰＬＥ.org", "example.org"),
+        ("EXAMPLE.org.", "example.org"),
+        ("2606:4700:4700::1111", "2606:4700:4700::1111"),
+    ],
+)
+def test_outbound_uses_nontransitional_idna2008(host, ascii_host):
+    authority = f"[{host}]" if ":" in host else host
+    destination = outbound.target(f"https://{authority}/")
+    assert destination.host == ascii_host
+
+
+@pytest.mark.parametrize(
+    "host",
+    [
+        "bad_host.example",
+        "-bad.example",
+        "bad-.example",
+        "xn--.example",
+        "a..example",
+        "a\u200d.example",
+        "a" * 64 + ".example",
+    ],
+)
+def test_outbound_idna_rejects_non_std3_labels(host):
+    with pytest.raises(outbound.BlockedTargetError):
+        outbound.target(f"https://{host}/")
+
+
+def test_outbound_preserves_distinct_idna2008_names():
+    assert (
+        outbound.target("https://faß.example/").host
+        != outbound.target("https://fass.example/").host
+    )
+    assert (
+        outbound.target("https://βόλος.example/").host
+        != outbound.target("https://βόλοσ.example/").host
+    )

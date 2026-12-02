@@ -38,6 +38,37 @@ export function espaceVaultWipeChannelName(): string {
 export const DOCS_COLLAB_DATABASE = 'kodera-docs-collab'
 export const DOCS_COLLAB_DATABASE_PREFIX = 'kodera-docs-yjs:'
 export const DOCS_COLLAB_REGISTRY_KEY = 'kodera.web.docs-collab-dbs'
+export const CONFIDENTIAL_STATE_DATABASE = 'kodera.confidential-state.v1'
+export function purgeConfidentialStateDatabases(): void {
+  try {
+    globalThis.dispatchEvent?.(
+      Object.assign(new Event('kodera.confidential-state.wipe.v1'), {
+        senderRealmId: ESPACE_VAULT_REALM_ID,
+      })
+    )
+  } catch {
+    /* Continue sign-out even if a handle is already closed. */
+  }
+  try {
+    if (typeof BroadcastChannel === 'function') {
+      const channel = new BroadcastChannel(
+        import.meta.env.MODE === 'test'
+          ? `kodera.confidential-state.wipe.v1:${ESPACE_VAULT_REALM_ID}`
+          : 'kodera.confidential-state.wipe.v1'
+      )
+      channel.postMessage({ type: 'wipe', senderRealmId: ESPACE_VAULT_REALM_ID })
+      channel.close()
+    }
+  } catch {
+    /* Ignore restricted BroadcastChannel environments. */
+  }
+  try {
+    globalThis.indexedDB?.deleteDatabase(CONFIDENTIAL_STATE_DATABASE)
+  } catch {
+    /* Ignore restricted IndexedDB environments. */
+  }
+}
+
 export const PUSH_COPY_CACHE = 'kodera-push-copy-v1'
 
 const cleanupListeners = new Set<() => void>()
@@ -281,13 +312,14 @@ export function clearLocalSessionStorage(options?: ClearLocalSessionOptions): vo
 
   purgeEspaceVaultDatabases()
   purgeDocsCollabDatabases(false)
+  purgeConfidentialStateDatabases()
 
   for (const kind of ['sessionStorage', 'localStorage'] as const) {
     try {
       const storage = window[kind]
       for (const key of Object.keys(storage)) {
         if (
-          key.startsWith('kodera.docs.anchored-comments.') ||
+          key.startsWith('kodera.docs.') ||
           key.startsWith('kodera.inbox.reminders.') ||
           key.startsWith('kodera.web.') ||
           key.startsWith('kodera.profile.') ||
