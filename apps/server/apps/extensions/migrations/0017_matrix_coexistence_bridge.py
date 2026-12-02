@@ -3,13 +3,14 @@
 from django.db import migrations, models
 from django.db.models import Q
 
-TIMEOUTS = "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s';"
-
 
 class Migration(migrations.Migration):
     dependencies = [("extensions", "0016_markdown_import_source")]
     operations = [
-        migrations.RunSQL(TIMEOUTS, reverse_sql=migrations.RunSQL.noop),
+        migrations.RunSQL(
+            "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s';",
+            reverse_sql=migrations.RunSQL.noop,
+        ),
         migrations.RemoveConstraint(
             model_name="coexistencebridge", name="extension_coexistence_source"
         ),
@@ -43,9 +44,9 @@ class Migration(migrations.Migration):
         ),
         migrations.RunSQL(
             migrations.RunSQL.noop,
-            reverse_sql=[
-                TIMEOUTS,
-                """
+            reverse_sql="""
+            SET LOCAL lock_timeout='5s';
+            SET LOCAL statement_timeout='30s';
             ALTER TABLE extensions_coexistencereplayguard DISABLE TRIGGER USER;
             ALTER TABLE extensions_coexistencebridge DISABLE TRIGGER USER;
             DELETE FROM extensions_coexistencereplayguard WHERE bridge_id IN
@@ -56,6 +57,5 @@ class Migration(migrations.Migration):
             ALTER TABLE extensions_coexistencebridge ENABLE TRIGGER USER;
             ALTER TABLE extensions_coexistencereplayguard ENABLE TRIGGER USER;
         """,
-            ],
         ),
     ]
