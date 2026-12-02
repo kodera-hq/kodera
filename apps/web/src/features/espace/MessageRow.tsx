@@ -8,6 +8,7 @@ import type { MouseEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { formatTime } from '../../i18n/format'
 import { Button } from '../../ui/Button/Button'
+import { ActionIcon } from '../../ui/icons/ActionIcons'
 import { DropdownMenu } from '../../ui/DropdownMenu/DropdownMenu'
 import { TimelineMessage } from '../../ui/TimelineMessage/TimelineMessage'
 import type { ThreadParticipant } from '../../ui/TimelineMessage/TimelineMessage'
@@ -24,6 +25,8 @@ import {
 import { studioMessages } from '../workspace/studioMessages'
 import { nameOf, sameItems } from './liveViewModel'
 import type { MessageView } from './matrix/timeline'
+import { cleanText } from '../../ui/safeText'
+import { isKoderaOriginHref } from './internalLinks'
 import { MessageText, type MentionMember } from './MessageText'
 import { isMatrixUserId } from './roomInvitations'
 import { useMessagingOrganisation } from '../messaging/organisationContext'
@@ -175,9 +178,10 @@ function MessageRowView({
   }
   const avatarSrc = useAvatarSrc(usePassportServices()?.avatars, msg.avatarMxc)
   // Authoritative room members lead; sender-authored HTML pills cannot override an authoritative
-  // member's name or hijack another room member's display name.
+  // member's name or hijack another room member's display name. When two joined members share a
+  // display name, only an explicit single-member match in the event's mentions resolves the name.
   const authoritativeByUser = new Map<string, string>()
-  const authoritativeByLowerName = new Map<string, string>()
+  const ownersByLowerName = new Map<string, Array<{ userId: string; name: string }>>()
   const effectiveMembers: MentionMember[] = []
   const normalizeMentionKey = (value: string) =>
     value
@@ -186,27 +190,54 @@ function MessageRowView({
       .replace(/\s+/g, ' ')
       .trim()
       .toLowerCase()
-  const registerAuthoritative = (userId: string, name: string | undefined) => {
-    const clean = name?.trim()
-    if (!clean || authoritativeByUser.has(userId)) return
+  const collectAuthoritative = (userId: string, name: string | undefined) => {
+    if (authoritativeByUser.has(userId)) return
+    const clean = name?.trim() ?? ''
     authoritativeByUser.set(userId, clean)
     const normalized = normalizeMentionKey(clean)
-    if (normalized !== '' && !authoritativeByLowerName.has(normalized)) {
-      authoritativeByLowerName.set(normalized, userId)
+    if (normalized === '') {
+      effectiveMembers.push({ userId, verified: true })
+      return
     }
-    effectiveMembers.push({ userId, name: clean })
+    const existing = ownersByLowerName.get(normalized)
+    if (existing === undefined) ownersByLowerName.set(normalized, [{ userId, name: clean }])
+    else existing.push({ userId, name: clean })
   }
-  for (const item of mentionMembers ?? []) registerAuthoritative(item.userId, item.name)
-  registerAuthoritative(msg.sender, authorName)
+  for (const item of mentionMembers ?? []) collectAuthoritative(item.userId, item.name)
+  const explicitEventIds = new Set<string>(msg.mentionedUsers ?? [])
+  for (const candidate of msg.mentionPills ?? []) {
+    if (isMatrixUserId(candidate.userId)) explicitEventIds.add(candidate.userId)
+  }
+  for (const owners of ownersByLowerName.values()) {
+    if (owners.length === 1) {
+      effectiveMembers.push({ userId: owners[0]!.userId, name: owners[0]!.name, verified: true })
+      continue
+    }
+    const disambiguated = owners.filter((owner) => explicitEventIds.has(owner.userId))
+    const chosen = disambiguated.length === 1 ? disambiguated[0]!.userId : null
+    for (const owner of owners) {
+      if (owner.userId === chosen) {
+        effectiveMembers.push({ userId: owner.userId, name: owner.name, verified: true })
+      } else {
+        effectiveMembers.push({ userId: owner.userId, verified: true })
+      }
+    }
+  }
+  // Keep historical/departed sender display name clickable without marking non-roster senders verified.
+  if (!authoritativeByUser.has(msg.sender)) {
+    const cleanSender = cleanText(authorName, 80)
+    if (cleanSender !== '' && !ownersByLowerName.has(normalizeMentionKey(cleanSender))) {
+      effectiveMembers.push({ userId: msg.sender, name: cleanSender, verified: false })
+    }
+  }
   for (const candidate of msg.mentionPills ?? []) {
     if (!isMatrixUserId(candidate.userId)) continue
-    const label = candidate.label.trim()
+    const label = cleanText(candidate.label, 80)
     if (label === '') continue
-    const owner = authoritativeByLowerName.get(normalizeMentionKey(label))
-    if (owner !== undefined && owner !== candidate.userId) continue
-    const knownName = authoritativeByUser.get(candidate.userId)
-    if (knownName !== undefined) continue
-    effectiveMembers.push({ userId: candidate.userId, name: label })
+    const owners = ownersByLowerName.get(normalizeMentionKey(label))
+    if (owners !== undefined && !owners.some((owner) => owner.userId === candidate.userId)) continue
+    if (authoritativeByUser.has(candidate.userId)) continue
+    effectiveMembers.push({ userId: candidate.userId, name: label, verified: false })
   }
   const [pill, setPill] = useState<{ userId: string; anchor: HTMLElement } | null>(null)
   const pillMember: MemberProfile | null =
@@ -344,8 +375,9 @@ function MessageRowView({
                       author: authorName,
                       time: formatTime(isoTime, locale),
                     })}
+                    data-message-actions=""
                   >
-                    <span aria-hidden="true">···</span>
+                    <ActionIcon name="more" />
                   </Button>
                 }
                 items={[
@@ -450,7 +482,7 @@ function MessageRowView({
           <LazyMessageAttachments refs={msg.attachments} plaintextPermitted={plaintextPermitted} />
         </Suspense>
       )}
-      {msg.redacted ? null : <UnfurlCard body={msg.body} />}
+      {msg.redacted ? null : <UnfurlCard body={msg.body} skipUrl={isKoderaOriginHref} />}
       {reminderDialogOpen && canRemind && organisationId !== null ? (
         <Suspense fallback={null}>
           <LazyReminderCreateDialog

@@ -186,7 +186,7 @@ describe('the typing line', () => {
     await user.click(
       within(mine)
         .getAllByRole('button')
-        .find((button) => button.textContent === '···')!
+        .find((button) => button.hasAttribute('data-message-actions'))!
     )
     store.setTyping.mockClear()
     await user.click(screen.getByRole('menuitem', { name: 'Modifier' }))

@@ -63,7 +63,7 @@ export function insertMention(
  * historical localparts (`[\x21-\x39\x3b-\x7e]+`) plus DNS, IPv4, or bracketed IPv6 server names
  * without absorbing trailing sentence punctuation (`.`, `!`, `,`, `...`).
  */
-const LEADING_MXID_TOKEN_RE =
+export const LEADING_MXID_TOKEN_RE =
   /^[\x21-\x39\x3b-\x7e]+:(?:[A-Za-z0-9_](?:[A-Za-z0-9._-]*[A-Za-z0-9_])?|\[[0-9A-Fa-f:.]+\])(?::[0-9]+)?/
 
 /**
@@ -89,22 +89,101 @@ export function hasMentionBoundaryAfter(rest: string, label: string): boolean {
  * after a space, ended by the end, a space or punctuation), longest label winning at each « @ »,
  * deduplicated by `userId` and `label`.
  */
+export function triggersRoomMentionWord(label: string): boolean {
+  return mentionsRoom(`@${label.trim()}`)
+}
+
+/**
+ * The text to insert after `@` for a chosen member: their Matrix ID (`localpart:server`) whenever
+ * inserting their display name would collide with another member or trigger `@salon` / `@room`.
+ */
+export function unambiguousMentionLabel(
+  member: MentionCandidate,
+  members: readonly MentionCandidate[]
+): string {
+  const duplicate = members.some(
+    (other) => other.userId !== member.userId && other.label === member.label
+  )
+  if ((duplicate || triggersRoomMentionWord(member.label)) && member.userId.startsWith('@')) {
+    return member.userId.slice(1)
+  }
+  return member.label
+}
+
+function expandedCandidates(members: readonly MentionCandidate[]): MentionCandidate[] {
+  const idsByLabel = new Map<string, Set<string>>()
+  for (const { userId, label } of members) {
+    if (label === '') continue
+    let set = idsByLabel.get(label)
+    if (set === undefined) {
+      set = new Set<string>()
+      idsByLabel.set(label, set)
+    }
+    set.add(userId)
+  }
+  const expanded: MentionCandidate[] = [...members]
+  for (const { userId, label } of members) {
+    if (
+      ((idsByLabel.get(label)?.size ?? 0) > 1 || triggersRoomMentionWord(label)) &&
+      userId.startsWith('@')
+    ) {
+      expanded.push({ userId, label: userId.slice(1) })
+    }
+  }
+  return expanded
+}
+
+export interface MentionRunContext {
+  before: string
+  after: string
+}
+
+const EMPTY_MENTION_CONTEXT: MentionRunContext = { before: '', after: '' }
+
 function matchedCandidatesIn(
   text: string,
-  members: readonly MentionCandidate[]
+  members: readonly MentionCandidate[],
+  context: MentionRunContext = EMPTY_MENTION_CONTEXT
 ): MentionCandidate[] {
-  const byLength = members
-    .filter(({ label }) => label !== '')
+  const expanded = expandedCandidates(members)
+  const byLength = expanded
+    .filter(({ label }) => label !== '' && !triggersRoomMentionWord(label))
     .sort((a, b) => b.label.length - a.label.length)
   const seen = new Set<string>()
   const matched: MentionCandidate[] = []
   for (let at = text.indexOf('@'); at !== -1; at = text.indexOf('@', at + 1)) {
-    if (at > 0 && !/\s/u.test(text[at - 1]!)) continue
+    const prevChar = at > 0 ? text[at - 1]! : context.before.at(-1)
+    if (prevChar !== undefined && !/[\s([{«]/u.test(prevChar)) continue
     const rest = text.slice(at + 1)
+    const fullRest = rest + context.after
+    const mxid = LEADING_MXID_TOKEN_RE.exec(fullRest)
+    const mxidToken =
+      mxid !== null && hasMentionBoundaryAfter(fullRest, mxid[0])
+        ? mxid[0].replace(/\.+$/u, '')
+        : null
+    if (mxidToken !== null) {
+      if (rest.startsWith(mxidToken)) {
+        const exactId = byLength.find(
+          ({ userId, label }) => userId === `@${mxidToken}` && label === mxidToken
+        )
+        if (exactId !== undefined) {
+          const key = `${exactId.userId}\n${exactId.label}`
+          if (!seen.has(key)) {
+            seen.add(key)
+            matched.push({ userId: exactId.userId, label: exactId.label })
+          }
+        }
+      }
+      continue
+    }
     const member = byLength.find(
-      ({ label }) => rest.startsWith(label) && hasMentionBoundaryAfter(rest, label)
+      ({ label }) => rest.startsWith(label) && hasMentionBoundaryAfter(fullRest, label)
     )
     if (member === undefined) continue
+    const distinctIds = new Set(
+      byLength.filter(({ label }) => label === member.label).map(({ userId }) => userId)
+    )
+    if (distinctIds.size !== 1) continue
     const key = `${member.userId}\n${member.label}`
     if (!seen.has(key)) {
       seen.add(key)
@@ -118,8 +197,12 @@ function matchedCandidatesIn(
  * The members the text names, as « @label » followed by the end, a space or punctuation. At each
  * « @ » the longest name wins, so « @Henri Duflot » names Henri Duflot, not also an « Henri ».
  */
-export function mentionedIn(text: string, members: readonly MentionCandidate[]): string[] {
-  return [...new Set(matchedCandidatesIn(text, members).map(({ userId }) => userId))]
+export function mentionedIn(
+  text: string,
+  members: readonly MentionCandidate[],
+  context: MentionRunContext = EMPTY_MENTION_CONTEXT
+): string[] {
+  return [...new Set(matchedCandidatesIn(text, members, context).map(({ userId }) => userId))]
 }
 
 /** The words that name the whole room, as Element and other Matrix clients write them. */
@@ -176,14 +259,19 @@ export function matchesRoomMention(query: string): boolean {
  * Whether the text names the whole room, « @salon » or « @room » at the start or after a space,
  * ended by the end, a space or punctuation: what `m.mentions.room` carries.
  */
-export function mentionsRoom(text: string): boolean {
+export function mentionsRoom(
+  text: string,
+  context: MentionRunContext = EMPTY_MENTION_CONTEXT
+): boolean {
   for (let at = text.indexOf('@'); at !== -1; at = text.indexOf('@', at + 1)) {
-    if (at > 0 && !/\s/u.test(text[at - 1]!)) continue
+    const prevChar = at > 0 ? text[at - 1]! : context.before.at(-1)
+    if (prevChar !== undefined && !/[\s([{«]/u.test(prevChar)) continue
     const rest = text.slice(at + 1)
+    const fullRest = rest + context.after
     for (const word of ROOM_MENTION_WORDS) {
       if (
         rest.slice(0, word.length).toLowerCase() === word &&
-        hasMentionBoundaryAfter(rest, rest.slice(0, word.length))
+        hasMentionBoundaryAfter(fullRest, rest.slice(0, word.length))
       ) {
         return true
       }
@@ -198,14 +286,15 @@ export function mentionsRoom(text: string): boolean {
  */
 export function mentionTargetsIn(
   text: string,
-  members: readonly MentionCandidate[]
+  members: readonly MentionCandidate[],
+  context: MentionRunContext = EMPTY_MENTION_CONTEXT
 ): { userId: string; label: string }[] {
   const matched = new Set(
-    matchedCandidatesIn(text, members).map(({ userId, label }) => `${userId}\n${label}`)
+    matchedCandidatesIn(text, members, context).map(({ userId, label }) => `${userId}\n${label}`)
   )
   const seen = new Set<string>()
   const targets: { userId: string; label: string }[] = []
-  for (const member of members) {
+  for (const member of expandedCandidates(members)) {
     const key = `${member.userId}\n${member.label}`
     if (!matched.has(key) || seen.has(key)) continue
     seen.add(key)

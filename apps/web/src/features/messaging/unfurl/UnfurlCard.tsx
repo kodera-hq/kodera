@@ -7,11 +7,19 @@ import { useTranslation } from 'react-i18next'
 import { useMessagingOrganisation } from '../organisationContext'
 import { firstLink, unfurlCache, type UnfurlCache } from './unfurlCache'
 
-export function UnfurlCard({ body, cache = unfurlCache }: { body: string; cache?: UnfurlCache }) {
+export function UnfurlCard({
+  body,
+  cache = unfurlCache,
+  skipUrl,
+}: {
+  body: string
+  cache?: UnfurlCache
+  skipUrl?: ((url: string) => boolean) | undefined
+}) {
   const { t } = useTranslation()
   const organisationId = useMessagingOrganisation()
   const enabled = useCachedWorkspace(organisationId ?? '')?.allow_link_previews !== false
-  const url = enabled ? firstLink(body) : null
+  const url = enabled ? firstLink(body, skipUrl) : null
   useEffect(() => {
     if (organisationId !== null && url !== null) cache.request(organisationId, url)
   }, [cache, organisationId, url])

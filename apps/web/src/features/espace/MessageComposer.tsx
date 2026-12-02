@@ -27,6 +27,7 @@ import { AttachmentQueue, type QueuedFile } from '../messaging/attachments/attac
 import { resolveAttachmentScope } from '../messaging/attachments/attachmentRefs'
 import { VoiceNoteRecorder } from '../messaging/attachments/VoiceNoteRecorder'
 import { transformOutsideCode } from '../messaging/formatting'
+import { forEachMarkdownInlineItem } from '../messaging/MarkdownText'
 import { useMessagingOrganisation } from '../messaging/organisationContext'
 import { RichComposerInput } from '../messaging/RichComposerInput'
 import { pollMessages } from '../polls/pollMessages'
@@ -217,10 +218,29 @@ export function editMentionCandidates(
  * it names no one.
  */
 export function mentioning(text: string, members: readonly MentionCandidate[]): SendOptions {
-  const userIds = mentionedIn(text, members)
-  const room = mentionsRoom(text)
+  const userIds: string[] = []
+  const seenUsers = new Set<string>()
+  const targets: { userId: string; label: string }[] = []
+  const seenTargets = new Set<string>()
+  let room = false
+  forEachMarkdownInlineItem(text, (item) => {
+    if (item.kind !== 'text') return
+    for (const userId of mentionedIn(item.text, members, item.context)) {
+      if (!seenUsers.has(userId)) {
+        seenUsers.add(userId)
+        userIds.push(userId)
+      }
+    }
+    for (const target of mentionTargetsIn(item.text, members, item.context)) {
+      const key = `${target.userId}\n${target.label}`
+      if (!seenTargets.has(key)) {
+        seenTargets.add(key)
+        targets.push(target)
+      }
+    }
+    if (!room && mentionsRoom(item.text, item.context)) room = true
+  })
   if (userIds.length === 0 && !room) return {}
-  const targets = mentionTargetsIn(text, members)
   return {
     mentions: userIds,
     ...(room ? { mentionsRoom: true } : {}),
@@ -538,6 +558,7 @@ function MessageComposerView({
             onInvite={onInvite}
             onStagingChange={onStagingChange}
             uploads={editingEventId === null ? uploads : null}
+            allowPoll={editingEventId === null && plaintextPermitted && !attachmentStaged}
             id={inputId}
             aria-describedby={simulation ? guidanceId : undefined}
             value={composerText}

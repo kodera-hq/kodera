@@ -287,6 +287,7 @@ export function RichComposerInput({
   onInvite,
   onKeyDown,
   uploads,
+  allowPoll = true,
   leadingTools,
   trailing,
   afterTrailing,
@@ -297,6 +298,8 @@ export function RichComposerInput({
   onInvite?: (() => void) | undefined
   /** A live workspace's uploads: dropped, pasted and chosen files are sent, not only shown. */
   uploads?: AttachmentQueue | null
+  /** Whether `/poll` can create an interactive poll from the current composer state. */
+  allowPoll?: boolean | undefined
   /** Optional capture tools alongside attach/command on the left of the bottom bar. */
   leadingTools?: ReactNode
   /** The caller's own icons at the end of the bottom bar: mention, emoji, send. */
@@ -324,18 +327,34 @@ export function RichComposerInput({
   const picker = useRef<HTMLInputElement>(null)
   const listId = useId()
   const noticeId = useId()
-  const commands = [
+  const pollDraft = `/poll "${copy.question}" "${copy.option} 1" "${copy.option} 2"`
+  const canInsertPoll = allowPoll && files.length === 0 && queued.length === 0
+  const commands: Array<{
+    name: string
+    hint: string
+    text: string
+    caret?: number
+    selectEnd?: number
+  }> = [
     { name: '/code', hint: copy.codeHint, text: '```\n\n```', caret: 4 },
-    {
-      name: '/poll',
-      hint: copy.pollHint,
-      text: `${copy.question}\n- ${copy.option} 1\n- ${copy.option} 2`,
-    },
+    ...(canInsertPoll
+      ? [
+          {
+            name: '/poll',
+            hint: copy.pollHint,
+            text: pollDraft,
+            caret: 7,
+            selectEnd: 7 + copy.question.length,
+          },
+        ]
+      : []),
+    { name: '/quote', hint: copy.quoteHint, text: '> ' },
     { name: '/shrug', hint: copy.shrug, text: '¯\\_(ツ)_/¯ ' },
     { name: '/topic', hint: copy.topicHint, text: copy.topicDraft },
     { name: '/support', hint: copy.support, text: '' },
     ...(onInvite ? [{ name: '/invite', hint: copy.invite, text: '' }] : []),
   ]
+  if (dismissed !== null && dismissed !== props.value) setDismissed(null)
   const query = /^\/[a-z]*$/u.test(props.value) && dismissed !== props.value ? props.value : null
   const choices =
     query === null || props.readOnly
@@ -348,6 +367,10 @@ export function RichComposerInput({
     start: number
     end: number
   } | null>(null)
+  useLayoutEffect(() => {
+    if (choices.length === 0) return
+    document.getElementById(`${listId}-${highlighted}`)?.scrollIntoView?.({ block: 'nearest' })
+  }, [choices.length, highlighted, listId])
   useLayoutEffect(() => {
     const pending = pendingSelection.current
     if (!pending) return
@@ -366,7 +389,8 @@ export function RichComposerInput({
   function choose(command: (typeof commands)[number]) {
     if (props.readOnly) return
     setDismissed(null)
-    selectAfterCommit(command.text, command.caret ?? command.text.length)
+    const start = command.caret ?? command.text.length
+    selectAfterCommit(command.text, start, command.selectEnd ?? start)
     props.onValueChange(command.text)
     if (command.name === '/invite') requestAnimationFrame(() => onInvite?.())
     if (command.name === '/support')
@@ -439,7 +463,7 @@ export function RichComposerInput({
   return (
     <div
       ref={surface}
-      className="flex min-w-0 flex-1 flex-col gap-2 py-2"
+      className="relative flex min-w-0 flex-1 flex-col gap-2 py-2"
       onDragOver={(event) => {
         event.preventDefault()
         event.dataTransfer.dropEffect = props.readOnly ? 'none' : 'copy'
@@ -449,6 +473,30 @@ export function RichComposerInput({
         stage(Array.from(event.dataTransfer.files))
       }}
     >
+      {choices.length ? (
+        <ul
+          id={listId}
+          role="listbox"
+          aria-label={copy.commands}
+          className="absolute right-0 bottom-full left-0 z-20 mb-2 flex max-h-[240px] flex-col gap-1 overflow-y-auto rounded-md border border-c-border bg-c-elevated p-2 shadow-md"
+        >
+          {choices.map((command, index) => (
+            // Keyboard is handled by the combobox; options retain its focus.
+            // eslint-disable-next-line jsx-a11y/click-events-have-key-events
+            <li
+              key={command.name}
+              id={`${listId}-${index}`}
+              role="option"
+              aria-selected={index === highlighted}
+              onMouseDown={(event) => event.preventDefault()}
+              onClick={() => choose(command)}
+              className={`cursor-pointer rounded-sm p-2 text-sm ${index === highlighted ? 'bg-c-accent-soft text-c-accent-ink ring-1 ring-c-accent-ink' : 'text-c-ink'}`}
+            >
+              <span className="font-mono font-semibold">{command.name}</span> — {command.hint}
+            </li>
+          ))}
+        </ul>
+      ) : null}
       <div role="toolbar" aria-label={copy.toolbar} className="flex flex-wrap items-center gap-px">
         {FORMATS.map(({ format: kind, icon, key, shift }) => (
           <IconTool
@@ -557,6 +605,7 @@ export function RichComposerInput({
             }
             if (event.key === 'Enter' || event.key === 'Tab') {
               event.preventDefault()
+              if (event.repeat) return
               choose(choices[highlighted]!)
               return
             }
@@ -575,6 +624,7 @@ export function RichComposerInput({
             !event.ctrlKey
           ) {
             event.preventDefault()
+            if (event.repeat) return
             if (!files.length) event.currentTarget.form?.requestSubmit()
             return
           }
@@ -602,30 +652,6 @@ export function RichComposerInput({
           <div className="flex items-center">{afterTrailing}</div>
         )}
       </div>
-      {choices.length ? (
-        <ul
-          id={listId}
-          role="listbox"
-          aria-label={copy.commands}
-          className="flex flex-col gap-1 rounded-md border border-c-border bg-c-elevated p-2"
-        >
-          {choices.map((command, index) => (
-            // Keyboard is handled by the combobox; options retain its focus.
-            // eslint-disable-next-line jsx-a11y/click-events-have-key-events
-            <li
-              key={command.name}
-              id={`${listId}-${index}`}
-              role="option"
-              aria-selected={index === highlighted}
-              onMouseDown={(event) => event.preventDefault()}
-              onClick={() => choose(command)}
-              className={`cursor-pointer rounded-sm p-2 text-sm ${index === highlighted ? 'bg-c-accent-soft text-c-accent-ink ring-1 ring-c-accent-ink' : 'text-c-ink'}`}
-            >
-              <span className="font-mono font-semibold">{command.name}</span> — {command.hint}
-            </li>
-          ))}
-        </ul>
-      ) : null}
       {queued.length ? (
         <UploadTray
           files={queued}

@@ -80,6 +80,7 @@ import {
   type CallChannel,
   type EspaceStoreLike,
 } from './liveViewModel'
+import { SpeakerIcon } from './SpeakerIcon'
 
 export type CallPlacement = 'stage' | 'sidebar' | 'floating'
 
@@ -1360,7 +1361,10 @@ function VoiceCallDockView({
           <div className="flex items-center justify-between gap-2 border-b border-c-border-soft pb-2">
             <div className="flex min-w-0 flex-col">
               <h3 className="truncate text-sm font-semibold text-c-ink">{companionCopy.title}</h3>
-              <p className="truncate text-xs text-c-ink-3">🔊 {channel.roomName}</p>
+              <p className="flex min-w-0 items-center gap-1 text-xs text-c-ink-3">
+                <SpeakerIcon className="h-3 w-3 shrink-0" />
+                <span className="truncate">{channel.roomName}</span>
+              </p>
             </div>
             <button
               type="button"

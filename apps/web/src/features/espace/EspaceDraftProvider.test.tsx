@@ -1284,7 +1284,7 @@ it('restores_room_scoped_reply_edit_and_thread_targets', async () => {
       const article = within(screen.getByRole('log')).getByText(eventText).closest('article')!
       const trigger = within(article)
         .getAllByRole('button')
-        .find((button) => button.textContent === '···')!
+        .find((button) => button.hasAttribute('data-message-actions'))!
       await h.user.click(trigger)
       await h.user.click(screen.getByRole('menuitem', { name: action }))
       return trigger

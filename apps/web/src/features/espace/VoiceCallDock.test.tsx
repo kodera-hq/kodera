@@ -292,6 +292,9 @@ describe('VoiceCallDock in-call companion chat integration', () => {
     expect(
       await within(splitPane).findByText('Trois messages', {}, { timeout: 5000 })
     ).toBeInTheDocument()
+    // The voice room is marked by a drawn speaker, never a typed emoji.
+    expect(splitPane.textContent).not.toContain('🔊')
+    expect(splitPane.querySelector('svg[data-icon="speaker"][aria-hidden="true"]')).not.toBeNull()
     await waitFor(() => expect(markRead).toHaveBeenCalledWith(ROOM))
 
     // Closing split-pane restores focus to chatButtonRef

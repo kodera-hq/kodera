@@ -205,7 +205,7 @@ export function markdownToHtml(
 ): string | null {
   if (!hasMarkup(body, mentions)) return null
   const context: InlineContext = { mentions }
-  const lines = body.split('\n')
+  const lines = body.replace(/\r\n/gu, '\n').split('\n')
   const blocks: string[] = []
   let paragraph: string[] = []
   const flush = () => {

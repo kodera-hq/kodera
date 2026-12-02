@@ -15,7 +15,13 @@ import { cx } from '../../ui/cx'
 import { TOUCH_TARGET_HEIGHT } from '../../ui/touchTarget'
 import { closeShortcode, insertAtCaret, insertEmoji, matchingEmoji, shortcodeAt } from './emoji'
 import { useTranslation } from 'react-i18next'
-import { insertMention, matchesRoomMention, matchingMembers, mentionAtWith } from './mentions'
+import {
+  insertMention,
+  matchesRoomMention,
+  matchingMembers,
+  mentionAtWith,
+  unambiguousMentionLabel,
+} from './mentions'
 import type { MentionCandidate } from './mentions'
 
 export interface MentionInputProps extends Omit<
@@ -157,7 +163,7 @@ export function MentionInput({
     if (trigger === null || caret === null) return
     const next =
       option.kind === 'member'
-        ? insertMention(value, trigger, caret, option.member.label)
+        ? insertMention(value, trigger, caret, unambiguousMentionLabel(option.member, members))
         : option.kind === 'room'
           ? insertMention(value, trigger, caret, option.word)
           : insertEmoji(value, trigger, caret, option.emoji)
@@ -261,7 +267,16 @@ export function MentionInput({
               )}
             >
               {option.kind === 'member' ? (
-                option.member.label
+                unambiguousMentionLabel(option.member, members) !== option.member.label ? (
+                  <>
+                    <span className="truncate">{option.member.label}</span>
+                    <span className="ml-auto font-mono text-xs text-c-ink-3">
+                      {option.member.userId}
+                    </span>
+                  </>
+                ) : (
+                  option.member.label
+                )
               ) : option.kind === 'room' ? (
                 <span className="font-semibold">@{option.word}</span>
               ) : (
