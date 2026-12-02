@@ -713,6 +713,8 @@ OPERATOR_MODULES = (
     "apps/orgs/restore_rehearsal.py",
     "apps/orgs/management/commands/rehearse_restore_guards.py",
     "apps/billing/management/commands/reconcile_finops_attribution.py",
+    "apps/billing/sovereign_cell_activation.py",
+    "apps/billing/management/commands/activate_sovereign_cell.py",
     "apps/workspaces/scheduled_dispatcher.py",
     "apps/workspaces/management/commands/dispatch_scheduled_messages.py",
     "apps/notifications/reminder_dispatcher.py",

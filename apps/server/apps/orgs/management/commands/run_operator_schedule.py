@@ -44,6 +44,7 @@ RUNS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("run_deliveries", ("--once", "--budget-s", str(DELIVERY_BUDGET_S))),
     ("purge_idempotency", ("--once",)),
     ("converge_vip_entitlement_windows", ()),
+    ("converge_sovereign_warm_pool", ()),
 )
 MIN_INTERVAL_S = 10
 MAX_INTERVAL_S = 3600
@@ -55,6 +56,14 @@ def _run_scheduled_step(name: str, *args: str, stdout: Any, stderr: Any) -> None
 
         count = reconcile_vip_entitlement_expirations(limit=100)
         stdout.write(f"reconciled={count}\n")
+    elif name == "converge_sovereign_warm_pool":
+        from apps.billing.sovereign_settlement import converge_sovereign_warm_pool
+
+        report = converge_sovereign_warm_pool()
+        stdout.write(
+            f"evicted={report.evicted} replenished={report.replenished} "
+            f"ready={report.ready} provisioning={report.provisioning}\n"
+        )
     else:
         call_command(name, *args, stdout=stdout, stderr=stderr)
 

@@ -64,6 +64,62 @@ class SettlementOutcome:
     job_id: UUID | None
 
 
+@dataclass(frozen=True, slots=True)
+class WarmPoolConvergenceReport:
+    evicted: int
+    replenished: int
+    ready: int
+    provisioning: int
+    claimed: int
+
+
+def converge_sovereign_warm_pool(*, region: str = "fr-par") -> WarmPoolConvergenceReport:
+    """Self-heal quarantined `unhealthy` slots and keep Sovereign `PRO2-S` warm pool primed."""
+    ee_wp = _load_ee_warm_pool()
+    if ee_wp is None:
+        return WarmPoolConvergenceReport(
+            evicted=0,
+            replenished=0,
+            ready=0,
+            provisioning=0,
+            claimed=0,
+        )
+    controller_cls, watermarks, _exhausted_cls, _cap_exceeded_cls, authority_cls = ee_wp
+    controller = controller_cls(
+        watermarks,
+        default_region=region,
+        default_profile_ref=SOVEREIGN_PROFILE_REF,
+        backend="postgres",
+    )
+    internal_authority = authority_cls(
+        lane="internal",
+        identity_id="system:operator-schedule",
+        live_authority=True,
+    )
+    evicted = controller.evict_unhealthy(
+        region=region,
+        profile_ref=SOVEREIGN_PROFILE_REF,
+        authority=internal_authority,
+    )
+    replenished = controller.replenish(
+        region=region,
+        profile_ref=SOVEREIGN_PROFILE_REF,
+        authority=internal_authority,
+    )
+    snap = controller.sizing_snapshot(
+        region=region,
+        profile_ref=SOVEREIGN_PROFILE_REF,
+        authority=internal_authority,
+    )
+    return WarmPoolConvergenceReport(
+        evicted=len(evicted),
+        replenished=len(replenished),
+        ready=snap.ready_count,
+        provisioning=snap.provisioning_count,
+        claimed=snap.claimed_count,
+    )
+
+
 def resolve_subscription_seat_quota(subscription: Subscription) -> int:
     """Derive seat quota from Core's persisted subscription, honouring Sovereign 25/100/250 tiers."""
     if subscription.plan_code == "sovereign" or subscription.pack_code == "sovereign":

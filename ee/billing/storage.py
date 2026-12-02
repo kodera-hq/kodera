@@ -1412,7 +1412,7 @@ class PostgresWarmPoolStore:
                     WHERE state = 'ready' AND region = %s AND profile_ref = %s
                     ORDER BY sequence ASC
                     LIMIT 1
-                    FOR UPDATE
+                    FOR UPDATE SKIP LOCKED
                     """,
                     [region, profile_ref],
                 )
