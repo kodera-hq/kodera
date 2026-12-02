@@ -29,6 +29,8 @@
 	</array>
 	<key>CFBundleVersion</key>
 	<string>3</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 	<key>KoderaClientID</key>
 	<string>$(KODERA_IOS_CLIENT_ID)</string>
 	<key>KoderaConsoleOrigin</key>

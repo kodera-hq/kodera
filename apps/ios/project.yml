@@ -24,8 +24,11 @@ targets:
         excludes:
           - Resources/**
           - Info.plist
+          - PrivacyInfo.xcprivacy
           - Kodera.entitlements
           - Generated/*.json
+      - path: App/PrivacyInfo.xcprivacy
+        buildPhase: resources
       - path: App/Resources/Localizable.xcstrings
         buildPhase: resources
       - path: App/Resources/InfoPlist.xcstrings

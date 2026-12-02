@@ -466,6 +466,49 @@ def app_icon_findings(root):
     return errors
 
 
+def store_distribution_findings(root, info):
+    errors = []
+    if info.get("ITSAppUsesNonExemptEncryption") is not False:
+        errors.append("Info.plist must declare ITSAppUsesNonExemptEncryption = false for TestFlight export compliance")
+
+    privacy_path = root / "App/PrivacyInfo.xcprivacy"
+    try:
+        privacy_manifest = plistlib.loads(read_bytes(privacy_path))
+    except (plistlib.InvalidFileException, ValueError, ExpatError) as exc:
+        raise Unreadable(f"App/PrivacyInfo.xcprivacy is not a valid property list: {exc}") from exc
+    if not isinstance(privacy_manifest, dict):
+        errors.append("App/PrivacyInfo.xcprivacy must be a property-list dictionary")
+    else:
+        if privacy_manifest.get("NSPrivacyTracking") is not False:
+            errors.append("App/PrivacyInfo.xcprivacy must declare NSPrivacyTracking = false")
+        if privacy_manifest.get("NSPrivacyTrackingDomains") != []:
+            errors.append("App/PrivacyInfo.xcprivacy must declare empty NSPrivacyTrackingDomains")
+        want_api = [{
+            "NSPrivacyAccessedAPIType": "NSPrivacyAccessedAPICategoryUserDefaults",
+            "NSPrivacyAccessedAPITypeReasons": ["CA92.1"],
+        }]
+        if privacy_manifest.get("NSPrivacyAccessedAPITypes") != want_api:
+            errors.append("App/PrivacyInfo.xcprivacy must declare NSPrivacyAccessedAPICategoryUserDefaults with reason CA92.1")
+
+    project = read_bytes(root / "project.yml").decode("utf-8", "replace")
+    active = "\n".join(line.split("#", 1)[0] for line in project.splitlines())
+    has_resource = bool(re.search(r"^[ \t]*-[ \t]*path:[ \t]*App/PrivacyInfo\.xcprivacy[ \t]*$", active, re.MULTILINE))
+    has_exclude = bool(re.search(r"^          - PrivacyInfo\.xcprivacy[ \t]*$", active, re.MULTILINE))
+    if not (has_resource and has_exclude):
+        errors.append("project.yml must bundle App/PrivacyInfo.xcprivacy as a resource and exclude it from App sources")
+
+    export_path = root / "Config/ExportOptions.plist"
+    try:
+        export_options = plistlib.loads(read_bytes(export_path))
+    except (plistlib.InvalidFileException, ValueError, ExpatError) as exc:
+        raise Unreadable(f"Config/ExportOptions.plist is not a valid property list: {exc}") from exc
+    if (not isinstance(export_options, dict)
+            or export_options.get("method") != "app-store-connect"
+            or export_options.get("teamID") != APP_TEAM_ID):
+        errors.append("Config/ExportOptions.plist must bind method = app-store-connect and teamID = UF5852SF57")
+    return errors
+
+
 def findings(root):
     app = root / "App"
     errors = config_findings(root / "Config")
@@ -575,6 +618,7 @@ def findings(root):
                 if pattern.search(line):
                     errors.append(f"App/{relative.as_posix()}:{number} writes {family}; use the generated tokens")
 
+    errors += store_distribution_findings(root, info)
     errors += commercial_findings(root, strings, info)
     return errors
 
