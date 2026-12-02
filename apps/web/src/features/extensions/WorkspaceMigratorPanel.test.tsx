@@ -407,4 +407,58 @@ describe('WorkspaceMigratorPanel & lazy ExtensionsCatalogPanel integration', () 
       limit: 25,
     })
   })
+
+  it('supports Google Drive document archives, Microsoft Teams channelMap replay, and Teams Graph bridge IDs', async () => {
+    const user = userEvent.setup()
+    const transport = makeTransport()
+    render(
+      <WorkspaceMigratorPanel
+        organisationId={ORG_ID}
+        channels={[{ id: PLAIN_CH_ID, label: 'general', isConfidential: false }]}
+        transport={transport}
+      />
+    )
+
+    const sourceSelect = screen.getByTestId('migrator-source-select')
+    const fileInput = screen.getByTestId('migrator-archive-file')
+    const zipFile = new File([minimalZipBytes()], 'teams-or-drive.zip', {
+      type: 'application/zip',
+    })
+    await user.upload(fileInput, zipFile)
+
+    // Microsoft Teams preserves channelMap for Matrix room replay.
+    await user.selectOptions(sourceSelect, 'microsoft_teams')
+    await user.selectOptions(screen.getByTestId('migrator-map-channel'), PLAIN_CH_ID)
+    await user.click(screen.getByRole('button', { name: /Simuler à blanc/i }))
+    expect(transport.previewImport).toHaveBeenCalledWith(ORG_ID, {
+      source: 'microsoft_teams',
+      inlineArchiveBase64: expect.any(String),
+      channelMap: { general: PLAIN_CH_ID },
+    })
+
+    // Switching to Google Drive suppresses stale channelMap cleanly.
+    await user.selectOptions(sourceSelect, 'google_drive')
+    expect(screen.queryByTestId('migrator-map-channel')).not.toBeInTheDocument()
+    await user.click(screen.getByRole('button', { name: /Simuler à blanc/i }))
+    expect(transport.previewImport).toHaveBeenLastCalledWith(ORG_ID, {
+      source: 'google_drive',
+      inlineArchiveBase64: expect.any(String),
+    })
+
+    // Microsoft Teams coexistence bridge accepts Graph 19:...@thread.tacv2 channel IDs.
+    expect(
+      validateCoexistenceBridgeDraft({
+        source: 'microsoft_teams',
+        channelId: PLAIN_CH_ID,
+        isConfidentialChannel: false,
+        externalWorkspaceId: '01950000-0000-7000-8000-000000000099',
+        externalChannelId: '19:eng-architecture@thread.tacv2',
+        outboundEndpoint: 'https://hooks.example.org/teams',
+        signingSecret: 'synthetic-teams-signing-secret-012345',
+      })
+    ).toEqual({
+      ok: true,
+      normalizedEndpoint: 'https://hooks.example.org/teams',
+    })
+  })
 })

@@ -388,6 +388,33 @@
       "webhookUrl": "https://extensions.example.invalid/hooks/linear"
     },
     {
+      "slug": "microsoft-teams-bridge",
+      "id": "io.kodera.ext.microsoft-teams-bridge",
+      "name": "Microsoft Teams Channel & Meeting Bridge",
+      "version": "0.1.0",
+      "label": "Reference implementation",
+      "description": "Reference implementation relaying Microsoft Teams channel messages, thread replies, and meeting summaries into non-confidential Kodera Espace channels with HMAC-SHA256 verification and HTTPS anti-SSRF guards.",
+      "manifest": "extensions/microsoft-teams-bridge/manifest.json",
+      "readme": "extensions/microsoft-teams-bridge/README.md",
+      "scopes": [
+        "messages:write",
+        "threads:write",
+        "commands:register",
+        "webhooks:incoming"
+      ],
+      "events": [
+        "command.invoked",
+        "message.created"
+      ],
+      "commands": [
+        {
+          "name": "/teams-bridge",
+          "description": "Share a Microsoft Teams thread summary or inspect channel coexistence status"
+        }
+      ],
+      "webhookUrl": "https://extensions.example.org/hooks/microsoft-teams-bridge"
+    },
+    {
       "slug": "notion-workspace-bridge",
       "id": "io.kodera.ext.notion-workspace-bridge",
       "name": "Notion Workspace & Database Bridge",

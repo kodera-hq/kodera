@@ -2,12 +2,18 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.69.0` and `agent-api.openapi.yaml` at `0.13.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.70.0` and `agent-api.openapi.yaml` at `0.13.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
 
 Licensed under `Apache-2.0`.
+
+## Google Drive and Microsoft Teams connectors 0.70.0
+
+Status: Implemented in source. `WorkspaceImportSource` adds `google_drive` and `microsoft_teams`;
+`CoexistenceBridgeSource` adds `microsoft_teams` alongside canonical Graph `19:...@thread.*`
+channel identifiers.
 
 ## Controlled external Matrix coexistence 0.69.0
 

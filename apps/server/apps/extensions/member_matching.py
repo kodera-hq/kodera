@@ -18,6 +18,8 @@ SOURCE_LABELS: dict[str, str] = {
     "matrix": "Matrix",
     "notion": "Notion",
     "markdown": "Markdown",
+    "google_drive": "Google Drive",
+    "microsoft_teams": "Microsoft Teams",
 }
 
 

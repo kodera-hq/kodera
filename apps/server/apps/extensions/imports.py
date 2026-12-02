@@ -173,7 +173,15 @@ def deterministic_matrix_txn_id(workspace_id: UUID, source: str, external_key: s
 
 def _validate_source_and_raw(source: str, raw: bytes) -> None:
     if (
-        source not in {"slack", "discord", "notion", "markdown"}
+        source
+        not in {
+            "slack",
+            "discord",
+            "notion",
+            "markdown",
+            "google_drive",
+            "microsoft_teams",
+        }
         or not isinstance(raw, bytes)
         or not 0 < len(raw) <= MAX_ARCHIVE
     ):
@@ -228,7 +236,12 @@ def preview(
 
         for imp_ch in parsed.channels:
             mapped_uuid = (
-                (channel_map.get(imp_ch.external_id) or channel_map.get(imp_ch.external_key))
+                (
+                    channel_map.get(imp_ch.external_id)
+                    or channel_map.get(imp_ch.external_key)
+                    or channel_map.get(imp_ch.name)
+                    or channel_map.get(imp_ch.name.casefold())
+                )
                 if channel_map
                 else None
             )
@@ -257,7 +270,7 @@ def preview(
                 else:
                     channels_to_create += 1
 
-        matrix_mode = source in {"slack", "discord"} and channel_map is not None
+        matrix_mode = source in {"slack", "discord", "microsoft_teams"} and channel_map is not None
         if matrix_mode:
             candidate_hashes = {msg.external_key: msg.sha256 for msg in parsed.messages}
         else:
@@ -285,7 +298,7 @@ def preview(
         collection_rows_total = sum(1 for item in parsed.items if item.collection_key is not None)
         docs_pages_total = (
             sum(1 for item in parsed.items if item.collection_key is None)
-            if source in {"notion", "markdown"}
+            if source in {"notion", "markdown", "google_drive"}
             else 0
         )
 
@@ -714,7 +727,7 @@ def replay_matrix(
     """Replay or durably queue exported channel/thread history into non-confidential Matrix rooms."""
     if type(limit) is not int or not 1 <= limit <= 25:
         raise ExtensionRefusedError("import_batch_limit")
-    if source not in {"slack", "discord"}:
+    if source not in {"slack", "discord", "microsoft_teams"}:
         raise ExtensionRefusedError("import_matrix_source_unsupported")
     if not isinstance(channel_map, Mapping) or not channel_map:
         raise ExtensionRefusedError("import_target_channel_missing")
@@ -746,12 +759,17 @@ def replay_matrix(
     outcomes: list[dict[str, Any]] = []
     attempted = 0
     resolved_rooms: dict[UUID, str] = dict(room_map) if room_map is not None else {}
+    channel_names_by_ext_id = {ch.external_id: ch.name for ch in parsed.channels}
 
     for msg in parsed.messages:
         if attempted >= limit:
             break
-        target_channel_id = channel_map.get(msg.channel_external_id) or channel_map.get(
-            msg.channel_key
+        ch_name = channel_names_by_ext_id.get(msg.channel_external_id, "")
+        target_channel_id = (
+            channel_map.get(msg.channel_external_id)
+            or channel_map.get(msg.channel_key)
+            or (channel_map.get(ch_name) if ch_name else None)
+            or (channel_map.get(ch_name.casefold()) if ch_name else None)
         )
         if target_channel_id is None:
             outcomes.append(
