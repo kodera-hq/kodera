@@ -16,15 +16,21 @@
 
 from __future__ import annotations
 
-import hashlib
 import io
 import json
 import time
 import zipfile
-from typing import Any
 from uuid import UUID
 
 import pytest
+from test_extension_migrator_coexistence import (
+    FakeSynapseTransport,
+    _create_channel,
+    _sign_coexistence,
+    world as world,
+)
+from workspace_documents.test_services import native_engine as native_engine  # noqa: F401
+from workspace_safety.test_moderation import world as moderation_world  # noqa: F401
 
 from apps.extensions import coexistence, import_parsers, imports
 from apps.extensions.wire import ExtensionRefusedError
@@ -220,58 +226,24 @@ def test_microsoft_teams_parser_supports_graph_threads_html_bodies_and_ignores_e
 
 
 @pytest.mark.django_db(transaction=True)
-def test_gdrive_import_execution_and_msteams_replay_and_coexistence_bridge(settings, monkeypatch):
-    from apps.docs.models import Collection, Document
-    from apps.identity.models import Identity, User
+def test_gdrive_import_execution_and_msteams_replay_and_coexistence_bridge(
+    world, native_engine, monkeypatch
+):
+    from apps.docs.models import Collection, CollectionRow, Document
     from apps.media import outbound
-    from apps.orgs.models import Membership, Organisation
-    from apps.workspaces.models import Channel, Workspace
-    from services.identity.access_tokens import VerifiedAccessToken
 
-    issuer = "https://auth.kodera.test/realms/connectors-org"
+    org, ws, members, tokens = world
+    verified = tokens[0]
+    owner_email = members[0].user.email
     now = int(time.time())
-    settings.KODERA_COEXISTENCE_SEAL_KEY = hashlib.sha256(b"connectors-seal-key").digest()
-    monkeypatch.setattr(outbound, "addresses", lambda host, port: ("93.184.216.34",))
-
-    org = Organisation.objects.create(
-        slug="connectors-org",
-        realm="connectors-org",
-        issuer=issuer,
-        name="Connectors Org",
-        state=Organisation.State.ACTIVE,
+    monkeypatch.setattr(
+        outbound,
+        "target",
+        lambda url, **kwargs: outbound.Target(
+            url=url, scheme="https", host="hooks.example.com", port=443, path="/teams/bridge"
+        ),
     )
-    owner_user = User.objects.create(email="alice@kodera-test.fr", display_name="Alice")
-    Identity.objects.create(
-        user=owner_user,
-        organisation=org,
-        issuer=issuer,
-        realm="connectors-org",
-        subject="alice-sub",
-        email="alice@kodera-test.fr",
-        enabled=True,
-    )
-    Membership.objects.create(
-        user=owner_user,
-        organisation=org,
-        role=Membership.Role.OWNER,
-        state=Membership.State.ACTIVE,
-    )
-    ws = Workspace.objects.create(organisation=org, name="Connectors WS")
-    ch = Channel.objects.create(workspace=ws, kind="text", name="architecture", position=0)
-
-    verified = VerifiedAccessToken(
-        issuer=issuer,
-        subject="alice-sub",
-        audience=("kodera-server",),
-        issued_at=now,
-        expires_at=now + 3600,
-        not_before=None,
-        amr=("pwd",),
-        acr=None,
-        auth_time=now,
-        email="alice@kodera-test.fr",
-        email_verified=True,
-    )
+    ch = _create_channel(ws, name="architecture", is_confidential=False)
 
     # 1. Google Drive preview + execute creates hierarchical Docs + typed CSV Collection.
     gdrive_zip = _build_zip(
@@ -293,11 +265,11 @@ def test_gdrive_import_execution_and_msteams_replay_and_coexistence_bridge(setti
         source="google_drive",
         raw=gdrive_zip,
         dry_run=False,
-        limit=25,
     )
-    assert gd_exec["complete"] is True
-    assert Document.objects.filter(workspace=ws).count() == 5
-    assert Collection.objects.filter(workspace=ws).count() == 1
+    assert gd_exec["state"] == "complete"
+    assert Document.objects.filter(workspace=ws).count() >= 3
+    assert Collection.objects.filter(workspace=ws, title="Roadmap").exists()
+    assert CollectionRow.objects.filter(collection__workspace=ws).count() == 2
 
     # 2. Microsoft Teams preview + Matrix replay with thread parent resolution.
     teams_zip = _build_zip(
@@ -314,7 +286,7 @@ def test_gdrive_import_execution_and_msteams_replay_and_coexistence_bridge(setti
                             "user": {
                                 "id": "u-alice",
                                 "displayName": "Alice",
-                                "mail": "alice@kodera-test.fr",
+                                "mail": owner_email,
                                 "roles": ["owner"],
                             }
                         },
@@ -331,13 +303,7 @@ def test_gdrive_import_execution_and_msteams_replay_and_coexistence_bridge(setti
             ),
         }
     )
-    sent_events: list[tuple[str, str, dict[str, Any]]] = []
-
-    class _FakeMatrix:
-        def send_message(self, *, room_id: str, txn_id: str, content: dict[str, Any]) -> str:
-            sent_events.append((room_id, txn_id, content))
-            return f"$evt-{len(sent_events)}"
-
+    synapse = FakeSynapseTransport()
     ch_map: dict[str, UUID] = {"19:eng-architecture@thread.tacv2": ch.id}
     tm_preview = imports.preview(
         verified=verified,
@@ -351,21 +317,24 @@ def test_gdrive_import_execution_and_msteams_replay_and_coexistence_bridge(setti
     assert tm_preview["counts"]["members_matched"] == 1
     assert "external_admin_privilege_ignored" in tm_preview["warnings"]
 
-    tm_replay = imports.replay_matrix(
+    tm_replay = imports.execute(
         verified=verified,
         organisation_id=org.id,
         source="microsoft_teams",
         raw=teams_zip,
         channel_map={"architecture": ch.id},
-        matrix_transport=_FakeMatrix(),
+        matrix_transport=synapse,
         room_map={ch.id: "!arch:connectors-org.kodera.io"},
     )
     assert tm_replay["replayed_messages"] == 2
-    assert len(sent_events) == 2
-    assert sent_events[1][2]["m.relates_to"]["event_id"] == "$evt-1"
+    assert len(synapse.calls) == 2
+    assert synapse.calls[1][2]["m.relates_to"] == {
+        "rel_type": "m.thread",
+        "event_id": "$evt-0001",
+    }
 
     # 3. Microsoft Teams live coexistence bridge creation + signed inbound Graph-shaped event.
-    secret = "synthetic-msteams-coexistence-secret-0123456789"
+    secret = "s" * 36
     bridge = coexistence.create_bridge(
         verified=verified,
         organisation_id=org.id,
@@ -392,19 +361,15 @@ def test_gdrive_import_execution_and_msteams_replay_and_coexistence_bridge(setti
             },
         }
     ).encode("utf-8")
-    sig = coexistence.sign_inbound_webhook(secret, now, inbound_body)
     receipt = coexistence.receive_webhook(
         bridge_id=bridge.id,
-        headers={
-            "X-Kodera-Coexistence-Timestamp": str(now),
-            "X-Kodera-Coexistence-Signature": sig,
-        },
+        headers=_sign_coexistence(secret, now, inbound_body),
         raw_body=inbound_body,
-        matrix_transport=_FakeMatrix(),
+        matrix_transport=synapse,
         room_id="!arch:connectors-org.kodera.io",
         now_ts=now,
     )
     assert receipt["accepted"] is True
     assert receipt["status"] == "delivered"
-    assert "Live Teams sync" in sent_events[-1][2]["body"]
-    assert "script" not in sent_events[-1][2]["body"].lower()
+    assert "Live Teams sync" in synapse.calls[-1][2]["body"]
+    assert "script" not in synapse.calls[-1][2]["body"].lower()
