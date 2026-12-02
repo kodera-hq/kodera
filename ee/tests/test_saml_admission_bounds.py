@@ -178,6 +178,8 @@ def test_persistent_admission_is_serialized_and_pruning_precedes_tenant_fence(
         fence_at = next(i for i, (sql, _) in enumerate(actions) if sql == "tenant-fence")
         insert = next(i for i, (sql, _) in enumerate(actions) if "INSERT" in sql)
         assert delete < fence_at < insert
-        assert "SKIP LOCKED" in actions[delete][0]
+        # `kodera_api` holds SELECT/INSERT/DELETE (not UPDATE) on `ee_saml_pending_request`;
+        # per-tenant pruning is serialized by `pg_try_advisory_xact_lock` above.
+        assert "FOR UPDATE" not in actions[delete][0] and "LIMIT" in actions[delete][0]
         assert actions[delete][1][0] == config.organisation_id
     assert any("pg_try_advisory_xact_lock(" in sql for sql, _ in actions)
