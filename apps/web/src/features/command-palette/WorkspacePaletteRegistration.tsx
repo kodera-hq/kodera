@@ -286,6 +286,7 @@ export function WorkspacePaletteRegistration({
   onChangeCanvasMode,
   uiMode,
   onToggleUiMode,
+  onOpenUnifiedInbox,
   dynamicEntries: providedDynamicEntries,
   simulation,
   snapshot,
@@ -310,6 +311,7 @@ export function WorkspacePaletteRegistration({
   onChangeCanvasMode?: ((mode: CanvasMode) => void) | undefined
   uiMode?: 'pro' | 'messages' | undefined
   onToggleUiMode?: (() => void) | undefined
+  onOpenUnifiedInbox?: (() => void) | undefined
   dynamicEntries?: ((query: string) => readonly ChannelSearchEntry[]) | undefined
   simulation: boolean
   /** The synced workspace: its files are searchable and open the Files view. */
@@ -371,6 +373,17 @@ export function WorkspacePaletteRegistration({
             open: () => onSelectDirect(dm.roomId),
           })),
       actions: [
+        ...(onOpenUnifiedInbox && !simulation
+          ? [
+              {
+                id: 'unified-inbox',
+                label: i18n.resolvedLanguage?.startsWith('en')
+                  ? 'Open unified inbox (⌘I)'
+                  : 'Ouvrir la boîte de réception unifiée (⌘I)',
+                open: onOpenUnifiedInbox,
+              },
+            ]
+          : []),
         ...(onOpenCollection && uiMode !== 'messages'
           ? [
               {

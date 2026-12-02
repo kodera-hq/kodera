@@ -334,120 +334,128 @@ export function MarkdownDraftEditor({
         </div>
       </div>
       <div className="flex min-w-0 gap-6 p-5 narrow:flex-col narrow:p-3">
-        <div className="flex min-w-0 flex-1 flex-col gap-4">
-          <h2 className="text-2xl leading-snug font-extrabold tracking-tight break-words text-c-ink">
-            {title}
-          </h2>
-          {hideLocalDisclaimers ? null : (
-            <p id={noticeId} className="text-xs text-c-ink-3">
-              {copy.local}
-            </p>
-          )}
-          {!viewToggle || activeMode === 'preview' ? (
-            <div
-              aria-label={copy.preview}
-              className="flex flex-col gap-2 text-md leading-body break-words text-c-ink"
-            >
-              {content.split('\n').map((line, index) => {
-                const task = /^- \[([ xX])\] (.*)$/.exec(line)
-                if (task)
+        <div className="min-w-0 flex-1 rounded-xl bg-c-page px-4 py-6 narrow:px-2 narrow:py-3">
+          <div
+            data-testid="docs-paper-canvas"
+            className="mx-auto flex w-full max-w-[820px] flex-col gap-4 rounded-xl border border-c-border bg-c-surface p-8 shadow-card narrow:p-4"
+          >
+            <h2 className="text-2xl leading-snug font-extrabold tracking-tight break-words text-c-ink">
+              {title}
+            </h2>
+            {hideLocalDisclaimers ? null : (
+              <p id={noticeId} className="text-xs text-c-ink-3">
+                {copy.local}
+              </p>
+            )}
+            {!viewToggle || activeMode === 'preview' ? (
+              <div
+                aria-label={copy.preview}
+                className="flex flex-col gap-2 text-md leading-body break-words text-c-ink"
+              >
+                {content.split('\n').map((line, index) => {
+                  const task = /^- \[([ xX])\] (.*)$/.exec(line)
+                  if (task)
+                    return (
+                      <label
+                        key={index}
+                        className="flex min-h-8 items-center gap-2 narrow:min-h-12"
+                      >
+                        <input
+                          type="checkbox"
+                          className="h-6 w-6 shrink-0 focus-visible:ring"
+                          checked={task[1] !== ' '}
+                          onChange={() => {
+                            const lines = content.split('\n')
+                            lines[index] = `- [${task[1] === ' ' ? 'x' : ' '}] ${task[2]}`
+                            commit({ text: lines.join('\n'), ...selection }, false)
+                          }}
+                        />
+                        <span>{inline(task[2] ?? '')}</span>
+                      </label>
+                    )
+                  if (line.startsWith('### '))
+                    return (
+                      <h4 key={index} className="mt-3 text-lg font-extrabold tracking-snug">
+                        {inline(line.slice(4))}
+                      </h4>
+                    )
+                  if (line.startsWith('## '))
+                    return (
+                      <h3 key={index} className="mt-3 text-xl font-extrabold tracking-snug">
+                        {inline(line.slice(3))}
+                      </h3>
+                    )
+                  if (line.startsWith('- ')) return <p key={index}>• {inline(line.slice(2))}</p>
                   return (
-                    <label key={index} className="flex min-h-8 items-center gap-2 narrow:min-h-12">
-                      <input
-                        type="checkbox"
-                        className="h-6 w-6 shrink-0 focus-visible:ring"
-                        checked={task[1] !== ' '}
-                        onChange={() => {
-                          const lines = content.split('\n')
-                          lines[index] = `- [${task[1] === ' ' ? 'x' : ' '}] ${task[2]}`
-                          commit({ text: lines.join('\n'), ...selection }, false)
-                        }}
-                      />
-                      <span>{inline(task[2] ?? '')}</span>
-                    </label>
+                    <p key={index} className="whitespace-pre-wrap">
+                      {inline(line || '\u00a0')}
+                    </p>
                   )
-                if (line.startsWith('### '))
-                  return (
-                    <h4 key={index} className="mt-3 text-lg font-extrabold tracking-snug">
-                      {inline(line.slice(4))}
-                    </h4>
-                  )
-                if (line.startsWith('## '))
-                  return (
-                    <h3 key={index} className="mt-3 text-xl font-extrabold tracking-snug">
-                      {inline(line.slice(3))}
-                    </h3>
-                  )
-                if (line.startsWith('- ')) return <p key={index}>• {inline(line.slice(2))}</p>
-                return (
-                  <p key={index} className="whitespace-pre-wrap">
-                    {inline(line || '\u00a0')}
-                  </p>
-                )
-              })}
-            </div>
-          ) : null}
-          {!viewToggle || activeMode === 'edit' ? (
-            <>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-c-ink-3">
-                <span className="flex-1">{sourceLabel ?? copy.source}</span>
-                <button
-                  type="button"
-                  className={TOOL}
-                  disabled={!history.length}
-                  onClick={() => undo()}
-                >
-                  {copy.undo}
-                </button>
-                <button
-                  type="button"
-                  className={TOOL}
-                  disabled={!future.length}
-                  onClick={() => undo(true)}
-                >
-                  {copy.redo}
-                </button>
+                })}
               </div>
-              <textarea
-                ref={editor}
-                aria-label={sourceLabel ?? copy.source}
-                aria-describedby={hideLocalDisclaimers ? undefined : noticeId}
-                data-testid={sourceTestId}
-                value={content}
-                rows={8}
-                onSelect={readSelection}
-                onKeyUp={readSelection}
-                onPointerUp={readSelection}
-                onBlur={readSelection}
-                onChange={(event) =>
-                  commit(
-                    {
-                      text: event.target.value,
-                      start: event.target.selectionStart,
-                      end: event.target.selectionEnd,
-                    },
-                    false
-                  )
-                }
-                onKeyDown={(event) => {
-                  if (!(event.metaKey || event.ctrlKey) || event.altKey) return
-                  const key = event.key.toLowerCase()
-                  if (key === 'b' || key === 'i') {
-                    event.preventDefault()
-                    command(key === 'b' ? 'bold' : 'italic')
+            ) : null}
+            {!viewToggle || activeMode === 'edit' ? (
+              <>
+                <div className="flex flex-wrap items-center gap-2 text-xs text-c-ink-3">
+                  <span className="flex-1">{sourceLabel ?? copy.source}</span>
+                  <button
+                    type="button"
+                    className={TOOL}
+                    disabled={!history.length}
+                    onClick={() => undo()}
+                  >
+                    {copy.undo}
+                  </button>
+                  <button
+                    type="button"
+                    className={TOOL}
+                    disabled={!future.length}
+                    onClick={() => undo(true)}
+                  >
+                    {copy.redo}
+                  </button>
+                </div>
+                <textarea
+                  ref={editor}
+                  aria-label={sourceLabel ?? copy.source}
+                  aria-describedby={hideLocalDisclaimers ? undefined : noticeId}
+                  data-testid={sourceTestId}
+                  value={content}
+                  rows={8}
+                  onSelect={readSelection}
+                  onKeyUp={readSelection}
+                  onPointerUp={readSelection}
+                  onBlur={readSelection}
+                  onChange={(event) =>
+                    commit(
+                      {
+                        text: event.target.value,
+                        start: event.target.selectionStart,
+                        end: event.target.selectionEnd,
+                      },
+                      false
+                    )
                   }
-                  if (key === 'z') {
-                    event.preventDefault()
-                    undo(event.shiftKey)
-                  }
-                }}
-                className="w-full rounded-md border border-c-border-input bg-c-sunken p-3 font-mono text-sm text-c-ink focus-visible:ring focus-visible:outline-hidden"
-              />
-            </>
-          ) : null}
-          <p role="status" className="text-xs text-c-ink-2">
-            {status}
-          </p>
+                  onKeyDown={(event) => {
+                    if (!(event.metaKey || event.ctrlKey) || event.altKey) return
+                    const key = event.key.toLowerCase()
+                    if (key === 'b' || (key === 'i' && !event.shiftKey && !event.altKey)) {
+                      event.preventDefault()
+                      command(key === 'b' ? 'bold' : 'italic')
+                    }
+                    if (key === 'z') {
+                      event.preventDefault()
+                      undo(event.shiftKey)
+                    }
+                  }}
+                  className="w-full rounded-md border border-c-border-input bg-c-sunken p-3 font-mono text-sm text-c-ink focus-visible:ring focus-visible:outline-hidden"
+                />
+              </>
+            ) : null}
+            <p role="status" className="text-xs text-c-ink-2">
+              {status}
+            </p>
+          </div>
         </div>
         <aside
           id={commentsId}
@@ -526,6 +534,7 @@ export function MarkdownDraftEditor({
                     authorId: author.userId,
                     authorName: safeDisplayName(author.name, author.userId),
                     createdAtLabel: copy.justNow,
+                    createdAtMs: Date.now(),
                     body: commentBody.trim(),
                     resolved: false,
                     ...(quote ? { quote } : {}),

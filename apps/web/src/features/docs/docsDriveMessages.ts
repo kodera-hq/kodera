@@ -48,6 +48,10 @@ export interface DocsDriveCopy {
   readonly outlineTitle: string
   readonly outlineToggle: string
   readonly outlineEmpty: string
+  readonly commentsToggle: string
+  readonly expandBranch: (title: string) => string
+  readonly collapseBranch: (title: string) => string
+  readonly dropAtRoot: string
   readonly newFolder: string
   readonly newFolderLabel: string
   readonly newFolderPlaceholder: string
@@ -138,6 +142,10 @@ const MESSAGES: Readonly<Record<'fr' | 'en', DocsDriveCopy>> = {
     outlineTitle: 'Plan de la page',
     outlineToggle: 'Afficher ou masquer le plan de la page',
     outlineEmpty: 'Ajoutez un titre H1, H2 ou H3 pour structurer le plan.',
+    commentsToggle: 'Afficher ou masquer les commentaires ancrés',
+    expandBranch: (title) => `Déployer les sous-pages de ${title}`,
+    collapseBranch: (title) => `Replier les sous-pages de ${title}`,
+    dropAtRoot: 'Déposer ici pour placer à la racine',
     newFolder: 'Nouveau dossier',
     newFolderLabel: 'Nom du nouveau dossier',
     newFolderPlaceholder: 'Architecture, Produit, Contrats…',
@@ -226,6 +234,10 @@ const MESSAGES: Readonly<Record<'fr' | 'en', DocsDriveCopy>> = {
     outlineTitle: 'Page outline',
     outlineToggle: 'Show or hide page outline',
     outlineEmpty: 'Add an H1, H2, or H3 heading to populate the outline.',
+    commentsToggle: 'Show or hide anchored comments',
+    expandBranch: (title) => `Expand child pages of ${title}`,
+    collapseBranch: (title) => `Collapse child pages of ${title}`,
+    dropAtRoot: 'Drop here to move to root',
     newFolder: 'New folder',
     newFolderLabel: 'New folder name',
     newFolderPlaceholder: 'Architecture, Product, Contracts…',

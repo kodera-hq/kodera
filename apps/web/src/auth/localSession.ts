@@ -287,6 +287,8 @@ export function clearLocalSessionStorage(options?: ClearLocalSessionOptions): vo
       const storage = window[kind]
       for (const key of Object.keys(storage)) {
         if (
+          key.startsWith('kodera.docs.anchored-comments.') ||
+          key.startsWith('kodera.inbox.reminders.') ||
           key.startsWith('kodera.web.') ||
           key.startsWith('kodera.profile.') ||
           key.startsWith('kodera.muted-channels.') ||

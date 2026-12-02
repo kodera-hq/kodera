@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 import * as Y from 'yjs'
 import '@/i18n'
+import { defaultDocumentCommentsStore } from './documentCommentsStore'
 import { WorkspaceCollaborativeDocs } from './WorkspaceCollaborativeDocs'
 import { DriveWorkspaceContext, type DriveWorkspaceContextValue } from './DriveWorkspaceContext'
 import { CollabSessionController, buildDocsOfflineDatabaseName } from './collabSession'
@@ -48,6 +49,7 @@ vi.mock('../whiteboard/WhiteboardCanvas', () => ({
   ),
 }))
 afterEach(() => {
+  defaultDocumentCommentsStore.reset()
   vi.restoreAllMocks()
   sessionStorage.removeItem('kodera.docs.pending-typed-creation')
   vi.unstubAllGlobals()
@@ -222,6 +224,7 @@ it.each(['isConfidential', 'is_confidential', 'snapshot'] as const)(
       room_state: 'ready' as const,
     }
     const props: EspaceCanvasPanesProps = {
+      org: 'org',
       effectiveCanvasMode: 'docs',
       directRoomId: null,
       docsCanvasSlot: <WorkspaceCollaborativeDocs localDocuments={[page]} />,
@@ -250,7 +253,40 @@ it.each(['isConfidential', 'is_confidential', 'snapshot'] as const)(
       onOpenCallStage: vi.fn(),
       roomBoundary: 'ordinary',
     }
+    defaultDocumentCommentsStore.setComments(
+      'channel:guide',
+      'Guide',
+      [
+        {
+          id: 'c',
+          authorId: 'peer',
+          authorName: 'Peer',
+          createdAtLabel: '',
+          body: 'Private review',
+          resolved: false,
+        },
+      ],
+      { orgSlug: 'org' }
+    )
+    defaultDocumentCommentsStore.setComments(
+      'old-doc',
+      'Old org',
+      [
+        {
+          id: 'other',
+          authorId: 'peer',
+          authorName: 'Peer',
+          createdAtLabel: '',
+          body: 'Other org',
+          resolved: false,
+        },
+      ],
+      { orgSlug: 'previous-org' }
+    )
     const view = render(<EspaceCanvasPanes {...props} />)
+    expect(
+      defaultDocumentCommentsStore.listUnresolved().every((entry) => entry.orgSlug === 'org')
+    ).toBe(true)
     await user.click(screen.getByTestId('drive-open-folder-virtual:channel-attachments'))
     await user.click(screen.getByTestId('drive-doc-card-channel:guide'))
     await waitFor(() =>
@@ -293,6 +329,7 @@ it.each(['isConfidential', 'is_confidential', 'snapshot'] as const)(
     )
     expect(deleted).toHaveBeenCalledWith(buildDocsOfflineDatabaseName('org', 'channel:guide'))
     expect(screen.queryByTestId('espace-inline-docs-canvas')).toBeNull()
+    expect(defaultDocumentCommentsStore.listUnresolved()).toEqual([])
     expect(deleted).not.toHaveBeenCalledWith(
       buildDocsOfflineDatabaseName('local-workspace', page.id)
     )
@@ -992,4 +1029,55 @@ it('destroys controller documents and awareness timers on page switches and unmo
   } finally {
     vi.useRealTimers()
   }
+})
+
+it('synchronizes anchored comments with the active document Yjs array and detaches on protection', async () => {
+  vi.stubGlobal('indexedDB', { open: vi.fn(), deleteDatabase: vi.fn() })
+  const user = userEvent.setup()
+  const props = {
+    org: 'org-a',
+    localDocuments: [page],
+    activeDocumentId: page.id,
+    initialSurface: 'markdown' as const,
+  }
+  const view = render(<WorkspaceCollaborativeDocs {...props} />)
+  const ydoc = persistence.instances.find((entry) => entry.name.endsWith(':page'))!.doc
+  const comments = ydoc.getArray<Record<string, unknown>>('anchoredComments')
+  act(() =>
+    comments.push([
+      {
+        id: 'peer-comment',
+        authorId: 'peer',
+        authorName: 'Peer',
+        body: 'Remote review',
+        createdAtLabel: '',
+        createdAtMs: 42,
+        resolved: false,
+      },
+    ])
+  )
+  await user.click(screen.getByTestId('docs-comments-toggle'))
+  expect(screen.getByText('Remote review')).toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: /Résoudre|Resolve/ }))
+  expect(comments.toArray()[0]?.resolved).toBe(true)
+  await user.type(screen.getByTestId('docs-anchored-comment-input'), 'Local reply')
+  await user.click(screen.getByRole('button', { name: /Ajouter un commentaire|Add comment/ }))
+  expect(comments.toArray()).toHaveLength(2)
+  expect(defaultDocumentCommentsStore.listUnresolved()[0]?.orgSlug).toBe('org-a')
+  view.rerender(<WorkspaceCollaborativeDocs {...props} roomBoundary="confidential-unavailable" />)
+  expect(defaultDocumentCommentsStore.listUnresolved()).toEqual([])
+  expect(localStorage.getItem('kodera.docs.anchored-comments.v1')).toBeNull()
+  act(() =>
+    comments.push([
+      {
+        id: 'late',
+        authorId: 'peer',
+        authorName: 'Peer',
+        body: 'Late review',
+        createdAtLabel: '',
+        resolved: false,
+      },
+    ])
+  )
+  expect(defaultDocumentCommentsStore.listUnresolved()).toEqual([])
 })

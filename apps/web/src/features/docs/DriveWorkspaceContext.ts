@@ -13,6 +13,7 @@ export interface DriveDocumentRequest {
 }
 
 export interface DriveWorkspaceContextValue {
+  readonly orgSlug?: string | undefined
   readonly navigationRequestKey?: number | undefined
   readonly onDocumentRequestHandled?: ((sequence: number) => void) | undefined
   readonly onUpdateChannelDocument?:

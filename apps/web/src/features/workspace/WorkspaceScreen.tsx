@@ -18,7 +18,7 @@ import {
   createChannelDocsWorkspace,
   type ChannelDocsWorkspace,
   type ChannelDoc,
-} from '../docs/ChannelDocsEditor'
+} from '../docs/channelDocsModel'
 import type { WorkspaceCategory, WorkspaceChannel } from './workspace'
 import { appliedTheme, themeMode } from '../../theme/theme'
 import { useThemePreference } from '../../theme/useThemePreference'
@@ -622,6 +622,7 @@ function LiveWorkspace({
                   }
                 >
                   <LazyWorkspaceCollaborativeDocs
+                    org={org}
                     surfaceRequestKey={docsSurface.key}
                     initialSurface={docsSurface.surface}
                     {...(store

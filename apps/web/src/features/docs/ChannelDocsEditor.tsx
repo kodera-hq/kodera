@@ -17,7 +17,9 @@ import { permitsPlaintext, type RoomBoundary } from '../confidential/room-bounda
 import { purgeProtectedDocsOfflineDatabases } from './collabSession'
 import { BacklinksFooter } from './BacklinksFooter'
 import { channelDocsMessages } from './channelDocsMessages'
-import type { DocumentComment, DocumentMember } from './documentComments'
+import type { DocumentMember } from './documentComments'
+import { getDocsDriveCopy } from './docsDriveMessages'
+import { DocumentPageTree } from './DocumentPageTree'
 import { MarkdownDraftEditor } from './MarkdownDraftEditor'
 import {
   buildDocumentTree,
@@ -29,41 +31,24 @@ import {
   reorderSiblingDocument,
   reparentDocument,
   type DocumentAccessRole,
-  type WorkspaceCoreTemplateKey,
 } from './pageTree'
 import { computeLocalBacklinks, resolveWikilinkTarget } from './wikilinks'
 
+import {
+  createChannelDocsWorkspace,
+  type ChannelDoc,
+  type ChannelDocsWorkspace,
+  type ChannelDocTemplateChoice,
+} from './channelDocsModel'
+
+export {
+  createChannelDocsWorkspace,
+  type ChannelDoc,
+  type ChannelDocsWorkspace,
+  type ChannelDocTemplateChoice,
+}
+
 const LazyCollaborativeBlockEditor = lazy(() => import('./CollaborativeBlockEditor'))
-
-export type ChannelDocTemplateChoice = 'blank' | 'meeting' | 'decision' | WorkspaceCoreTemplateKey
-
-export interface ChannelDoc {
-  readonly id: string
-  readonly channelId: string
-  readonly title: string
-  readonly content: string
-  readonly parentId?: string | null | undefined
-  readonly order?: number | undefined
-  readonly role?: DocumentAccessRole | undefined
-  readonly comments?: readonly DocumentComment[] | undefined
-}
-export interface ChannelDocsWorkspace {
-  readonly docs: readonly ChannelDoc[]
-  readonly selectedByChannel: Readonly<Record<string, string>>
-}
-export const createChannelDocsWorkspace = (): ChannelDocsWorkspace => ({
-  docs: [],
-  selectedByChannel: {},
-})
-
-const TREE_PAD_BY_DEPTH: Readonly<Record<number, string>> = {
-  1: 'pl-3',
-  2: 'pl-5',
-  3: 'pl-6',
-  4: 'pl-8',
-  5: 'pl-10',
-  6: 'pl-12',
-}
 
 export function ChannelDocsEditor({
   channelId,
@@ -91,6 +76,7 @@ export function ChannelDocsEditor({
   const { t, i18n } = useTranslation()
   const locale = i18n.resolvedLanguage === 'en' ? 'en' : 'fr'
   const copy = channelDocsMessages[locale]
+  const driveCopy = getDocsDriveCopy(locale)
   const titleId = useId()
   const templateId = useId()
   const parentSelectId = useId()
@@ -169,9 +155,10 @@ export function ChannelDocsEditor({
     setStatus(null)
   }
 
-  const reparentCurrent = (nextParentId: string | null) => {
-    if (!current || currentRole === 'viewer') return
-    const check = canReparentDocument(docs, current.id, nextParentId)
+  const reparentNode = (targetId: string, nextParentId: string | null) => {
+    const targetDoc = docs.find((entry) => entry.id === targetId)
+    if (!targetDoc || protectedBoundary || targetDoc.role === 'viewer') return
+    const check = canReparentDocument(docs, targetId, nextParentId)
     if (!check.ok) {
       setStatus(
         check.reason === 'cycle_detected'
@@ -180,7 +167,7 @@ export function ChannelDocsEditor({
       )
       return
     }
-    const mutated = reparentDocument(docs, current.id, nextParentId)
+    const mutated = reparentDocument(docs, targetId, nextParentId)
     if (!mutated.ok) return
     const byId = new Map(mutated.docs.map((d) => [d.id, d]))
     onWorkspaceChange((prev) => ({
@@ -188,6 +175,11 @@ export function ChannelDocsEditor({
       docs: prev.docs.map((d) => byId.get(d.id) ?? d),
     }))
     setStatus(null)
+  }
+
+  const reparentCurrent = (nextParentId: string | null) => {
+    if (!current || currentRole === 'viewer') return
+    reparentNode(current.id, nextParentId)
   }
 
   const reorderCurrent = (direction: 'up' | 'down') => {
@@ -290,37 +282,27 @@ export function ChannelDocsEditor({
         </div>
         {current && currentNode ? (
           <div className="flex flex-col gap-3">
-            <nav aria-label={copy.documents} className="flex flex-wrap gap-2 pb-1">
-              {treeNodes.map((node) => {
-                const padClass = TREE_PAD_BY_DEPTH[Math.min(6, node.depth)] ?? 'pl-12'
-                return (
-                  <button
-                    type="button"
-                    key={node.doc.id}
-                    aria-pressed={node.doc.id === current.id}
-                    onClick={() => {
-                      onWorkspaceChange((prev) => ({
-                        ...prev,
-                        selectedByChannel: {
-                          ...prev.selectedByChannel,
-                          [channelId]: node.doc.id,
-                        },
-                      }))
-                      setStatus(null)
-                    }}
-                    className={cx(
-                      'min-h-10 rounded-md border py-2 pr-3 text-sm focus-visible:ring',
-                      padClass,
-                      node.doc.id === current.id
-                        ? 'border-c-border bg-c-accent-soft font-bold text-c-accent-ink'
-                        : 'border-c-border bg-c-surface text-c-ink'
-                    )}
-                  >
-                    {node.depth > 1 ? `↳ ${node.doc.title}` : node.doc.title}
-                  </button>
-                )
-              })}
-            </nav>
+            <DocumentPageTree
+              label={copy.documents}
+              treeNodes={treeNodes}
+              docs={docs}
+              activeId={current.id}
+              canEdit={currentRole === 'editor'}
+              expandLabel={driveCopy.expandBranch}
+              collapseLabel={driveCopy.collapseBranch}
+              rootDropLabel={driveCopy.dropAtRoot}
+              onSelect={(selectedDoc) => {
+                onWorkspaceChange((prev) => ({
+                  ...prev,
+                  selectedByChannel: {
+                    ...prev.selectedByChannel,
+                    [channelId]: selectedDoc.id,
+                  },
+                }))
+                setStatus(null)
+              }}
+              onReparent={reparentNode}
+            />
 
             <label htmlFor={titleId} className="flex flex-col gap-2 text-sm text-c-ink">
               {copy.documentTitle}

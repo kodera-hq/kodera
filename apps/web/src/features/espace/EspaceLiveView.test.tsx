@@ -1,3 +1,4 @@
+import { isMac } from '../workspace/ChannelSearch'
 import { isTelemetryConfidentiallyHeld } from '../../analytics/telemetry/consent'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { useState } from 'react'
@@ -4538,4 +4539,45 @@ it('holds telemetry while an accepted direct room has not arrived in joined sync
   expect(isTelemetryConfidentiallyHeld()).toBe(true)
   view.unmount()
   expect(isTelemetryConfidentiallyHeld()).toBe(false)
+})
+
+it('shares the inbox shortcut guard and restores focus to each exact opener', async () => {
+  const user = userEvent.setup()
+  const store = makeFakeStore()
+  render(
+    <>
+      <button>Shortcut opener</button>
+      <div
+        contentEditable
+        suppressContentEditableWarning
+        role="textbox"
+        tabIndex={0}
+        data-testid="bare-editable"
+      >
+        Editor
+      </div>
+      <EspaceLiveView
+        org="acme"
+        organisationName="Acme"
+        workspace={WORKSPACE}
+        channelId={GENERAL}
+        store={store}
+      />
+    </>
+  )
+  const opener = screen.getByRole('button', { name: 'Shortcut opener' })
+  opener.focus()
+  const modifier = isMac() ? { metaKey: true } : { ctrlKey: true }
+  fireEvent.keyDown(opener, { key: 'i', ...modifier })
+  expect(await screen.findByTestId('unified-inbox-modal')).toBeInTheDocument()
+  await user.keyboard('{Escape}')
+  await waitFor(() => expect(opener).toHaveFocus())
+  const editable = screen.getByTestId('bare-editable')
+  editable.focus()
+  fireEvent.keyDown(editable, { key: 'i', ...modifier })
+  expect(screen.queryByTestId('unified-inbox-modal')).toBeNull()
+  fireEvent.keyDown(editable, { key: 'i', shiftKey: true, ...modifier })
+  expect(await screen.findByTestId('unified-inbox-modal')).toBeInTheDocument()
+  await user.keyboard('{Escape}')
+  await waitFor(() => expect(editable).toHaveFocus())
 })

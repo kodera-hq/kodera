@@ -2,7 +2,7 @@ import type { WorkspacePageRecord } from '../docs/WorkspaceCollaborativeDocs'
 import { z } from '@/validation-policy'
 import { documentCommentSchema } from '../docs/documentComments'
 import { readDemoView } from '../../app/interactiveDemo'
-import { createChannelDocsWorkspace, type ChannelDocsWorkspace } from '../docs/ChannelDocsEditor'
+import { createChannelDocsWorkspace, type ChannelDocsWorkspace } from '../docs/channelDocsModel'
 import type { WorkspaceChannel } from './workspace'
 
 const channel = z.object({

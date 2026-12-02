@@ -1,3 +1,4 @@
+import { isUnifiedInboxShortcut } from '../notifications/unifiedInboxShortcut'
 import { holdTelemetryForConfidentialContext } from '../../analytics/telemetry/consent'
 import type { DriveDocumentRequest } from '../docs/DriveWorkspaceContext'
 import { SimpleMessagingSidebar } from './SimpleMessagingSidebar'
@@ -53,8 +54,9 @@ const LazyKoderaPassportModal = lazy(() =>
     default: module.KoderaPassportModal,
   }))
 )
+const LazyUnifiedInboxModal = lazy(() => import('../notifications/UnifiedInboxModal'))
 import { soundEngine } from '../sounds/SoundEngine'
-import { withdrawn, type ChannelSearchEntry } from '../workspace/ChannelSearch'
+import { isMac, withdrawn, type ChannelSearchEntry } from '../workspace/ChannelSearch'
 import { OrganisationHeader } from '../workspace/OrganisationHeader'
 import { categoryLabel, channelLabel, currentChannel } from '../workspace/workspace'
 import type { Workspace, WorkspaceCategory, WorkspaceChannel } from '../workspace/workspace'
@@ -1109,7 +1111,45 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
     }
   })
 
+  const [inboxOpen, setInboxOpen] = useState(false)
+  const inboxOpenerRef = useRef<HTMLElement | null>(null)
+  const openUnifiedInbox = useStableHandler(() => {
+    if (simulation || signedOut || inboxOpen) return
+    inboxOpenerRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null
+    setInboxOpen(true)
+  })
+  const channelsByRoomId = useMemo<ReadonlyMap<string, ConfidentialChannelFlags>>(() => {
+    const map = new Map<string, ConfidentialChannelFlags>()
+    for (const [chId, flags] of channelsById) {
+      const resolved = snapshot.channels.get(chId)
+      if (resolved?.state === 'resolved') map.set(resolved.roomId, flags)
+    }
+    return map
+  }, [channelsById, snapshot.channels])
+
+  const openFromUnifiedInbox = useStableHandler((roomId: string, threadRootEventId?: string) => {
+    for (const [chId, roomState] of snapshot.channels) {
+      if (roomState.state === 'resolved' && roomState.roomId === roomId) {
+        selectTextChannel(chId)
+        if (threadRootEventId) {
+          requestAnimationFrame(() =>
+            draft.update({ threadRoot: { roomId, eventId: threadRootEventId } })
+          )
+        }
+        return
+      }
+    }
+    selectDirect(roomId)
+    if (threadRootEventId) {
+      requestAnimationFrame(() =>
+        draft.update({ threadRoot: { roomId, eventId: threadRootEventId } })
+      )
+    }
+  })
+
   useEffect(() => {
+    const openInbox = openUnifiedInbox
     const shortcut = (event: globalThis.KeyboardEvent) => {
       if (
         (event.metaKey || event.ctrlKey) &&
@@ -1119,11 +1159,20 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
       ) {
         event.preventDefault()
         handleToggleUiMode()
+        return
       }
+      if (simulation || signedOut || !isUnifiedInboxShortcut(event, isMac())) return
+      event.preventDefault()
+      if (inboxOpen) setInboxOpen(false)
+      else openUnifiedInbox()
     }
     window.addEventListener('keydown', shortcut)
-    return () => window.removeEventListener('keydown', shortcut)
-  }, [handleToggleUiMode])
+    window.addEventListener('kodera:open-unified-inbox', openInbox)
+    return () => {
+      window.removeEventListener('keydown', shortcut)
+      window.removeEventListener('kodera:open-unified-inbox', openInbox)
+    }
+  }, [handleToggleUiMode, signedOut, simulation, inboxOpen, openUnifiedInbox])
 
   const openFromSearch = useStableHandler((entry: ChannelSearchEntry): HTMLElement | null => {
     if (entry.kind === 'text') {
@@ -1849,6 +1898,29 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
           />
         </Suspense>
       ) : null}
+      {inboxOpen && !simulation && !signedOut ? (
+        <Suspense fallback={null}>
+          <LazyUnifiedInboxModal
+            open
+            onOpenChange={setInboxOpen}
+            orgSlug={org}
+            documents={documents}
+            channelsById={channelsById}
+            returnFocusTo={inboxOpenerRef}
+            store={activeStore}
+            viewerId={viewerId}
+            channelsByRoomId={channelsByRoomId}
+            onOpenRoom={openFromUnifiedInbox}
+            onSelectInvite={selectDirect}
+            onOpenNotification={openNotification}
+            onOpenDocumentId={(docId) => {
+              const found = documents.find((doc) => doc.id === docId)
+              if (found) openDocument(found)
+              else changeCanvas('docs')
+            }}
+          />
+        </Suspense>
+      ) : null}
       <div
         className="flex min-h-0 min-w-0 flex-1 flex-col"
         data-testid="studio-workspace"
@@ -1873,6 +1945,7 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
           onChangeCanvasMode={onChangeCanvasMode ? changeCanvas : undefined}
           uiMode={uiMode}
           onToggleUiMode={handleToggleUiMode}
+          onOpenUnifiedInbox={simulation || signedOut ? undefined : openUnifiedInbox}
           dynamicEntries={dynamicEntries}
           simulation={simulation}
           snapshot={snapshot}
@@ -2011,6 +2084,7 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
               </Suspense>
             ) : null}
             <EspaceCanvasPanes
+              org={org}
               signedOut={signedOut}
               onReconnect={onReconnect}
               roomBoundary={activeDocsBoundary}

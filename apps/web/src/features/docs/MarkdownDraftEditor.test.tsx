@@ -131,3 +131,19 @@ it('returns focus to the mention trigger when dismissed without inserting', asyn
     'One selected passage.'
   )
 })
+
+it.each([
+  { metaKey: true, shiftKey: true },
+  { ctrlKey: true, shiftKey: true },
+  { ctrlKey: true, altKey: true },
+])('preserves Markdown for the inbox shortcut %j', (modifiers) => {
+  render(<Editor />)
+  const source = screen.getByRole('textbox', { name: 'Source Markdown' }) as HTMLTextAreaElement
+  source.focus()
+  source.setSelectionRange(4, 12)
+  fireEvent.select(source)
+  fireEvent.keyDown(source, { key: 'i', ...modifiers })
+  expect(source).toHaveValue('One selected passage.')
+  fireEvent.keyDown(source, { key: 'i', ctrlKey: true })
+  expect(source).toHaveValue('One _selected_ passage.')
+})

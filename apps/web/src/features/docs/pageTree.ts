@@ -245,6 +245,47 @@ export function buildDocumentTree<T extends PageTreeItem>(
   return result
 }
 
+/**
+ * Filters a flattened depth-first document tree to omit descendants of any collapsed node.
+ */
+export function visibleDocumentTree<T extends PageTreeItem>(
+  treeNodes: readonly DocumentTreeNode<T>[],
+  collapsedIds: ReadonlySet<string>
+): DocumentTreeNode<T>[] {
+  if (collapsedIds.size === 0) return [...treeNodes]
+  const visible: DocumentTreeNode<T>[] = []
+  let hiddenBelowDepth: number | null = null
+  for (const node of treeNodes) {
+    if (hiddenBelowDepth !== null) {
+      if (node.depth > hiddenBelowDepth) continue
+      hiddenBelowDepth = null
+    }
+    visible.push(node)
+    if (node.hasChildren && collapsedIds.has(node.doc.id)) {
+      hiddenBelowDepth = node.depth
+    }
+  }
+  return visible
+}
+
+/**
+ * Finds the immediate parent tree node of `documentId`, if any.
+ */
+export function parentTreeNodeOf<T extends PageTreeItem>(
+  treeNodes: readonly DocumentTreeNode<T>[],
+  documentId: string
+): DocumentTreeNode<T> | undefined {
+  const index = treeNodes.findIndex((entry) => entry.doc.id === documentId)
+  if (index <= 0) return undefined
+  const targetDepth = treeNodes[index]!.depth
+  if (targetDepth <= 1) return undefined
+  for (let cursor = index - 1; cursor >= 0; cursor -= 1) {
+    const candidate = treeNodes[cursor]!
+    if (candidate.depth === targetDepth - 1) return candidate
+  }
+  return undefined
+}
+
 export function reparentDocument<T extends PageTreeItem>(
   docs: readonly T[],
   documentId: string,

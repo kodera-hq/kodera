@@ -65,6 +65,10 @@ import {
   type WorkspaceDriveFileItem,
 } from './DocsDriveExplorer'
 import { getDocsDriveCopy } from './docsDriveMessages'
+import { AnchoredCommentsDrawer } from './AnchoredCommentsDrawer'
+import { bindAnchoredComments } from './anchoredCommentsCollab'
+import { defaultDocumentCommentsStore } from './documentCommentsStore'
+import { DocumentPageTree } from './DocumentPageTree'
 import { DocumentSubteamShare } from './DocumentSubteamShare'
 import {
   ALL_STARTER_TEMPLATE_KEYS,
@@ -129,6 +133,7 @@ const LIVE_COLLAB_MARKDOWN_READONLY_COPY: Readonly<Record<'fr' | 'en', string>> 
 }
 
 export interface WorkspaceCollaborativeDocsProps {
+  readonly org?: string | undefined
   readonly organisationId?: string | undefined
   readonly currentUser?:
     | {
@@ -150,19 +155,6 @@ export interface WorkspaceCollaborativeDocsProps {
   readonly confidential?: ConfidentialCollabPolicy | undefined
   readonly roomBoundary?: RoomBoundary | undefined
   readonly webSocketFactory?: ((url: string) => WebSocketLike) | undefined
-}
-
-const TREE_INDENT_BY_DEPTH: Readonly<Record<number, string>> = {
-  1: 'pl-2',
-  2: 'pl-4',
-  3: 'pl-6',
-  4: 'pl-8',
-  5: 'pl-10',
-  6: 'pl-12',
-}
-
-function treeIndentClass(depth: number): string {
-  return TREE_INDENT_BY_DEPTH[Math.min(6, Math.max(1, depth))] ?? 'pl-12'
 }
 
 export interface DocumentOutlineHeading {
@@ -346,6 +338,7 @@ class CollabControllerBridge {
 }
 
 export function WorkspaceCollaborativeDocs({
+  org,
   organisationId,
   currentUser = { id: 'local-member', name: 'Member' },
   members = [],
@@ -364,6 +357,8 @@ export function WorkspaceCollaborativeDocs({
   onUploadFiles,
 }: WorkspaceCollaborativeDocsProps) {
   const driveContext = useContext(DriveWorkspaceContext)
+  const commentsOrg = org ?? driveContext?.orgSlug ?? organisationId ?? 'default'
+  const commentsSyncRef = useRef<ReturnType<typeof bindAnchoredComments> | null>(null)
   const candidateBoundary = suppliedRoomBoundary ?? driveContext?.roomBoundary
   const roomBoundary =
     driveContext?.isConfidential &&
@@ -510,6 +505,11 @@ export function WorkspaceCollaborativeDocs({
   }
   const [explicitFolderIds, setExplicitFolderIds] = useState<ReadonlySet<string>>(() => new Set())
   const [tocOpen, setTocOpen] = useState(true)
+  const [commentsOpen, setCommentsOpen] = useState(false)
+  const commentsVersion = useSyncExternalStore(
+    defaultDocumentCommentsStore.subscribe,
+    defaultDocumentCommentsStore.getVersion
+  )
   const [isSavingRemote, setIsSavingRemote] = useState(false)
 
   const editorRegionRef = useRef<HTMLDivElement | null>(null)
@@ -969,6 +969,15 @@ export function WorkspaceCollaborativeDocs({
         activeDocId &&
         /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu.test(activeDocId)
       ) &&
+      (!sessionController ||
+        shareClassification?.controller !== sessionController ||
+        !shareClassification.plaintext))
+
+  const commentsBlocked =
+    plaintextBlocked ||
+    collabSnapshot.status === 'forbidden' ||
+    (isRemoteMode &&
+      !activeDocId?.startsWith('channel:') &&
       (!sessionController ||
         shareClassification?.controller !== sessionController ||
         !shareClassification.plaintext))
@@ -1709,9 +1718,10 @@ export function WorkspaceCollaborativeDocs({
     scheduleRemotePatch(currentDoc.id, { markdown: storedMarkdown })
   }
 
-  const handleReparent = async (nextParentId: string | null) => {
-    if (!currentDoc || effectiveRole === 'viewer') return
-    const check = canReparentDocument(docs, currentDoc.id, nextParentId)
+  const handleReparentNode = async (targetDocId: string, nextParentId: string | null) => {
+    const targetDoc = docById.get(targetDocId)
+    if (!targetDoc || plaintextBlocked || targetDoc.role === 'viewer') return
+    const check = canReparentDocument(docs, targetDoc.id, nextParentId)
     if (!check.ok) {
       setTreeError(
         check.reason === 'cycle_detected'
@@ -1720,53 +1730,58 @@ export function WorkspaceCollaborativeDocs({
       )
       return
     }
-    const mutated = reparentDocument(docs, currentDoc.id, nextParentId)
+    const mutated = reparentDocument(docs, targetDoc.id, nextParentId)
     if (!mutated.ok) return
     setTreeError(null)
     commitDocs(() => mutated.docs)
 
     if (isRemoteMode && organisationId) {
-      const generation = supersedeWrites(currentDoc.id)
-      dirtyPatchesRef.current.set(currentDoc.id, {
-        ...dirtyPatchesRef.current.get(currentDoc.id),
+      const generation = supersedeWrites(targetDoc.id)
+      dirtyPatchesRef.current.set(targetDoc.id, {
+        ...dirtyPatchesRef.current.get(targetDoc.id),
         parentId: nextParentId,
       })
-      const etag = etagsRef.current.get(currentDoc.id)
+      const etag = etagsRef.current.get(targetDoc.id)
       if (!etag) {
-        noteWriteRefusal(currentDoc.id, 'version-required')
+        noteWriteRefusal(targetDoc.id, 'version-required')
         return
       }
-      const saveToken = Symbol(currentDoc.id)
-      inFlightSavesRef.current.set(saveToken, currentDoc.id)
+      const saveToken = Symbol(targetDoc.id)
+      inFlightSavesRef.current.set(saveToken, targetDoc.id)
       setIsSavingRemote(true)
       try {
         const { document: saved, etag: nextEtag } = await updateWorkspaceDocumentMetadata(
           organisationId,
-          currentDoc.id,
+          targetDoc.id,
           etag,
           { parentId: nextParentId }
         )
-        if (writeGenerationOf(currentDoc.id) !== generation) return
-        if (nextEtag) etagsRef.current.set(currentDoc.id, nextEtag)
-        const remaining = { ...dirtyPatchesRef.current.get(currentDoc.id) }
+        if (writeGenerationOf(targetDoc.id) !== generation) return
+        if (nextEtag) etagsRef.current.set(targetDoc.id, nextEtag)
+        const remaining = { ...dirtyPatchesRef.current.get(targetDoc.id) }
         delete remaining.parentId
-        if (Object.keys(remaining).length) dirtyPatchesRef.current.set(currentDoc.id, remaining)
-        else dirtyPatchesRef.current.delete(currentDoc.id)
-        const scheduled = saveTimersRef.current.get(currentDoc.id)
+        if (Object.keys(remaining).length) dirtyPatchesRef.current.set(targetDoc.id, remaining)
+        else dirtyPatchesRef.current.delete(targetDoc.id)
+        const scheduled = saveTimersRef.current.get(targetDoc.id)
         if (scheduled) delete scheduled.patch.parentId
         commitDocs((prev) =>
-          prev.map((d) => (d.id === currentDoc.id ? { ...d, parentId: saved.parentId } : d))
+          prev.map((d) => (d.id === targetDoc.id ? { ...d, parentId: saved.parentId } : d))
         )
-        forgetConflict(currentDoc.id)
+        forgetConflict(targetDoc.id)
       } catch (error) {
-        if (writeGenerationOf(currentDoc.id) !== generation) return
-        reportWriteFailure(currentDoc.id, error)
+        if (writeGenerationOf(targetDoc.id) !== generation) return
+        reportWriteFailure(targetDoc.id, error)
       } finally {
-        if (writeGenerationOf(currentDoc.id) === generation) supersedeWrites(currentDoc.id)
+        if (writeGenerationOf(targetDoc.id) === generation) supersedeWrites(targetDoc.id)
         inFlightSavesRef.current.delete(saveToken)
         settleSavingIndicator()
       }
     }
+  }
+
+  const handleReparent = async (nextParentId: string | null) => {
+    if (!currentDoc || effectiveRole === 'viewer') return
+    await handleReparentNode(currentDoc.id, nextParentId)
   }
 
   const handleReorder = (direction: 'up' | 'down') => {
@@ -2014,6 +2029,77 @@ export function WorkspaceCollaborativeDocs({
       setPublishing(false)
     }
   }
+  useEffect(() => {
+    if (!commentsBlocked || !currentDoc) return
+    defaultDocumentCommentsStore.purgeDocument(currentDoc.id, commentsOrg)
+  }, [commentsBlocked, currentDoc, commentsOrg])
+
+  const commentDocId = currentDoc?.id
+  const commentDocTitle = currentDoc?.title
+  const commentChannelId = currentDoc?.sourceChannelId
+  const commentRoomId = currentDoc?.sourceRoomId
+  useEffect(() => {
+    if (commentsBlocked || !sessionController || !commentDocId || !commentDocTitle) return
+    const binding = bindAnchoredComments(
+      sessionController.ydoc,
+      defaultDocumentCommentsStore,
+      {
+        orgSlug: commentsOrg,
+        documentId: commentDocId,
+        title: commentDocTitle,
+        channelId: commentChannelId,
+      },
+      {
+        canEdit: effectiveRole !== 'viewer',
+        permitsPlaintext: () => {
+          const context = driveContextRef.current
+          const channel = context?.channels.find((entry) => entry.id === commentChannelId)
+          const boundary = commentRoomId
+            ? context?.store.getRoomBoundary?.(commentRoomId)
+            : undefined
+          const room = commentRoomId
+            ? context?.snapshot.rooms.find((entry) => entry.roomId === commentRoomId)
+            : undefined
+          return (
+            !protectionRef.current?.required &&
+            !context?.isConfidential &&
+            (context?.orgSlug === undefined || context.orgSlug === commentsOrg) &&
+            !(room && 'encrypted' in room && room.encrypted === true) &&
+            !channel?.isConfidential &&
+            !channel?.is_confidential &&
+            sessionController.getSnapshot().status !== 'forbidden' &&
+            (roomBoundaryRef.current === undefined || permitsPlaintext(roomBoundaryRef.current)) &&
+            (boundary === undefined || permitsPlaintext(boundary)) &&
+            (!commentRoomId ||
+              (context?.store.getUnlockedEncryptedRoomSearchAuthority?.(commentRoomId) ?? null) ===
+                null) &&
+            (room?.confidentiality === undefined || permitsPlaintext(room.confidentiality))
+          )
+        },
+      }
+    )
+    commentsSyncRef.current = binding
+    return () => {
+      commentsSyncRef.current = null
+      binding.destroy()
+    }
+  }, [
+    commentsBlocked,
+    sessionController,
+    commentDocId,
+    commentDocTitle,
+    commentChannelId,
+    commentRoomId,
+    effectiveRole,
+    commentsOrg,
+  ])
+
+  const activeAnchoredComments = useMemo(() => {
+    void commentsVersion
+    if (!currentDoc || commentsBlocked) return []
+    return defaultDocumentCommentsStore.getComments(currentDoc.id, commentsOrg)
+  }, [commentsVersion, currentDoc, commentsBlocked, commentsOrg])
+
   const uploadSlot =
     driveContext && !plaintextBlocked ? (
       <FilesUpload
@@ -2132,54 +2218,37 @@ export function WorkspaceCollaborativeDocs({
               <p className="text-xs text-c-ink-3">{t('console.docs.collab.empty-workspace')}</p>
             )
           ) : (
-            <nav aria-label={driveCopy.treeTitle} className="overflow-y-auto">
-              <ul className="flex flex-col gap-1">
-                {treeNodes.map((node) => {
-                  const isSelected = node.doc.id === currentDoc?.id && isSinglePageEditorSurface
-                  return (
-                    <li key={node.doc.id}>
-                      <button
-                        type="button"
-                        data-testid={`docs-tree-item-${node.doc.id}`}
-                        data-depth={node.depth}
-                        aria-current={isSelected ? 'page' : undefined}
-                        onClick={() => {
-                          if (isExplicitFolderMarkdown(node.doc.markdown)) {
-                            setDriveFolderId(node.doc.id)
-                            setEditorSurface('drive')
-                          } else selectDocument(node.doc.id)
-                        }}
-                        className={cx(
-                          'flex min-h-8 w-full items-center justify-between gap-2 rounded-md py-1 pr-2 text-left text-xs focus-visible:ring focus-visible:outline-hidden',
-                          TOUCH_TARGET,
-                          treeIndentClass(node.depth),
-                          isSelected
-                            ? 'bg-c-accent-soft font-semibold text-c-accent-ink'
-                            : 'font-medium text-c-ink hover:bg-c-muted'
-                        )}
-                      >
-                        <KoderaIcon
-                          name={
-                            isExplicitFolderMarkdown(node.doc.markdown)
-                              ? 'files'
-                              : driveDocumentKind(node.doc.markdown) === 'base'
-                                ? 'grid'
-                                : driveDocumentKind(node.doc.markdown) === 'whiteboard'
-                                  ? 'workspace'
-                                  : 'docs'
-                          }
-                        />
-                        <span className="min-w-0 flex-1 truncate">{node.doc.title}</span>
-                        {node.depth > 1 ? (
-                          <span className="shrink-0 font-mono text-xs text-c-ink-3">
-                            L{node.depth}
-                          </span>
-                        ) : null}
-                      </button>
-                    </li>
-                  )
-                })}
-              </ul>
+            <nav aria-label={driveCopy.treeTitle} className="min-h-0 overflow-y-auto">
+              <DocumentPageTree
+                label={driveCopy.treeTitle}
+                treeNodes={treeNodes}
+                docs={docs}
+                activeId={isSinglePageEditorSurface ? currentDoc?.id : undefined}
+                canEdit={!plaintextBlocked && effectiveRole !== 'viewer'}
+                expandLabel={driveCopy.expandBranch}
+                collapseLabel={driveCopy.collapseBranch}
+                rootDropLabel={driveCopy.dropAtRoot}
+                renderIcon={(doc) => (
+                  <KoderaIcon
+                    name={
+                      isExplicitFolderMarkdown(doc.markdown)
+                        ? 'files'
+                        : driveDocumentKind(doc.markdown) === 'base'
+                          ? 'grid'
+                          : driveDocumentKind(doc.markdown) === 'whiteboard'
+                            ? 'workspace'
+                            : 'docs'
+                    }
+                  />
+                )}
+                onSelect={(doc) => {
+                  if (isExplicitFolderMarkdown(doc.markdown)) {
+                    setDriveFolderId(doc.id)
+                    setEditorSurface('drive')
+                  } else selectDocument(doc.id)
+                }}
+                onReparent={(docId, nextParentId) => void handleReparentNode(docId, nextParentId)}
+              />
             </nav>
           )}
         </aside>
@@ -2451,6 +2520,25 @@ export function WorkspaceCollaborativeDocs({
                       />
                     </svg>
                   </button>
+                  {!plaintextBlocked ? (
+                    <button
+                      type="button"
+                      data-testid="docs-comments-toggle"
+                      aria-label={driveCopy.commentsToggle}
+                      title={driveCopy.commentsToggle}
+                      aria-expanded={commentsOpen}
+                      onClick={() => setCommentsOpen((prev) => !prev)}
+                      className={cx(
+                        'inline-flex h-8 items-center justify-center gap-1 rounded-md border px-2 text-xs focus-visible:ring focus-visible:outline-hidden',
+                        TOUCH_TARGET,
+                        commentsOpen
+                          ? 'border-c-accent-ink bg-c-accent-soft text-c-accent-ink'
+                          : 'border-c-border bg-c-surface text-c-ink-2 hover:bg-c-muted hover:text-c-ink'
+                      )}
+                    >
+                      <KoderaIcon name="thread" />
+                    </button>
+                  ) : null}
                   <button
                     type="button"
                     data-testid="docs-toc-toggle"
@@ -2806,7 +2894,10 @@ export function WorkspaceCollaborativeDocs({
                 ) : null
               ) : (
                 <div className="w-full rounded-xl bg-c-page px-4 py-6 narrow:px-2 narrow:py-3">
-                  <div className="mx-auto flex w-full max-w-[820px] flex-col gap-4 rounded-xl border border-c-border bg-c-surface p-8 shadow-card narrow:p-4">
+                  <div
+                    data-testid="docs-paper-canvas"
+                    className="mx-auto flex w-full max-w-[820px] flex-col gap-4 rounded-xl border border-c-border bg-c-surface p-8 shadow-card narrow:p-4"
+                  >
                     <div className="border-b border-c-border-soft pb-3">
                       <label htmlFor={titleInputId} className="sr-only">
                         {currentDoc.title}
@@ -2844,6 +2935,30 @@ export function WorkspaceCollaborativeDocs({
                 </div>
               )}
             </div>
+
+            {/* Collapsible Right-Hand Anchored Comments Drawer */}
+            {commentsOpen && !commentsBlocked && editorSurface !== 'whiteboard' ? (
+              <AnchoredCommentsDrawer
+                documentId={currentDoc.id}
+                canComment={effectiveRole === 'editor'}
+                author={{ userId: currentUser.id, name: currentUser.name }}
+                comments={activeAnchoredComments}
+                onCommentsChange={(next) => {
+                  if (commentsBlocked || effectiveRole === 'viewer') return
+                  if (commentsSyncRef.current) commentsSyncRef.current.update(next)
+                  else
+                    defaultDocumentCommentsStore.setComments(
+                      currentDoc.id,
+                      currentDoc.title,
+                      next,
+                      {
+                        orgSlug: commentsOrg,
+                        channelId: currentDoc.sourceChannelId,
+                      }
+                    )
+                }}
+              />
+            ) : null}
 
             {/* Collapsible Right-Hand Page Outline (Plan de la page / TOC) */}
             {tocOpen ? (
