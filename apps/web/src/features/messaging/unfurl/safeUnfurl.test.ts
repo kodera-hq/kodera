@@ -66,8 +66,12 @@ describe('a link preview', () => {
     ).toBeNull()
   })
 
-  it('does not follow a canonical address on another site', () => {
+  it('does not follow a canonical address on another site or downgrade https to http', () => {
     expect(safeUnfurl(result({ canonicalUrl: 'https://piege.example/' }), SENT)?.href).toBe(SENT)
+    expect(safeUnfurl(result({ canonicalUrl: 'http://exemple.fr/article' }), SENT)?.href).toBe(SENT)
+    expect(
+      safeUnfurl(result({ canonicalUrl: 'https://exemple.fr:8443/article' }), SENT)?.href
+    ).toBe(SENT)
   })
 
   it('refuses a card with nothing to say, and anything that is not an object', () => {

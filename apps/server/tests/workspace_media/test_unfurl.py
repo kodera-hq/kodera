@@ -242,6 +242,88 @@ def test_metadata_is_plain_text_and_private_canonical_and_unvalidated_image_are_
     assert "image" not in result
 
 
+def _unfurl_body(monkeypatch, body: bytes, url: str = "https://example.org/article"):
+    answer = response(body)
+    monkeypatch.setattr(
+        unfurl, "request", lambda *args, **kwargs: (SimpleNamespace(close=lambda: None), answer)
+    )
+    return unfurl.unfurl(url)
+
+
+def test_metadata_falls_back_to_twitter_cards_and_application_name(monkeypatch):
+    body = b"""<title>Ignored when a card names the page</title>
+<meta name="twitter:title" content="Fix &lt;b&gt;flaky&lt;/b&gt; build">
+<meta name="twitter:description" content="&lt;script&gt;steal()&lt;/script&gt;Retries the cache step">
+<meta name="application-name" content="GitLab">"""
+    result = _unfurl_body(monkeypatch, body)
+    assert result["title"] == "Fix flaky build"
+    assert result["description"] == "Retries the cache step"
+    assert result["siteName"] == "GitLab"
+    assert set(result) == {"url", "canonicalUrl", "title", "description", "siteName"}
+
+
+def test_open_graph_still_wins_over_every_fallback(monkeypatch):
+    body = b"""<title>Page</title>
+<meta property="og:title" content="OG title"><meta name="twitter:title" content="Card title">
+<meta property="og:description" content="OG description">
+<meta name="twitter:description" content="Card description">
+<meta name="description" content="Meta description">
+<meta property="og:site_name" content="GitHub"><meta name="application-name" content="Other">
+<meta name="twitter:site" content="@other">"""
+    result = _unfurl_body(monkeypatch, body)
+    assert result["title"] == "OG title"
+    assert result["description"] == "OG description"
+    assert result["siteName"] == "GitHub"
+
+
+def test_markup_only_sources_fall_through_to_the_next_one(monkeypatch):
+    body = b"""<title>Real &amp; plain</title>
+<meta property="og:title" content="&lt;script&gt;x()&lt;/script&gt;&lt;style&gt;b{}&lt;/style&gt;">
+<meta property="og:description" content="   ">
+<meta name="description" content="Kept">
+<meta name="twitter:site" content="@linear">"""
+    result = _unfurl_body(monkeypatch, body)
+    assert result["title"] == "Real & plain"
+    assert result["description"] == "Kept"
+    assert result["siteName"] == "linear"
+
+
+def test_labelled_developer_facts_stand_in_for_a_missing_description(monkeypatch):
+    body = b"""<meta property="og:title" content="Add retries by octo &#183; Pull Request #42">
+<meta name="octolytics-dimension-repository_nwo" content="octo/repo">
+<meta name="twitter:label1" content="State"><meta name="twitter:data1" content="&lt;i&gt;Merged&lt;/i&gt;">
+<meta name="twitter:label2" content="Reviews"><meta name="twitter:data2" content="">
+<meta name="twitter:label3" content="Labels"><meta name="twitter:data3" content="ci">"""
+    result = _unfurl_body(monkeypatch, body, "https://github.com/octo/repo/pull/42")
+    assert result["title"] == "Add retries by octo \u00b7 Pull Request #42"
+    assert result["description"] == "State: Merged \u00b7 Labels: ci"
+    assert result["siteName"] == ""
+
+
+def test_fallback_fields_stay_within_contract_bounds(monkeypatch):
+    long_title = "t" * 4000
+    long_text = "d" * 9000
+    long_site = "s" * 900
+    body = (
+        f'<meta name="twitter:title" content="{long_title}">'
+        f'<meta name="twitter:description" content="{long_text}">'
+        f'<meta name="application-name" content="{long_site}">'
+    ).encode()
+    result = _unfurl_body(monkeypatch, body)
+    assert len(result["title"]) == unfurl.MAX_TITLE == 512
+    assert len(result["description"]) == unfurl.MAX_DESCRIPTION == 2000
+    assert len(result["siteName"]) == unfurl.MAX_SITE_NAME == 255
+
+    facts = "".join(
+        f'<meta name="twitter:label{i}" content="{"L" * 500}">'
+        f'<meta name="twitter:data{i}" content="{"D" * 500}">'
+        for i in range(1, 10)
+    ).encode()
+    result = _unfurl_body(monkeypatch, facts)
+    assert 0 < len(result["description"]) <= unfurl.MAX_DESCRIPTION
+    assert result["description"].count(":") == unfurl.MAX_LABELLED_FACTS
+
+
 def test_socket_file_retains_the_transport_until_response_close():
     left, right = socket.socketpair()
     try:

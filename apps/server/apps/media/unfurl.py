@@ -20,6 +20,18 @@ MAX_SECONDS = 3
 MAX_REDIRECTS = 3
 REDIRECTS = frozenset({301, 302, 303, 307, 308})
 
+# Contract bounds of `UnfurlResult` (core-api.openapi.yaml).
+MAX_TITLE = 512
+MAX_DESCRIPTION = 2000
+MAX_SITE_NAME = 255
+MAX_FACT = 120
+MAX_LABELLED_FACTS = 4
+
+# Each field takes the first non-empty source, in this order; `<title>` is the title's last resort.
+TITLE_KEYS = ("og:title", "twitter:title")
+DESCRIPTION_KEYS = ("og:description", "twitter:description", "description")
+SITE_NAME_KEYS = ("og:site_name", "application-name", "apple-mobile-web-app-title")
+
 
 class _Plain(HTMLParser):
     def __init__(self) -> None:
@@ -80,6 +92,41 @@ class Metadata(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self.in_title:
             self.titles.append(data)
+
+    def first(self, keys: tuple[str, ...], limit: int) -> str:
+        """The first of `keys` whose content is non-empty once reduced to bounded plain text."""
+        for key in keys:
+            value = self.meta.get(key)
+            if value is not None:
+                text = plain(value, limit)
+                if text:
+                    return text
+        return ""
+
+    def title(self) -> str:
+        return self.first(TITLE_KEYS, MAX_TITLE) or plain("".join(self.titles), MAX_TITLE)
+
+    def description(self) -> str:
+        found = self.first(DESCRIPTION_KEYS, MAX_DESCRIPTION)
+        if found:
+            return found
+        # Developer hosts label a page's facts as pairs (`twitter:label1` « State »,
+        # `twitter:data1` « Open »): they stand in for a missing summary, as plain text.
+        facts: list[str] = []
+        for index in range(1, MAX_LABELLED_FACTS + 1):
+            label = plain(self.meta.get(f"twitter:label{index}", ""), MAX_FACT)
+            data = plain(self.meta.get(f"twitter:data{index}", ""), MAX_FACT)
+            if label and data:
+                facts.append(f"{label}: {data}")
+        return plain(" · ".join(facts), MAX_DESCRIPTION)
+
+    def site_name(self) -> str:
+        found = self.first(SITE_NAME_KEYS, MAX_SITE_NAME)
+        if found:
+            return found
+        # A Twitter handle (`@github`) names the site once its `@` is dropped.
+        handle = plain(self.meta.get("twitter:site", ""), MAX_SITE_NAME).lstrip("@").strip()
+        return handle
 
 
 def unfurl(url: str, *, scope_key: str | None = None) -> dict[str, str]:
@@ -179,12 +226,9 @@ def _unfurl(url: str, *, scope_key: str | None = None) -> dict[str, str]:
     result = {
         "url": original.url,
         "canonicalUrl": canonical,
-        "title": plain(metadata.meta.get("og:title") or "".join(metadata.titles), 512),
-        "description": plain(
-            metadata.meta.get("og:description") or metadata.meta.get("description", ""),
-            2000,
-        ),
-        "siteName": plain(metadata.meta.get("og:site_name", ""), 255),
+        "title": metadata.title(),
+        "description": metadata.description(),
+        "siteName": metadata.site_name(),
     }
     remaining(deadline)
     return result

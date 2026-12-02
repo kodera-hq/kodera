@@ -33,6 +33,8 @@ import { TOUCH_TARGET_HEIGHT } from '../touchTarget'
  * - `compact`: a continuation of the same author's run, with no avatar and no
  *   header. The author stays in the name; the time shows in the gutter on
  *   hover and focus;
+ * - `authorBadge`: a verified role beside the author (« AGENT »), not drawn on a
+ *   continuation;
  * - `actions`: the caller's action disclosure beside the body, shown on hover, on
  *   focus within the message and while one of its menus is open, and always on a
  *   screen with no hover or in forced colours. It reserves its own space, so it
@@ -84,6 +86,11 @@ export type TimelineDelivery =
 export interface TimelineMessageProps {
   document?: { title: string; subtitle: string; openLabel: string; onOpen: () => void } | undefined
   author: string
+  /**
+   * A verified role shown beside the author, e.g. « AGENT ». The caller derives it from an
+   * authoritative identity, never from a display name. Read in the article's name after the author.
+   */
+  authorBadge?: string | undefined
   own?: boolean | undefined
   /** Optional accessible profile disclosure around the avatar and author name. */
   profileTrigger?: ((trigger: ReactElement) => ReactNode) | undefined
@@ -126,6 +133,7 @@ const ROOT =
 export function TimelineMessage({
   document,
   author,
+  authorBadge,
   own = false,
   profileTrigger,
   avatarIdentity,
@@ -151,12 +159,15 @@ export function TimelineMessage({
   const timeId = `${id}-time`
   const mentionId = `${id}-mention`
   const deliveryId = `${id}-delivery`
+  const badgeId = `${id}-badge`
+  const showBadge = !compact && hasLabel(authorBadge)
   const isMention = hasLabel(mention)
   const isDeleted = hasLabel(deleted)
   const isEdited = hasLabel(edited)
   const hasDelivery = delivery !== undefined && hasLabel(delivery.label)
   const labelledBy = [
     authorId,
+    showBadge ? badgeId : undefined,
     timeId,
     isMention ? mentionId : undefined,
     hasDelivery ? deliveryId : undefined,
@@ -252,6 +263,15 @@ export function TimelineMessage({
                 <span className="sr-only">{`, ${avatarOnlineLabel}`}</span>
               )}
             </span>
+            {showBadge ? (
+              <span
+                id={badgeId}
+                data-testid="timeline-author-badge"
+                className="rounded-sm bg-c-accent-soft px-1 py-px font-mono text-xs font-medium text-c-accent-ink"
+              >
+                {authorBadge}
+              </span>
+            ) : null}
             <time id={timeId} dateTime={dateTime} className="text-xs text-c-ink-3 tabular-nums">
               {timeLabel}
             </time>
