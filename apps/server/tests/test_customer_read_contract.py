@@ -1152,7 +1152,8 @@ N4_PATH = "/organisations/{organisation_id}/bootstrap"
 # Rebound at 0.65.1: link expiry example timestamps refreshed; N4 assurance guards unchanged.
 # Rebound at 0.66.0: WorkspaceImportSource adds markdown; N4 assurance guards unchanged.
 # Rebound at 0.67.0: WorkspaceTemplateId adds hackathon, higher-education, and nonprofit-foundation; N4 assurance guards unchanged.
-N4_VERSION = "0.67.0"
+# Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; N4 assurance guards unchanged.
+N4_VERSION = "0.68.0"
 # Rebound at 0.19.0 (2026-10-21, on top of 0.18.1): the notice-contacts delta and the Plan example's EU hosting.
 # Rebound at 0.22.0: the ten structure operations, their schemas and Problem.reason's first value;
 # then room_state on WorkspaceChannel, the starter's lounge (template version 2) and AppCode messaging;
@@ -1219,7 +1220,8 @@ N4_VERSION = "0.67.0"
 # Rebound at 0.65.1: link expiry example timestamps refreshed; N4 assurance guards unchanged.
 # Rebound at 0.66.0: WorkspaceImportSource adds markdown; N4 assurance guards unchanged.
 # Rebound at 0.67.0: WorkspaceTemplateId adds hackathon, higher-education, and nonprofit-foundation; N4 assurance guards unchanged.
-N4_OLD_CONTRACT = "7af3796c49a6677e45539b4e024c5bc66c27a7b4e30a77b07d9cd256e18e0ee8"
+# Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; N4 assurance guards unchanged.
+N4_OLD_CONTRACT = "7b3ed5de128bfccaa77ad9113445fe9d709ffa5cf7852613b4e84d8db1b17947"
 # Rebound at 0.20.0 (2026-10-22): CONVENTIONS.md §6 gains the order-in-progress and invoice-issued rows and a changelog line.
 # Rebound at 0.24.0 (2026-10-22): CONVENTIONS.md §6's invoice-issued row narrowed, and a changelog line.
 # Rebound at 0.28.0: CONVENTIONS.md §6 gains the identity-unknown row and a changelog line.

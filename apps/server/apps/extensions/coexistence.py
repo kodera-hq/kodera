@@ -205,9 +205,19 @@ def _matrix_scope(workspace: Any, channel: Any) -> tuple[str, str]:
         pass
     else:
         raise ExtensionRefusedError("coexistence_matrix_server_invalid", 422)
-    # Compare hostnames even when ports differ: a local alias must never create a relay loop.
+    # Compare hostnames even when ports differ: neither the local homeserver nor any managed
+    # tenant homeserver under KODERA_MATRIX_DOMAIN_SUFFIX may create a self-relay loop.
     own = str(getattr(settings, "KODERA_SYNAPSE_SERVER_NAME", "") or "").strip().lower()
-    if not own or host == own.split(":", 1)[0]:
+    suffix = (
+        str(getattr(settings, "KODERA_MATRIX_DOMAIN_SUFFIX", "") or "").strip().lower().lstrip(".")
+    )
+    own_host = own.split(":", 1)[0] if own else ""
+    suffix_host = suffix.split(":", 1)[0] if suffix else ""
+    if (
+        (not own_host and not suffix_host)
+        or (own_host and host == own_host)
+        or (suffix_host and (host == suffix_host or host.endswith("." + suffix_host)))
+    ):
         raise ExtensionRefusedError("coexistence_self_homeserver_refused", 422)
     room = channel.strip()
     if len(room) > 128 or not re.fullmatch(MATRIX_ROOM_PATTERN, room):

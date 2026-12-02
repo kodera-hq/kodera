@@ -199,9 +199,21 @@ def test_canonical_matrix_scope(server, room):
 @pytest.mark.parametrize("own", ["", None, "   "])
 def test_unconfigured_local_server_refused(settings, own):
     settings.KODERA_SYNAPSE_SERVER_NAME = own
+    settings.KODERA_MATRIX_DOMAIN_SUFFIX = own
     with pytest.raises(ExtensionRefusedError, match="coexistence_self_homeserver_refused") as exc:
         coexistence._matrix_scope("matrix.partner.org", "!room:matrix.partner.org")
     assert exc.value.status == 422
+
+
+def test_managed_tenant_domain_suffix_refused(settings):
+    settings.KODERA_SYNAPSE_SERVER_NAME = ""
+    settings.KODERA_MATRIX_DOMAIN_SUFFIX = "kodera.io"
+    for target in ("kodera.io", "acme.kodera.io", "acme.kodera.io:8448"):
+        with pytest.raises(
+            ExtensionRefusedError, match="coexistence_self_homeserver_refused"
+        ) as exc:
+            coexistence._matrix_scope(target, f"!room:{target}")
+        assert exc.value.status == 422
 
 
 def test_matrix_identifier_hash_does_not_collapse_punctuation():
