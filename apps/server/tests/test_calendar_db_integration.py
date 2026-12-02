@@ -675,7 +675,7 @@ def test_non_organizer_admin_cannot_relax_busy_only_event_visibility(world):
                 verified=tokens[1],
                 organisation_id=org.id,
                 event_id=ev.id,
-                expected_rev=ev.revision,
+                if_match=calendar_services._etag_for_revision(ev.revision),
                 body={"visibility": target_vis},
                 request_id=str(uuid4()),
             )
@@ -687,7 +687,7 @@ def test_non_organizer_admin_cannot_relax_busy_only_event_visibility(world):
         verified=tokens[1],
         organisation_id=org.id,
         event_id=ev.id,
-        expected_rev=ev.revision,
+        if_match=calendar_services._etag_for_revision(ev.revision),
         body={"status": "cancelled"},
         request_id=str(uuid4()),
     )
@@ -700,7 +700,7 @@ def test_non_organizer_admin_cannot_relax_busy_only_event_visibility(world):
         verified=tokens[3],
         organisation_id=org.id,
         event_id=ev.id,
-        expected_rev=ev.revision,
+        if_match=calendar_services._etag_for_revision(ev.revision),
         body={"visibility": "workspace"},
         request_id=str(uuid4()),
     )
