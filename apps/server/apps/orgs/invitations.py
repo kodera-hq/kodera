@@ -1049,6 +1049,23 @@ def _redeemable(*, verified: VerifiedAccessToken, lane: str, token: str, lock: b
     return _Redeemable(invitation, organisation, known, now)
 
 
+def _check_inviter_grant(invitation: Invitation) -> None:
+    if invitation.invited_by_user_id is None:
+        return
+    inviter_role = (
+        Membership.objects.filter(
+            organisation_id=invitation.organisation_id,
+            user_id=invitation.invited_by_user_id,
+            state="active",
+            deleted_at__isnull=True,
+        )
+        .values_list("role", flat=True)
+        .first()
+    )
+    if invitation.role not in GRANTABLE.get(inviter_role or "", frozenset()):
+        raise InvitationGoneError("revoked")
+
+
 def accept(*, verified: VerifiedAccessToken, lane: str, request: Accept, request_id: str):
     """acceptInvitation, in the replay store's transaction: the caller's realm token and the
     invitation's token together create the person, their identity and their membership."""
@@ -1057,6 +1074,7 @@ def accept(*, verified: VerifiedAccessToken, lane: str, request: Accept, request
     held = _redeemable(verified=verified, lane=lane, token=request.token, lock=True)
     invitation, organisation, known, now = held.invitation, held.organisation, held.known, held.now
     organisation_id = organisation.id
+    _check_inviter_grant(invitation)
     name = request.display_name if request.has_display_name else invitation.display_name
     if known is not None and not known.usable:
         raise InvitationNotFoundError()
@@ -1103,6 +1121,9 @@ def accept(*, verified: VerifiedAccessToken, lane: str, request: Accept, request
             user_id=person.user_id,
             operation=ACCESS_ON,
         )
+    # Membership writes hold the canonical organisation fence. Re-read after any
+    # lock wait so a concurrent inviter removal also rolls back the new membership.
+    _check_inviter_grant(invitation)
     Invitation.objects.filter(id=invitation.id, state="pending").update(
         state="accepted", accepted_at=now, membership_id=membership.id, updated_at=now
     )
@@ -1135,6 +1156,7 @@ def preview(*, verified: VerifiedAccessToken, lane: str, token: str) -> Invitati
             cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY")
         found = _redeemable(verified=verified, lane=lane, token=token, lock=False)
         invitation, organisation, known = found.invitation, found.organisation, found.known
+        _check_inviter_grant(invitation)
         # Acceptance's two refusals after step 6: a person Core holds who is no longer usable,
         # and a removed membership, which an invitation never revives.
         if known is not None and not known.usable:

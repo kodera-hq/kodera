@@ -49,6 +49,8 @@ XMLNS_NS: Final[str] = "http://www.w3.org/2000/xmlns/"
 MAX_SAML_XML_BYTES: Final[int] = 262_144
 MAX_XML_DEPTH: Final[int] = 28
 MAX_XML_ELEMENTS: Final[int] = 600
+MAX_XML_NAMESPACE_DECLS: Final[int] = 64
+MAX_INCLUSIVE_PREFIXES: Final[int] = 32
 
 _PREDEFINED_ENTITIES: Final[frozenset[str]] = frozenset({"amp", "lt", "gt", "quot", "apos"})
 _XML_WS_CHARS: Final[str] = " \t\r\n"
@@ -341,16 +343,20 @@ def parse_hardened_xml(raw_xml: bytes | str) -> XmlNode:
     stack: list[XmlNode] = []
     roots: list[XmlNode] = []
     element_count = 0
+    namespace_count = 0
     seen_ids: set[str] = set()
 
     def _on_start(name: str, attrs: dict[str, str]) -> None:
-        nonlocal element_count
+        nonlocal element_count, namespace_count
         element_count += 1
         if element_count > MAX_XML_ELEMENTS:
             raise SamlXmlSecurityError("xml_element_limit", "XML exceeds maximum element count")
         if len(stack) + 1 > MAX_XML_DEPTH:
             raise SamlXmlSecurityError("xml_depth_limit", "XML exceeds maximum nesting depth")
 
+        namespace_count += sum(name == "xmlns" or name.startswith("xmlns:") for name in attrs)
+        if namespace_count > MAX_XML_NAMESPACE_DECLS:
+            raise SamlXmlSecurityError("xml_namespace_limit", "XML exceeds namespace declaration limit")
         inherited_ns = dict(stack[-1].in_scope_ns) if stack else {"": "", "xml": XML_NS}
         ns_decls: dict[str, str] = {}
         raw_non_ns_attrs: list[tuple[str, str]] = []
@@ -590,10 +596,15 @@ def load_idp_verification_key(pem_material: str) -> PublicVerificationKey:
 
 def _extract_inclusive_prefixes(transform_or_c14n_node: XmlNode) -> set[str]:
     prefixes: set[str] = set()
+    prefix_count = 0
     for child in transform_or_c14n_node.element_children:
         if child.ns_uri == EXC_C14N_ALG and child.local_name == "InclusiveNamespaces":
             raw_list = child.attr("PrefixList") or ""
-            prefixes.update(token for token in raw_list.split() if token)
+            tokens = raw_list.split()
+            prefix_count += len(tokens)
+            if prefix_count > MAX_INCLUSIVE_PREFIXES:
+                raise SamlSignatureError("inclusive_prefix_limit", "Too many inclusive namespace prefixes")
+            prefixes.update(tokens)
     return prefixes
 
 

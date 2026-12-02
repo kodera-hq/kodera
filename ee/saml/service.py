@@ -137,6 +137,7 @@ def _extract_email_domain(candidate: str) -> str | None:
 
 
 MAX_PENDING_REQUESTS = 10_000
+MAX_PENDING_PER_TENANT = 256
 MAX_REPLAY_ENTRIES = 50_000
 DEFAULT_AUTHN_REQUEST_TTL_S = 300
 DEFAULT_CLOCK_SKEW_S = 60
@@ -2250,16 +2251,45 @@ class SamlService:
             expires_at=expires_at,
         )
         if can_use_postgres():
+            if idp.organisation_id is None:
+                raise SamlError("tenant_not_found", "SAML tenant is unavailable", status=404)
             try:
                 with transaction.atomic(), connection.cursor() as cur:
+                    cur.execute("SET LOCAL statement_timeout = '2s'")
+                    # Serialize admission per tenant across workers, failing immediately under load.
+                    # Prune a bounded tenant batch before taking the organisation's shared fence.
+                    cur.execute(
+                        "SELECT pg_try_advisory_xact_lock(hashtextextended('saml_pending:' || %s, 0))",
+                        [str(idp.organisation_id)],
+                    )
+                    if not cur.fetchone()[0]:
+                        raise SamlError("saml_login_busy", "SAML login capacity reached", status=429)
+                    cur.execute(
+                        """
+                        DELETE FROM public.ee_saml_pending_request WHERE relay_state IN (
+                            SELECT relay_state FROM public.ee_saml_pending_request
+                            WHERE organisation_id = %s AND expires_at <= %s
+                            LIMIT %s FOR UPDATE SKIP LOCKED
+                        )
+                        """,
+                        [idp.organisation_id, issued_at, MAX_PENDING_PER_TENANT],
+                    )
+                    cur.execute(
+                        """
+                        SELECT count(*) FROM (
+                            SELECT 1 FROM public.ee_saml_pending_request
+                            WHERE organisation_id = %s AND expires_at > %s
+                            LIMIT %s
+                        ) pending
+                        """,
+                        [idp.organisation_id, issued_at, MAX_PENDING_PER_TENANT],
+                    )
+                    if cur.fetchone()[0] >= MAX_PENDING_PER_TENANT:
+                        raise SamlError("saml_login_busy", "SAML login capacity reached", status=429)
                     org_id, resolved_slug = acquire_active_tenant_fence(
                         cur,
                         tenant_slug=tenant_slug,
                         organisation_id=idp.organisation_id,
-                    )
-                    cur.execute(
-                        "DELETE FROM public.ee_saml_pending_request WHERE expires_at <= %s",
-                        [issued_at],
                     )
                     cur.execute(
                         """
@@ -2290,6 +2320,8 @@ class SamlService:
         else:
             with self._lock:
                 self._prune_pending_locked(issued_at)
+                if sum(item.tenant_slug == tenant_slug for item in self._pending_by_relay.values()) >= MAX_PENDING_PER_TENANT:
+                    raise SamlError("saml_login_busy", "SAML login capacity reached", status=429)
                 self._pending_by_relay[relay_state] = pending
                 while len(self._pending_by_relay) > MAX_PENDING_REQUESTS:
                     self._pending_by_relay.popitem(last=False)

@@ -577,3 +577,76 @@ def test_calendar_reverse_migration_refuses_downgrade_when_rows_exist(world) -> 
         CalendarEvent.objects.filter(pk=ev.id).delete()
         restore = MigrationExecutor(connection)
         restore.migrate(restore.loader.graph.leaf_nodes())
+
+
+@pytest.mark.parametrize("operation", ["delete_event", "delete_page", "inactive_page"])
+def test_cancelled_or_inactive_booking_reservations_release_host_slots(world, operation):
+    org, workspace, members, tokens = world
+    start = (timezone.now() + timedelta(days=2)).replace(hour=10, minute=0, second=0, microsecond=0)
+    end = start + timedelta(minutes=30)
+    pages = [
+        BookingPage.objects.create(
+            organisation=org,
+            workspace=workspace,
+            host_membership=members[0],
+            slug=f"slot-release-{suffix}",
+            title="Consultation",
+            timezone="UTC",
+            duration_minutes=30,
+            buffer_minutes=0,
+            availability_windows=[{"weekday": start.weekday(), "start": "09:00", "end": "13:00"}],
+        )
+        for suffix in ("old", "new")
+    ]
+    event = None
+    if operation != "inactive_page":
+        event = CalendarEvent.objects.create(
+            organisation=org,
+            workspace=workspace,
+            organizer_membership=members[0],
+            uid="slot-release-event",
+            title="Appointment",
+            starts_at=start,
+            ends_at=end,
+            timezone="UTC",
+        )
+    reservation = BookingSlotReservation.objects.create(
+        organisation=org,
+        workspace=workspace,
+        booking_page=pages[0],
+        event=event,
+        uid="slot-release-reservation",
+        guest_name="Test Guest",
+        guest_email="guest@example.test",
+        starts_at=start,
+        ends_at=end,
+        buffered_starts_at=start,
+        buffered_ends_at=end,
+        cancellation_token_sha256=b"0" * 32,
+    )
+    assert calendar_services._collect_host_busy_intervals(
+        pages[1], range_start=start, range_end=end
+    )
+    if operation == "delete_event":
+        calendar_services.delete_calendar_event(
+            verified=tokens[0], organisation_id=org.id, event_id=event.id, request_id=str(uuid4())
+        )
+    elif operation == "delete_page":
+        calendar_services.delete_booking_page(
+            verified=tokens[0],
+            organisation_id=org.id,
+            booking_page_id=pages[0].id,
+            request_id=str(uuid4()),
+        )
+    else:
+        BookingPage.objects.filter(id=pages[0].id).update(active=False)
+    reservation.refresh_from_db()
+    if operation != "inactive_page":
+        assert reservation.status == "cancelled"
+        assert reservation.cancelled_at is not None
+    if operation == "delete_event":
+        assert reservation.event_id is None
+    assert (
+        calendar_services._collect_host_busy_intervals(pages[1], range_start=start, range_end=end)
+        == []
+    )

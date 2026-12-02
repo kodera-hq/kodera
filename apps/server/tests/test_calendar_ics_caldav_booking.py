@@ -825,3 +825,100 @@ class TestSovereignBookingCalculatorAndHttpGuards:
         assert resp_401.status_code == 401
         assert resp_401["WWW-Authenticate"] == "Bearer"
         assert resp_401["Cache-Control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    "rule",
+    [
+        "FREQ=DAILY;INTERVAL=3",
+        "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE,FR",
+        "FREQ=MONTHLY;BYMONTHDAY=" + ",".join(str(day) for day in range(1, 32)),
+    ],
+)
+def test_far_past_recurrence_fast_forwards_without_losing_interval_alignment(rule):
+    from datetime import timedelta
+
+    from apps.calendar import ics
+
+    # A short outer-loop budget proves arithmetic seeking from 1800 to the window.
+    start = datetime(1800, 1, 1, 9, tzinfo=UTC)
+    window = datetime(2026, 6, 1, tzinfo=UTC)
+    kwargs = dict(
+        starts_at=start,
+        ends_at=start + timedelta(hours=1),
+        rrule=rule,
+        timezone="Europe/Paris",
+        window_start=window,
+        window_end=window + timedelta(days=14),
+    )
+    with patch.object(ics, "MAX_RRULE_ITERATIONS", 30):
+        found = expand_event_occurrences(**kwargs)
+    assert found
+    assert all(window <= begin < window + timedelta(days=14) for begin, _ in found)
+    # The original local time survives historical timezone offsets and DST.
+    from zoneinfo import ZoneInfo
+
+    anchor = start.astimezone(ZoneInfo("Europe/Paris"))
+    assert all(
+        begin.astimezone(ZoneInfo("Europe/Paris")).time() == anchor.time() for begin, _ in found
+    )
+    if "DAILY" in rule:
+        assert all(
+            (begin.astimezone(ZoneInfo("Europe/Paris")).date() - anchor.date()).days % 3 == 0
+            for begin, _ in found
+        )
+
+
+def test_rrule_count_keeps_historical_count_and_bounds_candidate_evaluations():
+    from datetime import timedelta
+
+    from apps.calendar import ics
+
+    start = datetime(1800, 1, 1, 9, tzinfo=UTC)
+    window = datetime(2026, 6, 1, tzinfo=UTC)
+    kwargs = dict(
+        starts_at=start,
+        ends_at=start + timedelta(hours=1),
+        window_start=window,
+        window_end=window + timedelta(days=1),
+    )
+    assert expand_event_occurrences(rrule="FREQ=DAILY;COUNT=3", **kwargs) == []
+    # A wide month-day set must stop inside the period, rather than only at an outer loop bound.
+    with patch.object(ics, "MAX_RRULE_CANDIDATE_EVALS", 10):
+        with pytest.raises(IcsFormatError, match="candidate evaluation limit"):
+            expand_event_occurrences(
+                rrule="FREQ=MONTHLY;COUNT=366;BYMONTHDAY="
+                + ",".join(str(day) for day in range(1, 32)),
+                **kwargs,
+            )
+
+
+def test_host_busy_expansion_deadline_fails_closed(monkeypatch):
+    from unittest.mock import MagicMock
+
+    from apps.calendar import services
+    from apps.calendar.errors import CalendarRefusalError
+
+    page = SimpleNamespace(workspace_id=WS_A, host_membership_id=ORG_A, buffer_minutes=0)
+    events = MagicMock()
+    events.filter.return_value.exclude.return_value.filter.return_value.order_by.return_value.only.return_value.__getitem__.return_value = [
+        SimpleNamespace(
+            starts_at=datetime(2026, 6, 1, tzinfo=UTC),
+            ends_at=datetime(2026, 6, 2, tzinfo=UTC),
+            rrule="FREQ=DAILY",
+            timezone="UTC",
+        )
+    ]
+    monkeypatch.setattr(services.CalendarEvent, "objects", events)
+    expand = MagicMock(return_value=[])
+    monkeypatch.setattr(services, "expand_event_occurrences", expand)
+    clock = iter([10.0, 10.1, 12.1])
+    monkeypatch.setattr(services.time, "monotonic", lambda: next(clock))
+    with pytest.raises(CalendarRefusalError) as refused:
+        services._collect_host_busy_intervals(
+            page,
+            range_start=datetime(2026, 6, 1, tzinfo=UTC),
+            range_end=datetime(2026, 6, 2, tzinfo=UTC),
+        )
+    assert refused.value.status == 503
+    expand.assert_called_once()

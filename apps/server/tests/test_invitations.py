@@ -1180,3 +1180,64 @@ def test_in_tx_authority_reverification_replay_guard_and_identity_unknown_parity
     raw_update(w.admin.member, state="active")
     problem(revoke(w, w.admin, existing.id), 403, "forbidden")
     assert invitations(id=existing.id).get().state == "pending"
+
+
+@pytest.mark.parametrize(
+    "transition", ["removed", "demoted", "suspended", "directly_removed", "directly_demoted"]
+)
+def test_admin_invitations_to_second_address_cannot_outlive_grant_authority(w, transition):
+    from test_membership_lifecycle import delete, patch
+
+    from apps.orgs.models import Membership
+
+    response = invite(
+        w,
+        w.admin,
+        [row("first@example.test", "org_admin"), row("second@example.test", "org_admin")],
+    )
+    assert response.status_code == 201, response.content
+    first = invitations(email="first@example.test").get()
+    second = invitations(email="second@example.test").get()
+    assert run_accounts(w).succeeded == 2
+    second_token = link_secret(second)
+    second_invitee = invitee(w, "second@example.test")
+    # One accepted invitation does not authorize the inviter's remaining links forever.
+    assert accept(w, invitee(w, "first@example.test"), link_secret(first)).status_code == 200
+    if transition == "removed":
+        assert delete(w, w.owner, w.admin.member).status_code == 200
+    elif transition == "demoted":
+        assert patch(w, w.owner, w.admin.member, {"role": "org_member"}).status_code == 200
+    elif transition == "suspended":
+        assert patch(w, w.owner, w.admin.member, {"state": "suspended"}).status_code == 200
+    else:
+        # Bypass lifecycle revocation to prove acceptance independently checks live authority.
+        fields = (
+            {"state": "removed"} if transition == "directly_removed" else {"role": "org_member"}
+        )
+        Membership.objects.filter(id=w.admin.member.id).update(**fields)
+    second.refresh_from_db()
+    assert second.state == ("pending" if transition.startswith("directly_") else "revoked")
+    problem(preview(w, second_invitee, second_token), 410, "invitation-revoked")
+    problem(accept(w, second_invitee, second_token), 410, "invitation-revoked")
+    assert not Membership.objects.filter(
+        organisation_id=w.alpha.id, user__email="second@example.test"
+    ).exists()
+
+
+def test_owner_demoted_to_admin_keeps_only_invitations_the_new_role_can_grant(w):
+    from test_membership_lifecycle import patch
+
+    replacement = person(w, w.alpha, "org_owner", "replacement-owner")
+    response = invite(
+        w,
+        w.owner,
+        [
+            row("billing-invite@example.test", "org_billing"),
+            row("member-invite@example.test", "org_member"),
+        ],
+    )
+    assert response.status_code == 201, response.content
+    changed = patch(w, replacement, w.owner.member, {"role": "org_admin"})
+    assert changed.status_code == 200, changed.content
+    assert invitations(email="billing-invite@example.test").get().state == "revoked"
+    assert invitations(email="member-invite@example.test").get().state == "pending"

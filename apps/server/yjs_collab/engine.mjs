@@ -20,7 +20,7 @@ export class Refused extends Error {
   constructor(reason = 'invalid document state') { super(reason); this.name = 'Refused' }
 }
 
-const ALLOWED_SHARED_KEYS = new Set(['prosemirror', 'content', 'whiteboard', 'whiteboard_elements'])
+const ALLOWED_SHARED_KEYS = new Set(['prosemirror', 'content', 'whiteboard', 'whiteboard_elements', 'anchoredComments'])
 const FORBIDDEN_OBJECT_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 const ALLOWED_WHITEBOARD_ELEMENT_KEYS = new Set([
   'id',
@@ -516,10 +516,54 @@ export function validateWhiteboard(doc) {
   return total
 }
 
+function validateAnchoredComments(doc) {
+  const shared = doc.share.get('anchoredComments')
+  if (!shared) return
+  // Decoded root types are uninstantiated until getArray binds their constructor.
+  if (!(shared instanceof Y.Array) && shared.constructor !== Y.AbstractType) {
+    throw new Refused('invalid anchored comments type')
+  }
+  const comments = doc.getArray('anchoredComments')
+  assertPureYArray(comments)
+  if (comments.length > 500) throw new Refused('anchored comments limit exceeded')
+  let nodes = 0
+  function jsonValue(value, depth = 0) {
+    if (++nodes > 100000 || depth > 32) throw new Refused('anchored comments bounds exceeded')
+    if (value === null || typeof value === 'boolean') return value
+    if (typeof value === 'string') {
+      if (!value.isWellFormed() || /[\u0000-\u001f\u007f-\u009f]/.test(value)) throw new Refused('invalid anchored comments text')
+      return value
+    }
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+    if (Array.isArray(value)) return value.map(item => jsonValue(item, depth + 1))
+    if (value instanceof Y.Map) assertPureYMap(value)
+    else if (!value || typeof value !== 'object' ||
+      ![Object.prototype, null].includes(Object.getPrototypeOf(value)) || Object.getOwnPropertySymbols(value).length) {
+      throw new Refused('invalid anchored comments value')
+    }
+    const result = Object.create(null)
+    const entries = value instanceof Y.Map ? value.entries() : Object.entries(Object.getOwnPropertyDescriptors(value)).map(([key, desc]) => {
+      if (!('value' in desc)) throw new Refused('invalid anchored comments property')
+      return [key, desc.value]
+    })
+    for (const [key, item] of entries) {
+      if (typeof key !== 'string' || FORBIDDEN_OBJECT_KEYS.has(key) || !key.isWellFormed() || /[\u0000-\u001f\u007f-\u009f]/.test(key)) throw new Refused('invalid anchored comments key')
+      result[key] = jsonValue(item, depth + 1)
+    }
+    return result
+  }
+  const values = comments.toArray().map(entry => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) throw new Refused('invalid anchored comment')
+    return jsonValue(entry)
+  })
+  if (Buffer.byteLength(JSON.stringify(values), 'utf8') > MAX_STATE) throw new Refused('anchored comments exceed limit')
+}
+
 function selectFragmentName(doc, forReplace = false) {
   for (const key of doc.share.keys()) {
     if (!ALLOWED_SHARED_KEYS.has(key)) throw new Refused('unknown shared document type')
   }
+  validateAnchoredComments(doc)
   const hasProsemirror = doc.share.has('prosemirror')
   const hasContent = doc.share.has('content')
   const prosemirrorLength = hasProsemirror ? doc.getXmlFragment('prosemirror').length : 0
@@ -534,7 +578,7 @@ function selectFragmentName(doc, forReplace = false) {
   if (forReplace) return 'content'
   if (contentLength > 0) return 'content'
   if (prosemirrorLength > 0) return 'prosemirror'
-  if (!hasProsemirror && !hasContent && (doc.share.has('whiteboard') || doc.share.has('whiteboard_elements'))) {
+  if (!hasProsemirror && !hasContent && (doc.share.has('whiteboard') || doc.share.has('whiteboard_elements') || doc.share.has('anchoredComments'))) {
     return null
   }
   return hasContent && !hasProsemirror ? 'content' : 'prosemirror'

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -10,7 +11,8 @@ from uuid import UUID
 
 from django.conf import settings
 from django.db import IntegrityError, connection, transaction
-from django.db.models import Q
+from django.db.models import F, Q
+from django.utils import timezone
 
 from apps.media.context import (
     RefusalError as MediaRefusalError,
@@ -619,7 +621,11 @@ def delete_calendar_event(
     if row.organizer_membership_id != principal.membership_id and principal.role not in ADMINS:
         raise CalendarRefusalError(403, None, "forbidden")
 
-    BookingSlotReservation.objects.filter(event_id=row.id).update(event_id=None)
+    now = timezone.now()
+    BookingSlotReservation.objects.filter(event_id=row.id, status="confirmed").update(
+        status="cancelled", cancelled_at=now, updated_at=now
+    )
+    BookingSlotReservation.objects.filter(event_id=row.id).update(event_id=None, updated_at=now)
     target_id = row.id
     row.delete()
     audit(principal, "workspace.calendar.event_deleted", target_id, request_id)
@@ -1099,6 +1105,16 @@ def delete_booking_page(
     if row.host_membership_id != principal.membership_id and principal.role not in ADMINS:
         raise CalendarRefusalError(403, None, "forbidden")
 
+    now = timezone.now()
+    upcoming = BookingSlotReservation.objects.filter(
+        booking_page_id=row.id, status="confirmed", ends_at__gt=now
+    )
+    CalendarEvent.objects.filter(id__in=upcoming.values("event_id")).exclude(
+        status="cancelled"
+    ).update(
+        status="cancelled", sequence=F("sequence") + 1, revision=F("revision") + 1, updated_at=now
+    )
+    upcoming.update(status="cancelled", cancelled_at=now, updated_at=now)
     row.active = False
     row.revision += 1
     row.save(update_fields=["active", "revision", "updated_at"])
@@ -1122,6 +1138,7 @@ def _collect_host_busy_intervals(
     range_end: datetime,
 ) -> list[tuple[datetime, datetime]]:
     """Collect busy intervals for a booking page host without reading or exposing any PII."""
+    deadline = time.monotonic() + 2.0
     padded_start = range_start - timedelta(days=1)
     padded_end = range_end + timedelta(days=1)
     busy: list[tuple[datetime, datetime]] = []
@@ -1136,7 +1153,13 @@ def _collect_host_busy_intervals(
         .order_by("starts_at", "id")
         .only("starts_at", "ends_at", "rrule", "timezone")[:500]
     )
+
+    def check_deadline() -> None:
+        if time.monotonic() >= deadline:
+            raise CalendarRefusalError(503, None, "availability-busy")
+
     for ev in host_events:
+        check_deadline()
         if ev.rrule:
             busy.extend(
                 expand_event_occurrences(
@@ -1151,10 +1174,12 @@ def _collect_host_busy_intervals(
         elif ev.starts_at < padded_end and ev.ends_at > padded_start:
             busy.append((ev.starts_at, ev.ends_at))
 
+    check_deadline()
     page_buf = timedelta(minutes=page.buffer_minutes)
     reservations = BookingSlotReservation.objects.filter(
         workspace_id=page.workspace_id,
         booking_page__host_membership_id=page.host_membership_id,
+        booking_page__active=True,
         status="confirmed",
         buffered_starts_at__lt=padded_end,
         buffered_ends_at__gt=padded_start,
