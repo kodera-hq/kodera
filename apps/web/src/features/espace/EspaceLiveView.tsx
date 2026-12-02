@@ -1,3 +1,5 @@
+import type { OrganisationRole } from '../../app/Sidebar'
+import { roleMentionCandidates, type WorkspaceRoleProjection } from '../workspace/roleProjection'
 import { isUnifiedInboxShortcut } from '../notifications/unifiedInboxShortcut'
 import { holdTelemetryForConfidentialContext } from '../../analytics/telemetry/consent'
 import type { DriveDocumentRequest } from '../docs/DriveWorkspaceContext'
@@ -185,6 +187,9 @@ export interface EspaceLiveViewProps {
   readonly accountName?: string | undefined
   readonly ownerId?: string | undefined
   readonly membershipId?: string | undefined
+  readonly membershipRole?: OrganisationRole | undefined
+  readonly workspaceRoles?: WorkspaceRoleProjection | undefined
+  readonly onManageChannel?: ((channelId: string) => void) | undefined
   readonly membershipActive?: boolean | undefined
   readonly defaultMembersOpen?: boolean | undefined
   readonly focusedDocs?: boolean | undefined
@@ -309,6 +314,9 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
   ownerId,
   membershipId,
   membershipActive,
+  membershipRole,
+  workspaceRoles,
+  onManageChannel,
   defaultMembersOpen = false,
   focusedDocs = false,
   activeCanvasMode = new URLSearchParams(window.location.search).has('document') ? 'docs' : 'chat',
@@ -624,7 +632,7 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
     memberProfile,
     resolveMember,
     mentionMembers,
-    mentionCandidates,
+    mentionCandidates: memberMentionCandidates,
   } = useEspacePassportAndProfile({
     org,
     workspace,
@@ -639,6 +647,11 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
     settingsEpoch,
     membersOpen,
   })
+
+  const mentionCandidates = useMemo(
+    () => [...memberMentionCandidates, ...roleMentionCandidates(workspaceRoles)],
+    [memberMentionCandidates, workspaceRoles]
+  )
 
   const viewEpoch = useSyncExternalStore(
     memory?.subscribe ?? subscribeToNoDraft,
@@ -1727,7 +1740,21 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
     pendingInviteChannelId.current = target.channelId
     selectTextChannel(target.channelId)
   })
+  const canManageChannel = useCallback(
+    (id: string) => {
+      if (membershipRole === 'org_owner' || membershipRole === 'org_admin') return true
+      const resolved = snapshot.channels.get(id)
+      if (resolved?.state !== 'resolved') return false
+      const role = profileRoleIn(activeStore, resolved.roomId, viewerId)
+      return role === 'admin' || role === 'maintainer' || role === 'core'
+    },
+    [snapshot.channels, activeStore, viewerId, membershipRole]
+  )
   const openChannelSettings = useStableHandler((target: ChannelMenuTarget) => {
+    if (onManageChannel && canManageChannel(target.channelId)) {
+      onManageChannel(target.channelId)
+      return
+    }
     if (target.kind === 'text' && target.channelId !== activeChannel?.id) {
       selectTextChannel(target.channelId)
     }
@@ -1737,16 +1764,15 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
       })
     )
   })
-  const canManageChannel = useCallback(
-    (id: string) => {
-      const resolved = snapshot.channels.get(id)
-      if (resolved?.state !== 'resolved') return false
-      const role = profileRoleIn(activeStore, resolved.roomId, viewerId)
-      return role === 'admin' || role === 'maintainer' || role === 'core'
-    },
-    [snapshot.channels, activeStore, viewerId]
-  )
   const openChannelPermissions = useStableHandler((target: ChannelMenuTarget) => {
+    if (canManageChannel(target.channelId)) {
+      window.dispatchEvent(
+        new CustomEvent(WORKSPACE_COMMAND_EVENT, {
+          detail: { command: 'admin', section: 'channels', channelId: target.channelId },
+        })
+      )
+      return
+    }
     if (target.kind === 'text' && target.channelId !== activeChannel?.id) {
       selectTextChannel(target.channelId)
     }
@@ -2332,6 +2358,7 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
               demoPresenceLabel={demoCopy.presence}
               profileCopy={profileCopy}
               roster={roster}
+              workspaceRoles={workspaceRoles}
               memberProfile={memberProfile}
               viewerId={viewerId}
               canWrite={canWrite}

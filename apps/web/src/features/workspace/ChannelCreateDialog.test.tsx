@@ -1,4 +1,4 @@
-import { render, screen } from '@testing-library/react'
+import { act, render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { expect, it, vi } from 'vitest'
 import '../../i18n'
@@ -70,4 +70,61 @@ it('opts a text channel into Tier 2 zero-knowledge confidential mode only when e
     access: 'members',
     confidential: true,
   })
+})
+
+it('restricts a live member to an uncategorised public channel and awaits completion', async () => {
+  const user = userEvent.setup()
+  let finish: (() => void) | undefined
+  const create = vi.fn(
+    () =>
+      new Promise<void>((resolve) => {
+        finish = resolve
+      })
+  )
+  render(
+    <ChannelCreateDialog
+      open
+      live
+      canAdminister={false}
+      category={null}
+      existingNames={[]}
+      onCreate={create}
+      onClose={vi.fn()}
+    />
+  )
+  expect(screen.queryByRole('combobox', { name: 'Accès au salon' })).not.toBeInTheDocument()
+  expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
+  expect(
+    screen.queryByText('Ce salon reste dans cet espace de démonstration.')
+  ).not.toBeInTheDocument()
+  await user.type(screen.getByRole('textbox', { name: 'Nom du salon' }), 'project')
+  await user.click(screen.getByRole('button', { name: 'Créer le salon' }))
+  expect(create).toHaveBeenCalledWith('project', 'text', { topic: '', access: 'members' })
+  expect(screen.getByRole('button', { name: 'Créer le salon' })).toHaveAttribute(
+    'aria-disabled',
+    'true'
+  )
+  await act(async () => finish?.())
+  expect(screen.getByRole('button', { name: 'Créer le salon' })).not.toHaveAttribute(
+    'aria-disabled',
+    'true'
+  )
+})
+
+it('keeps the form open after an asynchronous live creation failure', async () => {
+  const user = userEvent.setup()
+  render(
+    <ChannelCreateDialog
+      open
+      live
+      category={null}
+      existingNames={[]}
+      onCreate={vi.fn().mockRejectedValue(new Error('unavailable'))}
+      onClose={vi.fn()}
+    />
+  )
+  await user.type(screen.getByRole('textbox', { name: 'Nom du salon' }), 'project')
+  await user.click(screen.getByRole('button', { name: 'Créer le salon' }))
+  expect(await screen.findByRole('alert')).toHaveTextContent('Impossible de créer le salon')
+  expect(screen.getByRole('textbox', { name: 'Nom du salon' })).toHaveValue('project')
 })

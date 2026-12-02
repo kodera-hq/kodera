@@ -1,3 +1,5 @@
+import * as structureApi from './structureApi'
+import { ADMIN_CHANNEL, CHANNEL_ACCESS } from './structure-test-support'
 import { communityDemo, communityWorkspace } from '../../mocks/demo/community'
 import { THEME_STORAGE_KEY } from '../../theme/theme'
 import { openWorkspaceCommand } from './WorkspaceMenu'
@@ -20,7 +22,7 @@ import { clearMatrixSession, registerMatrixSession } from '../../auth/matrix'
 import { PROBLEM_TYPES } from '../../api/generated/problems'
 import type * as RouterModule from '@tanstack/react-router'
 import { notInitialisedWorkspace, readyWorkspace } from '../../mocks/fixtures/workspaceFixtures'
-import type { Workspace } from './workspace'
+import type { Workspace, WorkspaceCategory } from './workspace'
 import { WorkspaceScreen } from './WorkspaceScreen'
 import { registerDemoViewStorage, registerInteractiveDemo } from '../../app/interactiveDemo'
 import { createLocalWorkspaceStore } from '../../mocks/demo/workspaceStore'
@@ -81,7 +83,17 @@ vi.mock('../espace/EspaceLiveView', () => ({
     onOpenCollection,
     onOpenDocument,
     documents,
+    workspace,
+    onCreateInCategory,
+    onManageChannel,
+    sidebarActionSlot,
+    membershipRole,
   }: {
+    workspace: Workspace
+    onCreateInCategory?: (category: WorkspaceCategory) => void
+    onManageChannel?: (id: string) => void
+    sidebarActionSlot?: ReactNode
+    membershipRole?: string
     onOpenCollection?: (id: string) => void
     onOpenDocument?: (doc: ChannelDoc) => void
     documents?: readonly ChannelDoc[]
@@ -96,6 +108,16 @@ vi.mock('../espace/EspaceLiveView', () => ({
     onReconnect?: () => void
   }) => (
     <div>
+      {sidebarActionSlot}
+      {onCreateInCategory && workspace.categories[0] ? (
+        <button onClick={() => onCreateInCategory(workspace.categories[0]!)}>
+          Create in category
+        </button>
+      ) : null}
+      {onManageChannel ? (
+        <button onClick={() => onManageChannel(channelId!)}>Manage channel</button>
+      ) : null}
+      <span data-testid="live-membership-role">{membershipRole}</span>
       <button onClick={() => onChangeCanvasMode?.('docs')}>Docs canvas</button>
       <button onClick={() => onNavigateChannel?.(channelId!)}>Current channel</button>
       <button onClick={() => onChangeCanvasMode?.('chat')}>Discussion canvas</button>
@@ -123,6 +145,8 @@ vi.mock('../../app/org-route', () => ({
       // when neither this browser nor the homeserver holds a name for them.
       me: { id: 'person-1', email: 'alex.martin@acme.example', display_name: 'Alex Martin' },
       membership: {
+        membership_id: 'membership-1',
+        state: 'active',
         role: session.role,
         // Another organisation is another id: each one's reads are its own.
         organisation: {
@@ -196,7 +220,13 @@ function tenantAnswer() {
 /** Answers the workspace read with `read`, and the tenant read as `tenantAnswer` does. */
 function onWorkspaceRead(read: () => Promise<unknown>) {
   get.mockImplementation((path: string) =>
-    path === TENANTS_PATH ? (session.tenantHeld ?? Promise.resolve()).then(tenantAnswer) : read()
+    path.endsWith('/roles')
+      ? Promise.resolve({ data: { data: [], assignments: [] }, response: new Response(null) })
+      : path.endsWith('/memberships')
+        ? Promise.resolve({ data: { data: [], has_more: false }, response: new Response(null) })
+        : path === TENANTS_PATH
+          ? (session.tenantHeld ?? Promise.resolve()).then(tenantAnswer)
+          : read()
   )
 }
 
@@ -210,7 +240,8 @@ function serve(...workspaces: Workspace[]) {
 }
 
 /** How many times the workspace itself was read, the tenant's reads aside. */
-const workspaceReads = () => get.mock.calls.filter(([path]) => path !== TENANTS_PATH).length
+const workspaceReads = () =>
+  get.mock.calls.filter(([path]) => path === '/organisations/{organisation_id}/workspace').length
 
 function problem(suffix: string, status: number): ApiProblem {
   const type = PROBLEM_TYPES.find((entry) => entry.endsWith(`/${suffix}`))
@@ -1758,3 +1789,121 @@ it.each(['Palette document', 'Chat document'])(
     }
   }
 )
+
+function prepareLiveStructure(workspace = workspaceWithRooms('ready')) {
+  vi.stubEnv('VITE_MATRIX_DOMAIN', 'kodera.test')
+  session.tenant = { slug: 'acme-team', status: 'active' }
+  registerMatrixSession({
+    baseUrl: 'https://matrix.acme-team.kodera.test',
+    userId: '@sub-1:acme-team.kodera.test',
+    deviceId: 'DEVICE',
+    accessToken: 'synthetic-access',
+    refreshToken: 'synthetic-refresh',
+    refresh: vi.fn(),
+  })
+  session.channelId = workspace.categories[0]?.channels[0]?.id
+  serve(workspace)
+  return workspace
+}
+
+it.each(['org_owner', 'org_admin'])(
+  'creates live category channels as %s and navigates to the result',
+  async (role) => {
+    const user = userEvent.setup()
+    session.role = role
+    const workspace = prepareLiveStructure()
+    const create = vi
+      .spyOn(structureApi, 'createWorkspaceChannel')
+      .mockResolvedValue({ ...ADMIN_CHANNEL, id: 'created-live' })
+    const client = renderScreen()
+    const invalidate = vi.spyOn(client, 'invalidateQueries')
+    await user.click(await screen.findByRole('button', { name: 'Create in category' }))
+    await user.type(await screen.findByRole('textbox', { name: 'Nom du salon' }), 'live-planning')
+    await user.click(screen.getByRole('button', { name: 'Créer le salon' }))
+    await waitFor(() =>
+      expect(navigate).toHaveBeenCalledWith({
+        to: '/$org/workspace/$channelId',
+        params: { org: 'acme-sa', channelId: 'created-live' },
+      })
+    )
+    expect(create).toHaveBeenCalledWith(
+      'org-1',
+      {
+        category_id: workspace.categories[0]!.id,
+        kind: 'text',
+        name: 'live-planning',
+        topic: '',
+        confidential: false,
+      },
+      expect.any(String)
+    )
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['workspace', 'org-1'] })
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ['workspace-iam', 'org-1'] })
+    expect(screen.getByTestId('live-membership-role')).toHaveTextContent(role)
+  }
+)
+
+it('lets enabled members create public uncategorised channels', async () => {
+  const user = userEvent.setup()
+  session.role = 'org_member'
+  prepareLiveStructure({ ...workspaceWithRooms('ready'), allow_member_channel_creation: true })
+  const create = vi
+    .spyOn(structureApi, 'createWorkspaceChannel')
+    .mockResolvedValue({ ...ADMIN_CHANNEL, id: 'created-member' })
+  renderScreen()
+  await screen.findByTestId('espace-live')
+  expect(screen.queryByRole('button', { name: 'Create in category' })).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: 'Créer le salon' }))
+  await user.type(await screen.findByRole('textbox', { name: 'Nom du salon' }), 'member-room')
+  expect(screen.queryByRole('checkbox')).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: 'Créer le salon' }))
+  await waitFor(() =>
+    expect(create).toHaveBeenCalledWith(
+      'org-1',
+      { category_id: null, kind: 'text', name: 'member-room', topic: '', confidential: false },
+      expect.any(String)
+    )
+  )
+})
+
+it('retries a failed private-access update without creating a second live channel', async () => {
+  const user = userEvent.setup()
+  prepareLiveStructure()
+  const create = vi
+    .spyOn(structureApi, 'createWorkspaceChannel')
+    .mockResolvedValue({ ...ADMIN_CHANNEL, id: 'created-private' })
+  vi.spyOn(structureApi, 'getChannelAccess').mockResolvedValue({
+    ...CHANNEL_ACCESS,
+    channel_id: 'created-private',
+  })
+  const patch = vi
+    .spyOn(structureApi, 'patchChannelAccess')
+    .mockRejectedValueOnce(new Error('unavailable'))
+    .mockResolvedValue({ ...CHANNEL_ACCESS, mode: 'explicit', visibility: 'restricted' })
+  renderScreen()
+  await user.click(await screen.findByRole('button', { name: 'Create in category' }))
+  await user.type(await screen.findByRole('textbox', { name: 'Nom du salon' }), 'private-room')
+  await user.selectOptions(screen.getByRole('combobox', { name: 'Accès au salon' }), 'invite')
+  await user.click(screen.getByRole('button', { name: 'Créer le salon' }))
+  await screen.findByRole('alert')
+  await user.click(screen.getByRole('button', { name: 'Créer le salon' }))
+  await waitFor(() =>
+    expect(navigate).toHaveBeenCalledWith({
+      to: '/$org/workspace/$channelId',
+      params: { org: 'acme-sa', channelId: 'created-private' },
+    })
+  )
+  expect(create).toHaveBeenCalledTimes(1)
+  expect(patch).toHaveBeenLastCalledWith(
+    'org-1',
+    'created-private',
+    {
+      mode: 'explicit',
+      policy: expect.objectContaining({
+        visibility: 'restricted',
+        allow_members: ['membership-1'],
+      }),
+    },
+    CHANNEL_ACCESS.etag
+  )
+})

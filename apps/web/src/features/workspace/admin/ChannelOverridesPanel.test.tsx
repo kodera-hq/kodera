@@ -107,10 +107,8 @@ describe('ChannelOverridesPanel channel capability scoping', () => {
     expect(
       screen.getByRole('radiogroup', { name: 'Rejoindre les salons vocaux' })
     ).toBeInTheDocument()
-    expect(screen.getAllByRole('radiogroup')).toHaveLength(3)
-    expect(
-      screen.queryByRole('radiogroup', { name: 'Envoyer des messages' })
-    ).not.toBeInTheDocument()
+    expect(screen.getAllByRole('radiogroup')).toHaveLength(4)
+    expect(screen.getByRole('radiogroup', { name: 'Envoyer des messages' })).toBeInTheDocument()
     expect(screen.queryByRole('radiogroup', { name: 'Gérer les rôles' })).not.toBeInTheDocument()
     vi.restoreAllMocks()
   })

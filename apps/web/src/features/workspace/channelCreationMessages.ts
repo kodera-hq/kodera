@@ -13,10 +13,11 @@ export const channelCreationMessages = {
       'Dans cet aperçu local, ce choix prépare le salon ; aucune invitation Matrix n’est envoyée.',
     confidential: 'Salon confidentiel chiffré de bout en bout (🔒)',
     confidentialHint:
-      'Optionnel : désactive l’IA serveur, les messages programmés et l’indexation serveur au profit du chiffrement zéro-connaissance.',
+      'Optionnel : désactive les messages programmés et l’indexation serveur au profit du chiffrement zéro-connaissance.',
     create: 'Créer le salon',
     cancel: 'Annuler',
     invalid: 'Choisissez un nom unique de 1 à 80 caractères visibles.',
+    error: 'Impossible de créer le salon. Veuillez réessayer.',
     local: 'Ce salon reste dans cet espace de démonstration.',
   },
   en: {
@@ -33,10 +34,11 @@ export const channelCreationMessages = {
       'In this local preview, this choice prepares the channel; no Matrix invitation is sent.',
     confidential: 'End-to-end encrypted confidential channel (🔒)',
     confidentialHint:
-      'Opt-in: disables server AI, scheduled messages, and server indexing in favor of zero-knowledge encryption.',
+      'Opt-in: disables scheduled messages and server indexing in favor of zero-knowledge encryption.',
     create: 'Create channel',
     cancel: 'Cancel',
     invalid: 'Choose a unique name with 1 to 80 visible characters.',
+    error: 'Could not create the channel. Please try again.',
     local: 'This channel stays in this demo workspace.',
   },
 } as const
