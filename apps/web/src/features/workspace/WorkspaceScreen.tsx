@@ -397,7 +397,13 @@ function LiveWorkspace({
   const [workspaceRoles, setWorkspaceRoles] = useState<WorkspaceRoleProjection>()
   const queryClient = useQueryClient()
   const administrator = membershipRole === 'org_owner' || membershipRole === 'org_admin'
-  const creation = useRef<{ signature: string; key: string; channelId?: string } | null>(null)
+  const creation = useRef<{
+    signature: string
+    key: string
+    channelId?: string
+    createdDraft?: { category_id: string | null; name: string; topic: string }
+    needsRestriction?: boolean
+  } | null>(null)
   const [docsWorkspace, setDocsWorkspace] = useState(() =>
     store
       ? (demoWorkspaceViews.get(store)?.docs ??
@@ -761,9 +767,25 @@ function LiveWorkspace({
               .filter((item) => item.id !== createdChannelId)
               .map((item) => item.name)}
             onClose={() => {
+              const abandoned =
+                creation.current?.needsRestriction && creation.current.channelId
+                  ? creation.current.channelId
+                  : undefined
               setCreateCategory(undefined)
               creation.current = null
               setCreatedChannelId(undefined)
+              if (abandoned && !store) {
+                void import('./structureApi')
+                  .then((api) => api.archiveWorkspaceChannel(organisationId, abandoned))
+                  .finally(() =>
+                    Promise.all([
+                      queryClient.invalidateQueries({ queryKey: ['workspace', organisationId] }),
+                      queryClient.invalidateQueries({
+                        queryKey: ['workspace-iam', organisationId],
+                      }),
+                    ])
+                  )
+              }
             }}
             onCreate={async (name, kind, options) => {
               if (!store) {
@@ -776,9 +798,9 @@ function LiveWorkspace({
                   confidential: administrator && options.confidential === true,
                 }
                 const signature = JSON.stringify({ ...draft, access: options.access })
-                if (creation.current?.signature !== signature)
+                if (!creation.current?.channelId && creation.current?.signature !== signature)
                   creation.current = { signature, key: crypto.randomUUID() }
-                const intention = creation.current
+                const intention = creation.current!
                 if (!intention.channelId) {
                   try {
                     const created = await api.createWorkspaceChannel(
@@ -787,12 +809,47 @@ function LiveWorkspace({
                       intention.key
                     )
                     intention.channelId = created.id
+                    intention.createdDraft = {
+                      category_id: draft.category_id,
+                      name: draft.name,
+                      topic: draft.topic,
+                    }
+                    intention.needsRestriction = administrator && options.access === 'invite'
                     setCreatedChannelId(created.id)
                   } catch (error) {
                     if (api.isFinalStructureFailure(error)) creation.current = null
                     throw error
                   }
+                } else if (
+                  intention.createdDraft &&
+                  (intention.createdDraft.name !== draft.name ||
+                    intention.createdDraft.topic !== draft.topic ||
+                    intention.createdDraft.category_id !== draft.category_id)
+                ) {
+                  const admin = await api.getWorkspaceAdministration(organisationId)
+                  const current = [
+                    ...admin.categories.flatMap((category) => category.channels),
+                    ...admin.uncategorised_channels,
+                  ].find((entry) => entry.id === intention.channelId)
+                  if (current) {
+                    await api.patchWorkspaceChannel(
+                      organisationId,
+                      intention.channelId,
+                      {
+                        name: draft.name,
+                        topic: draft.topic,
+                        category_id: draft.category_id,
+                      },
+                      current.etag
+                    )
+                    intention.createdDraft = {
+                      category_id: draft.category_id,
+                      name: draft.name,
+                      topic: draft.topic,
+                    }
+                  }
                 }
+                intention.needsRestriction = administrator && options.access === 'invite'
                 if (administrator && options.access === 'invite') {
                   const access = await api.getChannelAccess(organisationId, intention.channelId)
                   await api.patchChannelAccess(
@@ -810,6 +867,7 @@ function LiveWorkspace({
                     },
                     access.etag
                   )
+                  intention.needsRestriction = false
                 }
                 await Promise.all([
                   queryClient.invalidateQueries({ queryKey: ['workspace', organisationId] }),

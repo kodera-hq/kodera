@@ -8,6 +8,7 @@ import type { profileMessages } from '../profile/profileMessages'
 import { UserProfilePopover, type MemberProfile } from '../profile/UserProfilePopover'
 import type { MemberView } from './matrix/store'
 import { MemberAvatar } from './MemberAvatar'
+import { isOpaqueLocalpart } from './memberName'
 
 export interface EspaceSidebarResizerProps {
   testId: string
@@ -107,8 +108,22 @@ export function EspaceMembersPanel({
   onClose,
 }: EspaceMembersPanelProps) {
   const { t } = useTranslation()
-  const assignedRoles = (member: MemberProfile) =>
-    workspaceRoles?.rolesByDisplayName?.get(member.name) ?? []
+  const viewerColon = viewerId.indexOf(':')
+  const viewerServer = viewerColon === -1 ? '' : viewerId.slice(viewerColon + 1).toLowerCase()
+  const assignedRoles = (member: MemberProfile) => {
+    if (member.role === 'partner') return []
+    const colon = member.userId.indexOf(':')
+    const memberServer = colon === -1 ? '' : member.userId.slice(colon + 1).toLowerCase()
+    if (!simulation && viewerServer !== '' && memberServer !== '' && memberServer !== viewerServer)
+      return []
+    const localpart = member.userId.startsWith('@')
+      ? (member.userId.slice(1).split(':')[0]?.toLowerCase() ?? '')
+      : ''
+    const byPerson = localpart ? workspaceRoles?.rolesByPersonId?.get(localpart) : undefined
+    if (byPerson !== undefined) return byPerson
+    if (isOpaqueLocalpart(localpart)) return []
+    return workspaceRoles?.rolesByDisplayName?.get(member.name) ?? []
+  }
   const rankedRoles = (workspaceRoles?.roles ?? [])
     .filter((role) => role.is_hoisted && !role.is_default)
     .slice()

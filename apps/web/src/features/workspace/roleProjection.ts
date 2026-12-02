@@ -3,6 +3,7 @@ import type { MentionCandidate } from '../espace/mentions'
 
 export interface WorkspaceRoleProjection {
   roles: readonly WorkspaceRole[]
+  rolesByPersonId?: ReadonlyMap<string, readonly WorkspaceRole[]> | undefined
   rolesByDisplayName?: ReadonlyMap<string, readonly WorkspaceRole[]> | undefined
 }
 export function roleMentionCandidates(projection?: WorkspaceRoleProjection): MentionCandidate[] {

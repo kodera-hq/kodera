@@ -98,6 +98,7 @@ describe('live channel management', () => {
         '"a1"'
       )
     )
+    expect(await screen.findByRole('status')).toHaveTextContent('Enregistré.')
     expect(screen.queryByRole('checkbox', { name: 'Écoute seule' })).not.toBeInTheDocument()
   })
   it('blocks stale metadata until the user reloads the current settings', async () => {

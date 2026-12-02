@@ -50,6 +50,7 @@ export function ChannelBaseAccess({
   kind: 'text' | 'audio'
 }) {
   const copy = useStructureCopy()
+  const [saved, setSaved] = useState(false)
   const access = useQuery({
     queryKey: accessKey(organisationId, channelId),
     queryFn: () => getChannelAccess(organisationId, channelId),
@@ -61,6 +62,9 @@ export function ChannelBaseAccess({
       organisationId={organisationId}
       access={access.data}
       kind={kind}
+      saved={saved}
+      onSaved={() => setSaved(true)}
+      onDirty={() => setSaved(false)}
     />
   ) : (
     <p role={access.isError ? 'alert' : 'status'}>
@@ -76,10 +80,16 @@ function AccessEditor({
   organisationId,
   access,
   kind,
+  saved,
+  onSaved,
+  onDirty,
 }: {
   organisationId: string
   access: ChannelAccess
   kind: 'text' | 'audio'
+  saved: boolean
+  onSaved: () => void
+  onDirty: () => void
 }) {
   const copy = useStructureCopy()
   const client = useQueryClient()
@@ -90,7 +100,6 @@ function AccessEditor({
   const [listenOnly, setListenOnly] = useState(access.listen_only)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>(null)
-  const [saved, setSaved] = useState(false)
   return (
     <form
       className="flex flex-col gap-3"
@@ -99,6 +108,7 @@ function AccessEditor({
         if (busy) return
         setBusy(true)
         setError(null)
+        onDirty()
         void patchChannelAccess(
           organisationId,
           access.channel_id,
@@ -115,8 +125,8 @@ function AccessEditor({
           access.etag
         )
           .then(async (value) => {
+            onSaved()
             client.setQueryData(accessKey(organisationId, access.channel_id), value)
-            setSaved(true)
             await invalidate()
           })
           .catch((failure: unknown) => setError(failure))
@@ -132,6 +142,7 @@ function AccessEditor({
           value={visibility}
           disabled={busy}
           onChange={(event) => {
+            onDirty()
             setMode('explicit')
             setVisibility(event.target.value === 'restricted' ? 'restricted' : 'organisation')
           }}
@@ -146,6 +157,7 @@ function AccessEditor({
           checked={readOnly}
           disabled={busy}
           onChange={(event) => {
+            onDirty()
             setMode('explicit')
             setReadOnly(event.target.checked)
           }}
@@ -159,6 +171,7 @@ function AccessEditor({
             checked={listenOnly}
             disabled={busy}
             onChange={(event) => {
+              onDirty()
               setMode('explicit')
               setListenOnly(event.target.checked)
             }}

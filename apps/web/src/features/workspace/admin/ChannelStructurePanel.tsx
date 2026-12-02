@@ -8,13 +8,16 @@ import {
 } from '../ChannelManageDialog'
 import { isStale } from '../iamApi'
 import {
+  archiveWorkspaceChannel,
   isFinalStructureFailure,
   createWorkspaceCategory,
   createWorkspaceChannel,
   deleteWorkspaceCategory,
   getChannelAccess,
+  getWorkspaceAdministration,
   patchChannelAccess,
   patchWorkspaceCategory,
+  patchWorkspaceChannel,
   unarchiveWorkspaceChannel,
   type AdminCategory,
   type Administration,
@@ -37,7 +40,13 @@ export function ChannelStructurePanel({
   const [createdChannelId, setCreatedChannelId] = useState<string>()
   const [categoryId, setCategoryId] = useState('')
   const [create, setCreate] = useState(false)
-  const creation = useRef<{ signature: string; key: string; channelId?: string } | null>(null)
+  const creation = useRef<{
+    signature: string
+    key: string
+    channelId?: string
+    createdDraft?: { category_id: string | null; name: string; topic: string }
+    needsRestriction?: boolean
+  } | null>(null)
   const [editId, setEditId] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>(null)
@@ -198,9 +207,16 @@ export function ChannelStructurePanel({
             .filter((channel) => channel.id !== createdChannelId)
             .map((channel) => channel.name)}
           onClose={() => {
+            const abandoned =
+              creation.current?.needsRestriction && creation.current.channelId
+                ? creation.current.channelId
+                : undefined
             creation.current = null
             setCreatedChannelId(undefined)
             setCreate(false)
+            if (abandoned) {
+              void archiveWorkspaceChannel(organisationId, abandoned).finally(() => invalidate())
+            }
           }}
           onCreate={async (channelName, kind, options) => {
             const draft = {
@@ -211,20 +227,55 @@ export function ChannelStructurePanel({
               confidential: options.confidential === true,
             }
             const signature = JSON.stringify({ ...draft, access: options.access })
-            if (creation.current?.signature !== signature)
+            if (!creation.current?.channelId && creation.current?.signature !== signature)
               creation.current = { signature, key: crypto.randomUUID() }
-            const intention = creation.current
+            const intention = creation.current!
             if (!intention.channelId) {
               try {
                 intention.channelId = (
                   await createWorkspaceChannel(organisationId, draft, intention.key)
                 ).id
+                intention.createdDraft = {
+                  category_id: draft.category_id,
+                  name: draft.name,
+                  topic: draft.topic,
+                }
+                intention.needsRestriction = options.access === 'invite'
                 setCreatedChannelId(intention.channelId)
               } catch (error) {
                 if (isFinalStructureFailure(error)) creation.current = null
                 throw error
               }
+            } else if (
+              intention.createdDraft &&
+              (intention.createdDraft.name !== draft.name ||
+                intention.createdDraft.topic !== draft.topic ||
+                intention.createdDraft.category_id !== draft.category_id)
+            ) {
+              const admin = await getWorkspaceAdministration(organisationId)
+              const current = [
+                ...admin.categories.flatMap((category) => category.channels),
+                ...admin.uncategorised_channels,
+              ].find((entry) => entry.id === intention.channelId)
+              if (current) {
+                await patchWorkspaceChannel(
+                  organisationId,
+                  intention.channelId,
+                  {
+                    name: draft.name,
+                    topic: draft.topic,
+                    category_id: draft.category_id,
+                  },
+                  current.etag
+                )
+                intention.createdDraft = {
+                  category_id: draft.category_id,
+                  name: draft.name,
+                  topic: draft.topic,
+                }
+              }
             }
+            intention.needsRestriction = options.access === 'invite'
             try {
               if (options.access === 'invite') {
                 const access = await getChannelAccess(organisationId, intention.channelId)
@@ -234,6 +285,7 @@ export function ChannelStructurePanel({
                   { mode: 'explicit', policy: { ...access, visibility: 'restricted' } },
                   access.etag
                 )
+                intention.needsRestriction = false
               }
               creation.current = null
               setCreatedChannelId(undefined)

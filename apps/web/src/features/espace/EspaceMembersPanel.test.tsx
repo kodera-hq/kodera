@@ -77,4 +77,46 @@ describe('live workspace member ranks', () => {
     )
     expect(screen.queryByRole('region', { name: 'Everyone' })).not.toBeInTheDocument()
   })
+
+  it('prevents federated guests and renamed Synapse UUID accounts from borrowing display-name role badges', () => {
+    const aliceUuid = 'ce239589-a4bd-41db-9cfb-d06e66a77ff3'
+    const spooferUuid = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'
+    const securityRole = role({ id: 'sec', name: 'Security', position: 30, is_hoisted: true })
+    const tag = role({ id: 'tag-ops', name: 'Ops', kind: 'tag' })
+    const spoofRoster: MemberProfile[] = [
+      {
+        userId: `@${aliceUuid}:example.test`,
+        name: 'Alice Martin',
+        role: 'member',
+        presence: 'online',
+      },
+      {
+        userId: `@${spooferUuid}:example.test`,
+        name: 'Alice Martin',
+        role: 'member',
+        presence: 'online',
+      },
+      {
+        userId: '@alice:federated.other',
+        name: 'Alice Martin',
+        role: 'partner',
+        presence: 'online',
+      },
+    ]
+    render(
+      <EspaceMembersPanel
+        {...props}
+        roster={spoofRoster.map(({ userId, name }) => ({ userId, name }))}
+        memberProfile={(member) => spoofRoster.find((entry) => entry.userId === member.userId)!}
+        workspaceRoles={{
+          roles: [securityRole, tag],
+          rolesByPersonId: new Map([[aliceUuid, [securityRole, tag]]]),
+          rolesByDisplayName: new Map([['Alice Martin', [securityRole, tag]]]),
+        }}
+      />
+    )
+    const hoistedRegion = screen.getByRole('region', { name: 'Security' })
+    expect(within(hoistedRegion).getAllByRole('button', { name: /Alice Martin/ })).toHaveLength(1)
+    expect(screen.getAllByText('Ops')).toHaveLength(1)
+  })
 })
