@@ -34,7 +34,12 @@ def _parse_uuid(raw: str) -> UUID:
     return parsed
 
 
-def _parse_bindings(bindings_file: str | None, channel_specs: list[str]) -> dict[UUID, str]:
+def _parse_bindings(
+    bindings_file: str | None,
+    channel_specs: list[str],
+    *,
+    scope_keys: tuple[str, ...] = (),
+) -> dict[UUID, str]:
     merged: dict[UUID, str] = {}
 
     def record(raw_cid: Any, raw_room: Any) -> None:
@@ -57,7 +62,17 @@ def _parse_bindings(bindings_file: str | None, channel_specs: list[str]) -> dict
             loaded = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise ValueError(f"unreadable bindings JSON: {exc}") from None
-        if isinstance(loaded, dict) and isinstance(loaded.get("bindings"), (dict, list)):
+        if isinstance(loaded, dict) and isinstance(loaded.get("scopes"), dict):
+            scopes_map = loaded["scopes"]
+            selected = None
+            for key in scope_keys:
+                if key and key in scopes_map:
+                    selected = scopes_map[key]
+                    break
+            if selected is None:
+                raise ValueError("bindings file scopes map does not contain target organisation")
+            loaded = selected
+        elif isinstance(loaded, dict) and isinstance(loaded.get("bindings"), (dict, list)):
             loaded = loaded["bindings"]
         if isinstance(loaded, dict):
             for raw_cid, raw_room in loaded.items():
@@ -127,6 +142,8 @@ def _verify_or_discover_synapse_bindings(
     synapse: Any,
     expected_creator: str = "",
 ) -> dict[UUID, str]:
+    """Preflight Synapse alias, creator, and v1 room policy outside the DB lock transaction;
+    runtime tenant_agent re-verifies creator and policy under per-room lock before mutation."""
     from tenant_agent.engines import EngineError
     from tenant_agent.synapse import POLICY
 
@@ -137,6 +154,11 @@ def _verify_or_discover_synapse_bindings(
     if workspace is None:
         raise ValueError(f"organisation {organisation.slug!r} has no workspace")
 
+    channel_kinds: dict[UUID, str] = dict(
+        Channel.objects.filter(workspace_id=workspace.id)
+        .exclude(lifecycle=Channel.Lifecycle.DELETED)
+        .values_list("id", "kind")
+    )
     expected_org = (
         str(organisation.id)
         if (organisation.shared_realm and not organisation.is_default_community)
@@ -195,6 +217,12 @@ def _verify_or_discover_synapse_bindings(
                 or policy.get("kind") not in ("text", "audio")
             ):
                 raise ValueError(f"room {room_id} lacks a valid v1 io.kodera.room.policy state")
+            expected_kind = channel_kinds.get(cid)
+            if expected_kind is not None and policy.get("kind") != expected_kind:
+                raise ValueError(
+                    f"room {room_id} policy kind {policy.get('kind')!r} does not match "
+                    f"channel {cid} kind {expected_kind!r}"
+                )
             policy_cid = policy.get("channel_id")
             if policy_cid not in (None, "", str(cid)):
                 raise ValueError(f"room {room_id} policy belongs to another channel ({policy_cid})")
@@ -448,7 +476,22 @@ class Command(BaseCommand):
 
     def handle(self, *args: Any, **options: Any) -> None:
         try:
-            bindings = _parse_bindings(options.get("bindings_file"), list(options["channels"]))
+            org_slug = str(options["organisation"]).strip()
+            org_row = Organisation.objects.filter(
+                slug=org_slug, deleted_at__isnull=True, state="active"
+            ).first()
+            if org_row is not None:
+                uses_default_scope = org_row.is_default_community or not org_row.shared_realm
+                scope_keys: tuple[str, ...] = (
+                    (str(org_row.id), "default") if uses_default_scope else (str(org_row.id),)
+                )
+            else:
+                scope_keys = ()
+            bindings = _parse_bindings(
+                options.get("bindings_file"),
+                list(options["channels"]),
+                scope_keys=scope_keys,
+            )
             verify_synapse = bool(options["verify_synapse"])
             discover = bool(options["discover_from_synapse"])
             if discover and bindings:

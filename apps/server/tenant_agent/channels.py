@@ -1753,16 +1753,6 @@ class Channels:
             )
         )
 
-    @staticmethod
-    def _is_legacy_v1_policy_without_channel_id(current_policy: dict[str, Any] | None) -> bool:
-        return bool(
-            current_policy
-            and type(current_policy.get("version")) is int
-            and current_policy.get("version") == 1
-            and current_policy.get("kind") in ("text", "audio")
-            and current_policy.get("channel_id") in (None, "")
-        )
-
     def _verify_room_ownership(
         self,
         room_id: str,
@@ -1782,19 +1772,11 @@ class Channels:
             raise RoomOwnershipError("room creator mismatch before mutation")
         check()
         current_policy = synapse.state(room_id, POLICY) or {}
-        policy_cid = current_policy.get("channel_id")
         policy_org = current_policy.get("organisation_id")
-        legacy_channel_owned = (
+        legacy_owned = (
             channel.get("matrix_room_id") == room_id or wanted.dedicated_agent
-        ) and (
-            policy_cid == channel["channel_id"]
-            or (
-                self._is_legacy_v1_policy_without_channel_id(current_policy)
-                and synapse.resolve(channel["channel_id"]) == room_id
-            )
-        )
-        legacy_owned = legacy_channel_owned and policy_org in (None, "")
-        if (policy_cid != channel["channel_id"] and not legacy_channel_owned) or (
+        ) and policy_org in (None, "")
+        if current_policy.get("channel_id") != channel["channel_id"] or (
             (scope_id and policy_org != scope_id and not legacy_owned)
             or (not scope_id and policy_org not in (None, ""))
         ):
@@ -2032,29 +2014,19 @@ class Channels:
                 expected_policy = dict(wanted.state)[POLICY]
                 # A missing local binding requires positive policy ownership,
                 # including the Community host's own unscoped rooms.
-                # room_id was resolved from channel_id's canonical alias above; require
-                # exact alias match alongside Core binding or dedicated agent ownership.
-                policy_cid = current_policy.get("channel_id")
                 policy_org = current_policy.get("organisation_id")
-                legacy_channel_owned = (
+                legacy_owned = (
                     (channel.get("matrix_room_id") == room_id or wanted.dedicated_agent)
-                    and (
-                        policy_cid == channel_id
-                        or self._is_legacy_v1_policy_without_channel_id(current_policy)
-                    )
+                    and current_policy.get("channel_id") == channel_id
+                    and policy_org in (None, "")
                     and synapse.creator(room_id) == synapse.me()
                 )
-                legacy_owned = legacy_channel_owned and policy_org in (None, "")
-                if (
-                    (policy_cid in (None, "") and not legacy_channel_owned)
-                    or (scope_id and not policy_org and not legacy_owned)
-                    or (
-                        not recorded
-                        and (
-                            (policy_cid != channel_id and not legacy_channel_owned)
-                            or (scope_id and policy_org != scope_id and not legacy_owned)
-                            or (not scope_id and policy_org)
-                        )
+                if (scope_id and not policy_org and not legacy_owned) or (
+                    not recorded
+                    and (
+                        current_policy.get("channel_id") != channel_id
+                        or (scope_id and policy_org != scope_id and not legacy_owned)
+                        or (not scope_id and policy_org)
                     )
                 ):
                     if rooms.get(channel_id) == room_id:
@@ -2062,7 +2034,7 @@ class Channels:
                             "room lacks positive channel and organisation ownership"
                         )
                     raise EngineError("room lacks positive channel and organisation ownership")
-                if (policy_cid != channel_id and not legacy_channel_owned) or policy_org not in (
+                if current_policy.get("channel_id") != channel_id or policy_org not in (
                     None,
                     "",
                     expected_policy.get("organisation_id"),
@@ -2298,35 +2270,26 @@ class Channels:
         for event_type, desired in state:
             check()
             current = synapse.state(room_id, event_type)
-            if event_type == POLICY:
-                desired_cid = desired.get("channel_id")
-                current_cid = current.get("channel_id") if current else None
-                legacy_cid_repair = (
-                    self._is_legacy_v1_policy_without_channel_id(current)
-                    and (mapped_room == room_id or dedicated_agent)
-                    and isinstance(desired_cid, str)
-                    and synapse.creator(room_id) == synapse.me()
-                    and synapse.resolve(desired_cid) == room_id
-                )
-                if desired.get("organisation_id") and not (
-                    current and current.get("organisation_id")
-                ):
-                    if (
-                        (mapped_room != room_id and not dedicated_agent)
-                        or not current
-                        or (current_cid != desired_cid and not legacy_cid_repair)
-                        or synapse.creator(room_id) != synapse.me()
-                    ):
-                        raise EngineError(
-                            "legacy policy repair requires Core binding or dedicated agent ownership"
-                        )
+            if (
+                event_type == POLICY
+                and desired.get("organisation_id")
+                and not (current and current.get("organisation_id"))
+            ):
                 if (
-                    not current
-                    or (current_cid != desired_cid and not legacy_cid_repair)
-                    or current.get("organisation_id")
-                    not in (None, "", desired.get("organisation_id"))
+                    (mapped_room != room_id and not dedicated_agent)
+                    or not current
+                    or current.get("channel_id") != desired.get("channel_id")
+                    or synapse.creator(room_id) != synapse.me()
                 ):
-                    raise EngineError("room policy belongs to another channel or organisation")
+                    raise EngineError(
+                        "legacy policy repair requires Core binding or dedicated agent ownership"
+                    )
+            if event_type == POLICY and (
+                not current
+                or current.get("channel_id") != desired.get("channel_id")
+                or current.get("organisation_id") not in (None, "", desired.get("organisation_id"))
+            ):
+                raise EngineError("room policy belongs to another channel or organisation")
             if current is None or (
                 current != desired
                 if event_type == "m.room.server_acl"

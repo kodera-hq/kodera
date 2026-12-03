@@ -1,13 +1,19 @@
 """`python -m tenant_agent run` (the loop, the LiveKit webhook, the 15-minute re-application, the
-5-minute guard sweep and the 30-second join of members who signed in), `once` (one poll, for cron)
-or `reapply` (after a restore)."""
+5-minute guard sweep and the 30-second join of members who signed in), `once` (one poll, for cron),
+`reapply` (after a restore), or `repair-legacy-rooms` (operator-only pre-v12 room repair)."""
 
+import contextlib
+import fcntl
+import json
 import logging
 import os
 import secrets
 import sys
+import tempfile
 import threading
 import time
+from collections.abc import Iterator
+from pathlib import Path
 
 from .agent import Agent
 from .channels import Channels
@@ -44,7 +50,7 @@ def refuse_unlisted_apps(runner: DockerExec, config: Config) -> None:
         raise ConfigError(f"the tenant runs {unlisted}, which KODERA_APPS does not list")
 
 
-def build(config: Config) -> tuple[Agent, RosterGuard, CoreApi]:
+def build(config: Config, *, reconcile: bool = True) -> tuple[Agent, RosterGuard, CoreApi]:
     runner = DockerExec(config.docker_socket, config.compose_project)
     if config.apps != frozenset({"matrix"}):
         refuse_unlisted_apps(runner, config)
@@ -68,9 +74,10 @@ def build(config: Config) -> tuple[Agent, RosterGuard, CoreApi]:
         if synapse is not None
         else None
     )
-    handlers = Handlers(docs, meet, guard, state, synapse, channels)
+    handlers = Handlers(docs, meet, guard, state, synapse, channels, reconcile_on_init=reconcile)
     api = CoreApi(config.core_url, config.token, boot_id=secrets.token_hex(8))
-    state.prune()
+    if reconcile:
+        state.prune()
     return Agent(api, handlers, state), guard, api
 
 
@@ -106,60 +113,175 @@ class Periodic:
         return min(poll_after_s, JOIN_RETRY_S) if self._agent.waiting else poll_after_s
 
 
+USAGE = (
+    "usage: python -m tenant_agent "
+    "[run|once|reapply [--strict]|repair-legacy-rooms [--dry-run] [--export-bindings <path>]]"
+)
+
+
+def _write_export_bindings(path: Path, payload: dict[str, object]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    encoded = (json.dumps(payload, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(encoded)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+@contextlib.contextmanager
+def _exclusive_state_dir(state_dir: Path) -> Iterator[None]:
+    state_dir.mkdir(parents=True, exist_ok=True)
+    fd = os.open(state_dir, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise ConfigError(
+                f"state directory {state_dir} is locked by another tenant_agent process; "
+                "stop the running daemon first"
+            ) from None
+        yield
+    finally:
+        os.close(fd)
+
+
 def main(argv: list[str]) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
-    args = argv[1:]
-    strict = False
-    if "--strict" in args:
-        strict = True
-        args = [arg for arg in args if arg != "--strict"]
-    mode = args[0] if args else "run"
-    if len(args) > 1 or mode not in ("run", "once", "reapply") or (strict and mode != "reapply"):
-        print("usage: python -m tenant_agent [run|once|reapply [--strict]]", file=sys.stderr)
+    args = list(argv[1:])
+    mode = args.pop(0) if args else "run"
+    dry_run = False
+    export_bindings: Path | None = None
+    if mode == "reapply":
+        # `--strict` is accepted for operator runbook compatibility; `reapply` always exits 1
+        # whenever member or channel convergence fails.
+        while args:
+            flag = args.pop(0)
+            if flag != "--strict":
+                print(USAGE, file=sys.stderr)
+                return 2
+    elif mode == "repair-legacy-rooms":
+        while args:
+            flag = args.pop(0)
+            if flag == "--dry-run":
+                dry_run = True
+            elif flag == "--export-bindings":
+                if not args or args[0].startswith("-"):
+                    print(USAGE, file=sys.stderr)
+                    return 2
+                export_bindings = Path(args.pop(0))
+            elif flag.startswith("--export-bindings="):
+                raw_export = flag.partition("=")[2].strip()
+                if not raw_export or raw_export.startswith("-"):
+                    print(USAGE, file=sys.stderr)
+                    return 2
+                export_bindings = Path(raw_export)
+            else:
+                print(USAGE, file=sys.stderr)
+                return 2
+        if dry_run and export_bindings is not None:
+            print(
+                "tenant_agent: --export-bindings cannot be combined with --dry-run",
+                file=sys.stderr,
+            )
+            return 2
+    elif mode not in ("run", "once") or args:
+        print(USAGE, file=sys.stderr)
         return 2
     try:
         config = Config.from_env(os.environ)
     except ConfigError as exc:
         print(f"tenant_agent: {exc}", file=sys.stderr)
         return 2
+    lock_ctx = (
+        contextlib.nullcontext()
+        if mode == "repair-legacy-rooms" and dry_run
+        else _exclusive_state_dir(config.state_dir)
+    )
     try:
-        agent, guard, api = build(config)
+        with lock_ctx:
+            if mode == "repair-legacy-rooms":
+                agent, guard, api = build(config, reconcile=False)
+            else:
+                agent, guard, api = build(config)
+            if mode == "once":
+                agent.poll_once()
+                return 0
+            if mode == "reapply":
+                outcome = agent.reapply()
+                if outcome is not None and outcome.status != "succeeded":
+                    failed_channels = (outcome.artefacts or {}).get("failed_channels", 0)
+                    failed_scopes = (outcome.artefacts or {}).get("failed_scopes", 0)
+                    print(
+                        f"tenant_agent: reapply failed (failed_channels={failed_channels}, "
+                        f"failed_scopes={failed_scopes}): {outcome.detail or outcome.error_code}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                return 0
+            if mode == "repair-legacy-rooms":
+                outcome = agent.repair_legacy_rooms(dry_run=dry_run)
+                if outcome.status != "succeeded":
+                    print(
+                        "tenant_agent: repair-legacy-rooms failed: "
+                        f"{outcome.detail or outcome.error_code}",
+                        file=sys.stderr,
+                    )
+                    return 1
+                artefacts = dict(outcome.artefacts or {})
+                if export_bindings is not None:
+                    try:
+                        _write_export_bindings(
+                            export_bindings,
+                            {"scopes": artefacts.get("scopes", {})},
+                        )
+                    except OSError as exc:
+                        print(
+                            f"tenant_agent: failed to write exported bindings {export_bindings}: {exc}",
+                            file=sys.stderr,
+                        )
+                        return 1
+                print(json.dumps(artefacts, sort_keys=True))
+                return 0
+            server = make_server(
+                config.webhook_bind,
+                config.webhook_port,
+                guard,
+                config.livekit_key,
+                config.livekit_secret,
+            )
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            log = logging.getLogger("tenant_agent")
+            periodic = Periodic(agent, guard, time.monotonic())
+            while True:
+                reported = 0
+                try:
+                    reported = agent.poll_once(wait_s=0)
+                except CoreUnavailableError:
+                    log.warning("core unavailable, retrying", exc_info=True)
+                except Exception:  # noqa: BLE001 - the loop must outlive any one bad command
+                    log.exception("the command loop failed; it continues at the next tick")
+                periodic.run(time.monotonic())
+                if not reported:
+                    # Core answers at once (no long poll): wait for its hint before asking again.
+                    time.sleep(periodic.sleep_s(api.poll_after_s))
     except ConfigError as exc:
         print(f"tenant_agent: {exc}", file=sys.stderr)
         return 2
-    if mode == "once":
-        agent.poll_once()
-        return 0
-    if mode == "reapply":
-        outcome = agent.reapply()
-        if outcome is not None and outcome.status != "succeeded":
-            failed_channels = (outcome.artefacts or {}).get("failed_channels", 0)
-            failed_scopes = (outcome.artefacts or {}).get("failed_scopes", 0)
-            print(
-                f"tenant_agent: reapply failed (failed_channels={failed_channels}, "
-                f"failed_scopes={failed_scopes}): {outcome.detail or outcome.error_code}",
-                file=sys.stderr,
-            )
-            return 1
-        return 0
-    server = make_server(
-        config.webhook_bind, config.webhook_port, guard, config.livekit_key, config.livekit_secret
-    )
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    log = logging.getLogger("tenant_agent")
-    periodic = Periodic(agent, guard, time.monotonic())
-    while True:
-        reported = 0
-        try:
-            reported = agent.poll_once(wait_s=0)
-        except CoreUnavailableError:
-            log.warning("core unavailable, retrying", exc_info=True)
-        except Exception:  # noqa: BLE001 - the loop must outlive any one bad command
-            log.exception("the command loop failed; it continues at the next tick")
-        periodic.run(time.monotonic())
-        if not reported:
-            # Core answers at once (no long poll): wait for its hint before asking again.
-            time.sleep(periodic.sleep_s(api.poll_after_s))
 
 
 if __name__ == "__main__":

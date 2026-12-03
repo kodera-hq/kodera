@@ -1,7 +1,9 @@
 """Regression and security tests for pre-v12 Matrix room bindings and dispute recovery."""
 
+import fcntl
 import io
 import json
+import os
 from pathlib import Path
 from typing import Any, cast
 from uuid import uuid4
@@ -77,7 +79,6 @@ def _create_community_and_shared_pme(
             lifecycle=Channel.Lifecycle.ACTIVE,
         )
 
-    # Create a shared-realm PME organisation served by the same Community agent credential.
     pme_slug = f"pme-{uuid4().hex[:8]}"
     with transaction.atomic():
         pme_owner = User.objects.create(email=f"owner@{pme_slug}.test", enabled=True)
@@ -155,7 +156,7 @@ def _pull_and_apply_all(
     return executed
 
 
-def test_pre_v12_18_community_and_pme_rooms_upgrade_dispute_and_recover_end_to_end(
+def test_pre_v12_18_community_and_pme_rooms_upgrade_dispute_and_operator_repair_end_to_end(
     tmp_path: Path,
     settings: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -181,8 +182,6 @@ def test_pre_v12_18_community_and_pme_rooms_upgrade_dispute_and_recover_end_to_e
     channels_engine = Channels(homeserver, cast(Any, livekit), state)
     handlers = Handlers(None, None, guard, state, homeserver, channels_engine)
 
-    # Emit initial member and channel sets and provision rooms, then strip durable room metadata
-    # to reproduce the exact pre-binding state before upgrade.
     with transaction.atomic():
         engine_services.emit_member_set(organisation_id=comm.id, reason="initial_seed")
         ws_channel_sets.emit_for(
@@ -201,17 +200,22 @@ def test_pre_v12_18_community_and_pme_rooms_upgrade_dispute_and_recover_end_to_e
     assert len(comm_room_map) == 18
     assert len(pme_room_map) == 2
 
-    # Downgrade PostgreSQL + Synapse + on-disk channel_set.json to exact pre-7241d8766 (204fb852) shape:
-    # 1) Core Channel.matrix_room_id == ""
+    # Downgrade to exact pre-v12 state:
+    # - Community rooms lacked both channel_id and organisation_id in io.kodera.room.policy
+    # - PME rooms test both variants: one lacking both channel_id & organisation_id, and one
+    #   already carrying channel_id while lacking organisation_id!
     Channel.objects.filter(workspace__in=[comm_ws, pme_ws]).update(
         matrix_room_id="", room_state=Channel.RoomState.READY
     )
-    # 2) Synapse io.kodera.room.policy has neither "channel_id" nor "organisation_id"
-    for rid in (*comm_room_map.values(), *pme_room_map.values()):
+    for rid in comm_room_map.values():
         room_policy = homeserver.rooms[rid]["state"][(POLICY, "")]
         room_policy.pop("channel_id", None)
         room_policy.pop("organisation_id", None)
-    # 3) Stored channel_set.json has no matrix_room_id entries
+    pme_items = sorted(pme_room_map.items())
+    homeserver.rooms[pme_items[0][1]]["state"][(POLICY, "")].pop("channel_id", None)
+    homeserver.rooms[pme_items[0][1]]["state"][(POLICY, "")].pop("organisation_id", None)
+    homeserver.rooms[pme_items[1][1]]["state"][(POLICY, "")].pop("organisation_id", None)
+
     for scope_key in (None, pme_scope):
         stored = state.channel_set(scope_id=scope_key)
         assert stored is not None
@@ -222,12 +226,10 @@ def test_pre_v12_18_community_and_pme_rooms_upgrade_dispute_and_recover_end_to_e
             json.dumps({**stored, "channels": stripped_channels})
         )
 
-    # Seed an active LiveKit participant on an audio room to prove dispute fencing preserves calls.
     pme_audio = next(ch for ch in pme_channels if ch.kind == "audio")
     pme_audio_room = pme_room_map[str(pme_audio.id)]
     livekit.rooms_[livekit_room(pme_audio_room)] = [f"@intruder:{COMMUNITY_SERVER}|D1"]
 
-    # Step 1: Run `python -m tenant_agent reapply --strict` right after upgrading to e91d484a9.
     cfg = Config(
         core_url="http://core.invalid",
         token="eac1_00000000-0000-4000-8000-000000000000_" + "a" * 43,
@@ -245,58 +247,98 @@ def test_pre_v12_18_community_and_pme_rooms_upgrade_dispute_and_recover_end_to_e
     monkeypatch.setattr(
         daemon,
         "build",
-        lambda _cfg: (Agent(cast(Any, None), handlers, state), guard, cast(Any, None)),
+        lambda _cfg, **_kw: (Agent(cast(Any, None), handlers, state), guard, cast(Any, None)),
     )
 
+    # Step 1: `reapply` (and `reapply --strict`) fails non-zero with failed_channels=20 and fences all 20 rooms!
     capsys.readouterr()
     assert daemon.main(["tenant_agent", "reapply"]) == 1
-    first_err = capsys.readouterr().err
-    assert "failed_channels=20" in first_err
+    assert "failed_channels=20" in capsys.readouterr().err
     assert daemon.main(["tenant_agent", "reapply", "--strict"]) == 1
-    captured = capsys.readouterr()
-    assert "failed_channels=20" in captured.err
+    assert "failed_channels=20" in capsys.readouterr().err
 
-    # All 18 Community rooms and 2 PME rooms are now fenced in disputed_rooms & channel_disputes!
     assert state.disputed_rooms(scope_id=None) == set(comm_room_map.values())
     assert set(state.channel_disputes(scope_id=None)) == set(comm_room_map)
     assert state.disputed_rooms(scope_id=pme_scope) == set(pme_room_map.values())
     assert set(state.channel_disputes(scope_id=pme_scope)) == set(pme_room_map)
-    # RosterGuard fences disputed audio rooms rather than evicting blindly during dispute hold.
     assert not guard.enforce().removed
 
-    # Step 2: Operator runs `bind_legacy_matrix_rooms` --dry-run first, then live!
-    bindings_file = tmp_path / "community_bindings.json"
-    bindings_file.write_text(json.dumps(comm_room_map), encoding="utf-8")
-
-    dry_out = io.StringIO()
-    call_command(
-        "bind_legacy_matrix_rooms",
-        "--organisation",
-        "community",
-        "--bindings-file",
-        str(bindings_file),
-        "--dry-run",
-        stdout=dry_out,
-    )
-    dry_summary = json.loads(dry_out.getvalue())
-    assert dry_summary["dry_run"] is True
-    assert dry_summary["bound_count"] == 18
-    assert dry_summary["reconcile_would_queue"] is True
-    assert Channel.objects.filter(workspace=comm_ws).exclude(matrix_room_id="").count() == 0
-
-    # Live run with Synapse ownership verification on Community (--bindings-file + --verify-synapse)
-    # and automatic alias discovery on the PME workspace (--discover-from-synapse).
+    # Verify runtime invariant: even if Core binds matrix_room_id BEFORE operator runs
+    # `repair-legacy-rooms`, rooms missing `channel_id` in Synapse remain strictly refused at runtime,
+    # whereas the PME room that ALREADY has `channel_id` recovers automatically from Core's binding!
     monkeypatch.setattr(
         "apps.workspaces.management.commands.bind_legacy_matrix_rooms._build_synapse_client",
         lambda **_kw: homeserver,
     )
+    pme_dry_out = io.StringIO()
+    call_command(
+        "bind_legacy_matrix_rooms",
+        "--organisation",
+        pme_org.slug,
+        "--discover-from-synapse",
+        "--dry-run",
+        stdout=pme_dry_out,
+    )
+    assert json.loads(pme_dry_out.getvalue())["bound_count"] == 2
+    assert Channel.objects.filter(workspace=pme_ws).exclude(matrix_room_id="").count() == 0
+
+    pme_live_out = io.StringIO()
+    call_command(
+        "bind_legacy_matrix_rooms",
+        "--organisation",
+        pme_org.slug,
+        "--discover-from-synapse",
+        stdout=pme_live_out,
+    )
+    assert json.loads(pme_live_out.getvalue())["bound_count"] == 2
+
+    partial_runs = _pull_and_apply_all(credential, handlers)
+    assert len(partial_runs) == 1
+    _, partial_outcome = partial_runs[0]
+    # pme_items[0] (missing channel_id) is STILL refused at runtime; pme_items[1] (had channel_id,
+    # missing organisation_id) automatically cleared its dispute and stamped organisation_id!
+    assert partial_outcome.status == "failed"
+    assert partial_outcome.artefacts["failed_channel_ids"] == [pme_items[0][0]]
+    assert state.disputed_rooms(scope_id=pme_scope) == {pme_items[0][1]}
+    assert homeserver.rooms[pme_items[1][1]]["state"][(POLICY, "")]["organisation_id"] == pme_scope
+
+    # Step 2: Operator runs explicit `python -m tenant_agent repair-legacy-rooms` (--dry-run then live
+    # with --export-bindings), stamping missing channel_id/organisation_id and clearing remaining disputes!
+    exported_path = tmp_path / "exported_bindings.json"
+    capsys.readouterr()
+    assert daemon.main(["tenant_agent", "repair-legacy-rooms", "--dry-run"]) == 0
+    dry_repair = json.loads(capsys.readouterr().out)
+    assert dry_repair["dry_run"] is True
+    assert dry_repair["verified_channels"] == 20
+    assert dry_repair["repaired_policies"] == 19
+    assert dry_repair["cleared_disputes"] == 19
+    assert state.disputed_rooms(scope_id=None) == set(comm_room_map.values())
+
+    assert (
+        daemon.main(
+            [
+                "tenant_agent",
+                "repair-legacy-rooms",
+                "--export-bindings",
+                str(exported_path),
+            ]
+        )
+        == 0
+    )
+    live_repair = json.loads(capsys.readouterr().out)
+    assert live_repair["dry_run"] is False
+    assert live_repair["repaired_policies"] == 19
+    assert live_repair["cleared_disputes"] == 19
+    assert exported_path.is_file()
+
+    # Step 3: Operator binds Community channels in Core directly from the exported file!
     comm_out = io.StringIO()
     call_command(
         "bind_legacy_matrix_rooms",
         "--organisation",
         "community",
         "--bindings-file",
-        str(bindings_file),
+        str(exported_path),
         "--verify-synapse",
         "--expected-creator",
         agent_mxid,
@@ -306,19 +348,7 @@ def test_pre_v12_18_community_and_pme_rooms_upgrade_dispute_and_recover_end_to_e
     assert comm_summary["bound_count"] == 18
     assert comm_summary["reconcile_queued"] is True
 
-    pme_out = io.StringIO()
-    call_command(
-        "bind_legacy_matrix_rooms",
-        "--organisation",
-        pme_org.slug,
-        "--discover-from-synapse",
-        stdout=pme_out,
-    )
-    pme_summary = json.loads(pme_out.getvalue())
-    assert pme_summary["bound_count"] == 2
-    assert pme_summary["reconcile_queued"] is True
-
-    # Add a brand-new active member to PME to verify member sync resumes right after dispute clears!
+    # Add a brand-new active member to PME and verify member sync + audio call enforcement resume!
     new_member_user = User.objects.create(email="newcomer@pme.test", enabled=True)
     Identity.objects.create(
         user=new_member_user,
@@ -348,8 +378,6 @@ def test_pre_v12_18_community_and_pme_rooms_upgrade_dispute_and_recover_end_to_e
             organisation_id=pme_org.id, workspace_id=pme_ws.id, reason="channel.member_added"
         )
 
-    # Step 3: Next tenant_agent command poll clears all disputes, stamps channel_id & organisation_id,
-    # and resumes member + call enforcement!
     recovery_runs = _pull_and_apply_all(credential, handlers)
     assert recovery_runs and all(out.status == "succeeded" for _, out in recovery_runs)
 
@@ -373,7 +401,8 @@ def test_pre_v12_18_community_and_pme_rooms_upgrade_dispute_and_recover_end_to_e
     assert (
         livekit_room(pme_audio_room),
         f"@intruder:{COMMUNITY_SERVER}|D1",
-    ) in guard.enforce().removed
+    ) in livekit.removed
+    assert livekit.rooms_[livekit_room(pme_audio_room)] == []
 
     assert (
         Channel.objects.filter(
@@ -382,8 +411,7 @@ def test_pre_v12_18_community_and_pme_rooms_upgrade_dispute_and_recover_end_to_e
         == 20
     )
 
-    # Step 4: Subsequent `reapply --strict` exits 0 with failed_channels=0, and re-running
-    # `bind_legacy_matrix_rooms` is a zero-write idempotent no-op!
+    # Subsequent `reapply` and `reapply --strict` exit 0, and re-running `bind_legacy_matrix_rooms` is idempotent!
     assert daemon.main(["tenant_agent", "reapply"]) == 0
     assert daemon.main(["tenant_agent", "reapply", "--strict"]) == 0
 
@@ -393,7 +421,7 @@ def test_pre_v12_18_community_and_pme_rooms_upgrade_dispute_and_recover_end_to_e
         "--organisation",
         "community",
         "--bindings-file",
-        str(bindings_file),
+        str(exported_path),
         stdout=idem_out,
     )
     idem_summary = json.loads(idem_out.getvalue())
@@ -402,7 +430,7 @@ def test_pre_v12_18_community_and_pme_rooms_upgrade_dispute_and_recover_end_to_e
     assert idem_summary["reconcile_queued"] is False
 
 
-def test_bind_legacy_matrix_rooms_refuses_conflicts_foreign_channels_and_bad_synapse_state(
+def test_bind_legacy_matrix_rooms_and_repair_cli_refuse_conflicts_and_bad_synapse_state(
     tmp_path: Path, settings: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     comm, comm_ws, pme_org, pme_ws, _ = _create_community_and_shared_pme(settings, monkeypatch)
@@ -411,7 +439,6 @@ def test_bind_legacy_matrix_rooms_refuses_conflicts_foreign_channels_and_bad_syn
     pme_ch, pme_second = pme_channels[0], pme_channels[1]
     assert comm_ch is not None
 
-    # 1) Refuses foreign workspace channel_id under --organisation community
     with pytest.raises(CommandError, match="do not belong to organisation"):
         call_command(
             "bind_legacy_matrix_rooms",
@@ -421,7 +448,20 @@ def test_bind_legacy_matrix_rooms_refuses_conflicts_foreign_channels_and_bad_syn
             f"{pme_ch.id}=!pmeRoomV12Id",
         )
 
-    # 2) Refuses malformed Matrix room ID and --discover-from-synapse + explicit --channel mix
+    default_only_scopes = tmp_path / "default_only_scopes.json"
+    default_only_scopes.write_text(
+        json.dumps({"scopes": {"default": {str(comm_ch.id): "!commRoomV12"}}}),
+        encoding="utf-8",
+    )
+    with pytest.raises(CommandError, match="scopes map does not contain target organisation"):
+        call_command(
+            "bind_legacy_matrix_rooms",
+            "--organisation",
+            pme_org.slug,
+            "--bindings-file",
+            str(default_only_scopes),
+        )
+
     with pytest.raises(CommandError, match="invalid Matrix room ID"):
         call_command(
             "bind_legacy_matrix_rooms",
@@ -440,7 +480,6 @@ def test_bind_legacy_matrix_rooms_refuses_conflicts_foreign_channels_and_bad_syn
             f"{comm_ch.id}=!validRoomId",
         )
 
-    # 3) Refuses deleted channels so engine deleted-room closure is never bypassed
     deleted_ch = Channel.objects.create(
         workspace=pme_ws,
         name="archived-deleted",
@@ -457,7 +496,6 @@ def test_bind_legacy_matrix_rooms_refuses_conflicts_foreign_channels_and_bad_syn
             f"{deleted_ch.id}=!deletedRoomId",
         )
 
-    # Bind comm_ch cleanly first
     call_command(
         "bind_legacy_matrix_rooms",
         "--organisation",
@@ -468,7 +506,6 @@ def test_bind_legacy_matrix_rooms_refuses_conflicts_foreign_channels_and_bad_syn
     comm_ch.refresh_from_db()
     assert comm_ch.matrix_room_id == "!commOwnedRoom1"
 
-    # 4) Refuses conflicting non-empty Channel.matrix_room_id on the same channel
     with pytest.raises(CommandError, match="conflicting matrix_room_id"):
         call_command(
             "bind_legacy_matrix_rooms",
@@ -478,7 +515,6 @@ def test_bind_legacy_matrix_rooms_refuses_conflicts_foreign_channels_and_bad_syn
             f"{comm_ch.id}=!differentRoom2",
         )
 
-    # 5) Refuses cross-workspace duplicate matrix_room_id
     with pytest.raises(CommandError, match="already bound to another channel"):
         call_command(
             "bind_legacy_matrix_rooms",
@@ -488,7 +524,6 @@ def test_bind_legacy_matrix_rooms_refuses_conflicts_foreign_channels_and_bad_syn
             f"{pme_ch.id}=!commOwnedRoom1",
         )
 
-    # 6) Refuses partner-side PartnerChannelAgreement conflict (when target is partner_channel_id)
     comm_other = Channel.objects.filter(workspace=comm_ws).exclude(pk=comm_ch.id).first()
     assert comm_other is not None
     PartnerChannelAgreement.objects.create(
@@ -511,7 +546,6 @@ def test_bind_legacy_matrix_rooms_refuses_conflicts_foreign_channels_and_bad_syn
             f"{pme_second.id}=!wrongPartnerRoom",
         )
 
-    # 7) Exercises _build_synapse_client token-file construction & refuses redacted Synapse policy
     tok_file = tmp_path / "synapse.token"
     tok_file.write_text("syt_test_token\n", encoding="utf-8")
     built_synapse = _build_synapse_client(
@@ -549,7 +583,7 @@ def test_bind_legacy_matrix_rooms_refuses_conflicts_foreign_channels_and_bad_syn
     assert pme_ch.matrix_room_id == ""
 
 
-def test_phase1_removal_and_cross_alias_refusal_on_pre_v12_policy_without_channel_id(
+def test_repair_legacy_rooms_refuses_tampered_creator_policy_or_alias_with_zero_writes(
     tmp_path: Path,
 ) -> None:
     handlers, homeserver, _, state = agent_fixtures.build(tmp_path)
@@ -571,87 +605,109 @@ def test_phase1_removal_and_cross_alias_refusal_on_pre_v12_policy_without_channe
     for rid in (first_room, second_room):
         homeserver.rooms[rid]["state"][(POLICY, "")].pop("channel_id", None)
         homeserver.rooms[rid]["state"][(POLICY, "")].pop("organisation_id", None)
-    state.keep_channel_fingerprints({}, scope_id=scope)
 
-    # Without Core matrix_room_id, Phase 1 removal (dropping BOB) refuses to kick or rewrite state!
-    unbound_removal = {
-        **agent_fixtures.channel_set(
-            2,
-            agent_fixtures.channel(first_cid, members=[ALICE], archived=True),
-            agent_fixtures.channel(second_cid, kind="audio", members=[ALICE]),
-        ),
-        "organisation_id": scope,
-        "shared_realm": True,
-    }
-    failed = handlers.handle(CHANNEL_KIND, unbound_removal)
-    assert failed.status == "failed"
-    assert set(failed.artefacts["failed_channel_ids"]) == {first_cid, second_cid}
-    assert agent_fixtures.mx(BOB) in homeserver.joined(first_cid)
+    # 1) Wrong creator on second_room aborts the entire repair with zero Synapse writes!
+    homeserver.creators[second_room] = "@intruder:example.test"
+    writes_before = list(homeserver.writes)
+    bad_creator = handlers.repair_legacy_rooms()
+    assert bad_creator.status == "failed"
+    assert "creator" in (bad_creator.detail or "")
+    assert homeserver.writes == writes_before
+    assert "channel_id" not in homeserver.rooms[first_room]["state"][(POLICY, "")]
+    homeserver.creators.pop(second_room)
 
-    # Rebinding first_cid's alias to second_room while Core binds first_cid -> first_room is refused!
+    # 2) Boolean version: True and policy kind mismatch are rejected with zero writes!
+    saved_policy = dict(homeserver.rooms[second_room]["state"][(POLICY, "")])
+    homeserver.rooms[second_room]["state"][(POLICY, "")] = {"version": True, "kind": "audio"}
+    bad_ver = handlers.repair_legacy_rooms()
+    assert bad_ver.status == "failed"
+    assert homeserver.writes == writes_before
+    homeserver.rooms[second_room]["state"][(POLICY, "")] = {"version": 1, "kind": "text"}
+    bad_kind = handlers.repair_legacy_rooms()
+    assert bad_kind.status == "failed"
+    assert "policy kind" in (bad_kind.detail or "")
+    assert homeserver.writes == writes_before
+    homeserver.rooms[second_room]["state"][(POLICY, "")] = saved_policy
+
+    # 3) Foreign channel_id in policy is rejected with zero writes!
+    homeserver.rooms[second_room]["state"][(POLICY, "")]["channel_id"] = str(uuid4())
+    bad_cid = handlers.repair_legacy_rooms()
+    assert bad_cid.status == "failed"
+    assert homeserver.writes == writes_before
+    homeserver.rooms[second_room]["state"][(POLICY, "")].pop("channel_id", None)
+
+    # 4) Alias mismatch and conflicting room dispute are rejected with zero writes!
     homeserver.aliases[f"#kodera-ch-{first_cid}:{agent_fixtures.SERVER}"] = second_room
-    wrong_alias = {
-        **agent_fixtures.channel_set(
-            3,
-            agent_fixtures.channel(
-                first_cid,
-                members=[ALICE],
-                archived=True,
-                matrix_room_id=first_room,
-            ),
-            agent_fixtures.channel(
-                second_cid,
-                kind="audio",
-                members=[ALICE],
-                matrix_room_id=second_room,
-            ),
-        ),
-        "organisation_id": scope,
-        "shared_realm": True,
-    }
-    alias_failed = handlers.handle(CHANNEL_KIND, wrong_alias)
-    assert alias_failed.status == "failed"
-    assert alias_failed.artefacts["failed_channel_ids"] == [first_cid]
-
-    # Restoring canonical alias allows Core binding to repair policy, kick BOB, and clear dispute!
+    bad_alias = handlers.repair_legacy_rooms()
+    assert bad_alias.status == "failed"
+    assert homeserver.writes == writes_before
     homeserver.aliases[f"#kodera-ch-{first_cid}:{agent_fixtures.SERVER}"] = first_room
-    repaired = handlers.handle(
-        CHANNEL_KIND,
-        {**wrong_alias, "revision": 4},
+
+    state.hold_channel_dispute(second_cid, {second_room, "!otherDisputedRoom"}, scope_id=scope)
+    bad_dispute = handlers.repair_legacy_rooms()
+    assert bad_dispute.status == "failed"
+    assert "unresolved conflicting room dispute" in (bad_dispute.detail or "")
+    assert homeserver.writes == writes_before
+    state.resolve_channel_dispute(
+        second_cid, resolved_rooms={second_room, "!otherDisputedRoom"}, scope_id=scope
     )
+
+    # 5) Once valid, repair_legacy_rooms stamps both rooms cleanly!
+    repaired = handlers.repair_legacy_rooms()
     assert repaired.status == "succeeded"
-    assert agent_fixtures.mx(BOB) not in homeserver.joined(first_cid)
+    assert repaired.artefacts is not None
+    assert repaired.artefacts["repaired_policies"] == 2
     assert homeserver.rooms[first_room]["state"][(POLICY, "")]["channel_id"] == first_cid
     assert homeserver.rooms[first_room]["state"][(POLICY, "")]["organisation_id"] == scope
-    assert state.disputed_rooms(scope_id=scope) == set()
-    assert state.channel_disputes(scope_id=scope) == {}
+    assert homeserver.rooms[second_room]["state"][(POLICY, "")]["channel_id"] == second_cid
+    assert homeserver.rooms[second_room]["state"][(POLICY, "")]["organisation_id"] == scope
 
-    # Agent-level refusal holds when policy version is boolean True or policy is redacted ({}),
-    # or when an unscoped Community channel's alias differs from its Core binding!
-    homeserver.rooms[first_room]["state"][(POLICY, "")] = {"version": True, "kind": "text"}
-    state.keep_channel_fingerprints({}, scope_id=scope)
-    bool_ver_out = handlers.handle(CHANNEL_KIND, {**wrong_alias, "revision": 5})
-    assert bool_ver_out.status == "failed"
-    assert bool_ver_out.artefacts["failed_channel_ids"] == [first_cid]
 
-    homeserver.rooms[first_room]["state"][(POLICY, "")] = {}
-    state.keep_channel_fingerprints({}, scope_id=scope)
-    redacted_out = handlers.handle(CHANNEL_KIND, {**wrong_alias, "revision": 6})
-    assert redacted_out.status == "failed"
-    assert redacted_out.artefacts["failed_channel_ids"] == [first_cid]
-
-    # Unscoped host channel with Core binding but wrong alias also fails closed
-    unscoped_cid = str(uuid4())
-    unscoped_init = agent_fixtures.channel_set(
-        1, agent_fixtures.channel(unscoped_cid, members=[ALICE])
+def test_repair_legacy_rooms_cli_refuses_when_daemon_holds_state_dir_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    handlers, _, _, state = agent_fixtures.build(tmp_path)
+    guard = RosterGuard(cast(Any, agent_fixtures.CallLiveKit({})), None, state, None)
+    cfg = Config(
+        core_url="http://core.invalid",
+        token="eac1_00000000-0000-4000-8000-000000000000_" + "a" * 43,
+        state_dir=tmp_path,
+        compose_project="community",
+        livekit_url="http://livekit.invalid",
+        livekit_key="lk-key",
+        livekit_secret="lk-secret",
+        apps=frozenset({"matrix"}),
+        synapse_url="http://synapse.invalid",
+        synapse_token="syn-tok",
+        matrix_server_name=agent_fixtures.SERVER,
     )
-    assert handlers.handle(CHANNEL_KIND, unscoped_init).status == "succeeded"
-    unscoped_room = state.channel_rooms()[unscoped_cid]
-    homeserver.rooms[unscoped_room]["state"][(POLICY, "")].pop("channel_id", None)
-    state.keep_channel_fingerprints({})
-    homeserver.aliases[f"#kodera-ch-{unscoped_cid}:{agent_fixtures.SERVER}"] = second_room
-    unscoped_bad_alias = agent_fixtures.channel_set(
-        2,
-        agent_fixtures.channel(unscoped_cid, members=[ALICE], matrix_room_id=unscoped_room),
+    monkeypatch.setattr(Config, "from_env", lambda _env: cfg)
+    monkeypatch.setattr(
+        daemon,
+        "build",
+        lambda _cfg, **_kw: (Agent(cast(Any, None), handlers, state), guard, cast(Any, None)),
     )
-    assert handlers.handle(CHANNEL_KIND, unscoped_bad_alias).status == "failed"
+    fd = os.open(tmp_path, os.O_RDONLY)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        capsys.readouterr()
+        assert daemon.main(["tenant_agent", "repair-legacy-rooms"]) == 2
+        assert "locked by another tenant_agent process" in capsys.readouterr().err
+        assert daemon.main(["tenant_agent", "reapply"]) == 2
+        assert "locked by another tenant_agent process" in capsys.readouterr().err
+        assert (
+            daemon.main(
+                [
+                    "tenant_agent",
+                    "repair-legacy-rooms",
+                    "--dry-run",
+                    "--export-bindings",
+                    str(tmp_path / "nope.json"),
+                ]
+            )
+            == 2
+        )
+        assert "--export-bindings cannot be combined with --dry-run" in capsys.readouterr().err
+        assert daemon.main(["tenant_agent", "repair-legacy-rooms", "--dry-run"]) == 0
+    finally:
+        os.close(fd)

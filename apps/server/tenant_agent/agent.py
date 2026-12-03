@@ -39,6 +39,11 @@ class Agent:
             )
         return outcome
 
+    def repair_legacy_rooms(self, *, dry_run: bool = False) -> Outcome:
+        outcome = self._handlers.repair_legacy_rooms(dry_run=dry_run)
+        log.info("legacy room repair (dry_run=%s): %s", dry_run, outcome.status)
+        return outcome
+
     @property
     def waiting(self) -> bool:
         return self._handlers.waiting
