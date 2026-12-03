@@ -181,7 +181,7 @@ export function ChannelContextMenu({
             }
           }}
           className={cx(
-            'material-popover z-50 rounded-md border border-c-border p-1 shadow-pop shadow-c-shadow-2',
+            'material-popover surface-pop z-50 rounded-md border border-c-border p-1 shadow-pop shadow-c-shadow-2',
             'min-w-[200px] focus:outline-hidden'
           )}
         >

@@ -39,6 +39,7 @@ describe('ChannelContextMenu', () => {
     )
     const menu = screen.getByRole('menu', { name: 'Actions pour #général' })
     expect(menu).toBeInTheDocument()
+    expect(menu).toHaveClass('surface-pop')
     expect(screen.getAllByRole('menuitem').map((item) => item.textContent)).toEqual([
       'Paramètres du salon',
       'Réactiver les notifications',

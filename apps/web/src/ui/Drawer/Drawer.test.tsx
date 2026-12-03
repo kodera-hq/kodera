@@ -122,4 +122,25 @@ describe('Drawer', () => {
 
     expect(screen.getByRole('button', { name: 'Enregistrer' })).toBeInTheDocument()
   })
+
+  it('applies gentle spring slide classes per drawer side', () => {
+    const { rerender } = render(
+      <Drawer open title="Panneau latéral" closeLabel="Fermer" side="right">
+        <p>Contenu.</p>
+      </Drawer>
+    )
+
+    expect(screen.getByRole('dialog', { name: 'Panneau latéral' })).toHaveClass(
+      'drawer-slide-right'
+    )
+
+    rerender(
+      <Drawer open title="Feuille mobile" closeLabel="Fermer" side="bottom">
+        <p>Contenu.</p>
+      </Drawer>
+    )
+    expect(screen.getByRole('dialog', { name: 'Feuille mobile' })).toHaveClass(
+      'drawer-slide-bottom'
+    )
+  })
 })

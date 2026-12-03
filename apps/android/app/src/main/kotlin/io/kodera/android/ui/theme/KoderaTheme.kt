@@ -1,5 +1,7 @@
 package io.kodera.android.ui.theme
 
+import androidx.compose.animation.core.SpringSpec
+import androidx.compose.animation.core.spring
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Box
@@ -27,6 +29,20 @@ internal fun resolveActiveTheme(darkTheme: Boolean): KoderaTokens.Theme =
 
 internal fun resolveCielTheme(darkTheme: Boolean): KoderaTokens.Theme =
     if (darkTheme) KoderaTokens.Theme.CielNuit else KoderaTokens.Theme.Ciel
+
+internal object KoderaMotion {
+    fun shouldAnimate(animatorDurationScale: Float): Boolean = animatorDurationScale > 0.0f
+
+    fun <T> snappySpring(): SpringSpec<T> = spring(
+        dampingRatio = KoderaTokens.Motion.snappy.dampingRatio,
+        stiffness = KoderaTokens.Motion.snappy.stiffness,
+    )
+
+    fun <T> gentleSpring(): SpringSpec<T> = spring(
+        dampingRatio = KoderaTokens.Motion.gentle.dampingRatio,
+        stiffness = KoderaTokens.Motion.gentle.stiffness,
+    )
+}
 
 @Composable
 fun KoderaTheme(
