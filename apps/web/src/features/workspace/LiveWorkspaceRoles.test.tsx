@@ -54,7 +54,7 @@ it('indexes members with person_id by immutable person_id instead of mutable dis
   vi.spyOn(iam, 'useWorkspaceRoles').mockReturnValue({
     data: {
       roles: [custom],
-      assignments: [{ membership_id: 'm-person', role_ids: ['builders'] }],
+      assignments: [{ membership_id: 'member-person', role_ids: ['builders'] }],
     },
   } as ReturnType<typeof iam.useWorkspaceRoles>)
   vi.spyOn(members, 'useDirectory').mockReturnValue({
@@ -63,7 +63,7 @@ it('indexes members with person_id by immutable person_id instead of mutable dis
         {
           data: [
             {
-              id: 'm-person',
+              id: 'member-person',
               person_id: 'CE239589-A4BD-41DB-9CFB-D06E66A77FF3',
               display_name: 'Alice Martin',
               state: 'active',
