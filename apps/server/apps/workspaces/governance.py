@@ -492,6 +492,88 @@ def _override_data(rows: Any) -> list[dict[str, Any]]:
     ]
 
 
+def _snapshot_category_child_views(
+    workspace: Workspace,
+    caller: TenantCaller,
+    children: list[Channel],
+) -> dict[UUID, bool]:
+    if not children:
+        return {}
+    from .channel_access import EXPLICIT, may_view, resolve
+    from .structure import WorkspaceUnavailableError
+
+    caller_roles = _caller_role_ids(workspace, caller.membership_id)
+    pre_views: dict[UUID, bool] = {}
+    for child in children:
+        has_policy = (
+            workspace.default_policy_id is not None
+            or child.policy_mode == EXPLICIT
+            or (
+                child.category_id is not None
+                and Category.objects.filter(
+                    id=child.category_id,
+                    workspace=workspace,
+                    default_policy_id__isnull=False,
+                ).exists()
+            )
+        )
+        if not has_policy:
+            pre_views[child.id] = True
+            continue
+        try:
+            access = resolve(child.id)
+        except WorkspaceUnavailableError:
+            if caller.role not in ADMINS:
+                raise RefusalError(403) from None
+            pre_views[child.id] = True
+            continue
+        viewed = may_view(
+            access,
+            organisation_id=workspace.organisation_id,
+            membership_id=caller.membership_id,
+            authority_revision=caller.authority_revision,
+            member_role_ids=caller_roles,
+            channel_overrides=_channel_overrides_tuples(workspace, child.id),
+        )
+        if caller.role not in ADMINS and not viewed:
+            raise RefusalError(403)
+        pre_views[child.id] = viewed
+    return pre_views
+
+
+def _record_category_self_grants(
+    workspace: Workspace,
+    caller: TenantCaller,
+    pre_views: dict[UUID, bool],
+) -> bool:
+    candidates = [cid for cid, viewed in pre_views.items() if not viewed]
+    if not candidates:
+        return False
+    from .channel_access import may_view, resolve
+    from .structure import WorkspaceUnavailableError
+
+    caller_roles = _caller_role_ids(workspace, caller.membership_id)
+    notices: list[ChannelNotice] = []
+    for channel_id in candidates:
+        try:
+            access = resolve(channel_id)
+        except WorkspaceUnavailableError:
+            continue
+        if may_view(
+            access,
+            organisation_id=workspace.organisation_id,
+            membership_id=caller.membership_id,
+            authority_revision=caller.authority_revision,
+            member_role_ids=caller_roles,
+            channel_overrides=_channel_overrides_tuples(workspace, channel_id),
+        ):
+            notices.append(ChannelNotice(channel_id=channel_id, membership_id=caller.membership_id))
+    if notices:
+        ChannelNotice.objects.bulk_create(notices, ignore_conflicts=True)
+        return True
+    return False
+
+
 @transaction.atomic
 def category_overrides(
     *,
@@ -524,6 +606,14 @@ def category_overrides(
             if (allow | deny) - CATEGORY_OVERRIDE_CAPABILITIES or allow & deny:
                 raise RefusalError(422)
             role_ids.append(entry["role_id"])
+        inheriting_children = list(
+            Channel.objects.filter(
+                workspace=workspace,
+                category=category,
+                policy_mode=Channel.PolicyMode.INHERIT,
+            ).exclude(lifecycle=Channel.Lifecycle.DELETED)
+        )
+        pre_views = _snapshot_category_child_views(workspace, caller, inheriting_children)
         roles = resolve_roles(workspace, role_ids)
         by_id = {str(role.id): role for role in roles}
         replacement = [
@@ -539,12 +629,14 @@ def category_overrides(
         _check_override_rows(workspace, caller, [*rows.select_related("role"), *replacement])
         rows.delete()
         WorkspaceCategoryRoleOverride.objects.bulk_create(replacement)
+        self_grant = _record_category_self_grants(workspace, caller, pre_views)
         _audit(
             workspace,
             caller.identity_id,
             "workspace.category.overrides_updated",
             category.id,
             request_id,
+            metadata={"self_grant": True} if self_grant else None,
         )
         emit_iam_channel_set(workspace, "workspace.category.overrides_updated")
     return {"data": _override_data(rows)}
@@ -567,6 +659,7 @@ def sync_category_overrides(
         lifecycle=Channel.Lifecycle.DELETED
     )
     children = list(channels)
+    pre_views = _snapshot_category_child_views(workspace, caller, children)
     rows = WorkspaceCategoryRoleOverride.objects.filter(
         workspace=workspace, category_id=category_id
     )
@@ -599,13 +692,17 @@ def sync_category_overrides(
             version=F("version") + 1,
             updated_at=timezone.now(),
         )
+    self_grant = _record_category_self_grants(workspace, caller, pre_views)
+    audit_metadata: dict[str, Any] = {"synced_channels": len(children)}
+    if self_grant:
+        audit_metadata["self_grant"] = True
     _audit(
         workspace,
         caller.identity_id,
         "workspace.category.overrides_synced",
         category_id,
         request_id,
-        metadata={"synced_channels": len(children)},
+        metadata=audit_metadata,
     )
     emit_iam_channel_set(workspace, "workspace.category.overrides_synced")
     return {"synced_channels": len(children), "data": _override_data(rows)}

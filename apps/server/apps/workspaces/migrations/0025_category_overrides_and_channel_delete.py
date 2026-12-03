@@ -4,13 +4,34 @@ A partial UNIQUE index cannot be DEFERRABLE in PostgreSQL. The generated tombsto
 key keeps NULLS NOT DISTINCT and deferred sibling reorders while isolating deleted rows.
 """
 
-import core.db.ids
 import django.db.models.constraints
 import django.db.models.deletion
 from django.db import migrations, models
 
+import core.db.ids
 
 TIMEOUTS = "SET LOCAL lock_timeout='5s'; SET LOCAL statement_timeout='30s';"
+REVERSE_DELETED_POSITIONS = """
+UPDATE public.workspaces_channel AS c
+SET position = s.base_pos + s.rn
+FROM (
+    SELECT d.id,
+           COALESCE((
+               SELECT MAX(p.position)
+               FROM public.workspaces_channel AS p
+               WHERE p.workspace_id = d.workspace_id
+                 AND p.category_id IS NOT DISTINCT FROM d.category_id
+                 AND p.lifecycle <> 'deleted'
+           ), -1) AS base_pos,
+           ROW_NUMBER() OVER (
+               PARTITION BY d.workspace_id, d.category_id
+               ORDER BY d.id
+           ) AS rn
+    FROM public.workspaces_channel AS d
+    WHERE d.lifecycle = 'deleted'
+) AS s
+WHERE c.id = s.id;
+"""
 GUARDS = r"""
 ALTER TABLE public.workspaces_workspacecategoryroleoverride
  ADD CONSTRAINT workspace_category_override_permissions_valid CHECK (
@@ -115,6 +136,10 @@ class Migration(migrations.Migration):
         migrations.RemoveConstraint(
             model_name="channel",
             name="channel_position_unique",
+        ),
+        migrations.RunSQL(
+            migrations.RunSQL.noop,
+            reverse_sql=TIMEOUTS + REVERSE_DELETED_POSITIONS,
         ),
         migrations.AddField(
             model_name="channel",

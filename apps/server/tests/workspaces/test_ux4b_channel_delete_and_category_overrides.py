@@ -231,6 +231,14 @@ def test_delegate_sync_preserves_explicit_policy_and_skips_deleted_children(cate
     governance.category_overrides(
         **owner_args(category_world), category_id=category.id, data=[entry]
     )
+    with pytest.raises(RefusalError) as hidden_refusal:
+        governance.sync_category_overrides(
+            verified=tokens[2], organisation_id=org.id, category_id=category.id
+        )
+    assert hidden_refusal.value.status == 403
+    from apps.workspaces.models import ResourcePolicyRule
+
+    ResourcePolicyRule.objects.create(policy=policy, kind="allow_member", membership=members[2])
     result = governance.sync_category_overrides(
         verified=tokens[2], organisation_id=org.id, category_id=category.id
     )
@@ -241,6 +249,74 @@ def test_delegate_sync_preserves_explicit_policy_and_skips_deleted_children(cate
     assert WorkspaceChannelRoleOverride.objects.filter(
         channel=channels[1], deny=["channel.view"]
     ).exists()
+
+
+def test_delegate_cannot_write_category_overrides_with_hidden_inheriting_child_and_admin_records_self_grant(
+    category_world,
+):
+    from apps.workspaces.models import ChannelNotice
+
+    org, workspace, members, tokens, category, channels, role = category_world
+    manager = iam.create_role(
+        **owner_args(category_world),
+        data={
+            "name": "Managers",
+            "slug": "managers-self-grant",
+            "position": 20,
+            "permissions": ["manage_roles", "channel.view"],
+        },
+    )
+    iam.assign_roles(
+        **owner_args(category_world), membership_id=members[2].id, role_ids=[manager["id"]]
+    )
+    iam.assign_roles(
+        **owner_args(category_world), membership_id=members[0].id, role_ids=[str(role.id)]
+    )
+    restricted_cat_policy = ResourcePolicy.objects.create(
+        workspace=workspace, visibility="restricted"
+    )
+    category.default_policy = restricted_cat_policy
+    category.save(update_fields=["default_policy"])
+    entry = {"role_id": str(role.id), "allow": ["channel.view"], "deny": []}
+    with pytest.raises(RefusalError) as failure:
+        governance.category_overrides(
+            verified=tokens[2], organisation_id=org.id, category_id=category.id, data=[entry]
+        )
+    assert failure.value.status == 403
+    governance.category_overrides(
+        **owner_args(category_world), category_id=category.id, data=[entry]
+    )
+    assert ChannelNotice.objects.filter(
+        channel_id=channels[0].id, membership_id=members[0].id
+    ).exists()
+    event = (
+        AuditEvent.objects.filter(action="workspace.category.overrides_updated")
+        .order_by("-occurred_at")
+        .first()
+    )
+    assert event is not None and event.metadata == {"self_grant": True}
+
+
+def test_migration_0025_reverses_cleanly_with_multiple_deleted_channels(governed):
+    from django.db import connection
+    from django.db.migrations.executor import MigrationExecutor
+
+    world, _, channels = governed
+    leaf_targets = list(MigrationExecutor(connection).loader.graph.leaf_nodes())
+    second = Channel.objects.create(
+        workspace=world[1], name="Second", kind="text", position=5, lifecycle="active"
+    )
+    with transaction.atomic():
+        write = administration.begin(**owner_args(world))
+        administration.delete_channel(write=write, channel_id=channels[0].id, if_match=None)
+    with transaction.atomic():
+        write = administration.begin(**owner_args(world))
+        administration.delete_channel(write=write, channel_id=second.id, if_match=None)
+    try:
+        MigrationExecutor(connection).migrate([("workspaces", "0024_matrix_v12_room_id_guards")])
+        MigrationExecutor(connection).migrate(leaf_targets)
+    finally:
+        MigrationExecutor(connection).migrate(leaf_targets)
 
 
 @pytest.mark.parametrize(

@@ -81,10 +81,16 @@ def test_populated_rollback_refuses_viewer_privilege_promotion(world, grants):
     document, subteam = grants
     Document.objects.filter(pk=document.id).update(visibility="workspace")
     put(world, document, subteam, "viewer")
-    with pytest.raises(IntegrityError, match="rollback refuses retained grants") as refused:
-        MigrationExecutor(connection).migrate([("docs", "0012_confidential_collab_admission")])
-    assert refused.value.__cause__.sqlstate == "23514"
-    assert (
-        services.read(verified=tokens[2], organisation_id=org.id, document_id=document.id)["role"]
-        == "viewer"
-    )
+    leaf_docs = list(MigrationExecutor(connection).loader.graph.leaf_nodes("docs"))
+    try:
+        with pytest.raises(IntegrityError, match="rollback refuses retained grants") as refused:
+            MigrationExecutor(connection).migrate([("docs", "0012_confidential_collab_admission")])
+        assert refused.value.__cause__.sqlstate == "23514"
+        assert (
+            services.read(verified=tokens[2], organisation_id=org.id, document_id=document.id)[
+                "role"
+            ]
+            == "viewer"
+        )
+    finally:
+        MigrationExecutor(connection).migrate(leaf_docs)

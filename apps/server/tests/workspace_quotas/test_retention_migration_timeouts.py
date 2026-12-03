@@ -12,6 +12,7 @@ from test_workspace_metadata_schema import schema_objects
 MODEL_MIGRATIONS = {
     ("workspaces", "0023_channel_matrix_room_binding"),
     ("workspaces", "0024_matrix_v12_room_id_guards"),
+    ("workspaces", "0025_category_overrides_and_channel_delete"),
     ("orgs", "0039_matrix_erasure_recovery_bindings"),
     ("billing", "0030_dedicated_kodera_stripe_platform_account"),
     ("extensions", "0015_marketplace_entitlement_stripe_binding"),
