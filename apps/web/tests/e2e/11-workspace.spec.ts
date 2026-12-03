@@ -355,6 +355,11 @@ test('workspace/search: says when no channel has the name, and gives focus back 
   )
   await search.click()
   const dialog = page.getByRole('dialog', { name: 'Commandes et navigation rapide' })
+  // The palette opens two animation frames after the click; typing earlier loses keystrokes.
+  await expect(dialog).toBeVisible()
+  await expect(
+    dialog.getByRole('combobox', { name: 'Rechercher espaces, salons, documents et commandes' })
+  ).toBeFocused()
   await page.keyboard.type('zzzzzzzzz')
   await expect(dialog.getByRole('status')).toHaveText(
     'Aucune destination ni commande ne correspond.'
