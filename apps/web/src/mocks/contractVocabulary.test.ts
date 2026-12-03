@@ -475,9 +475,9 @@ describe('the three workspace copies of each contract', () => {
 
 describe('vertical workspace template vocabulary', () => {
   it.each(['hackathon', 'higher-education', 'nonprofit-foundation'])(
-    'declares and documents %s in contract 0.69.0',
+    'declares and documents %s in contract 0.70.0',
     (templateId) => {
-      expect(object(pinned['info'])['version']).toBe('0.69.0')
+      expect(object(pinned['info'])['version']).toBe('0.70.0')
       const template = schema(pinned, 'WorkspaceTemplateId')
       expect(list(template['enum'], 'template identifiers')).toContain(templateId)
       expect(prose(template['description'], 'template description')).toContain(`\`${templateId}\``)

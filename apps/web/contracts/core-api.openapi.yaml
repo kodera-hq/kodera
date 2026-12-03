@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Kodera Core API
-  version: 0.69.0
+  version: 0.70.0
   summary: Control plane of kodera.io, consumed by kodera-web and by staff operators.
   description: |
     The Core API is the only backend of `kodera-web` (console ADR-0003) and the system of
@@ -27166,6 +27166,8 @@ components:
       - discord
       - notion
       - markdown
+      - google_drive
+      - microsoft_teams
     WorkspaceImportPreviewRequest:
       type: object
       additionalProperties: false
@@ -27394,6 +27396,7 @@ components:
       - slack
       - discord
       - matrix
+      - microsoft_teams
     CoexistenceBridge:
       type: object
       additionalProperties: false
@@ -27418,17 +27421,17 @@ components:
         source:
           $ref: '#/components/schemas/CoexistenceBridgeSource'
         externalWorkspaceId:
-          description: Slack team or Discord guild ID, or canonical external Matrix server name (optional port); local homeservers are refused.
+          description: Slack team, Discord guild, or Microsoft Teams team ID, or canonical external Matrix server name (optional port); local homeservers are refused.
           type: string
           minLength: 1
           maxLength: 128
           pattern: ^(?:[A-Za-z0-9_.-]{1,128}|[a-z0-9.-]{1,120}(?::[0-9]{1,5})?)$
         externalChannelId:
-          description: Slack or Discord channel ID, or canonical Matrix room ID (!room) with a server suffix matching externalWorkspaceId.
+          description: Slack, Discord, or Microsoft Teams channel ID (including Graph 19:...@thread.*), or canonical Matrix room ID (!room) with a server suffix matching externalWorkspaceId.
           type: string
           minLength: 1
           maxLength: 128
-          pattern: ^(?:[A-Za-z0-9_.-]{1,128}|![A-Za-z0-9_./=-]{1,64}:[a-z0-9.-]{1,60}(?::[0-9]{1,5})?)$
+          pattern: ^(?:[A-Za-z0-9_.-]{1,128}|19:[A-Za-z0-9_.-]{1,80}@thread\.[a-z0-9]{2,16}|![A-Za-z0-9_./=-]{1,64}:[a-z0-9.-]{1,60}(?::[0-9]{1,5})?)$
         outboundEndpoint:
           type: string
           format: uri
@@ -27490,17 +27493,17 @@ components:
         source:
           $ref: '#/components/schemas/CoexistenceBridgeSource'
         externalWorkspaceId:
-          description: Slack team or Discord guild ID, or canonical external Matrix server name (optional port); local homeservers are refused.
+          description: Slack team, Discord guild, or Microsoft Teams team ID, or canonical external Matrix server name (optional port); local homeservers are refused.
           type: string
           minLength: 1
           maxLength: 128
           pattern: ^(?:[A-Za-z0-9_.-]{1,128}|[a-z0-9.-]{1,120}(?::[0-9]{1,5})?)$
         externalChannelId:
-          description: Slack or Discord channel ID, or canonical Matrix room ID (!room) with a server suffix matching externalWorkspaceId.
+          description: Slack, Discord, or Microsoft Teams channel ID (including Graph 19:...@thread.*), or canonical Matrix room ID (!room) with a server suffix matching externalWorkspaceId.
           type: string
           minLength: 1
           maxLength: 128
-          pattern: ^(?:[A-Za-z0-9_.-]{1,128}|![A-Za-z0-9_./=-]{1,64}:[a-z0-9.-]{1,60}(?::[0-9]{1,5})?)$
+          pattern: ^(?:[A-Za-z0-9_.-]{1,128}|19:[A-Za-z0-9_.-]{1,80}@thread\.[a-z0-9]{2,16}|![A-Za-z0-9_./=-]{1,64}:[a-z0-9.-]{1,60}(?::[0-9]{1,5})?)$
         outboundEndpoint:
           type: string
           format: uri
@@ -27511,7 +27514,7 @@ components:
     CoexistenceInboundEvent:
       type: object
       additionalProperties: true
-      description: Signed Slack Events API, Discord or external Matrix room bridge event payload verified via HMAC before parsing. Matrix events accept origin, room_id, event_id, sender and m.text content.
+      description: Signed Slack Events API, Discord, Microsoft Teams, or external Matrix room bridge event payload verified via HMAC before parsing. Matrix events accept origin, room_id, event_id, sender and m.text content.
     CoexistenceEventReceipt:
       type: object
       additionalProperties: false

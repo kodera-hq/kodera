@@ -26,8 +26,8 @@ it('keeps all generated public guides and llms.txt byte-identical to the rendere
     }
   }
 })
-it('indexes the twenty-two slash-command starters and exports all twenty-three reference connectors including git-tracker', () => {
-  expect(developerDocsContent.connectors).toHaveLength(22)
+it('indexes the twenty-three slash-command starters and exports all twenty-four reference connectors including git-tracker', () => {
+  expect(developerDocsContent.connectors).toHaveLength(23)
   expect(developerDocsContent.connectors.map((connector) => connector.slug).sort()).toEqual(
     OFFICIAL_EXTENSIONS_CATALOG.map((connector) => connector.slug).sort()
   )
@@ -35,7 +35,7 @@ it('indexes the twenty-two slash-command starters and exports all twenty-three r
     expect(existsSync(resolve(root, connector.path)), connector.path).toBe(true)
   expect(existsSync(resolve(root, 'extensions/git-tracker/README.md'))).toBe(true)
   const llms = buildLlmsText()
-  expect(llms).toContain('Twenty-three reference connector implementations')
+  expect(llms).toContain('Twenty-four reference connector implementations')
   expect(llms).toContain('extensions/git-tracker/README.md): git-tracker')
   expect(llms).toContain('v2 rotating discovery beacons')
   expect(llms).toContain('wasm32 browser bindings')

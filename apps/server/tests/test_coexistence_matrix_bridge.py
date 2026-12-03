@@ -229,7 +229,7 @@ def test_matrix_migration_state_matches_model():
     from django.db.migrations.loader import MigrationLoader
     from django.db.migrations.state import ModelState
 
-    state = MigrationLoader(None).project_state(("extensions", "0017_matrix_coexistence_bridge"))
+    state = MigrationLoader(None).project_state()
     assert (
         state.models[("extensions", "coexistencebridge")].options["constraints"]
         == ModelState.from_model(CoexistenceBridge).options["constraints"]

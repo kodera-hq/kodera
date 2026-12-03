@@ -131,9 +131,10 @@ export function WorkspaceMigratorPanel({
     }
   }
 
-  // Channel mapping drives Matrix room replay, which Core supports only for Slack and Discord.
-  // Notion and Markdown are native-document sources and must never carry a stale channelMap.
-  const supportsChannelMap = source === 'slack' || source === 'discord'
+  // Channel mapping drives Matrix room replay, which Core supports for Slack, Discord, and Microsoft Teams.
+  // Notion, Markdown, and Google Drive are native-document sources and must never carry a stale channelMap.
+  const supportsChannelMap =
+    source === 'slack' || source === 'discord' || source === 'microsoft_teams'
 
   function buildChannelMap(): Record<string, string> | undefined {
     if (!supportsChannelMap) return undefined
@@ -341,7 +342,9 @@ export function WorkspaceMigratorPanel({
               >
                 <option value="slack">{copy.sources.slack}</option>
                 <option value="discord">{copy.sources.discord}</option>
+                <option value="microsoft_teams">{copy.sources.microsoft_teams}</option>
                 <option value="notion">{copy.sources.notion}</option>
+                <option value="google_drive">{copy.sources.google_drive}</option>
                 <option value="markdown">{copy.sources.markdown}</option>
               </select>
             </div>
@@ -623,6 +626,7 @@ export function WorkspaceMigratorPanel({
               >
                 <option value="slack">Slack</option>
                 <option value="discord">Discord</option>
+                <option value="microsoft_teams">Microsoft Teams</option>
                 <option value="matrix">{copy.matrixSource}</option>
               </select>
             </div>

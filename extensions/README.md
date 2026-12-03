@@ -44,6 +44,7 @@ the only place its name, description, scopes, events and commands are written.
 | [`gitlab`](./gitlab) | GitLab & Self-Hosted GitLab CE/EE Bridge | *Reference implementation* | `/gitlab` | [`manifest.json`](./gitlab/manifest.json) |
 | [`hello-webhook`](./hello-webhook) | Hello Webhook Starter | *Reference implementation* | `/hello` | [`kodera-extension.json`](./hello-webhook/kodera-extension.json) |
 | [`linear`](./linear) | Linear Issue, Cycle & Project Bridge | *Reference implementation* | `/linear` | [`manifest.json`](./linear/manifest.json) |
+| [`microsoft-teams-bridge`](./microsoft-teams-bridge) | Microsoft Teams Channel & Meeting Bridge | *Reference implementation* | `/teams-bridge` | [`manifest.json`](./microsoft-teams-bridge/manifest.json) |
 | [`notion-workspace-bridge`](./notion-workspace-bridge) | Notion Workspace & Database Bridge | *Reference implementation* | `/notion-page` | [`manifest.json`](./notion-workspace-bridge/manifest.json) |
 | [`openproject`](./openproject) | OpenProject & Jira Sovereign Work Bridge | *Reference implementation* | `/work` | [`manifest.json`](./openproject/manifest.json) |
 | [`qonto-treasury-feed`](./qonto-treasury-feed) | Qonto Corporate Treasury Feed | *Reference implementation* | `/qonto-feed` | [`manifest.json`](./qonto-treasury-feed/manifest.json) |

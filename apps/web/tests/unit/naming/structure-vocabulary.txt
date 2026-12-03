@@ -47,6 +47,7 @@ incident
 io
 kodera
 linear
+microsoft
 notes
 notifier
 notion
@@ -79,6 +80,7 @@ show
 social
 strategy
 support
+teams
 tell
 track
 tracker

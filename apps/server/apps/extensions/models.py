@@ -128,7 +128,16 @@ class ImportBatch(StoredModel):
             ),
             models.CheckConstraint(
                 name="extension_import_source",
-                condition=Q(source__in=("slack", "discord", "notion", "markdown")),
+                condition=Q(
+                    source__in=(
+                        "slack",
+                        "discord",
+                        "notion",
+                        "markdown",
+                        "google_drive",
+                        "microsoft_teams",
+                    )
+                ),
             ),
             models.CheckConstraint(
                 name="extension_import_state",
@@ -228,7 +237,7 @@ class CoexistenceBridge(StoredModel):
             ),
             models.CheckConstraint(
                 name="extension_coexistence_source",
-                condition=Q(source__in=("slack", "discord", "matrix")),
+                condition=Q(source__in=("slack", "discord", "matrix", "microsoft_teams")),
             ),
             models.CheckConstraint(
                 name="extension_coexistence_ext_ids",
@@ -236,6 +245,13 @@ class CoexistenceBridge(StoredModel):
                     Q(source__in=("slack", "discord"))
                     & Q(external_workspace_id__regex=r"^[A-Za-z0-9_.-]{1,128}$")
                     & Q(external_channel_id__regex=r"^[A-Za-z0-9_.-]{1,128}$")
+                )
+                | (
+                    Q(source="microsoft_teams")
+                    & Q(external_workspace_id__regex=r"^[A-Za-z0-9_.-]{1,128}$")
+                    & Q(
+                        external_channel_id__regex=r"^(?:[A-Za-z0-9_.-]{1,128}|19:[A-Za-z0-9_.-]{1,80}@thread\.[a-z0-9]{2,16})$"
+                    )
                 )
                 | (
                     Q(source="matrix")

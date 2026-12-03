@@ -1,0 +1,14 @@
+{
+  "name": "@kodera/ext-microsoft-teams-bridge",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "license": "Apache-2.0",
+  "description": "Reference implementation: relaying Microsoft Teams channel threads and meeting summaries into non-confidential Kodera channels with HMAC-SHA256 verification.",
+  "dependencies": {
+    "@kodera/extension-sdk": "0.2.0"
+  },
+  "scripts": {
+    "test": "node --test test/index.test.mjs"
+  }
+}

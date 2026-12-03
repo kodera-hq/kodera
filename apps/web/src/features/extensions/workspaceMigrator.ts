@@ -27,6 +27,8 @@ export type BridgeFormErrorCode =
   | 'SECRET_TOO_SHORT'
 
 const EXTERNAL_ID_PATTERN = /^[A-Za-z0-9_.-]{1,128}$/
+const TEAMS_CHANNEL_ID_PATTERN =
+  /^(?:[A-Za-z0-9_.-]{1,128}|19:[A-Za-z0-9_.-]{1,80}@thread\.[a-z0-9]{2,16})$/
 
 export function hasZipMagic(bytes: Uint8Array): boolean {
   if (bytes.byteLength < 4) return false
@@ -114,7 +116,11 @@ export function validateCoexistenceBridgeDraft(input: {
         /^![A-Za-z0-9_./=-]{1,64}:[a-z0-9.-]{1,60}(?::[0-9]{1,5})?$/.test(room) &&
         room.length <= 128 &&
         room.slice(room.indexOf(':') + 1) === server
-      : EXTERNAL_ID_PATTERN.test(input.externalWorkspaceId.trim()) && EXTERNAL_ID_PATTERN.test(room)
+      : input.source === 'microsoft_teams'
+        ? EXTERNAL_ID_PATTERN.test(input.externalWorkspaceId.trim()) &&
+          TEAMS_CHANNEL_ID_PATTERN.test(room)
+        : EXTERNAL_ID_PATTERN.test(input.externalWorkspaceId.trim()) &&
+          EXTERNAL_ID_PATTERN.test(room)
   if (!validIds) return { ok: false, code: 'EXTERNAL_IDS_INVALID' }
   const urlCheck = validateExtensionWebhookUrl(input.outboundEndpoint)
   if (!urlCheck.ok) {

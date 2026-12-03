@@ -38,7 +38,13 @@ from apps.workspaces.channel_sets import lock_workspace
 from core import sealing
 from core.db.ids import new_uuid7
 
-from .import_parsers import MAX_FILE, clean, identifier, verify_asset_magic
+from .import_parsers import (
+    MAX_FILE,
+    clean,
+    identifier,
+    teams_channel_identifier,
+    verify_asset_magic,
+)
 from .imports import MatrixReplayTransport, try_compensating_redact
 from .member_matching import inert_author_attribution
 from .models import CoexistenceBridge, CoexistenceReplayGuard, WorkspaceCutoff
@@ -263,10 +269,13 @@ def create_bridge(
     outbound_endpoint: str,
     signing_secret: str,
 ) -> CoexistenceBridge:
-    if source not in {"slack", "discord", "matrix"}:
+    if source not in {"slack", "discord", "matrix", "microsoft_teams"}:
         raise ExtensionRefusedError("coexistence_source_invalid", 422)
     if source == "matrix":
         ext_ws, ext_ch = _matrix_scope(external_workspace_id, external_channel_id)
+    elif source == "microsoft_teams":
+        ext_ws = identifier(external_workspace_id)
+        ext_ch = teams_channel_identifier(external_channel_id)
     else:
         ext_ws = identifier(external_workspace_id)
         ext_ch = identifier(external_channel_id)
@@ -718,10 +727,21 @@ def receive_webhook(
 
     raw_event = payload.get("event")
     inner: dict[str, Any] = raw_event if isinstance(raw_event, dict) else payload
+    raw_ch_identity = inner.get("channelIdentity")
+    ch_identity: dict[str, Any] = raw_ch_identity if isinstance(raw_ch_identity, dict) else {}
     ext_ws = (
-        payload.get("external_workspace_id") or payload.get("team_id") or payload.get("guild_id")
+        payload.get("external_workspace_id")
+        or payload.get("team_id")
+        or payload.get("guild_id")
+        or ch_identity.get("teamId")
+        or payload.get("tenant_id")
     )
-    ext_ch = inner.get("external_channel_id") or inner.get("channel") or inner.get("channel_id")
+    ext_ch = (
+        inner.get("external_channel_id")
+        or inner.get("channel")
+        or inner.get("channel_id")
+        or ch_identity.get("channelId")
+    )
     if initial_bridge.source == "matrix":
         ext_ws = (
             payload.get("external_workspace_id")
@@ -749,10 +769,16 @@ def receive_webhook(
     external_event_id = _matrix_identifier(raw_event_id) if is_matrix else identifier(raw_event_id)
     raw_author = inner.get("author")
     author_dict: dict[str, Any] = raw_author if isinstance(raw_author, dict) else {}
+    raw_from = inner.get("from")
+    from_user: dict[str, Any] = (
+        raw_from["user"]
+        if isinstance(raw_from, dict) and isinstance(raw_from.get("user"), dict)
+        else {}
+    )
     raw_author_id = (
         inner.get("sender")
         if is_matrix
-        else inner.get("user") or author_dict.get("id") or "external"
+        else inner.get("user") or author_dict.get("id") or from_user.get("id") or "external"
     )
     if is_matrix and not _is_valid_matrix_user_id(raw_author_id):
         raise ExtensionRefusedError("coexistence_payload_invalid", 422)
@@ -762,11 +788,19 @@ def receive_webhook(
         or inner.get("author_name")
         or author_dict.get("name")
         or author_dict.get("username")
+        or from_user.get("displayName")
         or author_id
     )
     author_name = clean(str(raw_author_name), 200) or author_id
     content = inner.get("content", "")
-    body = content.get("body", "") if is_matrix and isinstance(content, dict) else content
+    raw_body_block = inner.get("body")
+    body = (
+        content.get("body", "")
+        if is_matrix and isinstance(content, dict)
+        else raw_body_block.get("content", "")
+        if isinstance(raw_body_block, dict) and isinstance(raw_body_block.get("content"), str)
+        else content
+    )
     cleaned_text = clean(inner.get("text") if "text" in inner else body)
 
     raw_attachments = inner.get("attachments")

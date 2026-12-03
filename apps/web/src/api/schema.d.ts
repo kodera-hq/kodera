@@ -14607,7 +14607,7 @@ export interface components {
             envelopes: components["schemas"]["ConfidentialEnvelope"][];
         };
         /** @enum {string} */
-        WorkspaceImportSource: "slack" | "discord" | "notion" | "markdown";
+        WorkspaceImportSource: "slack" | "discord" | "notion" | "markdown" | "google_drive" | "microsoft_teams";
         WorkspaceImportPreviewRequest: {
             source: components["schemas"]["WorkspaceImportSource"];
             /** @description Inline base64-encoded ZIP archive strictly smaller than 512 KiB; mutually exclusive with attachmentId. */
@@ -14733,7 +14733,7 @@ export interface components {
             [key: string]: unknown;
         };
         /** @enum {string} */
-        CoexistenceBridgeSource: "slack" | "discord" | "matrix";
+        CoexistenceBridgeSource: "slack" | "discord" | "matrix" | "microsoft_teams";
         /**
          * @example {
          *       "id": "01950000-0000-7000-8000-0000000000c1",
@@ -14760,9 +14760,9 @@ export interface components {
             /** Format: uuid */
             creatorMembershipId: string;
             source: components["schemas"]["CoexistenceBridgeSource"];
-            /** @description Slack team or Discord guild ID, or canonical external Matrix server name (optional port); local homeservers are refused. */
+            /** @description Slack team, Discord guild, or Microsoft Teams team ID, or canonical external Matrix server name (optional port); local homeservers are refused. */
             externalWorkspaceId: string;
-            /** @description Slack or Discord channel ID, or canonical Matrix room ID (!room) with a server suffix matching externalWorkspaceId. */
+            /** @description Slack, Discord, or Microsoft Teams channel ID (including Graph 19:...@thread.*), or canonical Matrix room ID (!room) with a server suffix matching externalWorkspaceId. */
             externalChannelId: string;
             /** Format: uri */
             outboundEndpoint: string;
@@ -14801,15 +14801,15 @@ export interface components {
             /** Format: uuid */
             channelId: string;
             source: components["schemas"]["CoexistenceBridgeSource"];
-            /** @description Slack team or Discord guild ID, or canonical external Matrix server name (optional port); local homeservers are refused. */
+            /** @description Slack team, Discord guild, or Microsoft Teams team ID, or canonical external Matrix server name (optional port); local homeservers are refused. */
             externalWorkspaceId: string;
-            /** @description Slack or Discord channel ID, or canonical Matrix room ID (!room) with a server suffix matching externalWorkspaceId. */
+            /** @description Slack, Discord, or Microsoft Teams channel ID (including Graph 19:...@thread.*), or canonical Matrix room ID (!room) with a server suffix matching externalWorkspaceId. */
             externalChannelId: string;
             /** Format: uri */
             outboundEndpoint: string;
             signingSecret: string;
         };
-        /** @description Signed Slack Events API, Discord or external Matrix room bridge event payload verified via HMAC before parsing. Matrix events accept origin, room_id, event_id, sender and m.text content. */
+        /** @description Signed Slack Events API, Discord, Microsoft Teams, or external Matrix room bridge event payload verified via HMAC before parsing. Matrix events accept origin, room_id, event_id, sender and m.text content. */
         CoexistenceInboundEvent: {
             [key: string]: unknown;
         };

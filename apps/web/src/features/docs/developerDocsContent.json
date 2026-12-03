@@ -1,7 +1,7 @@
 {
   "repository": "https://github.com/kodera-hq/kodera",
   "versions": {
-    "core": "0.69.0",
+    "core": "0.70.0",
     "agent": "0.13.0",
     "policy": "0.1.8",
     "sdk": "0.2.0"
@@ -46,6 +46,11 @@
       "slug": "gdrive-document-share",
       "name": "GDrive Document Share",
       "path": "extensions/gdrive-document-share/manifest.json"
+    },
+    {
+      "slug": "microsoft-teams-bridge",
+      "name": "Microsoft Teams Channel & Meeting Bridge",
+      "path": "extensions/microsoft-teams-bridge/README.md"
     },
     {
       "slug": "social-pulse-bridge",
@@ -215,10 +220,10 @@
           },
           {
             "id": "catalogue",
-            "title": "Twenty-three reference implementations",
+            "title": "Twenty-four reference implementations",
             "paragraphs": [
-              "The connector list below indexes the twenty-two slash-command starters alongside webhook-only git-tracker (extensions/git-tracker/README.md), forming twenty-three synthetic reference implementations in extensions/ rather than connected production accounts. Studio starters route Frame.io timecode/OTIO markers and Flamenco/Deadline render telemetry without fetching private media.",
-              "External providers outside these twenty-three reference implementations remain possible custom SDK integrations. This checkout does not contain additional reference connectors beyond git-tracker and the twenty-two slash-command starters below."
+              "The connector list below indexes the twenty-three slash-command starters alongside webhook-only git-tracker (extensions/git-tracker/README.md), forming twenty-four synthetic reference implementations in extensions/ rather than connected production accounts. Studio starters route Frame.io timecode/OTIO markers and Flamenco/Deadline render telemetry without fetching private media.",
+              "External providers outside these twenty-four reference implementations remain possible custom SDK integrations. This checkout does not contain additional reference connectors beyond git-tracker and the twenty-three slash-command starters below."
             ],
             "callout": "HTTPS syntax checks and disabled redirects do not pin DNS. Production egress must also enforce resolved-address and network policy.",
             "language": "",
@@ -252,7 +257,7 @@
             "id": "contracts",
             "title": "Two separate API boundaries",
             "paragraphs": [
-              "Core API 0.69.0 is the customer-console contract. Agent API 0.13.0 is the tenant-agent contract; its authentication and operations are a separate boundary. Both use OpenAPI 3.1.",
+              "Core API 0.70.0 is the customer-console contract. Agent API 0.13.0 is the tenant-agent contract; its authentication and operations are a separate boundary. Both use OpenAPI 3.1.",
               "The console uses its authenticated Core transport. It does not call identity providers, infrastructure providers or tenant control endpoints directly."
             ],
             "callout": "Configure KODERA_CORE_API_BASE to the real Core base ending in /api/v1. Supply an authorized token through your own terminal session. The example is copied, never executed here.",
@@ -454,10 +459,10 @@
           },
           {
             "id": "catalogue",
-            "title": "Vingt-trois implémentations de référence",
+            "title": "Vingt-quatre implémentations de référence",
             "paragraphs": [
-              "La liste ci-dessous recense les vingt-deux connecteurs à commande slash aux côtés de git-tracker sans commande slash (extensions/git-tracker/README.md), soit vingt-trois implémentations de référence synthétiques dans extensions/ et non des comptes de production connectés. Les connecteurs studio routent les marqueurs Frame.io timecode/OTIO et la télémétrie de rendu Flamenco/Deadline sans récupérer les médias.",
-              "Les services externes hors de ces vingt-trois implémentations de référence restent des intégrations possibles via le SDK. Ce checkout ne contient pas de connecteur de référence supplémentaire au-delà de git-tracker et des vingt-deux exemples ci-dessous."
+              "La liste ci-dessous recense les vingt-trois connecteurs à commande slash aux côtés de git-tracker sans commande slash (extensions/git-tracker/README.md), soit vingt-quatre implémentations de référence synthétiques dans extensions/ et non des comptes de production connectés. Les connecteurs studio routent les marqueurs Frame.io timecode/OTIO et la télémétrie de rendu Flamenco/Deadline sans récupérer les médias.",
+              "Les services externes hors de ces vingt-quatre implémentations de référence restent des intégrations possibles via le SDK. Ce checkout ne contient pas de connecteur de référence supplémentaire au-delà de git-tracker et des vingt-trois exemples ci-dessous."
             ],
             "callout": "Les contrôles de syntaxe HTTPS et le refus des redirections ne figent pas le DNS. L’egress de production doit aussi contrôler les adresses résolues et le réseau.",
             "language": "",
@@ -491,7 +496,7 @@
             "id": "contracts",
             "title": "Deux frontières API distinctes",
             "paragraphs": [
-              "Core API 0.69.0 est le contrat de la console client. Agent API 0.13.0 est celui de l’agent locataire ; ses opérations et son authentification constituent une frontière distincte. Les deux utilisent OpenAPI 3.1.",
+              "Core API 0.70.0 est le contrat de la console client. Agent API 0.13.0 est celui de l’agent locataire ; ses opérations et son authentification constituent une frontière distincte. Les deux utilisent OpenAPI 3.1.",
               "La console utilise son transport Core authentifié. Elle n’appelle pas directement les fournisseurs d’identité, d’infrastructure ou les endpoints de contrôle locataires."
             ],
             "callout": "Renseignez KODERA_CORE_API_BASE avec la vraie base Core terminant par /api/v1. Fournissez un token autorisé via votre propre session terminal. Cet exemple est copié, jamais exécuté ici.",

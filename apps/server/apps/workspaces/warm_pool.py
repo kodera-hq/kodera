@@ -90,8 +90,10 @@ DEFAULT_SOUND_PACK_ID = "cristal-48k"
 OFFICIAL_CONNECTOR_IDS = frozenset(
     {
         "frameio-review-bridge",
+        "gdrive-document-share",
         "github-webhook",
         "linear-sync",
+        "microsoft-teams-bridge",
         "sentry-alerts",
         "qonto-treasury-alerts",
         "stripe-revenue-events",

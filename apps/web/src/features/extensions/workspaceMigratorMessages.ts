@@ -8,11 +8,11 @@ const MESSAGES = {
   fr: {
     toggleOpen: 'Migrateur & coexistence',
     toggleClose: 'Masquer le migrateur',
-    toggleBadge: 'Slack · Discord · Notion · Markdown',
+    toggleBadge: 'Slack · Discord · Teams · Notion · Drive · Markdown',
     loadingPanel: 'Chargement du migrateur…',
     heading: 'Migration d’espace (simulation sans écriture) & pont de coexistence',
     subtitle:
-      'Prévisualisez une archive Slack, Discord, Notion ou Markdown sans aucune mutation base/Matrix, rejouez l’historique de façon idempotente et reliez un salon non confidentiel pendant la transition.',
+      'Prévisualisez une archive Slack, Discord, Microsoft Teams, Notion, Google Drive ou Markdown sans aucune mutation base/Matrix, rejouez l’historique de façon idempotente et reliez un salon non confidentiel pendant la transition.',
     noOrgHint:
       'Ouvrez ce panneau depuis un espace d’organisation actif (propriétaire ou administrateur) pour exécuter la simulation ou créer un pont.',
     tabImport: 'Simulation & import d’archive',
@@ -21,7 +21,9 @@ const MESSAGES = {
     sources: {
       slack: 'Archive Slack (.zip)',
       discord: 'Export Discord (.zip ou .json)',
+      microsoft_teams: 'Export Microsoft Teams (.zip)',
       notion: 'Espace Notion (.zip)',
+      google_drive: 'Google Drive / Takeout (.zip)',
       markdown: 'Archive Markdown (.zip)',
     },
     archiveModeLabel: 'Mode de chargement de l’archive',
@@ -122,11 +124,11 @@ const MESSAGES = {
   en: {
     toggleOpen: 'Migrator & coexistence',
     toggleClose: 'Hide migrator',
-    toggleBadge: 'Slack · Discord · Notion · Markdown',
+    toggleBadge: 'Slack · Discord · Teams · Notion · Drive · Markdown',
     loadingPanel: 'Loading workspace migrator…',
     heading: 'Workspace migrator (zero-mutation dry-run) & coexistence bridge',
     subtitle:
-      'Simulate a Slack, Discord, Notion, or Markdown archive with zero database or Matrix writes, replay room and thread history idempotently, and bridge non-confidential channels during transition.',
+      'Simulate a Slack, Discord, Microsoft Teams, Notion, Google Drive, or Markdown archive with zero database or Matrix writes, replay room and thread history idempotently, and bridge non-confidential channels during transition.',
     noOrgHint:
       'Open this panel inside an active organisation workspace (owner or admin) to run dry-run simulations or manage coexistence bridges.',
     tabImport: 'Archive dry-run & replay',
@@ -135,7 +137,9 @@ const MESSAGES = {
     sources: {
       slack: 'Slack archive (.zip)',
       discord: 'Discord export (.zip or .json)',
+      microsoft_teams: 'Microsoft Teams export (.zip)',
       notion: 'Notion workspace (.zip)',
+      google_drive: 'Google Drive / Takeout (.zip)',
       markdown: 'Markdown archive (.zip)',
     },
     archiveModeLabel: 'Archive input mode',

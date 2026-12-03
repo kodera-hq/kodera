@@ -29,6 +29,9 @@ MAX_ARCHIVE_ENTRIES = 1000
 MAX_EXTERNAL_USERS = 10000
 CHUNK_SIZE = 65536
 ID = re.compile(r"[A-Za-z0-9_.-]{1,128}\Z")
+TEAMS_CHANNEL_ID = re.compile(
+    r"^(?:[A-Za-z0-9_.-]{1,128}|19:[A-Za-z0-9_.-]{1,80}@thread\.[a-z0-9]{2,16})\Z"
+)
 EMAIL_SHAPE = re.compile(r"^[^\s@<>\"']{1,128}@[^\s@<>\"']{1,190}\Z")
 NOTION_HASH_SUFFIX = re.compile(r"^(?P<title>.+)\s+[0-9a-fA-F]{32}\Z")
 DISCORD_ADMIN_BIT = 0x8
@@ -409,6 +412,12 @@ def _validate_archive_embedded_assets(files: dict[str, bytes]) -> None:
 
 def identifier(value: Any) -> str:
     if not isinstance(value, str) or ID.fullmatch(value) is None:
+        raise ExtensionRefusedError("import_external_id_invalid")
+    return value
+
+
+def teams_channel_identifier(value: Any) -> str:
+    if not isinstance(value, str) or TEAMS_CHANNEL_ID.fullmatch(value) is None:
         raise ExtensionRefusedError("import_external_id_invalid")
     return value
 
@@ -1165,6 +1174,446 @@ def markdown(source: bytes | BinaryIO) -> Parsed:
     return Parsed(tuple(ordered), len(files) - len(paths))
 
 
+class _GoogleDocsHTML(PlainHTML):
+    """Extract headings, list items, and paragraphs from Google Docs HTML exports safely."""
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in {"script", "style", "iframe", "object", "svg", "math"}:
+            self.skip += 1
+        elif not self.skip:
+            if tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+                level = int(tag[1])
+                self.parts.append("\n" + "#" * level + " ")
+            elif tag == "li":
+                self.parts.append("\n- ")
+            elif tag in {"br", "p", "div", "tr"}:
+                self.parts.append("\n")
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in {"script", "style", "iframe", "object", "svg", "math"}:
+            self.skip = max(0, self.skip - 1)
+        elif not self.skip and tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            self.parts.append("\n")
+
+
+def _clean_google_docs_html(raw_html: str, maximum: int = 60000) -> str:
+    _reject_unsafe_text(raw_html, maximum)
+    parser = _GoogleDocsHTML()
+    parser.feed(raw_html)
+    parser.close()
+    extracted = unicodedata.normalize("NFC", "".join(parser.parts))
+    return _sanitize_markdown_lines(extracted, maximum)
+
+
+_GDRIVE_WRAPPER_PREFIXES = (
+    "Takeout/Drive/",
+    "Takeout/My Drive/",
+    "Takeout/Mon Drive/",
+    "My Drive/",
+    "Mon Drive/",
+    "Drive/",
+)
+
+
+def _strip_gdrive_wrapper(files: dict[str, bytes]) -> dict[str, bytes]:
+    for prefix in _GDRIVE_WRAPPER_PREFIXES:
+        prefix_cf = prefix.casefold()
+        if files and all(
+            path.casefold().startswith(prefix_cf) and len(path) > len(prefix) for path in files
+        ):
+            stripped = {path[len(prefix) :]: data for path, data in files.items()}
+            if len(stripped) == len(files):
+                return stripped
+    return files
+
+
+def _append_csv_collection_items(
+    *,
+    source_prefix: str,
+    path: str,
+    key: str,
+    title: str,
+    parent: str | None,
+    summary_markdown: str,
+    raw_bytes: bytes,
+    items: list[Item],
+) -> None:
+    try:
+        rows = list(csv.reader(io.StringIO(text_file(raw_bytes)), strict=True))
+    except csv.Error:
+        raise ExtensionRefusedError("import_csv_invalid") from None
+    if (
+        not rows
+        or not 1 <= len(rows[0]) <= 50
+        or len(rows) > 201
+        or any(len(row) != len(rows[0]) for row in rows)
+        or len(set(rows[0])) != len(rows[0])
+    ):
+        raise ExtensionRefusedError("import_csv_bound")
+    headers = [clean(value, 100) for value in rows[0]]
+    if any(not value for value in headers):
+        raise ExtensionRefusedError("import_csv_header")
+    data = [[" ".join(clean(cell, 10000).split()) for cell in row] for row in rows[1:]]
+    inferred = [
+        column([row[index] for row in data], allow_select=index > 0)
+        for index in range(len(headers))
+    ]
+    properties_list: list[dict[str, Any]] = []
+    select_label_to_id: dict[int, dict[str, str]] = {}
+    for index, name in enumerate(headers):
+        kind, options = inferred[index]
+        prop: dict[str, Any] = {"id": "c" + str(index), "name": name, "type": kind}
+        if kind == "select":
+            prop["options"] = options
+            select_label_to_id[index] = {opt["label"]: opt["id"] for opt in options}
+        properties_list.append(prop)
+    properties = tuple(properties_list)
+    items.append(Item(key, title, summary_markdown, parent, properties))
+    for index, row in enumerate(data, 1):
+        values: dict[str, Any] = {}
+        for number, cell in enumerate(row):
+            kind, _ = inferred[number]
+            values["c" + str(number)] = (
+                None
+                if not cell
+                else float(cell)
+                if kind == "number"
+                else cell.lower() == "true"
+                if kind == "checkbox"
+                else select_label_to_id[number][cell]
+                if kind == "select"
+                else cell
+            )
+        markdown_row = "\n".join(f"{name}: {cell}" for name, cell in zip(headers, row, strict=True))
+        items.append(
+            Item(
+                f"{source_prefix}:row:{path}:{index}",
+                (row[0] or "Row " + str(index))[:200],
+                markdown_row,
+                key,
+                values=values,
+                collection_key=key,
+            )
+        )
+
+
+def google_drive(source: bytes | BinaryIO) -> Parsed:
+    """Google Takeout / Drive ZIP -> native hierarchical Docs pages and typed CSV Collections."""
+    raw_files = archive(source)
+    _validate_archive_embedded_assets(raw_files)
+    files = _strip_gdrive_wrapper(raw_files)
+    admitted_exts = (".md", ".txt", ".html", ".htm", ".csv")
+    paths = sorted(path for path in files if path.lower().endswith(admitted_exts))
+    if not paths:
+        raise ExtensionRefusedError("import_google_drive_no_pages")
+    if len(paths) > MAX_ITEMS:
+        raise ExtensionRefusedError("import_item_bound", 413)
+
+    page_stems: dict[str, str] = {}
+    for path in paths:
+        ext = PurePosixPath(path).suffix
+        if ext.lower() in {".md", ".txt", ".html", ".htm"}:
+            stem_path = path[: -len(ext)]
+            page_stems.setdefault(stem_path.casefold(), path)
+
+    def directory_key(directory: str) -> str | None:
+        if directory == ".":
+            return None
+        match = page_stems.get(directory.casefold())
+        return (
+            "google_drive:page:" + match
+            if match is not None
+            else "google_drive:folder:" + directory
+        )
+
+    directories = {
+        str(parent)
+        for path in paths
+        for parent in PurePosixPath(path).parents
+        if str(parent) != "."
+    }
+    items: list[Item] = [
+        Item(
+            "google_drive:folder:" + directory,
+            _markdown_title(PurePosixPath(directory).name),
+            "Imported Google Drive folder",
+            directory_key(str(PurePosixPath(directory).parent)),
+        )
+        for directory in sorted(directories)
+        if directory.casefold() not in page_stems
+    ]
+    if len(items) > MAX_ITEMS:
+        raise ExtensionRefusedError("import_item_bound", 413)
+
+    for path in sorted(paths, key=lambda value: (len(PurePosixPath(value).parts), value)):
+        location = PurePosixPath(path)
+        parent = directory_key(str(location.parent))
+        key = "google_drive:page:" + path
+        title = _markdown_title(location.stem)
+        lower = path.lower()
+        if lower.endswith((".md", ".txt")):
+            items.append(Item(key, title, clean_markdown(text_file(files[path])), parent))
+        elif lower.endswith((".html", ".htm")):
+            items.append(Item(key, title, _clean_google_docs_html(text_file(files[path])), parent))
+        else:
+            _append_csv_collection_items(
+                source_prefix="google_drive",
+                path=path,
+                key=key,
+                title=title,
+                parent=parent,
+                summary_markdown="Imported Google Sheets CSV table",
+                raw_bytes=files[path],
+                items=items,
+            )
+        if len(items) > MAX_ITEMS:
+            raise ExtensionRefusedError("import_item_bound", 413)
+
+    ordered: list[Item] = []
+    pending = {item.external_key: item for item in items}
+    while pending:
+        done = {item.external_key for item in ordered}
+        ready = sorted(
+            (
+                item
+                for item in pending.values()
+                if item.parent_key is None or item.parent_key in done
+            ),
+            key=lambda item: item.external_key,
+        )
+        if not ready:
+            raise ExtensionRefusedError("import_google_drive_parent_cycle")
+        for item in ready:
+            ordered.append(item)
+            del pending[item.external_key]
+    return Parsed(tuple(ordered), len(files) - len(paths))
+
+
+def _teams_has_admin_privilege(entry: dict[str, Any]) -> bool:
+    if bool(entry.get("is_owner") or entry.get("is_admin") or entry.get("isAdmin")):
+        return True
+    roles = entry.get("roles")
+    if isinstance(roles, list):
+        for role in roles[:50]:
+            if isinstance(role, str) and role.strip().lower() in {
+                "owner",
+                "admin",
+                "administrator",
+            }:
+                return True
+    return False
+
+
+def microsoft_teams(source: bytes | BinaryIO) -> Parsed:
+    """Microsoft Teams / Graph export ZIP -> bounded channel & thread replay with inert attribution."""
+    files = archive(source)
+    _validate_archive_embedded_assets(files)
+    channels = document(files.get("channels.json", b"[]"))
+    users = document(files.get("users.json", b"[]"))
+    if (
+        not isinstance(channels, list)
+        or not channels
+        or len(channels) > 100
+        or not isinstance(users, list)
+        or len(users) > MAX_EXTERNAL_USERS
+    ):
+        raise ExtensionRefusedError("import_teams_manifest")
+
+    users_by_id: dict[str, ImportedExternalUser] = {}
+    for row in users:
+        if not isinstance(row, dict):
+            raise ExtensionRefusedError("import_teams_manifest")
+        uid = identifier(row["id"])
+        if uid in users_by_id:
+            raise ExtensionRefusedError("import_duplicate_object")
+        display_name = clean(
+            row.get("displayName") or row.get("display_name") or row.get("name") or uid, 200
+        )
+        identity_kind = str(row.get("userIdentityType") or "").strip().lower()
+        is_bot = bool(row.get("is_bot") or identity_kind in {"bot", "application"})
+        had_admin = _teams_has_admin_privilege(row)
+        email = (
+            None
+            if is_bot
+            else _normalize_email(
+                row.get("mail") or row.get("email") or row.get("userPrincipalName")
+            )
+        )
+        users_by_id[uid] = ImportedExternalUser(
+            external_id=uid,
+            display_name=display_name,
+            email=email,
+            is_bot=is_bot,
+            had_external_admin_privilege=had_admin,
+        )
+
+    items: list[Item] = []
+    parsed_channels: list[ImportedChannel] = []
+    parsed_messages: list[ImportedMessage] = []
+    seen_channels: set[str] = set()
+    seen_folders: set[str] = set()
+    omitted = 0
+
+    for channel in channels:
+        if not isinstance(channel, dict):
+            raise ExtensionRefusedError("import_teams_channel")
+        channel_id = teams_channel_identifier(channel["id"])
+        if channel_id in seen_channels:
+            raise ExtensionRefusedError("import_duplicate_object")
+        seen_channels.add(channel_id)
+        raw_name = channel.get("displayName") or channel.get("name") or ""
+        name = clean(raw_name, 200)
+        folder = str(channel.get("folder") or raw_name).strip()
+        if not name or not folder or "/" in folder or "\\" in folder:
+            raise ExtensionRefusedError("import_teams_channel")
+        folder_cf = folder.casefold()
+        if folder_cf in seen_folders:
+            raise ExtensionRefusedError("import_duplicate_object")
+        seen_folders.add(folder_cf)
+        topic_raw = (
+            clean(channel["description"], 500)
+            if isinstance(channel.get("description"), str)
+            else clean(channel["topic"], 500)
+            if isinstance(channel.get("topic"), str)
+            else ""
+        )
+        parent = "microsoft_teams:channel:" + channel_id
+        parsed_channels.append(ImportedChannel(channel_id, parent, name, topic_raw))
+        items.append(Item(parent, name, "Imported Microsoft Teams channel " + channel_id))
+        if len(items) > MAX_ITEMS:
+            raise ExtensionRefusedError("import_item_bound", 413)
+
+        seen_msg_ids: set[str] = set()
+        channel_files = [
+            path
+            for path in sorted(files)
+            if path.startswith(folder + "/") and path.endswith(".json")
+        ]
+        for path in channel_files:
+            raw_doc = document(files[path])
+            messages = (
+                raw_doc.get("value")
+                if isinstance(raw_doc, dict) and isinstance(raw_doc.get("value"), list)
+                else raw_doc
+            )
+            if not isinstance(messages, list):
+                raise ExtensionRefusedError("import_teams_messages")
+            for message in messages:
+                if not isinstance(message, dict):
+                    raise ExtensionRefusedError("import_teams_messages")
+                msg_id = identifier(str(message["id"]))
+                if msg_id in seen_msg_ids:
+                    raise ExtensionRefusedError("import_duplicate_object")
+                seen_msg_ids.add(msg_id)
+                stamp_raw = (
+                    message.get("createdDateTime")
+                    or message.get("timestamp")
+                    or message.get("ts")
+                    or msg_id
+                )
+                stamp = clean(str(stamp_raw), 64) or msg_id
+
+                sender_block = message.get("from")
+                sender_user: dict[str, Any] = {}
+                is_app_sender = False
+                if isinstance(sender_block, dict):
+                    if isinstance(sender_block.get("user"), dict):
+                        sender_user = sender_block["user"]
+                    elif isinstance(sender_block.get("application"), dict):
+                        sender_user = sender_block["application"]
+                        is_app_sender = True
+
+                raw_author_id = (
+                    sender_user.get("id")
+                    or message.get("user")
+                    or message.get("author_id")
+                    or "unknown"
+                )
+                author_id = identifier(str(raw_author_id))
+                if author_id in users_by_id:
+                    author_name = users_by_id[author_id].display_name
+                else:
+                    author_name = (
+                        clean(
+                            sender_user.get("displayName")
+                            or message.get("author_name")
+                            or author_id,
+                            200,
+                        )
+                        or author_id
+                    )
+                    if author_id != "unknown":
+                        if len(users_by_id) >= MAX_EXTERNAL_USERS:
+                            raise ExtensionRefusedError("import_user_bound", 413)
+                        id_kind = str(sender_user.get("userIdentityType") or "").strip().lower()
+                        is_bot = is_app_sender or id_kind in {"bot", "application"}
+                        email = (
+                            None
+                            if is_bot
+                            else _normalize_email(
+                                sender_user.get("mail")
+                                or sender_user.get("email")
+                                or sender_user.get("userPrincipalName")
+                            )
+                        )
+                        users_by_id[author_id] = ImportedExternalUser(
+                            external_id=author_id,
+                            display_name=author_name,
+                            email=email,
+                            is_bot=is_bot,
+                            had_external_admin_privilege=_teams_has_admin_privilege(sender_user),
+                        )
+
+                atts = message.get("attachments")
+                hosted = message.get("hostedContents")
+                omitted += (len(atts) if isinstance(atts, list) else 0) + (
+                    len(hosted) if isinstance(hosted, list) else 0
+                )
+
+                body_block = message.get("body")
+                if isinstance(body_block, dict) and isinstance(body_block.get("content"), str):
+                    cleaned_text = clean(body_block["content"])
+                else:
+                    cleaned_text = clean(message.get("text", ""))
+
+                thread_parent_key: str | None = None
+                raw_reply_to = message.get("replyToId")
+                if raw_reply_to is not None:
+                    reply_id = identifier(str(raw_reply_to))
+                    if reply_id != msg_id:
+                        thread_parent_key = f"microsoft_teams:message:{channel_id}:{reply_id}"
+
+                msg_key = f"microsoft_teams:message:{channel_id}:{msg_id}"
+                content = (
+                    f"Imported author: {author_name} (Microsoft Teams {author_id})\n"
+                    f"Source timestamp: {stamp}\n\n" + cleaned_text
+                )
+                items.append(Item(msg_key, "Message " + msg_id, content, parent))
+                parsed_messages.append(
+                    ImportedMessage(
+                        external_key=msg_key,
+                        channel_external_id=channel_id,
+                        channel_key=parent,
+                        message_id=msg_id,
+                        author_external_id=author_id,
+                        author_display_name=author_name,
+                        timestamp=stamp,
+                        text=cleaned_text,
+                        thread_parent_key=thread_parent_key,
+                    )
+                )
+                if len(items) > MAX_ITEMS:
+                    raise ExtensionRefusedError("import_item_bound", 413)
+
+    return Parsed(
+        tuple(items),
+        omitted,
+        channels=tuple(parsed_channels),
+        messages=tuple(parsed_messages),
+        external_users=tuple(users_by_id.values()),
+    )
+
+
 def parse(source: str, raw: bytes | BinaryIO) -> Parsed:
     try:
         if not isinstance(raw, bytes) and not hasattr(raw, "read"):
@@ -1176,6 +1625,8 @@ def parse(source: str, raw: bytes | BinaryIO) -> Parsed:
             "discord": discord,
             "notion": notion,
             "markdown": markdown,
+            "google_drive": google_drive,
+            "microsoft_teams": microsoft_teams,
         }.get(source)
         if parser is None:
             raise ExtensionRefusedError("import_source_unknown")

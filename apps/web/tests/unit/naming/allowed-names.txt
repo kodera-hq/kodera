@@ -206,6 +206,7 @@ TTL
 TVA
 TXT
 Tchap
+Teams
 Tech
 Terminal
 Terms

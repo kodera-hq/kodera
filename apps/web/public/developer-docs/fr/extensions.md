@@ -33,11 +33,11 @@ GitHub natif utilise sha256= sur rawBody, sans préfixe temporel SDK. L’adapta
 
 > Une signature valide ne constitue ni une autorisation de locataire ni une garantie antirejeu persistante.
 
-## Vingt-trois implémentations de référence
+## Vingt-quatre implémentations de référence
 
-La liste ci-dessous recense les vingt-deux connecteurs à commande slash aux côtés de git-tracker sans commande slash (extensions/git-tracker/README.md), soit vingt-trois implémentations de référence synthétiques dans extensions/ et non des comptes de production connectés. Les connecteurs studio routent les marqueurs Frame.io timecode/OTIO et la télémétrie de rendu Flamenco/Deadline sans récupérer les médias.
+La liste ci-dessous recense les vingt-trois connecteurs à commande slash aux côtés de git-tracker sans commande slash (extensions/git-tracker/README.md), soit vingt-quatre implémentations de référence synthétiques dans extensions/ et non des comptes de production connectés. Les connecteurs studio routent les marqueurs Frame.io timecode/OTIO et la télémétrie de rendu Flamenco/Deadline sans récupérer les médias.
 
-Les services externes hors de ces vingt-trois implémentations de référence restent des intégrations possibles via le SDK. Ce checkout ne contient pas de connecteur de référence supplémentaire au-delà de git-tracker et des vingt-deux exemples ci-dessous.
+Les services externes hors de ces vingt-quatre implémentations de référence restent des intégrations possibles via le SDK. Ce checkout ne contient pas de connecteur de référence supplémentaire au-delà de git-tracker et des vingt-trois exemples ci-dessous.
 
 > Les contrôles de syntaxe HTTPS et le refus des redirections ne figent pas le DNS. L’egress de production doit aussi contrôler les adresses résolues et le réseau.
 
@@ -68,6 +68,8 @@ L’auto-hébergement Community ouvre les 25 règles actives. Les espaces héber
 - [Notion Workspace Bridge](https://github.com/kodera-hq/kodera/blob/main/extensions/notion-workspace-bridge/manifest.json): notion-workspace-bridge
 
 - [GDrive Document Share](https://github.com/kodera-hq/kodera/blob/main/extensions/gdrive-document-share/manifest.json): gdrive-document-share
+
+- [Microsoft Teams Channel & Meeting Bridge](https://github.com/kodera-hq/kodera/blob/main/extensions/microsoft-teams-bridge/README.md): microsoft-teams-bridge
 
 - [Social Pulse Bridge](https://github.com/kodera-hq/kodera/blob/main/extensions/social-pulse-bridge/manifest.json): social-pulse-bridge
 

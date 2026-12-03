@@ -59,6 +59,7 @@ export type OfficialExtensionId =
   | 'io.kodera.ext.billing-webhooks'
   | 'io.kodera.ext.notion-workspace-bridge'
   | 'io.kodera.ext.gdrive-document-share'
+  | 'io.kodera.ext.microsoft-teams-bridge'
   | 'io.kodera.ext.social-pulse-bridge'
 
 export type OfficialSlashCommand =
@@ -83,6 +84,7 @@ export type OfficialSlashCommand =
   | '/billing-ops'
   | '/notion-page'
   | '/gdrive-share'
+  | '/teams-bridge'
   | '/social-post'
 
 export interface ExtensionSlashCommandDescriptor {
@@ -774,6 +776,39 @@ export const OFFICIAL_EXTENSIONS_CATALOG: readonly OfficialExtensionDescriptor[]
       }),
     ]),
     defaultWebhookExample: 'https://hooks.exemple-organisation.fr/kodera/gdrive-share',
+  }),
+  Object.freeze({
+    schemaVersion: EXTENSION_SCHEMA_VERSION,
+    id: 'io.kodera.ext.microsoft-teams-bridge',
+    slug: 'microsoft-teams-bridge',
+    name: 'Passerelle Microsoft Teams (Salons & Visio)',
+    nameEn: 'Microsoft Teams Workspace Bridge',
+    version: '0.1.0',
+    category: 'productivity',
+    verifiedManifest: true,
+    description:
+      'Relaye les messages, réponses en fil et résumés de réunion Microsoft Teams vers les salons non confidentiels avec vérification HMAC-SHA256 et anti-SSRF.',
+    descriptionEn:
+      'Relays Microsoft Teams channel messages, thread replies, and meeting summaries into non-confidential channels with HMAC-SHA256 and anti-SSRF guards.',
+    slashCommand: '/teams-bridge',
+    scopes: Object.freeze<readonly ExtensionCatalogScope[]>([
+      'messages:write',
+      'threads:write',
+      'commands:register',
+      'webhooks:incoming',
+    ]),
+    events: Object.freeze(['command.invoked', 'message.created']),
+    commands: Object.freeze([
+      Object.freeze({
+        name: 'teams-bridge',
+        slashCommand: '/teams-bridge' as const,
+        usage: '/teams-bridge [status]',
+        description: "Vérifie l'état de la passerelle de coexistence Microsoft Teams du salon.",
+        descriptionEn:
+          'Inspect Microsoft Teams channel coexistence status or share a thread summary.',
+      }),
+    ]),
+    defaultWebhookExample: 'https://hooks.exemple-organisation.fr/kodera/microsoft-teams-bridge',
   }),
   Object.freeze({
     schemaVersion: EXTENSION_SCHEMA_VERSION,

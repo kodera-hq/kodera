@@ -33,11 +33,11 @@ Native GitHub uses sha256= over rawBody without the SDK timestamp prefix. The Fr
 
 > Signature verification alone is neither tenant authorization nor a persistent replay guarantee.
 
-## Twenty-three reference implementations
+## Twenty-four reference implementations
 
-The connector list below indexes the twenty-two slash-command starters alongside webhook-only git-tracker (extensions/git-tracker/README.md), forming twenty-three synthetic reference implementations in extensions/ rather than connected production accounts. Studio starters route Frame.io timecode/OTIO markers and Flamenco/Deadline render telemetry without fetching private media.
+The connector list below indexes the twenty-three slash-command starters alongside webhook-only git-tracker (extensions/git-tracker/README.md), forming twenty-four synthetic reference implementations in extensions/ rather than connected production accounts. Studio starters route Frame.io timecode/OTIO markers and Flamenco/Deadline render telemetry without fetching private media.
 
-External providers outside these twenty-three reference implementations remain possible custom SDK integrations. This checkout does not contain additional reference connectors beyond git-tracker and the twenty-two slash-command starters below.
+External providers outside these twenty-four reference implementations remain possible custom SDK integrations. This checkout does not contain additional reference connectors beyond git-tracker and the twenty-three slash-command starters below.
 
 > HTTPS syntax checks and disabled redirects do not pin DNS. Production egress must also enforce resolved-address and network policy.
 
@@ -68,6 +68,8 @@ Community self-hosting opens all 25 active rules. Hosted workspaces include thre
 - [Notion Workspace Bridge](https://github.com/kodera-hq/kodera/blob/main/extensions/notion-workspace-bridge/manifest.json): notion-workspace-bridge
 
 - [GDrive Document Share](https://github.com/kodera-hq/kodera/blob/main/extensions/gdrive-document-share/manifest.json): gdrive-document-share
+
+- [Microsoft Teams Channel & Meeting Bridge](https://github.com/kodera-hq/kodera/blob/main/extensions/microsoft-teams-bridge/README.md): microsoft-teams-bridge
 
 - [Social Pulse Bridge](https://github.com/kodera-hq/kodera/blob/main/extensions/social-pulse-bridge/manifest.json): social-pulse-bridge
 
