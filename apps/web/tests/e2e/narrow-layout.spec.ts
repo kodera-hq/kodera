@@ -19,7 +19,8 @@ import { useScenario } from './support/useScenario'
 // The initials the account button shows, then its purpose (WCAG 2.5.3, label in name).
 const ACCOUNT_BUTTON = /^[A-Z]{1,2} · Compte et organisation$/
 
-test.use({ viewport: { width: 390, height: 780 }, hasTouch: true })
+// Accessibility checks read settled sheets and dialogs rather than their opacity animation.
+test.use({ viewport: { width: 390, height: 780 }, hasTouch: true, reducedMotion: 'reduce' })
 
 const ORG = 'acme-sa'
 const TAB_BAR = 'Navigation par onglets'
