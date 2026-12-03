@@ -57,6 +57,7 @@ COMMANDS = [
     "schedule_digest",
     "set_digest_consent",
     "configure_workspace_quotas",
+    "bind_legacy_matrix_rooms",
     "configure_collab_role",
     "configure_api_role",
     "bind_community_identity",

@@ -12,8 +12,9 @@ from django.db.models import Q
 from django.utils import timezone
 
 from apps.engine_intents.channel_sets import ChannelSetError, _valid_matrix_room_id, normalise
-from apps.engine_intents.models import EngineChannelSetHead
-from apps.orgs.models import Organisation
+from apps.engine_intents.selectors import channel_set_head_revision
+from apps.orgs.management.operator import require_operator_profile
+from apps.orgs.selectors import OrganisationSnapshot, active_organisation_by_slug
 from apps.workspaces.channel_sets import channel_set_input, emit_for, lock_workspace
 from apps.workspaces.models import (
     Channel,
@@ -136,7 +137,7 @@ def _build_synapse_client(
 
 def _verify_or_discover_synapse_bindings(
     *,
-    organisation: Organisation,
+    organisation: OrganisationSnapshot,
     bindings: dict[UUID, str],
     discover: bool,
     synapse: Any,
@@ -265,9 +266,7 @@ def bind_legacy_matrix_rooms(
     slug = organisation_slug.strip()
     if not slug:
         raise ValueError("organisation slug is required")
-    organisation = Organisation.objects.filter(
-        slug=slug, deleted_at__isnull=True, state="active"
-    ).first()
+    organisation = active_organisation_by_slug(slug=slug)
     if organisation is None:
         raise ValueError(f"active organisation {slug!r} not found")
 
@@ -287,10 +286,8 @@ def bind_legacy_matrix_rooms(
 
     with transaction.atomic():
         _lock_room_bindings(list(bindings.values()))
-        active_org = Organisation.objects.filter(
-            pk=organisation.pk, deleted_at__isnull=True, state="active"
-        ).first()
-        if active_org is None:
+        active_org = active_organisation_by_slug(slug=slug)
+        if active_org is None or active_org.id != organisation.id:
             raise ValueError(f"active organisation {slug!r} not found")
         workspace_id = lock_workspace(active_org.id)
         if workspace_id is None:
@@ -360,11 +357,7 @@ def bind_legacy_matrix_rooms(
                 needs_reconcile = True
 
         if not needs_reconcile:
-            head_rev = (
-                EngineChannelSetHead.objects.filter(organisation_id=active_org.id)
-                .values_list("revision", flat=True)
-                .first()
-            )
+            head_rev = channel_set_head_revision(organisation_id=active_org.id)
             if not head_rev:
                 needs_reconcile = True
 
@@ -388,11 +381,7 @@ def bind_legacy_matrix_rooms(
                     workspace_id=workspace_id,
                     reason="channel.legacy_room_bound",
                 )
-                emitted_revision = (
-                    EngineChannelSetHead.objects.filter(organisation_id=active_org.id)
-                    .values_list("revision", flat=True)
-                    .first()
-                )
+                emitted_revision = channel_set_head_revision(organisation_id=active_org.id)
 
         if dry_run:
             transaction.set_rollback(True)
@@ -475,11 +464,10 @@ class Command(BaseCommand):
         )
 
     def handle(self, *args: Any, **options: Any) -> None:
+        require_operator_profile()
         try:
             org_slug = str(options["organisation"]).strip()
-            org_row = Organisation.objects.filter(
-                slug=org_slug, deleted_at__isnull=True, state="active"
-            ).first()
+            org_row = active_organisation_by_slug(slug=org_slug)
             if org_row is not None:
                 uses_default_scope = org_row.is_default_community or not org_row.shared_realm
                 scope_keys: tuple[str, ...] = (
