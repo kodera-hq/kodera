@@ -1,5 +1,5 @@
 /**
- * Copy for the experimental public IPFS identifiers of the Drive (issue #228). Kept apart from
+ * Copy for the experimental public IPFS identifiers of the Drive (issue 228). Kept apart from
  * `docsDriveMessages.ts`, which the editor chunk shares, so that only the Drive Explorer's own
  * lazy chunk carries it.
  */

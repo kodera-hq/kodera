@@ -60,6 +60,7 @@ export type OfficialExtensionId =
   | 'io.kodera.ext.notion-workspace-bridge'
   | 'io.kodera.ext.gdrive-document-share'
   | 'io.kodera.ext.microsoft-teams-bridge'
+  | 'io.kodera.ext.ipfs-public-drive'
   | 'io.kodera.ext.social-pulse-bridge'
 
 export type OfficialSlashCommand =
@@ -85,6 +86,7 @@ export type OfficialSlashCommand =
   | '/notion-page'
   | '/gdrive-share'
   | '/teams-bridge'
+  | '/ipfs-cid'
   | '/social-post'
 
 export interface ExtensionSlashCommandDescriptor {
@@ -809,6 +811,38 @@ export const OFFICIAL_EXTENSIONS_CATALOG: readonly OfficialExtensionDescriptor[]
       }),
     ]),
     defaultWebhookExample: 'https://hooks.exemple-organisation.fr/kodera/microsoft-teams-bridge',
+  }),
+  Object.freeze({
+    schemaVersion: EXTENSION_SCHEMA_VERSION,
+    id: 'io.kodera.ext.ipfs-public-drive',
+    slug: 'ipfs-public-drive',
+    name: 'Artefacts Publics IPFS Drive (Expérimental)',
+    nameEn: 'IPFS Public Drive Artifacts (Experimental)',
+    version: '0.1.0',
+    category: 'productivity',
+    verifiedManifest: true,
+    description:
+      'Expérimental : calcule et vérifie les identifiants CIDv1 (raw / sha2-256) des artefacts publics du Drive, refusés dans les salons confidentiels, restreints ou privés.',
+    descriptionEn:
+      'Experimental: computes and verifies CIDv1 (raw / sha2-256) identifiers for public Drive artifacts, failing closed in confidential, restricted, or direct rooms.',
+    slashCommand: '/ipfs-cid',
+    scopes: Object.freeze<readonly ExtensionCatalogScope[]>([
+      'messages:write',
+      'commands:register',
+      'webhooks:incoming',
+    ]),
+    events: Object.freeze(['command.invoked']),
+    commands: Object.freeze([
+      Object.freeze({
+        name: 'ipfs-cid',
+        slashCommand: '/ipfs-cid' as const,
+        usage: '/ipfs-cid [inspect|verify] --cid=<bafkrei...> [--sha256=<hex>]',
+        description:
+          "Expérimental : inspecte ou vérifie l'identifiant CIDv1 d'un artefact public du Drive.",
+        descriptionEn: 'Experimental: inspect or verify a public Drive artifact CIDv1 identifier.',
+      }),
+    ]),
+    defaultWebhookExample: 'https://hooks.exemple-organisation.fr/kodera/ipfs-public-drive',
   }),
   Object.freeze({
     schemaVersion: EXTENSION_SCHEMA_VERSION,

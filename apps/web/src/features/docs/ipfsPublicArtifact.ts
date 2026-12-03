@@ -1,7 +1,7 @@
 import { permitsPlaintext, type RoomBoundary } from '../confidential/room-boundary'
 
 /**
- * Experimental content identifiers for public Drive artifacts (issue #228).
+ * Experimental content identifiers for public Drive artifacts (issue 228).
  *
  * Everything here is local computation: a CIDv1 (`raw` / `sha2-256`) is the SHA-256 of the
  * bytes, from WebCrypto, behind a fixed four-byte header, written in RFC 4648 lowercase base32

@@ -186,7 +186,7 @@ export interface DocsDriveExplorerProps {
   readonly onOpenFile?: ((file: WorkspaceDriveFileItem) => void) | undefined
   readonly files?: readonly WorkspaceDriveFileItem[] | undefined
   /**
-   * Opt-in experimental IPFS identifiers (issue #228). Absent: no IPFS control at all. Present:
+   * Opt-in experimental IPFS identifiers (issue 228). Absent: no IPFS control at all. Present:
    * the control is offered only where `canUseExperimentalPublicIpfs` holds, and is shown
    * disabled with its reason everywhere else.
    */

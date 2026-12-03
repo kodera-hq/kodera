@@ -110,7 +110,7 @@ test('extensions signs and verifies locally and rejects a modified body', async 
   await settings.getByRole('button', { name: 'Administration de l’espace', exact: true }).click()
   const admin = page.getByRole('dialog', { name: 'Administration de l’espace', exact: true })
   await admin.getByRole('tab', { name: 'Intégrations & extensions', exact: true }).click()
-  await expect(admin.getByText('23 implémentations de référence', { exact: true })).toBeVisible()
+  await expect(admin.getByText('24 implémentations de référence', { exact: true })).toBeVisible()
   await expect(
     admin.getByText('Choisissez un connecteur pour voir sa configuration.', { exact: true })
   ).toBeVisible()
