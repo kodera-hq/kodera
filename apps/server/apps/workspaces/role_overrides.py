@@ -50,7 +50,7 @@ def effective_channel_overrides(
                 role: (allow & allowed, deny & allowed)
                 for role, (allow, deny) in categories.get(category, {}).items()
             }
-            if mode == Channel.PolicyMode.INHERIT
+            if category is not None and mode == Channel.PolicyMode.INHERIT
             else {}
         )
     for channel_id, role_id, allow, deny in WorkspaceChannelRoleOverride.objects.filter(
