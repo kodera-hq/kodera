@@ -29,12 +29,24 @@ export function ChannelCreateDialog({
   existingNames,
   onClose,
   onCreate,
+  live = false,
+  busy = false,
+  errorMessage,
+  canAdminister = true,
 }: {
   readonly open: boolean
-  readonly category: WorkspaceCategory
+  readonly category: WorkspaceCategory | null
   readonly existingNames: readonly string[]
   readonly onClose: () => void
-  readonly onCreate: (name: string, kind: 'text' | 'audio', options: ChannelCreateOptions) => void
+  readonly live?: boolean
+  readonly busy?: boolean
+  readonly errorMessage?: string | null
+  readonly canAdminister?: boolean
+  readonly onCreate: (
+    name: string,
+    kind: 'text' | 'audio',
+    options: ChannelCreateOptions
+  ) => void | Promise<void>
 }) {
   const { i18n } = useTranslation()
   const copy = channelCreationMessages[i18n.resolvedLanguage === 'en' ? 'en' : 'fr']
@@ -49,7 +61,11 @@ export function ChannelCreateDialog({
     defaultE2eeForConversationSurface('team_channel')
   )
   const [invalid, setInvalid] = useState(false)
-  const submit = () => {
+  const [submitting, setSubmitting] = useState(false)
+  const [failed, setFailed] = useState(false)
+  const pending = busy || submitting
+  const submit = async () => {
+    if (pending) return
     const trimmed = channelSlug(name)
     if (
       !trimmed ||
@@ -62,26 +78,38 @@ export function ChannelCreateDialog({
       setInvalid(true)
       return
     }
-    onCreate(trimmed, kind, {
-      topic: topic.trim(),
-      access,
-      ...(kind === 'text' && confidential ? { confidential: true } : {}),
-    })
+    setSubmitting(true)
+    setFailed(false)
+    try {
+      await onCreate(trimmed, kind, {
+        topic: topic.trim(),
+        access: live && !canAdminister ? 'members' : access,
+        ...(kind === 'text' && confidential && (!live || canAdminister)
+          ? { confidential: true }
+          : {}),
+      })
+    } catch {
+      setFailed(true)
+    } finally {
+      setSubmitting(false)
+    }
   }
   return (
     <Dialog
       open={open}
       onOpenChange={(next) => {
-        if (!next) onClose()
+        if (!next && !pending) onClose()
       }}
-      title={`${copy.title} · ${category.name}`}
+      title={category ? `${copy.title} · ${category.name}` : copy.title}
       closeLabel={copy.cancel}
       footer={
         <>
-          <Button variant="secondary" onClick={onClose}>
+          <Button variant="secondary" disabled={pending} onClick={onClose}>
             {copy.cancel}
           </Button>
-          <Button onClick={submit}>{copy.create}</Button>
+          <Button loading={pending} onClick={() => void submit()}>
+            {copy.create}
+          </Button>
         </>
       }
     >
@@ -89,7 +117,7 @@ export function ChannelCreateDialog({
         className="flex flex-col gap-3"
         onSubmit={(event) => {
           event.preventDefault()
-          submit()
+          void submit()
         }}
       >
         <label htmlFor={nameId} className="text-sm font-medium text-c-ink">
@@ -97,6 +125,7 @@ export function ChannelCreateDialog({
         </label>
         <input
           id={nameId}
+          disabled={pending}
           value={name}
           onChange={(event) => {
             setName(event.target.value)
@@ -113,6 +142,7 @@ export function ChannelCreateDialog({
         </label>
         <select
           id={kindId}
+          disabled={pending}
           value={kind}
           onChange={(event) => setKind(event.target.value === 'audio' ? 'audio' : 'text')}
           className="h-10 rounded-md border border-c-border-input bg-c-surface px-3 text-c-ink"
@@ -124,28 +154,37 @@ export function ChannelCreateDialog({
           {copy.topic}
           <textarea
             value={topic}
+            disabled={pending}
             maxLength={500}
             onChange={(event) => setTopic(event.target.value)}
             className="rounded-md border border-c-border-input bg-c-surface p-3 text-c-ink focus-visible:ring"
           />
         </label>
-        <label className="flex flex-col gap-2 text-sm font-medium text-c-ink">
-          {copy.access}
-          <select
-            value={access}
-            onChange={(event) => setAccess(event.target.value === 'invite' ? 'invite' : 'members')}
-            className="h-10 rounded-md border border-c-border-input bg-c-surface px-3 text-c-ink"
-          >
-            <option value="members">{copy.members}</option>
-            <option value="invite">{copy.invite}</option>
-          </select>
-        </label>
-        {access === 'invite' ? <p className="text-xs text-c-ink-3">{copy.invitePreview}</p> : null}
-        {kind === 'text' ? (
+        {!live || canAdminister ? (
+          <label className="flex flex-col gap-2 text-sm font-medium text-c-ink">
+            {copy.access}
+            <select
+              value={access}
+              disabled={pending}
+              onChange={(event) =>
+                setAccess(event.target.value === 'invite' ? 'invite' : 'members')
+              }
+              className="h-10 rounded-md border border-c-border-input bg-c-surface px-3 text-c-ink"
+            >
+              <option value="members">{copy.members}</option>
+              <option value="invite">{copy.invite}</option>
+            </select>
+          </label>
+        ) : null}
+        {access === 'invite' && !live ? (
+          <p className="text-xs text-c-ink-3">{copy.invitePreview}</p>
+        ) : null}
+        {kind === 'text' && (!live || canAdminister) ? (
           <div className="flex flex-col gap-1 rounded-md border border-c-border-soft p-3">
             <label className="flex items-center gap-2 text-sm font-medium text-c-ink">
               <input
                 type="checkbox"
+                disabled={pending}
                 checked={confidential}
                 onChange={(event) => setConfidential(event.target.checked)}
                 className="h-4 w-4 rounded-sm border-c-border-input"
@@ -160,7 +199,12 @@ export function ChannelCreateDialog({
             {copy.invalid}
           </p>
         ) : null}
-        <p className="text-xs text-c-ink-3">{copy.local}</p>
+        {errorMessage || failed ? (
+          <p role="alert" className="text-sm text-c-bad-ink">
+            {errorMessage || copy.error}
+          </p>
+        ) : null}
+        {!live ? <p className="text-xs text-c-ink-3">{copy.local}</p> : null}
       </form>
     </Dialog>
   )

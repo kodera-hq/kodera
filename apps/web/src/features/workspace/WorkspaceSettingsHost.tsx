@@ -24,7 +24,11 @@ export interface WorkspaceSettingsProps {
  * by a command opens the surface it belongs to.
  */
 export function WorkspaceSettingsHost(props: WorkspaceSettingsProps) {
-  const [opening, setOpening] = useState<{ section: Section; mode: SettingsMode }>({
+  const [opening, setOpening] = useState<{
+    section: Section
+    mode: SettingsMode
+    channelId?: string | undefined
+  }>({
     section: 'profile',
     mode: 'personal',
   })
@@ -32,10 +36,10 @@ export function WorkspaceSettingsHost(props: WorkspaceSettingsProps) {
   const [openedEpoch, setOpenedEpoch] = useState<number | null>(null)
   const returnFocus = useRef<HTMLElement | null>(null)
   useEffect(() => {
-    const show = (section: Section, mode: SettingsMode = modeOf(section)) => {
+    const show = (section: Section, mode: SettingsMode = modeOf(section), channelId?: string) => {
       returnFocus.current =
         document.activeElement instanceof HTMLElement ? document.activeElement : null
-      setOpening({ section, mode })
+      setOpening({ section, mode, channelId })
       setOpenedEpoch(epoch)
     }
     const command = (event: Event) => {
@@ -51,7 +55,13 @@ export function WorkspaceSettingsHost(props: WorkspaceSettingsProps) {
         'section' in detail &&
         isSection(detail.section)
       ) {
-        show(detail.section)
+        show(
+          detail.section,
+          modeOf(detail.section),
+          'channelId' in detail && typeof detail.channelId === 'string'
+            ? detail.channelId
+            : undefined
+        )
       }
     }
     const shortcut = (event: KeyboardEvent) => {
@@ -72,8 +82,9 @@ export function WorkspaceSettingsHost(props: WorkspaceSettingsProps) {
       <WorkspaceSettings
         {...props}
         initialSection={opening.section}
+        initialChannelId={opening.channelId}
         mode={opening.mode}
-        key={`${props.org}:${opening.mode}:${opening.section}`}
+        key={`${props.org}:${opening.mode}:${opening.section}:${opening.channelId ?? ''}`}
         onClose={() => setOpenedEpoch(null)}
         returnFocus={returnFocus}
       />

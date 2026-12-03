@@ -1,3 +1,5 @@
+import { role as workspaceRole } from '../workspace/admin/test-support'
+import { WORKSPACE_COMMAND_EVENT } from '../workspace/WorkspaceMenu'
 // Mentions (V1 bar M8): « @ » in a composer offers the channel's members, the chosen name goes
 // into the text, the message carries the named members in `m.mentions`, and a message that names
 // the viewer is marked as one.
@@ -479,5 +481,75 @@ describe('member profile cards', () => {
     await user.keyboard('{Escape}')
     expect(screen.queryByRole('dialog', { name: 'Bob Dupont' })).not.toBeInTheDocument()
     expect(panel).toBeVisible()
+  })
+})
+
+describe('live workspace role projection', () => {
+  it('offers mentionable custom roles and inserts their slug with the role identity', async () => {
+    const user = userEvent.setup()
+    const store = makeStore()
+    render(
+      <EspaceLiveView
+        org="acme"
+        organisationName="Acme SA"
+        workspace={WORKSPACE}
+        channelId={GENERAL}
+        store={store}
+        workspaceRoles={{
+          roles: [
+            workspaceRole({
+              id: 'builders',
+              name: 'Builders',
+              slug: 'builders',
+              is_mentionable: true,
+            }),
+            workspaceRole({ id: 'hidden', name: 'Hidden', is_mentionable: false }),
+          ],
+        }}
+      />
+    )
+    const composer = screen.getByRole('textbox', { name: 'Message dans #général' })
+    await user.type(composer, '@buil')
+    expect(screen.getByRole('option', { name: 'builders' })).toBeInTheDocument()
+    expect(screen.queryByRole('option', { name: 'Hidden' })).not.toBeInTheDocument()
+    await user.keyboard('{Enter}')
+    expect(composer).toHaveValue('@builders ')
+    await user.keyboard('{Enter}')
+    expect(store.send).toHaveBeenCalledWith(
+      ROOM,
+      '@builders',
+      expect.objectContaining({ mentions: ['@role:builders'] })
+    )
+  })
+  it('opens live channel management and channel-specific administration for an organisation administrator', async () => {
+    const user = userEvent.setup()
+    const manage = vi.fn()
+    const command = vi.fn()
+    window.addEventListener(WORKSPACE_COMMAND_EVENT, command)
+    try {
+      render(
+        <EspaceLiveView
+          org="acme"
+          organisationName="Acme SA"
+          workspace={WORKSPACE}
+          channelId={GENERAL}
+          store={makeStore()}
+          membershipRole="org_admin"
+          onManageChannel={manage}
+        />
+      )
+      fireEvent.contextMenu(screen.getByRole('link', { name: 'général' }))
+      await user.click(await screen.findByRole('menuitem', { name: 'Paramètres du salon' }))
+      expect(manage).toHaveBeenCalledWith(GENERAL)
+      fireEvent.contextMenu(screen.getByRole('link', { name: 'général' }))
+      await user.click(await screen.findByRole('menuitem', { name: 'Permissions' }))
+      expect(command).toHaveBeenCalledWith(
+        expect.objectContaining({
+          detail: { command: 'admin', section: 'channels', channelId: GENERAL },
+        })
+      )
+    } finally {
+      window.removeEventListener(WORKSPACE_COMMAND_EVENT, command)
+    }
   })
 })

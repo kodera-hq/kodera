@@ -1,3 +1,6 @@
+import type { OrganisationRole } from '../../app/Sidebar'
+import type { WorkspaceRoleProjection } from './roleProjection'
+import { channelCreationMessages } from './channelCreationMessages'
 import {
   holdTelemetryForConfidentialContext,
   isTelemetryConfidentiallyHeld,
@@ -323,6 +326,11 @@ const LazyChannelCreateDialog = lazy(() =>
   import('./ChannelCreateDialog').then((module) => ({ default: module.ChannelCreateDialog }))
 )
 
+const LazyChannelManageDialog = lazy(() =>
+  import('./ChannelManageDialog').then((module) => ({ default: module.ChannelManageDialog }))
+)
+const LazyLiveWorkspaceRoles = lazy(() => import('./LiveWorkspaceRoles'))
+
 const demoWorkspaceViews = new WeakMap<
   EspaceStoreLike,
   {
@@ -348,6 +356,7 @@ interface LiveWorkspaceProps {
   accountName?: string | undefined
   ownerId?: string | undefined
   membershipId?: string | undefined
+  membershipRole?: OrganisationRole | undefined
   membershipActive?: boolean | undefined
 }
 
@@ -370,6 +379,7 @@ function LiveWorkspace({
   ownerId,
   membershipId,
   membershipActive,
+  membershipRole,
 }: LiveWorkspaceProps) {
   const { t, i18n } = useTranslation()
   const communityCopy = developerDocsCopy(i18n.resolvedLanguage)
@@ -379,7 +389,21 @@ function LiveWorkspace({
         readLocalWorkspaceView(`${org}:${workspace.id}`).channels)
       : {}
   )
-  const [createCategory, setCreateCategory] = useState<WorkspaceCategory | null>(null)
+  const [createCategory, setCreateCategory] = useState<WorkspaceCategory | null | undefined>(
+    undefined
+  )
+  const [createdChannelId, setCreatedChannelId] = useState<string>()
+  const [manageChannelId, setManageChannelId] = useState<string | null>(null)
+  const [workspaceRoles, setWorkspaceRoles] = useState<WorkspaceRoleProjection>()
+  const queryClient = useQueryClient()
+  const administrator = membershipRole === 'org_owner' || membershipRole === 'org_admin'
+  const creation = useRef<{
+    signature: string
+    key: string
+    channelId?: string
+    createdDraft?: { category_id: string | null; name: string; topic: string }
+    needsRestriction?: boolean
+  } | null>(null)
   const [docsWorkspace, setDocsWorkspace] = useState(() =>
     store
       ? (demoWorkspaceViews.get(store)?.docs ??
@@ -399,13 +423,16 @@ function LiveWorkspace({
       if (isDemoActive(org)) writeDemoView(`${org}:${workspace.id}`, value)
     }
   }, [store, org, workspace.id, localChannels, docsWorkspace, workspacePages])
-  const liveWorkspace = {
-    ...workspace,
-    categories: workspace.categories.map((category) => ({
-      ...category,
-      channels: [...category.channels, ...(localChannels[category.id] ?? [])],
-    })),
-  }
+  const liveWorkspace = useMemo(
+    () => ({
+      ...workspace,
+      categories: workspace.categories.map((category) => ({
+        ...category,
+        channels: [...category.channels, ...(localChannels[category.id] ?? [])],
+      })),
+    }),
+    [workspace, localChannels]
+  )
   const categoryDescriptions =
     isDemoActive(org) && org === 'community'
       ? Object.fromEntries(
@@ -490,6 +517,38 @@ function LiveWorkspace({
   }, [selectedChannelId, selectedChannelKind, channel?.is_confidential])
   const navigation = useChannelNavigation(org)
   const espace = useOpenEspace(serverSlug)
+  const router = useRouter()
+  const onArchivedChannel = useCallback(
+    async (archivedId: string) => {
+      if (archivedId !== channel?.id) return
+      const remaining = {
+        ...liveWorkspace,
+        categories: liveWorkspace.categories.map((category) => ({
+          ...category,
+          channels: category.channels.filter((entry) => entry.id !== archivedId),
+        })),
+        uncategorised_channels: liveWorkspace.uncategorised_channels.filter(
+          (entry) => entry.id !== archivedId
+        ),
+      }
+      const next =
+        welcomeChannel(remaining) ??
+        everyChannel(remaining).find(
+          (entry) => entry.lifecycle === 'active' && entry.kind === 'text'
+        )
+      if (next) await navigation.onNavigateChannel(next.id)
+      else await router.navigate({ to: '/$org/workspace', params: { org } })
+    },
+    [channel?.id, liveWorkspace, navigation, router, org]
+  )
+  useEffect(() => {
+    const archived = (event: Event) => {
+      if (event instanceof CustomEvent && typeof event.detail?.channelId === 'string')
+        void onArchivedChannel(event.detail.channelId)
+    }
+    window.addEventListener('kodera:workspace-channel-archived', archived)
+    return () => window.removeEventListener('kodera:workspace-channel-archived', archived)
+  }, [onArchivedChannel])
   useEffect(() => {
     const command = (event: Event) => {
       if (event instanceof CustomEvent && event.detail === 'developer') {
@@ -510,6 +569,11 @@ function LiveWorkspace({
 
   return (
     <>
+      {!store ? (
+        <Suspense fallback={null}>
+          <LazyLiveWorkspaceRoles organisationId={organisationId} onChange={setWorkspaceRoles} />
+        </Suspense>
+      ) : null}
       {espace.problem === undefined ? null : (
         <div className="px-6 pt-4 narrow:px-0">
           <OpenEspaceProblem entry={espace} />
@@ -521,6 +585,9 @@ function LiveWorkspace({
         organisationName={organisationName}
         workspace={liveWorkspace}
         channelId={channelId}
+        membershipRole={membershipRole}
+        workspaceRoles={workspaceRoles}
+        {...(!store ? { onManageChannel: setManageChannelId } : {})}
         {...(session ? { session } : {})}
         {...(store ? { store } : {})}
         {...(accountName === undefined ? {} : { accountName })}
@@ -608,7 +675,26 @@ function LiveWorkspace({
         activeCanvasMode={canvas}
         onChangeCanvasMode={setCanvas}
         organisationActionSlot={actions}
-        {...(store?.addChannel ? { onCreateInCategory: setCreateCategory } : {})}
+        {...(store?.addChannel || (!store && administrator)
+          ? { onCreateInCategory: setCreateCategory }
+          : {})}
+        sidebarActionSlot={
+          !store &&
+          ((administrator && workspace.categories.length === 0) ||
+            workspace.allow_member_channel_creation === true) ? (
+            <Button
+              variant="secondary"
+              size="sm"
+              onClick={() => {
+                creation.current = null
+                setCreatedChannelId(undefined)
+                setCreateCategory(null)
+              }}
+            >
+              {channelCreationMessages[i18n.resolvedLanguage === 'en' ? 'en' : 'fr'].create}
+            </Button>
+          ) : undefined
+        }
         docsCanvasSlot={
           channel ? (
             <DocsWorkspacePanel
@@ -660,16 +746,141 @@ function LiveWorkspace({
         }}
         {...(store ? {} : { onReconnect: () => void espace.open() })}
       />
-      {createCategory ? (
+      {manageChannelId !== null ? (
+        <Suspense fallback={null}>
+          <LazyChannelManageDialog
+            organisationId={organisationId}
+            channelId={manageChannelId}
+            onClose={() => setManageChannelId(null)}
+            onArchived={onArchivedChannel}
+          />
+        </Suspense>
+      ) : null}
+      {createCategory !== undefined ? (
         <Suspense fallback={null}>
           <LazyChannelCreateDialog
             open
             category={createCategory}
-            existingNames={liveWorkspace.categories.flatMap((category) =>
-              category.channels.map((item) => item.name)
-            )}
-            onClose={() => setCreateCategory(null)}
-            onCreate={(name, kind, options) => {
+            live={!store}
+            canAdminister={administrator}
+            existingNames={everyChannel(liveWorkspace)
+              .filter((item) => item.id !== createdChannelId)
+              .map((item) => item.name)}
+            onClose={() => {
+              const abandoned =
+                creation.current?.needsRestriction && creation.current.channelId
+                  ? creation.current.channelId
+                  : undefined
+              setCreateCategory(undefined)
+              creation.current = null
+              setCreatedChannelId(undefined)
+              if (abandoned && !store) {
+                void import('./structureApi')
+                  .then((api) => api.archiveWorkspaceChannel(organisationId, abandoned))
+                  .finally(() =>
+                    Promise.all([
+                      queryClient.invalidateQueries({ queryKey: ['workspace', organisationId] }),
+                      queryClient.invalidateQueries({
+                        queryKey: ['workspace-iam', organisationId],
+                      }),
+                    ])
+                  )
+              }
+            }}
+            onCreate={async (name, kind, options) => {
+              if (!store) {
+                const api = await import('./structureApi')
+                const draft = {
+                  category_id: administrator ? (createCategory?.id ?? null) : null,
+                  name,
+                  kind,
+                  topic: options.topic,
+                  confidential: administrator && options.confidential === true,
+                }
+                const signature = JSON.stringify({ ...draft, access: options.access })
+                if (!creation.current?.channelId && creation.current?.signature !== signature)
+                  creation.current = { signature, key: crypto.randomUUID() }
+                const intention = creation.current!
+                if (!intention.channelId) {
+                  try {
+                    const created = await api.createWorkspaceChannel(
+                      organisationId,
+                      draft,
+                      intention.key
+                    )
+                    intention.channelId = created.id
+                    intention.createdDraft = {
+                      category_id: draft.category_id,
+                      name: draft.name,
+                      topic: draft.topic,
+                    }
+                    intention.needsRestriction = administrator && options.access === 'invite'
+                    setCreatedChannelId(created.id)
+                  } catch (error) {
+                    if (api.isFinalStructureFailure(error)) creation.current = null
+                    throw error
+                  }
+                } else if (
+                  intention.createdDraft &&
+                  (intention.createdDraft.name !== draft.name ||
+                    intention.createdDraft.topic !== draft.topic ||
+                    intention.createdDraft.category_id !== draft.category_id)
+                ) {
+                  const admin = await api.getWorkspaceAdministration(organisationId)
+                  const current = [
+                    ...admin.categories.flatMap((category) => category.channels),
+                    ...admin.uncategorised_channels,
+                  ].find((entry) => entry.id === intention.channelId)
+                  if (current) {
+                    await api.patchWorkspaceChannel(
+                      organisationId,
+                      intention.channelId,
+                      {
+                        name: draft.name,
+                        topic: draft.topic,
+                        category_id: draft.category_id,
+                      },
+                      current.etag
+                    )
+                    intention.createdDraft = {
+                      category_id: draft.category_id,
+                      name: draft.name,
+                      topic: draft.topic,
+                    }
+                  }
+                }
+                intention.needsRestriction = administrator && options.access === 'invite'
+                if (administrator && options.access === 'invite') {
+                  const access = await api.getChannelAccess(organisationId, intention.channelId)
+                  await api.patchChannelAccess(
+                    organisationId,
+                    intention.channelId,
+                    {
+                      mode: 'explicit',
+                      policy: {
+                        ...access,
+                        visibility: 'restricted',
+                        allow_members: membershipId
+                          ? [...new Set([...access.allow_members, membershipId])]
+                          : access.allow_members,
+                      },
+                    },
+                    access.etag
+                  )
+                  intention.needsRestriction = false
+                }
+                await Promise.all([
+                  queryClient.invalidateQueries({ queryKey: ['workspace', organisationId] }),
+                  queryClient.invalidateQueries({ queryKey: ['workspace-iam', organisationId] }),
+                ])
+                setCreateCategory(undefined)
+                creation.current = null
+                setCreatedChannelId(undefined)
+                setCanvas('chat')
+                await navigation.onNavigateChannel(intention.channelId)
+                return
+              }
+              if (!createCategory) return
               const created: WorkspaceChannel & { access: 'members' | 'invite' } = {
                 id: `local-${crypto.randomUUID()}`,
                 name,
@@ -686,7 +897,7 @@ function LiveWorkspace({
                 ...previous,
                 [createCategory.id]: [...(previous[createCategory.id] ?? []), created],
               }))
-              setCreateCategory(null)
+              setCreateCategory(undefined)
               setCanvas('chat')
               void navigation.onNavigateChannel(created.id)
             }}
@@ -893,6 +1104,7 @@ export function WorkspaceScreen() {
               serverSlug={serverSlug}
               actions={actions}
               accountName={accountName}
+              membershipRole={membership.role}
             />
           ) : live !== undefined ? (
             <LiveWorkspace
@@ -908,6 +1120,7 @@ export function WorkspaceScreen() {
               serverSlug={live.serverSlug}
               actions={actions}
               accountName={accountName}
+              membershipRole={membership.role}
               ownerId={me.id}
               membershipId={membership.membership_id}
               membershipActive={membership.state === 'active'}

@@ -1,3 +1,4 @@
+import type { WorkspaceRoleProjection } from '../workspace/roleProjection'
 import type { KeyboardEvent, MouseEvent } from 'react'
 import { useTranslation } from 'react-i18next'
 import { Button } from '../../ui/Button/Button'
@@ -7,6 +8,7 @@ import type { profileMessages } from '../profile/profileMessages'
 import { UserProfilePopover, type MemberProfile } from '../profile/UserProfilePopover'
 import type { MemberView } from './matrix/store'
 import { MemberAvatar } from './MemberAvatar'
+import { isOpaqueLocalpart } from './memberName'
 
 export interface EspaceSidebarResizerProps {
   testId: string
@@ -78,6 +80,7 @@ export interface EspaceMembersPanelProps {
   demoRosterLabel: string
   demoPresenceLabel: string
   profileCopy: ReturnType<typeof profileMessages>
+  workspaceRoles?: WorkspaceRoleProjection | undefined
   roster: readonly MemberView[]
   memberProfile: (member: MemberView) => MemberProfile
   viewerId: string
@@ -96,6 +99,7 @@ export function EspaceMembersPanel({
   demoPresenceLabel,
   profileCopy,
   roster,
+  workspaceRoles,
   memberProfile,
   viewerId,
   canWrite,
@@ -104,6 +108,54 @@ export function EspaceMembersPanel({
   onClose,
 }: EspaceMembersPanelProps) {
   const { t } = useTranslation()
+  const viewerColon = viewerId.indexOf(':')
+  const viewerServer = viewerColon === -1 ? '' : viewerId.slice(viewerColon + 1).toLowerCase()
+  const assignedRoles = (member: MemberProfile) => {
+    if (member.role === 'partner') return []
+    const colon = member.userId.indexOf(':')
+    const memberServer = colon === -1 ? '' : member.userId.slice(colon + 1).toLowerCase()
+    if (!simulation && viewerServer !== '' && memberServer !== '' && memberServer !== viewerServer)
+      return []
+    const localpart = member.userId.startsWith('@')
+      ? (member.userId.slice(1).split(':')[0]?.toLowerCase() ?? '')
+      : ''
+    const byPerson = localpart ? workspaceRoles?.rolesByPersonId?.get(localpart) : undefined
+    if (byPerson !== undefined) return byPerson
+    if (isOpaqueLocalpart(localpart)) return []
+    return workspaceRoles?.rolesByDisplayName?.get(member.name) ?? []
+  }
+  const rankedRoles = (workspaceRoles?.roles ?? [])
+    .filter((role) => role.is_hoisted && !role.is_default)
+    .slice()
+    .sort((a, b) => b.position - a.position || a.name.localeCompare(b.name))
+  const profiles = roster.map(memberProfile)
+  const hoisted = new Set<string>()
+  const groups = rankedRoles.flatMap((role) => {
+    const members = profiles.filter(
+      (member) =>
+        member.presence !== 'offline' &&
+        !hoisted.has(member.userId) &&
+        assignedRoles(member).some((assigned) => assigned.id === role.id)
+    )
+    members.forEach((member) => hoisted.add(member.userId))
+    return members.length ? [{ key: role.id, label: role.name, members }] : []
+  })
+  for (const group of ['maintainer', 'core', 'admin', 'partner', 'member', 'offline'] as const) {
+    const members = profiles.filter(
+      (member) =>
+        !hoisted.has(member.userId) &&
+        (group === 'offline'
+          ? member.presence === 'offline'
+          : member.presence !== 'offline' && member.role === group)
+    )
+    const label =
+      group === 'offline'
+        ? profileCopy.offlineGroup
+        : group === 'admin'
+          ? t('console.workspace.members.admins')
+          : profileCopy[group]
+    if (members.length) groups.push({ key: group, label, members })
+  }
   return (
     // eslint-disable-next-line jsx-a11y/no-noninteractive-element-interactions
     <aside
@@ -146,23 +198,9 @@ export function EspaceMembersPanel({
           {roster.filter((member) => memberProfile(member).presence === 'offline').length})
         </span>
       </div>
-      {(['maintainer', 'core', 'admin', 'partner', 'member', 'offline'] as const).map((group) => {
-        const members = roster
-          .map(memberProfile)
-          .filter((member) =>
-            group === 'offline'
-              ? member.presence === 'offline'
-              : member.presence !== 'offline' && member.role === group
-          )
-        if (members.length === 0) return null
-        const label =
-          group === 'offline'
-            ? profileCopy.offlineGroup
-            : group === 'admin'
-              ? t('console.workspace.members.admins')
-              : profileCopy[group]
+      {groups.map(({ key, label, members }) => {
         return (
-          <section key={group} aria-label={label} className="flex flex-col gap-2">
+          <section key={key} aria-label={label} className="flex flex-col gap-2">
             <h3 className="text-xs font-semibold text-c-ink-3">
               {label} · {members.length}
             </h3>
@@ -200,6 +238,31 @@ export function EspaceMembersPanel({
                         <span className="flex min-w-0 flex-1 flex-col gap-1">
                           <span className="truncate text-sm font-medium text-c-ink-2">
                             {member.name}
+                            {assignedRoles(member)
+                              .filter((role) => !role.is_default)
+                              .map((role) => (
+                                <span
+                                  key={role.id}
+                                  className="ml-1 inline-flex items-center gap-1 text-xs"
+                                  title={role.name}
+                                >
+                                  <span
+                                    aria-hidden="true"
+                                    ref={cssProperty(
+                                      'background-color',
+                                      /^#[0-9a-fA-F]{6}$/u.test(role.color) ? role.color : undefined
+                                    )}
+                                    className="inline-block h-2 w-2 rounded-full bg-c-ink-3"
+                                  />
+                                  {role.kind === 'tag' ? (
+                                    <span className="rounded-full border border-c-border px-1 text-c-ink-2">
+                                      {role.name}
+                                    </span>
+                                  ) : (
+                                    <span className="sr-only">{role.name}</span>
+                                  )}
+                                </span>
+                              ))}
                           </span>
                           <span className="truncate text-xs text-c-ink-3">
                             {member.status || profileCopy[member.presence]}

@@ -8,8 +8,22 @@ import type { OrganisationRole } from '../../app/Sidebar'
 const role: OrganisationRole = 'org_member'
 
 vi.mock('./WorkspaceSettings', () => ({
-  default: ({ mode, initialSection }: { mode: string; initialSection: string }) => (
-    <div role="dialog" aria-label="Settings" data-mode={mode} data-section={initialSection} />
+  default: ({
+    mode,
+    initialSection,
+    initialChannelId,
+  }: {
+    mode: string
+    initialSection: string
+    initialChannelId?: string
+  }) => (
+    <div
+      role="dialog"
+      aria-label="Settings"
+      data-mode={mode}
+      data-section={initialSection}
+      data-channel={initialChannelId}
+    />
   ),
 }))
 it('retires an open portal when authentication ends while the shell stays mounted', async () => {
@@ -83,4 +97,31 @@ it('ignores a section that does not exist', async () => {
   })
   await Promise.resolve()
   expect(screen.queryByRole('dialog')).toBeNull()
+})
+
+it('carries channel identity into administration and resets it for other openings', async () => {
+  const adminRole: OrganisationRole = 'org_admin'
+  render(
+    <WorkspaceSettingsHost
+      org="community"
+      organisationId="org-community"
+      organisationName="Community"
+      displayName="Member"
+      role={adminRole}
+    />
+  )
+  act(() =>
+    window.dispatchEvent(
+      new CustomEvent(WORKSPACE_COMMAND_EVENT, {
+        detail: { command: 'admin', section: 'channels', channelId: 'target-channel' },
+      })
+    )
+  )
+  const dialog = await screen.findByRole('dialog', { name: 'Settings' })
+  expect(dialog).toHaveAttribute('data-channel', 'target-channel')
+  expect(dialog).toHaveAttribute('data-mode', 'admin')
+  act(() => openWorkspaceCommand('settings'))
+  expect(await screen.findByRole('dialog', { name: 'Settings' })).not.toHaveAttribute(
+    'data-channel'
+  )
 })

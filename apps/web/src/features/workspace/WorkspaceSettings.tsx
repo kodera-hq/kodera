@@ -532,10 +532,12 @@ export default function WorkspaceSettings({
   onClose,
   returnFocus,
   initialSection = 'profile',
+  initialChannelId,
   mode: initialMode,
 }: WorkspaceSettingsProps & {
   onClose: () => void
   returnFocus: RefObject<HTMLElement | null>
+  initialChannelId?: string | undefined
   initialSection?: Section
   mode?: SettingsMode
 }) {
@@ -720,7 +722,13 @@ export default function WorkspaceSettings({
       case 'roles':
         return <WorkspaceRolesPanel organisationId={organisationId} authority={authority} />
       case 'channels':
-        return <ChannelOverridesPanel organisationId={organisationId} authority={authority} />
+        return (
+          <ChannelOverridesPanel
+            organisationId={organisationId}
+            authority={authority}
+            initialChannelId={initialChannelId}
+          />
+        )
       case 'invites':
         return canManage ? (
           <InvitesPanel organisationId={organisationId} authority={authority} />

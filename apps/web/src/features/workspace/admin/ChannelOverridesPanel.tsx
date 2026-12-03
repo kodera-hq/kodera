@@ -1,3 +1,7 @@
+import { getWorkspaceAdministration } from '../structureApi'
+import { administrationKey, adminChannels, ChannelBaseAccess } from '../ChannelManageDialog'
+import { ChannelStructurePanel } from './ChannelStructurePanel'
+import type { ChannelChoice } from './useIam'
 // Administration › Salons & permissions: for one channel and one role, each capability is
 // allowed, inherited from the role, or denied. The whole channel's overrides are replaced in one
 // PUT — Core keeps allow and deny disjoint and applies the replacement atomically.
@@ -53,7 +57,7 @@ export function mayOverride(authority: RoleAuthority, capability: WorkspaceCapab
 }
 
 const STATES: readonly OverrideState[] = ['allow', 'inherit', 'deny']
-const GLYPH: Record<OverrideState, string> = { allow: '✓', inherit: '/', deny: '✕' }
+const GLYPH: Record<OverrideState, string> = { allow: '✓', inherit: '⁄', deny: '✕' }
 const TONE: Record<OverrideState, string> = {
   allow: 'aria-checked:bg-c-ok-soft aria-checked:text-c-ok-ink',
   inherit: 'aria-checked:bg-c-muted aria-checked:text-c-ink',
@@ -122,17 +126,79 @@ export function TriState({
 export function ChannelOverridesPanel({
   organisationId,
   authority,
+  initialChannelId,
 }: {
   organisationId: string
   authority: RoleAuthority
+  initialChannelId?: string | undefined
+}) {
+  const fallback = useWorkspaceChannels(organisationId)
+  const copy = useAdminCopy()
+  const administration = useQuery({
+    queryKey: administrationKey(organisationId),
+    queryFn: () => getWorkspaceAdministration(organisationId),
+    enabled: authority.owner || authority.admin,
+    retry: retryUnlessUnsupported,
+  })
+  const [accessChannelId, setAccessChannelId] = useState(initialChannelId)
+  const channels =
+    (authority.owner || authority.admin) && administration.data
+      ? adminChannels(administration.data).filter((channel) => channel.lifecycle === 'active')
+      : fallback
+  const accessChannel = channels.find((item) => item.id === accessChannelId) ?? channels[0]
+  return (
+    <>
+      {administration.data && (authority.owner || authority.admin) ? (
+        <ChannelStructurePanel
+          organisationId={organisationId}
+          administration={administration.data}
+        />
+      ) : null}
+      {administration.isError && !isIamUnsupported(administration.error) ? (
+        <Notice tone="bad" text={problemText(administration.error, copy)} />
+      ) : null}
+      {accessChannel ? (
+        <Panel title={copy.channel}>
+          <Select
+            label={copy.channel}
+            value={accessChannel.id}
+            options={channels.map((item) => ({ value: item.id, label: item.name }))}
+            onValueChange={setAccessChannelId}
+          />
+          {administration.data && (authority.owner || authority.admin) ? (
+            <ChannelBaseAccess
+              organisationId={organisationId}
+              channelId={accessChannel.id}
+              kind={accessChannel.kind}
+            />
+          ) : null}
+        </Panel>
+      ) : null}
+      <ChannelRoleOverrides
+        organisationId={organisationId}
+        authority={authority}
+        channels={channels}
+        selectedChannelId={accessChannel?.id}
+      />
+    </>
+  )
+}
+function ChannelRoleOverrides({
+  organisationId,
+  authority,
+  channels,
+  selectedChannelId,
+}: {
+  organisationId: string
+  authority: RoleAuthority
+  channels: readonly ChannelChoice[]
+  selectedChannelId: string | undefined
 }) {
   const copy = useAdminCopy()
   const client = useQueryClient()
-  const channels = useWorkspaceChannels(organisationId)
   const roles = useWorkspaceRoles(organisationId)
-  const [channelId, setChannelId] = useState<string | undefined>(undefined)
   const [roleId, setRoleId] = useState<string | undefined>(undefined)
-  const channel = channelId ?? channels[0]?.id
+  const channel = selectedChannelId
   const role = roleId ?? roles.data?.roles[0]?.id
   const overrides = useQuery({
     queryKey: iamKeys.overrides(organisationId, channel ?? ''),
@@ -158,7 +224,12 @@ export function ChannelOverridesPanel({
     const kind = selectedChannel?.kind ?? 'text'
     const enforced: ReadonlySet<WorkspaceCapability> =
       kind === 'audio'
-        ? new Set<WorkspaceCapability>(['channel.view', 'media.connect', 'media.speak'])
+        ? new Set<WorkspaceCapability>([
+            'channel.view',
+            'message.post',
+            'media.connect',
+            'media.speak',
+          ])
         : new Set<WorkspaceCapability>(['channel.view', 'message.post'])
     return CAPABILITY_GROUPS.flatMap((group) => {
       const items = group.items.filter((item) => enforced.has(item))
@@ -218,18 +289,6 @@ export function ChannelOverridesPanel({
   return (
     <Panel title={copy.sections.channels} hint={copy.channelsHint}>
       <div className="grid grid-cols-2 gap-3 narrow:grid-cols-1">
-        <Select
-          label={copy.channel}
-          {...(channel === undefined ? {} : { value: channel })}
-          options={channels.map((item) => ({
-            value: item.id,
-            label: `${item.kind === 'audio' ? '🔊' : '#'} ${item.name}`,
-          }))}
-          onValueChange={(value) => {
-            setChannelId(value)
-            setNotice({ text: '', tone: 'neutral' })
-          }}
-        />
         <Select
           label={copy.role}
           {...(role === undefined ? {} : { value: role })}

@@ -257,6 +257,9 @@ function protocol() {
       if (method === 'GET' && corePath === `/organisations/${ORG}/workspace`) {
         return json(workspace)
       }
+      if (method === 'GET' && corePath === `/organisations/${ORG}/workspace/roles`) {
+        return json({ data: [], assignments: [] })
+      }
       // The workspace's tenant: its slug names the homeserver (`SERVER`), and it is open.
       if (method === 'GET' && corePath === `/organisations/${ORG}/tenants`) {
         return json({
