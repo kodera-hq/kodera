@@ -318,13 +318,77 @@ class Handlers:
                 outcome = _failed(
                     "internal_error", "the agent failed unexpectedly; see the agent log"
                 )
+        channel_scopes_applied = 0
+        failed_channel_ids: list[str] = []
+        channel_problems: list[str] = []
+        channel_error_code: str | None = None
         if self._channels is not None:
             for scope_id in self._state.channel_scopes():
                 stored = self._state.channel_set(scope_id=scope_id)
                 if stored is None:
                     continue
+                channel_scopes_applied += 1
+                scope_label = scope_id or "default"
                 try:
-                    self.apply_channels(stored, full=True)
+                    channel_outcome = self.apply_channels(stored, full=True)
                 except Exception:  # noqa: BLE001 - as in handle
                     log.exception("re-applying channel set %s failed", stored.get("revision"))
+                    channel_error_code = "internal_error"
+                    channel_problems.append(
+                        f"{scope_label}: the agent failed unexpectedly; see the agent log"
+                    )
+                    continue
+                if channel_outcome.status != "succeeded":
+                    scope_failed = (channel_outcome.artefacts or {}).get("failed_channel_ids", [])
+                    for cid in scope_failed:
+                        if isinstance(cid, str) and cid not in failed_channel_ids:
+                            failed_channel_ids.append(cid)
+                    channel_error_code = (
+                        channel_error_code or channel_outcome.error_code or "service_unhealthy"
+                    )
+                    channel_problems.append(
+                        f"{scope_label}: {channel_outcome.detail or 'channel convergence failed'}"
+                    )
+        if channel_problems:
+            failed_count = len(failed_channel_ids)
+            failed_scopes = len(channel_problems)
+            log.warning(
+                "re-applying channel sets finished with errors: failed_channels=%d failed_scopes=%d (%s)",
+                failed_count,
+                failed_scopes,
+                "; ".join(channel_problems),
+            )
+            base_artefacts = dict(outcome.artefacts) if (outcome and outcome.artefacts) else {}
+            detail_parts = []
+            if outcome is not None and outcome.status != "succeeded" and outcome.detail:
+                detail_parts.append(outcome.detail)
+            detail_parts.append(f"failed_channels={failed_count}")
+            detail_parts.append(f"failed_scopes={failed_scopes}")
+            detail_parts.extend(channel_problems)
+            error_code = (
+                outcome.error_code
+                if (outcome is not None and outcome.status != "succeeded" and outcome.error_code)
+                else (channel_error_code or "service_unhealthy")
+            )
+            return Outcome(
+                "failed",
+                error_code,
+                "; ".join(detail_parts)[:2000],
+                {
+                    **base_artefacts,
+                    "failed_channels": failed_count,
+                    "failed_scopes": failed_scopes,
+                    "failed_channel_ids": sorted(failed_channel_ids),
+                },
+            )
+        if channel_scopes_applied > 0:
+            if outcome is None:
+                return Outcome("succeeded", artefacts={"failed_channels": 0})
+            if outcome.artefacts is not None:
+                return Outcome(
+                    outcome.status,
+                    outcome.error_code,
+                    outcome.detail,
+                    {**outcome.artefacts, "failed_channels": 0},
+                )
         return outcome

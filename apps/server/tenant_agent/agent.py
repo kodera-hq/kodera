@@ -31,7 +31,12 @@ class Agent:
     def reapply(self) -> Outcome | None:
         outcome = self._handlers.reapply()
         if outcome is not None:
-            log.info("re-applied the member set in force: %s", outcome.status)
+            failed_channels = (outcome.artefacts or {}).get("failed_channels", 0)
+            log.info(
+                "re-applied sets in force: %s (failed_channels=%s)",
+                outcome.status,
+                failed_channels,
+            )
         return outcome
 
     @property

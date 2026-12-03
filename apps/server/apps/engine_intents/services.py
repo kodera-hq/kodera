@@ -676,23 +676,27 @@ def _as_command(command: EngineCommand) -> dict[str, Any]:
         organisation = channel_set.organisation
         scoped_shared = organisation.shared_realm and not organisation.is_default_community
         channels = channel_set.channels
-        if scoped_shared:
-            from apps.workspaces.channel_sets import (
-                durable_channel_room_bindings,
-                legacy_deleted_channel_ids,
-            )
+        if channels:
+            from apps.workspaces.channel_sets import durable_channel_room_bindings
 
-            # Read Core's current durable bindings even for sets emitted before scoping
-            # was fixed. Agent-local cache alone cannot authorize legacy policy repair.
+            # Read Core's current durable bindings across all workspaces (including the
+            # canonical Community host and dedicated realms) even for sets emitted before
+            # scoping or durable v12 bindings existed. Agent-local cache alone cannot
+            # authorize legacy policy repair or clear a disputed room fence.
             rooms = durable_channel_room_bindings(
                 organisation_id=channel_set.organisation_id,
                 channel_ids=[UUID(channel["channel_id"]) for channel in channels],
             )
             channels = [
-                {**channel, **({"matrix_room_id": room} if room else {})}
+                {
+                    **{k: v for k, v in channel.items() if k != "matrix_room_id"},
+                    **({"matrix_room_id": room} if room else {}),
+                }
                 for channel in channels
                 for room in [rooms.get(UUID(channel["channel_id"]))]
             ]
+        if scoped_shared:
+            from apps.workspaces.channel_sets import legacy_deleted_channel_ids
         payload = {
             "revision": channel_set.revision,
             "all_members": channel_set.all_members,

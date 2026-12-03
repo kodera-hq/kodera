@@ -108,7 +108,15 @@ class Periodic:
 
 def main(argv: list[str]) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
-    mode = argv[1] if len(argv) > 1 else "run"
+    args = argv[1:]
+    strict = False
+    if "--strict" in args:
+        strict = True
+        args = [arg for arg in args if arg != "--strict"]
+    mode = args[0] if args else "run"
+    if len(args) > 1 or mode not in ("run", "once", "reapply") or (strict and mode != "reapply"):
+        print("usage: python -m tenant_agent [run|once|reapply [--strict]]", file=sys.stderr)
+        return 2
     try:
         config = Config.from_env(os.environ)
     except ConfigError as exc:
@@ -124,10 +132,16 @@ def main(argv: list[str]) -> int:
         return 0
     if mode == "reapply":
         outcome = agent.reapply()
-        return 0 if outcome is None or outcome.status == "succeeded" else 1
-    if mode != "run":
-        print("usage: python -m tenant_agent [run|once|reapply]", file=sys.stderr)
-        return 2
+        if outcome is not None and outcome.status != "succeeded":
+            failed_channels = (outcome.artefacts or {}).get("failed_channels", 0)
+            failed_scopes = (outcome.artefacts or {}).get("failed_scopes", 0)
+            print(
+                f"tenant_agent: reapply failed (failed_channels={failed_channels}, "
+                f"failed_scopes={failed_scopes}): {outcome.detail or outcome.error_code}",
+                file=sys.stderr,
+            )
+            return 1
+        return 0
     server = make_server(
         config.webhook_bind, config.webhook_port, guard, config.livekit_key, config.livekit_secret
     )
