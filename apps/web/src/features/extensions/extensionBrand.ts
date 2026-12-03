@@ -25,5 +25,6 @@ export const EXTENSION_BRANDS = {
   'io.kodera.ext.notion-workspace-bridge': 'notion',
   'io.kodera.ext.gdrive-document-share': 'googledrive',
   'io.kodera.ext.microsoft-teams-bridge': 'webhook',
+  'io.kodera.ext.ipfs-public-drive': 'documents',
   'io.kodera.ext.social-pulse-bridge': 'instagram',
 } as const satisfies Record<OfficialExtensionId, BrandName>

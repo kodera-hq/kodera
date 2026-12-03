@@ -1,0 +1,29 @@
+{
+  "schema": "kodera.extension.v1",
+  "schemaVersion": "kodera.extension.v1",
+  "id": "io.kodera.ext.ipfs-public-drive",
+  "name": "IPFS Public Drive Artifacts (Experimental)",
+  "version": "0.1.0",
+  "description": "Expérimental : calcul et vérification d'identifiants CIDv1 (raw / sha2-256) pour les artefacts publics du Drive, refusés dans les salons confidentiels, restreints ou privés.",
+  "permissions": [
+    "messages:write",
+    "commands:register",
+    "webhooks:incoming"
+  ],
+  "scopes": [
+    "messages:write",
+    "commands:register",
+    "webhooks:incoming"
+  ],
+  "events": [
+    "command.invoked"
+  ],
+  "commands": [
+    {
+      "command": "/ipfs-cid",
+      "name": "/ipfs-cid",
+      "description": "Expérimental : inspecter ou vérifier un CIDv1 d'artefact public du Drive (salons publics non confidentiels uniquement)"
+    }
+  ],
+  "webhookUrl": "https://extensions.example.org/hooks/ipfs-public-drive"
+}

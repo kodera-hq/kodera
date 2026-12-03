@@ -26,6 +26,22 @@ export interface DriveWorkspaceContextValue {
   readonly channels: readonly (ChannelSearchEntry & {
     readonly is_confidential?: boolean | undefined
     readonly isConfidential?: boolean | undefined
+    /**
+     * Core `ChannelAccess.visibility`, when known: `restricted` keeps public-only features off.
+     * Core's member-facing channel list does not always send it: absence proves nothing.
+     */
+    readonly visibility?: 'organisation' | 'restricted' | undefined
+    /**
+     * The agent contract's channel audience, when known: `listed` is a restricted channel.
+     * Public-only features (experimental IPFS) need an explicit `all`; absence is a refusal.
+     */
+    readonly audience?: 'all' | 'listed' | undefined
+    /** With `audience: 'all'`, the members the channel still excludes: any one is a refusal. */
+    readonly denied?: readonly string[] | undefined
+    /** Explicit attestation that the channel is open to every member, when no audience is sent. */
+    readonly publicUnrestricted?: boolean | undefined
+    /** Core's confidential algorithm (`io.kodera.mls.v1`) for an MLS channel. */
+    readonly confidential?: string | boolean | null | undefined
   })[]
   readonly documents: readonly ChannelDoc[]
   readonly activeChannelId: string | undefined
