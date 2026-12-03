@@ -106,7 +106,7 @@ fresh() {
   cp -R "$root/App" "$work/App"
   mkdir "$work/Config"
   # Tracked files only: a developer's untracked Local.xcconfig is not under test.
-  cp "$root/Config/Kodera.xcconfig" "$root/Config/Local.xcconfig.example" "$work/Config/"
+  cp "$root/Config/Kodera.xcconfig" "$root/Config/Local.xcconfig.example" "$root/Config/ExportOptions.plist" "$work/Config/"
   cp "$root/project.yml" "$work/project.yml"
   # Manifests and sources only: build products and resolved dependencies are not under test.
   if [ -d "$work/packages" ]; then rm -r -- "$work/packages"; fi
@@ -668,6 +668,56 @@ PY
 expect_refusal "a legacy cobalt (#2B4BDB) AppIcon-1024.png background" 1 \
   "AppIcon-1024.png background must be exact Noir 950 (#08090A), never blue or light"
 
+# ── store distribution (TestFlight privacy manifest + ExportOptions) ───────
+fresh; edit_plist Info.plist 'del d["ITSAppUsesNonExemptEncryption"]'
+expect_refusal "missing ITSAppUsesNonExemptEncryption in Info.plist" 1 \
+  "Info.plist must declare ITSAppUsesNonExemptEncryption = false for TestFlight export compliance"
+
+fresh; edit_plist PrivacyInfo.xcprivacy 'd["NSPrivacyTracking"] = True'
+expect_refusal "NSPrivacyTracking enabled in PrivacyInfo.xcprivacy" 1 \
+  "App/PrivacyInfo.xcprivacy must declare NSPrivacyTracking = false"
+
+fresh; edit_plist PrivacyInfo.xcprivacy 'd["NSPrivacyCollectedDataTypes"] = []'
+expect_refusal "missing collected data types in PrivacyInfo.xcprivacy" 1 \
+  "App/PrivacyInfo.xcprivacy must declare non-tracking AppFunctionality collected data types"
+
+fresh; edit_plist PrivacyInfo.xcprivacy 'd["NSPrivacyAccessedAPITypes"] = []'
+expect_refusal "missing UserDefaults CA92.1 declaration in PrivacyInfo.xcprivacy" 1 \
+  "App/PrivacyInfo.xcprivacy must declare NSPrivacyAccessedAPICategoryUserDefaults with reason CA92.1"
+
+fresh
+python3 - "$work/project.yml" <<'PY'
+import sys
+p = sys.argv[1]
+t = open(p, encoding="utf-8").read()
+t = t.replace("      - path: App/PrivacyInfo.xcprivacy\n        buildPhase: resources\n", "")
+open(p, "w", encoding="utf-8").write(t)
+PY
+expect_refusal "missing PrivacyInfo.xcprivacy resource in project.yml" 1 \
+  "project.yml must bundle App/PrivacyInfo.xcprivacy as a resource and exclude it from App sources"
+
+fresh
+python3 - "$work/Config/ExportOptions.plist" <<'PY'
+import plistlib, sys
+p = sys.argv[1]
+d = plistlib.load(open(p, "rb"))
+d["method"] = "ad-hoc"
+plistlib.dump(d, open(p, "wb"))
+PY
+expect_refusal "non-store export method in Config/ExportOptions.plist" 1 \
+  "Config/ExportOptions.plist must bind method = app-store-connect and teamID = UF5852SF57"
+
+fresh
+python3 - "$work/Config/ExportOptions.plist" <<'PY'
+import plistlib, sys
+p = sys.argv[1]
+d = plistlib.load(open(p, "rb"))
+d["teamID"] = "ABCDE12345"
+plistlib.dump(d, open(p, "wb"))
+PY
+expect_refusal "foreign teamID in Config/ExportOptions.plist" 1 \
+  "Config/ExportOptions.plist must bind method = app-store-connect and teamID = UF5852SF57"
+
 # ── could not look ─────────────────────────────────────────────────────────
 # expect_unreadable LABEL — after the mutation was applied.
 expect_unreadable() {
@@ -698,10 +748,16 @@ expect_unreadable "a missing project.yml"
 fresh; rm -r -- "$work/packages"
 expect_unreadable "missing Swift packages"
 
+fresh; rm -- "$work/App/PrivacyInfo.xcprivacy"
+expect_unreadable "a missing PrivacyInfo.xcprivacy"
+
+fresh; rm -- "$work/Config/ExportOptions.plist"
+expect_unreadable "a missing Config/ExportOptions.plist"
+
 fresh
 expect_clean "the copy passes again once restored"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=123
+expected_cases=132
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"
