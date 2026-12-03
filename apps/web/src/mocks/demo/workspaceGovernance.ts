@@ -15,6 +15,16 @@ const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{
 const DEMO_WORKSPACE_ID = '5eed0000-0000-4000-8000-000000000099'
 
 export const GOVERNANCE_DEMO_ROUTES: readonly string[] = [
+  'GET /organisations/:organisation_id/workspace/administration',
+  'POST /organisations/:organisation_id/workspace/categories',
+  'PATCH /organisations/:organisation_id/workspace/categories/:category_id',
+  'DELETE /organisations/:organisation_id/workspace/categories/:category_id',
+  'POST /organisations/:organisation_id/workspace/channels',
+  'PATCH /organisations/:organisation_id/workspace/channels/:channel_id',
+  'POST /organisations/:organisation_id/workspace/channels/:channel_id/actions/archive',
+  'POST /organisations/:organisation_id/workspace/channels/:channel_id/actions/unarchive',
+  'GET /organisations/:organisation_id/workspace/channels/:channel_id/access',
+  'PATCH /organisations/:organisation_id/workspace/channels/:channel_id/access',
   'GET /organisations/:organisation_id/workspace/profile',
   'PATCH /organisations/:organisation_id/workspace/profile',
   'GET /organisations/:organisation_id/workspace/roles',
@@ -146,6 +156,45 @@ export function governanceDemoHandlers(
   const refused = () => problem('https://kodera.io/problems/forbidden')
   const workspace = `${base}/organisations/:organisation_id/workspace`
   return [
+    http.get(`${workspace}/administration`, ({ params }) =>
+      HttpResponse.json(
+        {
+          organisation_id:
+            typeof params.organisation_id === 'string' && UUID_PATTERN.test(params.organisation_id)
+              ? params.organisation_id
+              : ORGANISATION_ID,
+          id: DEMO_WORKSPACE_ID,
+          categories: [],
+          uncategorised_channels: [],
+        } satisfies components['schemas']['WorkspaceAdministration'],
+        { headers: tagged() }
+      )
+    ),
+    http.post(`${workspace}/categories`, refused),
+    http.patch(`${workspace}/categories/:category_id`, refused),
+    http.delete(`${workspace}/categories/:category_id`, refused),
+    http.post(`${workspace}/channels`, refused),
+    http.patch(`${workspace}/channels/:channel_id`, refused),
+    http.post(`${workspace}/channels/:channel_id/actions/archive`, refused),
+    http.post(`${workspace}/channels/:channel_id/actions/unarchive`, refused),
+    http.get(`${workspace}/channels/:channel_id/access`, ({ params }) =>
+      HttpResponse.json(
+        {
+          channel_id:
+            typeof params.channel_id === 'string' && UUID_PATTERN.test(params.channel_id)
+              ? params.channel_id
+              : DEMO_WORKSPACE_ID,
+          mode: 'inherit',
+          visibility: 'organisation',
+          allow_members: [],
+          deny_members: [],
+          read_only: false,
+          listen_only: false,
+        } satisfies components['schemas']['ChannelAccess'],
+        { headers: tagged() }
+      )
+    ),
+    http.patch(`${workspace}/channels/:channel_id/access`, refused),
     http.get(`${workspace}/profile`, () => HttpResponse.json(BLANK_PROFILE, { headers: tagged() })),
     http.patch(`${workspace}/profile`, refused),
     http.get(`${workspace}/roles`, () =>
