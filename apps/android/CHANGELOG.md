@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add wire-compatible KVKB1 recovery-key and passphrase backup codecs, relay admission validation and cross-client refusal vectors, including UTF-8 BOM header rejection.
+
 - Accept domainless Matrix room version 12 IDs alongside legacy IDs without changing their wire values.
 
 - Discard out-of-range attachment metadata without dropping the surrounding message.
