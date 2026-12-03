@@ -3,7 +3,12 @@
 from datetime import datetime
 from uuid import UUID
 
-from .models import EngineAgentCredential, EngineChannelSet, EngineKnownSubject
+from .models import (
+    EngineAgentCredential,
+    EngineChannelSet,
+    EngineChannelSetHead,
+    EngineKnownSubject,
+)
 
 
 def last_heartbeat(*, organisation_id: UUID, tenant_id: UUID) -> datetime | None:
@@ -61,3 +66,13 @@ def has_active_tenant_agent_credential(*, organisation_id: UUID, tenant_id: UUID
         state="active",
         revoked_at__isnull=True,
     ).exists()
+
+
+def channel_set_head_revision(*, organisation_id: UUID) -> int | None:
+    """Current `EngineChannelSetHead.revision` for `organisation_id`, or `None` if uninitialised."""
+    rev = (
+        EngineChannelSetHead.objects.filter(organisation_id=organisation_id)
+        .values_list("revision", flat=True)
+        .first()
+    )
+    return int(rev) if rev is not None else None

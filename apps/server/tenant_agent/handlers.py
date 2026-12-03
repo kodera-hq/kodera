@@ -9,12 +9,12 @@ import re
 from dataclasses import dataclass
 from typing import Any
 
-from .channels import CHANNEL_KIND, Channels, parse as parse_channels
+from .channels import CHANNEL_KIND, Channels, _valid_matrix_room_id, parse as parse_channels
 from .docker_exec import ExecError
 from .engines import Docs, EngineError, Meet
 from .guard import RosterGuard
 from .state import MemberSet, State
-from .synapse import Synapse
+from .synapse import POLICY, Synapse, livekit_room
 
 log = logging.getLogger("tenant_agent")
 MEMBER_KIND = "engine_set_member_subjects"
@@ -77,10 +77,13 @@ class Handlers:
         state: State,
         synapse: Synapse | None = None,
         channels: Channels | None = None,
+        *,
+        reconcile_on_init: bool = True,
     ) -> None:
         self._docs, self._meet, self._guard, self._state = docs, meet, guard, state
         self._synapse, self._channels = synapse, channels
-        self.reconcile_startup()
+        if reconcile_on_init:
+            self.reconcile_startup()
 
     def reconcile_startup(self) -> Outcome | None:
         """Finish disk migration before any command or webhook can enforce a roster.
@@ -318,13 +321,316 @@ class Handlers:
                 outcome = _failed(
                     "internal_error", "the agent failed unexpectedly; see the agent log"
                 )
+        channel_scopes_applied = 0
+        failed_channel_ids: list[str] = []
+        channel_problems: list[str] = []
+        channel_error_code: str | None = None
         if self._channels is not None:
             for scope_id in self._state.channel_scopes():
                 stored = self._state.channel_set(scope_id=scope_id)
                 if stored is None:
                     continue
+                channel_scopes_applied += 1
+                scope_label = scope_id or "default"
                 try:
-                    self.apply_channels(stored, full=True)
+                    channel_outcome = self.apply_channels(stored, full=True)
                 except Exception:  # noqa: BLE001 - as in handle
                     log.exception("re-applying channel set %s failed", stored.get("revision"))
+                    channel_error_code = "internal_error"
+                    channel_problems.append(
+                        f"{scope_label}: the agent failed unexpectedly; see the agent log"
+                    )
+                    continue
+                if channel_outcome.status != "succeeded":
+                    scope_failed = (channel_outcome.artefacts or {}).get("failed_channel_ids", [])
+                    for cid in scope_failed:
+                        if isinstance(cid, str) and cid not in failed_channel_ids:
+                            failed_channel_ids.append(cid)
+                    channel_error_code = (
+                        channel_error_code or channel_outcome.error_code or "service_unhealthy"
+                    )
+                    channel_problems.append(
+                        f"{scope_label}: {channel_outcome.detail or 'channel convergence failed'}"
+                    )
+        if channel_problems:
+            failed_count = len(failed_channel_ids)
+            failed_scopes = len(channel_problems)
+            log.warning(
+                "re-applying channel sets finished with errors: failed_channels=%d failed_scopes=%d (%s)",
+                failed_count,
+                failed_scopes,
+                "; ".join(channel_problems),
+            )
+            base_artefacts = dict(outcome.artefacts) if (outcome and outcome.artefacts) else {}
+            detail_parts = []
+            if outcome is not None and outcome.status != "succeeded" and outcome.detail:
+                detail_parts.append(outcome.detail)
+            detail_parts.append(f"failed_channels={failed_count}")
+            detail_parts.append(f"failed_scopes={failed_scopes}")
+            detail_parts.extend(channel_problems)
+            error_code = (
+                outcome.error_code
+                if (outcome is not None and outcome.status != "succeeded" and outcome.error_code)
+                else (channel_error_code or "service_unhealthy")
+            )
+            return Outcome(
+                "failed",
+                error_code,
+                "; ".join(detail_parts)[:2000],
+                {
+                    **base_artefacts,
+                    "failed_channels": failed_count,
+                    "failed_scopes": failed_scopes,
+                    "failed_channel_ids": sorted(failed_channel_ids),
+                },
+            )
+        if channel_scopes_applied > 0:
+            if outcome is None:
+                return Outcome("succeeded", artefacts={"failed_channels": 0})
+            if outcome.artefacts is not None:
+                return Outcome(
+                    outcome.status,
+                    outcome.error_code,
+                    outcome.detail,
+                    {**outcome.artefacts, "failed_channels": 0},
+                )
         return outcome
+
+    def repair_legacy_rooms(self, *, dry_run: bool = False) -> Outcome:
+        """Operator-only pre-v12 room repair: verify alias, creator, and v1 policy across all
+        stored channel scopes, stamp missing channel_id/organisation_id in Synapse, and clear
+        recorded disputes. Preflight validation is all-or-nothing with zero writes on refusal;
+        if a write fails midway, already-stamped channels are listed in `repaired_channel_ids`
+        so an idempotent re-run can finish remaining rooms. Never invoked by automatic loops."""
+        if self._synapse is None or self._channels is None:
+            return _failed("unsupported_kind", "this agent does not run the Matrix channel engine")
+        if self._state.unreconciled_dedicated_rooms():
+            return _failed(
+                "precondition_failed",
+                "dedicated channel scope migration is incomplete; start or reconcile first",
+            )
+        try:
+            agent_mxid = self._synapse.me()
+        except EngineError as exc:
+            return _failed("service_unhealthy", f"cannot verify agent Matrix identity: {exc}")
+
+        refusals: list[str] = []
+        global_seen_rooms: dict[str, tuple[str, str]] = {}
+        cached_owners_by_room: dict[str, list[tuple[str, str]]] = {}
+        for existing_scope in self._state.channel_scopes():
+            existing_key = existing_scope or "default"
+            for existing_cid, existing_room in self._state.channel_rooms(
+                scope_id=existing_scope
+            ).items():
+                if existing_room:
+                    cached_owners_by_room.setdefault(existing_room, []).append(
+                        (existing_key, existing_cid)
+                    )
+        plan: list[tuple[str | None, str, str, str, dict[str, Any], dict[str, Any]]] = []
+        scopes_out: dict[str, dict[str, str]] = {}
+
+        for scope_id in self._state.channel_scopes():
+            stored = self._state.channel_set(scope_id=scope_id)
+            if stored is None:
+                continue
+            scope_key = scope_id or "default"
+            parsed = parse_channels(stored)
+            if parsed is None:
+                refusals.append(f"{scope_key}: stored channel set is unreadable")
+                continue
+            cached = self._state.channel_rooms(scope_id=scope_id)
+            disputes_map = self._state.channel_disputes(scope_id=scope_id)
+            scope_bindings: dict[str, str] = {}
+            for ch in parsed.channels:
+                cid = ch["channel_id"]
+                try:
+                    resolved = self._synapse.resolve(cid)
+                except EngineError as exc:
+                    refusals.append(f"{scope_key}/{cid}: alias lookup failed ({exc})")
+                    continue
+                cached_room = cached.get(cid)
+                bound_room = ch.get("matrix_room_id")
+                if not resolved or not _valid_matrix_room_id(resolved):
+                    refusals.append(f"{scope_key}/{cid}: canonical alias did not resolve")
+                    continue
+                if cached_room and cached_room != resolved:
+                    refusals.append(
+                        f"{scope_key}/{cid}: alias {resolved} conflicts with cached {cached_room}"
+                    )
+                    continue
+                if bound_room and bound_room != resolved:
+                    refusals.append(
+                        f"{scope_key}/{cid}: alias {resolved} conflicts with Core binding {bound_room}"
+                    )
+                    continue
+                foreign_cached = [
+                    owner
+                    for owner in cached_owners_by_room.get(resolved, [])
+                    if owner != (scope_key, cid)
+                ]
+                if foreign_cached:
+                    refusals.append(
+                        f"{scope_key}/{cid}: room {resolved} cached under {foreign_cached[0][0]}/{foreign_cached[0][1]}"
+                    )
+                    continue
+                conflicting_disputes = sorted(set(disputes_map.get(cid, ())) - {resolved})
+                if conflicting_disputes:
+                    refusals.append(
+                        f"{scope_key}/{cid}: unresolved conflicting room dispute {conflicting_disputes}"
+                    )
+                    continue
+                prior = global_seen_rooms.get(resolved)
+                if prior is not None and prior != (scope_key, cid):
+                    refusals.append(
+                        f"{scope_key}/{cid}: room {resolved} already claimed by {prior[0]}/{prior[1]}"
+                    )
+                    continue
+                global_seen_rooms[resolved] = (scope_key, cid)
+                try:
+                    creator = self._synapse.creator(resolved)
+                    pol = self._synapse.state(resolved, POLICY)
+                except EngineError as exc:
+                    refusals.append(f"{scope_key}/{cid}: Synapse state inspection failed ({exc})")
+                    continue
+                if creator != agent_mxid:
+                    refusals.append(
+                        f"{scope_key}/{cid}: room {resolved} creator {creator!r} != {agent_mxid!r}"
+                    )
+                    continue
+                if (
+                    not pol
+                    or type(pol.get("version")) is not int
+                    or pol.get("version") != 1
+                    or pol.get("kind") not in ("text", "audio")
+                ):
+                    refusals.append(
+                        f"{scope_key}/{cid}: room {resolved} lacks a valid v1 io.kodera.room.policy"
+                    )
+                    continue
+                if pol.get("kind") != ch["kind"]:
+                    refusals.append(
+                        f"{scope_key}/{cid}: room {resolved} policy kind {pol.get('kind')!r} != {ch['kind']!r}"
+                    )
+                    continue
+                pol_cid = pol.get("channel_id")
+                if pol_cid not in (None, "", cid):
+                    refusals.append(
+                        f"{scope_key}/{cid}: room {resolved} policy belongs to channel {pol_cid!r}"
+                    )
+                    continue
+                pol_org = pol.get("organisation_id")
+                if scope_id is not None:
+                    if pol_org not in (None, "", scope_id):
+                        refusals.append(
+                            f"{scope_key}/{cid}: room {resolved} policy belongs to org {pol_org!r}"
+                        )
+                        continue
+                elif pol_org not in (None, ""):
+                    refusals.append(
+                        f"{scope_key}/{cid}: unscoped room {resolved} carries org {pol_org!r}"
+                    )
+                    continue
+                desired_pol = dict(pol)
+                desired_pol["channel_id"] = cid
+                if scope_id is not None:
+                    desired_pol["organisation_id"] = scope_id
+                scope_bindings[cid] = resolved
+                plan.append((scope_id, cid, ch["kind"], resolved, pol, desired_pol))
+            scopes_out[scope_key] = dict(sorted(scope_bindings.items()))
+
+        if refusals:
+            return Outcome(
+                "failed",
+                "precondition_failed",
+                "; ".join(refusals)[:2000],
+                {"dry_run": dry_run, "refusals": refusals},
+            )
+
+        if not dry_run:
+            conflict = self.reconcile_startup()
+            if conflict is not None:
+                return conflict
+
+        repaired_policies = 0
+        cleared_disputes = 0
+        repaired_channel_ids: list[str] = []
+        try:
+            for scope_id, cid, expected_kind, resolved, pol, desired_pol in plan:
+                had_dispute = cid in self._state.channel_disputes(
+                    scope_id=scope_id
+                ) or resolved in self._state.disputed_rooms(scope_id=scope_id)
+                if dry_run:
+                    if desired_pol != pol:
+                        repaired_policies += 1
+                    if had_dispute:
+                        cleared_disputes += 1
+                    continue
+                with self._state.room_lock(livekit_room(resolved)):
+                    if set(self._state.channel_disputes(scope_id=scope_id).get(cid, ())) - {
+                        resolved
+                    }:
+                        raise EngineError(
+                            f"conflicting room dispute recorded concurrently for channel {cid}"
+                        )
+                    if self._synapse.resolve(cid) != resolved:
+                        raise EngineError(f"alias changed concurrently for channel {cid}")
+                    if self._synapse.creator(resolved) != agent_mxid:
+                        raise EngineError(f"creator changed concurrently for room {resolved}")
+                    fresh_pol = self._synapse.state(resolved, POLICY)
+                    if (
+                        not fresh_pol
+                        or type(fresh_pol.get("version")) is not int
+                        or fresh_pol.get("version") != 1
+                        or fresh_pol.get("kind") != expected_kind
+                        or fresh_pol.get("channel_id") not in (None, "", cid)
+                        or (
+                            fresh_pol.get("organisation_id") not in (None, "", scope_id)
+                            if scope_id is not None
+                            else fresh_pol.get("organisation_id") not in (None, "")
+                        )
+                    ):
+                        raise EngineError(f"policy changed concurrently for room {resolved}")
+                    stamped_pol = dict(fresh_pol)
+                    stamped_pol["channel_id"] = cid
+                    if scope_id is not None:
+                        stamped_pol["organisation_id"] = scope_id
+                    if stamped_pol != fresh_pol:
+                        self._synapse.put_state(resolved, POLICY, stamped_pol)
+                        repaired_policies += 1
+                    rooms = self._state.channel_rooms(scope_id=scope_id)
+                    if rooms.get(cid) != resolved:
+                        rooms[cid] = resolved
+                        self._state.keep_channel_rooms(rooms, scope_id=scope_id)
+                    if had_dispute:
+                        self._state.resolve_channel_dispute(
+                            cid, resolved_rooms={resolved}, scope_id=scope_id
+                        )
+                        cleared_disputes += 1
+                    repaired_channel_ids.append(cid)
+        except (EngineError, OSError) as exc:
+            return Outcome(
+                "failed",
+                "service_unhealthy",
+                f"legacy room repair failed during write: {exc}"[:2000],
+                {"repaired_channel_ids": repaired_channel_ids},
+            )
+        except Exception:  # noqa: BLE001 - reported cleanly without traceback
+            log.exception("legacy room repair failed unexpectedly")
+            return Outcome(
+                "failed",
+                "internal_error",
+                "the agent failed unexpectedly; see the agent log",
+                {"repaired_channel_ids": repaired_channel_ids},
+            )
+
+        return Outcome(
+            "succeeded",
+            artefacts={
+                "dry_run": dry_run,
+                "agent": agent_mxid,
+                "verified_channels": len(plan),
+                "repaired_policies": repaired_policies,
+                "cleared_disputes": cleared_disputes,
+                "scopes": scopes_out,
+            },
+        )
