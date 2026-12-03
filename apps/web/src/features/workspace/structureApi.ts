@@ -216,3 +216,18 @@ export async function patchChannelAccess(
 /** A rejected request has a final idempotency outcome; its next intention needs a new key. */
 export const isFinalStructureFailure = (error: unknown): boolean =>
   error instanceof ApiProblem && error.status >= 400 && error.status < 500
+
+export async function deleteWorkspaceChannel(
+  organisationId: string,
+  channelId: string,
+  etag?: string
+): Promise<void> {
+  await governed(
+    coreApi().DELETE('/organisations/{organisation_id}/workspace/channels/{channel_id}', {
+      params: {
+        path: channel(organisationId, channelId),
+        ...(etag === undefined ? {} : { header: { 'If-Match': etag } }),
+      },
+    })
+  )
+}

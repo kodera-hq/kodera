@@ -19,22 +19,25 @@ from .iam import authorize, check_manage, emit_iam_channel_set, mutation_context
 from .iam_validation import validate_permissions
 from .logo import validate_logo
 from .models import (
+    Category,
     Channel,
     ChannelNotice,
     Workspace,
+    WorkspaceCategoryRoleOverride,
     WorkspaceChannelRoleOverride,
     WorkspaceMemberRestriction,
     WorkspaceMemberRole,
 )
 from .moderation import ADMINS, RefusalError, _audit, _storable_text, _text
 from .moderation_wire import tag
+from .role_overrides import (
+    CATEGORY_OVERRIDE_CAPABILITIES,
+    ENFORCED_CHANNEL_OVERRIDE_CAPABILITIES,
+    effective_channel_overrides,
+)
 
 _UNSET = object()
 
-ENFORCED_CHANNEL_OVERRIDE_CAPABILITIES: dict[str, frozenset[str]] = {
-    Channel.Kind.TEXT: frozenset({"channel.view", "message.post"}),
-    Channel.Kind.AUDIO: frozenset({"channel.view", "message.post", "media.connect", "media.speak"}),
-}
 
 PROFILE_TEXT = {"description", "banner_preset", "icon_mxc"}
 PROFILE_CHANNELS = {
@@ -201,14 +204,10 @@ def _caller_role_ids(workspace: Workspace, membership_id: UUID) -> tuple[str, ..
 def _channel_overrides_tuples(
     workspace: Workspace, channel_id: UUID
 ) -> list[tuple[str, tuple[str, ...], tuple[str, ...]]]:
-    return [
-        (str(role_id), tuple(allow), tuple(deny))
-        for role_id, allow, deny in WorkspaceChannelRoleOverride.objects.filter(
-            workspace=workspace, channel_id=channel_id
-        )
-        .order_by("role_id")
-        .values_list("role_id", "allow", "deny")
-    ]
+    channel = Channel.objects.get(workspace=workspace, id=channel_id)
+    return effective_channel_overrides(
+        workspace.id, [(channel.id, channel.category_id, channel.kind, channel.policy_mode)]
+    ).get(channel.id, [])
 
 
 def _check_channel_visible(workspace: Workspace, caller: TenantCaller, channel_id: UUID) -> None:
@@ -304,10 +303,7 @@ def overrides(
             else None
         )
         caller_roles = _caller_role_ids(workspace, caller.membership_id)
-        pre_overrides = [
-            (str(row.role_id), tuple(row.allow), tuple(row.deny))
-            for row in sorted(existing, key=lambda item: str(item.role_id))
-        ]
+        pre_overrides = _channel_overrides_tuples(workspace, channel_id)
         viewed_before = (
             may_view(
                 access,
@@ -332,10 +328,7 @@ def overrides(
             for entry in data
         ]
         WorkspaceChannelRoleOverride.objects.bulk_create(created_rows)
-        post_overrides = [
-            (str(row.role_id), tuple(row.allow), tuple(row.deny))
-            for row in sorted(created_rows, key=lambda item: str(item.role_id))
-        ]
+        post_overrides = _channel_overrides_tuples(workspace, channel_id)
         self_grant = (
             access is not None
             and not viewed_before
@@ -470,3 +463,149 @@ def admin_page(
         "has_more": more,
         "next_cursor": signing.dumps(str(selected[-1].id), salt=salt) if more else None,
     }
+
+
+def _category(workspace: Workspace, category_id: UUID) -> Category:
+    row = Category.objects.filter(workspace=workspace, id=category_id).first()
+    if row is None:
+        raise RefusalError(404)
+    return row
+
+
+def _check_override_rows(workspace: Workspace, caller: TenantCaller, rows: list[Any]) -> None:
+    from .channel_access import expand_override_capabilities
+
+    check_manage(workspace, caller, [row.role for row in rows])
+    for row in rows:
+        check_manage(
+            workspace,
+            caller,
+            [],
+            permissions=expand_override_capabilities([*row.allow, *row.deny]),
+        )
+
+
+def _override_data(rows: Any) -> list[dict[str, Any]]:
+    return [
+        {"role_id": str(row.role_id), "allow": row.allow, "deny": row.deny}
+        for row in rows.order_by("role_id")
+    ]
+
+
+@transaction.atomic
+def category_overrides(
+    *,
+    verified: VerifiedAccessToken,
+    organisation_id: UUID,
+    category_id: UUID,
+    data: Any = _UNSET,
+    request_id: str = "",
+) -> dict[str, Any]:
+    workspace, caller = (
+        authorize(verified, organisation_id)
+        if data is _UNSET
+        else mutation_context(verified, organisation_id, "manage_roles")
+    )
+    category = _category(workspace, category_id)
+    rows = WorkspaceCategoryRoleOverride.objects.filter(workspace=workspace, category=category)
+    if data is not _UNSET:
+        if not isinstance(data, list) or len(data) > 100:
+            raise RefusalError(422)
+        role_ids = []
+        for entry in data:
+            if not isinstance(entry, dict) or entry.keys() != {"role_id", "allow", "deny"}:
+                raise RefusalError(422)
+            try:
+                validate_permissions(entry["allow"])
+                validate_permissions(entry["deny"])
+            except ValidationError:
+                raise RefusalError(422) from None
+            allow, deny = set(entry["allow"]), set(entry["deny"])
+            if (allow | deny) - CATEGORY_OVERRIDE_CAPABILITIES or allow & deny:
+                raise RefusalError(422)
+            role_ids.append(entry["role_id"])
+        roles = resolve_roles(workspace, role_ids)
+        by_id = {str(role.id): role for role in roles}
+        replacement = [
+            WorkspaceCategoryRoleOverride(
+                workspace=workspace,
+                category=category,
+                role=by_id[str(UUID(entry["role_id"]))],
+                allow=entry["allow"],
+                deny=entry["deny"],
+            )
+            for entry in data
+        ]
+        _check_override_rows(workspace, caller, [*rows.select_related("role"), *replacement])
+        rows.delete()
+        WorkspaceCategoryRoleOverride.objects.bulk_create(replacement)
+        _audit(
+            workspace,
+            caller.identity_id,
+            "workspace.category.overrides_updated",
+            category.id,
+            request_id,
+        )
+        emit_iam_channel_set(workspace, "workspace.category.overrides_updated")
+    return {"data": _override_data(rows)}
+
+
+@transaction.atomic
+def sync_category_overrides(
+    *,
+    verified: VerifiedAccessToken,
+    organisation_id: UUID,
+    category_id: UUID,
+    request_id: str = "",
+) -> dict[str, Any]:
+    from django.db.models import F
+    from django.utils import timezone
+
+    workspace, caller = mutation_context(verified, organisation_id, "manage_roles")
+    _category(workspace, category_id)
+    channels = Channel.objects.filter(workspace=workspace, category_id=category_id).exclude(
+        lifecycle=Channel.Lifecycle.DELETED
+    )
+    children = list(channels)
+    rows = WorkspaceCategoryRoleOverride.objects.filter(
+        workspace=workspace, category_id=category_id
+    )
+    category_rows = list(rows.select_related("role"))
+    existing = WorkspaceChannelRoleOverride.objects.filter(
+        workspace=workspace, channel_id__in=[child.id for child in children]
+    )
+    _check_override_rows(workspace, caller, [*existing.select_related("role"), *category_rows])
+    existing.delete()
+    replacement = []
+    for child in children:
+        allowed = ENFORCED_CHANNEL_OVERRIDE_CAPABILITIES.get(child.kind, frozenset())
+        for row in category_rows:
+            allow, deny = sorted(set(row.allow) & allowed), sorted(set(row.deny) & allowed)
+            if allow or deny:
+                replacement.append(
+                    WorkspaceChannelRoleOverride(
+                        workspace=workspace,
+                        channel=child,
+                        role=row.role,
+                        allow=allow,
+                        deny=deny,
+                    )
+                )
+    WorkspaceChannelRoleOverride.objects.bulk_create(replacement)
+    if caller.role in ADMINS:
+        channels.filter(policy_mode=Channel.PolicyMode.EXPLICIT).update(
+            policy_mode=Channel.PolicyMode.INHERIT,
+            explicit_policy=None,
+            version=F("version") + 1,
+            updated_at=timezone.now(),
+        )
+    _audit(
+        workspace,
+        caller.identity_id,
+        "workspace.category.overrides_synced",
+        category_id,
+        request_id,
+        metadata={"synced_channels": len(children)},
+    )
+    emit_iam_channel_set(workspace, "workspace.category.overrides_synced")
+    return {"synced_channels": len(children), "data": _override_data(rows)}

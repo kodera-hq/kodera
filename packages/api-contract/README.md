@@ -2,12 +2,18 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.70.0` and `agent-api.openapi.yaml` at `0.13.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.71.0` and `agent-api.openapi.yaml` at `0.13.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
 
 Licensed under `Apache-2.0`.
+
+## Channel deletion and category role overrides 0.71.0
+
+Core exposes permanent admin channel deletion plus category role override reads, atomic replacement
+and child-channel synchronization. Inheriting channels combine category defaults with channel-specific
+precedence; synchronization filters capabilities by channel kind and preserves delegated policy limits.
 
 ## Google Drive and Microsoft Teams connectors 0.70.0
 

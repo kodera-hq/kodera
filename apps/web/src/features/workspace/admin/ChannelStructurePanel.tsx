@@ -165,6 +165,14 @@ export function ChannelStructurePanel({
               <Button
                 variant="secondary"
                 size="sm"
+                onClick={() => setEditId(channel.id)}
+                aria-label={`${copy.editChannel} · ${channel.name}`}
+              >
+                {copy.editChannel}
+              </Button>
+              <Button
+                variant="secondary"
+                size="sm"
                 disabled={busy}
                 onClick={() =>
                   void run(() => unarchiveWorkspaceChannel(organisationId, channel.id))

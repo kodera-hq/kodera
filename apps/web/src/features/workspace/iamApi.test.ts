@@ -306,3 +306,33 @@ describe('bans, audit and invites', () => {
     expect(bodies[1]).toMatchObject({ channelId: 'c1', auto_role_ids: ['r1'] })
   })
 })
+
+it('reads, replaces and syncs category overrides through the typed Core paths', async () => {
+  const entry = {
+    role_id: ROLE.id,
+    allow: ['channel.view'] as const,
+    deny: ['media.speak'] as const,
+  }
+  server.use(
+    http.get(`${BASE}/categories/:id/overrides`, () => HttpResponse.json({ data: [entry] })),
+    http.put(`${BASE}/categories/:id/overrides`, async ({ request }) => {
+      expect(await request.json()).toEqual({ overrides: [entry] })
+      return HttpResponse.json({ data: [entry] })
+    }),
+    http.post(`${BASE}/categories/:id/actions/sync-channels`, ({ request }) => {
+      expect(request.headers.get('Idempotency-Key')).toBe('category-sync-intention')
+      return HttpResponse.json({ synced_channels: 2, data: [entry] })
+    })
+  )
+  const { getCategoryOverrides, putCategoryOverrides, syncCategoryOverridesToChannels } =
+    await import('./iamApi')
+  expect(await getCategoryOverrides(ORG_ID, 'category')).toEqual([entry])
+  expect(
+    await putCategoryOverrides(ORG_ID, 'category', [
+      { ...entry, allow: [...entry.allow], deny: [...entry.deny] },
+    ])
+  ).toEqual([entry])
+  expect(
+    await syncCategoryOverridesToChannels(ORG_ID, 'category', 'category-sync-intention')
+  ).toEqual({ synced_channels: 2, data: [entry] })
+})

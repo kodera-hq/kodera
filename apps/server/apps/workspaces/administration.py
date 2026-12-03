@@ -720,6 +720,61 @@ def patch_category(
     return found(_category_row(write.workspace_id, row.id))
 
 
+def delete_channel(*, write: Write, channel_id: UUID, if_match: str | None) -> None:
+    from .models import (
+        PartnerChannelAgreement,
+        SingleChannelGuestGrant,
+        WorkspaceChannelRoleOverride,
+    )
+
+    require_administrator(write.caller)
+    row = found(channel_row(write.workspace_id, channel_id))
+    precondition(if_match, row.etag, required=False)
+    if PartnerChannelAgreement.objects.filter(
+        Q(channel_id=row.id) | Q(partner_channel_id=row.id),
+        state__in=["proposed", "active", "suspended"],
+    ).exists():
+        raise StructureConflictError("channel_in_partner_agreement")
+    now = timezone.now()
+    WorkspaceChannelRoleOverride.objects.filter(channel_id=row.id).delete()
+    SingleChannelGuestGrant.objects.filter(
+        single_channel_id=row.id, revoked_at__isnull=True
+    ).update(revoked_at=now, updated_at=now)
+    for field in (
+        "default_channel_id",
+        "arrivals_channel_id",
+        "rules_channel_id",
+        "moderator_updates_channel_id",
+        "security_alerts_channel_id",
+    ):
+        Workspace.objects.filter(id=write.workspace_id, **{field: row.id}).update(
+            **{field: None}, updated_at=now
+        )
+    _shift(_channels(write.workspace_id, row.category_id).filter(position__gt=row.position), -1)
+    Channel.objects.filter(id=row.id).update(
+        lifecycle=Channel.Lifecycle.DELETED,
+        category_id=None,
+        template_key=None,
+        policy_mode=Channel.PolicyMode.INHERIT,
+        explicit_policy_id=None,
+        position=0,
+        version=F("version") + 1,
+        updated_at=now,
+    )
+    record(
+        write,
+        "workspace.channel_deleted",
+        row.id,
+        {
+            "channel_id": str(row.id),
+            "kind": row.kind,
+            "category_id": _id(row.category_id),
+            "position": row.position,
+        },
+    )
+    emit(write, "channel.deleted")
+
+
 def delete_category(*, write: Write, category_id: UUID, if_match: str | None) -> None:
     row = found(_category_row(write.workspace_id, category_id))
     precondition(if_match, row.etag, required=False)

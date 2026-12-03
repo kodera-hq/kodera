@@ -520,7 +520,7 @@ function LiveWorkspace({
   const router = useRouter()
   const onArchivedChannel = useCallback(
     async (archivedId: string) => {
-      if (archivedId !== channel?.id) return
+      if (archivedId !== (channelId ?? channel?.id)) return
       const remaining = {
         ...liveWorkspace,
         categories: liveWorkspace.categories.map((category) => ({
@@ -539,7 +539,7 @@ function LiveWorkspace({
       if (next) await navigation.onNavigateChannel(next.id)
       else await router.navigate({ to: '/$org/workspace', params: { org } })
     },
-    [channel?.id, liveWorkspace, navigation, router, org]
+    [channelId, channel?.id, liveWorkspace, navigation, router, org]
   )
   useEffect(() => {
     const archived = (event: Event) => {
