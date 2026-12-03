@@ -433,15 +433,19 @@ def test_cutoff_and_full_erasure(context, settings):
 def test_migration_round_trip_refuses_retained_rows(context):
     create(context)
     executor = MigrationExecutor(connection)
-    with pytest.raises(IntegrityError, match="before rollback"):
-        executor.migrate([("extensions", "0017_matrix_coexistence_bridge")])
-    with connection.cursor() as cursor:
-        for table in ("extensions_agentprincipal", "extensions_communityautomationrule"):
-            cursor.execute(f"TRUNCATE {table} CASCADE")
-    executor = MigrationExecutor(connection)
-    executor.migrate([("extensions", "0017_matrix_coexistence_bridge")])
-    executor = MigrationExecutor(connection)
-    executor.migrate([("extensions", "0018_agent_principals_and_community_automation")])
+    latest = executor.loader.graph.leaf_nodes()
+    try:
+        with pytest.raises(IntegrityError, match="before rollback"):
+            executor.migrate([("extensions", "0017_matrix_coexistence_bridge")])
+        with connection.cursor() as cursor:
+            for table in ("extensions_agentprincipal", "extensions_communityautomationrule"):
+                cursor.execute(f"TRUNCATE {table} CASCADE")
+        MigrationExecutor(connection).migrate([("extensions", "0017_matrix_coexistence_bridge")])
+        MigrationExecutor(connection).migrate(
+            [("extensions", "0018_agent_principals_and_community_automation")]
+        )
+    finally:
+        MigrationExecutor(connection).migrate(latest)
     create(context)
 
 
