@@ -53,6 +53,11 @@
       "path": "extensions/microsoft-teams-bridge/README.md"
     },
     {
+      "slug": "ipfs-public-drive",
+      "name": "Experimental IPFS Public Drive Files",
+      "path": "extensions/ipfs-public-drive/README.md"
+    },
+    {
       "slug": "social-pulse-bridge",
       "name": "Social Pulse Bridge",
       "path": "extensions/social-pulse-bridge/manifest.json"
@@ -220,10 +225,10 @@
           },
           {
             "id": "catalogue",
-            "title": "Twenty-four reference implementations",
+            "title": "Twenty-five reference implementations",
             "paragraphs": [
-              "The connector list below indexes the twenty-three slash-command starters alongside webhook-only git-tracker (extensions/git-tracker/README.md), forming twenty-four synthetic reference implementations in extensions/ rather than connected production accounts. Studio starters route Frame.io timecode/OTIO markers and Flamenco/Deadline render telemetry without fetching private media.",
-              "External providers outside these twenty-four reference implementations remain possible custom SDK integrations. This checkout does not contain additional reference connectors beyond git-tracker and the twenty-three slash-command starters below."
+              "The connector list below indexes the twenty-four slash-command starters alongside webhook-only git-tracker (extensions/git-tracker/README.md), forming twenty-five synthetic reference implementations in extensions/ rather than connected production accounts. Studio starters route Frame.io timecode/OTIO markers and Flamenco/Deadline render telemetry without fetching private media.",
+              "External providers outside these twenty-five reference implementations remain possible custom SDK integrations. This checkout does not contain additional reference connectors beyond git-tracker and the twenty-four slash-command starters below."
             ],
             "callout": "HTTPS syntax checks and disabled redirects do not pin DNS. Production egress must also enforce resolved-address and network policy.",
             "language": "",
@@ -459,10 +464,10 @@
           },
           {
             "id": "catalogue",
-            "title": "Vingt-quatre implémentations de référence",
+            "title": "Vingt-cinq implémentations de référence",
             "paragraphs": [
-              "La liste ci-dessous recense les vingt-trois connecteurs à commande slash aux côtés de git-tracker sans commande slash (extensions/git-tracker/README.md), soit vingt-quatre implémentations de référence synthétiques dans extensions/ et non des comptes de production connectés. Les connecteurs studio routent les marqueurs Frame.io timecode/OTIO et la télémétrie de rendu Flamenco/Deadline sans récupérer les médias.",
-              "Les services externes hors de ces vingt-quatre implémentations de référence restent des intégrations possibles via le SDK. Ce checkout ne contient pas de connecteur de référence supplémentaire au-delà de git-tracker et des vingt-trois exemples ci-dessous."
+              "La liste ci-dessous recense les vingt-quatre connecteurs à commande slash aux côtés de git-tracker sans commande slash (extensions/git-tracker/README.md), soit vingt-cinq implémentations de référence synthétiques dans extensions/ et non des comptes de production connectés. Les connecteurs studio routent les marqueurs Frame.io timecode/OTIO et la télémétrie de rendu Flamenco/Deadline sans récupérer les médias.",
+              "Les services externes hors de ces vingt-cinq implémentations de référence restent des intégrations possibles via le SDK. Ce checkout ne contient pas de connecteur de référence supplémentaire au-delà de git-tracker et des vingt-quatre exemples ci-dessous."
             ],
             "callout": "Les contrôles de syntaxe HTTPS et le refus des redirections ne figent pas le DNS. L’egress de production doit aussi contrôler les adresses résolues et le réseau.",
             "language": "",

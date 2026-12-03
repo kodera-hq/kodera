@@ -33,6 +33,7 @@ CD
 CE
 CGV
 CI
+CIDv1
 CNAME
 CSV
 Cinny
@@ -100,6 +101,7 @@ Hours
 IA
 IBAN
 ID
+IPFS
 IT
 Incident
 Instagram
