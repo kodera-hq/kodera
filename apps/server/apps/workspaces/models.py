@@ -232,6 +232,19 @@ class Channel(StoredModel):
     is_confidential = models.BooleanField(default=False)
     ai_enabled = models.BooleanField(default=False)
 
+    # PostgreSQL cannot defer a partial unique index. A generated discriminator preserves
+    # deferred reordering while deleted rows consume no live (including uncategorised) slot.
+    position_tombstone = models.GeneratedField(
+        expression=models.Case(
+            models.When(lifecycle="deleted", then=models.F("id")),
+            default=models.Value(None),
+            output_field=models.UUIDField(),
+        ),
+        output_field=models.UUIDField(),
+        db_persist=True,
+        null=True,
+    )
+
     class Meta:
         constraints = [
             models.CheckConstraint(
@@ -265,7 +278,7 @@ class Channel(StoredModel):
             ),
             models.CheckConstraint(name="channel_version_valid", condition=models.Q(version__gt=0)),
             models.UniqueConstraint(
-                fields=["workspace", "category", "position"],
+                fields=["workspace", "category", "position", "position_tombstone"],
                 name="channel_position_unique",
                 nulls_distinct=False,
                 deferrable=Deferrable.DEFERRED,
@@ -584,6 +597,21 @@ class WorkspaceChannelRoleOverride(StoredModel):
         constraints = [
             models.UniqueConstraint(
                 fields=["channel", "role"], name="workspace_channel_role_unique"
+            )
+        ]
+
+
+class WorkspaceCategoryRoleOverride(StoredModel):
+    workspace = models.ForeignKey(Workspace, on_delete=models.RESTRICT)
+    category = models.ForeignKey(Category, on_delete=models.CASCADE)
+    role = models.ForeignKey(WorkspaceRole, on_delete=models.CASCADE)
+    allow = models.JSONField(default=list)
+    deny = models.JSONField(default=list)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["category", "role"], name="workspace_category_role_unique"
             )
         ]
 

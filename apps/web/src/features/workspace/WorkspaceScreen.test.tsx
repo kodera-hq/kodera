@@ -1907,3 +1907,61 @@ it('retries a failed private-access update without creating a second live channe
     CHANNEL_ACCESS.etag
   )
 })
+
+it('navigates away from the open channel after confirmed permanent deletion', async () => {
+  const user = userEvent.setup()
+  const workspace = prepareLiveStructure()
+  const selected = workspace.categories[0]!.channels[0]!
+  const managed = { ...ADMIN_CHANNEL, id: selected.id, category_id: workspace.categories[0]!.id }
+  vi.spyOn(structureApi, 'getWorkspaceAdministration').mockResolvedValue({
+    id: workspace.id!,
+    organisation_id: 'org-1',
+    etag: '"structure"',
+    categories: [],
+    uncategorised_channels: [managed],
+  })
+  vi.spyOn(structureApi, 'getChannelAccess').mockResolvedValue({
+    ...CHANNEL_ACCESS,
+    channel_id: selected.id,
+  })
+  const remove = vi.spyOn(structureApi, 'deleteWorkspaceChannel').mockResolvedValue(undefined)
+  renderScreen()
+  await user.click(await screen.findByRole('button', { name: 'Manage channel' }))
+  await user.click(await screen.findByRole('button', { name: 'Supprimer définitivement le salon' }))
+  expect(remove).not.toHaveBeenCalled()
+  await user.click(screen.getByRole('button', { name: 'Confirmer la suppression définitive' }))
+  await waitFor(() => expect(navigate).toHaveBeenCalled())
+  expect(remove).toHaveBeenCalledWith('org-1', selected.id, managed.etag)
+  const destination = navigate.mock.calls.at(-1)?.[0] as { params?: { channelId?: string } }
+  expect(destination.params?.channelId).not.toBe(selected.id)
+})
+
+it('handles removal announcements after the workspace read already excludes the open channel', async () => {
+  const workspace = prepareLiveStructure()
+  const selected = session.channelId!
+  const client = renderScreen()
+  await screen.findByTestId('espace-live')
+  const remaining = {
+    ...workspace,
+    categories: workspace.categories.map((category) => ({
+      ...category,
+      channels: category.channels.filter((channel) => channel.id !== selected),
+    })),
+    uncategorised_channels: workspace.uncategorised_channels.filter(
+      (channel) => channel.id !== selected
+    ),
+  }
+  serve(remaining)
+  await act(async () => {
+    await client.invalidateQueries({ queryKey: ['workspace', 'org-1'] })
+  })
+  navigate.mockClear()
+  act(() => {
+    window.dispatchEvent(
+      new CustomEvent('kodera:workspace-channel-archived', { detail: { channelId: selected } })
+    )
+  })
+  await waitFor(() => expect(navigate).toHaveBeenCalled())
+  const destination = navigate.mock.calls.at(-1)?.[0] as { params?: { channelId?: string } }
+  expect(destination.params?.channelId).not.toBe(selected)
+})

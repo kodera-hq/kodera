@@ -434,7 +434,7 @@ def record_workspace_initialised(
     )
 
 
-# The structure administration's eight actions and the URN type each one's target is
+# The structure administration actions and the URN type each one's target is
 # (ESPACE_STRUCTURE.md §9).
 STRUCTURE_ACTIONS = {
     "workspace.category_created": "category",
@@ -443,6 +443,7 @@ STRUCTURE_ACTIONS = {
     "workspace.channel_created": "channel",
     "workspace.channel_updated": "channel",
     "workspace.channel_archived": "channel",
+    "workspace.channel_deleted": "channel",
     "workspace.channel_unarchived": "channel",
     "workspace.channel_access_changed": "channel",
 }

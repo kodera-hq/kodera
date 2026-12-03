@@ -109,6 +109,7 @@ def test_workspace_registration_is_explicit_per_profile(profile, has_workspace):
             "Workspace",
             "WorkspaceAbuseReport",
             "WorkspaceAiPolicy",
+            "WorkspaceCategoryRoleOverride",
             "WorkspaceChannelRoleOverride",
             "WorkspaceCustomEmoji",
             "WorkspaceInviteLink",

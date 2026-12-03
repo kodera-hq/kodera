@@ -13,7 +13,13 @@ from apps.orgs.selectors import lock_organisation_fence
 from services.identity.access_tokens import VerifiedAccessToken
 
 from .iam_validation import validate_permissions
-from .models import Workspace, WorkspaceChannelRoleOverride, WorkspaceMemberRole, WorkspaceRole
+from .models import (
+    Workspace,
+    WorkspaceCategoryRoleOverride,
+    WorkspaceChannelRoleOverride,
+    WorkspaceMemberRole,
+    WorkspaceRole,
+)
 from .moderation import ADMINS, RefusalError, _audit, _context, _target, _text
 from .moderation_wire import tag
 from .selectors import lock_workspace
@@ -352,7 +358,8 @@ def _override_permissions(workspace: Workspace, role_ids: set[UUID]) -> list[str
 
     return expand_override_capabilities(
         permission
-        for allow, deny in WorkspaceChannelRoleOverride.objects.filter(
+        for model in (WorkspaceChannelRoleOverride, WorkspaceCategoryRoleOverride)
+        for allow, deny in model.objects.filter(
             workspace=workspace, role_id__in=role_ids
         ).values_list("allow", "deny")
         for permission in (*allow, *deny)

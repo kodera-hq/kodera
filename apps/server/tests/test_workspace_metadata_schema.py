@@ -233,6 +233,7 @@ def test_registered_schema_matches_migrations(schema):
             "0022_custom_emojis_scheduled_messages_and_labs",
             "0023_channel_matrix_room_binding",
             "0024_matrix_v12_room_id_guards",
+            "0025_category_overrides_and_channel_delete",
         }
 
 

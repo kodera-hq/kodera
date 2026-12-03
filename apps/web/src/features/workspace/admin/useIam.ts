@@ -16,6 +16,8 @@ export const iamKeys = {
   profile: (organisationId: string) => ['workspace-iam', organisationId, 'profile'] as const,
   overrides: (organisationId: string, channelId: string) =>
     ['workspace-iam', organisationId, 'overrides', channelId] as const,
+  categoryOverrides: (organisationId: string, categoryId: string) =>
+    ['workspace-iam', organisationId, 'category-overrides', categoryId] as const,
   bans: (organisationId: string, q: string) =>
     ['workspace-iam', organisationId, 'bans', q] as const,
   audit: (organisationId: string, action: string, actor: string) =>
@@ -101,4 +103,8 @@ export function useDelegation(
       held: held.capabilities,
     }
   }, [roles.data, membershipId])
+}
+
+export function useWorkspaceCategories(organisationId: string) {
+  return useWorkspaceQuery(organisationId).data?.workspace.categories ?? []
 }

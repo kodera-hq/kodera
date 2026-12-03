@@ -23,6 +23,8 @@ urlpatterns = [
     path(ROOT + "roles/<uuid:role_id>", iam.role),
     path(ROOT + "members/<uuid:membership_id>/roles", iam.member_roles),
     path(ROOT + "channels/<uuid:channel_id>/overrides", iam.overrides),
+    path(ROOT + "categories/<uuid:category_id>/overrides", iam.category_overrides),
+    path(ROOT + "categories/<uuid:category_id>/actions/sync-channels", iam.sync_category_overrides),
     path(ROOT + "profile", iam.profile),
     path(ROOT + "bans", iam.bans),
     path(ROOT + "audit-logs", iam.audit_logs),

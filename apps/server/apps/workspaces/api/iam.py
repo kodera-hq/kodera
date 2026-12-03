@@ -171,3 +171,58 @@ def bans(request: HttpRequest, organisation_id: UUID) -> HttpResponse:
 @declares(Operation("GET", "listWorkspaceAuditLogs", "workspace_audit:read"))
 def audit_logs(request: HttpRequest, organisation_id: UUID) -> HttpResponse:
     return _page(request, organisation_id, "audit")
+
+
+@declares(
+    Operation("GET", "getWorkspaceCategoryOverrides", "workspace_role:read"),
+    Operation("PUT", "setWorkspaceCategoryOverrides", "workspace_role:update"),
+)
+def category_overrides(
+    request: HttpRequest, organisation_id: UUID, category_id: UUID
+) -> HttpResponse:
+    return _serve(
+        request,
+        {
+            "GET": lambda verified, _: _json(
+                governance.category_overrides(
+                    verified=verified,
+                    organisation_id=organisation_id,
+                    category_id=category_id,
+                )
+            ),
+            "PUT": lambda verified, request_id: _json(
+                governance.category_overrides(
+                    verified=verified,
+                    organisation_id=organisation_id,
+                    category_id=category_id,
+                    data=_body(request, {"overrides"}, {"overrides"})["overrides"],
+                    request_id=request_id,
+                )
+            ),
+        },
+    )
+
+
+@declares(Operation("POST", "syncWorkspaceCategoryOverrides", "workspace_role:update"))
+def sync_category_overrides(
+    request: HttpRequest, organisation_id: UUID, category_id: UUID
+) -> HttpResponse:
+    def sync(verified: Any, request_id: str) -> HttpResponse:
+        if request.body:
+            raise RefusalError(400)
+        return _json(
+            governance.sync_category_overrides(
+                verified=verified,
+                organisation_id=organisation_id,
+                category_id=category_id,
+                request_id=request_id,
+            )
+        )
+
+    return _serve(
+        request,
+        {
+            "POST": sync,
+            "AUTHORIZE": lambda verified: iam.authorize(verified, organisation_id, "manage_roles"),
+        },
+    )

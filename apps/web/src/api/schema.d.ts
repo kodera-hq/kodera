@@ -92,6 +92,55 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/organisations/{organisation_id}/workspace/categories/{category_id}/overrides": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * Read category role overrides
+         * @description Every request checks current active membership in this organisation. Responses are Cache-Control: no-store. Mutations take the workspace lock, recheck authority and append an audit event. Administrative role permission metadata only; no channel content is returned. Inheriting children use these defaults live, filtered by channel kind; channel-specific decisions take precedence.
+         */
+        get: operations["getWorkspaceCategoryOverrides"];
+        /**
+         * Replace category role overrides
+         * @description Every request checks current active membership in this organisation. Responses are Cache-Control: no-store. Mutations take the workspace lock, recheck authority and append an audit event. Owner/admin or an assigned manage_roles capability is required. Higher positions outrank lower positions. Only the owner can manage a role at or above the caller's highest assigned position; an org_admin without any owner-assigned workspace role has no assigned hierarchy ceiling and is refused (403) from managing roles. Delegated managers cannot grant capabilities they do not hold. allow and deny must be disjoint; role IDs must be unique; only channel.view, message.post, media.connect and media.speak are accepted. Replacement is atomic.
+         */
+        put: operations["setWorkspaceCategoryOverrides"];
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisation_id}/workspace/categories/{category_id}/actions/sync-channels": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Sync category role overrides to child channels
+         * @description Requires owner/admin or manage_roles. Under the workspace lock, checks the role hierarchy
+         *     and expanded capability ceiling across both existing child overrides and category overrides
+         *     before replacing overrides on every non-deleted child. Category capabilities are filtered by
+         *     child kind. Only org_owner and org_admin reset explicit child policies to inherit; delegates
+         *     preserve explicit policies. Audited and projected as workspace.category.overrides_synced.
+         *     Every request rechecks active membership. Responses are Cache-Control no-store.
+         */
+        post: operations["syncWorkspaceCategoryOverrides"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/organisations/{organisation_id}/workspace/profile": {
         parameters: {
             query?: never;
@@ -749,7 +798,16 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
-        delete?: never;
+        /**
+         * Delete a channel permanently
+         * @description Owner/admin only. Marks a non-deleted channel as deleted, detaches its category and
+         *     policy, frees its template key and position, clears workspace profile pointers,
+         *     removes channel role overrides and revokes guest grants. Active partner agreements
+         *     (proposed, active or suspended) refuse deletion with reason channel_in_partner_agreement.
+         *     Deleted channels are omitted from workspace reads and the emitted channel membership set.
+         *     If-Match is optional and enforced when supplied. Audited as workspace.channel_deleted.
+         */
+        delete: operations["deleteChannel"];
         options?: never;
         head?: never;
         /**
@@ -6449,6 +6507,26 @@ export interface components {
         /** WorkspaceRoleOverridesRequest */
         WorkspaceRoleOverridesRequest: {
             overrides: components["schemas"]["WorkspaceRoleOverride"][];
+        };
+        /** WorkspaceCategoryRoleOverride */
+        WorkspaceCategoryRoleOverride: {
+            /** Format: uuid */
+            role_id: string;
+            allow: ("channel.view" | "message.post" | "media.connect" | "media.speak")[];
+            deny: ("channel.view" | "message.post" | "media.connect" | "media.speak")[];
+        };
+        WorkspaceCategoryOverridesRequest: {
+            overrides: components["schemas"]["WorkspaceCategoryRoleOverride"][];
+        };
+        /**
+         * @example {
+         *       "synced_channels": 2,
+         *       "data": []
+         *     }
+         */
+        WorkspaceCategoryOverridesSync: {
+            synced_channels: number;
+            data: components["schemas"]["WorkspaceCategoryRoleOverride"][];
         };
         /**
          * WorkspaceProfile
@@ -17352,6 +17430,141 @@ export interface operations {
             429: components["responses"]["RateLimited"];
         };
     };
+    getWorkspaceCategoryOverrides: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+                /** @description Identifier scoped to this workspace. */
+                category_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful operation. */
+            200: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceRoleOverrides"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    setWorkspaceCategoryOverrides: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+                /** @description Identifier scoped to this workspace. */
+                category_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["WorkspaceCategoryOverridesRequest"];
+            };
+        };
+        responses: {
+            /** @description Successful operation. */
+            200: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceRoleOverrides"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+        };
+    };
+    syncWorkspaceCategoryOverrides: {
+        parameters: {
+            query?: never;
+            header: {
+                /**
+                 * @description Client-generated key that makes this `POST` safe to retry. Use a UUID v4 per user
+                 *     intention, not per HTTP attempt: the console generates it when the button is rendered and
+                 *     keeps it across retries. Retry with the **same** key only after a `5xx` or a network
+                 *     failure, when the outcome is unknown; after any `4xx` the answer is final for that key and
+                 *     is replayed as it was, so a new attempt, after the cause is fixed, takes a **new** key.
+                 *
+                 *     The API stores the key with a fingerprint of the request body for 24 hours. A replay with
+                 *     the same key and the same body returns the first response verbatim, including its status,
+                 *     with `Idempotency-Replayed: true`. A replay with the same key and a different body is
+                 *     refused with `idempotency-key-reuse`, carrying `first_seen_at`.
+                 *
+                 *     The key is 16 to 255 visible ASCII characters (`0x21`–`0x7E`: no space, no control
+                 *     character, nothing outside ASCII). A missing or empty header is
+                 *     `400 idempotency-key-missing`; any other value outside that rule is
+                 *     `400 malformed-request`, without `errors[]`, whose pointers address the body.
+                 *
+                 *     `x-kodera-client-generated` marks it as a value the **client** produces, not one the
+                 *     caller of a generated method has to pass in. A code generator that honours the extension
+                 *     emits a key per request instead of adding a mandatory argument to every `POST` method
+                 *     that takes it; one that ignores it still gets a required header, which is what the wire
+                 *     needs. The extension changes no wire behaviour and is documented in
+                 *     `docs/api/CONVENTIONS.md` §8.
+                 */
+                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+            };
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+                category_id: components["parameters"]["CategoryId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The child count and category overrides after synchronization. */
+            200: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    /**
+                     * @description `true` on a response replayed from the `Idempotency-Key` store (`docs/api/CONVENTIONS.md`
+                     *     §8), whatever its status, and sent on nothing else: never on a first answer, never on an
+                     *     operation that does not take `Idempotency-Key`. A shared response such as `Conflict`
+                     *     declares it because keyed `POST` operations use that response too; on a `GET`, `PATCH`,
+                     *     `DELETE`, `discoverRealm` or `previewInvitation` it is never present. Its value is never
+                     *     `false`.
+                     */
+                    "Idempotency-Replayed"?: "true";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WorkspaceCategoryOverridesSync"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+            503: components["responses"]["WorkspaceBusy"];
+        };
+    };
     getWorkspaceProfile: {
         parameters: {
             query?: never;
@@ -18724,6 +18937,40 @@ export interface operations {
             404: components["responses"]["NotFound"];
             409: components["responses"]["Conflict"];
             422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+            500: components["responses"]["InternalError"];
+            503: components["responses"]["WorkspaceBusy"];
+        };
+    };
+    deleteChannel: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Optional on a deletion; when present it must be the current `ETag`, or `412 precondition-failed`. */
+                "If-Match"?: string;
+            };
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+                channel_id: components["parameters"]["ChannelId"];
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The channel was permanently deleted. */
+            204: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            409: components["responses"]["Conflict"];
+            412: components["responses"]["PreconditionFailed"];
             429: components["responses"]["RateLimited"];
             500: components["responses"]["InternalError"];
             503: components["responses"]["WorkspaceBusy"];

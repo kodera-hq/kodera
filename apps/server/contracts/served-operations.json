@@ -252,6 +252,11 @@
       "path": "/organisations/{organisation_id}/workspace/categories/{category_id}"
     },
     {
+      "operation_id": "deleteChannel",
+      "method": "DELETE",
+      "path": "/organisations/{organisation_id}/workspace/channels/{channel_id}"
+    },
+    {
       "operation_id": "deleteNotificationPresence",
       "method": "DELETE",
       "path": "/notifications/presence/{device_id}"
@@ -510,6 +515,11 @@
       "operation_id": "getWorkspaceAiPolicy",
       "method": "GET",
       "path": "/organisations/{organisation_id}/workspace/ai/policy"
+    },
+    {
+      "operation_id": "getWorkspaceCategoryOverrides",
+      "method": "GET",
+      "path": "/organisations/{organisation_id}/workspace/categories/{category_id}/overrides"
     },
     {
       "operation_id": "getWorkspaceChannelOverrides",
@@ -1037,6 +1047,11 @@
       "path": "/organisations/{organisation_id}/confidential/rooms/{room_id}/envelopes"
     },
     {
+      "operation_id": "setWorkspaceCategoryOverrides",
+      "method": "PUT",
+      "path": "/organisations/{organisation_id}/workspace/categories/{category_id}/overrides"
+    },
+    {
       "operation_id": "setWorkspaceChannelOverrides",
       "method": "PUT",
       "path": "/organisations/{organisation_id}/workspace/channels/{channel_id}/overrides"
@@ -1060,6 +1075,11 @@
       "operation_id": "syncCaldavSource",
       "method": "POST",
       "path": "/organisations/{organisation_id}/workspace/calendar/sources/{source_id}/actions/sync"
+    },
+    {
+      "operation_id": "syncWorkspaceCategoryOverrides",
+      "method": "POST",
+      "path": "/organisations/{organisation_id}/workspace/categories/{category_id}/actions/sync-channels"
     },
     {
       "operation_id": "transcribeLiveCallChunk",

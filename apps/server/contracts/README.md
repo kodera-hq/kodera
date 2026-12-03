@@ -566,3 +566,5 @@ the error and label-refusal assertions. Every remaining override has a deletion 
 - `core-api.openapi.yaml` 0.65.0 → 0.65.1, patch, examples only: refreshes `DownloadLink` and `PaymentLink` example `expires_at` timestamps so generated console MSW fixtures stay ahead of wall-clock `usableLink()` validation.
 - `core-api.openapi.yaml` 0.65.1 → 0.66.0, breaking (`contract:breaking`): `WorkspaceImportSource`
   adds `markdown` for bounded Markdown ZIP archive preview and native document import.
+
+- `core-api.openapi.yaml` 0.70.0 → 0.71.0: permanent admin channel deletion, live category role overrides and child-channel synchronization. Deletion releases structure slots and clears profile references; delegated replacements enforce existing and proposed role/capability ceilings.

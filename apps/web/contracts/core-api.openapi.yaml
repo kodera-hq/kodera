@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Kodera Core API
-  version: 0.70.0
+  version: 0.71.0
   summary: Control plane of kodera.io, consumed by kodera-web and by staff operators.
   description: |
     The Core API is the only backend of `kodera-web` (console ADR-0003) and the system of
@@ -497,6 +497,141 @@ paths:
           application/json:
             schema:
               $ref: '#/components/schemas/WorkspaceRoleOverridesRequest'
+  /organisations/{organisation_id}/workspace/categories/{category_id}/overrides:
+    get:
+      operationId: getWorkspaceCategoryOverrides
+      summary: Read category role overrides
+      description: 'Every request checks current active membership in this organisation. Responses are Cache-Control: no-store. Mutations take the workspace lock, recheck authority and append an audit event. Administrative role permission metadata only; no channel content is returned. Inheriting children use these defaults live, filtered by channel kind; channel-specific decisions take precedence.'
+      tags:
+      - Workspace
+      x-kodera-scope: workspace_role:read
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+        - org_billing
+        - org_member
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      - name: category_id
+        in: path
+        required: true
+        description: Identifier scoped to this workspace.
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Successful operation.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceRoleOverrides'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+    put:
+      operationId: setWorkspaceCategoryOverrides
+      summary: Replace category role overrides
+      description: 'Every request checks current active membership in this organisation. Responses are Cache-Control: no-store. Mutations take the workspace lock, recheck authority and append an audit event. Owner/admin or an assigned manage_roles capability is required. Higher positions outrank lower positions. Only the owner can manage a role at or above the caller''s highest assigned position; an org_admin without any owner-assigned workspace role has no assigned hierarchy ceiling and is refused (403) from managing roles. Delegated managers cannot grant capabilities they do not hold. allow and deny must be disjoint; role IDs must be unique; only channel.view, message.post, media.connect and media.speak are accepted. Replacement is atomic.'
+      tags:
+      - Workspace
+      x-kodera-scope: workspace_role:update
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+        - org_billing
+        - org_member
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      - name: category_id
+        in: path
+        required: true
+        description: Identifier scoped to this workspace.
+        schema:
+          type: string
+          format: uuid
+      responses:
+        '200':
+          description: Successful operation.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkspaceRoleOverrides'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/WorkspaceCategoryOverridesRequest'
+  /organisations/{organisation_id}/workspace/categories/{category_id}/actions/sync-channels:
+    post:
+      operationId: syncWorkspaceCategoryOverrides
+      summary: Sync category role overrides to child channels
+      description: |
+        Requires owner/admin or manage_roles. Under the workspace lock, checks the role hierarchy
+        and expanded capability ceiling across both existing child overrides and category overrides
+        before replacing overrides on every non-deleted child. Category capabilities are filtered by
+        child kind. Only org_owner and org_admin reset explicit child policies to inherit; delegates
+        preserve explicit policies. Audited and projected as workspace.category.overrides_synced.
+        Every request rechecks active membership. Responses are Cache-Control no-store.
+      tags: [Workspace]
+      x-kodera-scope: workspace_role:update
+      x-kodera-authz:
+        roles: [org_owner, org_admin, org_billing, org_member]
+      parameters:
+        - $ref: '#/components/parameters/OrganisationId'
+        - $ref: '#/components/parameters/CategoryId'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '200':
+          description: The child count and category overrides after synchronization.
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+            Idempotency-Replayed: { $ref: '#/components/headers/IdempotencyReplayed' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WorkspaceCategoryOverridesSync' }
+        '400': { $ref: '#/components/responses/MalformedRequest' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '503': { $ref: '#/components/responses/WorkspaceBusy' }
   /organisations/{organisation_id}/workspace/profile:
     get:
       operationId: getWorkspaceProfile
@@ -2069,6 +2204,41 @@ paths:
         '412': { $ref: '#/components/responses/PreconditionFailed' }
         '422': { $ref: '#/components/responses/ValidationError' }
         '428': { $ref: '#/components/responses/PreconditionRequired' }
+        '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+        '503': { $ref: '#/components/responses/WorkspaceBusy' }
+
+    delete:
+      operationId: deleteChannel
+      summary: Delete a channel permanently
+      description: |
+        Owner/admin only. Marks a non-deleted channel as deleted, detaches its category and
+        policy, frees its template key and position, clears workspace profile pointers,
+        removes channel role overrides and revokes guest grants. Active partner agreements
+        (proposed, active or suspended) refuse deletion with reason channel_in_partner_agreement.
+        Deleted channels are omitted from workspace reads and the emitted channel membership set.
+        If-Match is optional and enforced when supplied. Audited as workspace.channel_deleted.
+      tags: [Workspace]
+      x-kodera-scope: 'workspace:delete'
+      x-kodera-authz:
+        roles: [org_owner, org_admin]
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          description: Optional on a deletion; when present it must be the current `ETag`, or `412 precondition-failed`.
+          schema: { type: string, maxLength: 128 }
+      responses:
+        '204':
+          description: The channel was permanently deleted.
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+        '400': { $ref: '#/components/responses/MalformedRequest' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { $ref: '#/components/responses/NotFound' }
+        '409': { $ref: '#/components/responses/Conflict' }
+        '412': { $ref: '#/components/responses/PreconditionFailed' }
         '429': { $ref: '#/components/responses/RateLimited' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/WorkspaceBusy' }
@@ -15172,6 +15342,7 @@ components:
       - workspace.channel_updated
       - workspace.channel_archived
       - workspace.channel_unarchived
+      - workspace.channel_deleted
       - workspace.channel_access_changed
       - workspace.channel_set_refused
       - engine_member_set.issued
@@ -17443,6 +17614,52 @@ components:
             $ref: '#/components/schemas/WorkspaceRoleOverride'
           maxItems: 100
       title: WorkspaceRoleOverridesRequest
+    WorkspaceCategoryRoleOverride:
+      type: object
+      additionalProperties: false
+      required:
+      - role_id
+      - allow
+      - deny
+      properties:
+        role_id:
+          type: string
+          format: uuid
+        allow:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            enum: [channel.view, message.post, media.connect, media.speak]
+        deny:
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            enum: [channel.view, message.post, media.connect, media.speak]
+      title: WorkspaceCategoryRoleOverride
+    WorkspaceCategoryOverridesRequest:
+      type: object
+      additionalProperties: false
+      required: [overrides]
+      properties:
+        overrides:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/WorkspaceCategoryRoleOverride' }
+    WorkspaceCategoryOverridesSync:
+      type: object
+      additionalProperties: false
+      required: [synced_channels, data]
+      properties:
+        synced_channels: { type: integer, minimum: 0, maximum: 500 }
+        data:
+          type: array
+          maxItems: 100
+          items: { $ref: '#/components/schemas/WorkspaceCategoryRoleOverride' }
+      examples:
+        - synced_channels: 2
+          data: []
     WorkspaceProfile:
       type: object
       additionalProperties: false

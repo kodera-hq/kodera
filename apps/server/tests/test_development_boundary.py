@@ -268,6 +268,7 @@ def assert_image_boundary(ignore):
         "!apps/workspaces/channel_access.py",
         "!apps/workspaces/channel_order.py",
         "!apps/workspaces/channel_sets.py",
+        "!apps/workspaces/role_overrides.py",
         "!apps/workspaces/guest_http.py",
         "!apps/workspaces/logo.py",
         "!apps/workspaces/vip_entitlements.py",

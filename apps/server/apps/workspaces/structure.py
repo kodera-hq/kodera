@@ -32,9 +32,9 @@ from .models import (
     ResourcePolicy,
     ResourcePolicyRule,
     Workspace,
-    WorkspaceChannelRoleOverride,
     WorkspaceMemberRole,
 )
+from .role_overrides import effective_channel_overrides
 from .setup import Setup, read_setup
 
 # AUTHZ.md §5, row Workspace: every tenant role reads its own organisation's structure, and
@@ -212,6 +212,7 @@ def _visible_structure(
     )
     channels = list(
         Channel.objects.filter(workspace_id=workspace_id)
+        .exclude(lifecycle=Channel.Lifecycle.DELETED)
         .order_by(arrivals_order(), "position", "name", "id")
         .values_list(
             "id",
@@ -238,15 +239,9 @@ def _visible_structure(
             ).values_list("role_id", flat=True)
         }
     )
-    overrides_by_channel: dict[UUID, list[tuple[str, tuple[str, ...], tuple[str, ...]]]] = {}
-    for override_channel_id, role_id, allow, deny in (
-        WorkspaceChannelRoleOverride.objects.filter(workspace_id=workspace_id)
-        .order_by("role_id")
-        .values_list("channel_id", "role_id", "allow", "deny")
-    ):
-        overrides_by_channel.setdefault(override_channel_id, []).append(
-            (str(role_id), tuple(allow), tuple(deny))
-        )
+    overrides_by_channel = effective_channel_overrides(
+        workspace_id, [(row[0], row[1], row[2], row[7]) for row in channels]
+    )
 
     def policy(pk: UUID | None) -> _Policy:
         if pk is None or pk not in policies:

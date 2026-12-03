@@ -273,7 +273,8 @@ def _member_view_allowed(
     authority_revision: int,
 ) -> bool:
     from .channel_access import may_view
-    from .models import WorkspaceChannelRoleOverride, WorkspaceMemberRole
+    from .models import WorkspaceMemberRole
+    from .role_overrides import effective_channel_overrides
 
     role_ids = tuple(
         sorted(
@@ -285,14 +286,7 @@ def _member_view_allowed(
             }
         )
     )
-    overrides = [
-        (str(role_id), tuple(allow), tuple(deny))
-        for role_id, allow, deny in WorkspaceChannelRoleOverride.objects.filter(
-            workspace=workspace, channel_id=channel_access.channel_id
-        )
-        .order_by("role_id")
-        .values_list("role_id", "allow", "deny")
-    ]
+    overrides = effective_channel_overrides(workspace.id).get(channel_access.channel_id, [])
     return may_view(
         channel_access,
         organisation_id=workspace.organisation_id,

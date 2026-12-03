@@ -34,6 +34,10 @@ export const GOVERNANCE_DEMO_ROUTES: readonly string[] = [
   'PUT /organisations/:organisation_id/workspace/members/:membership_id/roles',
   'GET /organisations/:organisation_id/workspace/channels/:channel_id/overrides',
   'PUT /organisations/:organisation_id/workspace/channels/:channel_id/overrides',
+  'GET /organisations/:organisation_id/workspace/categories/:category_id/overrides',
+  'PUT /organisations/:organisation_id/workspace/categories/:category_id/overrides',
+  'POST /organisations/:organisation_id/workspace/categories/:category_id/actions/sync-channels',
+  'DELETE /organisations/:organisation_id/workspace/channels/:channel_id',
   'GET /organisations/:organisation_id/workspace/bans',
   'GET /organisations/:organisation_id/workspace/audit-logs',
   'GET /organisations/:organisation_id/workspace/channel-governance',
@@ -208,6 +212,12 @@ export function governanceDemoHandlers(
       HttpResponse.json({ data: [] }, { headers: headers() })
     ),
     http.put(`${workspace}/channels/:channel_id/overrides`, refused),
+    http.get(`${workspace}/categories/:category_id/overrides`, () =>
+      HttpResponse.json({ data: [] }, { headers: headers() })
+    ),
+    http.put(`${workspace}/categories/:category_id/overrides`, refused),
+    http.post(`${workspace}/categories/:category_id/actions/sync-channels`, refused),
+    http.delete(`${workspace}/channels/:channel_id`, refused),
     http.get(`${workspace}/bans`, page),
     http.get(`${workspace}/audit-logs`, page),
     http.get(`${workspace}/channel-governance`, () =>

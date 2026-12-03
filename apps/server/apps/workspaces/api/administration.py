@@ -1,4 +1,4 @@
-"""The structure administration's ten operations: docs/specs/ESPACE_STRUCTURE.md §3.
+"""The structure administration operations: docs/specs/ESPACE_STRUCTURE.md §3.
 
 Every view authenticates the bearer token against the trust configuration and refuses a staff
 token, recording it, before any read: staff hold no cell of the Workspace row (AUTHZ.md §5). A
@@ -43,6 +43,7 @@ from apps.workspaces.administration import (
     create_category,
     create_channel,
     delete_category,
+    delete_channel,
     parse,
     patch_category,
     patch_channel,
@@ -70,6 +71,7 @@ from .permissions import (
     CREATE_CATEGORY,
     CREATE_CHANNEL,
     DELETE_CATEGORY,
+    DELETE_CHANNEL,
     GET_CHANNEL_ACCESS,
     GET_WORKSPACE_ADMINISTRATION,
     PATCH_CATEGORY,
@@ -393,7 +395,7 @@ def channels(request: HttpRequest, organisation_id: UUID) -> HttpResponse:
     )
 
 
-@declares(PATCH_CHANNEL)
+@declares(PATCH_CHANNEL, DELETE_CHANNEL)
 def channel(request: HttpRequest, organisation_id: UUID, channel_id: UUID) -> HttpResponse:
     def patch(
         write: Write, body: dict[str, Any], if_match: str | None
@@ -401,11 +403,25 @@ def channel(request: HttpRequest, organisation_id: UUID, channel_id: UUID) -> Ht
         row = patch_channel(write=write, channel_id=channel_id, body=body, if_match=if_match)
         return _channel(row), row.etag
 
+    def _delete_channel(r: HttpRequest, v: VerifiedAccessToken, i: str) -> HttpResponse:
+        authorise(verified=v, organisation_id=organisation_id)
+        if _body(r):
+            raise StructureMalformedError()
+        with transaction.atomic():
+            write = begin(verified=v, organisation_id=organisation_id, request_id=i)
+            delete_channel(write=write, channel_id=channel_id, if_match=r.headers.get("If-Match"))
+        response = HttpResponse(status=204)
+        del response["Content-Type"]
+        return response
+
     return _serve(
         request,
         organisation_id,
-        (PATCH_CHANNEL,),
-        {"PATCH": (UPDATE_SCOPE, lambda r, v, i: _patched(r, v, i, organisation_id, patch))},
+        (PATCH_CHANNEL, DELETE_CHANNEL),
+        {
+            "PATCH": (UPDATE_SCOPE, lambda r, v, i: _patched(r, v, i, organisation_id, patch)),
+            "DELETE": (DELETE_SCOPE, _delete_channel),
+        },
     )
 
 

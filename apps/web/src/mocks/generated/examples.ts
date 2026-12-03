@@ -220,6 +220,72 @@ export const EXAMPLES = {
     idempotent: false,
     requiresIfMatch: false,
   },
+  "getWorkspaceCategoryOverrides": {
+    operationId: "getWorkspaceCategoryOverrides",
+    method: "get",
+    path: "/organisations/{organisation_id}/workspace/categories/{category_id}/overrides",
+    status: 200,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "data": [
+        {
+          "role_id": "00000000-0000-7000-8000-000000000011",
+          "allow": [
+            "channel.view"
+          ],
+          "deny": [
+            "message.post"
+          ]
+        }
+      ]
+    },
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
+  "setWorkspaceCategoryOverrides": {
+    operationId: "setWorkspaceCategoryOverrides",
+    method: "put",
+    path: "/organisations/{organisation_id}/workspace/categories/{category_id}/overrides",
+    status: 200,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "data": [
+        {
+          "role_id": "00000000-0000-7000-8000-000000000011",
+          "allow": [
+            "channel.view"
+          ],
+          "deny": [
+            "message.post"
+          ]
+        }
+      ]
+    },
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
+  "syncWorkspaceCategoryOverrides": {
+    operationId: "syncWorkspaceCategoryOverrides",
+    method: "post",
+    path: "/organisations/{organisation_id}/workspace/categories/{category_id}/actions/sync-channels",
+    status: 200,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "synced_channels": 2,
+      "data": []
+    },
+    isList: false,
+    idempotent: true,
+    requiresIfMatch: false,
+  },
   "getWorkspaceProfile": {
     operationId: "getWorkspaceProfile",
     method: "get",
@@ -1068,6 +1134,19 @@ export const EXAMPLES = {
     isList: false,
     idempotent: false,
     requiresIfMatch: true,
+  },
+  "deleteChannel": {
+    operationId: "deleteChannel",
+    method: "delete",
+    path: "/organisations/{organisation_id}/workspace/channels/{channel_id}",
+    status: 204,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: null,
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
   },
   "archiveChannel": {
     operationId: "archiveChannel",
