@@ -4,8 +4,6 @@ A partial UNIQUE index cannot be DEFERRABLE in PostgreSQL. The generated tombsto
 key keeps NULLS NOT DISTINCT and deferred sibling reorders while isolating deleted rows.
 """
 
-import django.db.models.constraints
-import django.db.models.deletion
 from django.db import migrations, models
 
 import core.db.ids
@@ -66,8 +64,6 @@ END $$;
 REVOKE ALL ON FUNCTION public.workspace_category_override_erasure() FROM PUBLIC;
 CREATE TRIGGER aa_02_workspace_category_erasure BEFORE UPDATE ON public.orgs_privacyerasure
  FOR EACH ROW EXECUTE FUNCTION public.workspace_category_override_erasure();
-"""
-GUARDS += r"""
 
 -- SQL document/realtime admission uses the same per-role, per-capability precedence as Core.
 CREATE VIEW public.workspaces_effectivechannelroleoverride AS
@@ -158,7 +154,7 @@ class Migration(migrations.Migration):
         migrations.AddConstraint(
             model_name="channel",
             constraint=models.UniqueConstraint(
-                deferrable=django.db.models.constraints.Deferrable["DEFERRED"],
+                deferrable=models.Deferrable.DEFERRED,
                 fields=("workspace", "category", "position", "position_tombstone"),
                 name="channel_position_unique",
                 nulls_distinct=False,
@@ -167,23 +163,17 @@ class Migration(migrations.Migration):
         migrations.AddField(
             model_name="workspacecategoryroleoverride",
             name="category",
-            field=models.ForeignKey(
-                on_delete=django.db.models.deletion.CASCADE, to="workspaces.category"
-            ),
+            field=models.ForeignKey(on_delete=models.CASCADE, to="workspaces.category"),
         ),
         migrations.AddField(
             model_name="workspacecategoryroleoverride",
             name="role",
-            field=models.ForeignKey(
-                on_delete=django.db.models.deletion.CASCADE, to="workspaces.workspacerole"
-            ),
+            field=models.ForeignKey(on_delete=models.CASCADE, to="workspaces.workspacerole"),
         ),
         migrations.AddField(
             model_name="workspacecategoryroleoverride",
             name="workspace",
-            field=models.ForeignKey(
-                on_delete=django.db.models.deletion.RESTRICT, to="workspaces.workspace"
-            ),
+            field=models.ForeignKey(on_delete=models.RESTRICT, to="workspaces.workspace"),
         ),
         migrations.AddConstraint(
             model_name="workspacecategoryroleoverride",

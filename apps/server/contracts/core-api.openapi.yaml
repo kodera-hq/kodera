@@ -15342,6 +15342,7 @@ components:
       - workspace.channel_updated
       - workspace.channel_archived
       - workspace.channel_unarchived
+      - workspace.channel_deleted
       - workspace.channel_access_changed
       - workspace.channel_set_refused
       - engine_member_set.issued
