@@ -112,7 +112,7 @@ DISCOVERY_SCHEMAS = (
 # Rebound at 0.69.0 for scoped agent principals and declarative automation; discovery is unchanged.
 # Rebound at 0.70.0: WorkspaceImportSource and CoexistenceBridgeSource add Google Drive and Microsoft Teams; discovery is unchanged.
 # Rebound at 0.71.0: channel deletion and category overrides; discovery is unchanged.
-UNCHANGED_SHA = "0e9f78329f37cdfbf71c21ebc1b184f8bcb539a8b4860debb68b7851e218b0a8"
+UNCHANGED_SHA = "06f09540b163c7a24fa03669ecbf129e5ce2c97e0437468349131eeda6898254"
 # Approved schema/key semantics; prose is removed before hashing.
 # Rebound at 0.26.0: discoverRealm declares 403 forbidden, a browser request refused from its
 # headers before any quota charge; the rest of the discovery wire is unchanged.

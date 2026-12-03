@@ -620,6 +620,7 @@ paths:
           description: The child count and category overrides after synchronization.
           headers:
             X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+            Idempotency-Replayed: { $ref: '#/components/headers/IdempotencyReplayed' }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/WorkspaceCategoryOverridesSync' }
