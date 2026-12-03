@@ -361,6 +361,31 @@
       "webhookUrl": "https://extensions.example.org/hooks/hello-webhook"
     },
     {
+      "slug": "ipfs-public-drive",
+      "id": "io.kodera.ext.ipfs-public-drive",
+      "name": "IPFS Public Drive Artifacts (Experimental)",
+      "version": "0.1.0",
+      "label": "Reference implementation",
+      "description": "Expérimental : calcul et vérification d'identifiants CIDv1 (raw / sha2-256) pour les artefacts publics du Drive, refusés dans les salons confidentiels, restreints ou privés.",
+      "manifest": "extensions/ipfs-public-drive/manifest.json",
+      "readme": "extensions/ipfs-public-drive/README.md",
+      "scopes": [
+        "messages:write",
+        "commands:register",
+        "webhooks:incoming"
+      ],
+      "events": [
+        "command.invoked"
+      ],
+      "commands": [
+        {
+          "name": "/ipfs-cid",
+          "description": "Expérimental : inspecter ou vérifier un CIDv1 d'artefact public du Drive (salons publics non confidentiels uniquement)"
+        }
+      ],
+      "webhookUrl": "https://extensions.example.org/hooks/ipfs-public-drive"
+    },
+    {
       "slug": "linear",
       "id": "io.kodera.ext.linear",
       "name": "Linear Issue, Cycle & Project Bridge",

@@ -5,8 +5,16 @@ import { useTranslation } from 'react-i18next'
 import { Badge } from '@/ui/Badge/Badge'
 import { Button } from '@/ui/Button/Button'
 import { cx } from '@/ui/cx'
+import { StatusPill } from '@/ui/StatusPill/StatusPill'
 import { TOUCH_TARGET } from '@/ui/touchTarget'
 import { getDocsDriveCopy } from './docsDriveMessages'
+import { getIpfsDriveCopy } from './ipfsDriveMessages'
+import {
+  canUseExperimentalPublicIpfs,
+  computeRawSha256CidV1,
+  ipfsUriFor,
+  type ExperimentalPublicIpfsContext,
+} from './ipfsPublicArtifact'
 import { safeDocumentLink } from './markdownCommands'
 import type { DocumentAccessRole, DocumentTreeNode } from './pageTree'
 
@@ -17,6 +25,17 @@ export interface DriveDocumentItem {
   readonly markdown: string
   readonly role: DocumentAccessRole
   readonly updatedAt: string
+  /**
+   * The title exactly as the document holds it, when `title` is a cleaned display form. The
+   * Markdown export, and so the experimental IPFS identifier, is computed from this one.
+   */
+  readonly rawTitle?: string | undefined
+  /**
+   * Experimental IPFS eligibility of THIS document, from its own source room: `true` only when
+   * that room is affirmatively public and unrestricted. Absent is ineligible, whatever room is
+   * active.
+   */
+  readonly ipfsEligible?: boolean | undefined
 }
 
 export interface WorkspaceDriveFileItem {
@@ -51,6 +70,39 @@ export function ensureFolderMarker(markdown: string): string {
   return body.trim().length > 0
     ? `${FOLDER_MARKDOWN_MARKER}\n\n${body}`
     : `${FOLDER_MARKDOWN_MARKER}\n`
+}
+
+/**
+ * The exact text of a page's Markdown download (`.md`): folder markers removed, and a title
+ * heading added when the body has none. The experimental IPFS identifier is computed over these
+ * bytes, so a downloaded export verifies against the CID shown in the Drive.
+ */
+export function markdownExportContent(title: string, markdown: string): string {
+  const cleanBody = markdown
+    .replaceAll(`${FOLDER_MARKDOWN_MARKER}\n\n`, '')
+    .replaceAll(FOLDER_MARKDOWN_MARKER, '')
+  return cleanBody.trimStart().startsWith('# ')
+    ? cleanBody
+    : `# ${title.trim() || 'Document'}\n\n${cleanBody}`
+}
+
+/** The bytes a page's `.md` download writes, from its raw title, as the download does. */
+export function driveDocumentExport(doc: DriveDocumentItem): string {
+  return markdownExportContent(
+    doc.rawTitle ?? doc.title,
+    stripDocumentKind(stripFolderMarker(doc.markdown))
+  )
+}
+
+/** A document gets an IPFS identifier only on its own affirmative eligibility. */
+const isIpfsEligibleDocument = (doc: DriveDocumentItem): boolean => doc.ipfsEligible === true
+
+interface IpfsInspection {
+  readonly docId: string
+  readonly title: string
+  readonly source: string
+  readonly cid: string
+  readonly uri: string
 }
 
 function hasUnsafeControlChars(value: string): boolean {
@@ -133,6 +185,12 @@ export interface DocsDriveExplorerProps {
   readonly onUploadFiles?: ((files: readonly File[]) => void) | undefined
   readonly onOpenFile?: ((file: WorkspaceDriveFileItem) => void) | undefined
   readonly files?: readonly WorkspaceDriveFileItem[] | undefined
+  /**
+   * Opt-in experimental IPFS identifiers (issue #228). Absent: no IPFS control at all. Present:
+   * the control is offered only where `canUseExperimentalPublicIpfs` holds, and is shown
+   * disabled with its reason everywhere else.
+   */
+  readonly experimentalIpfs?: ExperimentalPublicIpfsContext | undefined
 }
 
 export function DocsDriveExplorer({
@@ -150,9 +208,11 @@ export function DocsDriveExplorer({
   onUploadFiles,
   onOpenFile,
   files = [],
+  experimentalIpfs,
 }: DocsDriveExplorerProps) {
   const { i18n } = useTranslation()
   const copy = getDocsDriveCopy(i18n.resolvedLanguage)
+  const ipfsCopy = getIpfsDriveCopy(i18n.resolvedLanguage)
   const uploadInputId = useId()
   const uploadInputRef = useRef<HTMLInputElement | null>(null)
   const searchInputId = useId()
@@ -166,6 +226,52 @@ export function DocsDriveExplorer({
   const [searchQuery, setSearchQuery] = useState('')
   const [creatingFolder, setCreatingFolder] = useState(false)
   const [folderDraft, setFolderDraft] = useState('')
+  const ipfsAllowed =
+    experimentalIpfs !== undefined && canUseExperimentalPublicIpfs(experimentalIpfs)
+  const [ipfsEnabled, setIpfsEnabled] = useState(false)
+  const [ipfsInspection, setIpfsInspection] = useState<IpfsInspection | null>(null)
+  const [ipfsFeedback, setIpfsFeedback] = useState('')
+  const ipfsRequestRef = useRef(0)
+  // Fails closed: entering a protected context switches the opt-in off, and it stays off.
+  if (!ipfsAllowed && (ipfsEnabled || ipfsInspection !== null || ipfsFeedback !== '')) {
+    setIpfsEnabled(false)
+    setIpfsInspection(null)
+    setIpfsFeedback('')
+  }
+  const ipfsActive = ipfsAllowed && ipfsEnabled
+  const inspectIpfs = async (doc: DriveDocumentItem) => {
+    // The row is not drawn for an ineligible document; this refuses a stale or forged call too.
+    if (!ipfsActive || !isIpfsEligibleDocument(doc)) return
+    const request = (ipfsRequestRef.current += 1)
+    const source = driveDocumentExport(doc)
+    setIpfsFeedback('')
+    try {
+      const cid = await computeRawSha256CidV1(new TextEncoder().encode(source))
+      if (request !== ipfsRequestRef.current) return
+      if (!isIpfsEligibleDocument(doc)) return
+      setIpfsInspection({ docId: doc.id, title: doc.title, source, cid, uri: ipfsUriFor(cid) })
+    } catch {
+      if (request !== ipfsRequestRef.current) return
+      setIpfsInspection(null)
+      setIpfsFeedback(ipfsCopy.ipfsComputeFailed)
+    }
+  }
+  const copyIpfsValue = (value: string) => {
+    // Only a result still on screen, for a document still eligible, can be copied.
+    if (
+      visibleIpfsInspection === null ||
+      (value !== visibleIpfsInspection.cid && value !== visibleIpfsInspection.uri)
+    )
+      return
+    if (!navigator.clipboard) {
+      setIpfsFeedback(copy.copyFailed)
+      return
+    }
+    void navigator.clipboard
+      .writeText(value)
+      .then(() => setIpfsFeedback(ipfsCopy.ipfsCopied))
+      .catch(() => setIpfsFeedback(copy.copyFailed))
+  }
   const pendingCreationsRef = useRef(new Set<string>())
   const [pendingCreations, setPendingCreations] = useState<ReadonlySet<string>>(new Set())
   const runCreation = async (kind: string, create: () => void | Promise<void>) => {
@@ -186,6 +292,17 @@ export function DocsDriveExplorer({
 
   const resolvedFolderId =
     activeFolderId !== null && docById.has(activeFolderId) ? activeFolderId : null
+
+  // A result is shown only while the page still has the exact bytes it was computed over.
+  const inspectedDoc = ipfsInspection ? docById.get(ipfsInspection.docId) : undefined
+  const visibleIpfsInspection =
+    ipfsActive &&
+    ipfsInspection !== null &&
+    inspectedDoc !== undefined &&
+    isIpfsEligibleDocument(inspectedDoc) &&
+    driveDocumentExport(inspectedDoc) === ipfsInspection.source
+      ? ipfsInspection
+      : null
 
   const isFolderDoc = useMemo(() => {
     const folderSet = new Set<string>()
@@ -539,6 +656,108 @@ export function DocsDriveExplorer({
             {copy.cancelAction}
           </Button>
         </form>
+      ) : null}
+
+      {experimentalIpfs !== undefined ? (
+        <div
+          data-testid="drive-ipfs-strip"
+          className="flex flex-col gap-2 rounded-lg border border-c-border-soft bg-c-sunken p-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <StatusPill state="warning" data-testid="drive-ipfs-badge">
+              {ipfsCopy.ipfsExperimentalBadge}
+            </StatusPill>
+            <Button
+              size="sm"
+              variant="secondary"
+              data-testid="drive-ipfs-toggle"
+              aria-pressed={ipfsActive}
+              disabled={!ipfsAllowed}
+              onClick={() => {
+                if (!ipfsAllowed) return
+                ipfsRequestRef.current += 1
+                setIpfsEnabled((enabled) => !enabled)
+                setIpfsInspection(null)
+                setIpfsFeedback('')
+              }}
+            >
+              {ipfsActive ? ipfsCopy.ipfsDisable : ipfsCopy.ipfsEnable}
+            </Button>
+          </div>
+          {ipfsAllowed ? (
+            ipfsActive ? (
+              <p data-testid="drive-ipfs-disclosure" className="text-xs text-c-ink-2">
+                {ipfsCopy.ipfsDisclosure}
+              </p>
+            ) : null
+          ) : (
+            <p role="note" data-testid="drive-ipfs-refused" className="text-xs text-c-warn-ink">
+              {ipfsCopy.ipfsRefused}
+            </p>
+          )}
+          {visibleIpfsInspection ? (
+            <section
+              aria-label={ipfsCopy.ipfsInspectorTitle(visibleIpfsInspection.title)}
+              data-testid="drive-ipfs-inspector"
+              className="flex flex-col gap-2 rounded-md border border-c-border bg-c-surface p-3"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h2 className="text-xs font-semibold text-c-ink">
+                  {ipfsCopy.ipfsInspectorTitle(visibleIpfsInspection.title)}
+                </h2>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  onClick={() => {
+                    ipfsRequestRef.current += 1
+                    setIpfsInspection(null)
+                    setIpfsFeedback('')
+                  }}
+                >
+                  {copy.close}
+                </Button>
+              </div>
+              <dl className="grid gap-1 text-xs">
+                <dt className="font-semibold text-c-ink-2">{ipfsCopy.ipfsCidLabel}</dt>
+                <dd>
+                  <code data-testid="drive-ipfs-cid" className="font-mono break-all text-c-ink">
+                    {visibleIpfsInspection.cid}
+                  </code>
+                </dd>
+                <dt className="font-semibold text-c-ink-2">{ipfsCopy.ipfsUriLabel}</dt>
+                <dd>
+                  <code data-testid="drive-ipfs-uri" className="font-mono break-all text-c-ink">
+                    {visibleIpfsInspection.uri}
+                  </code>
+                </dd>
+              </dl>
+              <p className="text-xs text-c-ink-3">{ipfsCopy.ipfsSourceNote}</p>
+              <div className="flex flex-wrap items-center gap-2">
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="drive-ipfs-copy-cid"
+                  onClick={() => copyIpfsValue(visibleIpfsInspection.cid)}
+                >
+                  {ipfsCopy.ipfsCopyCid}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="secondary"
+                  data-testid="drive-ipfs-copy-uri"
+                  onClick={() => copyIpfsValue(visibleIpfsInspection.uri)}
+                >
+                  {ipfsCopy.ipfsCopyUri}
+                </Button>
+              </div>
+            </section>
+          ) : null}
+          {ipfsActive && ipfsFeedback ? (
+            <p role="status" data-testid="drive-ipfs-feedback" className="text-xs text-c-ink-2">
+              {ipfsFeedback}
+            </p>
+          ) : null}
+        </div>
       ) : null}
 
       {/* Instant Search, Filter Pills & Grid/List View Controls */}
@@ -954,6 +1173,18 @@ export function DocsDriveExplorer({
                             {formatDriveDate(node.doc.updatedAt, i18n.resolvedLanguage)}
                           </span>
                         </div>
+                        {ipfsActive && kind === 'page' && isIpfsEligibleDocument(node.doc) ? (
+                          <Button
+                            size="sm"
+                            variant="secondary"
+                            className="relative z-10 self-start"
+                            data-testid={`drive-ipfs-cid-${node.doc.id}`}
+                            aria-label={ipfsCopy.ipfsComputeFor(node.doc.title)}
+                            onClick={() => void inspectIpfs(node.doc)}
+                          >
+                            {ipfsCopy.ipfsComputeShort}
+                          </Button>
+                        ) : null}
                       </div>
                     </article>
                   )
@@ -1155,6 +1386,20 @@ export function DocsDriveExplorer({
                       </svg>
                       <span>{node.doc.title}</span>
                     </button>
+                    {ipfsActive &&
+                    driveDocumentKind(node.doc.markdown) === 'page' &&
+                    isIpfsEligibleDocument(node.doc) ? (
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        className="ml-2"
+                        data-testid={`drive-list-ipfs-cid-${node.doc.id}`}
+                        aria-label={ipfsCopy.ipfsComputeFor(node.doc.title)}
+                        onClick={() => void inspectIpfs(node.doc)}
+                      >
+                        {ipfsCopy.ipfsComputeShort}
+                      </Button>
+                    ) : null}
                   </td>
                   <td className="px-4 py-2 text-c-ink-2">{locationLabelOf(node.doc.parentId)}</td>
                   <td className="px-4 py-2">

@@ -44,6 +44,7 @@ import { CollaboratorPresence } from './CollaboratorPresence'
 import { getCollectionCopy } from './collectionMessages'
 import type { CollectionAssigneeMember } from './collectionSchema'
 import { permitsPlaintext, type RoomBoundary } from '../confidential/room-boundary'
+import { documentSourceIsIpfsEligible } from './ipfsPublicArtifact'
 import {
   CollabSessionController,
   collabSessionOwnsBody,
@@ -61,7 +62,9 @@ import {
   FOLDER_MARKDOWN_MARKER,
   ensureFolderMarker,
   isExplicitFolderMarkdown,
+  markdownExportContent,
   stripFolderMarker,
+  type DriveDocumentItem,
   type WorkspaceDriveFileItem,
 } from './DocsDriveExplorer'
 import { getDocsDriveCopy } from './docsDriveMessages'
@@ -196,12 +199,7 @@ export function extractDocumentOutline(markdown: string): readonly DocumentOutli
 }
 
 export function downloadDocumentAsMarkdown(title: string, markdown: string): void {
-  const cleanBody = markdown
-    .replaceAll(`${FOLDER_MARKDOWN_MARKER}\n\n`, '')
-    .replaceAll(FOLDER_MARKDOWN_MARKER, '')
-  const content = cleanBody.trimStart().startsWith('# ')
-    ? cleanBody
-    : `# ${title.trim() || 'Document'}\n\n${cleanBody}`
+  const content = markdownExportContent(title, markdown)
   const slug = slugifyDocsSegment(title) || 'document'
   const href = URL.createObjectURL(new Blob([content], { type: 'text/markdown;charset=utf-8' }))
   const anchor = document.createElement('a')
@@ -1900,29 +1898,71 @@ export function WorkspaceCollaborativeDocs({
     currentDoc && isSinglePageEditorSurface && driveDocumentKind(currentDoc.markdown) === 'page'
       ? ['blocks', 'markdown', 'whiteboard']
       : []
-  const channelPages = entries.flatMap((entry): WorkspacePageRecord[] =>
+  // Experimental IPFS eligibility is decided per source room, never by the active one: the
+  // explorer lists pages from every channel, direct message and the workspace root at once.
+  // A source is eligible only when its channel is resolved to a plaintext, non-direct room and
+  // its access facts affirmatively say it is open to every member. Missing data is a refusal.
+  const directRoomIds = new Set((driveContext?.store.getDirects?.() ?? []).map((d) => d.roomId))
+  const sourceIsIpfsEligible = (
+    channelId: string | undefined,
+    expectedRoomId?: string | undefined
+  ): boolean => {
+    if (!driveContext || plaintextBlocked || !channelId) return false
+    const resolved = driveContext.snapshot.channels.get(channelId)
+    if (resolved?.state !== 'resolved') return false
+    const roomId = (resolved as { roomId: string }).roomId
+    if (expectedRoomId !== undefined && expectedRoomId !== roomId) return false
+    return documentSourceIsIpfsEligible({
+      access: driveContext.channels.find((channel) => channel.id === channelId),
+      boundary:
+        driveContext.store.getRoomBoundary?.(roomId) ??
+        driveContext.snapshot.rooms.find((room) => room.roomId === roomId)?.confidentiality,
+      isDirect: directRoomIds.has(roomId) || directRoomIds.has(channelId),
+    })
+  }
+  const channelPages = entries.flatMap((entry): DriveDocumentItem[] =>
     entry.document
       ? [
           {
             id: `channel:${entry.id}`,
             parentId: CHANNEL_ATTACHMENTS_FOLDER_ID,
             title: entry.name,
+            // The display name is cleaned; the export (and its CID) uses the title as stored.
+            rawTitle: entry.document.title,
             markdown: entry.document.content,
             role: entry.document.role ?? 'editor',
             updatedAt: '',
+            ipfsEligible:
+              entry.directRoomId === undefined &&
+              !entry.document.id.startsWith('workspace-page:') &&
+              entry.document.channelId === entry.channel.id &&
+              sourceIsIpfsEligible(entry.channel.id),
           },
         ]
       : []
   )
-  const virtualFolder: WorkspacePageRecord = {
+  const virtualFolder: DriveDocumentItem = {
     id: CHANNEL_ATTACHMENTS_FOLDER_ID,
     parentId: null,
     title: driveCopy.attachmentsFolder,
     markdown: FOLDER_MARKDOWN_MARKER,
     role: 'viewer',
     updatedAt: '',
+    ipfsEligible: false,
   }
-  const explorerDocs = [...ownedDocs, virtualFolder, ...channelPages]
+  // A workspace page with no source channel has no room that attests it is public: ineligible.
+  const ownedExplorerDocs = ownedDocs.map((doc): DriveDocumentItem => ({
+    ...doc,
+    ipfsEligible:
+      doc.sourceChannelId !== undefined &&
+      sourceIsIpfsEligible(doc.sourceChannelId, doc.sourceRoomId),
+  }))
+  const explorerDocs: DriveDocumentItem[] = [...ownedExplorerDocs, virtualFolder, ...channelPages]
+  // The active room must be affirmatively public too, for the opt-in to be offered at all.
+  const activeRoomPublicUnrestricted =
+    driveContext !== null &&
+    driveContext.activeChannelId !== undefined &&
+    sourceIsIpfsEligible(driveContext.activeChannelId)
   const explorerTree = buildDocumentTree(explorerDocs)
   const importChannelDocument = (document: ChannelDoc) => {
     if (
@@ -2734,6 +2774,10 @@ export function WorkspaceCollaborativeDocs({
               driveFolderId !== CHANNEL_ATTACHMENTS_FOLDER_ID
             }
             onCreateKind={(kind, parentId) => handleCreatePage(parentId, true, kind)}
+            experimentalIpfs={{
+              roomBoundary: plaintextBlocked ? 'confidential-unavailable' : roomBoundary,
+              publicUnrestricted: activeRoomPublicUnrestricted,
+            }}
             uploadSlot={uploadSlot}
             onUploadFiles={plaintextBlocked ? undefined : onUploadFiles}
             onOpenFile={(file) => {
