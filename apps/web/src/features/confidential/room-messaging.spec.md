@@ -1,6 +1,6 @@
 # Confidential room messaging boundary
 
-Status: Partial implementation — plaintext refusal, the unavailable/unverified/verified labels and an MLS vertical slice for confidential channels (text over the Core relay, through the device worker, with encrypted local history) are implemented; sealed files in the panel, rejoining in place after a re-admission, Megolm, release qualification and Core/Synapse interoperability are deferred.
+Status: Partial implementation — plaintext refusal, the unavailable/unverified/verified labels and an MLS vertical slice for confidential channels (text over the Core relay, through the device worker, with encrypted local history) are implemented; sealed files in the panel, Megolm, release qualification and Core/Synapse interoperability are deferred.
 
 ## Contract and product behavior
 
@@ -79,13 +79,15 @@ every cryptographic step as a `room` command to the device worker, where
 the worker's `ConfidentialStateStore`; the page never receives key material.
 The engine honours the 9A host contracts: the ordered feed is drained before an
 epoch change, a stored change is republished only from `pendingCommit()` after
-`restoreRoom`, a withheld or refused change is aborted by its outbox ID, reads
+`restoreRoom`, a refused change is aborted by its ID (only on positive evidence
+that Core did not accept it), reads
 refused with `Conflict` retry after confirm or abort, and deliveries are
 acknowledged only after the worker wrote the message to the room's encrypted
-history. Because the frozen 9A ABI releases a stored change without checking
-its recipients, the engine checks that every device the stored commit names is
-in the fresh relay roster; otherwise it aborts the change by outbox ID (Core
-never accepted it). Creating or joining a room rebinds the device's KDH1
+history. Restore only reads: a stored change is republished under its own
+operation ID and Core, the admission authority, accepts, replays or refuses
+it. A recipient missing from the roster is not a reason to roll it back: an add
+Core has not accepted yet never lists its recipient, and an accepted add's
+recipient may have left since. Creating or joining a room rebinds the device's KDH1
 record atomically with the first room write, and refuses while a device HTTP
 operation is pending.
 
@@ -98,27 +100,41 @@ another channel or room is refused for the rest of the session. Room creation
 keeps one operation key until Core answers, so a lost response replays; when
 Core already holds a relay created for this device alone at epoch 0 and the
 local group is missing, the controller creates it. KeyPackage claims keep one
-operation key per room, target and epoch (in memory when storage refuses it)
-until the claim is used or definitively refused (a 4xx other than 408 and
-429, such as a 404 before the target published a package); an uncertain
-outcome keeps the key so Core replays it.
+operation key per room, target and epoch in storage until the claim is used
+or definitively refused (a 4xx other than 408, 429, Core's
+`idempotency-key-in-flight` 409 or an unregistered 409, such as a 404 before
+the target published a package); an uncertain outcome keeps the key so Core
+replays it. A key storage cannot keep (it throws, or drops the write) is never
+used: the claim is refused with `storage` before anything is signed or sent.
 
 The read cursor advances only past an envelope that was fully handled, and an
 add is staged only after the drain reached the relay's head with the local
 group at the head epoch. The feed parser accepts only the cursor Core emits
 (the last envelope, or the request on an empty page), and a terminal page
-must cover the last epoch change this device confirmed. Any failure closes the
+must cover the last epoch change this device confirmed. That sequence is
+sealed in the room's marks before native confirms the change, so a restart
+restores the watermark instead of starting from zero. Any failure closes the
 local handle, so Retry restores from IndexedDB and publishes or aborts a
 staged change first. Publishing an epoch change drops the verification first,
 whatever the POST answers; every poll then runs discovery and local
 verification again, so a replaced master key or a new member removes the
 verified label without a reopen.
 
-When Core answers 409 to a republished change (an accepted commit past the
-replay window also does), the controller reads the ordered feed for this
-device's commit with exactly the staged bytes at that epoch before any
-rollback: found, it confirms at that sequence; another commit for the epoch or
-none at all aborts; a read failure leaves the change staged. In the worker a
+A staged change for epoch E is aborted only on positive evidence that Core did
+not accept it. A network error, 5xx, 408, 429, Core's
+`idempotency-key-in-flight` 409 or an unregistered 409 decides nothing: the
+change stays staged and is published again under the same operation ID. When
+Core runs the operation and refuses it (an accepted commit past the replay
+window also answers 409, because Core's epoch check comes first), the
+controller reads the ordered feed for the commit of epoch E+1: this device's own with exactly the
+staged bytes confirms it at that sequence; another commit for E+1 aborts; a
+feed read to its end with Core's head epoch still E or below aborts; anything
+else (a head past E with no E+1 commit seen, a spent page budget, a read
+failure) leaves the change staged with `not-ready`. The search position is
+sealed in the room's marks every 16 pages and when the budget runs out, so a
+feed longer than one attempt's 1,000 pages is searched across retries. A
+refusal under the change's own operation ID also rules out a copy still
+running: Core answers `idempotency-key-in-flight` while one is. In the worker a
 commit envelope at or below the local epoch is a replay (Core accepts one
 commit per epoch), so a restart reads past applied peer commits while a later
 own change is parked; a newer own commit is passed to native, which finalizes
@@ -131,9 +147,14 @@ joins from an older Welcome. A relay that does not record that roster still
 stops the room with `catch-up-required` when native refuses an older change.
 A Welcome addressed to this device at an epoch newer than its stored group
 (Core admitted it again after a removal) stops the room with
-`re-admission-required`: nothing is read or sent with the old group. Joining
-again in place needs the native store to replace a room record; until then
-the person sets up the browser as a new device.
+`re-admission-required` right after the read-only restore: nothing of the old
+group is reconciled, published, read, shown or sent. The recovery is the
+panel's "Rejoin the room": the worker joins from the newest such Welcome into
+a fresh local state scope (a random UUID) and only then switches the room's
+sealed marks to it, so a refused Welcome changes nothing. The older state is
+kept but no longer used; the room's encrypted history stays, and a restart
+opens the rejoined state. No native change is needed: the host chooses the
+state scope.
 
 Each device keeps the last 200 delivered or sent messages (at most 1 MiB) in
 an AES-GCM record under a non-extractable key derived in the worker from the
@@ -205,27 +226,33 @@ ciphertext digest and descriptor tamper separately.
 compiled WASM, a real IndexedDB-backed store and an in-memory relay: create,
 add, Welcome join, text and sealed attachments both ways, restart restoring the
 encrypted history without re-delivery, a stored change Core never accepted
-aborted on Retry, one whose response was lost republished and confirmed, abort
+refused on Retry and aborted, one whose response was lost republished and confirmed, abort
 on a relay conflict, a refused envelope read again, the page budget refusing an
 add, the post-add badge reset, `catch-up-required` from a relay without
 per-epoch rosters, a member and a joiner catching up across two adds with
-them, `re-admission-required`, a restart past an applied peer commit while an
-own change is parked, a commit accepted past the replay window reconciled
-instead of rolled back, the label dropped for an unconfirmed add and a
-replaced master key, a stale terminal page refusing an add, a 404 claim key
-retired, an older incoming message kept in a full history, binding
+them, a restart past an applied peer commit while an own change is parked, a
+commit accepted past the replay window reconciled instead of rolled back, a
+change Core accepted before its recipient left confirmed (and kept staged on
+incomplete evidence), a stored change Core refused (404) aborted, a change kept staged on an in-flight or unregistered
+409, the confirmed-sequence watermark kept across a restart, a long feed
+searched across restarts from sealed progress, a claim key kept on uncertain
+answers and a claim refused without durable storage, a real MLS removal and
+re-admission stopping before the old group is used and then rejoined, the
+label dropped for an unconfirmed add and a replaced master key, a stale
+terminal page refusing an add, a 404 claim key retired, an older incoming message kept in a full history, binding
 before any read, an interrupted creation finished, files refused while off,
 attachment descriptor and size forgery refusal, and refusal while a device HTTP
 operation is pending. `ConfidentialChannelPanel.test.tsx` covers the locked,
 resolving, not-a-member, create-retry, existing-room, awaiting-Welcome, pinned
 and unpinned, unverified, rekey and wrong-channel states, with a facade that
 turns `busy` during every request, an identity request retried after a busy
-refusal, the controller kept open through StrictMode, an unsaved own message
-and a claim key kept when storage refuses it.
+refusal, the controller kept open through StrictMode, an unsaved own message,
+a claim refused when storage cannot keep its key, and a re-admission stopped
+and rejoined from the panel.
 
 Status: Deferred — sealed files in the panel (worker-side `File` reads and the
-active-file preflight), rejoining in place after a re-admission (a native
-store change), Megolm and rooms above the MLS member bound,
+active-file preflight), removing the unused state of a room after a rejoin,
+Megolm and rooms above the MLS member bound,
 outgoing-send recovery across reloads, device removal and rotation UI, the
 Matrix room actor, real Core/Synapse interoperability and release
 qualification.

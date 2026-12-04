@@ -32,6 +32,7 @@ export const confidentialChannelCopy = {
     composerLabel: (channel: string) => `Confidential message to #${channel}`,
     send: 'Send encrypted',
     retry: 'Retry',
+    rejoin: 'Rejoin the room',
     addLabel: 'Device ID to add',
     add: 'Add device',
     devices: 'Devices in this room',
@@ -61,7 +62,9 @@ export const confidentialChannelCopy = {
       'catch-up-required':
         'The relay did not say which devices an older membership change of this room had, so this device cannot check it and stopped. Nothing was read or sent.',
       're-admission-required':
-        'This device was added to the room again, but this browser still holds an older copy of the room that cannot follow. Nothing is read or sent here: set up this browser as a new device and ask an owner to add it.',
+        'This device was added to the room again. Its older copy of the room is paused and nothing is read or sent with it. Rejoin to continue from the new invitation; messages this browser already kept stay here.',
+      storage:
+        'This browser could not keep the data this step needs, so nothing was sent. Free some storage or leave private browsing, then retry.',
     },
   },
   fr: {
@@ -96,6 +99,7 @@ export const confidentialChannelCopy = {
     composerLabel: (channel: string) => `Message confidentiel pour #${channel}`,
     send: 'Envoyer chiffré',
     retry: 'Réessayer',
+    rejoin: 'Rejoindre le salon',
     addLabel: 'Identifiant de l’appareil à ajouter',
     add: 'Ajouter l’appareil',
     devices: 'Appareils du salon',
@@ -126,7 +130,9 @@ export const confidentialChannelCopy = {
       'catch-up-required':
         'Le relais n’a pas indiqué les appareils d’un ancien changement de membres de ce salon : cet appareil ne peut pas le vérifier et s’est arrêté. Rien n’a été lu ni envoyé.',
       're-admission-required':
-        'Cet appareil a été ajouté de nouveau au salon, mais ce navigateur garde une ancienne copie du salon qui ne peut pas suivre. Rien n’est lu ni envoyé ici : configurez ce navigateur comme un nouvel appareil et demandez à un propriétaire de l’ajouter.',
+        'Cet appareil a été ajouté de nouveau au salon. Son ancienne copie du salon est en pause et rien n’est lu ni envoyé avec elle. Rejoignez le salon pour continuer depuis la nouvelle invitation ; les messages déjà conservés dans ce navigateur restent ici.',
+      storage:
+        'Ce navigateur n’a pas pu conserver les données nécessaires à cette étape : rien n’a été envoyé. Libérez de l’espace ou quittez la navigation privée, puis réessayez.',
     },
   },
 } as const

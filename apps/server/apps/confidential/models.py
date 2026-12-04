@@ -11,6 +11,9 @@ class MlsRoomEpoch(StoredModel):
     commit_sequence = models.BigIntegerField()
     commit_digest = models.TextField()
     device_ids = models.JSONField(default=list)
+    # True only for rows written by `accept_epoch` from the signed commit in the relay transaction.
+    # Rows backfilled from participant history are False and are never served as a roster.
+    accepted = models.BooleanField(default=True)
 
     class Meta:
         constraints = [

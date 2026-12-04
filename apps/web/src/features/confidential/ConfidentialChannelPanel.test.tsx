@@ -107,6 +107,8 @@ function reply(request: RoomRequest): RoomReply {
     case 'create':
     case 'restore':
       return { kind: 'state', epoch: 1, pendingCommit: null, aborted: false }
+    case 'marks':
+      return { kind: 'marks', confirmed: 0, reconcile: null }
     case 'history':
       return { kind: 'history', items: [] }
     case 'ingest':
@@ -344,34 +346,41 @@ describe('the confidential channel panel', () => {
     expect(http.claimConfidentialRoomKeyPackage.mock.calls[3]![3]).not.toBe(keys[0])
   })
 
-  it('keeps one claim key when storage refuses it, until the claim is settled', async () => {
-    const { channelRoomRelay } = await import('./confidential-channel-room')
+  it('refuses a claim whose operation key storage cannot keep, before signing or sending', async () => {
+    const { channelRoomRelay, ConfidentialDeviceUnavailableError } =
+      await import('./confidential-channel-room')
     device.signClaimKeyPackage.mockResolvedValue({ ok: true, body: new Uint8Array([123, 125]) })
     http.claimConfidentialRoomKeyPackage.mockResolvedValue({})
+    const relay = channelRoomRelay({
+      organisationId: ORG_ID,
+      channelId: CHANNEL,
+      roomId: ROOM,
+      deviceId: A,
+      device: device as unknown as DeviceWorkerClient.ConfidentialDeviceClient,
+    })
     const refuse = () => {
       throw new DOMException('quota', 'QuotaExceededError')
     }
-    const get = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(refuse)
-    const set = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(refuse)
-    try {
-      const relay = channelRoomRelay({
-        organisationId: ORG_ID,
-        channelId: CHANNEL,
-        roomId: ROOM,
-        deviceId: A,
-        device: device as unknown as DeviceWorkerClient.ConfidentialDeviceClient,
-      })
-      await relay.claim(B, 7)
-      await relay.claim(B, 7)
-      const keys = http.claimConfidentialRoomKeyPackage.mock.calls.map((call) => call[3])
-      expect(keys[1]).toBe(keys[0])
-      relay.settleClaim!(B, 7)
-      await relay.claim(B, 7)
-      expect(http.claimConfidentialRoomKeyPackage.mock.calls[2]![3]).not.toBe(keys[0])
-    } finally {
-      get.mockRestore()
-      set.mockRestore()
+    // Storage that throws, and storage that silently drops the write.
+    for (const spy of [
+      () => vi.spyOn(Storage.prototype, 'setItem').mockImplementation(refuse),
+      () => vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => undefined),
+    ]) {
+      const set = spy()
+      try {
+        await expect(relay.claim(B, 7)).rejects.toBeInstanceOf(ConfidentialDeviceUnavailableError)
+        await expect(relay.claim(B, 7)).rejects.toMatchObject({ code: 'storage' })
+      } finally {
+        set.mockRestore()
+      }
     }
+    expect(device.signClaimKeyPackage).not.toHaveBeenCalled()
+    expect(http.claimConfidentialRoomKeyPackage).not.toHaveBeenCalled()
+    // Once storage keeps the key, the same key is used for every retry.
+    await relay.claim(B, 7)
+    await relay.claim(B, 7)
+    const keys = http.claimConfidentialRoomKeyPackage.mock.calls.map((call) => call[3])
+    expect(keys[1]).toBe(keys[0])
   })
 
   it('asks for the device identity again once a busy facade is free', async () => {
@@ -427,6 +436,46 @@ describe('the confidential channel panel', () => {
       await screen.findByText('Delivered · not kept on this device after a reload')
     ).toBeTruthy()
     expect(screen.queryByText('Delivered')).toBeNull()
+  })
+
+  it('stops on a re-admission and rejoins from the new Welcome on request', async () => {
+    state.snapshot = admitted
+    const welcome = {
+      id: '00000000-0000-4000-8000-0000000000f3',
+      kind: 'welcome',
+      epoch: 3,
+      sequence: 3,
+      senderDeviceId: B,
+      ciphertext: new Uint8Array(32),
+      roster: page.devices,
+    }
+    http.listConfidentialRoomEnvelopes.mockResolvedValue({
+      ...page,
+      epoch: 3,
+      nextAfter: 3,
+      envelopes: [...page.envelopes, welcome],
+    })
+    device.room.mockImplementation(async (request: RoomRequest) => {
+      state.requests.push(request)
+      if (request.op === 'rejoin')
+        return {
+          ok: true,
+          reply: { kind: 'state', epoch: 3, pendingCommit: null, aborted: false },
+        }
+      return { ok: true, reply: reply(request) }
+    })
+    render(<ConfidentialChannelPanel {...props} />)
+    expect(await screen.findByText(/added to the room again/)).toBeTruthy()
+    // The older group is never used: nothing was read, published or shown from it.
+    const ops = () => state.requests.map((request) => request.op)
+    expect(ops()).not.toContain('ingest')
+    expect(ops()).not.toContain('history')
+    expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+    await userEvent.click(screen.getByRole('button', { name: 'Rejoin the room' }))
+    await waitFor(() => expect(screen.queryByText(/added to the room again/)).toBeNull())
+    const rejoin = state.requests.find((request) => request.op === 'rejoin')
+    expect(rejoin).toMatchObject({ roomId: ROOM, welcome: { id: welcome.id, epoch: 3 } })
+    expect(screen.queryByRole('button', { name: 'Rejoin the room' })).toBeNull()
   })
 
   it('never opens a room Core binds to another channel', async () => {

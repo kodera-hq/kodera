@@ -99,27 +99,24 @@ export async function resolveChannelRoom(options: {
 function claimKey(organisationId: string, roomId: string, target: string, epoch: number): string {
   return `kodera.confidential.claim.${organisationId}.${roomId}.${target}.${epoch}`
 }
-/** Claim keys this page holds when storage refuses them (kept for the page's lifetime). */
-const claimKeysInMemory = new Map<string, string>()
 /**
- * One operation key per room, target and epoch, kept until the claim is used or definitively
- * refused. When storage refuses, the page still reuses one key, so a lost response replays
- * instead of meeting Core's existing claim with a new key.
+ * One operation key per room, target and epoch, kept in storage until the claim is used or
+ * definitively refused, so a lost or in-flight response replays under the same key. A key that
+ * cannot be kept durably is never used: the claim is refused before any request (`storage`),
+ * because a reload would otherwise meet Core's existing claim under a new key.
  */
 function retainedClaimKey(storageKey: string): string {
-  const held = claimKeysInMemory.get(storageKey)
   try {
-    const stored = globalThis.localStorage?.getItem(storageKey) ?? null
+    const storage = globalThis.localStorage
+    const stored = storage.getItem(storageKey)
     if (stored !== null && UUID.test(stored)) return stored
-    const fresh = held ?? crypto.randomUUID()
-    globalThis.localStorage?.setItem(storageKey, fresh)
-    claimKeysInMemory.set(storageKey, fresh)
-    return fresh
+    const fresh = crypto.randomUUID()
+    storage.setItem(storageKey, fresh)
+    if (storage.getItem(storageKey) === fresh) return fresh
   } catch {
-    const fresh = held ?? crypto.randomUUID()
-    claimKeysInMemory.set(storageKey, fresh)
-    return fresh
+    /* Storage refused or absent. */
   }
+  throw new ConfidentialDeviceUnavailableError('storage')
 }
 
 export function channelRoomRelay(options: {
@@ -135,19 +132,15 @@ export function channelRoomRelay(options: {
     send: (body, key) => sendConfidentialRoomEnvelope(organisationId, roomId, body, key),
     commit: (body, key) => commitConfidentialRoomEpoch(organisationId, roomId, body, key),
     async claim(targetDeviceId, epoch) {
+      // The key first: nothing is signed or sent unless it can be replayed after a reload.
+      const key = retainedClaimKey(claimKey(organisationId, roomId, targetDeviceId, epoch))
       // Ed25519 is deterministic: the same request signs to the same body, so Core replays it.
       const signed = await device.signClaimKeyPackage(roomId, targetDeviceId, epoch)
       if (!signed.ok) throw new ConfidentialDeviceUnavailableError(signed.code)
-      return claimConfidentialRoomKeyPackage(
-        organisationId,
-        roomId,
-        signed.body,
-        retainedClaimKey(claimKey(organisationId, roomId, targetDeviceId, epoch))
-      )
+      return claimConfidentialRoomKeyPackage(organisationId, roomId, signed.body, key)
     },
     settleClaim(targetDeviceId, epoch) {
       const storageKey = claimKey(organisationId, roomId, targetDeviceId, epoch)
-      claimKeysInMemory.delete(storageKey)
       try {
         globalThis.localStorage?.removeItem(storageKey)
       } catch {

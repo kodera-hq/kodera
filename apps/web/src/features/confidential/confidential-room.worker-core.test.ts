@@ -30,6 +30,7 @@ import {
   historyScopeRoomId,
   unwrapRoomCheckpoint,
 } from './confidential-room.worker-core'
+import { ConfidentialDeviceUnavailableError } from './confidential-channel-room'
 import { decodeDeviceHttpRecord } from './device-http-record'
 import { initializeConfidentialState, type ConfidentialStateStore } from './local-state'
 import initializeNative, {
@@ -51,7 +52,24 @@ async function sha(bytes: Uint8Array): Promise<string> {
   const copy = new Uint8Array(bytes)
   return hex(new Uint8Array(await webcrypto.subtle.digest('SHA-256', copy)))
 }
+/** Core's own registered 409 (it ran the operation and refused it). */
 function conflict(): ApiProblem {
+  return new ApiProblem({
+    type: 'https://kodera.io/problems/conflict',
+    status: 409,
+    title: 'Conflict',
+  })
+}
+/** Core's 409 for a key whose first request is still running: decides nothing. */
+function inFlight(): ApiProblem {
+  return new ApiProblem({
+    type: 'https://kodera.io/problems/idempotency-key-in-flight',
+    status: 409,
+    title: 'Conflict',
+  })
+}
+/** An unregistered 409 (an edge, not Core): decides nothing. */
+function edgeConflict(): ApiProblem {
   return new ApiProblem({ type: null, status: 409, title: 'Conflict' })
 }
 function uuid(n: number): string {
@@ -85,10 +103,12 @@ interface Peer {
   readonly signingKey: string
   readonly store: ConfidentialStateStore
   readonly keyPackage: Uint8Array<ArrayBuffer>
+  /** Every KeyPackage the device prepared, in order (a re-admission claims the next one). */
+  readonly keyPackages: readonly Uint8Array<ArrayBuffer>[]
 }
 
 /** Device created, admitted and holding one KeyPackage, stored as the device worker stores it. */
-async function provision(n: number, name: string): Promise<Peer> {
+async function provision(n: number, name: string, packages = 1): Promise<Peer> {
   const ownerId = uuid(0xb0 + n),
     membershipId = uuid(0xc0 + n),
     deviceId = uuid(0xd0 + n)
@@ -146,11 +166,16 @@ async function provision(n: number, name: string): Promise<Peer> {
   }
   const device = new BrowserConfidentialDevice(capture, ownerId, ORG, membershipId, deviceId)
   const admitted = (await device.admitDevice(publicKey, 1, initial, seed)) as { generation: number }
-  const pkg = (await device.prepareKeyPackage()) as { generation: number; keyPackage: Uint8Array }
+  const prepared: { generation: number; keyPackage: Uint8Array }[] = []
+  for (let i = 0; i < packages; i++)
+    prepared.push(
+      (await device.prepareKeyPackage()) as { generation: number; keyPackage: Uint8Array }
+    )
+  const pkg = prepared.at(-1)!
   device.close()
   device.free()
   const nativeGeneration = pkg.generation
-  expect(nativeGeneration).toBe(admitted.generation + 1)
+  expect(nativeGeneration).toBe(admitted.generation + packages)
   const publicKeyHex = hex(publicKey)
   const recordId = uuid(0xe0 + n)
   const record = kdh1({
@@ -196,7 +221,8 @@ async function provision(n: number, name: string): Promise<Peer> {
     publicKeyHex,
     signingKey: base64(publicKey),
     store,
-    keyPackage: new Uint8Array(pkg.keyPackage),
+    keyPackage: new Uint8Array(prepared[0]!.keyPackage),
+    keyPackages: prepared.map((item) => new Uint8Array(item.keyPackage)),
   }
 }
 
@@ -211,6 +237,15 @@ class ForgingRoom extends BrowserConfidentialRoom {
     if (replace === null) return opened
     forge.next = null
     return { ...opened, plaintext: replace(opened.plaintext) }
+  }
+}
+
+/** Keeps the last native room handle per device, so a test can stage a removal directly. */
+const handles = new Map<string, BrowserConfidentialRoom>()
+class CapturingRoom extends BrowserConfidentialRoom {
+  constructor(...args: ConstructorParameters<typeof BrowserConfidentialRoom>) {
+    super(...args)
+    handles.set(args[5] as string, this)
   }
 }
 
@@ -258,7 +293,19 @@ class FakeCore {
   epoch = 0
   rekeyRequired = false
   /** `network`: refused before Core accepts it; `lost`: accepted, then the response is lost. */
-  failNextCommit: 'network' | 'lost' | 409 | null = null
+  failNextCommit: 'network' | 'lost' | 409 | 'in-flight' | 'edge-409' | null = null
+  /** Commit POSTs Core received (replays included). */
+  commitCalls = 0
+  /** Feed page size (Core serves 100). */
+  pageSize = 100
+  /** Devices Core no longer admits (revoked): a commit naming one is refused with 404. */
+  readonly revoked = new Set<string>()
+  /** Errors the next claims throw, in order. */
+  readonly claimFailures: unknown[] = []
+  /** The epoch each device was (last) admitted at: Core's per-reader visibility. */
+  readonly #joined = new Map<string, number>()
+  /** KeyPackages of each device consumed by an accepted add. */
+  readonly #consumed = new Map<string, number>()
   /** The next feed read after an accepted commit fails (the add's follow-up drain). */
   failListAfterCommit = false
   /** The feed never reaches its head (to exhaust the page budget). */
@@ -285,17 +332,6 @@ class FakeCore {
   /** Core's idempotency window expired: an accepted commit no longer replays by its key. */
   forgetReplays(): void {
     this.#commits.clear()
-  }
-  /** Core admits `peer` again (after a removal this suite cannot express): commit + Welcome. */
-  readmit(by: Peer, peer: Peer): void {
-    this.epoch += 1
-    this.#append('commit', by.deviceId, webcrypto.getRandomValues(new Uint8Array(64)), null)
-    this.#append(
-      'welcome',
-      by.deviceId,
-      webcrypto.getRandomValues(new Uint8Array(64)),
-      peer.deviceId
-    )
   }
   #rosterOf(epoch: number) {
     if (!this.servesRosters) return undefined
@@ -333,17 +369,22 @@ class FakeCore {
         }
         const stale = this.staleLists > 0
         if (stale) this.staleLists -= 1
+        // Core shows a reader what it was admitted to: from its (latest) admission epoch on.
+        const joined = this.#joined.get(peer.deviceId) ?? 0
         const visible = stale
           ? []
           : this.envelopes.filter(
-              (e) => e.sequence > after && (e.recipient === null || e.recipient === peer.deviceId)
+              (e) =>
+                e.sequence > after &&
+                (e.recipient === null || e.recipient === peer.deviceId) &&
+                (e.kind === 'commit' ? e.epoch > joined : e.epoch >= joined)
             )
-        const page = visible.slice(0, 100)
+        const page = visible.slice(0, this.pageSize)
         return {
           roomId: ROOM,
           epoch: this.epoch,
           rekeyRequired: this.rekeyRequired,
-          hasMore: this.endless || visible.length > 100,
+          hasMore: this.endless || visible.length > this.pageSize,
           nextAfter: page.at(-1)?.sequence ?? after,
           devices: [...this.roster.values()].map((p) => ({
             deviceId: p.deviceId,
@@ -371,6 +412,7 @@ class FakeCore {
         return { envelopeId: uuid(this.#ids), sequence, epoch: this.epoch }
       },
       commit: async (body, key) => {
+        this.commitCalls += 1
         // Core replays an accepted operation by its idempotency key.
         const replayed = this.#commits.get(key)
         if (replayed) return replayed
@@ -378,12 +420,20 @@ class FakeCore {
         if (failure !== null && failure !== 'lost') {
           this.failNextCommit = null
           if (failure === 409) throw conflict()
+          if (failure === 'in-flight') throw inFlight()
+          if (failure === 'edge-409') throw edgeConflict()
           throw new TypeError('network')
         }
         const parsed = JSON.parse(decoder.decode(body)) as Record<string, unknown>
         expect(parsed.deviceId).toBe(peer.deviceId)
         if (parsed.epoch !== this.epoch) throw conflict()
         const ids = parsed.deviceIds as string[]
+        if (ids.some((id) => this.revoked.has(id)))
+          throw new ApiProblem({
+            type: 'https://kodera.io/problems/not-found',
+            status: 404,
+            title: 'Not Found',
+          })
         const added = ids.filter((id) => !this.roster.has(id))
         this.epoch += 1
         this.#rosters.set(this.epoch, [...ids])
@@ -397,7 +447,11 @@ class FakeCore {
           expect(typeof parsed.welcome).toBe('string')
           this.#append('welcome', peer.deviceId, base64Bytes(parsed.welcome, 16, 262_144), id)
           this.roster.set(id, peers.get(id)!)
+          this.#joined.set(id, this.epoch)
+          this.#consumed.set(id, (this.#consumed.get(id) ?? 0) + 1)
         }
+        // A device the commit leaves out is removed from the room.
+        for (const id of [...this.roster.keys()]) if (!ids.includes(id)) this.roster.delete(id)
         const response = {
           epoch: this.epoch,
           commitEnvelopeId: uuid(this.#ids),
@@ -422,8 +476,10 @@ class FakeCore {
           this.claimMissingOnce = false
           throw new ApiProblem({ type: null, status: 404, title: 'Not Found' })
         }
+        if (this.claimFailures.length > 0) throw this.claimFailures.shift()
         const p = peers.get(target)!
-        return { deviceId: target, publicKey: p.publicKey, keyPackage: p.keyPackage, epoch }
+        const keyPackage = p.keyPackages[this.#consumed.get(target) ?? 0] ?? p.keyPackage
+        return { deviceId: target, publicKey: p.publicKey, keyPackage, epoch }
       },
       settleClaim: (target, epoch) => {
         this.settled.push(`${target}@${epoch}`)
@@ -480,6 +536,7 @@ function controllerFor(
     ops?: RoomRequest['op'][]
     port?: (request: RoomRequest) => Promise<RoomReply>
     attachments?: boolean
+    pageBudget?: number
   } = {}
 ): ConfidentialRoomController {
   return new ConfidentialRoomController({
@@ -490,6 +547,7 @@ function controllerFor(
     port: extra.port ?? portFor(engine, extra.ops),
     relay: core.relay(peer),
     attachments: extra.attachments ?? false,
+    ...(extra.pageBudget === undefined ? {} : { pageBudget: extra.pageBudget }),
   })
 }
 
@@ -510,6 +568,7 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     vi.stubGlobal('isSecureContext', true)
     vi.stubGlobal('indexedDB', createTestVaultIndexedDb())
     peers.clear()
+    handles.clear()
   })
   afterEach(() => {
     clearLocalSessionStorage()
@@ -707,7 +766,7 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     expect(core.sent.length).toBe(sentBefore)
   })
 
-  it('aborts a stored change Core never accepted, republishes one whose response was lost, and aborts on 409', async () => {
+  it('aborts a stored change Core refused, republishes one whose response was lost, and aborts on 409', async () => {
     const alice = await provision(1, 'alice')
     const bob = await provision(2, 'bob')
     const carol = await provision(3, 'carol')
@@ -721,18 +780,23 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     const room = controllerFor(alice, engine, core, { ops })
     await room.sync()
 
-    // The commit POST fails before Core accepts it. Retry on the same controller restores:
-    // the stored change names a device the fresh roster lacks, so it is aborted, not released.
+    // The commit POST fails before Core accepts it, and bob's device is revoked meanwhile.
+    // Retry restores and republishes under the same operation ID; Core refuses it (404) with
+    // its head still at epoch 0: positive evidence, so the change is aborted by its ID.
     core.failNextCommit = 'network'
     expect(await room.addDevice(bob.deviceId)).toBe(false)
     expect(core.epoch).toBe(0)
+    core.revoked.add(bob.deviceId)
     ops.length = 0
-    expect((await room.sync()).phase).toBe('ready')
+    expect((await room.sync()).failure).toBe('conflict')
     expect(ops[0]).toBe('restore')
+    expect(ops).toContain('abort')
     expect(ops).not.toContain('confirm')
     expect(core.envelopes.filter((e) => e.kind === 'commit')).toHaveLength(0)
     // The room is usable again (no lingering staged change refusing sends).
+    expect((await room.sync()).phase).toBe('ready')
     expect(await room.send('after retry')).toBe(true)
+    core.revoked.delete(bob.deviceId)
     expect(await room.addDevice(bob.deviceId)).toBe(true)
     expect(core.epoch).toBe(1)
 
@@ -746,7 +810,7 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     const restarted = controllerFor(alice, engineFor(alice), core, { ops })
     const synced = await restarted.sync()
     expect(synced.phase).toBe('ready')
-    expect(ops.slice(0, 2)).toEqual(['restore', 'confirm'])
+    expect(ops.slice(0, 3)).toEqual(['restore', 'marks', 'confirm'])
     expect(synced.epoch).toBe(2)
     expect(core.epoch).toBe(2)
     expect(await restarted.send('after republish')).toBe(true)
@@ -887,14 +951,6 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     expect(carolRoom.getSnapshot().items.at(-1)?.message?.text).toBe('all four of us')
     expect(await carolRoom.send('carol here')).toBe(true)
     expect((await bobRoom.sync()).items.at(-1)?.message?.text).toBe('carol here')
-
-    // Core admits bob again while his browser holds the older group: fail closed, explicitly.
-    core.readmit(alice, bob)
-    expect(await bobRoom.sync()).toMatchObject({ phase: 'error', failure: 're-admission-required' })
-    expect(await bobRoom.send('stale group')).toBe(false)
-    expect(core.envelopes.filter((e) => e.kind === 'application')).toHaveLength(2)
-    const restarted = controllerFor(bob, engineFor(bob), core)
-    expect(await restarted.sync()).toMatchObject({ failure: 're-admission-required' })
   })
 
   it('restarts past an applied peer commit while its own later change is parked', async () => {
@@ -1006,6 +1062,227 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     expect(room.getSnapshot().failure).toBe('not-ready')
     expect(core.envelopes).toHaveLength(before)
     expect(await room.addDevice(carol.deviceId)).toBe(true)
+  })
+
+  it('confirms a change Core accepted before its recipient left, and aborts only on evidence', async () => {
+    const alice = await provision(1, 'alice')
+    const bob = await provision(2, 'bob')
+    const carol = await provision(3, 'carol')
+    for (const p of [alice, bob, carol]) peers.set(p.deviceId, p)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+    const engine = engineFor(alice)
+    await engine.handle({ op: 'create', roomId: ROOM })
+    const room = controllerFor(alice, engine, core)
+    await room.sync()
+    // Core accepts bob's add, the response is lost, bob's device is revoked and Core's replay
+    // window passes: the republished change meets Core's epoch check (409), and the feed
+    // proves Core accepted it, so it is confirmed although bob is no longer in the roster.
+    core.failNextCommit = 'lost'
+    expect(await room.addDevice(bob.deviceId)).toBe(false)
+    expect(core.epoch).toBe(1)
+    core.roster.delete(bob.deviceId)
+    core.revoked.add(bob.deviceId)
+    core.forgetReplays()
+    engine.close()
+    const ops: RoomRequest['op'][] = []
+    const restarted = controllerFor(alice, engineFor(alice), core, { ops })
+    expect(await restarted.sync()).toMatchObject({ phase: 'ready', epoch: 1, failure: null })
+    expect(ops).toContain('confirm')
+    expect(ops).not.toContain('abort')
+
+    // Carol's add is accepted and its answer lost, then the feed serves stale terminal pages:
+    // Core's head (2) is past the staged epoch (1) but no commit for epoch 2 is visible.
+    // Incomplete evidence: the change stays staged, nothing is aborted.
+    core.revoked.delete(bob.deviceId)
+    core.roster.set(bob.deviceId, bob)
+    core.failNextCommit = 'lost'
+    expect(await restarted.addDevice(carol.deviceId)).toBe(false)
+    expect(core.epoch).toBe(2)
+    core.forgetReplays()
+    core.staleLists = 2
+    ops.length = 0
+    const again = controllerFor(alice, engineFor(alice), core, { ops })
+    expect(await again.sync()).toMatchObject({ phase: 'error', failure: 'not-ready' })
+    expect(ops).not.toContain('abort')
+    expect(ops).not.toContain('confirm')
+    // The feed is whole again: the commit is found and confirmed.
+    expect(await again.sync()).toMatchObject({ phase: 'ready', epoch: 2, failure: null })
+    expect(ops).toContain('confirm')
+    expect(ops).not.toContain('abort')
+    expect(await again.send('after the recovered change')).toBe(true)
+  })
+
+  it('keeps a change staged on an in-flight or unregistered 409 and publishes it again', async () => {
+    const alice = await provision(1, 'alice')
+    const bob = await provision(2, 'bob')
+    const carol = await provision(3, 'carol')
+    for (const p of [alice, bob, carol]) peers.set(p.deviceId, p)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+    const engine = engineFor(alice)
+    await engine.handle({ op: 'create', roomId: ROOM })
+    const ops: RoomRequest['op'][] = []
+    const room = controllerFor(alice, engine, core, { ops })
+    await room.sync()
+    for (const [failure, target] of [
+      ['in-flight', bob],
+      ['edge-409', carol],
+    ] as const) {
+      const epoch = core.epoch
+      core.failNextCommit = failure
+      ops.length = 0
+      expect(await room.addDevice(target.deviceId)).toBe(false)
+      expect(ops).not.toContain('abort')
+      expect(core.epoch).toBe(epoch)
+      // The claim was used by a change that may still be accepted: its key is kept.
+      expect(core.settled).not.toContain(`${target.deviceId}@${epoch}`)
+      // The staged change is published again under the same operation ID and confirmed.
+      expect(await room.sync()).toMatchObject({ phase: 'ready', epoch: epoch + 1 })
+      expect(ops).toContain('confirm')
+      expect(ops).not.toContain('abort')
+    }
+  })
+
+  it('keeps the confirmed-sequence watermark across a restart', async () => {
+    const alice = await provision(1, 'alice')
+    const bob = await provision(2, 'bob')
+    const carol = await provision(3, 'carol')
+    for (const p of [alice, bob, carol]) peers.set(p.deviceId, p)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+    const engine = engineFor(alice)
+    await engine.handle({ op: 'create', roomId: ROOM })
+    const room = controllerFor(alice, engine, core)
+    await room.sync()
+    expect(await room.addDevice(bob.deviceId)).toBe(true)
+    engine.close()
+    // After a restart the relay serves terminal pages that stop before the commit alice
+    // confirmed (same head epoch): the restored watermark still refuses the add.
+    core.staleLists = 4
+    const restarted = controllerFor(alice, engineFor(alice), core)
+    expect((await restarted.sync()).phase).not.toBe('ready')
+    const before = core.envelopes.length
+    expect(await restarted.addDevice(carol.deviceId)).toBe(false)
+    expect(restarted.getSnapshot().failure).toBe('not-ready')
+    expect(core.envelopes).toHaveLength(before)
+    core.staleLists = 0
+    expect(await restarted.addDevice(carol.deviceId)).toBe(true)
+    expect(core.epoch).toBe(2)
+  })
+
+  it('searches a long feed for an accepted commit across restarts from sealed progress', async () => {
+    const alice = await provision(1, 'alice')
+    const bob = await provision(2, 'bob')
+    const carol = await provision(3, 'carol')
+    for (const p of [alice, bob, carol]) peers.set(p.deviceId, p)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+    const engine = engineFor(alice)
+    await engine.handle({ op: 'create', roomId: ROOM })
+    const room = controllerFor(alice, engine, core)
+    await room.sync()
+    expect(await room.addDevice(bob.deviceId)).toBe(true)
+    for (const text of ['one', 'two', 'three', 'four', 'five'])
+      expect(await room.send(text)).toBe(true)
+    // Core accepts carol's add, the answer is lost and Core's replay window passes.
+    core.failNextCommit = 'lost'
+    expect(await room.addDevice(carol.deviceId)).toBe(false)
+    core.forgetReplays()
+    engine.close()
+    // One envelope per page and two pages per attempt: the commit is the 7th envelope alice
+    // sees, so no single attempt reaches it. Each restart resumes from the sealed position.
+    core.pageSize = 1
+    const ops: RoomRequest['op'][] = []
+    let attempts = 0
+    while (!ops.includes('confirm') && attempts < 6) {
+      attempts += 1
+      const restarted = controllerFor(alice, engineFor(alice), core, { ops, pageBudget: 2 })
+      await restarted.sync()
+    }
+    expect(ops).toContain('confirm')
+    expect(ops).not.toContain('abort')
+    expect(attempts).toBe(4)
+    expect(core.envelopes.filter((e) => e.kind === 'commit')).toHaveLength(2)
+  })
+
+  it('keeps a claim key on an uncertain answer and refuses a claim it cannot retain', async () => {
+    const alice = await provision(1, 'alice')
+    const bob = await provision(2, 'bob')
+    for (const p of [alice, bob]) peers.set(p.deviceId, p)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+    const engine = engineFor(alice)
+    await engine.handle({ op: 'create', roomId: ROOM })
+    const room = controllerFor(alice, engine, core)
+    await room.sync()
+    core.claimFailures.push(inFlight(), edgeConflict(), new TypeError('network'))
+    for (let i = 0; i < 3; i++) expect(await room.addDevice(bob.deviceId)).toBe(false)
+    expect(core.settled).toEqual([])
+    // The adapter refuses to claim without a durable key: `storage`, and nothing is settled.
+    core.claimFailures.push(new ConfidentialDeviceUnavailableError('storage'))
+    expect(await room.addDevice(bob.deviceId)).toBe(false)
+    expect(room.getSnapshot().failure).toBe('storage')
+    expect(core.settled).toEqual([])
+    expect(await room.addDevice(bob.deviceId)).toBe(true)
+  })
+
+  it('rejoins from a new Welcome after a removal and re-admission, without touching the old group', async () => {
+    const alice = await provision(1, 'alice')
+    const bob = await provision(2, 'bob', 2)
+    for (const p of [alice, bob]) peers.set(p.deviceId, p)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+    const aliceEngine = engineFor(alice, undefined, CapturingRoom)
+    await aliceEngine.handle({ op: 'create', roomId: ROOM })
+    const aliceRoom = controllerFor(alice, aliceEngine, core)
+    await aliceRoom.sync()
+    expect(await aliceRoom.addDevice(bob.deviceId)).toBe(true)
+    const bobEngine = engineFor(bob)
+    const bobRoom = controllerFor(bob, bobEngine, core)
+    expect((await bobRoom.sync()).phase).toBe('ready')
+    expect(await aliceRoom.send('before the removal')).toBe(true)
+    expect((await bobRoom.sync()).items.at(-1)?.message?.text).toBe('before the removal')
+    bobEngine.close()
+
+    // Alice removes bob (a real MLS removal), and Core accepts it on her next open.
+    await handles
+      .get(alice.deviceId)!
+      .removeMembers([bob.deviceId], [{ deviceId: alice.deviceId, publicKey: alice.publicKey }])
+    aliceEngine.close()
+    const aliceAgain = controllerFor(alice, engineFor(alice), core)
+    expect(await aliceAgain.sync()).toMatchObject({ phase: 'ready', epoch: 2 })
+    expect(core.roster.has(bob.deviceId)).toBe(false)
+    expect(await aliceAgain.send('while bob is out')).toBe(true)
+    // Then alice adds bob again with his next KeyPackage: a Welcome at epoch 3.
+    expect(await aliceAgain.addDevice(bob.deviceId)).toBe(true)
+    expect(core.epoch).toBe(3)
+
+    // Bob's browser still holds the epoch-1 group: it stops before using it.
+    const bobOps: RoomRequest['op'][] = []
+    const bobBack = controllerFor(bob, engineFor(bob), core, { ops: bobOps })
+    expect(await bobBack.sync()).toMatchObject({
+      phase: 'error',
+      failure: 're-admission-required',
+    })
+    for (const op of ['ingest', 'history', 'confirm', 'abort', 'acknowledge'] as const)
+      expect(bobOps).not.toContain(op)
+    expect(await bobBack.send('stale group')).toBe(false)
+    const sentBefore = core.sent.length
+
+    // Rejoin: a fresh local state from the new Welcome; the stored history stays.
+    expect(await bobBack.rejoin(), String(bobBack.getSnapshot().failure)).toBe(true)
+    expect(bobBack.getSnapshot()).toMatchObject({ phase: 'ready', epoch: 3, failure: null })
+    expect(bobBack.getSnapshot().items.map((i) => i.message?.text)).toEqual(['before the removal'])
+    expect(core.sent).toHaveLength(sentBefore)
+    expect(await aliceAgain.send('welcome back')).toBe(true)
+    expect((await bobBack.sync()).items.at(-1)?.message?.text).toBe('welcome back')
+    expect(await bobBack.send('glad to be back')).toBe(true)
+    expect((await aliceAgain.sync()).items.at(-1)?.message?.text).toBe('glad to be back')
+    // A restart opens the rejoined state, not the old one.
+    const bobRestarted = controllerFor(bob, engineFor(bob), core)
+    expect(await bobRestarted.sync()).toMatchObject({ phase: 'ready', epoch: 3, failure: null })
+    expect(await bobRestarted.send('still here')).toBe(true)
   })
 
   it('keeps an older incoming message in a full history before acknowledging it', async () => {

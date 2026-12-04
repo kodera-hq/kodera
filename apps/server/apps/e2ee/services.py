@@ -1047,15 +1047,16 @@ def read_envelopes(
     if "channel.history" in access.denied:
         raise RefusalError(403)
     joined = Participant.objects.get(room=room, device=device).joined_epoch
-    pending = (
+    visible = (
         Envelope.objects.filter(room=room, epoch__gte=joined, sequence__gt=after)
         .filter(
             Q(kind="application")
             | Q(kind="commit", epoch__gt=joined)
             | Q(kind="welcome", recipient=device)
         )
-        .order_by("sequence")[:101]
+        .order_by("sequence")
     )
+    pending = visible[:101]
     devices = [
         {
             "deviceId": str(identifier),
@@ -1065,32 +1066,48 @@ def read_envelopes(
     ]
     envelope_budget = max(1, MAX_PAGE_BYTES - utf8_json_size(devices))
     # A member that was offline applies each membership change against the members of that
-    # change's own epoch, not the head roster: commits and Welcomes carry the accepted roster.
-    rosters: dict[int, list[dict[str, str]] | None] = {}
+    # change's own epoch, not the head roster: commits and Welcomes carry the roster Core accepted
+    # with the signed commit of that epoch. Only that evidence is served, never a roster
+    # reconstructed from participant history, and only while it is bound to the epoch's commit.
+    from apps.confidential.models import MlsRoomEpoch
 
-    def roster_at(epoch: int) -> list[dict[str, str]] | None:
-        if epoch not in rosters:
-            from apps.confidential.models import MlsRoomEpoch
-
-            accepted = MlsRoomEpoch.objects.filter(room_id=room.id, epoch=epoch).first()
-            if accepted is None:
-                rosters[epoch] = None
-            else:
-                keys = {
-                    str(row.id): base64.b64encode(bytes(row.signing_key)).decode()
-                    for row in Device.objects.filter(
-                        id__in=accepted.device_ids, organisation_id=room.organisation_id
-                    )
-                }
-                # A partial roster would fail to verify anyway: omit it, so the client stops
-                # with its explicit catch-up state instead of refusing the whole page.
-                identifiers = sorted(str(item) for item in accepted.device_ids)
-                rosters[epoch] = (
-                    [{"deviceId": item, "signingKey": keys[item]} for item in identifiers]
-                    if identifiers and set(identifiers) <= set(keys)
-                    else None
-                )
-        return rosters[epoch]
+    membership_epochs = {
+        epoch
+        for kind, epoch in visible.values_list("kind", "epoch")[:101]
+        if kind in ("commit", "welcome")
+    }
+    evidence = {
+        row.epoch: row
+        for row in MlsRoomEpoch.objects.filter(
+            room_id=room.id, epoch__in=membership_epochs, epoch__gt=0, accepted=True
+        )
+    }
+    commits = {
+        row.epoch: row
+        for row in Envelope.objects.filter(room=room, kind="commit", epoch__in=list(evidence)).only(
+            "epoch", "sequence", "ciphertext"
+        )
+    }
+    listed = {str(item) for row in evidence.values() for item in row.device_ids}
+    keys = {
+        str(row.id): base64.b64encode(bytes(row.signing_key)).decode()
+        for row in Device.objects.filter(id__in=listed, organisation_id=room.organisation_id)
+    }
+    rosters: dict[int, list[dict[str, str]]] = {}
+    for epoch, accepted in evidence.items():
+        commit_row = commits.get(epoch)
+        identifiers = sorted(str(item) for item in accepted.device_ids)
+        if (
+            commit_row is None
+            or commit_row.sequence != accepted.commit_sequence
+            or hashlib.sha256(bytes(commit_row.ciphertext)).hexdigest() != accepted.commit_digest
+            or not identifiers
+            or not set(identifiers) <= set(keys)
+        ):
+            # Unbound or partial evidence is omitted: the client stops with its explicit
+            # catch-up state instead of checking a change against a guessed membership.
+            continue
+        rosters[epoch] = [{"deviceId": item, "signingKey": keys[item]} for item in identifiers]
 
     rows: list[Envelope] = []
     envelopes: list[dict[str, Any]] = []
@@ -1108,10 +1125,8 @@ def read_envelopes(
                 "senderDeviceId": str(row.sender_id),
                 "ciphertext": base64.b64encode(bytes(row.ciphertext)).decode(),
             }
-            if row.kind in ("commit", "welcome"):
-                roster = roster_at(row.epoch)
-                if roster is not None:
-                    item["roster"] = roster
+            if row.kind in ("commit", "welcome") and row.epoch in rosters:
+                item["roster"] = rosters[row.epoch]
             item_bytes = utf8_json_size(item) + (2 if envelopes else 0)
             if len(rows) >= 100 or (rows and total + item_bytes > envelope_budget):
                 more = True
