@@ -577,7 +577,7 @@ mod tests {
         // Room-session relay statements match device-signed relay statements byte-for-byte.
         let mut own_mut = own;
         let wrap_key = random_test_wrap_key();
-        let room_wrap = [0x55u8; 32];
+        let room_wrap = random_test_wrap_key();
         let room_scope = room(1);
         let session = finish(own_mut.create_room_and_persist(
             room_scope.clone(),

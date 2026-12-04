@@ -96,17 +96,25 @@ fn parse_salted_pickle<'a>(
     }
     let hex_part = &rest[..32];
     let body = &rest[33..];
-    let mut salt = [0u8; 16];
-    for (i, slot) in salt.iter_mut().enumerate() {
-        let pair = &hex_part[i * 2..i * 2 + 2];
-        if !pair
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-        {
-            return Err(NativeCryptoError::InvalidInput);
+    // Build the salt from the decoded hex pairs, in order, rejecting the first non lower-case
+    // hex pair exactly as before.
+    let nibble = |b: u8| match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    };
+    let mut decoded = Vec::with_capacity(16);
+    for pair in hex_part.as_bytes().chunks_exact(2) {
+        match (nibble(pair[0]), nibble(pair[1])) {
+            (Some(hi), Some(lo)) => decoded.push((hi << 4) | lo),
+            _ => return Err(NativeCryptoError::InvalidInput),
         }
-        *slot = u8::from_str_radix(pair, 16).map_err(|_| NativeCryptoError::InvalidInput)?;
     }
+    let salt = <[u8; 16]>::try_from(decoded.as_slice());
+    for byte in &mut decoded {
+        *byte = std::hint::black_box(0);
+    }
+    let mut salt = salt.map_err(|_| NativeCryptoError::InvalidInput)?;
     let derived = crate::hkdf_sha256::<32>(&salt, pickle_key, b"kodera-megolm-pickle-salt-v2\0")
         .map_err(|_| NativeCryptoError::AuthenticationFailed)?;
     for byte in &mut salt {

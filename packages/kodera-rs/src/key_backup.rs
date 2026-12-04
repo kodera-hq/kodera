@@ -174,9 +174,7 @@ fn decode_standard_base64_exact<const N: usize>(encoded: &str) -> Result<[u8; N]
     if vec.len() != N || encode_standard_base64(&vec) != encoded {
         return Err(KeyBackupError::InvalidEncoding);
     }
-    let mut out = [0u8; N];
-    out.copy_from_slice(&vec);
-    Ok(out)
+    <[u8; N]>::try_from(vec.as_slice()).map_err(|_| KeyBackupError::InvalidEncoding)
 }
 
 fn is_valid_json_principal(value: &str) -> bool {
@@ -578,6 +576,12 @@ mod tests {
     const ORG_ID: &str = "01950000-0000-7000-8000-0000000000a1";
     const USER_ID: &str = "01950000-0000-7000-8000-0000000000b1";
 
+    fn random_test_salt() -> [u8; 16] {
+        let mut out = [0u8; 16];
+        getrandom::fill(&mut out).expect("os csprng");
+        out
+    }
+
     fn build_capsule(header_json: &str, ciphertext: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(9 + header_json.len() + ciphertext.len());
         out.extend_from_slice(KVKB1_MAGIC);
@@ -776,7 +780,7 @@ mod tests {
             ),
             Err(KeyBackupError::InvalidKdfParameters)
         );
-        let pbkdf2_salt = [0x42u8; 16];
+        let pbkdf2_salt = random_test_salt();
         let pass_capsule = seal_kvkb1_capsule_with_secret(
             ORG_ID,
             USER_ID,

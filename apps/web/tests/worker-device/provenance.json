@@ -48,7 +48,7 @@
     },
     {
       "path": "packages/kodera-rs/src/key_backup.rs",
-      "sha256": "3f8d1748d85d112d0b87bc0cf6970e9fceb1c3f6d3fa502a48a2051aa20c022e"
+      "sha256": "119689659193b3121491caff567fc3578de92453b942bde6b9ed4f968be450b7"
     },
     {
       "path": "packages/kodera-rs/src/lib.rs",
@@ -56,7 +56,7 @@
     },
     {
       "path": "packages/kodera-rs/src/megolm_engine.rs",
-      "sha256": "aea99d579b3b066c9f0f9a7cf4d98a30dcf32af36880b40e3f97cbea8d755ea5"
+      "sha256": "af448b0a6433f123d755f0dab9253d1ffd16da566603267b5bd8582386c50d92"
     },
     {
       "path": "packages/kodera-rs/src/mls_engine.rs",
@@ -76,7 +76,7 @@
     },
     {
       "path": "packages/kodera-rs/src/mls_engine/relay_statement.rs",
-      "sha256": "a288ec5821f157716c7874e5df657e1bdaad0751e98e2eae1f2bdd9b2b9f5658"
+      "sha256": "29cb3b3e2601bdeafea7678d0ef255ce11536d43808d2eb1aba459d62ccecb3a"
     },
     {
       "path": "packages/kodera-rs/src/mls_engine/session.rs",
@@ -612,8 +612,8 @@
     },
     {
       "path": "kodera_rs_bg.wasm",
-      "bytes": 3993471,
-      "sha256": "441e86784f94c85f678c079955a19991a950bd6f4baa885a5001e7ea08950223"
+      "bytes": 3993568,
+      "sha256": "688c3d11b9c130197ea6beb993111a81b690651cb4f3493f55b81cca153a9cf9"
     },
     {
       "path": "kodera_rs_bg.wasm.d.ts",
