@@ -3,7 +3,15 @@ export const CONFIDENTIAL_MARKER = 'io.kodera.room.confidential'
 export const ROOM_ENCRYPTION = 'm.room.encryption'
 export type RoomAlgorithm = 'io.kodera.mls.v1' | 'm.megolm.v1.aes-sha2'
 export type RoomBoundary =
-  'unknown' | 'ordinary' | 'community' | 'confidential-unavailable' | 'invalid'
+  | 'unknown'
+  | 'ordinary'
+  | 'community'
+  | 'confidential-unavailable'
+  | 'confidential-unverified'
+  | 'confidential-verified'
+  | 'invalid'
+/** Boundaries of a marked confidential room. None of them ever admits plaintext. */
+export type ConfidentialBoundary = Extract<RoomBoundary, `confidential-${string}`>
 export interface RoomStateValue {
   readonly sender: string | undefined
   readonly content: unknown
@@ -56,6 +64,54 @@ export class RoomBoundaryTracker {
 
 export function permitsPlaintext(boundary: RoomBoundary): boolean {
   return boundary === 'ordinary' || boundary === 'community'
+}
+
+export function isConfidentialBoundary(
+  boundary: RoomBoundary | undefined
+): boundary is ConfidentialBoundary {
+  return (
+    boundary === 'confidential-unavailable' ||
+    boundary === 'confidential-unverified' ||
+    boundary === 'confidential-verified'
+  )
+}
+
+/** Public evidence about a live confidential session; none of it is key material. */
+export interface ConfidentialSessionEvidence {
+  /** The worker holds a restored or joined room handle with no unpublished epoch change. */
+  readonly sessionReady: boolean
+  readonly rekeyRequired: boolean
+  /** Current relay roster: device UUID and canonical base64 Ed25519 signing key. */
+  readonly roster: readonly { readonly deviceId: string; readonly signingKey: string }[]
+  /** Locally verified cross-signing results (`verifyDiscoveredDevices`) with each bundle's key. */
+  readonly devices: readonly {
+    readonly deviceId: string
+    readonly state: 'signed' | 'missing' | 'invalid'
+    readonly signingKey: string | null
+  }[]
+}
+
+/**
+ * `confidential-verified` only when the session is usable and every roster device, this one
+ * included, has a locally verified cross-signing bundle for exactly its roster signing key and
+ * the discovered device set equals the roster. Anything less is `confidential-unverified`
+ * (still encrypted, clearly labelled); no session at all stays `confidential-unavailable`.
+ * No outcome ever permits plaintext.
+ */
+export function classifyConfidentialSession(
+  evidence: ConfidentialSessionEvidence
+): ConfidentialBoundary {
+  if (!evidence.sessionReady || evidence.roster.length === 0) return 'confidential-unavailable'
+  if (evidence.rekeyRequired) return 'confidential-unverified'
+  const verified = new Map(evidence.devices.map((device) => [device.deviceId, device]))
+  if (verified.size !== evidence.devices.length || verified.size !== evidence.roster.length)
+    return 'confidential-unverified'
+  for (const member of evidence.roster) {
+    const device = verified.get(member.deviceId)
+    if (device?.state !== 'signed' || device.signingKey !== member.signingKey)
+      return 'confidential-unverified'
+  }
+  return 'confidential-verified'
 }
 
 export class ConfidentialRoomUnavailable extends Error {

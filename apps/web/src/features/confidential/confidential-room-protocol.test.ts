@@ -1,0 +1,83 @@
+import { describe, expect, it } from 'vitest'
+import {
+  ROOM_TEXT_MAX_CHARS,
+  normaliseRoomFileName,
+  normaliseRoomMime,
+  parseRoomReply,
+  parseRoomRequest,
+} from './confidential-room-protocol'
+
+const ROOM = '00000000-0000-4000-8000-000000000001'
+const DEVICE = '00000000-0000-4000-8000-000000000002'
+const FILE = '00000000-0000-4000-8000-000000000003'
+const REF = '00000000-0000-4000-8000-000000000004'
+const meta = {
+  attachmentId: FILE,
+  attachmentRef: REF,
+  name: 'a.pdf',
+  mime: 'application/pdf',
+  size: 3,
+}
+
+describe('the confidential room port protocol', () => {
+  it('round-trips the identity operation and reply', () => {
+    expect(parseRoomRequest({ op: 'identity', roomId: ROOM })).toEqual({
+      op: 'identity',
+      roomId: ROOM,
+    })
+    expect(parseRoomReply({ kind: 'identity', deviceId: DEVICE })).toEqual({
+      kind: 'identity',
+      deviceId: DEVICE,
+    })
+    expect(() => parseRoomReply({ kind: 'identity', deviceId: 'not-a-uuid' })).toThrow()
+  })
+  it('refuses unknown operations, extra keys and inherited fields', () => {
+    expect(() => parseRoomRequest({ op: 'export', roomId: ROOM })).toThrow()
+    expect(() => parseRoomRequest({ op: 'create', roomId: ROOM, seed: 'x' })).toThrow()
+    expect(() => parseRoomRequest(Object.create({ op: 'create', roomId: ROOM }))).toThrow()
+    expect(() => parseRoomReply({ kind: 'done', extra: true })).toThrow()
+  })
+  it('bounds message text and requires content', () => {
+    const send = (text: string, attachments: unknown[] = []) =>
+      parseRoomRequest({ op: 'send', roomId: ROOM, text, attachments })
+    expect(send('hello').op).toBe('send')
+    expect(send('', [meta]).op).toBe('send')
+    expect(() => send('x'.repeat(ROOM_TEXT_MAX_CHARS + 1))).toThrow()
+    expect(() => send('\ud800')).toThrow()
+    expect(() =>
+      parseRoomReply({
+        kind: 'sent',
+        epoch: 1,
+        sendRequestBody: new Uint8Array(2),
+        message: { text: '', attachments: [] },
+      })
+    ).toThrow()
+  })
+  it('refuses attachment metadata that could smuggle secrets or control characters', () => {
+    const send = (attachment: unknown) =>
+      parseRoomRequest({ op: 'send', roomId: ROOM, text: '', attachments: [attachment] })
+    expect(() => send({ ...meta, keyBase64: 'AAAA' })).toThrow()
+    expect(() => send({ ...meta, name: 'a\nb' })).toThrow()
+    expect(() => send({ ...meta, mime: 'Text/HTML; x=1' })).toThrow()
+    expect(() => send({ ...meta, size: -1 })).toThrow()
+    expect(() => send({ ...meta, attachmentRef: '../x' })).toThrow()
+  })
+  it('normalises browser file names and types to what the parser admits', () => {
+    expect(normaliseRoomMime('Text/Plain')).toBe('text/plain')
+    expect(normaliseRoomMime('text/plain;charset=utf-8')).toBe('application/octet-stream')
+    expect(normaliseRoomMime('')).toBe('application/octet-stream')
+    expect(normaliseRoomFileName('a\u0000b\nc.txt')).toBe('abc.txt')
+    expect(normaliseRoomFileName('')).toBe('file')
+    expect(normaliseRoomFileName('x'.repeat(400))).toHaveLength(255)
+    expect(() =>
+      parseRoomRequest({
+        op: 'send',
+        roomId: ROOM,
+        text: '',
+        attachments: [
+          { ...meta, name: normaliseRoomFileName('\u0007'), mime: normaliseRoomMime('BAD') },
+        ],
+      })
+    ).not.toThrow()
+  })
+})
