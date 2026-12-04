@@ -1,7 +1,7 @@
 import { useLayoutEffect, useMemo } from 'react'
 import { useAuth, useAuthLifetime } from '@/auth/AuthProvider'
 import type { AuthLifetime } from '@/auth/AuthProvider'
-import { bindConfidentialDeviceDispatch } from '@/api/client'
+import { bindConfidentialDeviceDispatch } from '@/api/confidential-device-dispatch'
 import {
   isDeviceSigningCommand,
   parseDeviceControlReply,

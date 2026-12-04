@@ -9,6 +9,9 @@ import { describe, expect, it } from 'vitest'
 
 const root = fileURLToPath(new URL('../../../', import.meta.url))
 const client = fileURLToPath(new URL('../../../src/api/client.ts', import.meta.url))
+const dispatch = fileURLToPath(
+  new URL('../../../src/api/confidential-device-dispatch.ts', import.meta.url)
+)
 const factory = fileURLToPath(
   new URL('../../../src/features/confidential/device-worker-client.ts', import.meta.url)
 )
@@ -33,9 +36,7 @@ const healthy = pristine.replace(
   'void invokeConfidentialDeviceNative',
   "void invokeConfidentialDeviceNative({url:'https://core.invalid/api/v1/me',init:{method:'GET'}})"
 )
-const ownerAndDevice =
-  healthy +
-  `function invokeOwnerClaimNative() {
+const owner = `function invokeOwnerClaimNative() {
   return fetch('https://core.invalid/api/v1/owner-claims/actions/consume', {method:'POST'})
 }
 void invokeOwnerClaimNative()
@@ -65,9 +66,15 @@ function refused(result: Awaited<ReturnType<typeof one>>, rule: string) {
 }
 
 describe('configured confidential device native exception', () => {
-  it('accepts the actual client and one private callsite per named helper', async () => {
+  it('accepts the actual modules and one private callsite per named helper, each in its own file', async () => {
     await accepted(await readFile(client, 'utf8'))
-    await accepted(ownerAndDevice)
+    await accepted(await readFile(dispatch, 'utf8'), dispatch)
+    await accepted(owner)
+    await accepted(healthy, dispatch)
+    // Each module owns one helper name: neither may host the other's native call.
+    refused(await one(lint, healthy), nativeRule)
+    refused(await one(lint, owner, dispatch), nativeRule)
+    refused(await one(lint, healthy + owner, dispatch), nativeRule)
   })
   it.each([
     [
@@ -118,22 +125,25 @@ describe('configured confidential device native exception', () => {
         healthy.replace('return fetch(', 'return globalThis.fetch('),
     ],
   ])('%s refuses its actual policy vector and restores healthy helper', async (_name, source) => {
-    refused(await one(lint, source), nativeRule)
-    await accepted(healthy)
+    refused(await one(lint, source, dispatch), nativeRule)
+    await accepted(healthy, dispatch)
   })
   it('detects disabled native enforcement as an unhealthy negative oracle', async () => {
     const disabled = new ESLint({
       cwd: root,
       overrideConfigFile: config,
       fix: false,
-      overrideConfig: { files: ['src/api/client.ts'], rules: { [nativeRule]: 'off' } },
+      overrideConfig: {
+        files: ['src/api/client.ts', 'src/api/confidential-device-dispatch.ts'],
+        rules: { [nativeRule]: 'off' },
+      },
     })
     const bad = healthy.replace('cell.url', "'https://outside.invalid/'")
-    const unguarded = await one(disabled, bad)
+    const unguarded = await one(disabled, bad, dispatch)
     expect(unguarded.messages).toEqual([])
     expect(() => refused(unguarded, nativeRule)).toThrow()
-    refused(await one(lint, bad), nativeRule)
-    await accepted(healthy)
+    refused(await one(lint, bad, dispatch), nativeRule)
+    await accepted(healthy, dispatch)
   })
   it('strictly bans native and globalThis fetch in sibling src/api modules including dispatchGuard.ts', async () => {
     for (const relative of ['../../../src/api/dispatchGuard.ts', '../../../src/api/mutations.ts']) {
@@ -157,7 +167,9 @@ describe('configured confidential device native exception', () => {
 })
 
 const direct =
-  "import {bindConfidentialDeviceDispatch} from '../../api/client'\nvoid bindConfidentialDeviceDispatch()\n"
+  "import {bindConfidentialDeviceDispatch} from '../../api/confidential-device-dispatch'\nvoid bindConfidentialDeviceDispatch()\n"
+const token =
+  "import {readAccessTokenForDeviceDispatch} from '../../api/client'\nvoid readAccessTokenForDeviceDispatch()\n"
 describe('configured internal dispatcher import boundary', () => {
   it('audits actual production imports with the configured rule and inline disabling ignored', async () => {
     // This test is the non-overridable import-policy gate. Ordinary lint keeps
@@ -231,8 +243,15 @@ describe('configured internal dispatcher import boundary', () => {
   }, 20_000)
   it('allows only the fixed factory direct import/call and erased type imports', async () => {
     await accepted(direct, factory)
-    for (const path of ['/src/api/client.ts', '/src/api/client'])
-      await accepted(direct.replace('../../api/client', path), factory)
+    await accepted(
+      "import {readAccessTokenForDeviceDispatch} from './client'\nvoid readAccessTokenForDeviceDispatch()\n",
+      dispatch
+    )
+    for (const path of [
+      '/src/api/confidential-device-dispatch.ts',
+      '/src/api/confidential-device-dispatch',
+    ])
+      await accepted(direct.replace('../../api/confidential-device-dispatch', path), factory)
     // This new rule must not disable existing unrelated source directives.
     await accepted(
       direct +
@@ -240,21 +259,47 @@ describe('configured internal dispatcher import boundary', () => {
       factory
     )
     await accepted(
-      "import type * as Api from '../../api/client'\nexport type Snapshot = typeof Api\n",
+      "import type * as Api from '../../api/confidential-device-dispatch'\nexport type Snapshot = typeof Api\n",
       other
     )
   })
   it.each([
-    ['root-relative named', direct.replace('../../api/client', '/src/api/client.ts'), other],
-    ['root-relative extensionless', direct.replace('../../api/client', '/src/api/client'), other],
     [
-      'root-relative re-export',
-      "export {bindConfidentialDeviceDispatch} from '/src/api/client.ts'",
+      'root-relative named',
+      direct.replace(
+        '../../api/confidential-device-dispatch',
+        '/src/api/confidential-device-dispatch.ts'
+      ),
       other,
     ],
-    ['root-relative namespace', "import * as api from '/src/api/client'; void api", other],
-    ['root-relative dynamic', "const api = await import('/src/api/client.ts'); void api", other],
-    ['root-relative require', "const api = require('/src/api/client'); void api", other],
+    [
+      'root-relative extensionless',
+      direct.replace(
+        '../../api/confidential-device-dispatch',
+        '/src/api/confidential-device-dispatch'
+      ),
+      other,
+    ],
+    [
+      'root-relative re-export',
+      "export {bindConfidentialDeviceDispatch} from '/src/api/confidential-device-dispatch.ts'",
+      other,
+    ],
+    [
+      'root-relative namespace',
+      "import * as api from '/src/api/confidential-device-dispatch'; void api",
+      other,
+    ],
+    [
+      'root-relative dynamic',
+      "const api = await import('/src/api/confidential-device-dispatch.ts'); void api",
+      other,
+    ],
+    [
+      'root-relative require',
+      "const api = require('/src/api/confidential-device-dispatch'); void api",
+      other,
+    ],
     ['named outside', direct, other],
     [
       'renamed outside',
@@ -265,16 +310,42 @@ describe('configured internal dispatcher import boundary', () => {
     ],
     [
       'named re-export',
-      "export {bindConfidentialDeviceDispatch as escaped} from '../../api/client'",
+      "export {bindConfidentialDeviceDispatch as escaped} from '../../api/confidential-device-dispatch'",
       other,
     ],
-    ['star re-export', "export * from '../../api/client'", other],
-    ['namespace', "import * as api from '../../api/client'; void api.coreApi", other],
-    ['dynamic namespace', "const api = await import('../../api/client'); void api", other],
-    ['require namespace', "const api = require('../../api/client'); void api", other],
+    ['star re-export', "export * from '../../api/confidential-device-dispatch'", other],
+    ['client namespace', "import * as api from '../../api/client'; void api.coreApi", other],
+    ['client star re-export', "export * from '../../api/client'", other],
+    ['bearer accessor outside', token, other],
+    ['bearer accessor in factory', token, factory],
+    [
+      'bearer accessor re-export',
+      "export {readAccessTokenForDeviceDispatch} from './client'",
+      dispatch,
+    ],
+    [
+      'bearer accessor value escape',
+      "import {readAccessTokenForDeviceDispatch as read} from './client'; export {read}",
+      dispatch,
+    ],
+    [
+      'namespace',
+      "import * as api from '../../api/confidential-device-dispatch'; void api.coreApi",
+      other,
+    ],
+    [
+      'dynamic namespace',
+      "const api = await import('../../api/confidential-device-dispatch'); void api",
+      other,
+    ],
+    [
+      'require namespace',
+      "const api = require('../../api/confidential-device-dispatch'); void api",
+      other,
+    ],
     [
       'factory value escape',
-      "import {bindConfidentialDeviceDispatch as internal} from '../../api/client'; export {internal}",
+      "import {bindConfidentialDeviceDispatch as internal} from '../../api/confidential-device-dispatch'; export {internal}",
       factory,
     ],
   ])('%s cannot expose internal transport', async (_name, source, path) => {

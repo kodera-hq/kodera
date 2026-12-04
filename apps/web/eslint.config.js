@@ -24,6 +24,13 @@ const ownerClaimNativeRule = {
     if (!Array.isArray(scopes) || typeof sourceCode.getDeclaredVariables !== 'function') {
       throw new Error('NATIVE_FETCH_SCOPE_UNAVAILABLE')
     }
+    // Each governed module owns exactly one native helper name: the owner-claim consume in
+    // `client.ts`, the ADR-0014 device dispatch in `confidential-device-dispatch.ts`.
+    const nativeHelpers = context.filename
+      .replaceAll('\\', '/')
+      .endsWith('/src/api/confidential-device-dispatch.ts')
+      ? ['invokeConfidentialDeviceNative']
+      : ['invokeOwnerClaimNative']
     const properties = []
     const reports = new Map()
     const erasedTypes = new Set([
@@ -232,9 +239,7 @@ const ownerClaimNativeRule = {
           if (!enclosing) form = 'outside'
           else if (
             enclosing.type !== 'FunctionDeclaration' ||
-            !['invokeOwnerClaimNative', 'invokeConfidentialDeviceNative'].includes(
-              enclosing.id?.name
-            )
+            !nativeHelpers.includes(enclosing.id?.name)
           )
             form = 'nested'
           else if (enclosing.async) form = 'async'
@@ -317,6 +322,10 @@ const ownerClaimNativeRule = {
 
 const srcRoot = fileURLToPath(new URL('./src', import.meta.url))
 const clientModule = fileURLToPath(new URL('./src/api/client', import.meta.url))
+const deviceDispatchModule = fileURLToPath(
+  new URL('./src/api/confidential-device-dispatch', import.meta.url)
+)
+const deviceDispatchFile = `${deviceDispatchModule}.ts`
 const deviceFactory = fileURLToPath(
   new URL('./src/features/confidential/device-worker-client.ts', import.meta.url)
 )
@@ -354,8 +363,14 @@ const devicePrivateImportRule = {
       }
       return false
     }
+    // Each private module guards one name, importable only by one file: the bearer accessor in
+    // `client.ts` (by the dispatch module) and the binder in the dispatch module (by the factory).
+    const guards = new Map([
+      [clientModule, { name: 'readAccessTokenForDeviceDispatch', importer: deviceDispatchFile }],
+      [deviceDispatchModule, { name: 'bindConfidentialDeviceDispatch', importer: deviceFactory }],
+    ])
     const target = (node) => {
-      if (typeof node?.value !== 'string') return false
+      if (typeof node?.value !== 'string') return undefined
       const value = node.value.split(/[?#]/, 1)[0].replaceAll('\\', '/')
       const absolute = value.startsWith('@/')
         ? resolve(dirname(clientModule), '..', value.slice(2))
@@ -364,11 +379,12 @@ const devicePrivateImportRule = {
           : value.startsWith('.')
             ? resolve(dirname(filename), value)
             : ''
-      return absolute.replace(/\.(?:[cm]?[jt]s)$/, '') === clientModule
+      return guards.get(absolute.replace(/\.(?:[cm]?[jt]s)$/, ''))
     }
     return {
       ImportDeclaration(node) {
-        if (!target(node.source) || node.importKind === 'type') return
+        const guard = target(node.source)
+        if (!guard || node.importKind === 'type') return
         for (const specifier of node.specifiers) {
           if (specifier.importKind === 'type') continue
           if (specifier.type !== 'ImportSpecifier') {
@@ -376,8 +392,8 @@ const devicePrivateImportRule = {
             continue
           }
           const name = specifier.imported.name ?? specifier.imported.value
-          if (name !== 'bindConfidentialDeviceDispatch') continue
-          if (filename !== deviceFactory || /[?#]/.test(node.source.value)) {
+          if (name !== guard.name) continue
+          if (filename !== guard.importer || /[?#]/.test(node.source.value)) {
             report(specifier)
             continue
           }
@@ -389,11 +405,11 @@ const devicePrivateImportRule = {
         }
       },
       ExportNamedDeclaration(node) {
-        if (node.exportKind === 'type' || !target(node.source)) return
+        const guard = node.exportKind === 'type' ? undefined : target(node.source)
+        if (!guard) return
         for (const specifier of node.specifiers) {
           if (specifier.exportKind === 'type') continue
-          if ((specifier.local.name ?? specifier.local.value) === 'bindConfidentialDeviceDispatch')
-            report(specifier)
+          if ((specifier.local.name ?? specifier.local.value) === guard.name) report(specifier)
         }
       },
       ExportAllDeclaration(node) {
@@ -730,7 +746,7 @@ export default tseslint.config(
   },
   {
     name: 'kodera/owner-claim-native-boundary',
-    files: ['src/api/client.ts'],
+    files: ['src/api/client.ts', 'src/api/confidential-device-dispatch.ts'],
     linterOptions: { noInlineConfig: true },
     plugins: { kodera: koderaPlugin },
     rules: {

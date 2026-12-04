@@ -16,14 +16,14 @@ import type {
 } from '@/features/confidential/device-worker-protocol'
 import { parseDeviceCommand } from '@/features/confidential/device-worker-protocol'
 
-import type * as ApiClient from '@/api/client'
-type Binder = (typeof ApiClient)['bindConfidentialDeviceDispatch']
+import type * as DeviceDispatch from '@/api/confidential-device-dispatch'
+type Binder = (typeof DeviceDispatch)['bindConfidentialDeviceDispatch']
 const trace = vi.hoisted(() => ({
   bindings: [] as { args: Parameters<Binder>; close: () => void }[],
   beforeClose: undefined as (() => void) | undefined,
 }))
-vi.mock('@/api/client', async (importOriginal) => {
-  const actual = await importOriginal<typeof ApiClient>()
+vi.mock('@/api/confidential-device-dispatch', async (importOriginal) => {
+  const actual = await importOriginal<typeof DeviceDispatch>()
   return {
     ...actual,
     bindConfidentialDeviceDispatch(...args: Parameters<Binder>) {

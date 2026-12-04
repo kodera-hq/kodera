@@ -17,8 +17,8 @@ proof that Core accepted a device. The specification is
 ## Decision
 
 Narrowly extend the raw-fetch exception of ADR-0005/0010 for exactly one additional
-private synchronous nongenerator top-level FunctionDeclaration in src/api/client.ts, provisionally
-named invokeConfidentialDeviceNative. The existing invokeOwnerClaimNative boundary and every
+private synchronous nongenerator top-level FunctionDeclaration, provisionally named
+invokeConfidentialDeviceNative (originally in src/api/client.ts; see the amendment below). The existing invokeOwnerClaimNative boundary and every
 accepted refusal/health control remain unchanged. Actual configured enforcement admits exactly
 those two private source callsites when both features are implemented; it does not permit a generic
 native transport, exported callsite, fetch alias/member/global-object access, injected fetch or
@@ -95,3 +95,18 @@ still trusted code and need independent review. Same-origin compromise, rollback
 fences, hardware protection, multi-client group coordination, participant verification, media and
 production enablement remain outside this device-admission increment. Ordinary browser/tenant
 transport ADRs and current default-off confidential relay policy are preserved.
+
+## Amendment: dispatcher module
+
+The dispatcher, including `invokeConfidentialDeviceNative`, lives in
+`src/api/confidential-device-dispatch.ts` instead of `src/api/client.ts`, so that it loads with the
+device-worker factory's deferred chunk rather than the entry. The permission does not widen:
+
+- The same `kodera/owner-claim-native-fetch` rule governs both modules, with inline configuration
+  disabled. Each module admits exactly one helper name: `invokeOwnerClaimNative` in `client.ts`,
+  `invokeConfidentialDeviceNative` in the dispatch module. Neither may host the other's call.
+- `client.ts` remains the only owner of the bearer provider. The dispatch module reads it through
+  `readAccessTokenForDeviceDispatch`, which `kodera/confidential-device-private-import` lets only
+  the dispatch module import. The binder stays importable only by
+  `features/confidential/device-worker-client.ts`.
+- No other production file gains native fetch permission.

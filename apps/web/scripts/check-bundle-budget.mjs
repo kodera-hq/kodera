@@ -63,21 +63,17 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 export const CEILINGS = Object.freeze({ entryGzip: 180_000, chunkGzip: 350_000 })
 
 /**
- * Enforced entry JavaScript budgets per build profile, each well below `CEILINGS.entryGzip`
- * (180 000 bytes).
+ * Enforced entry JavaScript budgets per build profile: today's measurement plus ~4.5 kB of room,
+ * each well below `CEILINGS.entryGzip` (180 000 bytes).
  *
- * - `production`: measured ~162.3 kB gzip.
- * - `production-telemetry`: measured ~162.5 kB gzip.
- * - `staging`: measured ~163.9 kB gzip (the first-owner journey is built in).
- *
- * Raised by 5 200 bytes each when the security settings began using the confidential device
- * worker: `bindConfidentialDeviceDispatch` must stay in `src/api/client.ts` (the native-fetch
- * boundary), which the entry loads, so it is no longer tree-shaken. Headroom is unchanged.
+ * - `production`: measured ~153.5 kB gzip.
+ * - `production-telemetry`: measured ~153.8 kB gzip.
+ * - `staging`: measured ~155.2 kB gzip (the first-owner journey is built in).
  */
 export const ENTRY_BUDGETS = Object.freeze({
-  production: 163_200,
-  'production-telemetry': 163_700,
-  staging: 165_200,
+  production: 158_000,
+  'production-telemetry': 158_500,
+  staging: 160_000,
 })
 
 /**
