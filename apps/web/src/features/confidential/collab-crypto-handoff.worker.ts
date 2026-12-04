@@ -45,6 +45,7 @@ export function createRoomEpochHandoff(
     purpose: 'collab' | 'media'
     context: Context
     hello: boolean
+    helloTimer: ReturnType<typeof setTimeout>
     installed: Promise<void>
     resolveInitial: () => void
     rejectInitial: (error: Error) => void
@@ -61,6 +62,7 @@ export function createRoomEpochHandoff(
   const retire = (consumer: Consumer, failed = false) => {
     if (!consumers.has(consumer)) return
     consumers.delete(consumer)
+    clearTimeout(consumer.helloTimer)
     clearTimeout(consumer.pending?.timer)
     // Normal retirement withdraws this consumer from any installation barrier.
     if (failed) {
@@ -174,6 +176,7 @@ export function createRoomEpochHandoff(
         port: channel.port1,
         purpose,
         hello: false,
+        helloTimer: setTimeout(() => retire(consumer, true), 30000),
         installed,
         resolveInitial,
         rejectInitial,
@@ -192,6 +195,10 @@ export function createRoomEpochHandoff(
           if (kind === 'hello') {
             fields(event.data, ['kind'])
             need(!consumer.hello)
+            // A cold worker cannot install its original context after native advancement.
+            // Withdraw only this consumer; the host will publish to the remaining workers.
+            need(room.epoch() === epoch)
+            clearTimeout(consumer.helloTimer)
             consumer.hello = true
             void send(consumer, true, false).then(resolveInitial, rejectInitial)
             return
@@ -236,23 +243,37 @@ export function createRoomEpochHandoff(
       }
     },
     async publish(memberRemoved: boolean): Promise<void> {
-      // Host scheduling mistakes refuse the call without revoking installed authority.
-      if (
-        closed ||
-        publishing ||
-        typeof memberRemoved !== 'boolean' ||
-        [...consumers].some((consumer) => !consumer.hello || consumer.pending)
-      ) {
+      if (closed || typeof memberRemoved !== 'boolean') {
         throw new Error('Room epoch handoff refused.')
       }
+      if (publishing) throw new Error('Room epoch handoff publication in progress.')
+      let nextEpoch: number
+      try {
+        nextEpoch = room.epoch()
+        integer(nextEpoch)
+      } catch {
+        close()
+        throw new Error('Room epoch handoff closed.')
+      }
+      // An early call is local misuse, but lagging consumers cannot veto a native commit.
+      if (
+        nextEpoch === epoch &&
+        [...consumers].some((consumer) => !consumer.hello || consumer.pending)
+      )
+        throw new Error('Room epoch handoff consumers not ready.')
       publishing = true
       try {
-        const nextEpoch = room.epoch()
-        integer(nextEpoch)
         need(nextEpoch > epoch)
+        for (const consumer of consumers) {
+          if (!consumer.hello || consumer.pending) retire(consumer, true)
+        }
         epoch = nextEpoch
-        await Promise.all([...consumers].map((consumer) => send(consumer, false, memberRemoved)))
+        const deliveries = await Promise.allSettled(
+          [...consumers].map((consumer) => send(consumer, false, memberRemoved))
+        )
         need(!closed && room.epoch() === epoch)
+        if (deliveries.some((result) => result.status === 'rejected'))
+          throw new ConsumerHandoffError()
       } catch (error) {
         if (error instanceof ConsumerHandoffError && !closed) throw error
         close()

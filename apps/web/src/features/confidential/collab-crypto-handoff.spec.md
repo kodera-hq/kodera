@@ -18,8 +18,9 @@ binds room, epoch, sender, generation, track kind and ratchet step. No native AB
 unregisters on every internal or explicit room close. The
 current device dispatcher has no room construction/feed/commit RPC. A future trusted room host
 must create this handle after room creation/join/restore, transfer the returned consumer ports
-straight to the dedicated crypto workers, await `ready()`, and await `publish(memberRemoved)`
-after each confirmed local or accepted remote epoch change. It must close the handle before
+straight to the dedicated crypto workers and await `ready()` during startup. After each confirmed
+local or accepted remote epoch change, it must promptly await `publish(memberRemoved)` without
+waiting for new consumers to start. It must close the handle before
 roster revocation, rollback, restore, or room retirement. `memberRemoved` must come from the
 validated membership change, not from untrusted UI metadata. Do not retain a handle across a
 room replacement or expose its native actor to the main thread. No main-thread key/export RPC
@@ -33,6 +34,10 @@ secret-bearing messages. No secret is queued at attach: the consumer worker star
 and sends `hello` before the producer exports or starts the installation timeout. Only trusted
 worker composition may attach a port. Hello is a readiness signal, not peer authentication; a
 main thread that intercepts a port and impersonates the worker is outside this custody guarantee.
+Attachment starts a separate 30-second hello deadline. Expiry retires only that consumer and
+rejects its pending readiness barrier; no secret has been exported. A hello arriving after native
+epoch advancement also retires only that consumer, which must attach anew with the current
+context after publication. Neither case closes the room or prevents the host from publishing.
 
 | Direction           | Message                                                        | Meaning                                                          |
 | ------------------- | -------------------------------------------------------------- | ---------------------------------------------------------------- |
@@ -55,13 +60,21 @@ and can rotate; new consumers can replace retired ones.
 A missing installation acknowledgement times out 10 seconds after delivery following hello.
 Missing, duplicate, stale or malformed acknowledgements and transfer failures retire only the
 affected consumer and reject that installation barrier with a fixed consumer-refusal error.
-Other deliveries still run, and the room stays usable. Native exporter refusal or a changed native
+Other deliveries still run, and the room stays usable. Publication waits for every delivery to
+settle before reporting a consumer refusal and releasing its serialization barrier. Native exporter refusal or a changed native
 epoch during publication retires the room because its authority snapshot is no longer sound.
 Consumer close, frame refusal, and local attach validation do not revoke other ports. Clients
 wait for worker close acknowledgement before termination (bounded by a 1-second fallback), so
 the worker can notify the producer. If a worker dies abruptly, the next missing ACK retires only
-that port. `publish` refuses concurrent publication or publication before initial acknowledgements
-without closing the room; hosts still serialize the lifecycle and await `ready()` first. `ready()`
+that port. Once native advances, `publish` immediately retires any consumer missing hello or
+awaiting an earlier installation ACK and sends the new epoch to responsive consumers. A silent
+or slow startup cannot veto rotation, including member removal. Consumers that stall during
+rotation are revoked at the 10-second ACK deadline; responsive consumers install immediately.
+`publish` refuses concurrent publication with `Room epoch handoff publication in progress.` and
+premature publication before native advancement while startup remains incomplete with
+`Room epoch handoff consumers not ready.` Both refusals leave the room active. Hosts serialize
+native commits/publication. A consumer refusal from `ready()` is local: the host may await
+`ready()` again for the remaining consumers and must still publish any confirmed epoch. `ready()`
 re-snapshots after awaits so consumers attached during startup are included. Attach during an
 active publication is refused without closing the room. Rollback, duplicate epochs and native
 authority failures still close the handoff.
@@ -106,7 +119,9 @@ refusal sanitization, rollback/duplicate epochs, context rejection, transfer fai
 crypto completion races. Handoff tests pause encrypt/decrypt across rotation through actual host
 ports, covering routine retention, removal, expiry, early next-epoch frames, and later successful
 operations. They also prove SFrame continues after a Pages consumer closes, dynamic readiness,
-publication misuse, pre-hello custody, and internal-close notification.
+publication misuse, pre-hello custody and its separate bounded deadline, late hello after native
+advancement, member-removal publication despite silent/slow startup, full settlement after an
+early delivery failure, bounded rotation retirement, and internal-close notification.
 `media-crypto.worker.test.ts` includes grace expiry during decrypt.
 The real WASM three-peer test in `wasm-room-and-backup.test.ts` provisions KDE1 and SFrame from
 native room exports without handing secrets to the public control client.

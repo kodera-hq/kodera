@@ -63,6 +63,27 @@ function collabClient(handoff: ReturnType<typeof createRoomEpochHandoff>, sender
   return client
 }
 
+function attachDelayed(
+  handoff: ReturnType<typeof createRoomEpochHandoff>,
+  purpose: 'collab' | 'media'
+) {
+  const port = purpose === 'collab' ? handoff.attachCollab(collab) : handoff.attachMedia(media)
+  cleanups.push(() => port.close())
+  return port
+}
+function startDelayedHost(purpose: 'collab' | 'media', port: MessagePort) {
+  const channel = new MessageChannel()
+  const events: unknown[] = []
+  channel.port1.onmessage = (event) => events.push(event.data)
+  channel.port1.start()
+  const close =
+    purpose === 'collab'
+      ? hostCollabCryptoSession(channel.port2, port, collab)
+      : hostMediaCryptoSession(channel.port2, port, media).close
+  cleanups.push(close, () => channel.port1.close())
+  return events
+}
+
 describe('native room epoch handoff', () => {
   it('uses separate exports and transferable allocations, rotates both workers, and exposes only public control', async () => {
     const { handoff, outputs, exportSecret, setEpoch } = fixture()
@@ -251,21 +272,37 @@ describe('native room epoch handoff', () => {
     expect(client.isActive()).toBe(true)
   })
 
-  it('queues no secret and starts no ACK timer until a consumer says hello', async () => {
-    const f = fixture()
-    const port = f.handoff.attachMedia(media)
-    cleanups.push(() => port.close())
+  it('bounds hello separately from the ACK deadline without queuing a secret', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     try {
-      await vi.advanceTimersByTimeAsync(20000)
+      const f = fixture()
+      const port = f.handoff.attachMedia(media)
+      cleanups.push(() => port.close())
+      await vi.advanceTimersByTimeAsync(25000)
       expect(f.exportSecret).not.toHaveBeenCalled()
       expect(f.handoff.isActive()).toBe(true)
+      const delivered = new Promise<void>((resolve) => {
+        port.onmessage = (event) => {
+          const message = event.data as { secret?: Uint8Array }
+          if (message.secret) {
+            message.secret.fill(0)
+            resolve()
+          }
+        }
+        port.start()
+      })
       port.postMessage({ kind: 'hello' })
-      await vi.waitFor(() => expect(f.exportSecret).toHaveBeenCalledTimes(1))
-      const ready = expect(f.handoff.ready()).rejects.toThrow(
-        'Room epoch handoff consumer refused.'
-      )
-      await vi.advanceTimersByTimeAsync(10000)
+      await delivered
+      expect(f.exportSecret).toHaveBeenCalledTimes(1)
+      const installed = f.handoff.ready()
+      let settled = false
+      void installed.catch(() => {
+        settled = true
+      })
+      const ready = expect(installed).rejects.toThrow('Room epoch handoff consumer refused.')
+      await vi.advanceTimersByTimeAsync(9999)
+      expect(settled).toBe(false)
+      await vi.advanceTimersByTimeAsync(1)
       await ready
       expect(f.handoff.isActive()).toBe(true)
       expect(f.onClose).not.toHaveBeenCalled()
@@ -276,6 +313,118 @@ describe('native room epoch handoff', () => {
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it.each(['collab', 'media'] as const)(
+    'retires a silent %s consumer at the hello deadline and unblocks readiness',
+    async (purpose) => {
+      const f = fixture()
+      const healthy = collabClient(f.handoff, 22)
+      await f.handoff.ready()
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+      try {
+        const port = attachDelayed(f.handoff, purpose)
+        const ready = expect(f.handoff.ready()).rejects.toThrow(
+          'Room epoch handoff consumer refused.'
+        )
+        await vi.advanceTimersByTimeAsync(29999)
+        expect(f.exportSecret).toHaveBeenCalledTimes(1)
+        await vi.advanceTimersByTimeAsync(1)
+        await ready
+        await f.handoff.ready()
+        const events = startDelayedHost(purpose, port)
+        await vi.waitFor(() => expect(events).toContainEqual({ kind: 'closed' }))
+        expect(events).not.toContainEqual({ kind: 'ready' })
+        expect(f.exportSecret).toHaveBeenCalledTimes(1)
+        f.setEpoch(8)
+        await f.handoff.publish(true)
+        expect(await healthy.seal(body())).toBeInstanceOf(Uint8Array)
+        expect(f.handoff.isActive()).toBe(true)
+        expect(f.onClose).not.toHaveBeenCalled()
+      } finally {
+        vi.useRealTimers()
+      }
+    }
+  )
+
+  it.each(['collab', 'media'] as const)(
+    'publishes removal immediately despite a silent %s consumer and revokes its late host',
+    async (purpose) => {
+      const f = fixture()
+      const alice = collabClient(f.handoff, 11),
+        bob = collabClient(f.handoff, 22)
+      await f.handoff.ready()
+      const old = await alice.seal(body())
+      const port = attachDelayed(f.handoff, purpose)
+      const ready = expect(f.handoff.ready()).rejects.toThrow(
+        'Room epoch handoff consumer refused.'
+      )
+      f.setEpoch(8)
+      await f.handoff.publish(true)
+      await ready
+      await f.handoff.ready()
+      await vi.waitFor(() => expect(alice.epoch === 8 && bob.epoch === 8).toBe(true))
+      await expect(bob.open(old)).rejects.toMatchObject({ code: 'epoch-unavailable' })
+      expect(await bob.open(await alice.seal(body()))).toEqual(body())
+      const events = startDelayedHost(purpose, port)
+      await vi.waitFor(() => expect(events).toContainEqual({ kind: 'closed' }))
+      expect(events).not.toContainEqual({ kind: 'ready' })
+      expect(f.exportSecret).toHaveBeenCalledTimes(4)
+      expect(f.handoff.isActive()).toBe(true)
+    }
+  )
+
+  it.each(['collab', 'media'] as const)(
+    'isolates a %s hello after native advancement even when the host awaits ready first',
+    async (purpose) => {
+      const f = fixture()
+      const healthy = collabClient(f.handoff, 22)
+      await f.handoff.ready()
+      const port = attachDelayed(f.handoff, purpose)
+      const ready = expect(f.handoff.ready()).rejects.toThrow(
+        'Room epoch handoff consumer refused.'
+      )
+      f.setEpoch(8)
+      const events = startDelayedHost(purpose, port)
+      await ready
+      await vi.waitFor(() => expect(events).toContainEqual({ kind: 'closed' }))
+      expect(events).not.toContainEqual({ kind: 'ready' })
+      expect(f.exportSecret).toHaveBeenCalledTimes(1)
+      expect(healthy.isActive() && f.handoff.isActive()).toBe(true)
+      await f.handoff.ready()
+      await f.handoff.publish(true)
+      await vi.waitFor(() => expect(healthy.epoch).toBe(8))
+      expect(await healthy.seal(body())).toBeInstanceOf(Uint8Array)
+      expect(f.onClose).not.toHaveBeenCalled()
+    }
+  )
+
+  it('retires a slow initial installation instead of blocking member removal', async () => {
+    const f = fixture()
+    const healthy = collabClient(f.handoff, 22)
+    await f.handoff.ready()
+    const port = f.handoff.attachCollab(collab)
+    const post = port.postMessage.bind(port)
+    vi.spyOn(port, 'postMessage').mockImplementation((value: unknown) => {
+      if ((value as { kind?: string }).kind !== 'epoch-installed') post(value)
+    })
+    const slow = createConfidentialCollabCipherFromPort(
+      collab,
+      createCollabCryptoSessionPort(collab, port)
+    )
+    cleanups.push(slow.close)
+    const ready = expect(f.handoff.ready()).rejects.toThrow('Room epoch handoff consumer refused.')
+    await vi.waitFor(() => expect(slow.isActive()).toBe(true))
+    const old = await slow.seal(body())
+    f.setEpoch(8)
+    await f.handoff.publish(true)
+    await ready
+    await vi.waitFor(() => expect(slow.isActive()).toBe(false))
+    await expect(slow.seal(body())).rejects.toThrow('Confidential collaboration closed.')
+    await expect(healthy.open(old)).rejects.toMatchObject({ code: 'epoch-unavailable' })
+    expect(await healthy.seal(body())).toBeInstanceOf(Uint8Array)
+    expect(f.handoff.isActive()).toBe(true)
+    expect(f.exportSecret).toHaveBeenCalledTimes(3)
   })
 
   it('erases an export if transfer fails and does not leak native buffer contents', async () => {
@@ -300,7 +449,9 @@ describe('native room epoch handoff', () => {
     const f = fixture()
     const port = f.handoff.attachCollab(collab)
     cleanups.push(() => port.close())
-    await expect(f.handoff.publish(false)).rejects.toThrow('Room epoch handoff refused.')
+    await expect(f.handoff.publish(false)).rejects.toThrow(
+      'Room epoch handoff consumers not ready.'
+    )
     const ready = f.handoff.ready()
     const other = f.handoff.attachMedia(media)
     cleanups.push(() => other.close())
@@ -326,7 +477,9 @@ describe('native room epoch handoff', () => {
     await ready
     f.setEpoch(8)
     const publish = f.handoff.publish(false)
-    await expect(f.handoff.publish(false)).rejects.toThrow('Room epoch handoff refused.')
+    await expect(f.handoff.publish(false)).rejects.toThrow(
+      'Room epoch handoff publication in progress.'
+    )
     await publish
     expect(f.handoff.isActive()).toBe(true)
   })
@@ -548,6 +701,61 @@ describe('native room epoch handoff', () => {
     await f.handoff.publish(false)
     expect(healthy.isActive()).toBe(true)
   })
+  it('holds the publication barrier until a silent rotation consumer retires after an earlier failure', async () => {
+    const f = fixture()
+    const failed = collabClient(f.handoff, 11),
+      healthy = collabClient(f.handoff, 22)
+    const context = { ...collab, senderClientId: 33 }
+    const port = f.handoff.attachCollab(context)
+    const slow = createConfidentialCollabCipherFromPort(
+      context,
+      createCollabCryptoSessionPort(context, port)
+    )
+    cleanups.push(slow.close)
+    await f.handoff.ready()
+    const send = MessagePort.prototype.postMessage
+    vi.spyOn(MessagePort.prototype, 'postMessage').mockImplementation(function (
+      this: MessagePort,
+      ...args: Parameters<MessagePort['postMessage']>
+    ) {
+      const message = args[0] as { kind: string; context?: { senderClientId?: number } }
+      if (message.kind === 'rotate-epoch-key' && message.context?.senderClientId === 11)
+        throw new Error('transfer-sentinel')
+      if (message.kind === 'rotate-epoch-key' && message.context?.senderClientId === 33) return
+      return Reflect.apply(send, this, args)
+    })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    try {
+      f.setEpoch(8)
+      let settled = false
+      const publish = f.handoff.publish(true)
+      void publish.then(
+        () => {
+          settled = true
+        },
+        () => {
+          settled = true
+        }
+      )
+      const checked = expect(publish).rejects.toThrow('Room epoch handoff consumer refused.')
+      await vi.waitFor(() => expect(healthy.epoch === 8 && slow.epoch === 7).toBe(true))
+      expect(settled).toBe(false)
+      await expect(f.handoff.publish(true)).rejects.toThrow(
+        'Room epoch handoff publication in progress.'
+      )
+      await vi.advanceTimersByTimeAsync(10000)
+      await checked
+      await vi.waitFor(() => expect(failed.isActive() || slow.isActive()).toBe(false))
+      await expect(slow.seal(body())).rejects.toThrow('Confidential collaboration closed.')
+      expect(healthy.isActive() && f.handoff.isActive()).toBe(true)
+      f.setEpoch(9)
+      await f.handoff.publish(true)
+      expect(await healthy.seal(body())).toBeInstanceOf(Uint8Array)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('notifies the registry exactly once when native export refusal closes internally', async () => {
     const f = fixture()
     collabClient(f.handoff, 11)
