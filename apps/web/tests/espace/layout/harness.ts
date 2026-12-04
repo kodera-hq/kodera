@@ -12,6 +12,8 @@ import { ensureNamespaces } from '@/i18n'
 import { ORGANISATION_NAMESPACES } from '@/i18n/namespaces'
 import '@/index.css'
 import { EspaceLiveView, type EspaceStoreLike } from '@/features/espace/EspaceLiveView'
+import type { AudioCallLike } from '@/features/espace/liveViewModel'
+import type { CallSnapshot } from '@/features/espace/audio/call'
 import type { EspaceSnapshot, RoomSummary } from '@/features/espace/matrix/store'
 import type { MessageView } from '@/features/espace/matrix/timeline'
 import type { Workspace } from '@/features/workspace/workspace'
@@ -31,6 +33,12 @@ export interface LayoutHarness {
    */
   live(count: number): void
   append(): number
+  /**
+   * Draws #général beside the audio room « Salon vocal » over a call that connects as soon as it
+   * is joined, with `people` in it (the member first), for stage.spec.ts: the member clicks the
+   * room and the call's stage opens above the channel's log.
+   */
+  call(people: number): void
 }
 
 declare global {
@@ -159,6 +167,86 @@ function Navigating({ delay }: { delay: number }) {
   })
 }
 
+const VOICE = 'a1111111-1111-4111-8111-000000000003'
+const VOICE_ROOM = '!salon:matrix.acme.kodera.io'
+const ME = '@me:matrix.acme.kodera.io'
+
+const WITH_VOICE: Workspace = {
+  ...WORKSPACE,
+  uncategorised_channels: [
+    ...WORKSPACE.uncategorised_channels,
+    {
+      ...WORKSPACE.uncategorised_channels[0]!,
+      id: VOICE,
+      kind: 'audio',
+      name: 'Salon vocal',
+      template_key: null,
+    },
+  ],
+}
+
+const WITH_VOICE_ROOMS: EspaceSnapshot = {
+  ...SNAPSHOT,
+  rooms: [
+    GENERAL,
+    {
+      ...GENERAL,
+      roomId: VOICE_ROOM,
+      name: 'Salon vocal',
+      alias: `#kodera-ch-${VOICE}:matrix.acme.kodera.io`,
+      kind: 'audio',
+    },
+  ],
+  channels: new Map([
+    [CHANNEL, { state: 'resolved', roomId: ROOM }],
+    [VOICE, { state: 'resolved', roomId: VOICE_ROOM }],
+  ]),
+}
+
+const NO_CALL: CallSnapshot = {
+  status: 'idle',
+  roomId: null,
+  muted: false,
+  deafened: false,
+  listenOnly: false,
+  speakers: [],
+  participants: [],
+  playbackBlocked: false,
+}
+
+/** A call that is through the moment it is joined, with `people` in it, the member first. */
+function connectingCall(people: number): AudioCallLike {
+  const participants = [
+    ME,
+    ...Array.from(
+      { length: Math.max(0, people - 1) },
+      (_, index) => `@guest${index + 1}:matrix.acme.kodera.io`
+    ),
+  ]
+  let snapshot = NO_CALL
+  const listeners = new Set<() => void>()
+  const publish = (next: CallSnapshot) => {
+    snapshot = next
+    for (const listener of [...listeners]) listener()
+  }
+  return {
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    getSnapshot: () => snapshot,
+    join: async (roomId) =>
+      publish({ ...NO_CALL, status: 'connected', roomId, participants, self: ME }),
+    leave: async () => publish(NO_CALL),
+    setMuted: async (muted) => publish({ ...snapshot, muted }),
+    setDeafened: async (deafened) => publish({ ...snapshot, deafened }),
+    startAudio: idle,
+    // As the real call does: the member's level and track, which draw the voice visualizer.
+    micLevel: () => 0,
+    localMicTrack: () => null,
+  }
+}
+
 // The catalogue is split by namespace, and only the entry namespaces travel with the application:
 // a screen's words arrive with its route (`ROUTE_UNITS` in `src/app/routeTree.ts`). This page has
 // no route, so it asks for what the workspace route would have brought before it offers to draw.
@@ -229,6 +317,27 @@ window.layoutHarness = {
     const started = performance.now()
     flushSync(publish)
     return performance.now() - started
+  },
+  call(people) {
+    root.render(
+      createElement(
+        'div',
+        { key: `call-${people}`, className: 'flex h-screen' },
+        createElement(EspaceLiveView, {
+          org: 'acme',
+          organisationName: 'Acme SA',
+          workspace: WITH_VOICE,
+          channelId: CHANNEL,
+          // Ordinary rooms, as on a community server: the call offers its captions bar.
+          store: {
+            ...storeWith([]),
+            getSnapshot: () => WITH_VOICE_ROOMS,
+            getRoomBoundary: () => 'ordinary' as const,
+          },
+          call: connectingCall(people),
+        })
+      )
+    )
   },
   navigating(delay) {
     root.render(

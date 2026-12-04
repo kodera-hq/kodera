@@ -440,6 +440,17 @@
     max-height: min(58vh, 540px);
   }
 
+  /* The stage's participants (AudioDock.tsx, studio layout) scroll their further rows but never
+     shrink below the first one: avatar, role pill and name, whole, whatever else the bounded stage
+     holds. Summed from the card's own parts: its padding and hairline border, the avatar, the two
+     gaps, the pill's padding and two `text-xs` lines — `lh` is the region's line, the cards'. */
+  .call-stage-participants {
+    min-height: calc(
+      2 * theme(spacing.3) + 2 * theme(borderWidth.DEFAULT) + theme(spacing.10) + 2 *
+        theme(spacing.2) + 2 * theme(spacing.1) + 2lh
+    );
+  }
+
   /* Detached floating call pill, positioned via CSSOM custom properties
      (`cssProperty` in `src/ui/cssom.ts`) so `style-src-attr 'none'` holds. */
   .call-floating-pill {

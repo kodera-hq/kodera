@@ -1085,6 +1085,7 @@ function VoiceCallDockView({
             dockedClassName={cx(
               'focus-ground-inverse inverse-edge flex w-full flex-col bg-c-inverse text-c-on-inverse',
               dockLayout === 'compact' ? 'h-[56px] justify-center' : '',
+              dockLayout === 'studio' ? 'min-h-0' : '',
               dockLayout === 'banner' ? 'rounded-lg' : ''
             )}
           >

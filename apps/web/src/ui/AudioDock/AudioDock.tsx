@@ -259,7 +259,7 @@ const STATUS_INK: Record<AudioDockStatus, string> = {
 }
 
 const DOCK: Record<AudioDockLayout, string> = {
-  studio: 'flex flex-col gap-3 p-3',
+  studio: 'flex min-h-0 flex-col gap-3 p-3',
   sidebar: 'm-2 flex flex-col gap-3 rounded-lg p-3',
   compact: 'flex h-[56px] min-h-[56px] w-full items-center justify-between gap-2 px-2 py-1',
   banner: 'flex w-full flex-col gap-2 rounded-lg p-2',
@@ -385,7 +385,10 @@ export function AudioDock({
       <div
         className={cx(
           'flex min-w-0 items-center gap-2',
-          isCompact ? 'flex-1' : 'flex-1',
+          // The studio dock is a column whose height is its content's: a growing header there
+          // shared that height with the participants (both `flex-1`, so half each) and cut the
+          // first card's name off. It keeps its own height; the participants take the rest.
+          layout === 'studio' ? 'shrink-0' : 'flex-1',
           layout === 'studio' || layout === 'banner' ? 'w-full' : ''
         )}
       >
@@ -554,7 +557,7 @@ export function AudioDock({
           role="region"
           aria-label={participantsLabel ?? copy.participants}
           tabIndex={0}
-          className="max-h-shell-dock-width min-h-0 min-w-0 flex-1 overflow-y-auto rounded-md focus-visible:ring focus-visible:outline-hidden"
+          className="call-stage-participants max-h-shell-dock-width min-w-0 flex-1 overflow-y-auto rounded-md text-xs focus-visible:ring focus-visible:outline-hidden"
         >
           <ul aria-label={participantsLabel} className="grid grid-cols-4 gap-2 narrow:grid-cols-2">
             {participants.map((person) => (

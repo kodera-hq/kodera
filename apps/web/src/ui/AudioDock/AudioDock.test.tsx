@@ -285,6 +285,28 @@ it('renders four named audio participants without fabricating video tracks', () 
   expect(document.querySelectorAll('video')).toHaveLength(0)
 })
 
+// jsdom lays nothing out: tests/espace/layout/stage.spec.ts measures the stage in a browser. This
+// holds the three classes that geometry rests on, so undoing one fails here as well.
+it('gives the studio participants the room under a header that keeps its own height', () => {
+  setup({
+    layout: 'studio',
+    participantsLabel: 'Participants',
+    participants: [{ id: 'fixture-0', name: 'Ari', speaking: false }],
+  })
+  const region = screen.getByRole('region', { name: 'Participants' })
+  const dock = screen.getByRole('region', { name: 'Appel en cours' })
+  const header = region.previousElementSibling
+  // A growing header split the dock's height with the participants and cut the card's name off.
+  expect(header?.className).toContain('shrink-0')
+  expect(header?.className).not.toContain('flex-1')
+  // The participants take the rest, down to one whole row (`.call-stage-participants`)…
+  expect(region.className).toContain('flex-1')
+  expect(region.className).toContain('call-stage-participants')
+  expect(region.className).not.toContain('min-h-0')
+  // …which a bounded stage can ask of them, the dock itself giving way.
+  expect(dock.className).toContain('min-h-0')
+})
+
 it('toggles only the local simulated camera tile without accessing devices', async () => {
   const user = userEvent.setup()
   const getUserMedia = vi.fn()
