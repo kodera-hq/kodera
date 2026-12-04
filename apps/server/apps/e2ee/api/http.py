@@ -38,6 +38,7 @@ def problem(failure: services.RefusalError, request_id: str) -> HttpResponse:
         404: "not-found",
         405: "method-not-allowed",
         409: "conflict",
+        410: "package-unavailable",
         422: "validation-error",
         503: "service-unavailable",
     }
@@ -70,7 +71,9 @@ def body(request: HttpRequest, operation: str) -> dict[str, Any]:
     def invalid_constant(_: str) -> None:
         raise services.RefusalError(400)
 
-    if request.content_type != "application/json" or len(request.body) > MAX_BODY:
+    # A signed read wraps the largest signed request it presents in a few bytes of JSON.
+    limit = MAX_BODY + 1024 if operation in SIGNED_READS else MAX_BODY
+    if request.content_type != "application/json" or len(request.body) > limit:
         raise services.RefusalError(400)
     try:
         value = json.loads(request.body, object_pairs_hook=unique, parse_constant=invalid_constant)
@@ -86,8 +89,10 @@ def body(request: HttpRequest, operation: str) -> dict[str, Any]:
     return value
 
 
-READS = {"read-envelopes": "after", "read-operation": "epoch"}
-# Only these operations are recorded under their Idempotency-Key (`RelayOperation`).
+READS = {"read-envelopes": "after"}
+# A POST that only reads: it carries a signed request as proof and is never replayed.
+SIGNED_READS = frozenset({"read-operation"})
+# Only these operations are decided under their Idempotency-Key, which must be a UUID.
 RECORDED = frozenset({"commit-epoch", "claim-key-package"})
 
 
@@ -97,9 +102,7 @@ def query(request: HttpRequest, counter: str = "after") -> tuple[str, int]:
     ):
         raise services.RefusalError(422)
     device = request.GET.get("deviceId", "")
-    # A page cursor starts at zero; an operation's epoch has no default, since reading an
-    # outcome against the wrong epoch could call a live operation superseded.
-    value = request.GET.get(counter, "0" if counter == "after" else "")
+    value = request.GET.get(counter, "0")
     if not COUNTER.fullmatch(value) or int(value) > services.MAX_EPOCH:
         raise services.RefusalError(422)
     return device, int(value)
@@ -139,22 +142,38 @@ def serve(
             response = json_response(
                 effect(**arguments, **(path or {}), device_id=device, **{counter: value})
             )
+        elif operation in SIGNED_READS:
+            data = body(request, operation)
+            response = json_response(effect(**arguments, **(path or {}), body=data))
         else:
             data = body(request, operation)
+            key = request.headers.get("Idempotency-Key")
 
             def authority(_: Any) -> None:
                 services.authorize_request(**arguments, operation=operation, body=data)
 
             # Admission also precedes missing-key errors. The replay callbacks repeat it
             # inside the store-owned transaction before exposing any stored metadata.
-            authority(None)
+            try:
+                authority(None)
+            except services.RefusalError as failure:
+                # A commit or claim refused at admission is refused for good: recorded, so the
+                # device's outcome read decides it instead of answering `unknown`.
+                if operation in RECORDED and room_id is not None:
+                    services.record_admission_refusal(
+                        **arguments,
+                        operation=operation,
+                        body=data,
+                        operation_key=key,
+                        failure=failure,
+                    )
+                raise
+            # A recorded operation runs only under a key its outcome read can name.
+            if operation in RECORDED and key is not None:
+                services.operation_identifier(key)
 
             def execute() -> StoredResponse:
-                recorded = (
-                    {"operation_key": request.headers.get("Idempotency-Key", "")}
-                    if operation in RECORDED
-                    else {}
-                )
+                recorded = {"operation_key": key or ""} if operation in RECORDED else {}
                 try:
                     result = json_response(
                         effect(**arguments, body=data, request_id=request_id, **recorded), status

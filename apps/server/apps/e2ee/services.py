@@ -225,6 +225,8 @@ REQUEST_FIELDS = {
     "commit-epoch": ({"deviceId", "epoch", "deviceIds", "ciphertext", "signature"}, {"welcome"}),
     "retire-room-device": ({"deviceId", "targetDeviceId", "epoch", "signature"}, set()),
     "revoke-device": ({"deviceId", "targetDeviceId", "signature"}, set()),
+    # A device's outcome read: the exact signed commit or claim request it sent.
+    "read-operation": ({"operation", "request"}, set()),
 }
 
 
@@ -771,29 +773,82 @@ def create_room(
     }
 
 
-def operation_identifier(key: str) -> UUID | None:
-    """A commit or claim is recorded under its `Idempotency-Key` when that key is a UUID."""
+# Refusals one device may keep in one room at once. Refusals are pruned once the room passes the
+# epoch their request names; past this bound a refusal is answered but not recorded, so only a
+# device that keeps sending refused requests at one epoch reads `unknown` for its own operation.
+MAX_RELAY_REFUSALS = 64
+RECORDED_KINDS = {"commit-epoch": "commit", "claim-key-package": "claim"}
+
+
+def operation_identifier(key: str | None) -> UUID | None:
+    """A commit or claim is recorded under its `Idempotency-Key`, which must be a canonical UUID.
+
+    `None` is an internal call without a key (nothing is recorded); any other key is refused
+    before an effect, so no operation runs that its outcome read could not decide.
+    """
+    if key is None:
+        return None
     try:
-        return UUID(key)
+        value = UUID(key)
     except (ValueError, TypeError, AttributeError):
+        raise RefusalError(400) from None
+    if str(value) != key:
+        raise RefusalError(400)
+    return value
+
+
+def _request_epoch(body: dict[str, Any], room: Room) -> int:
+    """The epoch a signed request names; the room's epoch when it names no valid one."""
+    value = body.get("epoch")
+    return value if type(value) is int and 0 <= value <= MAX_EPOCH else room.epoch
+
+
+def _digest(signature: bytes) -> str:
+    return hashlib.sha256(signature).hexdigest()
+
+
+def _accepted_commit(room: Room, device: Device, signature: bytes) -> Envelope | None:
+    """The commit envelope Core accepted for exactly this signed request, under any key."""
+    return Envelope.objects.filter(
+        room=room, sender=device, kind="commit", signature=signature, recipient__isnull=True
+    ).first()
+
+
+def _claimed(room: Room, device: Device, body: dict[str, Any]) -> KeyPackage | None:
+    """The KeyPackage this device claimed with exactly this signed request (device, target and
+    epoch), under any key. The claim record outlives the package bytes."""
+    epoch = body.get("epoch")
+    try:
+        target = _uuid(body.get("targetDeviceId"))
+    except RefusalError:
         return None
+    if type(epoch) is not int:
+        return None
+    return (
+        KeyPackage.objects.select_related("device")
+        .filter(
+            claimed_for=room,
+            claimed_by=device,
+            device_id=target,
+            claimed_epoch=epoch,
+            claimed_at__isnull=False,
+        )
+        .first()
+    )
 
 
-def _prior_operation(
-    room: Room, device: Device, operation: UUID | None, kind: str
-) -> RelayOperation | None:
-    """The first recorded outcome of this device's operation: an accepted one is answered again,
-    a refused one is refused again, so a late copy can never change Core's answer."""
+def _prior_refusal(
+    room: Room, device: Device, operation: UUID | None, kind: str, signature: bytes
+) -> None:
+    """A recorded refusal of this key is its final answer; a key names one signed request."""
     if operation is None:
-        return None
+        return
     row = RelayOperation.objects.filter(device=device, operation_id=operation).first()
     if row is None:
-        return None
-    if row.kind != kind or row.room_id != room.id:
+        return
+    if row.kind != kind or row.room_id != room.id or row.request_sha256 != _digest(signature):
         raise RefusalError(409)
-    if row.outcome == "refused":
-        raise RefusalError(int(row.refusal_status or 409), row.refusal_kind or None)
-    return row
+    raise RefusalError(int(row.refusal_status), row.refusal_kind or None)
 
 
 def _record_refusal(
@@ -801,10 +856,31 @@ def _record_refusal(
     device: Device,
     operation: UUID | None,
     kind: str,
-    base_epoch: int,
+    body: dict[str, Any],
+    signature: bytes,
     failure: RefusalError,
 ) -> None:
+    """Record a refusal as the operation's final answer while its request could still succeed.
+
+    Nothing is recorded for a request whose epoch the room has passed (it can never be accepted,
+    and Core answers it as superseded), for a key that already has a record, for a request Core
+    accepted under another key, or past the per-device bound.
+    """
     if operation is None or not 400 <= failure.status <= 499:
+        return
+    epoch = _request_epoch(body, room)
+    if epoch < room.epoch:
+        return
+    if RelayOperation.objects.filter(device=device, operation_id=operation).exists():
+        return
+    accepted = (
+        _accepted_commit(room, device, signature)
+        if kind == "commit"
+        else _claimed(room, device, body)
+    )
+    if accepted is not None:
+        return
+    if RelayOperation.objects.filter(device=device, room=room).count() >= MAX_RELAY_REFUSALS:
         return
     RelayOperation.objects.create(
         organisation_id=room.organisation_id,
@@ -812,16 +888,50 @@ def _record_refusal(
         device=device,
         operation_id=operation,
         kind=kind,
-        base_epoch=base_epoch,
-        outcome="refused",
+        base_epoch=epoch,
         refusal_status=failure.status,
         refusal_kind=failure.kind or "",
+        request_sha256=_digest(signature),
     )
 
 
+@transaction.atomic
+def record_admission_refusal(
+    *,
+    verified: VerifiedAccessToken,
+    organisation_id: UUID,
+    room_id: UUID,
+    operation: str,
+    body: dict[str, Any],
+    operation_key: str | None,
+    failure: RefusalError,
+) -> None:
+    """A commit or claim refused at admission (a mute, a lost permission) is refused for good,
+    like one refused by its effect, once the request is proven to come from the caller's device.
+    Without this record its outcome would read `unknown` for as long as the refusal lasts."""
+    kind = RECORDED_KINDS.get(operation)
+    if kind is None or not 400 <= failure.status <= 499:
+        return
+    try:
+        recorded = operation_identifier(operation_key)
+        workspace, principal = _context(verified, organisation_id, body=body, room_id=room_id)
+        device = _device(body.get("deviceId"), principal, workspace)
+        signature = _proof(bytes(device.signing_key), operation, principal, room_id, body)
+    except RefusalError:
+        return
+    room = (
+        Room.objects.select_for_update()
+        .filter(id=room_id, organisation_id=principal.organisation_id)
+        .first()
+    )
+    if room is not None:
+        _record_refusal(room, device, recorded, kind, body, signature, failure)
+
+
 def _claim_answer(row: KeyPackage, target: Device) -> dict[str, Any]:
+    # Accepted, but the bytes were discarded (a later epoch, expiry, or the target's revocation).
     if row.package is None or row.claimed_epoch is None:
-        raise RefusalError(409)
+        raise RefusalError(410, "package-unavailable")
     return {
         "keyPackageId": str(row.id),
         "deviceId": str(target.id),
@@ -838,28 +948,27 @@ def claim_package(
     room_id: UUID,
     body: dict[str, Any],
     request_id: str,
-    operation_key: str = "",
+    operation_key: str | None = None,
 ) -> dict[str, Any]:
     operation = operation_identifier(operation_key)
     with transaction.atomic():
         workspace, principal = _context(verified, organisation_id, body=body, room_id=room_id)
         device = _device(body.get("deviceId"), principal, workspace)
-        _proof(bytes(device.signing_key), "claim-key-package", principal, room_id, body)
+        signature = _proof(bytes(device.signing_key), "claim-key-package", principal, room_id, body)
         room, access, _ = _room(room_id, principal, workspace, device)
-        prior = _prior_operation(room, device, operation, "claim")
-        if prior is not None:
-            package = KeyPackage.objects.select_related("device").get(id=prior.key_package_id)
-            return _claim_answer(package, package.device)
-        base = room.epoch
+        _prior_refusal(room, device, operation, "claim", signature)
+        claimed = _claimed(room, device, body)
+        if claimed is not None and claimed.claimed_epoch != room.epoch:
+            # Accepted at an epoch the room has passed: still accepted, never refused, but its
+            # package bytes are gone with that epoch.
+            raise RefusalError(410, "package-unavailable")
         try:
             with transaction.atomic():
-                return _claim(
-                    principal, workspace, device, room, access, body, request_id, operation
-                )
+                return _claim(principal, workspace, device, room, access, body, request_id)
         except RefusalError as failure:
             refused = failure
         # The effect rolled back; its refusal is this operation's first and final answer.
-        _record_refusal(room, device, operation, "claim", base, refused)
+        _record_refusal(room, device, operation, "claim", body, signature, refused)
     raise refused
 
 
@@ -871,7 +980,6 @@ def _claim(
     access: Access,
     body: dict[str, Any],
     request_id: str,
-    operation: UUID | None,
 ) -> dict[str, Any]:
     _write_allowed(principal, workspace, access)
     _epoch(body.get("epoch"), room.epoch)
@@ -886,23 +994,6 @@ def _claim(
         target, workspace, access, principal.authority_revision
     ):
         raise RefusalError(404)
-
-    def accepted(row: KeyPackage) -> dict[str, Any]:
-        if operation is not None:
-            RelayOperation.objects.create(
-                organisation_id=room.organisation_id,
-                room=room,
-                device=device,
-                operation_id=operation,
-                kind="claim",
-                base_epoch=room.epoch,
-                outcome="accepted",
-                result_epoch=room.epoch,
-                key_package=row,
-                target_device=target,
-            )
-        return _claim_answer(row, target)
-
     existing = KeyPackage.objects.filter(
         device=target, claimed_for=room, claimed_epoch=room.epoch, claimed_at__isnull=False
     ).first()
@@ -911,7 +1002,7 @@ def _claim(
         # a claim whose key was lost is not stranded. Another device's claim is a conflict.
         if existing.claimed_by_id != device.id:
             raise RefusalError(409)
-        return accepted(existing)
+        return _claim_answer(existing, target)
     now = timezone.now()
     KeyPackage.objects.filter(device=target, expires_at__lte=now, package__isnull=False).update(
         package=None, discarded_at=now, updated_at=now
@@ -939,7 +1030,7 @@ def _claim(
         update_fields=["claimed_at", "claimed_for", "claimed_by", "claimed_epoch", "updated_at"]
     )
     _audit(principal, "package_claimed", row.id, request_id)
-    return accepted(row)
+    return _claim_answer(row, target)
 
 
 def _epoch(value: Any, expected: int) -> None:
@@ -1001,53 +1092,17 @@ def send_application(
     return {"envelopeId": str(row.id), "sequence": row.sequence, "epoch": room.epoch}
 
 
-def _commit_answer(room: Room, operation: RelayOperation) -> dict[str, Any]:
-    envelope = Envelope.objects.get(room=room, sequence=operation.commit_sequence, kind="commit")
+def _commit_answer(room: Room, envelope: Envelope, body: dict[str, Any]) -> dict[str, Any]:
+    """A commit Core already accepted for this exact signed request, answered again under any
+    key: its roster is the one that signed request names, which Core verified when accepting."""
     return {
-        "epoch": int(operation.result_epoch or 0),
+        "epoch": envelope.epoch,
         "commitEnvelopeId": str(envelope.id),
         "commitSequence": envelope.sequence,
         "headSequence": room.head_sequence,
-        "deviceIds": list(operation.device_ids or []),
+        "deviceIds": sorted(str(_uuid(value)) for value in body["deviceIds"]),
+        "commitSha256": hashlib.sha256(bytes(envelope.ciphertext)).hexdigest(),
     }
-
-
-def _adopt_commit(
-    room: Room, device: Device, signature: bytes, operation: UUID
-) -> dict[str, Any] | None:
-    """A commit this device already published with the same signed body is this operation:
-    Core accepted it before its outcome was recorded (or under no recorded key)."""
-    envelope = Envelope.objects.filter(
-        room=room, sender=device, kind="commit", signature=signature, recipient__isnull=True
-    ).first()
-    if envelope is None:
-        return None
-    evidence = MlsRoomEpoch.objects.filter(room=room, epoch=envelope.epoch).first()
-    roster = (
-        list(evidence.device_ids)
-        if evidence is not None and evidence.device_ids
-        else sorted(
-            str(value)
-            for value in Participant.objects.filter(room=room, joined_epoch__lte=envelope.epoch)
-            .filter(Q(left_epoch__isnull=True) | Q(left_epoch__gt=envelope.epoch))
-            .values_list("device_id", flat=True)
-        )
-    )
-    row = RelayOperation(
-        organisation_id=room.organisation_id,
-        room=room,
-        device=device,
-        operation_id=operation,
-        kind="commit",
-        base_epoch=envelope.epoch - 1,
-        outcome="accepted",
-        result_epoch=envelope.epoch,
-        commit_sequence=envelope.sequence,
-        commit_sha256=hashlib.sha256(bytes(envelope.ciphertext)).hexdigest(),
-        device_ids=roster,
-    )
-    row.save()
-    return _commit_answer(room, row)
 
 
 def commit_epoch(
@@ -1057,7 +1112,7 @@ def commit_epoch(
     room_id: UUID,
     body: dict[str, Any],
     request_id: str,
-    operation_key: str = "",
+    operation_key: str | None = None,
 ) -> dict[str, Any]:
     operation = operation_identifier(operation_key)
     with transaction.atomic():
@@ -1065,36 +1120,42 @@ def commit_epoch(
         device = _device(body.get("deviceId"), principal, workspace)
         signature = _proof(bytes(device.signing_key), "commit-epoch", principal, room_id, body)
         room, access, active = _room(room_id, principal, workspace, device)
-        prior = _prior_operation(room, device, operation, "commit")
-        if prior is not None:
-            return _commit_answer(room, prior)
-        # Only a keyed operation is recognised by its signed envelope; an unkeyed duplicate is
-        # still an epoch conflict, as before outcomes were recorded.
-        adopted = (
-            _adopt_commit(room, device, signature, operation) if operation is not None else None
+        _prior_refusal(room, device, operation, "commit", signature)
+        # Only a keyed operation is recognised by its signed envelope; an unkeyed internal
+        # duplicate is still an epoch conflict.
+        envelope = _accepted_commit(room, device, signature) if operation is not None else None
+        if envelope is not None:
+            return _commit_answer(room, envelope, body)
+        # The same signed bytes refused under another key are refused again: a refusal is
+        # final for the request, not only for the key it came with.
+        alias = (
+            RelayOperation.objects.filter(
+                device=device, room=room, kind="commit", request_sha256=_digest(signature)
+            ).first()
+            if operation is not None
+            else None
         )
-        if adopted is not None:
-            return adopted
-        base = room.epoch
-        try:
-            with transaction.atomic():
-                return _commit(
-                    organisation_id=organisation_id,
-                    principal=principal,
-                    workspace=workspace,
-                    device=device,
-                    signature=signature,
-                    room=room,
-                    access=access,
-                    active=active,
-                    body=body,
-                    request_id=request_id,
-                    operation=operation,
-                )
-        except RefusalError as failure:
-            refused = failure
+        if alias is not None:
+            refused = RefusalError(int(alias.refusal_status), alias.refusal_kind or None)
+        else:
+            try:
+                with transaction.atomic():
+                    return _commit(
+                        organisation_id=organisation_id,
+                        principal=principal,
+                        workspace=workspace,
+                        device=device,
+                        signature=signature,
+                        room=room,
+                        access=access,
+                        active=active,
+                        body=body,
+                        request_id=request_id,
+                    )
+            except RefusalError as failure:
+                refused = failure
         # The effect rolled back; its refusal is this operation's first and final answer.
-        _record_refusal(room, device, operation, "commit", base, refused)
+        _record_refusal(room, device, operation, "commit", body, signature, refused)
     raise refused
 
 
@@ -1110,7 +1171,6 @@ def _commit(
     active: dict[UUID, Device],
     body: dict[str, Any],
     request_id: str,
-    operation: UUID | None,
 ) -> dict[str, Any]:
     _write_allowed(principal, workspace, access)
     _epoch(body.get("epoch"), room.epoch)
@@ -1187,22 +1247,8 @@ def _commit(
             commit=commit,
             device_ids=sorted(str(value) for value in ids),
         )
-    if operation is not None:
-        RelayOperation.objects.create(
-            organisation_id=organisation_id,
-            room=room,
-            device=device,
-            operation_id=operation,
-            kind="commit",
-            base_epoch=room.epoch - 1,
-            outcome="accepted",
-            result_epoch=room.epoch,
-            commit_sequence=row.sequence,
-            commit_sha256=hashlib.sha256(commit).hexdigest(),
-            device_ids=sorted(str(value) for value in ids),
-        )
-    # Outcomes two epochs behind the room are no longer needed: an accepted commit is found
-    # again by its signed envelope, and anything else for that epoch is answered as superseded.
+    # Refusals of requests for an epoch the room has now passed can never be accepted: Core
+    # answers them as superseded from here on.
     from apps.confidential.services import prune_relay_operations
 
     prune_relay_operations(room_id=room.id)
@@ -1213,6 +1259,7 @@ def _commit(
         "commitSequence": row.sequence,
         "headSequence": room.head_sequence,
         "deviceIds": sorted(str(value) for value in ids),
+        "commitSha256": hashlib.sha256(commit).hexdigest(),
     }
 
 
@@ -1255,59 +1302,68 @@ def read_operation(
     organisation_id: UUID,
     room_id: UUID,
     operation_id: UUID,
-    device_id: str,
-    epoch: int,
+    body: dict[str, Any],
 ) -> dict[str, Any]:
-    """Core's answer to "what happened to my commit or claim", by its operation ID.
+    """Core's answer to "what happened to my commit or claim", for the operation's own request.
 
-    Only the caller's own device is read: `deviceId` must name a device of the authenticated
-    identity and membership, and the record must belong to that device and this room. Another
-    device's operation, or an ID never seen, gets the same answer from the room's epoch alone.
+    The caller presents the exact signed request it sent under `operation_id`. Core checks its
+    device signature as it would for the relay POST, so only the device holding that request
+    can ask, and the answer is about those signed bytes under any key: `accepted` once a commit
+    envelope or KeyPackage claim records them, `refused` once a refusal of them is recorded,
+    `superseded` once the room has passed their epoch without accepting them, else `unknown`.
     The room row is locked, so a commit or claim still running finishes before the answer.
     """
-    workspace, principal = _context(
-        verified, organisation_id, body={"deviceId": device_id}, room_id=room_id
-    )
-    device = _device(device_id, principal, workspace)
+    statement = body.get("operation")
+    request = body.get("request")
+    if statement not in RECORDED_KINDS or not isinstance(request, dict):
+        raise RefusalError(422)
+    kind = RECORDED_KINDS[statement]
+    workspace, principal = _context(verified, organisation_id, body=request, room_id=room_id)
+    device = _device(request.get("deviceId"), principal, workspace)
+    signature = _proof(bytes(device.signing_key), statement, principal, room_id, request)
     room, _, _ = _room(room_id, principal, workspace, device)
+    epoch = request.get("epoch")
     if type(epoch) is not int or not 0 <= epoch <= MAX_EPOCH:
         raise RefusalError(422)
-    answer: dict[str, Any] = {"idempotencyKey": str(operation_id), "roomEpoch": room.epoch}
-    row = RelayOperation.objects.filter(device=device, room=room, operation_id=operation_id).first()
-    if row is not None and row.outcome == "accepted":
-        answer |= {"outcome": "accepted", "operation": row.kind, "epoch": row.result_epoch}
-        if row.kind == "commit":
-            answer |= {"commitSequence": row.commit_sequence, "commitSha256": row.commit_sha256}
-        else:
-            answer |= {
-                "targetDeviceId": str(row.target_device_id),
-                "keyPackageId": str(row.key_package_id),
-            }
-        return answer
+    answer: dict[str, Any] = {
+        "idempotencyKey": str(operation_id),
+        "roomEpoch": room.epoch,
+        "operation": kind,
+        "requestEpoch": epoch,
+    }
+    digest = _digest(signature)
+    refusals = RelayOperation.objects.filter(device=device, room=room, request_sha256=digest)
+    # A commit refusal holds for its signed bytes under any key; a claim refusal for its key.
+    row = (
+        refusals.filter(kind="commit").first()
+        if kind == "commit"
+        else refusals.filter(kind="claim", operation_id=operation_id).first()
+    )
     if row is not None:
-        return answer | {
-            "outcome": "refused",
-            "operation": row.kind,
-            "reason": "refused",
-            "status": row.refusal_status,
-        }
+        return answer | {"outcome": "refused", "reason": "refused", "status": row.refusal_status}
+    if kind == "commit":
+        envelope = _accepted_commit(room, device, signature)
+        if envelope is not None:
+            return answer | {
+                "outcome": "accepted",
+                "epoch": envelope.epoch,
+                "commitSequence": envelope.sequence,
+                "commitSha256": hashlib.sha256(bytes(envelope.ciphertext)).hexdigest(),
+            }
+    else:
+        claimed = _claimed(room, device, request)
+        if claimed is not None:
+            return answer | {
+                "outcome": "accepted",
+                "epoch": int(claimed.claimed_epoch or 0),
+                "targetDeviceId": str(claimed.device_id),
+                "keyPackageId": str(claimed.id),
+            }
     if room.epoch > epoch:
-        # Core checks the epoch under this lock in the transaction that would record the
-        # operation, so an unrecorded operation for an older epoch can never be accepted. A
-        # commit this device sent for the next epoch before outcomes were recorded is not
-        # called superseded: published again, it is recognised by its signed body.
-        legacy = (
-            Envelope.objects.filter(room=room, sender=device, kind="commit", epoch=epoch + 1)
-            .exclude(
-                sequence__in=RelayOperation.objects.filter(
-                    room=room, kind="commit", outcome="accepted"
-                ).values("commit_sequence")
-            )
-            .exists()
-        )
-        if not legacy:
-            return answer | {"outcome": "refused", "operation": None, "reason": "superseded"}
-    return answer | {"outcome": "unknown", "operation": None}
+        # Core checks the request's epoch under this lock in the transaction that would accept
+        # it, so a request for an epoch the room has passed can no longer be accepted.
+        return answer | {"outcome": "refused", "reason": "superseded"}
+    return answer | {"outcome": "unknown"}
 
 
 @transaction.atomic

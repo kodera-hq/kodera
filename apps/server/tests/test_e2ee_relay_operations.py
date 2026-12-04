@@ -1,14 +1,17 @@
-"""Core's durable commit and claim outcomes, read back by the operation's own key."""
+"""Core's answers about one device's commit or KeyPackage claim, read back by its own request."""
 
 import hashlib
 import json
 import os
+from datetime import timedelta
 from uuid import UUID, uuid4
 
 import pytest
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 from customer_http_fixtures import configure, http_signer as http_signer, token, trust_entry
 from django.db import IntegrityError, connection, transaction
 from django.test import Client
+from django.utils import timezone
 from test_access_tokens import frozen_clock as frozen_clock
 from test_core_erasure import operator
 from test_e2ee_relay import b64, relay as relay
@@ -20,24 +23,39 @@ from apps.confidential.services import count_residual_confidential_for_user
 from apps.e2ee import services
 from apps.e2ee.models import Envelope, KeyPackage, Room
 from apps.orgs.erasure_services import begin_erasure, database_now, purge_core
+from apps.workspaces.models import WorkspaceMemberRestriction
 from core.db.api_writer_role import grant_statements
 from core.idempotency.models import IdempotencyRecord
 
 pytestmark = pytest.mark.django_db(transaction=True)
 
+NAMES = {"claim-key-package": "claim_package", "commit-epoch": "commit_epoch"}
 
-def call(relay, name, index, body, key=None):
+
+def sign(relay, statement, index, body):
+    """The exact signed request one device sends: re-signing the same body gives the same bytes."""
+    return relay[7](index, statement, {"deviceId": str(relay[5][index]), **body}, relay[6])
+
+
+def send(relay, statement, index, request, key=None):
     """One recorded operation, as the HTTP layer calls it with the request's Idempotency-Key."""
-    org, _, _, tokens, _, devices, room, signed = relay
-    statement = {"claim_package": "claim-key-package", "commit_epoch": "commit-epoch"}[name]
-    value = signed(index, statement, {"deviceId": str(devices[index]), **body}, room)
-    return getattr(services, name)(
-        verified=tokens[index],
-        organisation_id=org.id,
-        room_id=room,
-        body=value,
+    return getattr(services, NAMES[statement])(
+        verified=relay[3][index],
+        organisation_id=relay[0].id,
+        room_id=relay[6],
+        body=request,
         request_id=str(uuid4()),
-        operation_key=key or "",
+        operation_key=key,
+    )
+
+
+def read(relay, key, statement, request, *, index=0, room=None):
+    return services.read_operation(
+        verified=relay[3][index],
+        organisation_id=relay[0].id,
+        room_id=room or relay[6],
+        operation_id=UUID(str(key)),
+        body={"operation": statement, "request": request},
     )
 
 
@@ -55,33 +73,32 @@ def publish(relay, index):
     )
 
 
-def claim(relay, target, *, index=0, key=None, epoch=None):
+def claim_request(relay, target, *, index=0, epoch=None):
     body = {"targetDeviceId": str(relay[5][target])}
     if epoch is not None:
         body["epoch"] = epoch
-    return call(relay, "claim_package", index, body, key)
+    return sign(relay, "claim-key-package", index, body)
 
 
-def commit(relay, roster, *, index=0, epoch=0, key=None, ciphertext=None, welcome=True):
+def claim(relay, target, *, index=0, key=None, epoch=None):
+    request = claim_request(relay, target, index=index, epoch=epoch)
+    return send(relay, "claim-key-package", index, request, str(uuid4()) if key is None else key)
+
+
+def commit_request(relay, roster, *, index=0, epoch=0, welcome=True):
     body = {
         "epoch": epoch,
         "deviceIds": [str(relay[5][item]) for item in roster],
-        "ciphertext": b64(ciphertext or os.urandom(32)),
+        "ciphertext": b64(os.urandom(32)),
     }
     if welcome:
         body["welcome"] = b64(os.urandom(32))
-    return call(relay, "commit_epoch", index, body, key)
+    return sign(relay, "commit-epoch", index, body)
 
 
-def outcome(relay, operation, epoch, *, index=0, device=None):
-    return services.read_operation(
-        verified=relay[3][index],
-        organisation_id=relay[0].id,
-        room_id=relay[6],
-        operation_id=UUID(str(operation)),
-        device_id=str(device if device is not None else relay[5][index]),
-        epoch=epoch,
-    )
+def commit(relay, roster, *, index=0, epoch=0, key=None, welcome=True):
+    request = commit_request(relay, roster, index=index, epoch=epoch, welcome=welcome)
+    return send(relay, "commit-epoch", index, request, str(uuid4()) if key is None else key)
 
 
 def refusal(callable_, *args, **kwargs):
@@ -90,208 +107,380 @@ def refusal(callable_, *args, **kwargs):
     return failure.value.status, failure.value.kind
 
 
-def test_accepted_commit_is_answered_again_after_the_room_moved_on(relay):
+def sha(request):
+    from base64 import b64decode
+
+    return hashlib.sha256(b64decode(request["ciphertext"])).hexdigest()
+
+
+# Commits: answered by their signed bytes, under any key.
+
+
+def test_accepted_commit_is_answered_by_its_bytes_under_any_key_after_the_room_moved_on(relay):
     publish(relay, 2)
     claim(relay, 2)
-    key, ciphertext = str(uuid4()), os.urandom(32)
-    body = {
-        "epoch": 0,
-        "deviceIds": [str(relay[5][0]), str(relay[5][2])],
-        "ciphertext": b64(ciphertext),
-        "welcome": b64(os.urandom(32)),
-    }
-    first = call(relay, "commit_epoch", 0, body, key)
-    assert first["epoch"] == 1
-    # The room advances: a fresh execution of the same body would now be an epoch conflict.
+    request = commit_request(relay, [0, 2])
+    first_key, second_key = str(uuid4()), str(uuid4())
+    first = send(relay, "commit-epoch", 0, request, first_key)
+    assert first["epoch"] == 1 and first["commitSha256"] == sha(request)
+    # The room advances twice, past any pruning; nothing about the accepted commit is stored
+    # outside its envelope.
     commit(relay, [0, 2], epoch=1, welcome=False)
+    commit(relay, [0, 2], epoch=2, welcome=False)
+    assert not RelayOperation.objects.exists()
     envelopes = Envelope.objects.count()
-    again = call(relay, "commit_epoch", 0, body, key)
-    assert again["epoch"] == 1 and again["commitSequence"] == first["commitSequence"]
-    assert again["commitEnvelopeId"] == first["commitEnvelopeId"]
-    assert again["deviceIds"] == first["deviceIds"]
+    # Published again under its key, or under another one, the same bytes get the same answer.
+    for key in (first_key, second_key):
+        again = send(relay, "commit-epoch", 0, request, key)
+        assert {k: again[k] for k in ("epoch", "commitSequence", "commitEnvelopeId")} == {
+            k: first[k] for k in ("epoch", "commitSequence", "commitEnvelopeId")
+        }
+        assert again["deviceIds"] == first["deviceIds"] and again["commitSha256"] == sha(request)
     assert Envelope.objects.count() == envelopes
-    answer = outcome(relay, key, 0)
-    assert answer == {
-        "idempotencyKey": key,
-        "roomEpoch": 2,
-        "outcome": "accepted",
-        "operation": "commit",
-        "epoch": 1,
-        "commitSequence": first["commitSequence"],
-        "commitSha256": hashlib.sha256(ciphertext).hexdigest(),
-    }
+    # Its first key reads accepted even though another key adopted its envelope (never
+    # superseded), and so does any other key.
+    for key in (first_key, second_key, str(uuid4())):
+        assert read(relay, key, "commit-epoch", request) == {
+            "idempotencyKey": key,
+            "roomEpoch": 3,
+            "operation": "commit",
+            "requestEpoch": 0,
+            "outcome": "accepted",
+            "epoch": 1,
+            "commitSequence": first["commitSequence"],
+            "commitSha256": sha(request),
+        }
 
 
-def test_recorded_refusal_is_final_and_fences_a_late_copy(relay):
+def test_an_adopted_commit_answers_with_the_roster_its_signed_request_names(relay):
     publish(relay, 2)
-    key = str(uuid4())
-    body = {
-        "epoch": 0,
-        "deviceIds": [str(relay[5][0]), str(relay[5][2])],
-        "ciphertext": b64(os.urandom(32)),
-        "welcome": b64(os.urandom(32)),
-    }
-    # No claim for the added device: Core refuses, and records that refusal.
-    assert refusal(call, relay, "commit_epoch", 0, body, key) == (409, None)
-    row = RelayOperation.objects.get(operation_id=key)
-    assert (row.outcome, row.refusal_status, row.base_epoch) == ("refused", 409, 0)
-    assert outcome(relay, key, 0) == {
-        "idempotencyKey": key,
-        "roomEpoch": 0,
-        "outcome": "refused",
-        "operation": "commit",
-        "reason": "refused",
-        "status": 409,
-    }
-    # The claim that was missing arrives: a late copy of the refused operation stays refused.
     claim(relay, 2)
-    assert refusal(call, relay, "commit_epoch", 0, body, key) == (409, None)
+    request = commit_request(relay, [2, 0])
+    first = send(relay, "commit-epoch", 0, request, str(uuid4()))
+    # Device 2 later leaves and joins again: participant history no longer says who was in the
+    # roster at epoch 1, but the signed request does.
+    services.retire_device(
+        verified=relay[3][0],
+        organisation_id=relay[0].id,
+        room_id=relay[6],
+        body=sign(relay, "retire-room-device", 0, {"targetDeviceId": str(relay[5][2])}),
+        request_id=str(uuid4()),
+    )
+    commit(relay, [0], epoch=1, welcome=False)
+    again = send(relay, "commit-epoch", 0, request, str(uuid4()))
+    assert again["deviceIds"] == first["deviceIds"] == sorted([str(relay[5][0]), str(relay[5][2])])
+
+
+def test_a_refusal_is_final_for_the_signed_bytes_under_any_key(relay):
+    publish(relay, 2)
+    request = commit_request(relay, [0, 2])
+    key, alias = str(uuid4()), str(uuid4())
+    # No claim for the added device: Core refuses, and records that refusal.
+    assert refusal(send, relay, "commit-epoch", 0, request, key) == (409, None)
+    row = RelayOperation.objects.get(operation_id=key)
+    assert (row.kind, row.refusal_status, row.base_epoch) == ("commit", 409, 0)
+    # The claim that was missing arrives: the same bytes stay refused, under any key.
+    claim(relay, 2)
+    assert refusal(send, relay, "commit-epoch", 0, request, key) == (409, None)
+    assert refusal(send, relay, "commit-epoch", 0, request, alias) == (409, None)
     assert not Envelope.objects.filter(kind="commit").exists()
-    assert Room.objects.get(pk=relay[6]).epoch == 0
-    # A new operation, under a new key, is decided on its own.
-    assert commit(relay, [0, 2], key=str(uuid4()))["epoch"] == 1
+    for each in (key, alias, str(uuid4())):
+        assert read(relay, each, "commit-epoch", request) == {
+            "idempotencyKey": each,
+            "roomEpoch": 0,
+            "operation": "commit",
+            "requestEpoch": 0,
+            "outcome": "refused",
+            "reason": "refused",
+            "status": 409,
+        }
+    # A new commit, with new bytes, is decided on its own.
+    assert commit(relay, [0, 2])["epoch"] == 1
+    # Once the room has passed the refused request's epoch it reads superseded: still refused.
+    assert read(relay, key, "commit-epoch", request)["reason"] == "superseded"
 
 
 def test_unknown_until_the_room_passes_the_epoch_then_superseded(relay):
-    never = str(uuid4())
-    assert outcome(relay, never, 0) == {
-        "idempotencyKey": never,
+    never, key = commit_request(relay, [0], welcome=False), str(uuid4())
+    assert read(relay, key, "commit-epoch", never) == {
+        "idempotencyKey": key,
         "roomEpoch": 0,
+        "operation": "commit",
+        "requestEpoch": 0,
         "outcome": "unknown",
-        "operation": None,
     }
     publish(relay, 2)
     claim(relay, 2)
-    commit(relay, [0, 2], key=str(uuid4()))
-    assert outcome(relay, never, 0)["outcome"] == "refused"
-    assert outcome(relay, never, 0)["reason"] == "superseded"
-    assert outcome(relay, never, 1)["outcome"] == "unknown"
-    # Superseded is final: Core refuses the operation's stale epoch under the same lock.
-    assert refusal(commit, relay, [0], epoch=0, key=never, welcome=False)[0] == 409
-    assert outcome(relay, never, 0)["reason"] == "refused"
+    commit(relay, [0, 2])
+    assert read(relay, key, "commit-epoch", never)["reason"] == "superseded"
+    # Superseded is final: Core refuses the request's stale epoch under the same lock, and
+    # nothing needs recording for it.
+    assert refusal(send, relay, "commit-epoch", 0, never, key)[0] == 409
+    assert not RelayOperation.objects.exists()
+    assert read(relay, key, "commit-epoch", never)["reason"] == "superseded"
 
 
 def test_lost_post_reads_unknown_then_the_same_key_is_decided_by_core(relay):
-    # The client's first POST never reached Core: nothing is recorded and the room is still at
-    # the operation's epoch, so the outcome is unknown. Publishing again under the same key is
-    # the recovery, and Core's answer to it is final.
     publish(relay, 2)
     claim(relay, 2)
+    request, key = commit_request(relay, [0, 2]), str(uuid4())
+    assert read(relay, key, "commit-epoch", request)["outcome"] == "unknown"
+    assert send(relay, "commit-epoch", 0, request, key)["epoch"] == 1
+    assert read(relay, key, "commit-epoch", request)["outcome"] == "accepted"
+
+
+def test_a_future_epoch_refusal_is_kept_until_the_room_passes_that_epoch(relay):
+    publish(relay, 2)
+    claim(relay, 2)
+    # A request for epoch 1 while the room is at 0 is refused, and recorded against epoch 1.
+    early, key = commit_request(relay, [0], epoch=1, welcome=False), str(uuid4())
+    assert refusal(send, relay, "commit-epoch", 0, early, key) == (409, None)
+    assert RelayOperation.objects.get(operation_id=key).base_epoch == 1
+    # The room reaches epoch 1: the refusal is still in force, so those bytes, now at the
+    # room's epoch, are refused again under their key and under any other.
+    commit(relay, [0, 2])
+    assert RelayOperation.objects.filter(operation_id=key).exists()
+    assert refusal(send, relay, "commit-epoch", 0, early, key) == (409, None)
+    assert refusal(send, relay, "commit-epoch", 0, early, str(uuid4())) == (409, None)
+    assert Room.objects.get(pk=relay[6]).epoch == 1
+    assert read(relay, key, "commit-epoch", early)["reason"] == "refused"
+    # Once the room passes epoch 1 the rows go, and the answer stays a refusal.
+    commit(relay, [0, 2], epoch=1, welcome=False)
+    assert not RelayOperation.objects.filter(operation_id=key).exists()
+    assert read(relay, key, "commit-epoch", early)["reason"] == "superseded"
+    assert refusal(send, relay, "commit-epoch", 0, early, key)[0] == 409
+
+
+def test_one_key_names_one_signed_request(relay):
+    publish(relay, 2)
     key = str(uuid4())
-    assert outcome(relay, key, 0)["outcome"] == "unknown"
-    assert commit(relay, [0, 2], key=key)["epoch"] == 1
-    assert outcome(relay, key, 0)["outcome"] == "accepted"
-
-
-def test_unrecorded_commit_is_adopted_by_its_signed_body_and_never_called_superseded(relay):
-    publish(relay, 2)
+    # Refused for its own reason (an invalid roster, 422), so a conflict is told apart from it.
+    refused_request = commit_request(relay, [3], welcome=False)
+    assert refusal(send, relay, "commit-epoch", 0, refused_request, key)[0] == 422
     claim(relay, 2)
-    body = {
+    # Other bytes, or a claim, under the refused key are a conflict and run nothing.
+    assert refusal(commit, relay, [0, 2], key=key) == (409, None)
+    assert refusal(claim, relay, 2, key=key) == (409, None)
+    assert not Envelope.objects.filter(kind="commit").exists()
+    # Other bytes are not answered by that key's refusal.
+    other = commit_request(relay, [0, 2])
+    assert read(relay, key, "commit-epoch", other)["outcome"] == "unknown"
+
+
+# Claims: acceptance outlives the package bytes; a refusal belongs to its key.
+
+
+def test_accepted_claim_is_never_refused_after_its_bytes_are_gone(relay):
+    publish(relay, 2)
+    request, key = claim_request(relay, 2), str(uuid4())
+    claimed = send(relay, "claim-key-package", 0, request, key)
+    assert claimed["epoch"] == 0
+    expected = {
+        "idempotencyKey": key,
+        "operation": "claim",
+        "requestEpoch": 0,
+        "outcome": "accepted",
         "epoch": 0,
-        "deviceIds": [str(relay[5][0]), str(relay[5][2])],
-        "ciphertext": b64(os.urandom(32)),
-        "welcome": b64(os.urandom(32)),
+        "targetDeviceId": str(relay[5][2]),
+        "keyPackageId": claimed["keyPackageId"],
     }
-    # Accepted before outcomes were recorded: no key reached the service.
-    legacy = call(relay, "commit_epoch", 0, body)
+    assert read(relay, key, "claim-key-package", request) == expected | {"roomEpoch": 0}
+    # The room advances twice: the package bytes are discarded with epoch 0.
+    commit(relay, [0, 2])
+    commit(relay, [0, 2], epoch=1, welcome=False)
+    assert KeyPackage.objects.get(pk=claimed["keyPackageId"]).package is None
+    # A late copy, under its key or another, is told the bytes are gone, never refused.
+    for each in (key, str(uuid4())):
+        assert refusal(send, relay, "claim-key-package", 0, request, each) == (
+            410,
+            "package-unavailable",
+        )
     assert not RelayOperation.objects.exists()
-    key = str(uuid4())
-    # The room passed epoch 0, but this device's own unrecorded commit for epoch 1 exists.
-    assert outcome(relay, key, 0)["outcome"] == "unknown"
-    adopted = call(relay, "commit_epoch", 0, body, key)
-    assert adopted["commitSequence"] == legacy["commitSequence"]
-    assert adopted["deviceIds"] == legacy["deviceIds"]
-    assert Envelope.objects.filter(kind="commit").count() == 1
-    assert outcome(relay, key, 0)["outcome"] == "accepted"
-    # Once recorded, another unknown key for that epoch is superseded again.
-    assert outcome(relay, uuid4(), 0)["reason"] == "superseded"
+    assert read(relay, key, "claim-key-package", request) == expected | {"roomEpoch": 2}
+
+
+def test_a_claim_whose_bytes_go_at_its_own_epoch_stays_accepted(relay):
+    publish(relay, 2)
+    request, key = claim_request(relay, 2), str(uuid4())
+    claimed = send(relay, "claim-key-package", 0, request, key)
+    # The bytes are discarded at the same epoch (the target was revoked, or the package
+    # expired): a copy under a new key is told they are gone, and nothing records a refusal.
+    KeyPackage.objects.filter(pk=claimed["keyPackageId"]).update(
+        package=None, discarded_at=timezone.now()
+    )
+    assert refusal(send, relay, "claim-key-package", 0, request, str(uuid4())) == (
+        410,
+        "package-unavailable",
+    )
+    assert not RelayOperation.objects.exists()
+    answer = read(relay, key, "claim-key-package", request)
+    assert answer["outcome"] == "accepted" and answer["keyPackageId"] == claimed["keyPackageId"]
 
 
 def test_claim_is_answered_again_for_its_device_and_conflicts_for_another(relay):
-    # Admin 1 joins the room first, so two admins' devices can claim at epoch 1.
     publish(relay, 1)
     claim(relay, 1)
     commit(relay, [0, 1])
     publish(relay, 2)
+    request = claim_request(relay, 2)
     first_key, second_key = str(uuid4()), str(uuid4())
-    first = claim(relay, 2, key=first_key)
-    # The key was lost: the same device's claim under a new key gets the same KeyPackage.
-    second = claim(relay, 2, key=second_key)
-    assert second == first
+    first = send(relay, "claim-key-package", 0, request, first_key)
+    # The key was lost: the same device's claim under a new key gets the same KeyPackage, and
+    # leaves nothing behind but the claim itself.
+    assert send(relay, "claim-key-package", 0, request, second_key) == first
     assert KeyPackage.objects.filter(claimed_at__isnull=False, device_id=relay[5][2]).count() == 1
+    assert not RelayOperation.objects.exists()
     for key in (first_key, second_key):
-        answer = outcome(relay, key, 1)
-        assert answer["outcome"] == "accepted" and answer["operation"] == "claim"
-        assert answer["keyPackageId"] == first["keyPackageId"]
-        assert answer["targetDeviceId"] == str(relay[5][2]) and answer["epoch"] == 1
-    # Another admin's device cannot take over that claim.
-    other = str(uuid4())
-    assert refusal(claim, relay, 2, index=1, key=other) == (409, None)
-    assert outcome(relay, other, 1, index=1)["reason"] == "refused"
-    # Admin 0's operation is not admin 1's to read: the same answer as an unknown identifier.
-    assert outcome(relay, first_key, 1, index=1) == outcome(relay, uuid4(), 1, index=1) | {
-        "idempotencyKey": first_key
-    }
+        answer = read(relay, key, "claim-key-package", request)
+        assert answer["outcome"] == "accepted" and answer["keyPackageId"] == first["keyPackageId"]
+    # Another admin's device cannot take over that claim; its refusal is recorded.
+    other, other_request = str(uuid4()), claim_request(relay, 2, index=1)
+    assert refusal(send, relay, "claim-key-package", 1, other_request, other) == (409, None)
+    assert read(relay, other, "claim-key-package", other_request, index=1)["reason"] == "refused"
 
 
-def test_refused_commit_leaves_the_accepted_claim_in_force(relay):
+def test_a_claim_refusal_belongs_to_its_key(relay):
+    # The target has no KeyPackage yet: the claim under this key is refused for good.
+    request, key = claim_request(relay, 2), str(uuid4())
+    assert refusal(send, relay, "claim-key-package", 0, request, key) == (404, None)
     publish(relay, 2)
-    claim_key = str(uuid4())
-    claimed = claim(relay, 2, key=claim_key)
-    # The commit omits the committer itself and is refused for good.
-    assert refusal(commit, relay, [2], key=str(uuid4()))[0] == 422
-    assert outcome(relay, claim_key, 0)["outcome"] == "accepted"
-    assert claim(relay, 2, key=claim_key) == claimed
-    assert commit(relay, [0, 2], key=str(uuid4()))["epoch"] == 1
+    assert refusal(send, relay, "claim-key-package", 0, request, key) == (404, None)
+    assert read(relay, key, "claim-key-package", request)["reason"] == "refused"
+    # A claim never changes the group: a new attempt, under a new key, claims the package.
+    retry = str(uuid4())
+    assert send(relay, "claim-key-package", 0, request, retry)["epoch"] == 0
+    assert read(relay, retry, "claim-key-package", request)["outcome"] == "accepted"
+    assert read(relay, key, "claim-key-package", request)["reason"] == "refused"
 
 
-def test_one_key_never_names_two_operations(relay):
+# Keys, devices and rooms.
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "not-a-uuid",
+        "01950000-0000-7000-8000-0000000000A1",
+        "{01950000-0000-7000-8000-0000000000a1}",
+        "",
+    ],
+)
+def test_a_key_that_is_not_a_canonical_uuid_is_refused_before_any_effect(relay, key):
     publish(relay, 2)
-    key = str(uuid4())
-    claim(relay, 2, key=key)
-    assert refusal(commit, relay, [0, 2], key=key) == (409, None)
+    assert refusal(claim, relay, 2, key=key) == (400, None)
+    assert refusal(commit, relay, [0], key=key, welcome=False) == (400, None)
+    assert not KeyPackage.objects.filter(claimed_at__isnull=False).exists()
     assert not Envelope.objects.filter(kind="commit").exists()
-    assert outcome(relay, key, 0)["operation"] == "claim"
-
-
-def test_non_uuid_keys_are_executed_but_not_recorded(relay):
-    publish(relay, 2)
-    claim(relay, 2, key="not-a-uuid")
-    commit(relay, [0, 2], key="not-a-uuid")
     assert not RelayOperation.objects.exists()
 
 
-def test_reads_are_bound_to_the_callers_own_device(relay):
-    publish(relay, 2)
-    claim(relay, 2)
-    key = str(uuid4())
-    commit(relay, [0, 2], key=key)
-    # Member 2 is a participant: reading another device's operation is the same as unknown.
-    foreign = outcome(relay, key, 1, index=2)
-    never = outcome(relay, uuid4(), 1, index=2)
-    assert foreign == never | {"idempotencyKey": key}
-    assert foreign["outcome"] == "unknown"
-    # deviceId must be the caller's own device: another member's device and a device that
-    # does not exist are refused alike, before anything is looked up.
-    assert refusal(outcome, relay, key, 0, index=2, device=relay[5][0]) == (404, None)
-    assert refusal(outcome, relay, key, 0, index=2, device=uuid4()) == (404, None)
-    # Another device of the same organisation that is not in the room is refused too.
-    assert refusal(outcome, relay, key, 0, index=3)[0] in {403, 404}
-    # Another organisation's caller cannot reach the room.
+def sibling(relay):
+    """A second device of member 0, with its own signing key."""
+    org, _, members, tokens, _, _, room, _ = relay
+    key = Ed25519PrivateKey.generate()
+
+    def signed(operation, body, resource=None):
+        document = dict(body)
+        document["signature"] = b64(
+            key.sign(
+                services.signed_statement(operation, org.id, members[0].id, resource, document)
+            )
+        )
+        return document
+
+    device = services.register_device(
+        verified=tokens[0],
+        organisation_id=org.id,
+        body=signed("register-device", {"signingKey": b64(key.public_key().public_bytes_raw())}),
+        request_id=str(uuid4()),
+    )["deviceId"]
+    return device, signed
+
+
+def test_reads_are_bound_to_the_device_that_signed_the_request(relay):
+    device, signed = sibling(relay)
+    services.publish_package(
+        verified=relay[3][0],
+        organisation_id=relay[0].id,
+        body=signed("publish-key-package", {"deviceId": device, "keyPackage": b64(os.urandom(48))}),
+        request_id=str(uuid4()),
+    )
+    send(
+        relay,
+        "claim-key-package",
+        0,
+        sign(relay, "claim-key-package", 0, {"targetDeviceId": device}),
+    )
+    # Two devices of one member, both in the room; device 0 commits under a known key.
+    request, known = (
+        sign(
+            relay,
+            "commit-epoch",
+            0,
+            {
+                "epoch": 0,
+                "deviceIds": [str(relay[5][0]), device],
+                "ciphertext": b64(os.urandom(32)),
+                "welcome": b64(os.urandom(32)),
+            },
+        ),
+        str(uuid4()),
+    )
+    send(relay, "commit-epoch", 0, request, known)
+    assert read(relay, known, "commit-epoch", request)["outcome"] == "accepted"
+    # The sibling, with the same member's bearer, can only sign as itself: its own request
+    # under device 0's key reads exactly like a key never seen.
+    own = signed(
+        "commit-epoch",
+        {
+            "deviceId": device,
+            "epoch": 1,
+            "deviceIds": [str(relay[5][0]), device],
+            "ciphertext": b64(os.urandom(32)),
+        },
+        relay[6],
+    )
+    unknown = str(uuid4())
+    assert read(relay, known, "commit-epoch", own) == read(relay, unknown, "commit-epoch", own) | {
+        "idempotencyKey": known
+    }
+    assert read(relay, known, "commit-epoch", own)["outcome"] == "unknown"
+    # Another member's genuine signed request cannot be read with this member's bearer.
+    foreign = sign(relay, "commit-epoch", 1, {"epoch": 0, "deviceIds": [str(relay[5][1])]})
+    assert refusal(read, relay, str(uuid4()), "commit-epoch", foreign)[0] in {403, 404}
+    # Naming device 0 with the sibling's signature, or other bytes than were signed, is refused.
+    assert (
+        refusal(read, relay, known, "commit-epoch", dict(own, deviceId=str(relay[5][0])))[0] == 403
+    )
+    assert refusal(read, relay, known, "commit-epoch", dict(request, epoch=1))[0] == 403
+    # The request must be the statement it names.
+    assert refusal(read, relay, known, "claim-key-package", request)[0] == 422
     with pytest.raises(services.RefusalError):
         services.read_operation(
             verified=relay[3][0],
             organisation_id=uuid4(),
             room_id=relay[6],
-            operation_id=UUID(key),
-            device_id=str(relay[5][0]),
-            epoch=0,
+            operation_id=UUID(known),
+            body={"operation": "commit-epoch", "request": request},
         )
-    assert refusal(outcome, relay, key, -1)[0] == 422
+    for body in (
+        {},
+        {"operation": "send-application", "request": request},
+        {"operation": "commit-epoch", "request": []},
+    ):
+        with pytest.raises(services.RefusalError) as failure:
+            services.read_operation(
+                verified=relay[3][0],
+                organisation_id=relay[0].id,
+                room_id=relay[6],
+                operation_id=UUID(known),
+                body=body,
+            )
+        assert failure.value.status == 422
 
 
 def test_an_operation_belongs_to_its_room(relay):
-    """The same device's operation is unknown in another room and cannot be replayed there."""
+    """The same device's request is unknown in another room and cannot be replayed there."""
     org, workspace, _, tokens, _, devices, room, signed = relay
     from apps.workspaces.models import Channel
 
@@ -320,29 +509,23 @@ def test_an_operation_belongs_to_its_room(relay):
             request_id=str(uuid4()),
         )["roomId"]
     )
-    publish(relay, 2)
-    key = str(uuid4())
-    claim(relay, 2, key=key)
-    elsewhere = services.read_operation(
-        verified=tokens[0],
-        organisation_id=org.id,
-        room_id=second,
-        operation_id=UUID(key),
-        device_id=str(devices[0]),
-        epoch=0,
+    request, key = claim_request(relay, 2), str(uuid4())
+    assert refusal(send, relay, "claim-key-package", 0, request, key)[0] == 404
+    # Signed for the first room, the request does not verify in the second.
+    assert refusal(read, relay, key, "claim-key-package", request, room=second)[0] == 403
+    elsewhere = signed(
+        0,
+        "claim-key-package",
+        {"deviceId": str(devices[0]), "targetDeviceId": str(devices[2])},
+        second,
     )
-    assert elsewhere["outcome"] == "unknown"
+    assert read(relay, key, "claim-key-package", elsewhere, room=second)["outcome"] == "unknown"
     with pytest.raises(services.RefusalError) as failure:
         services.claim_package(
             verified=tokens[0],
             organisation_id=org.id,
             room_id=second,
-            body=signed(
-                0,
-                "claim-key-package",
-                {"deviceId": str(devices[0]), "targetDeviceId": str(devices[2])},
-                second,
-            ),
+            body=elsewhere,
             request_id=str(uuid4()),
             operation_key=key,
         )
@@ -385,107 +568,157 @@ def url(relay, suffix):
     return f"/api/v1/organisations/{relay[0].id}/confidential/rooms/{relay[6]}/" + suffix
 
 
-def post(relay, http, statement, suffix, body, *, index=0, key):
-    signed = relay[7](index, statement, {"deviceId": str(relay[5][index]), **body}, relay[6])
+def post(relay, http, suffix, request, *, index=0, key):
     return http[0].post(
         url(relay, suffix),
-        data=json.dumps(signed),
+        data=json.dumps(request),
         content_type="application/json",
         HTTP_AUTHORIZATION="Bearer " + http[1][index],
         HTTP_IDEMPOTENCY_KEY=key,
     )
 
 
-def get(relay, http, key, query, *, index=0):
-    return http[0].get(
-        url(relay, f"operations/{key}"), query, HTTP_AUTHORIZATION="Bearer " + http[1][index]
+def ask(relay, http, key, statement, request, *, index=0):
+    return http[0].post(
+        url(relay, f"operations/{key}"),
+        data=json.dumps({"operation": statement, "request": request}),
+        content_type="application/json",
+        HTTP_AUTHORIZATION="Bearer " + http[1][index],
     )
 
 
 def test_http_outcome_survives_the_replay_window_under_the_writer_role(relay, http, writer):
     publish(relay, 2)
-    owner = str(relay[5][0])
     claim_key, commit_key = str(uuid4()), str(uuid4())
-    body = {
-        "epoch": 0,
-        "deviceIds": [owner, str(relay[5][2])],
-        "ciphertext": b64(os.urandom(32)),
-        "welcome": b64(os.urandom(32)),
-    }
+    claimed_request = claim_request(relay, 2, epoch=0)
+    request = commit_request(relay, [0, 2])
     with acting_as(writer):
-        claimed = post(
-            relay,
-            http,
-            "claim-key-package",
-            "key-packages/claims",
-            {"targetDeviceId": str(relay[5][2]), "epoch": 0},
-            key=claim_key,
-        )
+        claimed = post(relay, http, "key-packages/claims", claimed_request, key=claim_key)
         assert claimed.status_code == 200, claimed.content
-        committed = post(relay, http, "commit-epoch", "commits", body, key=commit_key)
+        committed = post(relay, http, "commits", request, key=commit_key)
         assert committed.status_code == 201, committed.content
-        read = get(relay, http, commit_key, {"deviceId": owner, "epoch": "0"})
-        assert read.status_code == 200, read.content
-        assert read["Cache-Control"] == "no-store"
-        assert read.json()["outcome"] == "accepted"
-        assert read.json()["commitSequence"] == committed.json()["commitSequence"]
+        assert committed.json()["commitSha256"] == sha(request)
+        answer = ask(relay, http, commit_key, "commit-epoch", request)
+        assert answer.status_code == 200, answer.content
+        assert answer["Cache-Control"] == "no-store" and "Idempotency-Replayed" not in answer
+        assert answer.json()["outcome"] == "accepted"
+        assert answer.json()["commitSequence"] == committed.json()["commitSequence"]
         refused_key = str(uuid4())
-        late = post(relay, http, "commit-epoch", "commits", body | {"epoch": 1}, key=refused_key)
-        assert late.status_code == 422
-        assert (
-            get(relay, http, refused_key, {"deviceId": owner, "epoch": "1"}).json()["reason"]
-            == "refused"
+        late = sign(
+            relay,
+            "commit-epoch",
+            0,
+            {"epoch": 1, "deviceIds": [str(relay[5][2])], "ciphertext": b64(os.urandom(32))},
         )
+        assert post(relay, http, "commits", late, key=refused_key).status_code == 422
+        assert ask(relay, http, refused_key, "commit-epoch", late).json()["reason"] == "refused"
+        # A read is never replayed: asked again, it is answered from the room as it is now.
+        assert ask(relay, http, refused_key, "commit-epoch", late).json()["roomEpoch"] == 1
     # The 24-hour replay entries expire; Core still answers the accepted commit, not 409.
     IdempotencyRecord.objects.all().delete()
     with acting_as(writer):
-        again = post(relay, http, "commit-epoch", "commits", body, key=commit_key)
+        again = post(relay, http, "commits", request, key=commit_key)
         assert again.status_code == 201, again.content
         assert "Idempotency-Replayed" not in again
         assert again.json()["commitSequence"] == committed.json()["commitSequence"]
         assert Envelope.objects.filter(kind="commit").count() == 1
+        # The accepted claim's package left with epoch 0: gone, never refused.
+        gone = post(relay, http, "key-packages/claims", claimed_request, key=claim_key)
+        assert gone.status_code == 410, gone.content
+        assert gone.json()["type"].endswith("/package-unavailable")
+        assert (
+            ask(relay, http, claim_key, "claim-key-package", claimed_request).json()["outcome"]
+            == "accepted"
+        )
 
 
-def test_http_read_refuses_another_device_like_a_missing_one(relay, http):
+def test_http_admission_refusal_is_recorded_and_the_mute_leaves_it_refused(relay, http):
     publish(relay, 2)
     claim(relay, 2)
-    key = str(uuid4())
-    commit(relay, [0, 2], key=key)
-    peer = str(relay[5][2])
-    foreign = get(relay, http, key, {"deviceId": str(relay[5][0]), "epoch": "1"}, index=2)
-    missing = get(relay, http, key, {"deviceId": str(uuid4()), "epoch": "1"}, index=2)
-    assert foreign.status_code == missing.status_code == 404
-    assert foreign["Content-Type"] == missing["Content-Type"] == "application/problem+json"
-    strip = lambda response: {  # noqa: E731
-        k: v for k, v in response.json().items() if k not in {"instance", "request_id"}
-    }
-    assert strip(foreign) == strip(missing)
-    other = get(relay, http, key, {"deviceId": peer, "epoch": "1"}, index=2).json()
-    never = get(relay, http, uuid4(), {"deviceId": peer, "epoch": "1"}, index=2).json()
-    assert other == never | {"idempotencyKey": key}
-    for query in (
-        {"deviceId": peer},
-        {"deviceId": peer, "epoch": "-1"},
-        {"deviceId": peer, "epoch": "1", "after": "0"},
-        {"deviceId": peer, "epoch": ["1", "2"]},
+    member = relay[2][0]
+    WorkspaceMemberRestriction.objects.create(
+        workspace=relay[1], membership=member, muted_until=timezone.now() + timedelta(days=1)
+    )
+    request, key = commit_request(relay, [0, 2]), str(uuid4())
+    response = post(relay, http, "commits", request, key=key)
+    assert response.status_code == 403, response.content
+    # Refused at admission, before the effect ran: Core still records it, so the outcome read
+    # decides it instead of answering unknown for as long as the mute lasts.
+    row = RelayOperation.objects.get(operation_id=key)
+    assert (row.refusal_status, row.base_epoch) == (403, 0)
+    answer = ask(relay, http, key, "commit-epoch", request).json()
+    assert (answer["outcome"], answer["reason"], answer["status"]) == ("refused", "refused", 403)
+    # The mute is lifted: those bytes stay refused under any key, so a client that discarded
+    # them never sees them accepted; a new change is accepted.
+    WorkspaceMemberRestriction.objects.filter(membership=member).update(muted_until=None)
+    IdempotencyRecord.objects.all().delete()
+    assert post(relay, http, "commits", request, key=key).status_code == 403
+    assert post(relay, http, "commits", request, key=str(uuid4())).status_code == 403
+    assert RelayOperation.objects.count() == 2
+    assert not Envelope.objects.filter(kind="commit").exists()
+    fresh = post(relay, http, "commits", commit_request(relay, [0, 2]), key=str(uuid4()))
+    assert fresh.status_code == 201, fresh.content
+    # The room passed the refused request's epoch: the records go, the answer stays a refusal.
+    assert not RelayOperation.objects.exists()
+    assert ask(relay, http, key, "commit-epoch", request).json()["reason"] == "superseded"
+    # A forged request refused at admission records nothing.
+    forged = dict(commit_request(relay, [0, 2], epoch=1, welcome=False), signature=b64(bytes(64)))
+    assert post(relay, http, "commits", forged, key=str(uuid4())).status_code == 403
+    assert not RelayOperation.objects.exists()
+
+
+def test_http_recorded_operations_need_a_uuid_key(relay, http):
+    publish(relay, 2)
+    for key in ("not-a-uuid-but-long-enough", "01950000-0000-7000-8000-0000000000A1"):
+        response = post(relay, http, "key-packages/claims", claim_request(relay, 2), key=key)
+        assert response.status_code == 400, (key, response.content)
+        response = post(relay, http, "commits", commit_request(relay, [0], welcome=False), key=key)
+        assert response.status_code == 400, (key, response.content)
+    assert not KeyPackage.objects.filter(claimed_at__isnull=False).exists()
+    assert not Envelope.objects.filter(kind="commit").exists()
+    assert not IdempotencyRecord.objects.exists()
+
+
+def test_http_read_takes_the_signed_request_and_nothing_else(relay, http):
+    publish(relay, 2)
+    claim(relay, 2)
+    request, key = commit_request(relay, [0, 2]), str(uuid4())
+    send(relay, "commit-epoch", 0, request, key)
+    assert ask(relay, http, key, "commit-epoch", request).status_code == 200
+    assert ask(relay, http, key, "commit-epoch", request, index=2).status_code == 404
+    forged = dict(request, signature=b64(bytes(64)))
+    assert ask(relay, http, key, "commit-epoch", forged).status_code == 403
+    for body in (
+        {"operation": "commit-epoch"},
+        {"operation": "commit-epoch", "request": request, "deviceId": str(relay[5][0])},
     ):
-        assert get(relay, http, key, query, index=2).status_code == 422, query
+        response = http[0].post(
+            url(relay, f"operations/{key}"),
+            data=json.dumps(body),
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Bearer " + http[1][0],
+        )
+        assert response.status_code == 422, body
     assert (
         http[0]
-        .get(
+        .post(
             url(relay, "operations/not-a-uuid"),
-            {"deviceId": peer, "epoch": "1"},
-            HTTP_AUTHORIZATION="Bearer " + http[1][2],
+            data=json.dumps({"operation": "commit-epoch", "request": request}),
+            content_type="application/json",
+            HTTP_AUTHORIZATION="Bearer " + http[1][0],
         )
         .status_code
         == 404
     )
-    response = http[0].post(
-        url(relay, f"operations/{key}"), HTTP_AUTHORIZATION="Bearer " + http[1][2]
+    response = http[0].get(
+        url(relay, f"operations/{key}"), HTTP_AUTHORIZATION="Bearer " + http[1][0]
     )
-    assert response.status_code == 405 and response["Allow"] == "GET"
-    assert get(relay, http, key, {"deviceId": peer, "epoch": "1"}, index=2).status_code == 200
-    unauthenticated = http[0].get(url(relay, f"operations/{key}"), {"deviceId": peer, "epoch": "1"})
+    assert response.status_code == 405 and response["Allow"] == "POST"
+    unauthenticated = http[0].post(
+        url(relay, f"operations/{key}"),
+        data=json.dumps({"operation": "commit-epoch", "request": request}),
+        content_type="application/json",
+    )
     assert unauthenticated.status_code == 401
 
 
@@ -494,10 +727,9 @@ def test_http_read_refuses_another_device_like_a_missing_one(relay, http):
 
 def test_records_are_immutable_and_scoped_and_erased_with_the_organisation(relay, writer):
     publish(relay, 2)
-    claim(relay, 2, key=str(uuid4()))
-    commit(relay, [0, 2], key=str(uuid4()))
-    assert refusal(commit, relay, [0], epoch=0, key=str(uuid4()), welcome=False)[0] == 409
-    assert RelayOperation.objects.count() == 3
+    assert refusal(commit, relay, [0, 2]) == (409, None)
+    assert refusal(claim, relay, 3) == (404, None)
+    assert RelayOperation.objects.count() == 2
     with acting_as(writer):
         assert refused("DELETE FROM confidential_relayoperation") == "42501"
         assert refused("UPDATE confidential_relayoperation SET base_epoch=base_epoch") == "42501"
@@ -508,15 +740,16 @@ def test_records_are_immutable_and_scoped_and_erased_with_the_organisation(relay
         with pytest.raises(IntegrityError), transaction.atomic(), connection.cursor() as cursor:
             cursor.execute(sql)
     row = RelayOperation.objects.get(kind="claim")
-    # A claim outcome must name the KeyPackage that device claimed in that room at that epoch.
-    with pytest.raises(IntegrityError), transaction.atomic(), connection.cursor() as cursor:
-        cursor.execute(
-            """INSERT INTO confidential_relayoperation (id,created_at,updated_at,organisation_id,
-               room_id,device_id,operation_id,kind,base_epoch,outcome,refusal_kind,result_epoch,
-               commit_sha256,key_package_id,target_device_id) VALUES (gen_random_uuid(),now(),
-               now(),%s,%s,%s,gen_random_uuid(),'claim',0,'accepted','',0,'',%s,%s)""",
-            [row.organisation_id, row.room_id, relay[5][2], row.key_package_id, relay[5][2]],
-        )
+    # A record is a refusal: a 4xx status and the request's digest, nothing else.
+    for status, digest in ((200, "0" * 64), (404, "not-a-digest")):
+        with pytest.raises(IntegrityError), transaction.atomic(), connection.cursor() as cursor:
+            cursor.execute(
+                """INSERT INTO confidential_relayoperation (id,created_at,updated_at,
+                   organisation_id,room_id,device_id,operation_id,kind,base_epoch,refusal_status,
+                   refusal_kind,request_sha256) VALUES (gen_random_uuid(),now(),now(),%s,%s,%s,
+                   gen_random_uuid(),'claim',0,%s,'',%s)""",
+                [row.organisation_id, row.room_id, row.device_id, status, digest],
+            )
     request = begin_erasure(
         organisation_id=relay[0].id,
         instruction_ref="DEL-616",
@@ -524,51 +757,49 @@ def test_records_are_immutable_and_scoped_and_erased_with_the_organisation(relay
         purge_not_before=database_now(),
         actor_identity_id=operator().id,
     )
-    assert request.inventory["e2ee"]["relay_operations"] == 3
+    assert request.inventory["e2ee"]["relay_operations"] == 2
     counts = purge_core(request.id)
-    assert counts["relay_operations"] == 3
+    assert counts["relay_operations"] == 2
     assert not RelayOperation.objects.exists()
     assert services.count_residual_e2ee_for_organisation(organisation_id=relay[0].id) == 0
 
 
-# Retention and person erasure.
-
-
-def test_outcomes_two_epochs_behind_the_room_are_pruned_and_answers_stay_sound(relay):
+def test_refusals_stay_while_their_request_could_succeed_and_are_bounded(relay):
     publish(relay, 2)
-    claim_key, commit_key, refused_key, next_key = (str(uuid4()) for _ in range(4))
-    claim(relay, 2, key=claim_key)
-    body = {
-        "epoch": 0,
-        "deviceIds": [str(relay[5][0]), str(relay[5][2])],
-        "ciphertext": b64(os.urandom(32)),
-        "welcome": b64(os.urandom(32)),
-    }
-    first = call(relay, "commit_epoch", 0, body, commit_key)
-    assert refusal(commit, relay, [0], epoch=0, key=refused_key, welcome=False)[0] == 409
-    assert RelayOperation.objects.count() == 3
-    commit(relay, [0, 2], epoch=1, key=next_key, welcome=False)
-    # The room is at epoch 2: what was decided at epoch 0 is gone, epoch 1 is kept.
-    assert set(RelayOperation.objects.values_list("operation_id", flat=True)) == {
-        UUID(refused_key),
-        UUID(next_key),
-    }
-    # The pruned accepted commit is not called superseded while its envelope is unrecorded,
-    # and published again it is recognised by its signed envelope.
-    assert outcome(relay, commit_key, 0)["outcome"] == "unknown"
-    again = call(relay, "commit_epoch", 0, body, commit_key)
-    assert again["commitSequence"] == first["commitSequence"] and again["epoch"] == 1
-    assert outcome(relay, commit_key, 0)["outcome"] == "accepted"
-    # Anything else for epoch 0 is superseded, and the refusal at epoch 1 is still Core's answer.
-    assert outcome(relay, claim_key, 0)["reason"] == "superseded"
-    assert outcome(relay, refused_key, 1)["reason"] == "refused"
-    # Rows are deleted only two epochs behind their room, whoever asks.
-    kept = RelayOperation.objects.get(operation_id=next_key)
+    # Refusals at the room's epoch and at a later one.
+    now, later = str(uuid4()), str(uuid4())
+    assert refusal(commit, relay, [0, 2], key=now)[0] == 409
+    assert refusal(commit, relay, [0], epoch=2, key=later, welcome=False)[0] == 409
+    claim(relay, 2)
+    commit(relay, [0, 2])
+    # The room is at 1: the epoch-0 refusal is gone, the epoch-2 one is kept, and the database
+    # refuses to drop a refusal whose request could still succeed, whoever asks.
+    assert set(RelayOperation.objects.values_list("operation_id", flat=True)) == {UUID(later)}
+    kept = RelayOperation.objects.get(operation_id=later)
     with pytest.raises(IntegrityError), transaction.atomic(), connection.cursor() as cursor:
         cursor.execute("DELETE FROM confidential_relayoperation WHERE id=%s", [kept.id])
+    # A device refused again and again at one epoch keeps at most the bound in records; its
+    # requests past the bound are still refused, and read unknown until the room moves on.
+    for _ in range(services.MAX_RELAY_REFUSALS + 5):
+        assert refusal(commit, relay, [3], epoch=1, welcome=False)[0] == 422
+    stored = RelayOperation.objects.filter(device_id=relay[5][0], room_id=relay[6]).count()
+    assert stored == services.MAX_RELAY_REFUSALS
+    past, past_key = commit_request(relay, [3], epoch=1, welcome=False), str(uuid4())
+    assert refusal(send, relay, "commit-epoch", 0, past, past_key)[0] == 422
+    assert not RelayOperation.objects.filter(operation_id=past_key).exists()
+    assert read(relay, past_key, "commit-epoch", past)["outcome"] == "unknown"
+    # Re-answering one claim under fresh keys stores nothing at all.
+    publish(relay, 3)
+    once = claim_request(relay, 3, epoch=1)
+    for _ in range(5):
+        send(relay, "claim-key-package", 0, once, str(uuid4()))
+    assert RelayOperation.objects.filter(kind="claim").count() == 0
+    # Other devices are not held back by one device's bound.
+    assert refusal(commit, relay, [3], index=2, epoch=1, welcome=False)[0] == 422
+    assert RelayOperation.objects.filter(device_id=relay[5][2]).count() == 1
 
 
-def test_person_erasure_deletes_their_outcomes_and_a_late_copy_is_refused(relay):
+def test_person_erasure_deletes_their_refusals_and_a_late_copy_is_refused(relay):
     from dataclasses import replace
 
     from test_account_erasure import admit as admit_account
@@ -576,25 +807,21 @@ def test_person_erasure_deletes_their_outcomes_and_a_late_copy_is_refused(relay)
     from apps.orgs.account_erasure_services import purge_account_core
 
     publish(relay, 2)
-    claim_key = str(uuid4())
-    claim(relay, 2, key=claim_key)
+    claim(relay, 2)
     commit(relay, [0, 2])
-    # Member 2 rekeys the room under a recorded key.
-    late_key = str(uuid4())
-    late_body = {
-        "epoch": 1,
-        "deviceIds": [str(relay[5][0]), str(relay[5][2])],
-        "ciphertext": b64(os.urandom(32)),
-    }
-    call(relay, "commit_epoch", 2, late_body, late_key)
-    # The claim at epoch 0 was pruned when the room reached epoch 2.
+    # Member 2's commit is refused and recorded; member 0's claim naming member 2's device
+    # stores no reference to that device at all.
+    late, late_key = commit_request(relay, [0, 2, 3], index=2, epoch=1, welcome=False), str(uuid4())
+    assert refusal(send, relay, "commit-epoch", 2, late, late_key)[0] == 403
+    publish(relay, 3)
+    claim(relay, 3, epoch=1)
     assert list(RelayOperation.objects.values_list("operation_id", flat=True)) == [UUID(late_key)]
     request = admit_account(
         relay[:4],
         verified=replace(relay[3][2], auth_time=int(database_now().timestamp())),
     )
     assert request.inventory["e2ee"]["relay_operations"] == 1
-    # The person's residual count names the outcome while it exists, so erasure proves it gone.
+    # The person's residual count names the record while it exists, so erasure proves it gone.
     person = relay[2][2].user_id
     others = DeviceVerificationBundle.objects.filter(device__membership__user_id=person).count()
     others += KeyBackupArchive.objects.filter(membership__user_id=person).count()
@@ -602,12 +829,12 @@ def test_person_erasure_deletes_their_outcomes_and_a_late_copy_is_refused(relay)
     counts = purge_account_core(request.id)
     assert counts["counts"]["relay_operations"] == 1
     assert not RelayOperation.objects.exists()
-    assert services.count_residual_e2ee_for_user(user_id=relay[2][2].user_id) == 0
-    # A late copy of the erased person's commit is refused before anything is recorded.
+    assert services.count_residual_e2ee_for_user(user_id=person) == 0
+    # A late copy of the erased person's request is refused before anything is recorded.
     with pytest.raises(services.RefusalError):
-        call(relay, "commit_epoch", 2, late_body, late_key)
+        send(relay, "commit-epoch", 2, late, late_key)
     assert not RelayOperation.objects.exists()
-    # The database refuses a new outcome naming the erased person's device, whoever writes it.
+    # The database refuses a new record naming the erased person's device, whoever writes it.
     room = Room.objects.get(pk=relay[6])
     with pytest.raises(IntegrityError), transaction.atomic():
         RelayOperation.objects.create(
@@ -617,8 +844,8 @@ def test_person_erasure_deletes_their_outcomes_and_a_late_copy_is_refused(relay)
             operation_id=uuid4(),
             kind="commit",
             base_epoch=room.epoch,
-            outcome="refused",
             refusal_status=403,
+            request_sha256="0" * 64,
         )
 
 
@@ -651,13 +878,8 @@ def test_upgrade_over_populated_rooms_and_downgrade_refused_with_outcomes(relay)
     try:
         publish(relay, 2)
         claim(relay, 2)
-        body = {
-            "epoch": 0,
-            "deviceIds": [str(relay[5][0]), str(relay[5][2])],
-            "ciphertext": b64(os.urandom(32)),
-            "welcome": b64(os.urandom(32)),
-        }
-        legacy = call(relay, "commit_epoch", 0, body)
+        request = commit_request(relay, [0, 2])
+        legacy = send(relay, "commit-epoch", 0, request)
         envelopes = Envelope.objects.count()
         MigrationExecutor(connection).migrate([PRIOR])
         assert bodies() == PREDECESSORS
@@ -667,16 +889,18 @@ def test_upgrade_over_populated_rooms_and_downgrade_refused_with_outcomes(relay)
         MigrationExecutor(connection).migrate([RECORDED])
         assert all(bodies()[name] != digest for name, digest in PREDECESSORS.items())
         # The populated rooms, envelopes and claimed packages are untouched, and the commit
-        # accepted before the upgrade is recognised, never called superseded.
+        # accepted before the upgrade reads accepted by its bytes, never superseded.
         assert Envelope.objects.count() == envelopes
         assert Room.objects.get(pk=relay[6]).epoch == 1
         assert KeyPackage.objects.filter(claimed_at__isnull=False).count() == 1
         key = str(uuid4())
-        assert outcome(relay, key, 0)["outcome"] == "unknown"
+        assert read(relay, key, "commit-epoch", request)["outcome"] == "accepted"
         assert (
-            call(relay, "commit_epoch", 0, body, key)["commitSequence"] == legacy["commitSequence"]
+            send(relay, "commit-epoch", 0, request, key)["commitSequence"]
+            == (legacy["commitSequence"])
         )
-        # A recorded outcome is never dropped by a rollback.
+        # A recorded refusal is never dropped by a rollback.
+        assert refusal(commit, relay, [3], epoch=1, welcome=False)[0] == 422
         with pytest.raises(Exception, match="relay operation rollback refuses retained outcomes"):
             MigrationExecutor(connection).migrate([PRIOR])
         assert RECORDED in MigrationExecutor(connection).loader.applied_migrations

@@ -1271,7 +1271,8 @@ N4_OLD_CONTRACT = "c9f1be2f8d1cbd6ab5404724f330cb2439e2ca52250b5e73c95bb2e29e430
 # Rebound at 0.47.0: Confidential stream conventions; assurance clauses remain checked.
 # Rebound at 0.56.0: Sovereign smart calendar and public booking conventions; assurance clauses remain checked.
 # Rebound at 0.58.0: Ephemeral AI translation and live call caption conventions; assurance clauses remain checked.
-N4_OLD_CONVENTIONS = "a5928fffce74358fdb215edcf40e6c598102d9b0186e607c39dfc0a2c5fd1415"
+# Rebound at 0.73.0: the problem registry gains package-unavailable (410); assurance clauses remain checked.
+N4_OLD_CONVENTIONS = "ebd4b858d00416f881c764f53250f30baf1ff3f4508a6edbe809eebfa5a41316"
 # Rebound: FIRST_OWNER_BOOTSTRAP.md §8.2 check 4 and its decision paragraph name the recent
 # `auth_time` requirement and the Console's `max_age`; no N4 clause changed. Rebound again for
 # the 2 s future tolerance, the commit-time bound, `max_age=0` and "narrows"; no N4 clause changed.

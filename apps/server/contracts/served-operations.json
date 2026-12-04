@@ -903,7 +903,7 @@
     },
     {
       "operation_id": "readConfidentialOperation",
-      "method": "GET",
+      "method": "POST",
       "path": "/organisations/{organisation_id}/confidential/rooms/{room_id}/operations/{operation_id}"
     },
     {

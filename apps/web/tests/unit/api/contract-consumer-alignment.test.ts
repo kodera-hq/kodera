@@ -27,11 +27,11 @@ const contactType = 'https://kodera.io/problems/owner-claim-contact-unverified'
 const serviceType = 'https://kodera.io/problems/service-unavailable'
 const expectedLock = {
   repository: 'kodera-hq/kodera',
-  ref: 'blob:c7a52df6245d3544123e7f4443d244c8106c428e',
-  blob: 'c7a52df6245d3544123e7f4443d244c8106c428e',
+  ref: 'blob:b5b46faa6c8af59c3b8e1bb69b9cd15ebc35d77f',
+  blob: 'b5b46faa6c8af59c3b8e1bb69b9cd15ebc35d77f',
   path: 'packages/api-contract/core-api.openapi.yaml',
   version: '0.73.0',
-  sha256: 'f52130577e139b45531e1d329e69525747d9d96a9870b74d2625016e5f5462f3',
+  sha256: 'c4963b0185cb62d3ccd876946bd76987c0085542bbdb7d0bb2a40baa4e50a8c7',
 }
 const blobOidPattern = /^[0-9a-f]{40}(?![\s\S])/
 const maxPinnedBlobBytes = 4 * 1024 * 1024
@@ -346,17 +346,17 @@ describe('the immutable contract consumer', () => {
     expect(ops).toHaveLength(288)
     expect(new Set(ops.map((op) => op.operationId)).size).toBe(288)
     expect(ops.filter((op) => op.isList)).toHaveLength(35)
-    expect(Object.keys(spec.components.schemas)).toHaveLength(452)
-    expect(problems(spec)).toHaveLength(44)
-    expect(PROBLEM_TYPES).toHaveLength(44)
+    expect(Object.keys(spec.components.schemas)).toHaveLength(453)
+    expect(problems(spec)).toHaveLength(45)
+    expect(PROBLEM_TYPES).toHaveLength(45)
     const hashes = {
       'src/mocks/generated/problems.ts':
         '82377473578e293b1f7fcea3a987e250f4f58ef0a0e9d89bb959052a6266cc88',
       'src/mocks/generated/examples.ts':
-        '7baeb423443d006b2cd0abe4df32deda3c2329639dffef6310ebe954e2d2d218',
+        '767197824aaf2dbaa0d686c3e1578798cca0db6d479698d6a4bf973cc2a16cde',
       'src/mocks/generated/handlers.ts':
-        'ce1b575df0cad0222117a735fac41d1ffa86ad55392812371bf3be8cbefc6469',
-      'src/api/schema.d.ts': '7b9e688593fd0b52fd0bf774419647b62ce0f697f05323306ae2b7ffd5116bc2',
+        '15023ae78329d08cd21ce000bb0b44d753709a03c341c0c09f547a57d9e448d4',
+      'src/api/schema.d.ts': '8a140771b9249ec58c220d91a27dce41535227d9d4a116fd3ea5b7bea46ef28d',
     }
     for (const [path, expected] of Object.entries(hashes)) {
       expect(sha(readFileSync(join(root, path)))).toBe(expected)

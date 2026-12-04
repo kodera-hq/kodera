@@ -103,7 +103,7 @@ def envelopes(request: HttpRequest, organisation_id: UUID, room_id: UUID) -> Htt
     )
 
 
-@declares(Operation("GET", "readConfidentialOperation", "confidential_room:read"))
+@declares(Operation("POST", "readConfidentialOperation", "confidential_room:read"))
 def operations(
     request: HttpRequest, organisation_id: UUID, room_id: UUID, operation_id: UUID
 ) -> HttpResponse:
