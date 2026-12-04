@@ -71,7 +71,7 @@ function verifyInboundCollabFrame(frame: Uint8Array, outerKind: number): boolean
   }
   return false
 }
-export function createCollabCryptoSession(context: CollabCryptoContext, secret: Uint8Array) {
+function createCollabEpochSession(context: CollabCryptoContext, secret: Uint8Array) {
   const scope = collabContext(context)
   const cryptor = new WorkerFrameCryptor(
     'KDE1',
@@ -120,6 +120,94 @@ export function createCollabCryptoSession(context: CollabCryptoContext, secret: 
     },
   })
 }
+export const COLLAB_EPOCH_GRACE_MS = 2000
+/** Current epoch sends, plus at most one bounded receive-only historical slot. */
+export function createCollabCryptoSession(
+  context: CollabCryptoContext,
+  secret: Uint8Array,
+  now: () => number = () => performance.now()
+) {
+  const scope = collabContext(context)
+  let current = createCollabEpochSession(scope, secret)
+  let previous: { session: typeof current; expires: number } | undefined
+  let timer: ReturnType<typeof setTimeout> | undefined
+  let closed = false
+  const purge = () => {
+    clearTimeout(timer)
+    timer = undefined
+    previous?.session.close()
+    previous = undefined
+  }
+  const close = () => {
+    closed = true
+    current.close()
+    purge()
+  }
+  return Object.freeze({
+    get epoch() {
+      return current.epoch
+    },
+    senderClientId: scope.senderClientId,
+    scopeKey: scope.scopeKey,
+    documentId: scope.documentId,
+    isActive: () => !closed && current.isActive(),
+    close,
+    seal: (frame: Uint8Array, options?: CollabSealOptions) => {
+      need(!closed)
+      const active = current
+      return active.seal(frame, options).then((result) => {
+        if (closed || current !== active) {
+          result.fill(0)
+          need(false)
+        }
+        return result
+      })
+    },
+    open: async (frame: Uint8Array) => {
+      const copy = ownedBytes(frame, 35, 1024 * 1024 + 2048)
+      let result: Uint8Array<ArrayBuffer> | undefined
+      try {
+        need(!closed)
+        if (previous && now() >= previous.expires) purge()
+        // Metadata only selects a bounded slot. That slot authenticates the full envelope.
+        const size = new DataView(copy.buffer).getUint16(4)
+        need(size > 0 && size <= 1024 && copy.length >= 6 + size + 29)
+        const meta = fields(
+          JSON.parse(
+            new TextDecoder('utf-8', { fatal: true }).decode(copy.subarray(6, 6 + size))
+          ) as unknown,
+          ['epoch', 'sender', 'sequence', 'kind', 'ratchet']
+        )
+        integer(meta.epoch)
+        const slot = meta.epoch === current.epoch ? current : previous?.session
+        need(slot && slot.epoch === meta.epoch)
+        result = await slot.open(copy)
+        if (previous && now() >= previous.expires) purge()
+        need(!closed && slot.isActive() && (slot === current || slot === previous?.session))
+        const output = result
+        result = undefined
+        return output
+      } finally {
+        copy.fill(0)
+        result?.fill(0)
+      }
+    },
+    rotateEpochKey: (epoch: number, nextSecret: Uint8Array, memberRemoved: boolean) => {
+      integer(epoch)
+      need(!closed && epoch > current.epoch && typeof memberRemoved === 'boolean')
+      const next = createCollabEpochSession({ ...scope, epoch }, nextSecret)
+      purge()
+      const old = current
+      current = next
+      if (memberRemoved) old.close()
+      else {
+        previous = { session: old, expires: now() + COLLAB_EPOCH_GRACE_MS }
+        timer = setTimeout(purge, COLLAB_EPOCH_GRACE_MS)
+        if (typeof timer === 'object' && 'unref' in timer) timer.unref()
+      }
+    },
+  })
+}
 export function provisionCollabEpochKey(
   port: MessagePort,
   context: CollabCryptoContext,
@@ -127,7 +215,11 @@ export function provisionCollabEpochKey(
 ): void {
   const scope = collabContext(context),
     copy = ownedBytes(secret, 32, 32)
-  port.postMessage({ kind: 'epoch-key', context: scope, secret: copy }, [copy.buffer])
+  try {
+    port.postMessage({ kind: 'epoch-key', context: scope, secret: copy }, [copy.buffer])
+  } finally {
+    if (copy.byteLength) copy.fill(0)
+  }
 }
 export function hostCollabCryptoSession(
   control: MessagePort,
@@ -142,6 +234,11 @@ export function hostCollabCryptoSession(
     if (closed) return
     closed = true
     session?.close()
+    try {
+      epochPort.postMessage({ kind: 'closed' })
+    } catch {
+      /* Already retired. */
+    }
     control.close()
     epochPort.close()
   }
@@ -152,17 +249,36 @@ export function hostCollabCryptoSession(
   epochPort.onmessage = (event: MessageEvent<unknown>) => {
     let secret: Uint8Array<ArrayBuffer> | undefined
     try {
-      need(!closed && !session)
-      const value = fields(event.data, ['kind', 'context', 'secret'])
+      need(!closed)
+      const raw = event.data as { kind?: unknown }
+      const rotating = raw?.kind === 'rotate-epoch-key'
+      const value = fields(
+        event.data,
+        rotating ? ['kind', 'context', 'secret', 'memberRemoved'] : ['kind', 'context', 'secret']
+      )
       secret = ownedBytes(value.secret, 32, 32)
       ;(value.secret as Uint8Array).fill(0)
-      need(
-        value.kind === 'epoch-key' &&
-          JSON.stringify(collabContext(value.context)) === JSON.stringify(scope)
-      )
-      session = createCollabCryptoSession(scope, secret)
-      control.postMessage({ kind: 'ready' })
-      epochPort.close()
+      const nextScope = collabContext(value.context)
+      if (rotating) {
+        need(
+          session &&
+            nextScope.scopeKey === scope.scopeKey &&
+            nextScope.documentId === scope.documentId &&
+            nextScope.senderClientId === scope.senderClientId &&
+            typeof value.memberRemoved === 'boolean'
+        )
+        session.rotateEpochKey(nextScope.epoch, secret, value.memberRemoved)
+        control.postMessage({ kind: 'epoch-rotated', epoch: nextScope.epoch })
+      } else {
+        need(
+          !session &&
+            value.kind === 'epoch-key' &&
+            JSON.stringify(nextScope) === JSON.stringify(scope)
+        )
+        session = createCollabCryptoSession(scope, secret)
+        control.postMessage({ kind: 'ready' })
+      }
+      epochPort.postMessage({ kind: 'epoch-installed', epoch: nextScope.epoch })
     } catch {
       refuse()
     } finally {

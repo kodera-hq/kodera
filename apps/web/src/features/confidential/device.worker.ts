@@ -1,6 +1,8 @@
 // Fixed dedicated-worker composition. Never import this entry from application code.
 import initializeNative, { BrowserMlsHttpDevice } from './native/kodera_rs.js'
 import nativeWasmUrl from './native/kodera_rs_bg.wasm?url'
+import type { BrowserConfidentialRoom } from './native/kodera_rs.js'
+import { createRoomEpochHandoff } from './collab-crypto-handoff.worker'
 import {
   ConfidentialStateError,
   initializeConfidentialState,
@@ -147,6 +149,21 @@ const attempts = new WeakMap<object, Attempt>(),
 const temporaries = new Set<Uint8Array<ArrayBuffer>>()
 let startupTimer: ReturnType<typeof setTimeout> | undefined
 
+// Additive room-host seam: only worker-local native actors may provision these ports.
+// A future room host must close on roster revocation and publish after each accepted commit.
+const roomHandoffs = new Set<ReturnType<typeof createRoomEpochHandoff>>()
+export function provisionRoomEpochHandoff(room: BrowserConfidentialRoom, roomId: string) {
+  need(alive)
+  const handoff = createRoomEpochHandoff(room, roomId)
+  roomHandoffs.add(handoff)
+  return Object.freeze({
+    ...handoff,
+    close() {
+      handoff.close()
+      roomHandoffs.delete(handoff)
+    },
+  })
+}
 function fail(code: DeviceWorkerCode): never {
   throw new Refusal(code)
 }
@@ -214,6 +231,8 @@ function shutdown(code: DeviceWorkerCode = 'closed', publish = true): void {
   }
   if (current) retire(current)
   alive = false
+  for (const handoff of roomHandoffs) handoff.close()
+  roomHandoffs.clear()
   if (startupTimer !== undefined) clearTimeout(startupTimer)
   try {
     actor?.close()

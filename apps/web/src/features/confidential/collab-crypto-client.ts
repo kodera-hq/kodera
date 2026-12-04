@@ -81,7 +81,8 @@ function portClient(
   context = captureContext(context)
   let active = true,
     ready = false,
-    nextId = 0
+    nextId = 0,
+    currentEpoch = context.epoch
   let resolveReady!: () => void, rejectReady!: (error: Error) => void
   const started = new Promise<void>((resolve, reject) => {
     resolveReady = resolve
@@ -114,12 +115,19 @@ function portClient(
   const startupTimer = setTimeout(close, 10000)
   port.onmessage = (event: MessageEvent<unknown>) => {
     if (!active) return
-    const reply = event.data as { kind?: unknown; id?: unknown; frame?: unknown }
+    const reply = event.data as { kind?: unknown; id?: unknown; frame?: unknown; epoch?: unknown }
     if (reply?.kind === 'ready' && !ready) {
       ready = true
       clearTimeout(startupTimer)
       resolveReady()
       return
+    }
+    if (reply?.kind === 'epoch-rotated' && ready && typeof reply.epoch === 'number') {
+      const epoch = reply.epoch
+      if (Number.isSafeInteger(epoch) && epoch > currentEpoch && epoch <= 0xffffffff) {
+        currentEpoch = epoch
+        return
+      }
     }
     if (
       reply?.kind !== 'result' ||
@@ -174,7 +182,9 @@ function portClient(
     return operation
   }
   const client: ConfidentialCollabCipher = Object.freeze({
-    epoch: context.epoch,
+    get epoch() {
+      return currentEpoch
+    },
     senderClientId: context.senderClientId,
     scopeKey: context.scopeKey,
     documentId: context.documentId,

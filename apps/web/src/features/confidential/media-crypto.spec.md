@@ -12,6 +12,7 @@ The capability refuses creation when neither script transforms nor bidirectional
 are available.
 
 Two versioned wire profiles are supported inside the worker:
+
 - `ksm1` (default legacy envelope): full-payload AES-256-GCM encryption with the `KSM1` metadata header.
 - `sframe-v1` (RFC 9605-aligned media framing): two-stage `HKDF-SHA-256` (`kodera-sframe-media-v1`)
   binding `room_id`, `epoch` (`u64` BE), `sender_device_id`, `track_kind`, and `ratchet_step` (`u16` BE);
@@ -45,3 +46,11 @@ refusal, live `rotateEpochKey` 2-second grace window and immediate `memberRemove
 ratchet isolation, wrong-room/participant/track refusal, tag tampering, replay races, mutation/retirement,
 unsafe buffers, direct key ports, TransformStream processing, downgrade/key-injection refusal, transform
 feature detection and document-context import refusal.
+
+## Native room provisioning
+
+The worker-only [room handoff contract](collab-crypto-handoff.spec.md) provisions
+`kodera-livekit-media-v1` native exports and pins `sframe-v1` on its dedicated port. Installation
+ACKs carry only the epoch. Producer revocation closes transforms and purges keys; consumer
+retirement revokes the room's other handoffs. Grace expiry is rechecked after decrypt completion.
+The device-worker hook is additive; production room lifecycle orchestration remains deferred.

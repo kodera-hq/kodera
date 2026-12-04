@@ -35,3 +35,8 @@ An explicitly provisioned worker epoch port is a prerequisite, not server discov
 human identity. The existing server collaboration protocol does not discover this capability or
 provide an encrypted-document relay contract. This slice does not enable confidential Pages by
 default, advertise human cross-signing or assert browser/server interoperability qualification.
+
+The worker-only [room epoch handoff](../confidential/collab-crypto-handoff.spec.md) now supports
+native KDE1 exports and bounded rollover. The cipher's public epoch follows installation; this
+session's grant/policy remains fixed. A controller must replace it with a matching relay grant
+and policy after rotation. Epoch mismatch continues to quarantine the existing session.

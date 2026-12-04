@@ -7,6 +7,10 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { clearLocalSessionStorage } from '../../auth/localSession'
 import { createTestVaultIndexedDb } from '../espace/matrix/testVaultIdb'
 import { openBackup, sealBackup } from './key-backup.worker'
+import { createRoomEpochHandoff } from './collab-crypto-handoff.worker'
+import { createCollabCryptoSessionPort } from './collab-crypto.worker'
+import { createConfidentialCollabCipherFromPort } from './collab-crypto-client'
+import { createMediaCryptoSessionPort, createSFrameMediaSession } from './media-crypto.worker'
 import {
   initializeConfidentialState,
   type ConfidentialScope,
@@ -958,8 +962,73 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
 
     // 3. Domain-separated exporter secrets agree across all 3 peers.
     const mediaEpoch1 = aliceRecovered.exportSecret('kodera-livekit-media-v1')
+    const collabEpoch1 = aliceRecovered.exportSecret('kodera-docs-collab-v1')
+    expect(collabEpoch1).not.toEqual(mediaEpoch1)
+    collabEpoch1.fill(0)
     expect(toHex(bobRoom.exportSecret('kodera-livekit-media-v1'))).toBe(toHex(mediaEpoch1))
     expect(toHex(carolRoom.exportSecret('kodera-livekit-media-v1'))).toBe(toHex(mediaEpoch1))
+
+    // Worker-only handoff proof uses actual native exports, not a supplied key DTO.
+    const handoffAlice = createRoomEpochHandoff(aliceRecovered, ROOM_ID)
+    const handoffBob = createRoomEpochHandoff(bobRoom, ROOM_ID)
+    const collabScope = { scopeKey: ORG_ID, documentId: CHANNEL_ID, epoch: 1, senderClientId: 11 }
+    const bobScope = { ...collabScope, senderClientId: 22 }
+    const aliceCipher = createConfidentialCollabCipherFromPort(
+      collabScope,
+      createCollabCryptoSessionPort(collabScope, handoffAlice.attachCollab(collabScope))
+    )
+    const bobCipher = createConfidentialCollabCipherFromPort(
+      bobScope,
+      createCollabCryptoSessionPort(bobScope, handoffBob.attachCollab(bobScope))
+    )
+    const mediaScope = { roomId: ROOM_ID, epoch: 1, participantIdentity: alice.deviceId }
+    const mediaHost = createMediaCryptoSessionPort(mediaScope, handoffAlice.attachMedia(mediaScope))
+    try {
+      await Promise.all([handoffAlice.ready(), handoffBob.ready()])
+      const yjs = new Uint8Array([0, 2, 1, 2, 3])
+      expect(await bobCipher.open(await aliceCipher.seal(yjs))).toEqual(yjs)
+      const frames: Uint8Array[] = []
+      mediaHost.host.sdkMessage({ kind: 'enable', data: { enabled: true, local: true } })
+      mediaHost.host.sdkMessage({
+        kind: 'encode',
+        data: {
+          participantIdentity: alice.deviceId,
+          trackId: 'native-audio',
+          readableStream: new ReadableStream({
+            start(controller) {
+              controller.enqueue({ data: yjs.buffer })
+              controller.close()
+            },
+          }),
+          writableStream: new WritableStream<{ data: ArrayBuffer }>({
+            write(frame) {
+              frames.push(new Uint8Array(frame.data))
+            },
+          }),
+        },
+      })
+      await vi.waitFor(() => expect(frames).toHaveLength(1))
+      const exported = bobRoom.exportSecret('kodera-livekit-media-v1')
+      const remote = createSFrameMediaSession(
+        { ...mediaScope, participantIdentity: bob.deviceId },
+        exported
+      )
+      exported.fill(0)
+      try {
+        expect(await remote.open(frames[0]!, 'audio', alice.deviceId)).toEqual(
+          new Uint8Array([0, 2, 1, 2, 3])
+        )
+      } finally {
+        remote.close()
+      }
+    } finally {
+      handoffAlice.close()
+      handoffBob.close()
+      aliceCipher.close()
+      bobCipher.close()
+      mediaHost.host.close()
+      mediaHost.control.close()
+    }
 
     // 4. Payload-kind isolation & DoS resistance:
     // Passing a Megolm key frame into `openMessage` MUST refuse `InvalidInput` without

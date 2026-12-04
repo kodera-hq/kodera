@@ -189,11 +189,11 @@ export async function deriveSFrameEpochRootKey(
   roomId: string,
   epoch: number
 ): Promise<Uint8Array<ArrayBuffer>> {
-  const secretCopy = ownedBytes(mlsEpochSecret, 32, 32)
   text(roomId)
   need(Number.isSafeInteger(epoch) && epoch >= 0 && BigInt(epoch) <= MAX_SFRAME_EPOCH)
-  validateNonZeroSecret(secretCopy)
+  const secretCopy = ownedBytes(mlsEpochSecret, 32, 32)
   try {
+    validateNonZeroSecret(secretCopy)
     const roomBytes = utf8Encoder.encode(roomId)
     const info = concatBytes([
       utf8Encoder.encode(`${SFRAME_MEDIA_DOMAIN}\0epoch-root\0`),
@@ -237,17 +237,18 @@ export async function deriveSFrameSenderKeyMaterial(
   kind: ConfidentialTrackKind,
   ratchetStep: number
 ): Promise<{ cryptoKey: CryptoKey; baseSalt: Uint8Array<ArrayBuffer> }> {
-  const rootCopy = ownedBytes(epochRootKey, 32, 32)
   text(roomId)
   text(senderDeviceId)
   need(kind === 'audio' || kind === 'video')
   need(Number.isSafeInteger(epoch) && epoch >= 0 && BigInt(epoch) <= MAX_SFRAME_EPOCH)
   need(typeof senderGeneration === 'bigint' && senderGeneration > 0n && senderGeneration <= MAX_U64)
   need(Number.isInteger(ratchetStep) && ratchetStep >= 0 && ratchetStep <= 0xffff)
-  validateNonZeroSecret(rootCopy)
+  const rootCopy = ownedBytes(epochRootKey, 32, 32)
+  let baseSalt: Uint8Array<ArrayBuffer> | undefined
   let okm: Uint8Array<ArrayBuffer> | undefined
   let aeadKeyBytes: Uint8Array<ArrayBuffer> | undefined
   try {
+    validateNonZeroSecret(rootCopy)
     const roomBytes = utf8Encoder.encode(roomId)
     const senderBytes = utf8Encoder.encode(senderDeviceId)
     const info = concatBytes([
@@ -275,7 +276,7 @@ export async function deriveSFrameSenderKeyMaterial(
       )
     )
     aeadKeyBytes = okm.slice(0, 32)
-    const baseSalt = okm.slice(32, 44)
+    baseSalt = okm.slice(32, 44)
     const cryptoKey = await crypto.subtle.importKey(
       'raw',
       aeadKeyBytes,
@@ -283,8 +284,11 @@ export async function deriveSFrameSenderKeyMaterial(
       false,
       ['encrypt', 'decrypt']
     )
-    return { cryptoKey, baseSalt }
+    const output = { cryptoKey, baseSalt }
+    baseSalt = undefined
+    return output
   } finally {
+    baseSalt?.fill(0)
     rootCopy.fill(0)
     okm?.fill(0)
     aeadKeyBytes?.fill(0)
@@ -421,8 +425,6 @@ export function createSFrameMediaSession(
   options: SFrameSessionOptions = {}
 ): SFrameMediaSessionHandle {
   const scope = mediaContext(context)
-  const initialSecret = ownedBytes(secret, 32, 32)
-  validateNonZeroSecret(initialSecret)
   const defaultVideoPrefix = options.unencryptedPrefixLength ?? 0
   need(
     Number.isInteger(defaultVideoPrefix) &&
@@ -433,7 +435,9 @@ export function createSFrameMediaSession(
   need(
     typeof initialGeneration === 'bigint' && initialGeneration > 0n && initialGeneration <= MAX_U64
   )
-  const now = options.now ?? (() => Date.now())
+  const now = options.now ?? (() => performance.now())
+  const initialSecret = ownedBytes(secret, 32, 32)
+  validateNonZeroSecret(initialSecret)
 
   let active = true
   let sendEpoch = scope.epoch
@@ -483,7 +487,10 @@ export function createSFrameMediaSession(
   async function ensureInitialized(): Promise<void> {
     if (sendRootKey && currentReceive) return
     const root = await deriveSFrameEpochRootKey(sendEpochSecret, scope.roomId, sendEpoch)
-    need(active)
+    if (!active) {
+      root.fill(0)
+      need(false)
+    }
     sendRootKey = root
     currentReceive = {
       epoch: sendEpoch,
@@ -517,6 +524,17 @@ export function createSFrameMediaSession(
       kind,
       ratchetStep
     )
+    if (
+      !active ||
+      !(
+        slotRootKey === sendRootKey ||
+        slotRootKey === currentReceive?.rootKey ||
+        slotRootKey === graceReceive?.rootKey
+      )
+    ) {
+      derived.baseSalt.fill(0)
+      need(false)
+    }
     cache.set(cacheKey, derived)
     return derived
   }
@@ -703,6 +721,8 @@ export function createSFrameMediaSession(
             )
           )
           nonce.fill(0)
+          if (slot === graceReceive && slot.expiresAtMs !== null && now() >= slot.expiresAtMs)
+            clearGrace()
           need(active && (slot === currentReceive || slot === graceReceive))
           const postOwner = slot.generationOwners.get(senderGen)
           need(postOwner === undefined || postOwner === participantIdentity)
@@ -729,8 +749,6 @@ export function createSFrameMediaSession(
       rotationOptions: SFrameEpochRotationOptions = {}
     ): Promise<void> {
       integer(nextEpoch)
-      const secretCopy = ownedBytes(nextSecret, 32, 32)
-      validateNonZeroSecret(secretCopy)
       const memberRemoved = rotationOptions.memberRemoved === true
       const requestedGrace = rotationOptions.graceWindowMs ?? SFRAME_EPOCH_GRACE_MS
       need(
@@ -738,12 +756,17 @@ export function createSFrameMediaSession(
           requestedGrace >= 0 &&
           requestedGrace <= SFRAME_EPOCH_GRACE_MS
       )
+      const secretCopy = ownedBytes(nextSecret, 32, 32)
+      validateNonZeroSecret(secretCopy)
       return run(async () => {
         try {
           need(active && nextEpoch > sendEpoch)
           await ensureInitialized()
           const nextRoot = await deriveSFrameEpochRootKey(secretCopy, scope.roomId, nextEpoch)
-          need(active && nextEpoch > sendEpoch)
+          if (!active || nextEpoch <= sendEpoch) {
+            nextRoot.fill(0)
+            need(false)
+          }
           const nextGeneration = randomNonZeroU64()
 
           // Immediately retire prior send keys, refresh senderGeneration, and reset outgoing counters.
@@ -822,7 +845,10 @@ export function createSFrameMediaSession(
             )
           )
           const nextRoot = await deriveSFrameEpochRootKey(derivedSecret, scope.roomId, nextEpoch)
-          need(active && fromEpoch === sendEpoch)
+          if (!active || fromEpoch !== sendEpoch) {
+            nextRoot.fill(0)
+            need(false)
+          }
           sendEpochSecret.fill(0)
           sendEpochSecret = derivedSecret
           derivedSecret = undefined
@@ -927,7 +953,11 @@ export function provisionMediaEpochKey(
             ? { unencryptedPrefixLength: options.unencryptedPrefixLength }
             : {}),
         }
-  port.postMessage(message, [copy.buffer])
+  try {
+    port.postMessage(message, [copy.buffer])
+  } finally {
+    if (copy.byteLength) copy.fill(0)
+  }
 }
 
 export function rotateMediaEpochKey(
@@ -938,16 +968,20 @@ export function rotateMediaEpochKey(
 ): void {
   const scope = mediaContext(context),
     copy = ownedBytes(secret, 32, 32)
-  port.postMessage(
-    {
-      kind: 'rotate-epoch-key',
-      context: scope,
-      secret: copy,
-      memberRemoved: options?.memberRemoved === true,
-      ...(options?.graceWindowMs !== undefined ? { graceWindowMs: options.graceWindowMs } : {}),
-    },
-    [copy.buffer]
-  )
+  try {
+    port.postMessage(
+      {
+        kind: 'rotate-epoch-key',
+        context: scope,
+        secret: copy,
+        memberRemoved: options?.memberRemoved === true,
+        ...(options?.graceWindowMs !== undefined ? { graceWindowMs: options.graceWindowMs } : {}),
+      },
+      [copy.buffer]
+    )
+  } finally {
+    if (copy.byteLength) copy.fill(0)
+  }
 }
 
 interface EncodedFrame {
@@ -1003,6 +1037,11 @@ export function hostMediaCryptoSession(
     closed = true
     enabled = false
     session?.close()
+    try {
+      epochPort.postMessage({ kind: 'closed' })
+    } catch {
+      /* Already retired. */
+    }
     for (const pipeline of pipelines) {
       pipeline.admitted = false
       pipeline.revision++
@@ -1058,6 +1097,7 @@ export function hostMediaCryptoSession(
               })
             : createMediaCryptoSession(scope, secret)
         control.postMessage({ kind: 'ready' })
+        epochPort.postMessage({ kind: 'epoch-installed', epoch: scope.epoch })
         if (activeProtocol !== 'sframe-v1') epochPort.close()
         return
       }
@@ -1089,6 +1129,7 @@ export function hostMediaCryptoSession(
               copyForRotation.fill(0)
               if (!closed && sframeSession.isActive()) {
                 control.postMessage({ kind: 'epoch-rotated', epoch: nextScope.epoch })
+                epochPort.postMessage({ kind: 'epoch-installed', epoch: nextScope.epoch })
               }
             },
             () => {
