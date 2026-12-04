@@ -8,11 +8,12 @@ export const confidentialChannelCopy = {
       'This browser holds an encryption device for this workspace. Unlock it to read and send confidential messages.',
     noDevice:
       'This browser has no admitted encryption device. Set one up in Security settings, then return here.',
+    resolving: 'Looking for this channel’s encrypted room…',
     noRoom:
-      'This channel has no encrypted relay on this browser yet. An owner or admin creates it; members join with its room ID.',
+      'This device is not in an encrypted room for this channel. If the channel already has one, share this device ID with an owner or admin so they add it. Otherwise an owner or admin creates it.',
+    roomExists:
+      'This channel already has an encrypted room. Share this device ID with an owner or admin so they add it.',
     create: 'Create encrypted room',
-    joinLabel: 'Encrypted room ID',
-    join: 'Open room',
     roomId: 'Room ID',
     deviceId: 'This device',
     awaitingWelcome:
@@ -25,18 +26,23 @@ export const confidentialChannelCopy = {
     delivered: 'Delivered',
     failed: 'Not sent',
     undecryptable: 'This message cannot be decrypted on this device.',
-    download: (name: string) => `Download ${name}`,
+    attachmentUnavailable: (name: string) =>
+      `File “${name}” — encrypted files cannot be opened in the browser yet.`,
     composerLabel: (channel: string) => `Confidential message to #${channel}`,
-    attach: 'Attach files',
-    remove: (name: string) => `Remove ${name}`,
     send: 'Send encrypted',
-    tooLarge: 'A file is too large for a confidential message.',
     retry: 'Retry',
     addLabel: 'Device ID to add',
     add: 'Add device',
+    devices: 'Devices in this room',
     verify: 'Check verification',
+    codeHint:
+      'Compare each code with the device’s owner over a channel you trust (in person or on a call). Mark it only when every digit matches.',
+    codesMatch: 'Codes match',
+    trusted: 'Verified by you',
+    thisDevice: 'This device',
+    noCode: 'No valid cross-signing proof',
     unverifiedHint:
-      'Messages are end-to-end encrypted, but not every device in the room has a valid cross-signing proof. Compare security codes in Security settings.',
+      'Messages are end-to-end encrypted, but not every device in the room is verified by you. Compare security codes under “Devices in this room”.',
     rekey:
       'A removed device is still in the key epoch. Sending is paused until an owner rotates the room.',
     failures: {
@@ -50,7 +56,9 @@ export const confidentialChannelCopy = {
       unauthorised: 'This device is not allowed to perform that room change.',
       generic: 'The encrypted session refused the operation. Nothing was sent in plaintext.',
       'channel-mismatch':
-        'That encrypted room belongs to another channel. It was not opened here and nothing was sent.',
+        'Core named an encrypted room of another channel. It was not opened here and nothing was sent.',
+      'catch-up-required':
+        'The room changed members more than once while this device was away. It cannot safely catch up: ask an owner to rotate the room or add this device again.',
     },
   },
   fr: {
@@ -61,11 +69,12 @@ export const confidentialChannelCopy = {
       'Ce navigateur détient un appareil de chiffrement pour cet espace. Déverrouillez-le pour lire et envoyer des messages confidentiels.',
     noDevice:
       'Ce navigateur n’a pas d’appareil de chiffrement admis. Configurez-en un dans les paramètres de sécurité, puis revenez ici.',
+    resolving: 'Recherche du salon chiffré de ce canal…',
     noRoom:
-      'Ce salon n’a pas encore de relais chiffré dans ce navigateur. Un propriétaire ou un administrateur le crée ; les membres le rejoignent avec son identifiant.',
+      'Cet appareil ne fait partie d’aucun salon chiffré pour ce canal. Si le canal en a déjà un, partagez l’identifiant de cet appareil avec un propriétaire ou un administrateur pour qu’il l’ajoute. Sinon, un propriétaire ou un administrateur le crée.',
+    roomExists:
+      'Ce canal a déjà un salon chiffré. Partagez l’identifiant de cet appareil avec un propriétaire ou un administrateur pour qu’il l’ajoute.',
     create: 'Créer le salon chiffré',
-    joinLabel: 'Identifiant du salon chiffré',
-    join: 'Ouvrir le salon',
     roomId: 'Identifiant du salon',
     deviceId: 'Cet appareil',
     awaitingWelcome:
@@ -78,18 +87,23 @@ export const confidentialChannelCopy = {
     delivered: 'Distribué',
     failed: 'Non envoyé',
     undecryptable: 'Ce message ne peut pas être déchiffré sur cet appareil.',
-    download: (name: string) => `Télécharger ${name}`,
+    attachmentUnavailable: (name: string) =>
+      `Fichier « ${name} » — les fichiers chiffrés ne s’ouvrent pas encore dans le navigateur.`,
     composerLabel: (channel: string) => `Message confidentiel pour #${channel}`,
-    attach: 'Joindre des fichiers',
-    remove: (name: string) => `Retirer ${name}`,
     send: 'Envoyer chiffré',
-    tooLarge: 'Un fichier est trop volumineux pour un message confidentiel.',
     retry: 'Réessayer',
     addLabel: 'Identifiant de l’appareil à ajouter',
     add: 'Ajouter l’appareil',
+    devices: 'Appareils du salon',
     verify: 'Vérifier les appareils',
+    codeHint:
+      'Comparez chaque code avec le propriétaire de l’appareil par un moyen de confiance (en personne ou par appel). Validez seulement si tous les chiffres correspondent.',
+    codesMatch: 'Les codes correspondent',
+    trusted: 'Vérifié par vous',
+    thisDevice: 'Cet appareil',
+    noCode: 'Pas de preuve de signature croisée valide',
     unverifiedHint:
-      'Les messages sont chiffrés de bout en bout, mais tous les appareils du salon n’ont pas de preuve de signature croisée valide. Comparez les codes de sécurité dans les paramètres de sécurité.',
+      'Les messages sont chiffrés de bout en bout, mais vous n’avez pas vérifié tous les appareils du salon. Comparez les codes de sécurité dans « Appareils du salon ».',
     rekey:
       'Un appareil retiré figure encore dans l’époque de clés. L’envoi est suspendu jusqu’à la rotation du salon.',
     failures: {
@@ -104,7 +118,9 @@ export const confidentialChannelCopy = {
       unauthorised: 'Cet appareil n’est pas autorisé à effectuer ce changement.',
       generic: 'La session chiffrée a refusé l’opération. Rien n’a été envoyé en clair.',
       'channel-mismatch':
-        'Ce salon chiffré appartient à un autre salon. Il n’a pas été ouvert ici et rien n’a été envoyé.',
+        'Core a désigné le salon chiffré d’un autre canal. Il n’a pas été ouvert ici et rien n’a été envoyé.',
+      'catch-up-required':
+        'Les membres du salon ont changé plusieurs fois pendant l’absence de cet appareil. Il ne peut pas se remettre à jour sans risque : demandez à un propriétaire de faire tourner les clés du salon ou d’ajouter à nouveau cet appareil.',
     },
   },
 } as const

@@ -3,7 +3,10 @@
 // secret descriptors stay here; replies carry public envelopes, signed bodies and plaintext.
 import {
   ROOM_ATTACHMENTS_MAX,
+  ROOM_HISTORY_MAX_ITEMS,
+  parseRoomHistory,
   parseRoomMessage,
+  type RoomHistoryItem,
   type RoomAttachmentMeta,
   type RoomCode,
   type RoomEnvelope,
@@ -98,8 +101,11 @@ export interface RoomAttachmentContext {
   readonly attachmentId: string
 }
 export interface RoomEngineDeps {
-  /** `attachment-crypto.worker` primitives, injected by the dedicated worker (lint fence). */
-  readonly attachments: {
+  /**
+   * `attachment-crypto.worker` primitives, injected by the dedicated worker (lint fence).
+   * Absent: sealed attachments are disabled and `seal-attachment` / `open-attachment` refuse.
+   */
+  readonly attachments?: {
     readonly encrypt: (input: {
       readonly context: RoomAttachmentContext
       readonly plaintext: Uint8Array
@@ -157,6 +163,10 @@ const KRH1 = [75, 82, 72, 49]
 const MAX_RETAINED_ATTACHMENTS = 512
 const MAX_PENDING_ATTACHMENTS = 16
 const PAYLOAD_MAX_BYTES = 32_768
+const MAX_SENT_RECORDS = 16
+/** Durable history record: `KRY1 | iv(12) | AES-256-GCM(JSON items)`; at most 1 MiB. */
+const KRY1 = [75, 82, 89, 49]
+const HISTORY_MAX_BYTES = 1024 * 1024
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
 
@@ -188,6 +198,22 @@ function optional(value: unknown, key: string): unknown {
   if (value === null || typeof value !== 'object') return undefined
   const item = Object.getOwnPropertyDescriptor(value, key)
   return item && 'value' in item ? item.value : undefined
+}
+function base64(value: Uint8Array): string {
+  let binary = ''
+  for (const byte of value) binary += String.fromCharCode(byte)
+  return btoa(binary)
+}
+/** The local-state room scope holding a room's history: a UUID derived from the room UUID. */
+export async function historyScopeRoomId(roomId: string): Promise<string> {
+  id(roomId)
+  const hex = toHex(
+    new Uint8Array(
+      await crypto.subtle.digest('SHA-256', encoder.encode(`kodera-room-history-v1\0${roomId}`))
+    )
+  )
+  const variant = ((Number.parseInt(hex[16]!, 16) & 0x3) | 0x8).toString(16)
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`
 }
 function json(text: unknown, cap = 4096): Record<string, unknown> {
   need(typeof text === 'string' && text.length > 0 && text.length <= cap)
@@ -298,6 +324,8 @@ interface DeviceVault {
 }
 interface Entry {
   readonly handle: RoomHandle
+  /** Messages sealed by this device, by send ID, until the relay accepts them. */
+  readonly sent: Map<string, RoomMessage>
   /** Descriptors of attachments this device sealed or received, by attachment UUID. */
   readonly known: Map<string, string>
   /** Descriptors sealed for a message not yet sent. */
@@ -308,6 +336,7 @@ export class ConfidentialRoomEngine {
   readonly #deps: RoomEngineDeps
   readonly #publicKey: Uint8Array<ArrayBuffer>
   readonly #rooms = new Map<string, Entry>()
+  readonly #historyKeys = new Map<string, CryptoKey>()
   #closed = false
 
   constructor(deps: RoomEngineDeps) {
@@ -531,7 +560,7 @@ export class ConfidentialRoomEngine {
   }
   #install(roomId: string, handle: RoomHandle): Entry {
     this.#rooms.get(roomId)?.handle.close()
-    const entry: Entry = { handle, known: new Map(), pending: new Map() }
+    const entry: Entry = { handle, sent: new Map(), known: new Map(), pending: new Map() }
     this.#rooms.set(roomId, entry)
     return entry
   }
@@ -616,7 +645,27 @@ export class ConfidentialRoomEngine {
       case 'open-attachment':
         return this.#openAttachment(request.roomId, request.attachmentId, request.ciphertext)
       case 'identity':
-        return Object.freeze({ kind: 'identity', deviceId: this.#deps.scope.deviceId })
+        return Object.freeze({
+          kind: 'identity',
+          deviceId: this.#deps.scope.deviceId,
+          signingKey: base64(this.#publicKey),
+        })
+      case 'history':
+        this.#entry(request.roomId)
+        return Object.freeze({ kind: 'history', items: await this.#readHistory(request.roomId) })
+      case 'record-sent': {
+        const entry = this.#entry(request.roomId)
+        const message = entry.sent.get(request.sendId)
+        if (message === undefined) refuse('absent')
+        await this.#appendHistory(request.roomId, {
+          sequence: request.sequence,
+          senderDeviceId: this.#deps.scope.deviceId,
+          own: true,
+          message,
+        })
+        entry.sent.delete(request.sendId)
+        return Object.freeze({ kind: 'done' })
+      }
       case 'close':
         this.#drop(request.roomId)
         return Object.freeze({ kind: 'done' })
@@ -645,6 +694,7 @@ export class ConfidentialRoomEngine {
       vault.kwe1.fill(0)
     }
     this.#install(roomId, handle)
+    await this.#historyKey(roomId)
     return this.#state(this.#confirmed(roomId, handle), null)
   }
 
@@ -678,6 +728,7 @@ export class ConfidentialRoomEngine {
       vault.kwe1.fill(0)
     }
     this.#install(roomId, handle)
+    await this.#historyKey(roomId)
     return this.#state(this.#confirmed(roomId, handle), null)
   }
 
@@ -718,14 +769,33 @@ export class ConfidentialRoomEngine {
       sealed.fill(0)
     }
     const entry = this.#install(roomId, handle)
+    await this.#historyKey(roomId)
     if (field(restored, 'hasPendingCommit') !== true) return this.#state(handle.epoch(), null)
     try {
-      return this.#state(handle.epoch(), this.#pendingCommit(entry.handle))
+      const pending = this.#pendingCommit(entry.handle)
+      // Host check the frozen 9A ABI does not make: every recipient of the stored change must be
+      // in the fresh relay roster. A lost POST that Core accepted already shows the new device in
+      // the roster (republishing replays it idempotently); one Core never accepted does not, and
+      // its recipient's admission can no longer be assumed, so the change is withheld.
+      if (pending !== null && !this.#recipientsAuthorised(pending, authorised))
+        refuse('unauthorised')
+      return this.#state(handle.epoch(), pending)
     } catch (error) {
       if (roomCode(error) !== 'unauthorised' || outbox === null) throw error
       await handle.abortPendingCommit(outbox, authorised)
       return this.#state(handle.epoch(), null, true)
     }
+  }
+
+  #recipientsAuthorised(
+    pending: RoomPendingCommit,
+    authorised: readonly { readonly deviceId: string }[]
+  ): boolean {
+    const body = json(decoder.decode(pending.commitRequestBody), 786_432)
+    const ids = body.deviceIds
+    need(Array.isArray(ids) && ids.length >= 1)
+    const allowed = new Set(authorised.map((entry) => entry.deviceId))
+    return ids.every((value) => typeof value === 'string' && allowed.has(value))
   }
 
   async #add(
@@ -797,6 +867,21 @@ export class ConfidentialRoomEngine {
       )
         return done({ type: 'skipped' })
       for (const item of sealed) this.#retain(entry.known, item.attachmentId, item.descriptor)
+      // Durable handoff before the page may acknowledge: a crash after this write keeps the
+      // message; a crash before it leaves the receipt unacknowledged, so restore re-delivers it.
+      try {
+        await this.#appendHistory(roomId, {
+          sequence: envelope.sequence,
+          senderDeviceId: envelope.senderDeviceId,
+          own: false,
+          message,
+        })
+      } catch {
+        // The ratchet consumed the message but the handoff failed: drop the live handle so the
+        // next open restores from storage and the unacknowledged receipt is delivered again.
+        this.#drop(roomId)
+        refuse('storage')
+      }
       return done({ type: 'message', senderDeviceId: envelope.senderDeviceId, message })
     } catch (error) {
       if (error instanceof RoomRefusal) throw error
@@ -819,10 +904,12 @@ export class ConfidentialRoomEngine {
 
   async #sealAttachment(roomId: string, plaintext: Uint8Array<ArrayBuffer>): Promise<RoomReply> {
     const entry = this.#entry(roomId)
+    const attachments = this.#deps.attachments
+    if (attachments === undefined) refuse('ineligible')
     if (entry.pending.size >= MAX_PENDING_ATTACHMENTS) refuse('capacity')
     const attachmentId = crypto.randomUUID()
     try {
-      const sealed = await this.#deps.attachments.encrypt({
+      const sealed = await attachments.encrypt({
         context: { roomId, epoch: entry.handle.epoch(), attachmentId },
         plaintext,
       })
@@ -867,12 +954,15 @@ export class ConfidentialRoomEngine {
       entry.pending.delete(item.attachmentId)
       this.#retain(entry.known, item.attachmentId, item.descriptor)
     }
-    return Object.freeze({
-      kind: 'sent',
-      epoch,
-      sendRequestBody: body,
-      message: parseRoomMessage({ text, attachments: attachments.map((a) => ({ ...a })) }),
-    })
+    const message = parseRoomMessage({ text, attachments: attachments.map((a) => ({ ...a })) })
+    const sendId = crypto.randomUUID()
+    entry.sent.set(sendId, message)
+    while (entry.sent.size > MAX_SENT_RECORDS) {
+      const oldest = entry.sent.keys().next().value
+      if (oldest === undefined) break
+      entry.sent.delete(oldest)
+    }
+    return Object.freeze({ kind: 'sent', epoch, sendId, sendRequestBody: body, message })
   }
 
   async #openAttachment(
@@ -881,10 +971,12 @@ export class ConfidentialRoomEngine {
     ciphertext: Uint8Array<ArrayBuffer>
   ): Promise<RoomReply> {
     const entry = this.#entry(roomId)
+    const attachments = this.#deps.attachments
+    if (attachments === undefined) refuse('ineligible')
     const descriptor = entry.known.get(attachmentId) ?? entry.pending.get(attachmentId)
     if (descriptor === undefined) refuse('absent')
     try {
-      const plaintext = await this.#deps.attachments.decrypt({
+      const plaintext = await attachments.decrypt({
         context: { roomId, epoch: descriptorEpoch(descriptor), attachmentId },
         ciphertext,
         secretDescriptor: descriptor,
@@ -899,9 +991,121 @@ export class ConfidentialRoomEngine {
     }
   }
 
+  /**
+   * The per-room history key: HKDF-SHA-256 over the device vault's KWE1 wrapping seed, bound to
+   * the owner, organisation, membership, device and room. Non-extractable; never leaves here.
+   */
+  async #historyKey(roomId: string): Promise<CryptoKey> {
+    const cached = this.#historyKeys.get(roomId)
+    if (cached) return cached
+    const vault = await this.#vault()
+    const seed = vault.kwe1.slice(20, 52)
+    vault.kwe1.fill(0)
+    try {
+      const s = this.#deps.scope
+      const base = await crypto.subtle.importKey('raw', seed, 'HKDF', false, ['deriveKey'])
+      const key = await crypto.subtle.deriveKey(
+        {
+          name: 'HKDF',
+          hash: 'SHA-256',
+          salt: encoder.encode('kodera-room-history-salt-v1'),
+          info: encoder.encode(
+            `kodera-room-history-v1\0${s.organisationId}\0${s.membershipId}\0${s.deviceId}\0${roomId}`
+          ),
+        },
+        base,
+        { name: 'AES-GCM', length: 256 },
+        false,
+        ['encrypt', 'decrypt']
+      )
+      this.#fence()
+      this.#historyKeys.set(roomId, key)
+      return key
+    } finally {
+      seed.fill(0)
+    }
+  }
+  #historyAad(roomId: string): Uint8Array<ArrayBuffer> {
+    const s = this.#deps.scope
+    return encoder.encode(
+      `KRY1\0${s.ownerId}\0${s.organisationId}\0${s.membershipId}\0${s.devicePublicKey}\0${roomId}`
+    )
+  }
+  async #loadHistory(
+    roomId: string
+  ): Promise<{ generation: number; items: readonly RoomHistoryItem[] }> {
+    const scope = this.#roomScope(await historyScopeRoomId(roomId))
+    const snapshot = await this.#deps.store.read(scope)
+    this.#fence()
+    if (snapshot === null) return { generation: 0, items: [] }
+    const blob = snapshot.checkpoint
+    need(blob.byteLength > 16 + 12 && KRY1.every((b, i) => blob[i] === b))
+    const plain = new Uint8Array(
+      await crypto.subtle.decrypt(
+        { name: 'AES-GCM', iv: blob.slice(4, 16), additionalData: this.#historyAad(roomId) },
+        await this.#historyKey(roomId),
+        blob.slice(16)
+      )
+    )
+    blob.fill(0)
+    try {
+      const items = parseRoomHistory(JSON.parse(decoder.decode(plain)))
+      return { generation: snapshot.generation, items }
+    } finally {
+      plain.fill(0)
+    }
+  }
+  async #readHistory(roomId: string): Promise<readonly RoomHistoryItem[]> {
+    try {
+      return (await this.#loadHistory(roomId)).items
+    } catch (error) {
+      if (error instanceof RoomRefusal && error.code === 'restore-required') throw error
+      refuse('storage')
+    }
+  }
+  /** Read-merge-write by sequence (idempotent), newest kept, under the store's CAS. */
+  async #appendHistory(roomId: string, item: RoomHistoryItem): Promise<void> {
+    const scope = this.#roomScope(await historyScopeRoomId(roomId))
+    for (let attempt = 0; ; attempt++) {
+      const { generation, items } = await this.#loadHistory(roomId)
+      if (items.some((entry) => entry.sequence === item.sequence)) return
+      const merged = [...items, item].sort((a, b) => a.sequence - b.sequence)
+      let kept = merged.slice(-ROOM_HISTORY_MAX_ITEMS)
+      let plain = encoder.encode(JSON.stringify(kept))
+      while (plain.byteLength > HISTORY_MAX_BYTES - 64 && kept.length > 1) {
+        kept = kept.slice(1)
+        plain = encoder.encode(JSON.stringify(kept))
+      }
+      const iv = crypto.getRandomValues(new Uint8Array(12))
+      const sealed = new Uint8Array(
+        await crypto.subtle.encrypt(
+          { name: 'AES-GCM', iv, additionalData: this.#historyAad(roomId) },
+          await this.#historyKey(roomId),
+          plain
+        )
+      )
+      plain.fill(0)
+      const blob = new Uint8Array(16 + sealed.byteLength)
+      blob.set(KRY1)
+      blob.set(iv, 4)
+      blob.set(sealed, 16)
+      this.#fence()
+      try {
+        await this.#deps.store.compareAndSwap([
+          { scope, expectedGeneration: generation, state: { checkpoint: blob, pendingSends: [] } },
+        ])
+        return
+      } catch (error) {
+        // Another tab wrote meanwhile: merge again once, then fail closed.
+        if (attempt >= 1) throw error
+      }
+    }
+  }
+
   /** Close every native room handle; later requests refuse. */
   close(): void {
     this.#closed = true
+    this.#historyKeys.clear()
     for (const roomId of [...this.#rooms.keys()]) this.#drop(roomId)
   }
 }

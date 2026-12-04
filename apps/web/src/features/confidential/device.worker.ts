@@ -1,8 +1,4 @@
 // Fixed dedicated-worker composition. Never import this entry from application code.
-import {
-  decryptConfidentialAttachment,
-  encryptConfidentialAttachment,
-} from './attachment-crypto.worker'
 import initializeNative, {
   BrowserConfidentialDevice,
   BrowserConfidentialRoom,
@@ -1121,10 +1117,8 @@ async function room(current: Rpc, request: DeviceCommandFrame): Promise<RoomRepl
         devicePublicKey: key,
       },
       fence: () => need(alive && context === accepted && tuple.key === key && store === owned),
-      attachments: {
-        encrypt: encryptConfidentialAttachment,
-        decrypt: decryptConfidentialAttachment,
-      },
+      // Sealed attachments stay disabled in production until the worker reads `File` bytes
+      // itself and applies the active-file preflight on send and before release (no injection).
     })
     roomEngineKey = engineKey.join(':')
   }

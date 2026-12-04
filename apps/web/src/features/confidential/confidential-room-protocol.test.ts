@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
+  ROOM_HISTORY_MAX_ITEMS,
   ROOM_TEXT_MAX_CHARS,
   normaliseRoomFileName,
   normaliseRoomMime,
@@ -25,11 +26,55 @@ describe('the confidential room port protocol', () => {
       op: 'identity',
       roomId: ROOM,
     })
-    expect(parseRoomReply({ kind: 'identity', deviceId: DEVICE })).toEqual({
+    const signingKey = `A${'a'.repeat(42)}=`
+    expect(parseRoomReply({ kind: 'identity', deviceId: DEVICE, signingKey })).toEqual({
       kind: 'identity',
       deviceId: DEVICE,
+      signingKey,
     })
-    expect(() => parseRoomReply({ kind: 'identity', deviceId: 'not-a-uuid' })).toThrow()
+    expect(() => parseRoomReply({ kind: 'identity', deviceId: 'not-a-uuid', signingKey })).toThrow()
+    expect(() => parseRoomReply({ kind: 'identity', deviceId: DEVICE })).toThrow()
+    expect(() =>
+      parseRoomReply({ kind: 'identity', deviceId: DEVICE, signingKey: 'short=' })
+    ).toThrow()
+  })
+  it('carries durable history and the own-send record strictly', () => {
+    const message = { text: 'hi', attachments: [] }
+    const item = (sequence: number) => ({ sequence, senderDeviceId: DEVICE, own: false, message })
+    expect(parseRoomRequest({ op: 'history', roomId: ROOM })).toEqual({
+      op: 'history',
+      roomId: ROOM,
+    })
+    expect(
+      parseRoomRequest({ op: 'record-sent', roomId: ROOM, sendId: FILE, sequence: 4 })
+    ).toEqual({ op: 'record-sent', roomId: ROOM, sendId: FILE, sequence: 4 })
+    expect(() =>
+      parseRoomRequest({ op: 'record-sent', roomId: ROOM, sendId: 'x', sequence: 4 })
+    ).toThrow()
+    expect(parseRoomReply({ kind: 'history', items: [item(2), item(5)] })).toEqual({
+      kind: 'history',
+      items: [item(2), item(5)],
+    })
+    // Sequences are strictly increasing; extra keys and oversized lists are refused.
+    expect(() => parseRoomReply({ kind: 'history', items: [item(5), item(5)] })).toThrow()
+    expect(() => parseRoomReply({ kind: 'history', items: [item(5), item(2)] })).toThrow()
+    expect(() =>
+      parseRoomReply({ kind: 'history', items: [{ ...item(1), plaintext: 'x' }] })
+    ).toThrow()
+    expect(() =>
+      parseRoomReply({
+        kind: 'history',
+        items: Array.from({ length: ROOM_HISTORY_MAX_ITEMS + 1 }, (_, i) => item(i + 1)),
+      })
+    ).toThrow()
+    const sent = parseRoomReply({
+      kind: 'sent',
+      epoch: 1,
+      sendId: FILE,
+      sendRequestBody: new Uint8Array([123, 125]),
+      message,
+    })
+    expect(sent).toMatchObject({ kind: 'sent', sendId: FILE })
   })
   it('refuses unknown operations, extra keys and inherited fields', () => {
     expect(() => parseRoomRequest({ op: 'export', roomId: ROOM })).toThrow()

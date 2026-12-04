@@ -1,7 +1,12 @@
-// The confidential channel surface: MLS messages and sealed files through the device worker.
-// It replaces the Matrix timeline and composer for a confidential channel, so a confidential
-// channel never shows or sends plaintext through the ordinary workspace path.
+// The confidential channel surface: MLS messages through the device worker. It replaces the
+// Matrix timeline and composer for a confidential channel, so a confidential channel never
+// shows or sends plaintext through the ordinary workspace path.
+//
+// The relay room is resolved from the channel by Core's discovery for this device; it is never
+// typed, pasted or cached. Sealed files are off until the worker reads `File` bytes itself and
+// applies the active-file preflight: received file names are listed, never opened.
 import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -16,29 +21,23 @@ import { StatusPill, type StatusPillState } from '../../ui/StatusPill/StatusPill
 import { TextField } from '../../ui/TextField/TextField'
 import {
   ConfidentialRoomController,
-  type ConfidentialRoomFailure,
   type ConfidentialRoomSnapshot,
-  type OutgoingFile,
 } from './confidential-room-controller'
 import {
   channelRoomRelay,
+  channelTrustStore,
   createChannelRelayRoom,
   deviceRoomIdentity,
   deviceRoomPort,
-  isRelayRoomId,
-  readChannelRoomBinding,
-  writeChannelRoomBinding,
+  isDeviceId,
+  resolveChannelRoom,
+  type ChannelRoomResolution,
+  type ConfidentialDeviceIdentity,
 } from './confidential-channel-room'
-import {
-  normaliseRoomFileName,
-  normaliseRoomMime,
-  ROOM_ATTACHMENTS_MAX,
-  ROOM_ATTACHMENT_MAX_BYTES,
-  ROOM_TEXT_MAX_CHARS,
-} from './confidential-room-protocol'
+import { ROOM_TEXT_MAX_CHARS } from './confidential-room-protocol'
 import { confidentialChannelCopy, type ConfidentialChannelCopy } from './confidentialChannelCopy'
 import {
-  deviceCanSign,
+  deviceMayAct,
   useConfidentialDevice,
   useConfidentialDeviceSnapshot,
   type ConfidentialDeviceClient,
@@ -61,56 +60,39 @@ export interface ConfidentialChannelPanelProps {
   readonly channelName: string
   readonly language: 'en' | 'fr'
 }
+type Header = (boundary: ConfidentialBoundary, epoch: number | null) => ReactNode
+
+function Shell(props: { copy: ConfidentialChannelCopy; children: ReactNode; boundary?: string }) {
+  return (
+    <section
+      aria-label={props.copy.region}
+      data-testid="confidential-channel-panel"
+      data-boundary={props.boundary}
+      className="flex min-h-0 flex-1 flex-col gap-3"
+    >
+      {props.children}
+    </section>
+  )
+}
 
 export default function ConfidentialChannelPanel(props: ConfidentialChannelPanelProps) {
   const device = useConfidentialDevice(props.org)
   const deviceView = useConfidentialDeviceSnapshot(device)
   const copy = confidentialChannelCopy[props.language]
   const boundaryCopy = props.boundaryLabels
-  const [roomId, setRoomId] = useState(() =>
-    readChannelRoomBinding(props.organisationId, props.channelId)
-  )
-  useEffect(() => {
-    setRoomId(readChannelRoomBinding(props.organisationId, props.channelId))
-  }, [props.organisationId, props.channelId])
   const [busy, setBusy] = useState(false)
-  const [failure, setFailure] = useState<ConfidentialRoomFailure | 'device' | 'generic' | null>(
-    null
-  )
-  const canSign = deviceCanSign(deviceView)
+  const [unlockFailed, setUnlockFailed] = useState(false)
+  // The facade shows `busy` during each device request: the room surface stays mounted then.
+  const canAct = deviceMayAct(deviceView)
 
   async function unlock() {
     setBusy(true)
-    setFailure(null)
+    setUnlockFailed(false)
     const result = await device.restore().catch(() => null)
     setBusy(false)
-    if (!result?.ok) setFailure('device')
+    if (!result?.ok) setUnlockFailed(true)
   }
-  async function create() {
-    setBusy(true)
-    setFailure(null)
-    try {
-      const created = await createChannelRelayRoom({
-        organisationId: props.organisationId,
-        channelId: props.channelId,
-        device,
-        port: deviceRoomPort(device),
-      })
-      writeChannelRoomBinding(props.organisationId, props.channelId, created)
-      setRoomId(created)
-    } catch {
-      setFailure('generic')
-    } finally {
-      setBusy(false)
-    }
-  }
-  function bind(next: string) {
-    writeChannelRoomBinding(props.organisationId, props.channelId, next)
-    setRoomId(next)
-  }
-
-  const shownBoundary: ConfidentialBoundary = 'confidential-unavailable'
-  const header = (boundary: ConfidentialBoundary, epoch: number | null) => (
+  const header: Header = (boundary, epoch) => (
     <header className="flex flex-wrap items-center gap-2 border-b border-c-border-soft pb-2">
       <StatusPill state={PILL[boundary]} data-testid="confidential-boundary">
         {boundaryCopy[boundary]}
@@ -119,89 +101,206 @@ export default function ConfidentialChannelPanel(props: ConfidentialChannelPanel
     </header>
   )
 
-  if (!canSign || roomId === null) {
+  if (!canAct) {
     return (
-      <section
-        aria-label={copy.region}
-        data-testid="confidential-channel-panel"
-        className="flex min-h-0 flex-1 flex-col gap-3"
-      >
-        {header(shownBoundary, null)}
+      <Shell copy={copy}>
+        {header('confidential-unavailable', null)}
         {deviceView.phase === 'restore-required' ||
         (deviceView.phase !== 'ready' && deviceView.status === null) ? (
           <div className="flex flex-col items-start gap-2">
-            <p className="text-sm text-c-ink-2">
-              {failure === 'device' ? copy.noDevice : copy.unlockHint}
-            </p>
+            <p className="text-sm text-c-ink-2">{unlockFailed ? copy.noDevice : copy.unlockHint}</p>
             <Button variant="secondary" size="sm" disabled={busy} onClick={() => void unlock()}>
               {copy.unlock}
             </Button>
           </div>
-        ) : !canSign ? (
-          <p className="text-sm text-c-ink-2">{copy.noDevice}</p>
         ) : (
-          <NoRoom copy={copy} busy={busy} onCreate={() => void create()} onJoin={bind} />
+          <p className="text-sm text-c-ink-2">{copy.noDevice}</p>
         )}
-        {failure !== null && failure !== 'device' ? (
-          <InlineAlert kind="error">{failureText(copy, failure)}</InlineAlert>
-        ) : null}
-      </section>
+      </Shell>
     )
   }
   return (
-    <ConfidentialRoomSurface
-      key={`${props.organisationId}:${roomId}`}
+    <ChannelRoom
+      key={`${props.organisationId}:${props.channelId}`}
       {...props}
       device={device}
-      roomId={roomId}
       copy={copy}
       header={header}
-      onChannelMismatch={() => {
-        // Core bound this relay to another channel: forget the pointer, never send there.
-        writeChannelRoomBinding(props.organisationId, props.channelId, null)
-        setRoomId(null)
-        setFailure('channel-mismatch')
-      }}
     />
   )
 }
 
-function NoRoom(props: {
-  copy: ConfidentialChannelCopy
-  busy: boolean
-  onCreate: () => void
-  onJoin: (roomId: string) => void
-}) {
-  const [value, setValue] = useState('')
-  const valid = isRelayRoomId(value.trim())
+type Resolution =
+  ChannelRoomResolution | { readonly kind: 'resolving' } | { readonly kind: 'failed' }
+
+/** Identity from the worker, then the channel's relay room from Core's discovery. */
+function ChannelRoom(
+  props: ConfidentialChannelPanelProps & {
+    device: ConfidentialDeviceClient
+    copy: ConfidentialChannelCopy
+    header: Header
+  }
+) {
+  const { device, copy, organisationId, channelId } = props
+  const [identity, setIdentity] = useState<ConfidentialDeviceIdentity | null | 'failed'>(null)
+  const [resolution, setResolution] = useState<Resolution>({ kind: 'resolving' })
+  const [attempt, setAttempt] = useState(0)
+  const [creating, setCreating] = useState(false)
+  const [createState, setCreateState] = useState<'idle' | 'exists' | 'failed'>('idle')
+  // One operation key until Core answers: a lost create response replays instead of refusing.
+  const createKey = useRef<string>(crypto.randomUUID())
+
+  useEffect(() => {
+    let live = true
+    void deviceRoomIdentity(deviceRoomPort(device), channelId).then((found) => {
+      if (live) setIdentity(found ?? 'failed')
+    })
+    return () => {
+      live = false
+    }
+  }, [device, channelId])
+
+  const deviceId = identity !== null && identity !== 'failed' ? identity.deviceId : null
+  useEffect(() => {
+    if (deviceId === null) return
+    const abort = new AbortController()
+    resolveChannelRoom({ organisationId, channelId, deviceId, signal: abort.signal }).then(
+      (found) => {
+        if (!abort.signal.aborted) setResolution(found)
+      },
+      () => {
+        if (!abort.signal.aborted) setResolution({ kind: 'failed' })
+      }
+    )
+    return () => abort.abort()
+  }, [organisationId, channelId, deviceId, attempt])
+
+  // Not a member yet: look again so an owner's add opens the room here.
+  const waiting = resolution.kind === 'none' || resolution.kind === 'failed'
+  useEffect(() => {
+    if (!waiting) return
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'hidden') setAttempt((value) => value + 1)
+    }, SYNC_INTERVAL_MS)
+    return () => clearInterval(timer)
+  }, [waiting])
+
+  async function create() {
+    setCreating(true)
+    setCreateState('idle')
+    try {
+      const outcome = await createChannelRelayRoom({
+        organisationId,
+        channelId,
+        device,
+        idempotencyKey: createKey.current,
+      })
+      createKey.current = crypto.randomUUID()
+      if (outcome === 'exists') setCreateState('exists')
+      setAttempt((value) => value + 1)
+    } catch {
+      setCreateState('failed')
+    } finally {
+      setCreating(false)
+    }
+  }
+  const onChannelMismatch = useCallback(() => setResolution({ kind: 'mismatch' }), [])
+
+  if (identity === 'failed') {
+    return (
+      <Shell copy={copy}>
+        {props.header('confidential-unavailable', null)}
+        <InlineAlert kind="error">{copy.failures.ineligible}</InlineAlert>
+      </Shell>
+    )
+  }
+  if (identity === null || resolution.kind === 'resolving') {
+    return (
+      <Shell copy={copy}>
+        {props.header('confidential-unavailable', null)}
+        <p className="text-sm text-c-ink-3">{copy.resolving}</p>
+      </Shell>
+    )
+  }
+  if (resolution.kind === 'room') {
+    return (
+      <RoomSurface
+        key={`${organisationId}:${resolution.roomId}`}
+        {...props}
+        identity={identity}
+        roomId={resolution.roomId}
+        onChannelMismatch={onChannelMismatch}
+      />
+    )
+  }
   return (
-    <div className="flex flex-col gap-3">
-      <p className="text-sm text-c-ink-2">{props.copy.noRoom}</p>
-      <div>
-        <Button variant="primary" size="sm" disabled={props.busy} onClick={props.onCreate}>
-          {props.copy.create}
-        </Button>
-      </div>
-      <form
-        className="flex flex-wrap items-end gap-2"
-        onSubmit={(event) => {
-          event.preventDefault()
-          if (valid) props.onJoin(value.trim())
-        }}
-      >
-        <TextField
-          label={props.copy.joinLabel}
-          value={value}
-          autoComplete="off"
-          spellCheck={false}
-          onChange={(event) => setValue(event.target.value)}
-        />
-        <Button type="submit" variant="secondary" size="sm" disabled={!valid || props.busy}>
-          {props.copy.join}
-        </Button>
-      </form>
-    </div>
+    <Shell copy={copy}>
+      {props.header('confidential-unavailable', null)}
+      {resolution.kind === 'mismatch' ? (
+        <InlineAlert kind="error">{copy.failures['channel-mismatch']}</InlineAlert>
+      ) : (
+        <div className="flex flex-col items-start gap-3">
+          <p className="text-sm text-c-ink-2">
+            {createState === 'exists' ? copy.roomExists : copy.noRoom}
+          </p>
+          <span data-testid="confidential-own-device" className="font-mono text-xs text-c-ink-2">
+            {copy.deviceId}: {identity.deviceId}
+          </span>
+          {createState === 'exists' ? null : (
+            <Button variant="primary" size="sm" disabled={creating} onClick={() => void create()}>
+              {copy.create}
+            </Button>
+          )}
+          {createState === 'failed' || resolution.kind === 'failed' ? (
+            <InlineAlert kind="error">{copy.failures.generic}</InlineAlert>
+          ) : null}
+        </div>
+      )}
+    </Shell>
   )
+}
+
+function RoomSurface(
+  props: ConfidentialChannelPanelProps & {
+    device: ConfidentialDeviceClient
+    identity: ConfidentialDeviceIdentity
+    roomId: string
+    copy: ConfidentialChannelCopy
+    header: Header
+    onChannelMismatch: () => void
+  }
+) {
+  const { device, identity, roomId, organisationId, channelId } = props
+  const controller = useMemo(
+    () =>
+      new ConfidentialRoomController({
+        roomId,
+        deviceId: identity.deviceId,
+        signingKey: identity.signingKey,
+        channelId,
+        port: deviceRoomPort(device),
+        relay: channelRoomRelay({
+          organisationId,
+          channelId,
+          roomId,
+          deviceId: identity.deviceId,
+          device,
+        }),
+        trust: channelTrustStore(organisationId, identity.deviceId),
+      }),
+    [device, identity, roomId, organisationId, channelId]
+  )
+  useEffect(() => {
+    void controller.sync()
+    const timer = setInterval(() => {
+      if (document.visibilityState !== 'hidden') void controller.sync()
+    }, SYNC_INTERVAL_MS)
+    return () => {
+      clearInterval(timer)
+      controller.close()
+    }
+  }, [controller])
+  return <RoomView {...props} controller={controller} />
 }
 
 function failureText(copy: ConfidentialChannelCopy, failure: string): string {
@@ -209,84 +308,13 @@ function failureText(copy: ConfidentialChannelCopy, failure: string): string {
   return known[failure] ?? copy.failures.generic
 }
 
-function ConfidentialRoomSurface(
-  props: ConfidentialChannelPanelProps & {
-    device: ConfidentialDeviceClient
-    roomId: string
-    copy: ConfidentialChannelCopy
-    header: (boundary: ConfidentialBoundary, epoch: number | null) => ReactNode
-    onChannelMismatch: () => void
-  }
-) {
-  const { device, roomId, copy, organisationId, channelId } = props
-  const [deviceId, setDeviceId] = useState<string | null>(null)
-  const [identityFailed, setIdentityFailed] = useState(false)
-  useEffect(() => {
-    let live = true
-    void deviceRoomIdentity(deviceRoomPort(device), roomId).then((id) => {
-      if (!live) return
-      setDeviceId(id)
-      setIdentityFailed(id === null)
-    })
-    return () => {
-      live = false
-    }
-  }, [device, roomId])
-  const controller = useMemo(
-    () =>
-      deviceId === null
-        ? null
-        : new ConfidentialRoomController({
-            roomId,
-            deviceId,
-            channelId,
-            port: deviceRoomPort(device),
-            relay: channelRoomRelay({ organisationId, channelId, roomId, deviceId, device }),
-          }),
-    [device, deviceId, roomId, organisationId, channelId]
-  )
-  useEffect(() => {
-    if (controller === null) return
-    let live = true
-    void controller.sync().then(() => {
-      if (live) void controller.refreshVerification()
-    })
-    const timer = setInterval(() => {
-      if (document.visibilityState !== 'hidden') void controller.sync()
-    }, SYNC_INTERVAL_MS)
-    return () => {
-      live = false
-      clearInterval(timer)
-      controller.close()
-    }
-  }, [controller])
-
-  if (controller === null) {
-    return (
-      <section
-        aria-label={copy.region}
-        data-testid="confidential-channel-panel"
-        className="flex min-h-0 flex-1 flex-col gap-3"
-      >
-        {props.header('confidential-unavailable', null)}
-        {identityFailed ? (
-          <InlineAlert kind="error">{copy.failures.ineligible}</InlineAlert>
-        ) : (
-          <p className="text-sm text-c-ink-3">{copy.opening}</p>
-        )}
-      </section>
-    )
-  }
-  return <RoomView {...props} controller={controller} deviceId={deviceId ?? ''} />
-}
-
 function RoomView(
   props: ConfidentialChannelPanelProps & {
     controller: ConfidentialRoomController
-    deviceId: string
+    identity: ConfidentialDeviceIdentity
     roomId: string
     copy: ConfidentialChannelCopy
-    header: (boundary: ConfidentialBoundary, epoch: number | null) => ReactNode
+    header: Header
     onChannelMismatch: () => void
   }
 ) {
@@ -302,12 +330,7 @@ function RoomView(
   }, [mismatch, onChannelMismatch])
   const sendable = view.phase === 'ready' && !view.rekeyRequired
   return (
-    <section
-      aria-label={copy.region}
-      data-testid="confidential-channel-panel"
-      data-boundary={view.boundary}
-      className="flex min-h-0 flex-1 flex-col gap-3"
-    >
+    <Shell copy={copy} boundary={view.boundary}>
       {props.header(view.boundary, view.epoch)}
       {view.boundary === 'confidential-unverified' && view.phase === 'ready' ? (
         <InlineAlert kind="warning">
@@ -318,7 +341,7 @@ function RoomView(
         <div className="flex flex-col gap-1">
           <InlineAlert kind="info">{copy.awaitingWelcome}</InlineAlert>
           <span data-testid="confidential-own-device" className="font-mono text-xs text-c-ink-2">
-            {copy.deviceId}: {props.deviceId}
+            {copy.deviceId}: {props.identity.deviceId}
           </span>
         </div>
       ) : null}
@@ -330,7 +353,7 @@ function RoomView(
           </Button>
         </div>
       ) : null}
-      <Timeline view={view} controller={controller} copy={copy} />
+      <Timeline view={view} copy={copy} />
       <Composer
         controller={controller}
         copy={copy}
@@ -338,14 +361,15 @@ function RoomView(
         disabled={!sendable}
       />
       <details className="text-xs text-c-ink-3">
-        <summary className="cursor-pointer">{copy.roomId}</summary>
+        <summary className="cursor-pointer">{copy.devices}</summary>
         <div className="flex flex-col gap-2 pt-2">
           <span className="font-mono">
             {copy.roomId}: {props.roomId}
           </span>
           <span className="font-mono">
-            {copy.deviceId}: {props.deviceId}
+            {copy.deviceId}: {props.identity.deviceId}
           </span>
+          <Devices view={view} controller={controller} copy={copy} own={props.identity.deviceId} />
           <AddDevice controller={controller} copy={copy} disabled={!sendable} />
           <div>
             <Button
@@ -358,15 +382,66 @@ function RoomView(
           </div>
         </div>
       </details>
-    </section>
+    </Shell>
   )
 }
 
-function Timeline(props: {
+/** Roster devices with their security codes; a person marks a device after comparing codes. */
+function Devices(props: {
   view: ConfidentialRoomSnapshot
   controller: ConfidentialRoomController
   copy: ConfidentialChannelCopy
+  own: string
 }) {
+  const { view, copy } = props
+  const verified = new Map(view.verification.map((entry) => [entry.deviceId, entry]))
+  return (
+    <div className="flex flex-col gap-2">
+      <p>{copy.codeHint}</p>
+      <ul className="flex flex-col gap-2" data-testid="confidential-devices">
+        {view.roster.map((member) => {
+          const device = verified.get(member.deviceId)
+          const valid =
+            device?.state === 'signed' &&
+            device.signingKey === member.signingKey &&
+            device.masterKey !== null &&
+            device.code !== null
+          const pinned =
+            valid &&
+            device.masterKey !== null &&
+            view.trusted.get(member.deviceId) === device.masterKey
+          return (
+            <li key={member.deviceId} className="flex flex-wrap items-center gap-2">
+              <span className="font-mono">{member.deviceId}</span>
+              {member.deviceId === props.own ? (
+                <span>{copy.thisDevice}</span>
+              ) : !valid ? (
+                <span className="text-c-bad-ink">{copy.noCode}</span>
+              ) : (
+                <>
+                  <span className="font-mono text-c-ink-2">{device.code!.join(' ')}</span>
+                  {pinned ? (
+                    <span className="text-c-ink-2">{copy.trusted}</span>
+                  ) : (
+                    <Button
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => props.controller.trustDevice(member.deviceId)}
+                    >
+                      {copy.codesMatch}
+                    </Button>
+                  )}
+                </>
+              )}
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
+
+function Timeline(props: { view: ConfidentialRoomSnapshot; copy: ConfidentialChannelCopy }) {
   const { view, copy } = props
   if (view.phase === 'opening' && view.items.length === 0) {
     return <p className="text-sm text-c-ink-3">{copy.opening}</p>
@@ -406,56 +481,15 @@ function Timeline(props: {
                 </span>
               ) : null}
               {item.message.attachments.map((file) => (
-                <AttachmentLink
-                  key={file.attachmentId}
-                  controller={props.controller}
-                  copy={copy}
-                  file={file}
-                />
+                <span key={file.attachmentId} className="text-xs text-c-ink-3">
+                  {copy.attachmentUnavailable(file.name)}
+                </span>
               ))}
             </>
           )}
         </li>
       ))}
     </ol>
-  )
-}
-
-function AttachmentLink(props: {
-  controller: ConfidentialRoomController
-  copy: ConfidentialChannelCopy
-  file: { attachmentId: string; attachmentRef: string; name: string; mime: string; size: number }
-}) {
-  const [state, setState] = useState<'idle' | 'busy' | 'failed'>('idle')
-  async function open() {
-    setState('busy')
-    try {
-      const plaintext = await props.controller.openAttachment(
-        props.file.attachmentId,
-        props.file.attachmentRef,
-        props.file.size
-      )
-      const url = URL.createObjectURL(new Blob([plaintext], { type: 'application/octet-stream' }))
-      const anchor = document.createElement('a')
-      anchor.href = url
-      anchor.download = props.file.name
-      anchor.rel = 'noopener'
-      anchor.click()
-      setTimeout(() => URL.revokeObjectURL(url), 30_000)
-      setState('idle')
-    } catch {
-      setState('failed')
-    }
-  }
-  return (
-    <span className="flex items-center gap-2">
-      <Button variant="tertiary" size="sm" disabled={state === 'busy'} onClick={() => void open()}>
-        {props.copy.download(props.file.name)}
-      </Button>
-      {state === 'failed' ? (
-        <span className="text-xs text-c-bad-ink">{props.copy.failures.generic}</span>
-      ) : null}
-    </span>
   )
 }
 
@@ -467,64 +501,23 @@ function Composer(props: {
 }) {
   const { copy } = props
   const [text, setText] = useState('')
-  const [files, setFiles] = useState<readonly File[]>([])
-  const [error, setError] = useState<string | null>(null)
   const [sending, setSending] = useState(false)
-  const picker = useRef<HTMLInputElement>(null)
   const inputId = `confidential-composer-${props.controller.roomId}`
   async function submit(event: FormEvent) {
     event.preventDefault()
     if (props.disabled || sending) return
     const body = text.trim()
-    if (body.length === 0 && files.length === 0) return
-    if (files.some((file) => file.size > ROOM_ATTACHMENT_MAX_BYTES)) {
-      setError(copy.tooLarge)
-      return
-    }
+    if (body.length === 0) return
     setSending(true)
-    setError(null)
-    const outgoing: OutgoingFile[] = []
-    for (const file of files) {
-      outgoing.push({
-        name: normaliseRoomFileName(file.name),
-        mime: normaliseRoomMime(file.type),
-        bytes: new Uint8Array(await file.arrayBuffer()),
-      })
-    }
-    const sent = await props.controller.send(body, outgoing)
-    for (const file of outgoing) file.bytes.fill(0)
+    const sent = await props.controller.send(body)
     setSending(false)
-    if (sent) {
-      setText('')
-      setFiles([])
-    }
+    if (sent) setText('')
   }
   return (
     <form
       onSubmit={(event) => void submit(event)}
       className="flex flex-col gap-2 border-t border-c-border-soft pt-3"
     >
-      {files.length === 0 ? null : (
-        <ul className="flex flex-wrap gap-2">
-          {files.map((file, index) => (
-            <li
-              key={`${file.name}:${index}`}
-              className="flex items-center gap-2 rounded-md bg-c-sunken px-3 py-1 text-xs text-c-ink-2"
-            >
-              {file.name}
-              <Button
-                variant="tertiary"
-                size="sm"
-                aria-label={copy.remove(file.name)}
-                onClick={() => setFiles(files.filter((_, i) => i !== index))}
-              >
-                ×
-              </Button>
-            </li>
-          ))}
-        </ul>
-      )}
-      {error === null ? null : <p className="text-xs text-c-bad-ink">{error}</p>}
       <div className="flex items-end gap-2">
         <label htmlFor={inputId} className="sr-only">
           {copy.composerLabel(props.channelName)}
@@ -544,25 +537,6 @@ function Composer(props: {
           }}
           className="min-h-10 flex-1 resize-none rounded-lg border border-c-border-input bg-c-muted px-3 py-2 text-sm text-c-ink focus:border-c-accent-ink focus:outline-hidden disabled:bg-c-disabled"
         />
-        <input
-          ref={picker}
-          type="file"
-          multiple
-          hidden
-          onChange={(event) => {
-            const chosen = Array.from(event.target.files ?? [])
-            setFiles([...files, ...chosen].slice(0, ROOM_ATTACHMENTS_MAX))
-            event.target.value = ''
-          }}
-        />
-        <Button
-          variant="secondary"
-          size="sm"
-          disabled={props.disabled || sending || files.length >= ROOM_ATTACHMENTS_MAX}
-          onClick={() => picker.current?.click()}
-        >
-          {copy.attach}
-        </Button>
         <Button type="submit" variant="primary" size="sm" disabled={props.disabled || sending}>
           {copy.send}
         </Button>
@@ -578,7 +552,7 @@ function AddDevice(props: {
 }) {
   const [value, setValue] = useState('')
   const [busy, setBusy] = useState(false)
-  const valid = isRelayRoomId(value.trim())
+  const valid = isDeviceId(value.trim())
   return (
     <form
       className="flex flex-wrap items-end gap-2"

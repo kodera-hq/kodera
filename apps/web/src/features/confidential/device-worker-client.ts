@@ -40,6 +40,17 @@ export function deviceCanSign(snapshot: ConfidentialDeviceSnapshot): boolean {
     SIGNING_STATES.includes(snapshot.status.state)
   )
 }
+/**
+ * `deviceCanSign`, or the same signing device while the facade shows `busy` for one request.
+ * A surface that issues device requests stays mounted through its own RPCs with this.
+ */
+export function deviceMayAct(snapshot: ConfidentialDeviceSnapshot): boolean {
+  return (
+    (snapshot.phase === 'ready' || snapshot.phase === 'busy') &&
+    snapshot.status !== null &&
+    SIGNING_STATES.includes(snapshot.status.state)
+  )
+}
 const SIGNING_STATES: readonly string[] = [
   'admitted',
   'publication-prepared',

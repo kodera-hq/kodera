@@ -1,6 +1,6 @@
 # Confidential room messaging boundary
 
-Status: Partial implementation — plaintext refusal, the unavailable/unverified/verified labels and an MLS vertical slice for confidential channels (text and sealed attachments over the Core relay, through the device worker) are implemented; Megolm, persistent history, release qualification and Core/Synapse interoperability are deferred.
+Status: Partial implementation — plaintext refusal, the unavailable/unverified/verified labels and an MLS vertical slice for confidential channels (text over the Core relay, through the device worker, with encrypted local history) are implemented; sealed files in the panel, catch-up across several membership changes, Megolm, release qualification and Core/Synapse interoperability are deferred.
 
 ## Contract and product behavior
 
@@ -27,10 +27,13 @@ the canonical `community.` homeserver and a public join rule; transport
 openness alone is never labelled confidentiality. A confidential channel's
 messages use the MLS relay described below, never the Matrix timeline. Its
 header says `confidential-verified` only when `classifyConfidentialSession`
-finds a ready session and a locally verified cross-signing bundle for exactly
-each roster device's signing key; anything weaker is `confidential-unverified`,
-and no session is `confidential-unavailable`. None of the three permits
-plaintext.
+finds a ready session, this device in the roster with the signing key its
+worker holds, and for every other roster device a locally verified
+cross-signing bundle for exactly its roster signing key whose master key a
+person pinned on this browser after comparing the security code over a trusted
+channel. A valid bundle alone proves key possession, not identity, so it is
+never enough. Anything weaker is `confidential-unverified`, and no session is
+`confidential-unavailable`. None of the three permits plaintext.
 
 Message bodies, edits, thread replies, attachment references, reactions, failed
 message resends, pin updates, read markers, older-history pagination and typing
@@ -78,20 +81,47 @@ The engine honours the 9A host contracts: the ordered feed is drained before an
 epoch change, a stored change is republished only from `pendingCommit()` after
 `restoreRoom`, a withheld or refused change is aborted by its outbox ID, reads
 refused with `Conflict` retry after confirm or abort, and deliveries are
-acknowledged after the plaintext reaches the page. Creating or joining a room
-rebinds the device's KDH1 record atomically with the first room write, and
-refuses while a device HTTP operation is pending.
+acknowledged only after the worker wrote the message to the room's encrypted
+history. Because the frozen 9A ABI releases a stored change without checking
+its recipients, the engine checks that every device the stored commit names is
+in the fresh relay roster; otherwise it aborts the change by outbox ID (Core
+never accepted it). Creating or joining a room rebinds the device's KDH1
+record atomically with the first room write, and refuses while a device HTTP
+operation is pending.
 
-Core has no channel-to-relay lookup, so the panel keeps a per-browser pointer
-from channel to relay room ID; members open a room by ID and wait for an
-owner or admin to add their device ID. Nothing is sent and no device is added
-until room discovery names this channel as the relay's channel; a relay bound
-to another channel is refused for the rest of the session and its pointer is
-forgotten. In the worker the first descriptor for an attachment ID wins: a
-later message reusing a known ID is consumed, acknowledged and not shown, so
-it cannot substitute the key another message's download uses. A device added to a room receives no
-history from before its Welcome, and decrypted messages are not stored: after
-a reload only new messages appear.
+The relay room is never typed, pasted or cached. Core's discovery resolves it
+from the channel UUID for a participating device; a device that is not yet a
+member sees its own device ID to share with an owner or admin, and the panel
+looks again until the add lands. The controller reads, opens or shows nothing
+from the relay before discovery names this channel and room; a relay bound to
+another channel or room is refused for the rest of the session. Room creation
+keeps one operation key until Core answers, so a lost response replays; when
+Core already holds a relay created for this device alone at epoch 0 and the
+local group is missing, the controller creates it. KeyPackage claims keep one
+operation key per room, target and epoch until the claim is used or refused.
+
+The read cursor advances only past an envelope that was fully handled, and an
+add is staged only after the drain reached the relay's head. Any failure
+closes the local handle, so Retry restores from IndexedDB and publishes or
+aborts a staged change first. After an add Core confirmed, the snapshot lists
+the new device and drops the earlier verification before the next read.
+
+Core serves only the current roster, while native join and apply check the
+members at the envelope's own epoch. A Welcome or commit older than the head
+that native refuses therefore stops the room with `catch-up-required`
+instead of guessing; an owner rotates the room or adds the device again.
+
+Each device keeps the last 200 delivered or sent messages (at most 1 MiB) in
+an AES-GCM record under a non-extractable key derived in the worker from the
+device vault seed, bound to the owner, workspace, member, device and room. A
+device added to a room receives no history from before its Welcome.
+
+Sealed files are off in the panel: the worker engine still seals and opens
+them (tested), but the device worker injects no attachment primitive until it
+reads `File` bytes itself and applies the active-file preflight. Received file
+names are listed, never opened or downloaded. In the worker the first
+descriptor for an attachment ID wins: a later message reusing a known ID is
+consumed, acknowledged and not shown.
 
 A narrow successful native channel join emits `channel_joined` with only
 `kind: chat|voice`, using the existing event dispatcher. It carries no room,
@@ -146,14 +176,21 @@ ciphertext digest and descriptor tamper separately.
 
 `confidential-room.worker-core.test.ts` runs the engine and controller over the
 compiled WASM, a real IndexedDB-backed store and an in-memory relay: create,
-add, Welcome join, text and sealed attachments both ways, restart without
-re-delivery, a lost commit republished from `pendingCommit()` after restore,
-abort on a relay conflict, attachment descriptor and size forgery refusal, and
-refusal while a device HTTP operation is pending. `ConfidentialChannelPanel.test.tsx`
-covers the locked, awaiting-Welcome, verified, unverified and rekey states.
+add, Welcome join, text and sealed attachments both ways, restart restoring the
+encrypted history without re-delivery, a stored change Core never accepted
+aborted on Retry, one whose response was lost republished and confirmed, abort
+on a relay conflict, a refused envelope read again, the page budget refusing an
+add, the post-add badge reset, `catch-up-required` after two adds, binding
+before any read, an interrupted creation finished, files refused while off,
+attachment descriptor and size forgery refusal, and refusal while a device HTTP
+operation is pending. `ConfidentialChannelPanel.test.tsx` covers the locked,
+resolving, not-a-member, create-retry, existing-room, awaiting-Welcome, pinned
+and unpinned, unverified, rekey and wrong-channel states, with a facade that
+turns `busy` during every request.
 
-Status: Deferred — Megolm and rooms above the MLS member bound, a Core
-channel-to-relay lookup and device directory, persisted local history and
+Status: Deferred — sealed files in the panel (worker-side `File` reads and the
+active-file preflight), per-commit rosters from Core so members catch up across
+several membership changes, Megolm and rooms above the MLS member bound,
 outgoing-send recovery across reloads, device removal and rotation UI, the
 Matrix room actor, real Core/Synapse interoperability and release
 qualification.

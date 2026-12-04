@@ -1,8 +1,16 @@
 // Main-thread wiring for one confidential channel: the device worker port, the public relay
-// adapter, relay-room creation and the channel → relay-room binding. Nothing here holds keys:
-// every request body is signed or sealed in the device worker and crosses as public bytes.
+// adapter, relay-room creation and resolution of the channel's relay room. Nothing here holds
+// keys: every request body is signed or sealed in the device worker and crosses as public bytes.
+//
+// The relay room is never typed, pasted or cached: Core's discovery resolves it from the channel
+// UUID for a participating device, and the controller checks the returned channel and room.
+import { ApiProblem } from '../../api/client'
 import type { ConfidentialDeviceClient } from './device-worker-client'
-import type { ConfidentialRoomRelay, RoomPort } from './confidential-room-controller'
+import type {
+  ConfidentialRoomRelay,
+  ConfidentialTrustStore,
+  RoomPort,
+} from './confidential-room-controller'
 import type { RoomReply } from './confidential-room-protocol'
 import {
   claimConfidentialRoomKeyPackage,
@@ -16,6 +24,7 @@ import {
 import { discoverConfidentialRoom, verifyDiscoveredDevices } from './confidential-discovery-http'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const MASTER_KEY = /^[A-Za-z0-9+/]{43}=$/
 
 /** Thrown by the port when the device worker itself failed (not a room refusal). */
 export class ConfidentialDeviceUnavailableError extends Error {
@@ -33,15 +42,69 @@ export function deviceRoomPort(device: ConfidentialDeviceClient): RoomPort {
   }
 }
 
-/** The admitted device ID the worker acts as, or `null` when it cannot act. */
-export async function deviceRoomIdentity(port: RoomPort, roomId: string): Promise<string | null> {
+export interface ConfidentialDeviceIdentity {
+  readonly deviceId: string
+  readonly signingKey: string
+}
+/** The admitted device the worker acts as, or `null` when it cannot act. */
+export async function deviceRoomIdentity(
+  port: RoomPort,
+  channelId: string
+): Promise<ConfidentialDeviceIdentity | null> {
   let reply: RoomReply
   try {
-    reply = await port({ op: 'identity', roomId })
+    reply = await port({ op: 'identity', roomId: channelId })
   } catch {
     return null
   }
-  return reply.kind === 'identity' ? reply.deviceId : null
+  return reply.kind === 'identity'
+    ? Object.freeze({ deviceId: reply.deviceId, signingKey: reply.signingKey })
+    : null
+}
+
+export type ChannelRoomResolution =
+  | { readonly kind: 'room'; readonly roomId: string }
+  /** No relay for this channel, or this device is not (yet) one of its members. */
+  | { readonly kind: 'none' }
+  | { readonly kind: 'mismatch' }
+
+/** Core resolves the channel's relay room for a participating device (404 otherwise). */
+export async function resolveChannelRoom(options: {
+  organisationId: string
+  channelId: string
+  deviceId: string
+  signal?: AbortSignal
+}): Promise<ChannelRoomResolution> {
+  try {
+    const discovery = await discoverConfidentialRoom(
+      options.organisationId,
+      options.channelId,
+      options.deviceId,
+      options.signal
+    )
+    if (discovery.channelId !== options.channelId || !UUID.test(discovery.roomId))
+      return { kind: 'mismatch' }
+    return { kind: 'room', roomId: discovery.roomId }
+  } catch (error) {
+    if (error instanceof ApiProblem && error.status === 404) return { kind: 'none' }
+    throw error
+  }
+}
+
+function claimKey(organisationId: string, roomId: string, target: string, epoch: number): string {
+  return `kodera.confidential.claim.${organisationId}.${roomId}.${target}.${epoch}`
+}
+/** One operation key per room, target and epoch, kept until the claim is used or refused. */
+function retainedClaimKey(storageKey: string): string {
+  try {
+    const stored = globalThis.localStorage?.getItem(storageKey) ?? null
+    if (stored !== null && UUID.test(stored)) return stored
+    const fresh = crypto.randomUUID()
+    globalThis.localStorage?.setItem(storageKey, fresh)
+    return fresh
+  } catch {
+    return crypto.randomUUID()
+  }
 }
 
 export function channelRoomRelay(options: {
@@ -57,14 +120,22 @@ export function channelRoomRelay(options: {
     send: (body, key) => sendConfidentialRoomEnvelope(organisationId, roomId, body, key),
     commit: (body, key) => commitConfidentialRoomEpoch(organisationId, roomId, body, key),
     async claim(targetDeviceId, epoch) {
+      // Ed25519 is deterministic: the same request signs to the same body, so Core replays it.
       const signed = await device.signClaimKeyPackage(roomId, targetDeviceId, epoch)
       if (!signed.ok) throw new ConfidentialDeviceUnavailableError(signed.code)
       return claimConfidentialRoomKeyPackage(
         organisationId,
         roomId,
         signed.body,
-        crypto.randomUUID()
+        retainedClaimKey(claimKey(organisationId, roomId, targetDeviceId, epoch))
       )
+    },
+    settleClaim(targetDeviceId, epoch) {
+      try {
+        globalThis.localStorage?.removeItem(claimKey(organisationId, roomId, targetDeviceId, epoch))
+      } catch {
+        /* Storage refused: nothing was retained. */
+      }
     },
     upload: (ciphertext, sha256) =>
       uploadConfidentialCiphertext(organisationId, channelId, ciphertext, sha256),
@@ -72,69 +143,80 @@ export function channelRoomRelay(options: {
     async verify() {
       const discovery = await discoverConfidentialRoom(organisationId, roomId, deviceId)
       const verified = await verifyDiscoveredDevices(organisationId, discovery)
-      const keys = new Map(discovery.verificationBundles.map((b) => [b.deviceId, b.signingKey]))
-      const devices = verified.map((entry) =>
-        Object.freeze({
+      const bundles = new Map(discovery.verificationBundles.map((b) => [b.deviceId, b]))
+      const devices = verified.map((entry) => {
+        const bundle = entry.state === 'signed' ? bundles.get(entry.deviceId) : undefined
+        return Object.freeze({
           deviceId: entry.deviceId,
           state: entry.state,
-          signingKey: keys.get(entry.deviceId) ?? null,
+          signingKey: bundle?.signingKey ?? null,
+          masterKey: bundle?.masterKey ?? null,
+          code: entry.code,
         })
-      )
-      return { channelId: discovery.channelId, devices }
+      })
+      return { roomId: discovery.roomId, channelId: discovery.channelId, devices }
     },
   }
 }
 
 /**
- * Owner/admin: create the relay bound to `channelId`, then the MLS group in the worker. The
- * relay create is signed by the admitted device; a refused group creation leaves an empty relay
- * that the same device may create again by ID.
+ * Owner/admin: create the relay bound to `channelId`, signed by the admitted device. The caller
+ * keeps `idempotencyKey` across retries so a lost response replays; the local MLS group is then
+ * created by the controller when it opens the resolved room. `exists`: Core already has a relay
+ * for this channel (this device was not added to it, or created it in a lost earlier attempt).
  */
 export async function createChannelRelayRoom(options: {
   organisationId: string
   channelId: string
   device: ConfidentialDeviceClient
-  port: RoomPort
-}): Promise<string> {
+  idempotencyKey: string
+}): Promise<'created' | 'exists'> {
   const signed = await options.device.signCreateRoom(options.channelId)
   if (!signed.ok) throw new ConfidentialDeviceUnavailableError(signed.code)
-  const created = await createConfidentialRelayRoom(
-    options.organisationId,
-    signed.body,
-    crypto.randomUUID()
-  )
-  const reply = await options.port({ op: 'create', roomId: created.roomId })
-  if (reply.kind !== 'state') {
-    throw new ConfidentialDeviceUnavailableError(reply.kind === 'refused' ? reply.code : 'invalid')
+  try {
+    await createConfidentialRelayRoom(options.organisationId, signed.body, options.idempotencyKey)
+    return 'created'
+  } catch (error) {
+    if (error instanceof ApiProblem && error.status === 409) return 'exists'
+    throw error
   }
-  return created.roomId
 }
 
-// Core has no channel → relay lookup yet, so the binding is a public, per-browser pointer.
-function bindingKey(organisationId: string, channelId: string): string {
-  return `kodera.confidential.relay.${organisationId}.${channelId}`
-}
-export function readChannelRoomBinding(organisationId: string, channelId: string): string | null {
-  try {
-    const value = globalThis.localStorage?.getItem(bindingKey(organisationId, channelId)) ?? null
-    return value !== null && UUID.test(value) ? value : null
-  } catch {
-    return null
-  }
-}
-export function writeChannelRoomBinding(
+/** Public master-key pins for this device on this browser (no secret material). */
+export function channelTrustStore(
   organisationId: string,
-  channelId: string,
-  roomId: string | null
-): void {
-  try {
-    if (roomId === null) globalThis.localStorage?.removeItem(bindingKey(organisationId, channelId))
-    else if (UUID.test(roomId))
-      globalThis.localStorage?.setItem(bindingKey(organisationId, channelId), roomId)
-  } catch {
-    /* Storage refused: the binding lasts for this view only. */
+  deviceId: string
+): ConfidentialTrustStore {
+  const key = `kodera.confidential.trust.${organisationId}.${deviceId}`
+  const read = (): Map<string, string> => {
+    try {
+      const raw = globalThis.localStorage?.getItem(key) ?? null
+      const parsed: unknown = raw === null ? {} : JSON.parse(raw)
+      const pins = new Map<string, string>()
+      if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return pins
+      for (const [id, value] of Object.entries(parsed))
+        if (UUID.test(id) && typeof value === 'string' && MASTER_KEY.test(value))
+          pins.set(id, value)
+      return pins
+    } catch {
+      return new Map()
+    }
+  }
+  return {
+    read,
+    pin(deviceId, masterKey) {
+      if (!UUID.test(deviceId) || !MASTER_KEY.test(masterKey)) return
+      const pins = read()
+      pins.set(deviceId, masterKey)
+      try {
+        globalThis.localStorage?.setItem(key, JSON.stringify(Object.fromEntries(pins)))
+      } catch {
+        /* Storage refused: the pin is not kept. */
+      }
+    },
   }
 }
-export function isRelayRoomId(value: string): boolean {
+
+export function isDeviceId(value: string): boolean {
   return UUID.test(value)
 }
