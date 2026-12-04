@@ -83,6 +83,7 @@ def test_bundle_requires_three_proofs_and_consecutive_revision(relay):
     with pytest.raises(services.RefusalError) as failure:
         publish(relay, body)
     assert failure.value.status == 409
+    assert failure.value.next_verification_revision == 2
     bad = bundle(relay, revision=2)
     bad["crossSigningSignature"] = b64(b"\0" * 64)
     bad = relay[7](
@@ -93,6 +94,24 @@ def test_bundle_requires_three_proofs_and_consecutive_revision(relay):
     with pytest.raises(services.RefusalError):
         publish(relay, bad)
     assert publish(relay, bundle(relay, revision=2))["revision"] == 2
+    with pytest.raises(services.RefusalError) as skipped:
+        publish(relay, bundle(relay, revision=4))
+    assert (skipped.value.status, skipped.value.next_verification_revision) == (409, 3)
+
+
+def test_verification_conflict_problem_names_the_next_revision():
+    from apps.confidential.api.views import _problem
+
+    response = _problem(
+        services.RefusalError(409, next_verification_revision=7),
+        str(uuid4()),
+        "publishDeviceVerificationBundle",
+    )
+    assert response.status_code == 409
+    assert response["X-Kodera-Next-Verification-Revision"] == "7"
+    assert "X-Kodera-Next-Backup-Epoch" not in response
+    plain = _problem(services.RefusalError(409), str(uuid4()), "publishDeviceVerificationBundle")
+    assert "X-Kodera-Next-Verification-Revision" not in plain
 
 
 def test_unadmitted_or_revoked_device_cannot_discover_or_publish(relay):

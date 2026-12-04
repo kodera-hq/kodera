@@ -212,6 +212,104 @@ export async function publishConfidentialKeyBackup(
   }
 }
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const SHA256_HEX = /^[0-9a-f]{64}$/
+const signedBodyDecoder = new TextDecoder('utf-8', { fatal: true })
+
+/** Strict 201 body: exact fields, bounded epoch, digest and KDF bounds as Core enforces them. */
+export function parseConfidentialKeyBackupPublished(
+  value: unknown
+): ConfidentialKeyBackupPublished {
+  const fail = () => {
+    throw new Error('Malformed key-backup publication response.')
+  }
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) fail()
+  const record = value as Record<string, unknown>
+  const keys = Object.keys(record).sort()
+  const expected = [
+    'backupEpoch',
+    'capsuleSha256',
+    'iterations',
+    'kdfKind',
+    'publishedAt',
+    'sourceDeviceId',
+  ]
+  if (keys.length !== expected.length || keys.some((key, index) => key !== expected[index])) fail()
+  const { backupEpoch, kdfKind, iterations, capsuleSha256, sourceDeviceId, publishedAt } = record
+  if (
+    typeof backupEpoch !== 'number' ||
+    !Number.isSafeInteger(backupEpoch) ||
+    backupEpoch < 1 ||
+    (kdfKind !== 'recovery-key' && kdfKind !== 'passphrase') ||
+    typeof iterations !== 'number' ||
+    !Number.isSafeInteger(iterations) ||
+    (kdfKind === 'recovery-key'
+      ? iterations !== 0
+      : iterations < 600_000 || iterations > 2_000_000) ||
+    typeof capsuleSha256 !== 'string' ||
+    !SHA256_HEX.test(capsuleSha256) ||
+    typeof sourceDeviceId !== 'string' ||
+    !UUID.test(sourceDeviceId) ||
+    typeof publishedAt !== 'string' ||
+    publishedAt.length > 64 ||
+    Number.isNaN(Date.parse(publishedAt))
+  )
+    fail()
+  return Object.freeze({
+    backupEpoch: backupEpoch as number,
+    kdfKind: kdfKind as 'recovery-key' | 'passphrase',
+    iterations: iterations as number,
+    capsuleSha256: capsuleSha256 as string,
+    sourceDeviceId: sourceDeviceId as string,
+    publishedAt: publishedAt as string,
+  })
+}
+
+/**
+ * Publishes the exact `publish-key-backup` request bytes the device worker signed. The body is
+ * sent verbatim (no reserialization) under one caller-retained Idempotency-Key; a 409 carries
+ * Core's next consecutive epoch when known.
+ */
+export async function publishSignedConfidentialKeyBackup(
+  organisationId: string,
+  signedBody: Uint8Array,
+  idempotencyKey: string
+): Promise<ConfidentialKeyBackupPublished> {
+  if (!UUID.test(idempotencyKey) || signedBody.byteLength < 2 || signedBody.byteLength > 400_000)
+    throw new Error('Invalid signed key-backup request.')
+  const text = signedBodyDecoder.decode(signedBody)
+  const parsed: unknown = JSON.parse(text)
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+    throw new Error('Invalid signed key-backup request.')
+  let hintedNextEpoch: number | null = null
+  const headerCapture: Middleware = {
+    onResponse({ response }) {
+      hintedNextEpoch = parseNextEpochHeader(response.headers.get('X-Kodera-Next-Backup-Epoch'))
+      return undefined
+    },
+  }
+  try {
+    const { data } = await coreApi().POST(
+      '/organisations/{organisation_id}/confidential/key-backup',
+      {
+        params: {
+          path: { organisation_id: organisationId },
+          header: { 'Idempotency-Key': idempotencyKey },
+        },
+        body: parsed as ConfidentialKeyBackupPublishBody,
+        bodySerializer: () => text,
+        middleware: [headerCapture],
+      }
+    )
+    return parseConfidentialKeyBackupPublished(data)
+  } catch (error) {
+    if (error instanceof ApiProblem && error.status === 409) {
+      throw new ConfidentialKeyBackupConflictError(error, hintedNextEpoch)
+    }
+    throw error
+  }
+}
+
 export async function discardConfidentialKeyBackup(
   organisationId: string
 ): Promise<{ readonly nextBackupEpoch: number | null }> {

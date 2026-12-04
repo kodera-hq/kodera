@@ -1,6 +1,6 @@
 # Worker cross-signing and security codes
 
-Status: Implemented as a local, session-scoped verification flow; server trust publication and persistent endorsement keys are deferred.
+Status: Implemented as a local, session-scoped verification flow, plus server-published device cross-signing bundles and room discovery. Account-level master keys shared across devices and durable endorsement storage are deferred.
 
 The dedicated worker owns one non-extractable ECDSA P-256 private key per organisation/account/device session. Only its raw public key, SHA-256 key identifier, canonical endorsement statements and signatures leave it. Closing, sign-out and accepted erasure retire the worker. A session key is never represented as an admitted messaging device or durable account trust root.
 
@@ -9,3 +9,9 @@ Statements are canonical JSON arrays: `["kodera-device-endorsement",1,organisati
 SAS uses HKDF-SHA-256 over a canonical, lexicographically device-ID-ordered transcript including organisation, account, both IDs/public keys and a 32-byte session nonce. Independent domain-separated decimal and vocabulary derivations yield eight unbiased four-digit groups (about 106.3 comparison bits) and seven entries from a fixed 64-word vocabulary (42 comparison bits). The short tuple alone is weaker; users compare every decimal group over an independent trusted channel. Identical IDs/keys, malformed public keys and nonce fail closed. Local calculations do not prove remote possession or network provenance.
 
 No network API or mock response is used: all inputs are explicit public peer descriptors. Acceptance tests cover canonical ordering, context/nonce sensitivity, key non-extractability, signature/target/principal/time binding, self-loop rejection, malformed data, document-context refusal, worker RPC shape, retirement and local UI comparison.
+
+## Server cross-signing bundles and room discovery
+
+Each admitted device publishes a revisioned bundle to Core `/confidential/verification-bundles`: an Ed25519 master key signs the self-signing statement and the self-signing key signs the device-verification statement (Core's compact sorted JSON: purpose, organisationId, membershipId, deviceId, revision, masterKey, selfSigningKey, signingKey). The device worker derives both seeds and signs the relay request (`sign-verification-bundle`); the page only sees public keys and signatures. Keys are per device, matching Core's one bundle per device. A stale revision gets 409 with `X-Kodera-Next-Verification-Revision`; the client re-signs once at that revision.
+
+`discoverConfidentialRoom` reads `/confidential/rooms/{room_id}/discovery?deviceId=` as the caller's admitted device and parses the result strictly (unique device IDs, at most one bundle per listed device, exact fields). `verifyDiscoveredDevices` does not trust the server's check: it verifies both signatures of every bundle in the browser and reports each listed device as `signed`, `invalid` or `missing`. A `signed` device gets a security code: eight four-digit groups, each a 32-bit word modulo 10,000 of SHA-256 over `kodera-cross-signing-code-v1\0{organisation}\0{device}\0` plus the raw master key. The owner sees the same code for their device after publishing. Matching codes, compared by people over a trusted channel, show both screens hold the same published key; a valid signature alone proves key possession, not who holds the device.

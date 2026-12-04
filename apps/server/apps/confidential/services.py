@@ -139,8 +139,16 @@ def publish_bundle(
         .filter(device_id=context["deviceId"])
         .first()
     )
-    if body["revision"] != (row.revision + 1 if row else 1):
-        raise RefusalError(409)
+    expected_revision = row.revision + 1 if row else 1
+    if body["revision"] != expected_revision:
+        # The next consecutive revision is public: it lets a client that keeps no local
+        # metadata republish after a lost acknowledgement or another session's publication.
+        raise RefusalError(
+            409,
+            next_verification_revision=(
+                expected_revision if expected_revision <= MAX_EPOCH else None
+            ),
+        )
     bundle = {**body, "signingKey": context["signingKey"], "membershipId": context["membershipId"]}
     if row is None:
         DeviceVerificationBundle.objects.create(
