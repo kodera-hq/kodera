@@ -342,34 +342,47 @@ const result = program.emit(undefined, (name, text) => {
   })
 })
 need(!result.emitSkipped && emitted.length === 3, 'actual storage and transport emit')
-const mutantTargets = [
-  [klass, 'publicKey'],
-  [httpClass, 'attemptHttp'],
-  ...confidentialDeviceMandatory.map((m) => [confidentialDeviceClass, m]),
-  ...roomMandatory.map((m) => [roomClass, m]),
+// Declaration-removal mutants. Each group removes its methods from the generated declaration in
+// one mutant program, and every removed method must still be refused on its own: a "does not
+// exist" diagnostic in the ABI fixture naming that method on that class. Batching per class
+// keeps the per-method evidence while type-checking four programs instead of one per method.
+const mutantGroups = [
+  [klass, ['publicKey']],
+  [httpClass, ['attemptHttp']],
+  [confidentialDeviceClass, confidentialDeviceMandatory],
+  [roomClass, roomMandatory],
 ]
-for (const [target, method] of mutantTargets) {
-  const member = target.members.find(
-    (node) => ts.isMethodDeclaration(node) && node.name.getText(source) === method
-  )
-  need(member, `actual declaration mutant member absent: ${method}`)
-  const mutated = source.text.slice(0, member.getFullStart()) + source.text.slice(member.end)
+for (const [target, methods] of mutantGroups) {
+  const members = methods.map((method) => {
+    const member = target.members.find(
+      (node) => ts.isMethodDeclaration(node) && node.name.getText(source) === method
+    )
+    need(member, `actual declaration mutant member absent: ${method}`)
+    return member
+  })
+  let mutated = source.text
+  for (const member of [...members].sort((a, b) => b.getFullStart() - a.getFullStart())) {
+    mutated = mutated.slice(0, member.getFullStart()) + mutated.slice(member.end)
+  }
   const host = ts.createCompilerHost(options)
   const original = host.getSourceFile.bind(host)
   host.getSourceFile = (name, languageVersion, onError, shouldCreateNewSourceFile) =>
     path.resolve(name) === declaration
       ? ts.createSourceFile(name, mutated, languageVersion, true)
       : original(name, languageVersion, onError, shouldCreateNewSourceFile)
-  const negative = ts.getPreEmitDiagnostics(ts.createProgram(inputs, options, host, program))
-  need(
-    negative.some(
-      (row) =>
-        (row.code === 2339 || row.code === 2551) &&
-        row.file?.fileName === abi &&
-        ts.flattenDiagnosticMessageText(row.messageText, ' ').includes(method)
-    ),
-    `declaration-removal mutant survived: ${method}`
-  )
+  const negative = ts
+    .getPreEmitDiagnostics(ts.createProgram(inputs, options, host, program))
+    .filter((row) => (row.code === 2339 || row.code === 2551) && row.file?.fileName === abi)
+    .map((row) => ts.flattenDiagnosticMessageText(row.messageText, ' '))
+  const className = target.name.text
+  for (const method of methods) {
+    need(
+      negative.some((text) =>
+        text.startsWith(`Property '${method}' does not exist on type '${className}'`)
+      ),
+      `declaration-removal mutant survived: ${className}.${method}`
+    )
+  }
 }
 
 // Cross-verify the checked-in `apps/web/src/features/confidential/native/` export and
