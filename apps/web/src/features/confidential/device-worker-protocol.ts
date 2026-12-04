@@ -1,6 +1,23 @@
 // Structural private-channel codecs. These shapes confer no Core/native authority.
+export type DeviceSigningCommand = 'sign-key-backup' | 'sign-verification-bundle'
 export type DeviceCommand =
-  'create' | 'restore' | 'prepare-registration' | 'prepare-publication' | 'attempt'
+  | 'create'
+  | 'restore'
+  | 'prepare-registration'
+  | 'prepare-publication'
+  | 'attempt'
+  | DeviceSigningCommand
+/** Public inputs only: a sealed KVKB1 capsule is ciphertext; no key, seed or URL crosses. */
+export type DeviceSigningInput =
+  | Readonly<{ backupEpoch: number; capsule: Uint8Array<ArrayBuffer> }>
+  | Readonly<{ revision: number }>
+/** Mirrors Core's 400,000-byte key-backup request bound; bodies are exact signed JSON bytes. */
+export const DEVICE_SIGNED_BODY_MAX_BYTES = 400_000
+export const DEVICE_SIGNING_CAPSULE_MIN_BYTES = 42
+export const DEVICE_SIGNING_CAPSULE_MAX_BYTES = 262_144
+export function isDeviceSigningCommand(value: unknown): value is DeviceSigningCommand {
+  return value === 'sign-key-backup' || value === 'sign-verification-bundle'
+}
 export type DeviceWorkerCode =
   | 'invalid-input'
   | 'ineligible'
@@ -31,10 +48,19 @@ export interface DeviceCommandFrame {
   readonly rpcId: number
   readonly kind: 'command'
   readonly command: DeviceCommand
+  /** Present exactly for the two signing commands. */
+  readonly input?: DeviceSigningInput
 }
 export type DeviceControlReply =
   | Readonly<{ version: 1; nonce: string; kind: 'ready' }>
   | Readonly<{ version: 1; nonce: string; rpcId: number; kind: 'result'; result: DeviceStatus }>
+  | Readonly<{
+      version: 1
+      nonce: string
+      rpcId: number
+      kind: 'signed'
+      body: Uint8Array<ArrayBuffer>
+    }>
   | Readonly<{ version: 1; nonce: string; rpcId: number; kind: 'refused'; code: DeviceWorkerCode }>
 const COMMANDS: readonly string[] = [
   'create',
@@ -42,6 +68,8 @@ const COMMANDS: readonly string[] = [
   'prepare-registration',
   'prepare-publication',
   'attempt',
+  'sign-key-backup',
+  'sign-verification-bundle',
 ]
 const STATES: readonly string[] = [
   'pre-admission',
@@ -175,8 +203,39 @@ export function parseDeviceBootstrap(value: unknown, ports: readonly unknown[]) 
   )
   return Object.freeze({ nonce: frame.nonce, control: frame.control, transport: frame.transport })
 }
+export function parseDeviceSigningInput(
+  command: DeviceSigningCommand,
+  value: unknown
+): DeviceSigningInput {
+  if (command === 'sign-verification-bundle') {
+    const input = deviceWorkerObject(value, ['revision'])
+    deviceWorkerInteger(input.revision)
+    return Object.freeze({ revision: input.revision })
+  }
+  const input = deviceWorkerObject(value, ['backupEpoch', 'capsule'])
+  deviceWorkerInteger(input.backupEpoch)
+  return Object.freeze({
+    backupEpoch: input.backupEpoch,
+    capsule: deviceWorkerBytes(
+      input.capsule,
+      DEVICE_SIGNING_CAPSULE_MIN_BYTES,
+      DEVICE_SIGNING_CAPSULE_MAX_BYTES
+    ),
+  })
+}
 export function parseDeviceCommand(value: unknown, nonce: string): DeviceCommandFrame {
-  const frame = deviceWorkerObject(value, ['version', 'nonce', 'rpcId', 'kind', 'command'])
+  deviceWorkerNeed(value !== null && typeof value === 'object')
+  const command = Object.getOwnPropertyDescriptor(value, 'command')
+  const signing =
+    command !== undefined && 'value' in command && isDeviceSigningCommand(command.value)
+  const frame = deviceWorkerObject(value, [
+    'version',
+    'nonce',
+    'rpcId',
+    'kind',
+    'command',
+    ...(signing ? ['input'] : []),
+  ])
   correlation(frame, nonce)
   deviceWorkerInteger(frame.rpcId)
   deviceWorkerNeed(
@@ -184,13 +243,15 @@ export function parseDeviceCommand(value: unknown, nonce: string): DeviceCommand
       typeof frame.command === 'string' &&
       COMMANDS.includes(frame.command)
   )
-  return Object.freeze({
-    version: 1,
+  const base = {
+    version: 1 as const,
     nonce,
     rpcId: frame.rpcId,
-    kind: 'command',
+    kind: 'command' as const,
     command: frame.command as DeviceCommand,
-  })
+  }
+  if (!isDeviceSigningCommand(frame.command)) return Object.freeze(base)
+  return Object.freeze({ ...base, input: parseDeviceSigningInput(frame.command, frame.input) })
 }
 export function parseDeviceStatus(value: unknown): DeviceStatus {
   const keys = ['version', 'state', 'nativeGeneration', 'hostGeneration']
@@ -222,16 +283,24 @@ export function parseDeviceControlReply(value: unknown, nonce: string): DeviceCo
     correlation(frame, nonce)
     return Object.freeze({ version: 1, nonce, kind: 'ready' })
   }
-  deviceWorkerNeed(kind.value === 'result' || kind.value === 'refused')
+  deviceWorkerNeed(kind.value === 'result' || kind.value === 'refused' || kind.value === 'signed')
   const frame = deviceWorkerObject(value, [
     'version',
     'nonce',
     'rpcId',
     'kind',
-    kind.value === 'result' ? 'result' : 'code',
+    kind.value === 'result' ? 'result' : kind.value === 'signed' ? 'body' : 'code',
   ])
   correlation(frame, nonce)
   deviceWorkerInteger(frame.rpcId)
+  if (kind.value === 'signed')
+    return Object.freeze({
+      version: 1,
+      nonce,
+      rpcId: frame.rpcId,
+      kind: 'signed',
+      body: deviceWorkerBytes(frame.body, 2, DEVICE_SIGNED_BODY_MAX_BYTES),
+    })
   if (kind.value === 'result')
     return Object.freeze({
       version: 1,

@@ -2320,7 +2320,7 @@ the template cards and their starter-content previews.
 | Key | Text |
 | --- | --- |
 | `console.security.settings.title` | Sécurité et connexion |
-| `console.security.settings.status` | État : vérification locale et archives chiffrées conservées par vos soins. Le stockage serveur des sauvegardes de clés et la signature croisée durable du compte ne sont pas disponibles. |
+| `console.security.settings.status` | État : les sauvegardes de clés chiffrées peuvent être stockées sur le serveur sous forme d’archives opaques signées par l’appareil admis de ce navigateur, et les appareils publient leurs lots de signature croisée. La comparaison des codes de sécurité reste une étape humaine par un canal de confiance. |
 | `console.security.settings.error` | L’opération a été refusée. Vérifiez les informations de l’autre appareil, le mode de récupération et le fichier, puis ouvrez une nouvelle session locale si nécessaire. |
 | `console.security.settings.restored` | Archive restaurée localement. Une autorisation serveur actuelle et la validation de l’appareil restent nécessaires avant utilisation. |
 | `console.security.settings.start` | Ouvrir une session de sécurité locale |
@@ -2362,6 +2362,31 @@ the template cards and their starter-content previews.
 | `console.security.settings.server-backup-publish` | Publier la sauvegarde chiffrée sur le serveur |
 | `console.security.settings.server-backup-published` | Archive de sauvegarde chiffrée publiée sur le serveur à l’époque {epoch}. |
 | `console.security.settings.server-backup-restore` | Restaurer depuis la sauvegarde serveur |
+| `console.security.settings.device` | Appareil confidentiel de ce navigateur |
+| `console.security.settings.device-help` | La signature reste dans le processus dédié à l’appareil de ce navigateur : la clé de l’appareil, sa graine d’enveloppe et les graines de signature croisée n’atteignent jamais cette page. Déverrouillez l’appareil admis pour signer une sauvegarde serveur ou publier son lot de signature croisée. |
+| `console.security.settings.device-unlock` | Déverrouiller l’appareil confidentiel de ce navigateur |
+| `console.security.settings.device-locked` | Verrouillé. Déverrouillez-le pour signer les sauvegardes serveur et les lots de signature croisée. |
+| `console.security.settings.device-busy` | Opération en cours avec l’appareil confidentiel… |
+| `console.security.settings.device-ready` | Déverrouillé : l’appareil admis de ce navigateur peut signer. |
+| `console.security.settings.device-not-admitted` | L’appareil de ce navigateur n’est pas encore admis par le serveur ; il ne peut pas signer. |
+| `console.security.settings.device-restore-required` | La session de l’appareil a été fermée. Déverrouillez-le de nouveau avant de signer. |
+| `console.security.settings.device-unavailable` | Aucun appareil confidentiel n’est disponible dans cette session. |
+| `console.security.settings.device-required` | Déverrouillez l’appareil confidentiel de ce navigateur pour publier la sauvegarde sur le serveur. |
+| `console.security.settings.bundle-publish` | Publier le lot de signature croisée |
+| `console.security.settings.bundle-published` | Lot de signature croisée publié (révision {revision}). |
+| `console.security.settings.own-code` | Code de sécurité de cet appareil |
+| `console.security.settings.own-code-help` | Lisez ces huit groupes à l’autre personne par un canal de confiance. Sa vérification du salon doit afficher les mêmes groupes pour cet appareil. Des codes identiques prouvent que les deux écrans voient la même clé publiée, pas qui détient l’appareil. |
+| `console.security.settings.room` | Vérifier un salon confidentiel |
+| `console.security.settings.room-help` | Liste les appareils que le serveur indique pour l’époque actuelle du salon et vérifie dans ce navigateur chaque lot de signature croisée publié. Publiez d’abord le lot de cet appareil : la vérification s’effectue en tant que cet appareil. |
+| `console.security.settings.room-id` | Identifiant du salon ou du canal confidentiel |
+| `console.security.settings.room-check` | Vérifier les appareils du salon |
+| `console.security.settings.room-epoch` | Époque {epoch}, validation acceptée n° {sequence}. |
+| `console.security.settings.room-rekey` | Un participant est parti : le salon doit renouveler ses clés avant le prochain message. |
+| `console.security.settings.room-device` | Appareil {device} |
+| `console.security.settings.room-this-device` | Cet appareil |
+| `console.security.settings.room-signed` | Signatures du lot valides (révision {revision}) |
+| `console.security.settings.room-missing` | Aucun lot de signature croisée publié |
+| `console.security.settings.room-invalid` | Signatures du lot invalides : ne faites pas confiance à cet appareil |
 | `console.security.settings.loading` | Chargement des réglages de sécurité… |
 
 | `console.workspace.directs.action-accept` | Accepter et rejoindre |

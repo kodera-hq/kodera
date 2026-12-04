@@ -234,11 +234,13 @@ class RefusalError(ValueError):
         kind: str | None = None,
         *,
         next_backup_epoch: int | None = None,
+        next_verification_revision: int | None = None,
     ) -> None:
         super().__init__("confidential transport refused")
         self.status = status
         self.kind = kind
         self.next_backup_epoch = next_backup_epoch
+        self.next_verification_revision = next_verification_revision
 
 
 def _uuid(value: Any) -> UUID:

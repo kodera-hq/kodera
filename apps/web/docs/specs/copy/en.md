@@ -2306,7 +2306,7 @@ the template cards and their starter-content previews.
 | Key | Text |
 | --- | --- |
 | `console.security.settings.title` | Security and sign-in |
-| `console.security.settings.status` | Status: local verification and user-held encrypted archives. Server key-backup storage and durable account cross-signing are not available. |
+| `console.security.settings.status` | Status: encrypted key backups can be stored on the server as opaque archives signed by this browser’s admitted device, and devices publish cross-signing bundles. Comparing security codes remains a human step over a trusted channel. |
 | `console.security.settings.error` | The operation was refused. Check the peer details, recovery method and file, then start a new local session if needed. |
 | `console.security.settings.restored` | Archive restored locally. Current server authority and device validation are still required before use. |
 | `console.security.settings.start` | Start local security session |
@@ -2348,6 +2348,31 @@ the template cards and their starter-content previews.
 | `console.security.settings.server-backup-publish` | Publish sealed backup to server |
 | `console.security.settings.server-backup-published` | Encrypted key backup archive published to server at epoch {epoch}. |
 | `console.security.settings.server-backup-restore` | Restore from server backup |
+| `console.security.settings.device` | Confidential device on this browser |
+| `console.security.settings.device-help` | Signing stays inside this browser’s dedicated device worker: the device key, its wrapping seed and the cross-signing seeds never reach this page. Unlock the admitted device to sign a server backup or publish its cross-signing bundle. |
+| `console.security.settings.device-unlock` | Unlock this browser’s confidential device |
+| `console.security.settings.device-locked` | Locked. Unlock it to sign server backups and cross-signing bundles. |
+| `console.security.settings.device-busy` | Working with the confidential device… |
+| `console.security.settings.device-ready` | Unlocked: this browser’s admitted device can sign. |
+| `console.security.settings.device-not-admitted` | This browser’s device is not admitted by the server yet, so it cannot sign. |
+| `console.security.settings.device-restore-required` | The device session was closed. Unlock it again before signing. |
+| `console.security.settings.device-unavailable` | No confidential device is available in this session. |
+| `console.security.settings.device-required` | Unlock this browser’s confidential device to publish the backup to the server. |
+| `console.security.settings.bundle-publish` | Publish cross-signing bundle |
+| `console.security.settings.bundle-published` | Cross-signing bundle published (revision {revision}). |
+| `console.security.settings.own-code` | This device’s security code |
+| `console.security.settings.own-code-help` | Read these eight groups to the other person over a trusted channel. Their room check must show the same groups for this device. Matching codes prove both screens see the same published key, not who holds the device. |
+| `console.security.settings.room` | Check a confidential room |
+| `console.security.settings.room-help` | Lists the devices the server reports for the room’s current epoch and verifies each published cross-signing bundle in this browser. Publish this device’s bundle first: the check runs as this device. |
+| `console.security.settings.room-id` | Confidential room or channel ID |
+| `console.security.settings.room-check` | Check room devices |
+| `console.security.settings.room-epoch` | Epoch {epoch}, accepted commit {sequence}. |
+| `console.security.settings.room-rekey` | A participant left: the room must rotate its keys before the next message. |
+| `console.security.settings.room-device` | Device {device} |
+| `console.security.settings.room-this-device` | This device |
+| `console.security.settings.room-signed` | Bundle signatures valid (revision {revision}) |
+| `console.security.settings.room-missing` | No cross-signing bundle published |
+| `console.security.settings.room-invalid` | Bundle signatures invalid: do not trust this device |
 | `console.security.settings.loading` | Loading security settings… |
 
 | `console.workspace.directs.action-accept` | Accept and join |

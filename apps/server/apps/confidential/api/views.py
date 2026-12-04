@@ -242,6 +242,8 @@ def _problem(failure: services.RefusalError, request_id: str, operation_id: str)
     )
     if failure.next_backup_epoch is not None:
         response["X-Kodera-Next-Backup-Epoch"] = str(failure.next_backup_epoch)
+    if failure.next_verification_revision is not None:
+        response["X-Kodera-Next-Verification-Revision"] = str(failure.next_verification_revision)
     if failure.status == 401:
         response["WWW-Authenticate"] = "Bearer"
     if failure.status == 503:
