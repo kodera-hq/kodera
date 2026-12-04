@@ -41,6 +41,8 @@ const mocks = vi.hoisted(() => ({
   },
   stamp: {},
   listeners: new Set<() => void>(),
+  /** Subscribers of the mocked facade, notified after each action like the real one. */
+  deviceListeners: new Set<() => void>(),
 }))
 vi.mock('../../auth/AuthProvider', () => {
   const lifetime = {
@@ -89,15 +91,30 @@ vi.mock('../confidential/confidential-discovery-http', async (importOriginal) =>
 })
 vi.mock('../confidential/device-worker-client', async (importOriginal) => {
   const actual = (await importOriginal()) as Record<string, unknown>
+  const notified =
+    (action: (...args: unknown[]) => Promise<unknown>) =>
+    async (...args: unknown[]) => {
+      try {
+        return await action(...args)
+      } finally {
+        for (const listener of [...mocks.deviceListeners]) listener()
+      }
+    }
   const facade = {
     create: vi.fn(),
-    restore: (...args: unknown[]) => mocks.deviceRestore(...args),
+    restore: notified((...args) => mocks.deviceRestore(...args)),
     prepareRegistration: vi.fn(),
     preparePublication: vi.fn(),
     attempt: vi.fn(),
-    signKeyBackup: (...args: unknown[]) => mocks.signKeyBackup(...args),
-    signVerificationBundle: (...args: unknown[]) => mocks.signBundle(...args),
+    signKeyBackup: notified((...args) => mocks.signKeyBackup(...args)),
+    signVerificationBundle: notified((...args) => mocks.signBundle(...args)),
     getSnapshot: () => mocks.deviceSnapshot,
+    subscribe: (listener: () => void) => {
+      mocks.deviceListeners.add(listener)
+      return () => {
+        mocks.deviceListeners.delete(listener)
+      }
+    },
     close: vi.fn(),
   }
   return { ...actual, useConfidentialDevice: () => facade }
@@ -204,6 +221,7 @@ beforeEach(async () => {
   })
   mocks.discardRemote.mockResolvedValue({ nextBackupEpoch: 2 })
   mocks.deviceSnapshot = { phase: 'idle', status: null, code: null }
+  mocks.deviceListeners.clear()
   mocks.deviceRestore.mockResolvedValue({ ok: false, code: 'restore-required' })
   mocks.signedCapsules = []
   mocks.signKeyBackup.mockImplementation(async (backupEpoch: number, capsule: Uint8Array) => {
