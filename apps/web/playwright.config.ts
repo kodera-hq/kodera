@@ -82,10 +82,10 @@ export default defineConfig({
       },
     },
     {
-      // Vite's process lock ignores outDir and port. These previews intentionally share
-      // a project; separate output directories and strict ports keep them isolated.
+      // Vite's CLI lock ignores outDir and port. This build and preview can share the
+      // project with worker builds; separate output directories and strict ports isolate them.
       command:
-        'npx vite build --outDir dist-journey && ' +
+        'npx vite build --outDir dist-journey --bypass-lock && ' +
         `npx vite preview --outDir dist-journey --port ${JOURNEY_PORT} --strictPort --bypass-lock`,
       url: JOURNEY_URL,
       reuseExistingServer: !process.env.CI,
