@@ -2239,7 +2239,7 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
     carol.store.close()
   })
 
-  it('validates rosters against every binding a superseded parked commit retains, live during CAS and on restore', async () => {
+  it('validates rosters against every binding a superseded parked commit retains, live during CAS, on restore and while a restore opens', async () => {
     const alice = await provisionStoreBackedPeer(
       OWNER_ALICE,
       MEMBER_ALICE,
@@ -2300,9 +2300,18 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
       { deviceId: bob.deviceId, publicKey: bobOtherKey.publicKey },
     ]
     let onWrite: (() => void) | undefined
+    // One-shot hook in the host's next `checkCurrent` callback (for `restoreRoom`, its opening
+    // fence: the first host code to run, before the actor has finished opening the room).
+    let onHostCheck: (() => void) | undefined
     const newAliceRoom = () =>
       new BrowserConfidentialRoom(
         alice.makeRoomHost(ROOM_R4, {
+          current: () => {
+            const hook = onHostCheck
+            onHostCheck = undefined
+            hook?.()
+            return true
+          },
           onRoomStoreWriteStarted: () => {
             const hook = onWrite
             onWrite = undefined
@@ -2420,6 +2429,65 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
     ).rejects.toBe('UnauthorisedDevice')
     rebound.close()
     rebound.free()
+
+    // 3. Restart under the consistent roster, with roster syncs racing the restore: a sync that
+    // rebinds Bob's ID, then one that omits Bob. Bob's binding exists only in the checkpoint's
+    // nested rollback directories, so it must be in the busy binding view before any host code
+    // runs: the rebinding sync quarantines at once (`UnauthorisedDevice`, not a queued `Busy` that
+    // the omission would then erase), and the restore never publishes the staged rotation.
+    const syncRacingRestore = (room: BrowserConfidentialRoom) => {
+      const results: string[] = []
+      for (const roster of [reboundRoster, acRoster]) {
+        try {
+          room.rotateEpoch(roster).catch(() => undefined)
+          results.push('accepted')
+        } catch (err) {
+          results.push(String(err))
+        }
+      }
+      return results
+    }
+    // a. Inside the restore's opening `checkCurrent` callback.
+    const racedInFence = newAliceRoom()
+    let inFence: string[] = []
+    onHostCheck = () => {
+      inFence = syncRacingRestore(racedInFence)
+    }
+    await expect(
+      racedInFence.restoreRoom(
+        alice.publicKey,
+        3,
+        stored.generation,
+        stored.checkpoint,
+        alice.seed,
+        acRoster
+      )
+    ).rejects.toBe('RestoreRequired')
+    expect(onHostCheck).toBeUndefined()
+    expect(inFence[0]).toBe('UnauthorisedDevice')
+    expect(() => racedInFence.pendingCommit()).toThrow('RestoreRequired')
+    racedInFence.close()
+    racedInFence.free()
+    // b. Synchronously, after `restoreRoom` returns and before its body runs.
+    const racedAfterCall = newAliceRoom()
+    const restoring = racedAfterCall.restoreRoom(
+      alice.publicKey,
+      3,
+      stored.generation,
+      stored.checkpoint,
+      alice.seed,
+      acRoster
+    )
+    const afterCall = syncRacingRestore(racedAfterCall)
+    await expect(restoring).rejects.toBe('RestoreRequired')
+    expect(afterCall[0]).toBe('UnauthorisedDevice')
+    expect(() => racedAfterCall.pendingCommit()).toThrow('RestoreRequired')
+    racedAfterCall.close()
+    racedAfterCall.free()
+    const storedAfterRacedRestores = (await alice.store.read(aliceScope))!
+    expect(storedAfterRacedRestores.generation).toBe(stored.generation)
+    expect(toHex(storedAfterRacedRestores.checkpoint)).toBe(toHex(stored.checkpoint))
+
     // Positive control: the same checkpoint restores under a consistent roster and releases.
     aRoom = await restoreAlice(3, acRoster)
     expect((aRoom.pendingCommit() as { id: string } | null)?.id).toBe(rotation.pendingCommitId)

@@ -28,7 +28,7 @@
     },
     {
       "path": "packages/kodera-rs/src/browser_room_bindings.rs",
-      "sha256": "f16c2d511d5def48509b9e64f72e1462c6a1819f13a000806b41ec0166bc40be"
+      "sha256": "cfcb153e4b70e4eb5f8ed89b924a2a4234b08eeb7a80d379b9b5b948ff0c4b61"
     },
     {
       "path": "packages/kodera-rs/src/browser_room_host.rs",
@@ -612,8 +612,8 @@
     },
     {
       "path": "kodera_rs_bg.wasm",
-      "bytes": 3992831,
-      "sha256": "76d13f4db3ee8e672f28bb488fbc5f873cfe44091268366aa4eda4eddf68b8d7"
+      "bytes": 3993471,
+      "sha256": "441e86784f94c85f678c079955a19991a950bd6f4baa885a5001e7ea08950223"
     },
     {
       "path": "kodera_rs_bg.wasm.d.ts",

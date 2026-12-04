@@ -119,6 +119,18 @@ impl RoomActor {
     }
 }
 
+/// The busy binding view: every ID/key binding the room can still publish under (live roster,
+/// leaf directory and the rollback directories of an outer and a nested pending commit).
+fn binding_view(live: &LiveRoom) -> BTreeMap<RelayId, Ed25519PublicKey> {
+    let mut view = BTreeMap::new();
+    for map in live.known_bindings() {
+        for (id, pk) in map {
+            view.insert(id.clone(), *pk);
+        }
+    }
+    view
+}
+
 impl RoomOp {
     fn active(&self) -> Result<(), RoomFailure> {
         if self.actor.closed.get() {
@@ -314,12 +326,7 @@ impl RoomOp {
             .known_directory
             .try_borrow_mut()
             .map_err(|_| RoomFailure::Busy)?;
-        known.clear();
-        for map in live.known_bindings() {
-            for (id, pk) in map {
-                known.insert(id.clone(), *pk);
-            }
-        }
+        *known = binding_view(live);
         Ok(())
     }
 
@@ -862,78 +869,84 @@ impl BrowserConfidentialRoom {
         let roster = snapshot_roster_map(&authorised_roster).map_err(RoomFailure::js)?;
         verify_own_roster_entry(&roster, &self.actor.binding.device_id, &dev_key)
             .map_err(RoomFailure::js)?;
+        // Decode and validate the checkpoint before the operation begins, so that every binding
+        // it retains (live, outer and nested rollback directories) is in the busy binding view
+        // before any host callback (the opening `checkCurrent`) or synchronous roster sync can
+        // deliver a roster. A roster contradicting a checkpoint-only binding then quarantines at
+        // once instead of being queued, and a later omission cannot erase the contradiction. A
+        // decode failure is kept and reported after the opening fence, as before.
+        let fallback_view = roster.clone();
+        let binding = &self.actor.binding;
+        let decoded: Result<LiveRoom, RoomFailure> = (|| {
+            Ok(if gen_val == 1 {
+                let (anchor, kms1) = decode_kri1(&room_bytes)?;
+                let last_seq = match &anchor {
+                    InitialAnchor::Creator => {
+                        if epoch_val != 0 {
+                            return Err(RoomFailure::EpochMismatch);
+                        }
+                        0
+                    }
+                    InitialAnchor::Welcome {
+                        epoch: w_ep,
+                        sequence: w_seq,
+                        ..
+                    } => {
+                        if *w_ep != epoch_val {
+                            return Err(RoomFailure::EpochMismatch);
+                        }
+                        *w_seq
+                    }
+                };
+                let room_keys = derive_room_keys(&binding.room, &seed.0)?;
+                let auth_keys: HashSet<Ed25519PublicKey> = roster.values().copied().collect();
+                let session = OpenMlsSession::restore_checkpoint(
+                    binding.room.clone(),
+                    dev_key,
+                    epoch_val,
+                    1,
+                    auth_keys,
+                    &kms1,
+                    &room_keys.kms1_key.0,
+                )
+                .map_err(RoomFailure::from)?;
+                let leaf_directory = roster.clone();
+                LiveRoom {
+                    session,
+                    wrapping_seed: seed,
+                    anchor,
+                    generation: 1,
+                    last_sequence: last_seq,
+                    roster,
+                    leaf_directory,
+                    seen_mls_digests: Vec::new(),
+                    next_megolm_sender_epoch: 1,
+                    min_megolm_epoch_by_sender: BTreeMap::new(),
+                    known_megolm_session_ids: BTreeSet::new(),
+                    outbound_megolm: None,
+                    inbound_megolm: BTreeMap::new(),
+                    pending_commit: None,
+                    unacknowledged_receipts: Vec::new(),
+                }
+            } else {
+                let kdr1 = SealedDurableMlsRoom::from_bytes(&room_bytes)
+                    .map_err(|_| RoomFailure::InvalidInput)?;
+                LiveRoom::restore_kdr1(binding, dev_key, epoch_val, gen_val, &kdr1, seed, roster)?
+            })
+        })();
         let op = self.actor.begin(false).map_err(RoomFailure::js)?;
         *self
             .actor
             .known_directory
             .try_borrow_mut()
-            .map_err(|_| RoomFailure::Busy.js())? = roster.clone();
+            .map_err(|_| RoomFailure::Busy.js())? = match &decoded {
+            Ok(live) => binding_view(live),
+            Err(_) => fallback_view,
+        };
         Ok(future_to_promise(async move {
             let outcome = (|| {
                 op.fence(Some(&dev_key), Some(epoch_val), gen_val)?;
-                let live = if gen_val == 1 {
-                    let (anchor, kms1) = decode_kri1(&room_bytes)?;
-                    let last_seq = match &anchor {
-                        InitialAnchor::Creator => {
-                            if epoch_val != 0 {
-                                return Err(RoomFailure::EpochMismatch);
-                            }
-                            0
-                        }
-                        InitialAnchor::Welcome {
-                            epoch: w_ep,
-                            sequence: w_seq,
-                            ..
-                        } => {
-                            if *w_ep != epoch_val {
-                                return Err(RoomFailure::EpochMismatch);
-                            }
-                            *w_seq
-                        }
-                    };
-                    let room_keys = derive_room_keys(&op.actor.binding.room, &seed.0)?;
-                    let auth_keys: HashSet<Ed25519PublicKey> = roster.values().copied().collect();
-                    let session = OpenMlsSession::restore_checkpoint(
-                        op.actor.binding.room.clone(),
-                        dev_key,
-                        epoch_val,
-                        1,
-                        auth_keys,
-                        &kms1,
-                        &room_keys.kms1_key.0,
-                    )
-                    .map_err(RoomFailure::from)?;
-                    let leaf_directory = roster.clone();
-                    LiveRoom {
-                        session,
-                        wrapping_seed: seed,
-                        anchor,
-                        generation: 1,
-                        last_sequence: last_seq,
-                        roster,
-                        leaf_directory,
-                        seen_mls_digests: Vec::new(),
-                        next_megolm_sender_epoch: 1,
-                        min_megolm_epoch_by_sender: BTreeMap::new(),
-                        known_megolm_session_ids: BTreeSet::new(),
-                        outbound_megolm: None,
-                        inbound_megolm: BTreeMap::new(),
-                        pending_commit: None,
-                        unacknowledged_receipts: Vec::new(),
-                    }
-                } else {
-                    let kdr1 = SealedDurableMlsRoom::from_bytes(&room_bytes)
-                        .map_err(|_| RoomFailure::InvalidInput)?;
-                    LiveRoom::restore_kdr1(
-                        &op.actor.binding,
-                        dev_key,
-                        epoch_val,
-                        gen_val,
-                        &kdr1,
-                        seed,
-                        roster,
-                    )?
-                };
+                let live = decoded?;
                 op.sync_known(&live)?;
                 op.fence(
                     Some(&live.session.device_key()),
