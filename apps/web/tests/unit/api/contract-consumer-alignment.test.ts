@@ -27,11 +27,11 @@ const contactType = 'https://kodera.io/problems/owner-claim-contact-unverified'
 const serviceType = 'https://kodera.io/problems/service-unavailable'
 const expectedLock = {
   repository: 'kodera-hq/kodera',
-  ref: 'blob:67bc6adbb803c26e012737b605c6467e1129eb49',
-  blob: '67bc6adbb803c26e012737b605c6467e1129eb49',
+  ref: 'blob:668bc6c2725dbb1c8d2607ecf21fca5a3eb980ed',
+  blob: '668bc6c2725dbb1c8d2607ecf21fca5a3eb980ed',
   path: 'packages/api-contract/core-api.openapi.yaml',
-  version: '0.71.0',
-  sha256: 'fdb2ac9cb485aa719ee459302eb0d23a70a9fc3bedb56118369fafa5a73fbfb5',
+  version: '0.72.0',
+  sha256: '1ad79daf33a9b66a66835f08a1bd1613e9adaee07ed1352d46a9378b10320b0f',
 }
 const blobOidPattern = /^[0-9a-f]{40}(?![\s\S])/
 const maxPinnedBlobBytes = 4 * 1024 * 1024
@@ -222,7 +222,7 @@ describe('the immutable contract consumer', () => {
       }))
     ).toThrow('pinned git blob bytes')
     const staleVersion = Buffer.from(
-      raw.toString('utf8').replace('  version: 0.71.0', '  version: 0.51.0'),
+      raw.toString('utf8').replace('  version: 0.72.0', '  version: 0.51.0'),
       'utf8'
     )
     expect(() =>

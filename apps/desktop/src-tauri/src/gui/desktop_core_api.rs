@@ -30,6 +30,7 @@ const EXPOSED_CORE_HEADERS: &[&str] = &[
     "www-authenticate",
     "x-job-id",
     "x-kodera-next-backup-epoch",
+    "x-kodera-next-verification-revision",
     "x-request-id",
 ];
 
@@ -658,8 +659,8 @@ mod tests {
             .iter()
             .map(|name| (*name).to_owned())
             .collect();
-        assert_eq!(EXPOSED_CORE_HEADERS.len(), 11);
-        assert_eq!(server_headers.len(), 11);
+        assert_eq!(EXPOSED_CORE_HEADERS.len(), 12);
+        assert_eq!(server_headers.len(), 12);
         assert_eq!(native_headers, server_headers);
     }
 
