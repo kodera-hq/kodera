@@ -27320,6 +27320,15 @@ components:
           minLength: 24
           maxLength: 349528
           pattern: ^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$
+        roster:
+          type: array
+          minItems: 1
+          maxItems: 128
+          items:
+            $ref: '#/components/schemas/ConfidentialDevice'
+          description: Commit and Welcome envelopes of an MLS room carry the devices accepted at the envelope's
+            own epoch, so a member that was offline applies each membership change against that epoch's members
+            rather than the head roster. Absent on application envelopes.
       examples:
       - id: 01950000-0000-7000-8000-0000000000a1
         kind: application

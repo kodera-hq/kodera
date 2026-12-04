@@ -45,6 +45,7 @@ import {
 import type { ConfidentialBoundary } from './room-boundary'
 
 const SYNC_INTERVAL_MS = 5_000
+const IDENTITY_RETRY_MS = 200
 const PILL: Record<ConfidentialBoundary, StatusPillState> = {
   'confidential-verified': 'success',
   'confidential-unverified': 'warning',
@@ -123,6 +124,7 @@ export default function ConfidentialChannelPanel(props: ConfidentialChannelPanel
     <ChannelRoom
       key={`${props.organisationId}:${props.channelId}`}
       {...props}
+      deviceReady={deviceView.phase === 'ready'}
       device={device}
       copy={copy}
       header={header}
@@ -137,12 +139,19 @@ type Resolution =
 function ChannelRoom(
   props: ConfidentialChannelPanelProps & {
     device: ConfidentialDeviceClient
+    /** The facade runs no other device request now. */
+    deviceReady: boolean
     copy: ConfidentialChannelCopy
     header: Header
   }
 ) {
-  const { device, copy, organisationId, channelId } = props
-  const [identity, setIdentity] = useState<ConfidentialDeviceIdentity | null | 'failed'>(null)
+  const { device, deviceReady, copy, organisationId, channelId } = props
+  const [identity, setIdentity] = useState<ConfidentialDeviceIdentity | null | 'busy' | 'failed'>(
+    null
+  )
+  const [identityAttempt, setIdentityAttempt] = useState(0)
+  /** The attempt the facade refused as busy (each refusal is a new value, so it re-runs). */
+  const [busyAttempt, setBusyAttempt] = useState<number | null>(null)
   const [resolution, setResolution] = useState<Resolution>({ kind: 'resolving' })
   const [attempt, setAttempt] = useState(0)
   const [creating, setCreating] = useState(false)
@@ -153,14 +162,22 @@ function ChannelRoom(
   useEffect(() => {
     let live = true
     void deviceRoomIdentity(deviceRoomPort(device), channelId).then((found) => {
-      if (live) setIdentity(found ?? 'failed')
+      if (!live) return
+      setIdentity(found ?? 'failed')
+      setBusyAttempt(found === 'busy' ? identityAttempt : null)
     })
     return () => {
       live = false
     }
-  }, [device, channelId])
+  }, [device, channelId, identityAttempt])
+  // The facade refused because another device request was running: ask again once it is free.
+  useEffect(() => {
+    if (busyAttempt === null || !deviceReady) return
+    const timer = setTimeout(() => setIdentityAttempt(busyAttempt + 1), IDENTITY_RETRY_MS)
+    return () => clearTimeout(timer)
+  }, [busyAttempt, deviceReady])
 
-  const deviceId = identity !== null && identity !== 'failed' ? identity.deviceId : null
+  const deviceId = typeof identity === 'object' && identity !== null ? identity.deviceId : null
   useEffect(() => {
     if (deviceId === null) return
     const abort = new AbortController()
@@ -214,7 +231,7 @@ function ChannelRoom(
       </Shell>
     )
   }
-  if (identity === null || resolution.kind === 'resolving') {
+  if (identity === null || identity === 'busy' || resolution.kind === 'resolving') {
     return (
       <Shell copy={copy}>
         {props.header('confidential-unavailable', null)}
@@ -271,33 +288,45 @@ function RoomSurface(
   }
 ) {
   const { device, identity, roomId, organisationId, channelId } = props
+  // Keyed by value: a repeated identity lookup returns an equal identity, not a new room.
+  const { deviceId, signingKey } = identity
   const controller = useMemo(
     () =>
       new ConfidentialRoomController({
         roomId,
-        deviceId: identity.deviceId,
-        signingKey: identity.signingKey,
+        deviceId,
+        signingKey,
         channelId,
         port: deviceRoomPort(device),
         relay: channelRoomRelay({
           organisationId,
           channelId,
           roomId,
-          deviceId: identity.deviceId,
+          deviceId,
           device,
         }),
-        trust: channelTrustStore(organisationId, identity.deviceId),
+        trust: channelTrustStore(organisationId, deviceId),
       }),
-    [device, identity, roomId, organisationId, channelId]
+    [device, deviceId, signingKey, roomId, organisationId, channelId]
   )
+  // Closing is deferred one task: StrictMode runs cleanup and setup again at once with the same
+  // controller, which must stay open (a closed controller refuses every later request).
+  const closing = useRef<{
+    controller: ConfidentialRoomController
+    timer: ReturnType<typeof setTimeout>
+  } | null>(null)
   useEffect(() => {
+    if (closing.current?.controller === controller) {
+      clearTimeout(closing.current.timer)
+      closing.current = null
+    }
     void controller.sync()
     const timer = setInterval(() => {
       if (document.visibilityState !== 'hidden') void controller.sync()
     }, SYNC_INTERVAL_MS)
     return () => {
       clearInterval(timer)
-      controller.close()
+      closing.current = { controller, timer: setTimeout(() => controller.close(), 0) }
     }
   }, [controller])
   return <RoomView {...props} controller={controller} />
@@ -467,7 +496,9 @@ function Timeline(props: { view: ConfidentialRoomSnapshot; copy: ConfidentialCha
                   ? copy.sending
                   : item.state === 'failed'
                     ? copy.failed
-                    : copy.delivered}
+                    : item.unsaved
+                      ? copy.unsaved
+                      : copy.delivered}
               </span>
             ) : null}
           </span>

@@ -14644,6 +14644,8 @@ export interface components {
              * @description Canonical padded standard base64; decoded size 16 through 262144 bytes.
              */
             ciphertext: string;
+            /** @description Commit and Welcome envelopes of an MLS room carry the devices accepted at the envelope's own epoch, so a member that was offline applies each membership change against that epoch's members rather than the head roster. Absent on application envelopes. */
+            roster?: components["schemas"]["ConfidentialDevice"][];
         };
         /**
          * @description A protocol stream continuation, not a generic CursorPage. At most 100 envelopes and 512 KiB of raw ciphertext are returned. Continue with after=nextAfter while hasMore is true. Sequence gaps may belong to another device Welcome and do not grant access to it. New or rejoining devices receive no pre-admission history. Examples use public zero-byte wire placeholders, not valid protocol ciphertext, private keys or cryptographic evidence.

@@ -106,15 +106,36 @@ export interface ConfidentialEnvelopeAccepted {
   readonly sequence: number
   readonly epoch: number
 }
+/** A roster member with its canonical base64 signing key (for verification comparison). */
+export type RelayRosterEntry = RoomRosterEntry & { readonly signingKey: string }
+/**
+ * A feed envelope. A commit or Welcome carries, when Core recorded it, the roster Core accepted
+ * at that envelope's epoch: a member catching up over several membership changes checks each
+ * one against the devices the room really had then, not against the head roster.
+ */
+export interface RelayEnvelope extends RoomEnvelope {
+  readonly roster?: readonly RelayRosterEntry[]
+}
 export interface ConfidentialEnvelopePage {
   readonly roomId: string
   readonly epoch: number
   readonly rekeyRequired: boolean
   readonly hasMore: boolean
   readonly nextAfter: number
-  /** Current roster with canonical base64 signing keys (for verification comparison). */
-  readonly devices: readonly (RoomRosterEntry & { readonly signingKey: string })[]
-  readonly envelopes: readonly RoomEnvelope[]
+  /** Current (head) roster. */
+  readonly devices: readonly RelayRosterEntry[]
+  readonly envelopes: readonly RelayEnvelope[]
+}
+/** The envelope as the device worker accepts it (the roster travels as its own field). */
+export function workerEnvelope(envelope: RelayEnvelope): RoomEnvelope {
+  return Object.freeze({
+    id: envelope.id,
+    kind: envelope.kind,
+    epoch: envelope.epoch,
+    sequence: envelope.sequence,
+    senderDeviceId: envelope.senderDeviceId,
+    ciphertext: envelope.ciphertext,
+  })
 }
 
 export function parseConfidentialRoomCreated(value: unknown): ConfidentialRoomCreated {
@@ -170,6 +191,20 @@ export function parseConfidentialEnvelopeAccepted(value: unknown): ConfidentialE
     epoch: integer(r.epoch),
   })
 }
+function relayRoster(value: unknown): readonly RelayRosterEntry[] {
+  need(Array.isArray(value) && value.length >= 1 && value.length <= 128)
+  const seen = new Set<string>()
+  return Object.freeze(
+    value.map((item: unknown) => {
+      const d = record(item, ['deviceId', 'signingKey'])
+      const deviceId = uuid(d.deviceId)
+      need(!seen.has(deviceId))
+      seen.add(deviceId)
+      const publicKey = base64Bytes(d.signingKey, 32, 32)
+      return Object.freeze({ deviceId, publicKey, signingKey: d.signingKey as string })
+    })
+  )
+}
 export function parseConfidentialEnvelopePage(
   value: unknown,
   roomId: string,
@@ -187,21 +222,18 @@ export function parseConfidentialEnvelopePage(
   ])
   need(r.roomId === roomId && r.algorithm === 'io.kodera.mls.v1')
   need(typeof r.rekeyRequired === 'boolean' && typeof r.hasMore === 'boolean')
-  need(Array.isArray(r.devices) && r.devices.length >= 1 && r.devices.length <= 128)
   need(Array.isArray(r.envelopes) && r.envelopes.length <= 100)
-  const seen = new Set<string>()
-  const devices = r.devices.map((item: unknown) => {
-    const d = record(item, ['deviceId', 'signingKey'])
-    const deviceId = uuid(d.deviceId)
-    need(!seen.has(deviceId))
-    seen.add(deviceId)
-    const publicKey = base64Bytes(d.signingKey, 32, 32)
-    return Object.freeze({ deviceId, publicKey, signingKey: d.signingKey as string })
-  })
+  const devices = relayRoster(r.devices)
   let previous = after
-  const envelopes = r.envelopes.map((item: unknown): RoomEnvelope => {
-    const e = record(item, ['id', 'kind', 'epoch', 'sequence', 'senderDeviceId', 'ciphertext'])
+  const envelopes = r.envelopes.map((item: unknown): RelayEnvelope => {
+    const e = record(
+      item,
+      ['id', 'kind', 'epoch', 'sequence', 'senderDeviceId', 'ciphertext'],
+      ['roster']
+    )
     need(e.kind === 'application' || e.kind === 'commit' || e.kind === 'welcome')
+    // Only membership envelopes carry a roster.
+    need(e.roster === undefined || e.kind !== 'application')
     const sequence = integer(e.sequence, 1)
     // The relay is an ordered feed: strictly increasing and past the requested cursor.
     need(sequence > previous)
@@ -213,17 +245,20 @@ export function parseConfidentialEnvelopePage(
       sequence,
       senderDeviceId: uuid(e.senderDeviceId),
       ciphertext: base64Bytes(e.ciphertext, 16, 262_144),
+      ...(e.roster === undefined ? {} : { roster: relayRoster(e.roster) }),
     })
   })
+  // The cursor is exactly the last envelope served (or unchanged on an empty page): a larger
+  // value would skip envelopes this device never read.
   const nextAfter = integer(r.nextAfter)
-  need(nextAfter >= previous)
+  need(nextAfter === previous)
   return Object.freeze({
     roomId,
     epoch: integer(r.epoch),
     rekeyRequired: r.rekeyRequired,
     hasMore: r.hasMore,
     nextAfter,
-    devices: Object.freeze(devices),
+    devices,
     envelopes: Object.freeze(envelopes),
   })
 }

@@ -73,6 +73,10 @@ records the reduced roster. The server cannot validate the opaque MLS commit int
 every client must validate its cryptographic commit and compare the resulting leaf roster
 against the trusted admission boundary before switching message/media keys. A malformed commit
 cannot make a conforming client accept an unauthorised leaf or emit old media keys.
+When the feed serves a Commit or Welcome, it adds the roster Core accepted at that envelope's
+epoch (device IDs with their signing keys), so a client that was away validates each change
+against the members of its own epoch rather than the head roster. The roster is omitted when
+Core holds no accepted-epoch record for it.
 
 An atomic compare-and-swap on `(room, epoch)` prevents concurrent commits from both advancing
 one epoch. Welcome delivery is recipient-device scoped; ordinary application delivery is

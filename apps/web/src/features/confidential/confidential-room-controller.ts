@@ -17,7 +17,6 @@
 import { ApiProblem } from '../../api/client'
 import type {
   RoomCode,
-  RoomEnvelope,
   RoomHistoryItem,
   RoomMessage,
   RoomPendingCommit,
@@ -27,10 +26,14 @@ import type {
 } from './confidential-room-protocol'
 import {
   base64,
+  base64Bytes,
+  workerEnvelope,
   type ConfidentialEnvelopeAccepted,
   type ConfidentialEnvelopePage,
   type ConfidentialEpochCommitted,
   type ConfidentialKeyPackageClaim,
+  type RelayEnvelope,
+  type RelayRosterEntry,
 } from './confidential-room-http'
 import {
   classifyConfidentialSession,
@@ -75,7 +78,14 @@ export interface ConfidentialTrustStore {
 }
 
 export type ConfidentialRoomFailure =
-  RoomCode | 'network' | 'rekey-required' | 'not-ready' | 'channel-mismatch' | 'catch-up-required'
+  | RoomCode
+  | 'network'
+  | 'rekey-required'
+  | 'not-ready'
+  | 'channel-mismatch'
+  | 'catch-up-required'
+  /** A newer Welcome addresses this device while its stored room is older (fail closed). */
+  | 're-admission-required'
 export interface ConfidentialTimelineItem {
   readonly key: string
   readonly sequence: number | null
@@ -83,6 +93,8 @@ export interface ConfidentialTimelineItem {
   readonly own: boolean
   readonly state: 'sending' | 'delivered' | 'failed' | 'undecryptable'
   readonly message: RoomMessage | null
+  /** Delivered, but this device could not keep its own copy in the encrypted history. */
+  readonly unsaved?: boolean
 }
 export interface ConfidentialRoomSnapshot {
   readonly phase: 'idle' | 'opening' | 'awaiting-welcome' | 'ready' | 'error'
@@ -126,6 +138,30 @@ class Stop extends Error {
 function refusal(reply: RoomReply): never {
   throw new Stop(reply.kind === 'refused' ? reply.code : 'invalid-input')
 }
+/** A definitive refusal: replaying the same operation key can never succeed. */
+function definitive(error: unknown): boolean {
+  return (
+    error instanceof ApiProblem &&
+    error.status >= 400 &&
+    error.status < 500 &&
+    error.status !== 408 &&
+    error.status !== 429
+  )
+}
+const decoder = new TextDecoder('utf-8', { fatal: true })
+/** The pre-commit epoch and MLS commit bytes of a stored signed `commit-epoch` body. */
+function commitIdentity(body: Uint8Array): { epoch: number; ciphertext: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(decoder.decode(body))
+    if (parsed === null || typeof parsed !== 'object') return null
+    const { epoch, ciphertext } = parsed as Record<string, unknown>
+    if (typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || epoch < 0) return null
+    base64Bytes(ciphertext, 16, 262_144)
+    return { epoch, ciphertext: ciphertext as string }
+  } catch {
+    return null
+  }
+}
 function relayFailure(error: unknown): ConfidentialRoomFailure {
   if (error instanceof Stop) return error.failure
   if (error instanceof ApiProblem) return error.status === 409 ? 'conflict' : 'network'
@@ -151,7 +187,11 @@ export class ConfidentialRoomController {
   #opened = false
   #cursor = 0
   #headEpoch = 0
-  #roster: readonly (RoomRosterEntry & { readonly signingKey: string })[] = []
+  /** The relay sequence of the last epoch change this device confirmed: drains must cover it. */
+  #mustReach = 0
+  /** An epoch change was published since the last verification. */
+  #reverify = false
+  #roster: readonly RelayRosterEntry[] = []
   #closed = false
   /** Core's discovery named this relay's room and channel (required before any read or send). */
   #channelBound = false
@@ -217,8 +257,8 @@ export class ConfidentialRoomController {
     if (reply.kind === 'refused' && reply.code === 'restore-required') this.#opened = false
     return reply
   }
-  #rosterRequest(): readonly RoomRosterEntry[] {
-    return this.#roster.map((entry) => ({ deviceId: entry.deviceId, publicKey: entry.publicKey }))
+  #rosterRequest(roster: readonly RelayRosterEntry[] = this.#roster): readonly RoomRosterEntry[] {
+    return roster.map((entry) => ({ deviceId: entry.deviceId, publicKey: entry.publicKey }))
   }
 
   /** Bind the relay to this channel, then drain the ordered feed, opening or joining first. */
@@ -226,7 +266,11 @@ export class ConfidentialRoomController {
     return this.#serial(async () => {
       if (this.#channelMismatch) return this.#snapshot
       try {
+        const bound = this.#channelBound
         await this.#catchUp()
+        // Every poll re-reads discovery: a replaced bundle (new master key, same signing key)
+        // or a roster change invalidates the verified label without waiting for a reopen.
+        if (bound || this.#reverify) await this.#verify()
       } catch (error) {
         // The next sync restores from IndexedDB: a staged change is published or aborted first.
         this.#opened = false
@@ -266,12 +310,26 @@ export class ConfidentialRoomController {
         this.#set({ phase: 'awaiting-welcome' })
         return false
       }
+      const local = this.#snapshot.epoch
+      // A Welcome to this device newer than its stored room means Core admitted it again (after
+      // a removal) while this browser still holds the older group: it cannot follow, and using
+      // the old state would read and send in a group Core no longer delivers to. Fail closed.
+      if (
+        local !== null &&
+        page.envelopes.some(
+          (e) => e.kind === 'welcome' && e.sequence > this.#cursor && e.epoch > local
+        )
+      )
+        throw new Stop('re-admission-required')
       for (const envelope of page.envelopes) {
         if (envelope.sequence <= this.#cursor) continue
         await this.#ingest(envelope)
       }
       this.#cursor = Math.max(this.#cursor, page.nextAfter)
       if (!page.hasMore) {
+        // A terminal page must cover the last epoch change this device confirmed; otherwise the
+        // page is stale and a parked window may still be unread.
+        if (this.#cursor < this.#mustReach) return false
         this.#set({ phase: 'ready', failure: null })
         return true
       }
@@ -295,7 +353,8 @@ export class ConfidentialRoomController {
       return true
     }
     if (restored.kind !== 'refused' || restored.code !== 'absent') refusal(restored)
-    const welcome = page.envelopes.find((envelope) => envelope.kind === 'welcome')
+    // The newest Welcome on the page: a re-admission supersedes an older one.
+    const welcome = page.envelopes.findLast((envelope) => envelope.kind === 'welcome')
     if (!welcome) {
       // Core created the relay for this device alone and nothing changed since: the local group
       // was never created (a lost response or a refused local step). Create it now.
@@ -317,12 +376,13 @@ export class ConfidentialRoomController {
     const joined = await this.#call({
       op: 'join',
       roomId: this.roomId,
-      welcome,
-      roster: this.#rosterRequest(),
+      welcome: workerEnvelope(welcome),
+      // The roster Core accepted at the Welcome's epoch; the head roster only for a relay that
+      // does not record it (then a Welcome older than the head cannot be checked).
+      roster: this.#rosterRequest(welcome.roster),
     })
     if (joined.kind !== 'state') {
-      // Core serves only the current roster; a Welcome older than the head cannot be checked.
-      if (joined.kind === 'refused' && welcome.epoch < page.epoch)
+      if (joined.kind === 'refused' && !welcome.roster && welcome.epoch < page.epoch)
         throw new Stop('catch-up-required')
       refusal(joined)
     }
@@ -356,12 +416,23 @@ export class ConfidentialRoomController {
 
   /** Publish a stored or fresh epoch change, then confirm it at the relay's sequence. */
   async #publish(pending: RoomPendingCommit): Promise<void> {
-    let committed: ConfidentialEpochCommitted
+    // The membership may change from here on, whatever the POST answers (a lost response can
+    // still mean Core admitted the device): the verified label waits for the next verification.
+    this.#reverify = true
+    this.#set({ verification: Object.freeze([]) })
+    let committed: Pick<ConfidentialEpochCommitted, 'commitSequence'>
     try {
       // The pending commit ID is the retained operation ID: retries are idempotent.
       committed = await this.#relay.commit(pending.commitRequestBody, pending.id)
     } catch (error) {
       if (error instanceof ApiProblem && error.status === 409) {
+        // Past Core's replay window an accepted commit also answers 409: look for it in the
+        // ordered feed before any rollback. A read failure leaves the change staged.
+        const accepted = await this.#acceptedSequence(pending)
+        if (accepted !== null) {
+          await this.#confirm(pending, accepted)
+          return
+        }
         const aborted = await this.#call({
           op: 'abort',
           roomId: this.roomId,
@@ -374,22 +445,53 @@ export class ConfidentialRoomController {
       }
       throw error
     }
+    await this.#confirm(pending, committed.commitSequence)
+  }
+  async #confirm(pending: RoomPendingCommit, sequence: number): Promise<void> {
     const confirmed = await this.#call({
       op: 'confirm',
       roomId: this.roomId,
       pendingCommitId: pending.id,
-      sequence: committed.commitSequence,
+      sequence,
     })
     if (confirmed.kind !== 'state') refusal(confirmed)
+    this.#mustReach = Math.max(this.#mustReach, sequence)
     this.#set({ epoch: confirmed.epoch })
   }
+  /**
+   * The relay sequence of this device's own commit carrying exactly the staged commit bytes at
+   * the epoch it was staged for, or `null` when the feed holds another commit for that epoch or
+   * none at all (Core never accepted it: safe to abort).
+   */
+  async #acceptedSequence(pending: RoomPendingCommit): Promise<number | null> {
+    const staged = commitIdentity(pending.commitRequestBody)
+    if (staged === null) return null
+    let after = this.#cursor
+    for (let pages = 0; pages < MAX_PAGES; pages++) {
+      const page = await this.#relay.list(after)
+      if (page.roomId !== this.roomId) throw new Stop('channel-mismatch')
+      for (const envelope of page.envelopes) {
+        if (envelope.kind !== 'commit' || envelope.epoch !== staged.epoch + 1) continue
+        return envelope.senderDeviceId === this.deviceId &&
+          base64(envelope.ciphertext) === staged.ciphertext
+          ? envelope.sequence
+          : null
+      }
+      if (!page.hasMore) return null
+      after = page.nextAfter
+    }
+    // Undecided within the page budget: leave the change staged for the next sync.
+    throw new Stop('not-ready')
+  }
 
-  async #ingest(envelope: RoomEnvelope): Promise<void> {
+  async #ingest(envelope: RelayEnvelope): Promise<void> {
+    // A membership change is checked against the roster Core accepted at its own epoch.
+    const roster = this.#rosterRequest(envelope.roster)
     let reply = await this.#call({
       op: 'ingest',
       roomId: this.roomId,
-      envelope,
-      roster: this.#rosterRequest(),
+      envelope: workerEnvelope(envelope),
+      roster,
     })
     if (reply.kind === 'refused' && reply.code === 'conflict') {
       // A superseded parked window: finish our own staged change, then read again.
@@ -403,8 +505,8 @@ export class ConfidentialRoomController {
       reply = await this.#call({
         op: 'ingest',
         roomId: this.roomId,
-        envelope,
-        roster: this.#rosterRequest(),
+        envelope: workerEnvelope(envelope),
+        roster,
       })
     }
     if (reply.kind === 'ingested') {
@@ -459,10 +561,11 @@ export class ConfidentialRoomController {
       this.#cursor = envelope.sequence
       return
     }
-    // Core serves only the current roster; an epoch change older than the head cannot be
-    // checked against the members it really had, so this device stops instead of guessing.
+    // Without Core's per-epoch roster an epoch change older than the head cannot be checked
+    // against the members it really had, so this device stops instead of guessing.
     if (
       envelope.kind !== 'application' &&
+      !envelope.roster &&
       reply.code !== 'conflict' &&
       envelope.epoch < this.#headEpoch
     )
@@ -505,14 +608,21 @@ export class ConfidentialRoomController {
         } as const
         this.#push({ ...item, state: 'sending' })
         const accepted = await this.#deliver(sent.sendRequestBody)
-        this.#push({ ...item, sequence: accepted.sequence, state: 'delivered' })
-        // Best effort: the relay holds the message either way; this keeps it across restarts.
-        await this.#call({
+        // The relay holds the message either way; the history keeps this device's own readable
+        // copy across reloads (MLS cannot open its own messages). A refused write is shown.
+        const recorded = await this.#call({
           op: 'record-sent',
           roomId: this.roomId,
           sendId: sent.sendId,
           sequence: accepted.sequence,
-        }).catch(() => undefined)
+        }).catch(() => null)
+        const unsaved = recorded?.kind !== 'done'
+        this.#push({
+          ...item,
+          sequence: accepted.sequence,
+          state: 'delivered',
+          ...(unsaved ? { unsaved } : {}),
+        })
         this.#set({ failure: null })
         return true
       } catch (error) {
@@ -552,10 +662,19 @@ export class ConfidentialRoomController {
         if (!(await this.#catchUp())) throw new Stop('not-ready')
         this.#ready()
         const epoch = this.#snapshot.epoch
-        if (epoch === null) throw new Stop('not-ready')
+        // The local group must be at the relay's head epoch (every confirmed change consumed).
+        if (epoch === null || epoch !== this.#headEpoch) throw new Stop('not-ready')
         if (this.#roster.some((entry) => entry.deviceId === targetDeviceId))
           throw new Stop('conflict')
-        const claim = await this.#relay.claim(targetDeviceId, epoch)
+        let claim: ConfidentialKeyPackageClaim
+        try {
+          claim = await this.#relay.claim(targetDeviceId, epoch)
+        } catch (error) {
+          // A definitive refusal (no package yet, refused) retires the operation key so the
+          // next attempt is a new request; an uncertain outcome keeps it so Core replays.
+          if (definitive(error)) this.#relay.settleClaim?.(targetDeviceId, epoch)
+          throw error
+        }
         claimed = epoch
         if (claim.deviceId !== targetDeviceId || claim.epoch !== epoch) throw new Stop('conflict')
         const added = { deviceId: claim.deviceId, publicKey: claim.publicKey }
@@ -661,6 +780,7 @@ export class ConfidentialRoomController {
       return false
     }
     this.#channelBound = true
+    this.#reverify = false
     this.#set({ verification: Object.freeze([...verified.devices]), trusted: this.#trust.read() })
     return true
   }
