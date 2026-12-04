@@ -54,6 +54,29 @@ const http = vi.hoisted(() => ({
   downloadConfidentialCiphertext: vi.fn(),
 }))
 const discovery = vi.hoisted(() => ({ calls: [] as string[] }))
+/** The Web Locks API as every tab of one origin shares it: one holder per name at a time. */
+const locks = vi.hoisted(() => {
+  const tails = new Map<string, Promise<unknown>>()
+  const held = new Set<string>()
+  return {
+    held,
+    request(name: string, _options: unknown, step: () => Promise<unknown>) {
+      const run = (tails.get(name) ?? Promise.resolve()).then(async () => {
+        held.add(name)
+        try {
+          return await step()
+        } finally {
+          held.delete(name)
+        }
+      })
+      tails.set(
+        name,
+        run.catch(() => undefined)
+      )
+      return run
+    },
+  }
+})
 
 vi.mock('./device-worker-client', async (original) => {
   const { useSyncExternalStore } = await import('react')
@@ -108,7 +131,7 @@ function reply(request: RoomRequest): RoomReply {
     case 'restore':
       return { kind: 'state', epoch: 1, pendingCommit: null, aborted: false }
     case 'marks':
-      return { kind: 'marks', confirmed: 0, reconcile: null }
+      return { kind: 'marks', confirmed: 0, head: 0, readmitted: false, reconcile: null }
     case 'history':
       return { kind: 'history', items: [] }
     case 'ingest':
@@ -154,6 +177,7 @@ const page = {
 
 beforeEach(() => {
   localStorage.clear()
+  Object.defineProperty(navigator, 'locks', { value: locks, configurable: true })
   state.snapshot = { phase: 'idle', status: null, code: null }
   state.listeners.clear()
   state.requests = []
@@ -182,7 +206,10 @@ beforeEach(() => {
     epoch: 1,
   })
 })
-afterEach(() => vi.clearAllMocks())
+afterEach(() => {
+  Reflect.deleteProperty(navigator, 'locks')
+  vi.clearAllMocks()
+})
 
 const props = {
   boundaryLabels: confidentialMessages.en,
@@ -341,7 +368,7 @@ describe('the confidential channel panel', () => {
     const keys = http.claimConfidentialRoomKeyPackage.mock.calls.map((call) => call[3])
     expect(keys[1]).toBe(keys[0])
     expect(keys[2]).not.toBe(keys[0])
-    relay.settleClaim!(B, 3)
+    await relay.settleClaim!(B, 3)
     await relay.claim(B, 3)
     expect(http.claimConfidentialRoomKeyPackage.mock.calls[3]![3]).not.toBe(keys[0])
   })
@@ -381,6 +408,64 @@ describe('the confidential channel panel', () => {
     await relay.claim(B, 7)
     const keys = http.claimConfidentialRoomKeyPackage.mock.calls.map((call) => call[3])
     expect(keys[1]).toBe(keys[0])
+  })
+
+  it('shares one claim key across tabs and settles only the key this tab used', async () => {
+    const { channelRoomRelay } = await import('./confidential-channel-room')
+    device.signClaimKeyPackage.mockResolvedValue({ ok: true, body: new Uint8Array([123, 125]) })
+    http.claimConfidentialRoomKeyPackage.mockResolvedValue({})
+    const tab = () =>
+      channelRoomRelay({
+        organisationId: ORG_ID,
+        channelId: CHANNEL,
+        roomId: ROOM,
+        deviceId: A,
+        device: device as unknown as DeviceWorkerClient.ConfidentialDeviceClient,
+      })
+    const [one, two, three] = [tab(), tab(), tab()]
+    const slot = `kodera.confidential.claim.${ORG_ID}.${ROOM}.${B}.5`
+    // Every read, write and removal of a claim slot happens while its lock is held.
+    let outside = 0
+    const spies = (['getItem', 'setItem', 'removeItem'] as const).map((name) => {
+      const real = Storage.prototype[name] as (...args: unknown[]) => unknown
+      return vi.spyOn(Storage.prototype, name).mockImplementation(function (
+        this: Storage,
+        ...args: unknown[]
+      ) {
+        if (locks.held.size === 0) outside += 1
+        return real.apply(this, args)
+      } as never)
+    })
+    /** The test's own look at the slot, not counted as an adapter access. */
+    const peek = () => {
+      const before = outside
+      const value = localStorage.getItem(slot)
+      outside = before
+      return value
+    }
+    try {
+      await Promise.all([one.claim(B, 5), two.claim(B, 5)])
+      const keys = () => http.claimConfidentialRoomKeyPackage.mock.calls.map((call) => call[3])
+      expect(keys()[1]).toBe(keys()[0])
+      // Tab one used the claim and settles it; tab three then starts a new claim.
+      await one.settleClaim!(B, 5)
+      expect(peek()).toBeNull()
+      await three.claim(B, 5)
+      const fresh = keys()[2]
+      expect(fresh).not.toBe(keys()[0])
+      // Tab two settles late: the slot now holds tab three's key, which stays.
+      await two.settleClaim!(B, 5)
+      expect(peek()).toBe(fresh)
+      expect(outside).toBe(0)
+    } finally {
+      for (const spy of spies) spy.mockRestore()
+    }
+    // Without the Web Locks API no key is created, and nothing is signed or sent.
+    Reflect.deleteProperty(navigator, 'locks')
+    const signed = device.signClaimKeyPackage.mock.calls.length
+    await expect(three.claim(B, 6)).rejects.toMatchObject({ code: 'storage' })
+    expect(device.signClaimKeyPackage.mock.calls).toHaveLength(signed)
+    expect(http.claimConfidentialRoomKeyPackage.mock.calls).toHaveLength(3)
   })
 
   it('asks for the device identity again once a busy facade is free', async () => {
@@ -438,44 +523,81 @@ describe('the confidential channel panel', () => {
     expect(screen.queryByText('Delivered')).toBeNull()
   })
 
-  it('stops on a re-admission and rejoins from the new Welcome on request', async () => {
-    state.snapshot = admitted
-    const welcome = {
-      id: '00000000-0000-4000-8000-0000000000f3',
-      kind: 'welcome',
-      epoch: 3,
-      sequence: 3,
-      senderDeviceId: B,
-      ciphertext: new Uint8Array(32),
-      roster: page.devices,
+  it('stops for good on a re-admission, names the new-device recovery and stops polling', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    const { ConfidentialRoomController } = await import('./confidential-room-controller')
+    const sync = vi.spyOn(ConfidentialRoomController.prototype, 'sync')
+    try {
+      state.snapshot = admitted
+      const welcome = {
+        id: '00000000-0000-4000-8000-0000000000f3',
+        kind: 'welcome',
+        epoch: 3,
+        sequence: 3,
+        senderDeviceId: B,
+        ciphertext: new Uint8Array(32),
+        roster: page.devices,
+      }
+      http.listConfidentialRoomEnvelopes.mockResolvedValue({
+        ...page,
+        epoch: 3,
+        nextAfter: 3,
+        envelopes: [...page.envelopes, welcome],
+      })
+      render(<ConfidentialChannelPanel {...props} />)
+      expect(await screen.findByText(/added to the room again/)).toBeTruthy()
+      expect(screen.getByText(/set up encryption in another browser/)).toBeTruthy()
+      // The older group is never used: nothing was read, published or shown from it.
+      const ops = () => state.requests.map((request) => request.op)
+      expect(ops()).not.toContain('ingest')
+      expect(ops()).not.toContain('history')
+      expect(ops()).toContain('halt')
+      // No action that cannot work: neither Retry nor an in-browser rejoin.
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+      expect(screen.queryByRole('button', { name: /Rejoin/ })).toBeNull()
+      // The panel stops polling a room this browser can no longer follow.
+      const polls = sync.mock.calls.length
+      const lists = http.listConfidentialRoomEnvelopes.mock.calls.length
+      act(() => {
+        vi.advanceTimersByTime(30_000)
+      })
+      expect(sync.mock.calls).toHaveLength(polls)
+      expect(http.listConfidentialRoomEnvelopes.mock.calls).toHaveLength(lists)
+    } finally {
+      sync.mockRestore()
+      vi.useRealTimers()
     }
+  })
+
+  it('stops for good when an older membership change cannot be checked, with no Retry', async () => {
+    state.snapshot = admitted
+    // A migrated room: Core no longer serves the roster of this device's older Welcome.
     http.listConfidentialRoomEnvelopes.mockResolvedValue({
       ...page,
       epoch: 3,
       nextAfter: 3,
-      envelopes: [...page.envelopes, welcome],
+      envelopes: [
+        {
+          id: '00000000-0000-4000-8000-0000000000f4',
+          kind: 'welcome',
+          epoch: 1,
+          sequence: 3,
+          senderDeviceId: B,
+          ciphertext: new Uint8Array(32),
+        },
+      ],
     })
     device.room.mockImplementation(async (request: RoomRequest) => {
       state.requests.push(request)
-      if (request.op === 'rejoin')
-        return {
-          ok: true,
-          reply: { kind: 'state', epoch: 3, pendingCommit: null, aborted: false },
-        }
+      if (request.op === 'restore') return { ok: true, reply: { kind: 'refused', code: 'absent' } }
+      if (request.op === 'join') return { ok: true, reply: { kind: 'refused', code: 'crypto' } }
       return { ok: true, reply: reply(request) }
     })
     render(<ConfidentialChannelPanel {...props} />)
-    expect(await screen.findByText(/added to the room again/)).toBeTruthy()
-    // The older group is never used: nothing was read, published or shown from it.
-    const ops = () => state.requests.map((request) => request.op)
-    expect(ops()).not.toContain('ingest')
-    expect(ops()).not.toContain('history')
+    expect(await screen.findByText(/no longer has the device list/)).toBeTruthy()
+    expect(screen.getByText(/set up encryption in another browser/)).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
-    await userEvent.click(screen.getByRole('button', { name: 'Rejoin the room' }))
-    await waitFor(() => expect(screen.queryByText(/added to the room again/)).toBeNull())
-    const rejoin = state.requests.find((request) => request.op === 'rejoin')
-    expect(rejoin).toMatchObject({ roomId: ROOM, welcome: { id: welcome.id, epoch: 3 } })
-    expect(screen.queryByRole('button', { name: 'Rejoin the room' })).toBeNull()
+    expect(state.requests.map((request) => request.op)).not.toContain('history')
   })
 
   it('never opens a room Core binds to another channel', async () => {

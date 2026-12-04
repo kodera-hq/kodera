@@ -138,21 +138,24 @@ export type RoomRequest =
       ciphertext: Uint8Array<ArrayBuffer>
     }>
   | Readonly<{ op: 'close'; roomId: string }>
-  /** The room's sealed marks: the last confirmed epoch-change sequence and reconcile progress. */
-  | Readonly<{ op: 'marks'; roomId: string }>
-  /** The ordered feed holds no commit for this staged change before `after` (persisted). */
-  | Readonly<{ op: 'reconcile-progress'; roomId: string; pendingCommitId: string; after: number }>
   /**
-   * Core admitted this device again: join from `welcome` into a fresh local room state, then
-   * switch the room to it (the older state is kept but no longer used). Refused unless the
-   * stored room is older than the Welcome.
+   * The room's sealed marks, bound to its current checkpoint: the last confirmed epoch-change
+   * sequence, the highest head epoch seen while reconciling, reconcile progress and the stop.
+   */
+  | Readonly<{ op: 'marks'; roomId: string }>
+  /**
+   * The ordered feed holds no commit for this staged change before `after`, and Core's head
+   * epoch was seen at `head` (both persisted; neither ever moves back).
    */
   | Readonly<{
-      op: 'rejoin'
+      op: 'reconcile-progress'
       roomId: string
-      welcome: RoomEnvelope
-      roster: readonly RoomRosterEntry[]
+      pendingCommitId: string
+      after: number
+      head: number
     }>
+  /** Core admitted this device again: this stored room never opens for use again (sealed). */
+  | Readonly<{ op: 'halt'; roomId: string }>
   /** The admitted device ID the worker acts as (public; the relay addresses it). */
   | Readonly<{ op: 'identity'; roomId: string }>
 export type RoomOp = RoomRequest['op']
@@ -171,6 +174,8 @@ export type RoomReply =
   | Readonly<{
       kind: 'marks'
       confirmed: number
+      head: number
+      readmitted: boolean
       reconcile: Readonly<{ pendingCommitId: string; after: number }> | null
     }>
   | Readonly<{ kind: 'ingested'; sequence: number; result: RoomIngested }>
@@ -215,7 +220,7 @@ const OPS: readonly string[] = [
   'record-sent',
   'marks',
   'reconcile-progress',
-  'rejoin',
+  'halt',
 ]
 const KINDS: readonly string[] = ['application', 'commit', 'welcome']
 /** Canonical padded base64 of a 32-byte Ed25519 public key. */
@@ -370,13 +375,13 @@ export function parseRoomRequest(value: unknown): RoomRequest {
     case 'close':
     case 'history':
     case 'marks':
+    case 'halt':
     case 'identity': {
       const r = object(value, ['op', 'roomId'])
       id(r.roomId)
       return Object.freeze({ op, roomId: r.roomId })
     }
-    case 'join':
-    case 'rejoin': {
+    case 'join': {
       const r = object(value, ['op', 'roomId', 'welcome', 'roster'])
       id(r.roomId)
       const welcome = parseRoomEnvelope(r.welcome)
@@ -432,15 +437,17 @@ export function parseRoomRequest(value: unknown): RoomRequest {
       })
     }
     case 'reconcile-progress': {
-      const r = object(value, ['op', 'roomId', 'pendingCommitId', 'after'])
+      const r = object(value, ['op', 'roomId', 'pendingCommitId', 'after', 'head'])
       id(r.roomId)
       id(r.pendingCommitId)
       integer(r.after, false)
+      integer(r.head, false)
       return Object.freeze({
         op,
         roomId: r.roomId,
         pendingCommitId: r.pendingCommitId,
         after: r.after,
+        head: r.head,
       })
     }
     case 'acknowledge': {
@@ -536,8 +543,10 @@ export function parseRoomReply(value: unknown): RoomReply {
       })
     }
     case 'marks': {
-      const r = object(value, ['kind', 'confirmed', 'reconcile'])
+      const r = object(value, ['kind', 'confirmed', 'head', 'readmitted', 'reconcile'])
       integer(r.confirmed, false)
+      integer(r.head, false)
+      need(typeof r.readmitted === 'boolean')
       let reconcile: Readonly<{ pendingCommitId: string; after: number }> | null = null
       if (r.reconcile !== null) {
         const c = object(r.reconcile, ['pendingCommitId', 'after'])
@@ -545,7 +554,13 @@ export function parseRoomReply(value: unknown): RoomReply {
         integer(c.after, false)
         reconcile = Object.freeze({ pendingCommitId: c.pendingCommitId, after: c.after })
       }
-      return Object.freeze({ kind: 'marks', confirmed: r.confirmed, reconcile })
+      return Object.freeze({
+        kind: 'marks',
+        confirmed: r.confirmed,
+        head: r.head,
+        readmitted: r.readmitted,
+        reconcile,
+      })
     }
     case 'ingested': {
       const r = object(value, ['kind', 'sequence', 'result'])

@@ -21,6 +21,7 @@ import { StatusPill, type StatusPillState } from '../../ui/StatusPill/StatusPill
 import { TextField } from '../../ui/TextField/TextField'
 import {
   ConfidentialRoomController,
+  terminalFailure,
   type ConfidentialRoomSnapshot,
 } from './confidential-room-controller'
 import {
@@ -322,7 +323,8 @@ function RoomSurface(
     }
     void controller.sync()
     const timer = setInterval(() => {
-      if (document.visibilityState !== 'hidden') void controller.sync()
+      // A room this browser can no longer follow is not polled again.
+      if (document.visibilityState !== 'hidden' && !controller.halted) void controller.sync()
     }, SYNC_INTERVAL_MS)
     return () => {
       clearInterval(timer)
@@ -377,11 +379,8 @@ function RoomView(
       {view.failure !== null ? (
         <div className="flex flex-wrap items-center gap-2">
           <InlineAlert kind="error">{failureText(copy, view.failure)}</InlineAlert>
-          {view.failure === 're-admission-required' ? (
-            <Button variant="primary" size="sm" onClick={() => void controller.rejoin()}>
-              {copy.rejoin}
-            </Button>
-          ) : (
+          {/* A terminal stop names its recovery (a new device); a Retry could never lift it. */}
+          {terminalFailure(view.failure) ? null : (
             <Button variant="secondary" size="sm" onClick={() => void controller.sync()}>
               {copy.retry}
             </Button>
