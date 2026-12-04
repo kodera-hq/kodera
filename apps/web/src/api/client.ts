@@ -66,6 +66,12 @@ export class ApiProblem extends Error {
    * free when it refused. Empty on every other type.
    */
   readonly suggestions: readonly string[]
+  /**
+   * Core answered with `Idempotency-Replayed: true`: this is the stored answer of the one
+   * execution its idempotency store allows per key. A refusal that is not a replay may come from
+   * authentication or authorisation, which run before that store.
+   */
+  readonly replayed: boolean
 
   constructor(fields: {
     type: ProblemType | null
@@ -80,6 +86,7 @@ export class ApiProblem extends Error {
     retryAfterS?: number | undefined
     currentEtag?: string | undefined
     suggestions?: readonly string[] | undefined
+    replayed?: boolean | undefined
   }) {
     super(`${fields.status} ${fields.type ?? 'unregistered problem'}`)
     this.name = 'ApiProblem'
@@ -95,6 +102,7 @@ export class ApiProblem extends Error {
     this.retryAfterS = fields.retryAfterS
     this.currentEtag = fields.currentEtag
     this.suggestions = fields.suggestions ?? []
+    this.replayed = fields.replayed ?? false
   }
 }
 
@@ -126,6 +134,7 @@ async function problemFrom(response: Response): Promise<ApiProblem> {
   const type = isProblemType(body['type']) ? body['type'] : null
   return new ApiProblem({
     type,
+    replayed: response.headers.get('Idempotency-Replayed') === 'true',
     status: response.status,
     contentType: response.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase(),
     code: typeof body['code'] === 'string' ? body['code'] : undefined,

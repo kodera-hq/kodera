@@ -32,7 +32,6 @@ export const confidentialChannelCopy = {
     composerLabel: (channel: string) => `Confidential message to #${channel}`,
     send: 'Send encrypted',
     retry: 'Retry',
-    rejoin: 'Rejoin the room',
     addLabel: 'Device ID to add',
     add: 'Add device',
     devices: 'Devices in this room',
@@ -60,11 +59,11 @@ export const confidentialChannelCopy = {
       'channel-mismatch':
         'Core named an encrypted room of another channel. It was not opened here and nothing was sent.',
       'catch-up-required':
-        'The relay did not say which devices an older membership change of this room had, so this device cannot check it and stopped. Nothing was read or sent.',
+        'The relay no longer has the device list of an older membership change of this room, so this browser cannot check it and stopped for good. Nothing was read or sent. To continue, set up encryption in another browser or browser profile, then ask an owner or admin to add that new device.',
       're-admission-required':
-        'This device was added to the room again. Its older copy of the room is paused and nothing is read or sent with it. Rejoin to continue from the new invitation; messages this browser already kept stay here.',
+        'This device was added to the room again, but this browser still holds its older copy of the room, which cannot follow. It stopped for good: nothing more is read or sent with it. To continue, set up encryption in another browser or browser profile, then ask an owner or admin to add that new device.',
       storage:
-        'This browser could not keep the data this step needs, so nothing was sent. Free some storage or leave private browsing, then retry.',
+        'This browser could not keep the data this step needs. Nothing was sent in plaintext, but a room change may already have reached the relay and still has to be confirmed here. Free some storage or leave private browsing, then retry. If this keeps happening, this browser’s copy of the room is damaged: set up encryption in another browser or browser profile and ask an owner or admin to add that new device.',
     },
   },
   fr: {
@@ -99,7 +98,6 @@ export const confidentialChannelCopy = {
     composerLabel: (channel: string) => `Message confidentiel pour #${channel}`,
     send: 'Envoyer chiffré',
     retry: 'Réessayer',
-    rejoin: 'Rejoindre le salon',
     addLabel: 'Identifiant de l’appareil à ajouter',
     add: 'Ajouter l’appareil',
     devices: 'Appareils du salon',
@@ -128,11 +126,11 @@ export const confidentialChannelCopy = {
       'channel-mismatch':
         'Core a désigné le salon chiffré d’un autre canal. Il n’a pas été ouvert ici et rien n’a été envoyé.',
       'catch-up-required':
-        'Le relais n’a pas indiqué les appareils d’un ancien changement de membres de ce salon : cet appareil ne peut pas le vérifier et s’est arrêté. Rien n’a été lu ni envoyé.',
+        'Le relais n’a plus la liste des appareils d’un ancien changement de membres de ce salon : ce navigateur ne peut pas le vérifier et s’est arrêté définitivement. Rien n’a été lu ni envoyé. Pour continuer, configurez le chiffrement dans un autre navigateur ou profil de navigateur, puis demandez à un propriétaire ou à un administrateur d’ajouter ce nouvel appareil.',
       're-admission-required':
-        'Cet appareil a été ajouté de nouveau au salon. Son ancienne copie du salon est en pause et rien n’est lu ni envoyé avec elle. Rejoignez le salon pour continuer depuis la nouvelle invitation ; les messages déjà conservés dans ce navigateur restent ici.',
+        'Cet appareil a été ajouté de nouveau au salon, mais ce navigateur détient encore son ancienne copie du salon, qui ne peut pas suivre. Elle est arrêtée définitivement : plus rien n’est lu ni envoyé avec elle. Pour continuer, configurez le chiffrement dans un autre navigateur ou profil de navigateur, puis demandez à un propriétaire ou à un administrateur d’ajouter ce nouvel appareil.',
       storage:
-        'Ce navigateur n’a pas pu conserver les données nécessaires à cette étape : rien n’a été envoyé. Libérez de l’espace ou quittez la navigation privée, puis réessayez.',
+        'Ce navigateur n’a pas pu conserver les données nécessaires à cette étape. Rien n’a été envoyé en clair, mais un changement du salon a peut-être déjà atteint le relais et doit encore être confirmé ici. Libérez de l’espace ou quittez la navigation privée, puis réessayez. Si cela se reproduit, la copie du salon de ce navigateur est endommagée : configurez le chiffrement dans un autre navigateur ou profil de navigateur et demandez à un propriétaire ou à un administrateur d’ajouter ce nouvel appareil.',
     },
   },
 } as const

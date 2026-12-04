@@ -80,7 +80,8 @@ accepted commit is served: the `MlsRoomEpoch` row was written by `accept_epoch` 
 own transaction (`accepted`), its commit sequence and SHA-256 digest match the stored commit
 envelope, and every listed device still has a signing key. Rows the `0002` migration backfilled
 from participant history are marked not accepted (`0004`) and never served; nothing is
-reconstructed. Otherwise the roster is omitted and the client falls back to `catch-up-required`.
+reconstructed. Otherwise the roster is omitted and the client stops with `catch-up-required`, a
+terminal state whose documented recovery is a new device added at the head.
 
 An atomic compare-and-swap on `(room, epoch)` prevents concurrent commits from both advancing
 one epoch. Welcome delivery is recipient-device scoped; ordinary application delivery is
@@ -104,7 +105,10 @@ Relay privacy hooks install after the Enterprise and proximity replacements of C
 Downgrade checks retained relay rows and durable erasure inventory/count markers before removing
 any protection. Existing obligations prevent that downgrade even after their payloads are purged.
 
-Idempotent retries recheck current authority before replaying a stored response. Package claims
+Idempotent retries recheck current authority before replaying a stored response. A replayed
+answer, a refusal included, carries `Idempotency-Replayed: true`; a refusal from authentication or
+authorisation, which run before the idempotency store, never does. Clients therefore treat only a
+replayed refusal as Core's final answer to an operation key. Package claims
 retain one logical result for the same authorised retry; a different claimant cannot consume
 the same package. Raw request bodies are neither logged nor retained in the idempotency store.
 

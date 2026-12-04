@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ConfidentialRelayResponseError,
   parseConfidentialEnvelopePage,
@@ -81,5 +81,45 @@ describe('the confidential relay feed parser', () => {
       expect(() => parseConfidentialEnvelopePage(page([...envelopes], nextAfter), ROOM, 9)).toThrow(
         ConfidentialRelayResponseError
       )
+  })
+})
+
+describe('Core answers to the relay commit', () => {
+  beforeEach(() => {
+    vi.resetModules()
+    vi.stubEnv('VITE_CORE_API_URL', 'https://core.example.test/api/v1')
+  })
+  afterEach(() => {
+    vi.unstubAllEnvs()
+    vi.unstubAllGlobals()
+  })
+  it('marks only a refusal Core replayed from its idempotency store', async () => {
+    const answer = (replayed: boolean) =>
+      new Response(
+        JSON.stringify({
+          type: 'https://kodera.io/problems/conflict',
+          title: 'Conflict',
+          status: 409,
+        }),
+        {
+          status: 409,
+          headers: {
+            'Content-Type': 'application/problem+json',
+            ...(replayed ? { 'Idempotency-Replayed': 'true' } : {}),
+          },
+        }
+      )
+    vi.stubGlobal(
+      'fetch',
+      vi.fn().mockResolvedValueOnce(answer(false)).mockResolvedValueOnce(answer(true))
+    )
+    const { commitConfidentialRoomEpoch } = await import('./confidential-room-http')
+    const body = new TextEncoder().encode('{"epoch":0}')
+    const key = '00000000-0000-4000-8000-0000000000aa'
+    const ORG = '00000000-0000-4000-8000-0000000000f0'
+    const first = await commitConfidentialRoomEpoch(ORG, ROOM, body, key).catch((e: unknown) => e)
+    expect(first).toMatchObject({ status: 409, replayed: false })
+    const again = await commitConfidentialRoomEpoch(ORG, ROOM, body, key).catch((e: unknown) => e)
+    expect(again).toMatchObject({ status: 409, replayed: true })
   })
 })

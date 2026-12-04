@@ -100,23 +100,37 @@ function claimKey(organisationId: string, roomId: string, target: string, epoch:
   return `kodera.confidential.claim.${organisationId}.${roomId}.${target}.${epoch}`
 }
 /**
- * One operation key per room, target and epoch, kept in storage until the claim is used or
- * definitively refused, so a lost or in-flight response replays under the same key. A key that
- * cannot be kept durably is never used: the claim is refused before any request (`storage`),
- * because a reload would otherwise meet Core's existing claim under a new key.
+ * Every tab reads, creates and settles a claim slot only while holding its Web Lock, so the
+ * read-create-check and the check-remove are each one step across tabs. Without the Web Locks
+ * API two tabs could each create a key for one claim: the claim is refused (`storage`).
  */
-function retainedClaimKey(storageKey: string): string {
-  try {
-    const storage = globalThis.localStorage
-    const stored = storage.getItem(storageKey)
-    if (stored !== null && UUID.test(stored)) return stored
-    const fresh = crypto.randomUUID()
-    storage.setItem(storageKey, fresh)
-    if (storage.getItem(storageKey) === fresh) return fresh
-  } catch {
-    /* Storage refused or absent. */
-  }
-  throw new ConfidentialDeviceUnavailableError('storage')
+function withSlot<T>(storageKey: string, step: () => T): Promise<T> {
+  const locks = (globalThis.navigator as Navigator | undefined)?.locks
+  if (locks === undefined || typeof locks.request !== 'function')
+    return Promise.reject(new ConfidentialDeviceUnavailableError('storage'))
+  return locks.request(`${storageKey}.slot`, { mode: 'exclusive' }, () => step())
+}
+/**
+ * One operation key per room, target and epoch, shared by every tab and kept in storage until
+ * the claim is used or definitively refused, so a lost or in-flight response replays under the
+ * same key. A key that cannot be kept durably is never used: the claim is refused before any
+ * request (`storage`), because a reload would otherwise meet Core's existing claim under a new
+ * key.
+ */
+function retainedClaimKey(storageKey: string): Promise<string> {
+  return withSlot(storageKey, () => {
+    try {
+      const storage = globalThis.localStorage
+      const stored = storage.getItem(storageKey)
+      if (stored !== null && UUID.test(stored)) return stored
+      const fresh = crypto.randomUUID()
+      storage.setItem(storageKey, fresh)
+      if (storage.getItem(storageKey) === fresh) return fresh
+    } catch {
+      /* Storage refused or absent. */
+    }
+    throw new ConfidentialDeviceUnavailableError('storage')
+  })
 }
 
 export function channelRoomRelay(options: {
@@ -127,25 +141,32 @@ export function channelRoomRelay(options: {
   device: ConfidentialDeviceClient
 }): ConfidentialRoomRelay {
   const { organisationId, channelId, roomId, deviceId, device } = options
+  /** The operation key this tab used per claim slot: the only one it may settle. */
+  const used = new Map<string, string>()
   return {
     list: (after) => listConfidentialRoomEnvelopes(organisationId, roomId, deviceId, after),
     send: (body, key) => sendConfidentialRoomEnvelope(organisationId, roomId, body, key),
     commit: (body, key) => commitConfidentialRoomEpoch(organisationId, roomId, body, key),
     async claim(targetDeviceId, epoch) {
       // The key first: nothing is signed or sent unless it can be replayed after a reload.
-      const key = retainedClaimKey(claimKey(organisationId, roomId, targetDeviceId, epoch))
+      const storageKey = claimKey(organisationId, roomId, targetDeviceId, epoch)
+      const key = await retainedClaimKey(storageKey)
+      used.set(storageKey, key)
       // Ed25519 is deterministic: the same request signs to the same body, so Core replays it.
       const signed = await device.signClaimKeyPackage(roomId, targetDeviceId, epoch)
       if (!signed.ok) throw new ConfidentialDeviceUnavailableError(signed.code)
       return claimConfidentialRoomKeyPackage(organisationId, roomId, signed.body, key)
     },
-    settleClaim(targetDeviceId, epoch) {
+    async settleClaim(targetDeviceId, epoch) {
       const storageKey = claimKey(organisationId, roomId, targetDeviceId, epoch)
-      try {
-        globalThis.localStorage?.removeItem(storageKey)
-      } catch {
-        /* Storage refused: nothing was retained. */
-      }
+      const key = used.get(storageKey)
+      used.delete(storageKey)
+      if (key === undefined) return
+      // Another tab may already have settled this key and started a new claim: keep its key.
+      await withSlot(storageKey, () => {
+        if (globalThis.localStorage.getItem(storageKey) === key)
+          globalThis.localStorage.removeItem(storageKey)
+      }).catch(() => undefined)
     },
     upload: (ciphertext, sha256) =>
       uploadConfidentialCiphertext(organisationId, channelId, ciphertext, sha256),

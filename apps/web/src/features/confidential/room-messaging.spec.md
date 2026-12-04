@@ -100,12 +100,23 @@ another channel or room is refused for the rest of the session. Room creation
 keeps one operation key until Core answers, so a lost response replays; when
 Core already holds a relay created for this device alone at epoch 0 and the
 local group is missing, the controller creates it. KeyPackage claims keep one
-operation key per room, target and epoch in storage until the claim is used
-or definitively refused (a 4xx other than 408, 429, Core's
-`idempotency-key-in-flight` 409 or an unregistered 409, such as a 404 before
-the target published a package); an uncertain outcome keeps the key so Core
-replays it. A key storage cannot keep (it throws, or drops the write) is never
-used: the claim is refused with `storage` before anything is signed or sent.
+operation key per room, target and epoch in storage, shared by every tab, until
+the claim is used or definitively refused; an uncertain outcome keeps the key
+so Core replays it. Each tab reads, creates and settles that slot only while it
+holds the slot's Web Lock, so creation is create-if-absent across tabs, and a
+tab settles the slot only while it still holds the key that tab used. A key
+storage cannot keep (it throws, or drops the write), or a browser without the
+Web Locks API, never gets a key: the claim is refused with `storage` before
+anything is signed or sent.
+
+A refusal is definitive only when Core replays it: `Idempotency-Replayed: true`
+marks the stored answer of the one execution Core's idempotency store allows
+per key. Core authenticates and authorises before that store, so a first-hand
+401, 403 or 404 may precede an earlier request with the same key that is still
+running. On a 4xx that is not a replay, the controller asks once more under the
+same key; only a replayed refusal settles a claim or lets the feed decide a
+staged change, and anything else (a refusal that is not replayed, 408, 429,
+`idempotency-key-in-flight`, a network error, a 5xx) decides nothing.
 
 The read cursor advances only past an envelope that was fully handled, and an
 add is staged only after the drain reached the relay's head with the local
@@ -113,7 +124,14 @@ group at the head epoch. The feed parser accepts only the cursor Core emits
 (the last envelope, or the request on an empty page), and a terminal page
 must cover the last epoch change this device confirmed. That sequence is
 sealed in the room's marks before native confirms the change, so a restart
-restores the watermark instead of starting from zero. Any failure closes the
+restores the watermark instead of starting from zero. The marks are bound to
+the room checkpoint: they name its local-state generation, and the worker
+rewrites them in the same transaction as every checkpoint write, refusing a
+write whose marks do not name the checkpoint it replaces. A missing record, or
+an older authentic one put back beside a newer checkpoint, is refused with
+`storage` before the room opens, so a replayed or lost watermark never
+authorises an add. A terminal page that reports a head epoch older than one
+the controller already saw is a lagging read, not the head. Any failure closes the
 local handle, so Retry restores from IndexedDB and publishes or aborts a
 staged change first. Publishing an epoch change drops the verification first,
 whatever the POST answers; every poll then runs discovery and local
@@ -121,20 +139,20 @@ verification again, so a replaced master key or a new member removes the
 verified label without a reopen.
 
 A staged change for epoch E is aborted only on positive evidence that Core did
-not accept it. A network error, 5xx, 408, 429, Core's
-`idempotency-key-in-flight` 409 or an unregistered 409 decides nothing: the
+not accept it. Any answer that is not a replayed refusal decides nothing: the
 change stays staged and is published again under the same operation ID. When
-Core runs the operation and refuses it (an accepted commit past the replay
-window also answers 409, because Core's epoch check comes first), the
-controller reads the ordered feed for the commit of epoch E+1: this device's own with exactly the
-staged bytes confirms it at that sequence; another commit for E+1 aborts; a
-feed read to its end with Core's head epoch still E or below aborts; anything
-else (a head past E with no E+1 commit seen, a spent page budget, a read
-failure) leaves the change staged with `not-ready`. The search position is
-sealed in the room's marks every 16 pages and when the budget runs out, so a
-feed longer than one attempt's 1,000 pages is searched across retries. A
-refusal under the change's own operation ID also rules out a copy still
-running: Core answers `idempotency-key-in-flight` while one is. In the worker a
+Core replays its refusal of that ID (an accepted commit past the replay window
+also answers 409, because Core's epoch check comes first), no copy of the
+operation can still be accepted, and the controller reads the ordered feed
+for the commit of epoch E+1: this device's own with exactly the staged bytes
+confirms it at that sequence; another commit for E+1 aborts; a feed read to
+its end with Core's head epoch exactly E, and no head past E ever seen, aborts;
+anything else (a head past E now or before with no E+1 commit seen, a spent
+page budget, a read failure) leaves the change staged with `not-ready`. The
+search position and the highest head seen are sealed in the room's marks
+every 16 pages and when a search stops, so a feed longer than one attempt's
+1,000 pages is searched across retries and a restart that reads only lagging
+pages never trusts their older head. In the worker a
 commit envelope at or below the local epoch is a replay (Core accepts one
 commit per epoch), so a restart reads past applied peer commits while a later
 own change is parked; a newer own commit is passed to native, which finalizes
@@ -143,18 +161,23 @@ the parked confirmation from it.
 Core serves, on each commit and Welcome, the roster it accepted at that
 envelope's epoch, and the controller checks the membership change against
 it, so a member that was away applies several changes in order and a device
-joins from an older Welcome. A relay that does not record that roster still
-stops the room with `catch-up-required` when native refuses an older change.
+joins from an older Welcome. When Core has no accepted roster for an older change
+(an epoch the `0004` migration left unaccepted), native's refusal of that
+change stops the room with `catch-up-required`.
 A Welcome addressed to this device at an epoch newer than its stored group
 (Core admitted it again after a removal) stops the room with
-`re-admission-required` right after the read-only restore: nothing of the old
-group is reconciled, published, read, shown or sent. The recovery is the
-panel's "Rejoin the room": the worker joins from the newest such Welcome into
-a fresh local state scope (a random UUID) and only then switches the room's
-sealed marks to it, so a refused Welcome changes nothing. The older state is
-kept but no longer used; the room's encrypted history stays, and a restart
-opens the rejoined state. No native change is needed: the host chooses the
-state scope.
+`re-admission-required` right after the read-only restore and the marks check:
+nothing of the old group is reconciled, published, read, shown or sent, and
+the stop is sealed in the room's marks.
+
+Both stops are terminal. No retry can recover them, so the controller refuses
+every later poll, send, add and file open before it touches the relay or the
+worker, the panel stops polling and offers no Retry, and a restart that reads a
+page without the Welcome stops again from the sealed marks. The panel names the
+documented recovery: set up encryption in another browser or browser profile
+(a new device), then ask an owner or admin to add it. That device joins at the
+head and exchanges messages; this browser's stopped copy is left as it is.
+There is no in-browser rejoin.
 
 Each device keeps the last 200 delivered or sent messages (at most 1 MiB) in
 an AES-GCM record under a non-extractable key derived in the worker from the
@@ -228,16 +251,22 @@ add, Welcome join, text and sealed attachments both ways, restart restoring the
 encrypted history without re-delivery, a stored change Core never accepted
 refused on Retry and aborted, one whose response was lost republished and confirmed, abort
 on a relay conflict, a refused envelope read again, the page budget refusing an
-add, the post-add badge reset, `catch-up-required` from a relay without
-per-epoch rosters, a member and a joiner catching up across two adds with
+add, the post-add badge reset, a member and a joiner catching up across two adds with
 them, a restart past an applied peer commit while an own change is parked, a
 commit accepted past the replay window reconciled instead of rolled back, a
 change Core accepted before its recipient left confirmed (and kept staged on
 incomplete evidence), a stored change Core refused (404) aborted, a change kept staged on an in-flight or unregistered
-409, the confirmed-sequence watermark kept across a restart, a long feed
-searched across restarts from sealed progress, a claim key kept on uncertain
-answers and a claim refused without durable storage, a real MLS removal and
-re-admission stopping before the old group is used and then rejoined, the
+409, a 401, 403 or unregistered 404 from before Core's idempotency store
+deciding nothing, a lagging read reporting an older head neither aborting an
+accepted change (also after a restart) nor authorising an add, the
+confirmed-sequence watermark kept across a restart, replayed or missing marks
+refused before the room opens and a checkpoint write over replayed marks
+refused, a long feed searched across restarts from sealed progress, a claim
+key kept on uncertain answers (401 and 403 included) and a claim refused
+without durable storage, a real MLS removal and re-admission stopping for good
+across a stale poll and a restart without publishing the old group's staged
+change, `catch-up-required` for a migrated room stopping for good, both
+recovered by the affected person's new device exchanging messages, the
 label dropped for an unconfirmed add and a replaced master key, a stale
 terminal page refusing an add, a 404 claim key retired, an older incoming message kept in a full history, binding
 before any read, an interrupted creation finished, files refused while off,
@@ -247,12 +276,15 @@ resolving, not-a-member, create-retry, existing-room, awaiting-Welcome, pinned
 and unpinned, unverified, rekey and wrong-channel states, with a facade that
 turns `busy` during every request, an identity request retried after a busy
 refusal, the controller kept open through StrictMode, an unsaved own message,
-a claim refused when storage cannot keep its key, and a re-admission stopped
-and rejoined from the panel.
+a claim refused when storage cannot keep its key, one claim key shared across
+tabs and settled only by its holder, a re-admission stopping for good without
+Retry or further polling, and `catch-up-required` without Retry.
+`confidential-room-http.test.ts` checks that only a refusal Core replayed is
+marked as such.
 
 Status: Deferred — sealed files in the panel (worker-side `File` reads and the
-active-file preflight), removing the unused state of a room after a rejoin,
-Megolm and rooms above the MLS member bound,
+active-file preflight), an in-browser rejoin after a re-admission and
+cleanup of a stopped room's local state, Megolm and rooms above the MLS member bound,
 outgoing-send recovery across reloads, device removal and rotation UI, the
 Matrix room actor, real Core/Synapse interoperability and release
 qualification.
