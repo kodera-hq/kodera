@@ -817,6 +817,22 @@ impl LiveRoom {
         }
     }
 
+    /// A commit confirmed across a sequence gap stays parked so that peers'
+    /// earlier previous-epoch messages still open through the historical
+    /// checkpoint. Starting a new local epoch change ends that catch-up window:
+    /// the host drains the ordered feed through the confirmed sequence first.
+    /// A gap made only of this device's own sends is never read back, so without
+    /// this the parked commit would block every later epoch change.
+    pub(super) fn finalize_parked_commit(&mut self) {
+        if let Some(cs) = self
+            .pending_commit
+            .as_ref()
+            .and_then(|p| p.confirmed_sequence)
+        {
+            self.finalize_confirmed_commit(cs);
+        }
+    }
+
     pub(super) fn purge_megolm_after_member_removal(
         &mut self,
         after_members: &HashSet<Ed25519PublicKey>,
