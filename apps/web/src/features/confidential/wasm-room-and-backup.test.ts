@@ -1929,4 +1929,248 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
     bob.store.close()
     carol.store.close()
   })
+
+  it('gates every publishable output after its last host callback and keeps a superseded parked commit through an aborted epoch change and a restart', async () => {
+    const alice = await provisionStoreBackedPeer(
+      OWNER_ALICE,
+      MEMBER_ALICE,
+      DEVICE_ALICE,
+      'alice-r3'
+    )
+    const bob = await provisionStoreBackedPeer(OWNER_BOB, MEMBER_BOB, DEVICE_BOB, 'bob-r3')
+    const carol = await provisionStoreBackedPeer(
+      OWNER_CAROL,
+      MEMBER_CAROL,
+      DEVICE_CAROL,
+      'carol-r3'
+    )
+    const keyPackageOf = async (peer: Awaited<ReturnType<typeof provisionStoreBackedPeer>>) => {
+      const dev = new BrowserConfidentialDevice(
+        peer.deviceHost,
+        peer.ownerId,
+        ORG_ID,
+        peer.membershipId,
+        peer.deviceId
+      )
+      await dev.openDevice(peer.publicKey, peer.generation, peer.sealedDevice, peer.seed)
+      const kp = (await dev.prepareKeyPackage()) as {
+        generation: number
+        keyPackage: Uint8Array
+        sealedDevice: Uint8Array
+      }
+      dev.close()
+      dev.free()
+      return kp
+    }
+    const bobKp = await keyPackageOf(bob)
+    const carolKp = await keyPackageOf(carol)
+    const ROOM_R3 = '0195f000-0000-7000-8000-000000000b01'
+    const ROOM_R3_CREATE = '0195f000-0000-7000-8000-000000000b02'
+    const aliceScope = (roomId: string): ConfidentialScope => ({
+      kind: 'room',
+      ownerId: alice.ownerId,
+      organisationId: ORG_ID,
+      membershipId: alice.membershipId,
+      devicePublicKey: alice.publicKeyHex,
+      roomId,
+    })
+    const acRoster = [
+      { deviceId: alice.deviceId, publicKey: alice.publicKey },
+      { deviceId: carol.deviceId, publicKey: carol.publicKey },
+    ]
+    const abcRoster = [...acRoster, { deviceId: bob.deviceId, publicKey: bob.publicKey }]
+    const aliceOnlyRoster = [{ deviceId: alice.deviceId, publicKey: alice.publicKey }]
+    // One-shot hooks: `onHostCheck` runs inside the host's `checkCurrent` callback (the last host
+    // callback of the synchronous reads), `onWrite` once the room CAS has reached the store.
+    let onHostCheck: (() => void) | undefined
+    let onWrite: (() => void) | undefined
+    const newAliceRoom = (roomId: string) =>
+      new BrowserConfidentialRoom(
+        alice.makeRoomHost(roomId, {
+          current: () => {
+            const hook = onHostCheck
+            onHostCheck = undefined
+            hook?.()
+            return true
+          },
+          onRoomStoreWriteStarted: () => {
+            const hook = onWrite
+            onWrite = undefined
+            hook?.()
+          },
+        }),
+        alice.ownerId,
+        ORG_ID,
+        alice.membershipId,
+        roomId,
+        alice.deviceId
+      )
+    const restoreAlice = async (roomId: string, epoch: number, roster: typeof acRoster) => {
+      const stored = (await alice.store.read(aliceScope(roomId)))!
+      const room = newAliceRoom(roomId)
+      await room.restoreRoom(
+        alice.publicKey,
+        epoch,
+        stored.generation,
+        stored.checkpoint,
+        alice.seed,
+        roster
+      )
+      return room
+    }
+
+    // A. `createRoom(peers)`: a peer revoked while the second (room) CAS is in flight never receives
+    // the Welcome or the signed commit; the staged creation commit is aborted by its outbox id.
+    const vaultBeforeCreate = (await alice.store.read({
+      kind: 'device-vault',
+      ownerId: alice.ownerId,
+      organisationId: ORG_ID,
+      membershipId: alice.membershipId,
+      devicePublicKey: alice.publicKeyHex,
+    }))!
+    const aCreate = newAliceRoom(ROOM_R3_CREATE)
+    onWrite = () => {
+      expect(() => aCreate.rotateEpoch(aliceOnlyRoster)).toThrow('Busy')
+    }
+    await expect(
+      aCreate.createRoom(
+        alice.publicKey,
+        vaultBeforeCreate.generation,
+        vaultBeforeCreate.checkpoint,
+        null,
+        [{ deviceId: carol.deviceId, publicKey: carol.publicKey, keyPackage: carolKp.keyPackage }]
+      )
+    ).rejects.toBe('UnauthorisedDevice')
+    expect(onWrite).toBeUndefined()
+    const storedWithheldCreate = (await alice.store.read(aliceScope(ROOM_R3_CREATE)))!
+    expect(storedWithheldCreate.generation).toBe(2)
+    expect(storedWithheldCreate.pendingSends).toHaveLength(1)
+    expect(aCreate.epoch()).toBe(1)
+    expect(() => aCreate.pendingCommit()).toThrow('UnauthorisedDevice')
+    await aCreate.abortPendingCommit(storedWithheldCreate.pendingSends[0]!.id, aliceOnlyRoster)
+    expect(aCreate.pendingCommit()).toBeNull()
+    expect(aCreate.epoch()).toBe(0)
+    aCreate.close()
+    aCreate.free()
+
+    // Room for B-D: Alice creates with Carol and Bob; both join from the Welcome.
+    const vaultBeforeRoom = (await alice.store.read({
+      kind: 'device-vault',
+      ownerId: alice.ownerId,
+      organisationId: ORG_ID,
+      membershipId: alice.membershipId,
+      devicePublicKey: alice.publicKeyHex,
+    }))!
+    let aRoom = newAliceRoom(ROOM_R3)
+    const created = (await aRoom.createRoom(
+      alice.publicKey,
+      vaultBeforeRoom.generation,
+      vaultBeforeRoom.checkpoint,
+      null,
+      [
+        { deviceId: carol.deviceId, publicKey: carol.publicKey, keyPackage: carolKp.keyPackage },
+        { deviceId: bob.deviceId, publicKey: bob.publicKey, keyPackage: bobKp.keyPackage },
+      ]
+    )) as { welcome: Uint8Array; pendingCommitId: string }
+    await aRoom.confirmPendingCommit(created.pendingCommitId, 1)
+    const cRoom = new BrowserConfidentialRoom(
+      carol.makeRoomHost(ROOM_R3),
+      carol.ownerId,
+      ORG_ID,
+      carol.membershipId,
+      ROOM_R3,
+      carol.deviceId
+    )
+    await cRoom.joinRoom(
+      carol.publicKey,
+      carolKp.generation,
+      carolKp.sealedDevice,
+      carol.seed,
+      '0195f000-0000-7000-8000-000000000b03',
+      1,
+      1,
+      created.welcome,
+      abcRoster
+    )
+
+    // B. `exportSecret`: an omission queued during its final host check withholds the media secret.
+    expect(aRoom.exportSecret('kodera-livekit-media-v1').byteLength).toBe(32)
+    onHostCheck = () => {
+      expect(() => aRoom.rotateEpoch(acRoster)).toThrow('Busy')
+    }
+    expect(() => aRoom.exportSecret('kodera-livekit-media-v1')).toThrow('UnauthorisedDevice')
+    expect(onHostCheck).toBeUndefined()
+    // The revocation was applied cleanly: the handle is usable, and with Bob still a leaf nothing
+    // keyed to this epoch is released any more.
+    expect(aRoom.epoch()).toBe(1)
+    expect(() => aRoom.exportSecret('kodera-livekit-media-v1')).toThrow('UnauthorisedDevice')
+    aRoom.close()
+    aRoom.free()
+
+    // C. Superseded parked commit. Carol's epoch-1 message (`seq = 2`) is unread when Alice's
+    // rotation is confirmed at `seq = 3`, so it parks. Alice then rotates again; Bob is revoked
+    // while that rotation's CAS is in flight, so its output is withheld.
+    aRoom = await restoreAlice(ROOM_R3, 1, abcRoster)
+    const cMsg = (await cRoom.sealMessage(encoder.encode('still-unread'))) as {
+      epoch: number
+      ciphertext: Uint8Array
+    }
+    const parkedRot = (await aRoom.rotateEpoch(abcRoster)) as { pendingCommitId: string }
+    await aRoom.confirmPendingCommit(parkedRot.pendingCommitId, 3)
+    onWrite = () => {
+      expect(() => aRoom.rotateEpoch(acRoster)).toThrow('Busy')
+    }
+    await expect(aRoom.rotateEpoch(abcRoster)).rejects.toBe('UnauthorisedDevice')
+    expect(onWrite).toBeUndefined()
+    expect(aRoom.epoch()).toBe(3)
+    // Reads wait while the staged rotation carries the parked commit: the cursor does not move.
+    await expect(aRoom.openMessage(carol.publicKey, cMsg.epoch, cMsg.ciphertext, 2)).rejects.toBe(
+      'Conflict'
+    )
+    // The worker restarts before aborting: the superseded commit and its checkpoint survive in KDR1.
+    aRoom.close()
+    aRoom.free()
+    const storedWithheld = (await alice.store.read(aliceScope(ROOM_R3)))!
+    expect(storedWithheld.pendingSends).toHaveLength(1)
+    aRoom = await restoreAlice(ROOM_R3, 3, acRoster)
+    expect(() => aRoom.pendingCommit()).toThrow('UnauthorisedDevice')
+    await aRoom.abortPendingCommit(storedWithheld.pendingSends[0]!.id, acRoster)
+    expect(aRoom.epoch()).toBe(2)
+    // The parked commit is back exactly: still confirmed (not abortable) and its gap still opens.
+    await expect(aRoom.abortPendingCommit(parkedRot.pendingCommitId, acRoster)).rejects.toBe(
+      'Conflict'
+    )
+    const opened = (await aRoom.openMessage(carol.publicKey, cMsg.epoch, cMsg.ciphertext, 2)) as {
+      plaintext: Uint8Array
+    }
+    expect(decoder.decode(opened.plaintext)).toBe('still-unread')
+    aRoom.close()
+    aRoom.free()
+
+    // D. `pendingCommit()`: an omission queued during its final host check withholds the commit and
+    // Welcome even though the roster authorised every recipient when the result was built.
+    aRoom = await restoreAlice(ROOM_R3, 2, abcRoster)
+    const rotAll = (await aRoom.rotateEpoch(abcRoster)) as { pendingCommitId: string }
+    aRoom.close()
+    aRoom.free()
+    aRoom = await restoreAlice(ROOM_R3, 3, abcRoster)
+    expect((aRoom.pendingCommit() as { id: string } | null)?.id).toBe(rotAll.pendingCommitId)
+    onHostCheck = () => {
+      expect(() => aRoom.rotateEpoch(acRoster)).toThrow('Busy')
+    }
+    expect(() => aRoom.pendingCommit()).toThrow('UnauthorisedDevice')
+    expect(onHostCheck).toBeUndefined()
+    expect(aRoom.epoch()).toBe(3)
+    expect(() => aRoom.pendingCommit()).toThrow('UnauthorisedDevice')
+    await aRoom.abortPendingCommit(rotAll.pendingCommitId, acRoster)
+    expect(aRoom.pendingCommit()).toBeNull()
+    aRoom.close()
+    aRoom.free()
+
+    cRoom.close()
+    cRoom.free()
+    alice.store.close()
+    bob.store.close()
+    carol.store.close()
+  })
 })

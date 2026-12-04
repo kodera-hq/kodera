@@ -41,7 +41,7 @@ use crate::{
 };
 
 // ---------------------------------------------------------------------------
-// 2. Confidential Room WASM Actor (`KRI1` Gen-1 & `KDR1` v4 Durable State)
+// 2. Confidential Room WASM Actor (`KRI1` Gen-1 & `KDR1` v5 Durable State)
 // ---------------------------------------------------------------------------
 
 thread_local! {
@@ -164,7 +164,7 @@ impl RoomOp {
         let retained =
             live.check_roster_and_retain(&self.actor.binding.device_id, &own_key, def_roster)?;
         if let Some(p) = &live.pending_commit {
-            for map in [&p.rollback_roster, &p.rollback_leaf_directory] {
+            for map in p.directories() {
                 for (id, pk) in map {
                     if let Some(fpk) = def_roster.get(id) {
                         if fpk != pk {
@@ -191,14 +191,16 @@ impl RoomOp {
         self.check_deferred_pre_cas(live, true)
     }
 
-    /// Final authority check before an outbound send or epoch change crosses the
-    /// WASM boundary. A roster queued while the CAS was in flight that revokes a
-    /// peer withholds the ciphertext, signed request, commit and Welcome: the
-    /// durable write stands and the clean `finish` applies the revocation, but no
-    /// output reaches a leaf set this device already knows is no longer
-    /// authorised. A staged commit withheld this way is then refused by
-    /// `pendingCommit` as well, and the host aborts it.
-    fn release_send_after_cas(&self, live: &LiveRoom) -> Result<(), RoomFailure> {
+    /// The one release gate. Every path that hands publishable bytes (a commit,
+    /// Welcome, signed relay request, MLS or Megolm ciphertext, or an exported
+    /// epoch secret) across the WASM boundary calls it after its last await and
+    /// its last host callback, immediately before `finish`, and returns its
+    /// error only after `finish` has applied the queued roster. A roster queued
+    /// meanwhile that revokes or contradicts any current member withholds the
+    /// output; durable writes already made stand, and a clean revocation leaves
+    /// the handle usable. A staged commit withheld this way stays in the outbox
+    /// and `pendingCommit` refuses it too, so the host aborts it.
+    fn release_gate(&self, live: &LiveRoom) -> Result<(), RoomFailure> {
         self.check_deferred_pre_cas(live, true)
     }
 
@@ -359,7 +361,7 @@ impl RoomOp {
                     &def_roster,
                 )?;
                 if let Some(p) = &live.pending_commit {
-                    for map in [&p.rollback_roster, &p.rollback_leaf_directory] {
+                    for map in p.directories() {
                         for (id, pk) in map {
                             if let Some(fpk) = def_roster.get(id) {
                                 if fpk != pk {
@@ -667,6 +669,7 @@ impl BrowserConfidentialRoom {
                         rollback_known_megolm_sids: BTreeSet::new(),
                         rollback_outbound_megolm: rb_out,
                         rollback_inbound_megolm: rb_in,
+                        superseded_parked: None,
                     });
                     let kdr1 = live.seal_kdr1(&op.actor.binding, 2)?;
                     op.sync_known(&live)?;
@@ -690,6 +693,9 @@ impl BrowserConfidentialRoom {
                         Some((&pending_id, &req_body)),
                     )
                     .await?;
+                    let release = op.release_gate(&live);
+                    op.finish(live)?;
+                    release?;
                     set_prop(&out, "epoch", JsValue::from_f64(bundle.epoch as f64))?;
                     set_prop(&out, "generation", JsValue::from_f64(2.0))?;
                     set_prop(
@@ -712,7 +718,6 @@ impl BrowserConfidentialRoom {
                         "sealedDevice",
                         output_bytes(&staged.sealed_device)?.into(),
                     )?;
-                    op.finish(live)?;
                     Ok(out.into())
                 }
             }
@@ -995,7 +1000,7 @@ impl BrowserConfidentialRoom {
 
     #[wasm_bindgen(js_name = pendingCommit)]
     pub fn pending_commit(&self) -> Result<JsValue, JsValue> {
-        self.with_live(|live, _| {
+        self.with_live_released(|live, _| {
             let Some(pending) = live
                 .pending_commit
                 .as_ref()
@@ -1067,6 +1072,14 @@ impl BrowserConfidentialRoom {
                             return Err(RoomFailure::Conflict);
                         }
                     }
+                    if pending
+                        .superseded_parked
+                        .as_ref()
+                        .and_then(|parked| parked.confirmed_sequence)
+                        .is_some_and(|parked_cs| seq <= parked_cs)
+                    {
+                        return Err(RoomFailure::Conflict);
+                    }
                     if seq <= live.last_sequence {
                         return Err(RoomFailure::Replay);
                     }
@@ -1083,11 +1096,7 @@ impl BrowserConfidentialRoom {
                         return Err(err);
                     }
                 };
-                if seq == live.last_sequence + 1 {
-                    live.finalize_confirmed_commit(seq);
-                } else if let Some(pending) = &mut live.pending_commit {
-                    pending.confirmed_sequence = Some(seq);
-                }
+                live.confirm_pending_at(seq);
                 live.generation = next_gen;
                 let kdr1 = live.seal_kdr1(&op.actor.binding, next_gen)?;
                 op.check_deferred_pre_cas(&live, false)?;
@@ -1144,7 +1153,7 @@ impl BrowserConfidentialRoom {
                     }
                 };
                 if let Some(p) = &live.pending_commit {
-                    for map in [&p.rollback_roster, &p.rollback_leaf_directory] {
+                    for map in p.directories() {
                         for (id, pk) in map {
                             if let Some(fpk) = fresh_roster.get(id) {
                                 if fpk != pk {
@@ -1258,6 +1267,16 @@ impl BrowserConfidentialRoom {
                 live.known_megolm_session_ids = pending.rollback_known_megolm_sids;
                 live.outbound_megolm = restored_out;
                 live.inbound_megolm = restored_in;
+                live.pending_commit = pending.superseded_parked.map(|parked| *parked);
+                if let Some(cs) = live
+                    .pending_commit
+                    .as_ref()
+                    .and_then(|parked| parked.confirmed_sequence)
+                {
+                    if cs <= live.last_sequence {
+                        live.finalize_confirmed_commit(cs);
+                    }
+                }
                 live.generation = next_gen;
                 let rolled_epoch = live.session.epoch();
                 let kdr1 = live.seal_kdr1(&op.actor.binding, next_gen)?;
@@ -1451,7 +1470,7 @@ impl BrowserConfidentialRoom {
                         return Err(err);
                     }
                 };
-                live.finalize_parked_commit();
+                let superseded = live.supersede_parked_commit();
                 let rb_roster = std::mem::replace(&mut live.roster, roster.clone());
                 let rb_leaf = std::mem::replace(&mut live.leaf_directory, roster);
                 let rb_seen = std::mem::take(&mut live.seen_mls_digests);
@@ -1479,6 +1498,7 @@ impl BrowserConfidentialRoom {
                     rollback_known_megolm_sids: rb_sids,
                     rollback_outbound_megolm: rb_out,
                     rollback_inbound_megolm: rb_in,
+                    superseded_parked: superseded,
                 });
                 let kdr1 = live.seal_kdr1(&op.actor.binding, next_gen)?;
                 op.sync_known(&live)?;
@@ -1492,7 +1512,7 @@ impl BrowserConfidentialRoom {
                     Some((&pending_id, &req_body)),
                 )
                 .await?;
-                let release = op.release_send_after_cas(&live);
+                let release = op.release_gate(&live);
                 op.finish(live)?;
                 release?;
                 let out = Object::new();
@@ -1697,7 +1717,7 @@ impl BrowserConfidentialRoom {
                         return Err(err);
                     }
                 };
-                live.finalize_parked_commit();
+                let superseded = live.supersede_parked_commit();
                 let rb_roster = std::mem::replace(&mut live.roster, roster.clone());
                 let rb_leaf = std::mem::replace(&mut live.leaf_directory, roster);
                 let rb_seen = std::mem::take(&mut live.seen_mls_digests);
@@ -1725,6 +1745,7 @@ impl BrowserConfidentialRoom {
                     rollback_known_megolm_sids: rb_sids,
                     rollback_outbound_megolm: rb_out,
                     rollback_inbound_megolm: rb_in,
+                    superseded_parked: superseded,
                 });
                 let kdr1 = live.seal_kdr1(&op.actor.binding, next_gen)?;
                 op.sync_known(&live)?;
@@ -1738,7 +1759,7 @@ impl BrowserConfidentialRoom {
                     Some((&pending_id, &req_body)),
                 )
                 .await?;
-                let release = op.release_send_after_cas(&live);
+                let release = op.release_gate(&live);
                 op.finish(live)?;
                 release?;
                 let out = Object::new();
@@ -1875,7 +1896,7 @@ impl BrowserConfidentialRoom {
                         return Err(err);
                     }
                 };
-                live.finalize_parked_commit();
+                let superseded = live.supersede_parked_commit();
                 let rb_roster = std::mem::replace(&mut live.roster, roster.clone());
                 let rb_leaf = std::mem::replace(&mut live.leaf_directory, roster);
                 let rb_seen = std::mem::take(&mut live.seen_mls_digests);
@@ -1903,6 +1924,7 @@ impl BrowserConfidentialRoom {
                     rollback_known_megolm_sids: rb_sids,
                     rollback_outbound_megolm: rb_out,
                     rollback_inbound_megolm: rb_in,
+                    superseded_parked: superseded,
                 });
                 let kdr1 = live.seal_kdr1(&op.actor.binding, next_gen)?;
                 op.sync_known(&live)?;
@@ -1916,7 +1938,7 @@ impl BrowserConfidentialRoom {
                     Some((&pending_id, &req_body)),
                 )
                 .await?;
-                let release = op.release_send_after_cas(&live);
+                let release = op.release_gate(&live);
                 op.finish(live)?;
                 release?;
                 let out = Object::new();
@@ -1989,6 +2011,13 @@ impl BrowserConfidentialRoom {
                                 return Err(RoomFailure::Conflict);
                             }
                         }
+                        if p.superseded_parked
+                            .as_ref()
+                            .and_then(|parked| parked.confirmed_sequence)
+                            .is_some_and(|parked_cs| seq <= parked_cs)
+                        {
+                            return Err(RoomFailure::Conflict);
+                        }
                         if roster != live.roster {
                             return Err(RoomFailure::UnauthorisedDevice);
                         }
@@ -2008,11 +2037,7 @@ impl BrowserConfidentialRoom {
                             return Err(err);
                         }
                     };
-                    if seq == live.last_sequence + 1 {
-                        live.finalize_confirmed_commit(seq);
-                    } else if let Some(pending) = &mut live.pending_commit {
-                        pending.confirmed_sequence = Some(seq);
-                    }
+                    live.confirm_pending_at(seq);
                     live.generation = next_gen;
                     let kdr1 = live.seal_kdr1(&op.actor.binding, next_gen)?;
                     op.sync_known(&live)?;
@@ -2208,7 +2233,7 @@ impl BrowserConfidentialRoom {
                     None,
                 )
                 .await?;
-                let release = op.release_send_after_cas(&live);
+                let release = op.release_gate(&live);
                 op.finish(live)?;
                 release?;
                 let out = Object::new();
@@ -2339,6 +2364,7 @@ impl BrowserConfidentialRoom {
                 let seed_bytes = ZeroizingKey(live.wrapping_seed.0);
                 let live_roster_snap = live.roster.clone();
                 let opened_res: Result<(u64, ZeroizingVec, Option<u64>), RoomFailure> = (|| {
+                    live.refuse_read_while_superseded()?;
                     if seq <= live.last_sequence {
                         return Err(RoomFailure::Replay);
                     }
@@ -2497,13 +2523,7 @@ impl BrowserConfidentialRoom {
                         return Err(err);
                     }
                 };
-                live.last_sequence = seq;
-                if let Some(cs) = finalize_cs {
-                    live.finalize_confirmed_commit(cs);
-                    if seq > live.last_sequence {
-                        live.last_sequence = seq;
-                    }
-                }
+                live.advance_cursor_on_read(seq, finalize_cs);
                 live.generation = next_gen;
                 live.unacknowledged_receipts.push(DeliveryReceipt {
                     kind: ReceiptKind::MlsMessage,
@@ -2693,7 +2713,7 @@ impl BrowserConfidentialRoom {
                     None,
                 )
                 .await?;
-                let release = op.release_send_after_cas(&live);
+                let release = op.release_gate(&live);
                 op.finish(live)?;
                 release?;
                 let out = Object::new();
@@ -2822,6 +2842,7 @@ impl BrowserConfidentialRoom {
                 let seed_bytes = ZeroizingKey(live.wrapping_seed.0);
                 let live_roster_snap = live.roster.clone();
                 let opened_res = (|| -> Result<(u64, u64, String, Option<u64>), RoomFailure> {
+                    live.refuse_read_while_superseded()?;
                     if seq <= live.last_sequence {
                         return Err(RoomFailure::Replay);
                     }
@@ -3249,13 +3270,7 @@ impl BrowserConfidentialRoom {
                         return Err(err);
                     }
                 };
-                live.last_sequence = seq;
-                if let Some(cs) = finalize_cs {
-                    live.finalize_confirmed_commit(cs);
-                    if seq > live.last_sequence {
-                        live.last_sequence = seq;
-                    }
-                }
+                live.advance_cursor_on_read(seq, finalize_cs);
                 live.generation = next_gen;
                 live.unacknowledged_receipts.push(DeliveryReceipt {
                     kind: ReceiptKind::MegolmKey,
@@ -3369,7 +3384,7 @@ impl BrowserConfidentialRoom {
                     None,
                 )
                 .await?;
-                let release = op.release_send_after_cas(&live);
+                let release = op.release_gate(&live);
                 op.finish(live)?;
                 release?;
                 let out = Object::new();
@@ -3499,6 +3514,7 @@ impl BrowserConfidentialRoom {
                 let live_roster_snap = live.roster.clone();
                 let opened_res: Result<(u64, u64, ZeroizingVec, Option<u64>), RoomFailure> =
                     (|| {
+                        live.refuse_read_while_superseded()?;
                         if seq <= live.last_sequence {
                             return Err(RoomFailure::Replay);
                         }
@@ -3669,13 +3685,7 @@ impl BrowserConfidentialRoom {
                         return Err(err);
                     }
                 };
-                live.last_sequence = seq;
-                if let Some(cs) = finalize_cs {
-                    live.finalize_confirmed_commit(cs);
-                    if seq > live.last_sequence {
-                        live.last_sequence = seq;
-                    }
-                }
+                live.advance_cursor_on_read(seq, finalize_cs);
                 live.generation = next_gen;
                 live.unacknowledged_receipts.push(DeliveryReceipt {
                     kind: ReceiptKind::MegolmMessage,
@@ -3782,7 +3792,7 @@ impl BrowserConfidentialRoom {
     pub fn export_secret(&self, domain: JsValue) -> Result<Uint8Array, JsValue> {
         let label = bounded_ascii(&domain, 1, 64).map_err(|_| RoomFailure::InvalidInput.js())?;
         let parsed = MlsExporterDomain::parse(&label).map_err(|e| RoomFailure::from(e).js())?;
-        self.with_live(|live, _| {
+        self.with_live_released(|live, _| {
             if live.has_unconfirmed_pending_commit() {
                 return Err(RoomFailure::Conflict);
             }
@@ -3902,7 +3912,7 @@ impl BrowserConfidentialRoom {
             let r =
                 live.check_roster_and_retain(&self.actor.binding.device_id, &own_key, roster)?;
             if let Some(p) = &live.pending_commit {
-                for map in [&p.rollback_roster, &p.rollback_leaf_directory] {
+                for map in p.directories() {
                     for (id, pk) in map {
                         if let Some(fpk) = roster.get(id) {
                             if fpk != pk {
@@ -3937,6 +3947,23 @@ impl BrowserConfidentialRoom {
         &self,
         f: impl FnOnce(&mut LiveRoom, &RoomOp) -> Result<T, RoomFailure>,
     ) -> Result<T, RoomFailure> {
+        self.with_live_gated(false, f)
+    }
+
+    /// Synchronous reads that hand publishable bytes out (`pendingCommit`,
+    /// `exportSecret`) pass the release gate after the final host callback.
+    fn with_live_released<T>(
+        &self,
+        f: impl FnOnce(&mut LiveRoom, &RoomOp) -> Result<T, RoomFailure>,
+    ) -> Result<T, RoomFailure> {
+        self.with_live_gated(true, f)
+    }
+
+    fn with_live_gated<T>(
+        &self,
+        gate: bool,
+        f: impl FnOnce(&mut LiveRoom, &RoomOp) -> Result<T, RoomFailure>,
+    ) -> Result<T, RoomFailure> {
         let mut op = self.actor.begin(true)?;
         let mut live = op.state.take().ok_or(RoomFailure::RestoreRequired)?;
         let key = live.session.device_key();
@@ -3945,7 +3972,9 @@ impl BrowserConfidentialRoom {
         match f(&mut live, &op) {
             Ok(out) => {
                 op.fence(Some(&key), Some(epoch), live.generation)?;
+                let release = if gate { op.release_gate(&live) } else { Ok(()) };
                 op.finish(live)?;
+                release?;
                 Ok(out)
             }
             Err(err) => {

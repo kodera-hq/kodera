@@ -1,4 +1,4 @@
-//! Pure-Rust durable state, zeroization wrappers, and `KRI1` / `KDR1` v4 codecs
+//! Pure-Rust durable state, zeroization wrappers, and `KRI1` / `KDR1` v5 codecs
 //! for dedicated confidential room Web Workers (`#![forbid(unsafe_code)]`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -22,7 +22,7 @@ pub(super) const MAX_KRI1_KMS1_BYTES: usize = 14 * 1024 * 1024;
 pub(super) const MAX_KRI1_TOTAL_BYTES: usize = KRI1_HEADER_BYTES + MAX_KRI1_KMS1_BYTES;
 pub(super) const MAX_KDR1_TOTAL_BYTES: usize = 17 * 1024 * 1024;
 pub(super) const KDR1_MAGIC: &[u8; 4] = b"KDR1";
-pub(super) const KDR1_BROWSER_VERSION: u8 = 4;
+pub(super) const KDR1_BROWSER_VERSION: u8 = 5;
 pub(super) const MAX_MEMBERS: usize = 128;
 pub(super) const MAX_SEEN_DIGESTS: usize = 4096;
 pub(super) const MAX_MEGOLM_SEEN: usize = 4096;
@@ -358,7 +358,7 @@ impl RoomBinding {
         epoch: u64,
         generation: u64,
     ) -> Vec<u8> {
-        let mut aad = b"kodera-browser-durable-room-v4\0".to_vec();
+        let mut aad = b"kodera-browser-durable-room-v5\0".to_vec();
         aad.extend_from_slice(&self.room.binding());
         aad.extend_from_slice(self.owner.as_str().as_bytes());
         aad.extend_from_slice(self.membership.as_str().as_bytes());
@@ -435,6 +435,31 @@ pub(super) struct PendingOutboundCommit {
     pub(super) rollback_known_megolm_sids: BTreeSet<String>,
     pub(super) rollback_outbound_megolm: Option<(u64, u32, String)>,
     pub(super) rollback_inbound_megolm: Vec<InboundPickleSnapshot>,
+    /// A confirmed commit still parked behind an unread gap when this commit was
+    /// staged. Kept intact, checkpoint included, so that aborting this commit
+    /// reinstates it exactly; discarded only once this commit is confirmed.
+    pub(super) superseded_parked: Option<Box<PendingOutboundCommit>>,
+}
+
+impl PendingOutboundCommit {
+    /// Every directory this pending commit (and a superseded parked commit it
+    /// carries) may restore; roster updates must not contradict any of them.
+    pub(super) fn directories(&self) -> Vec<&BTreeMap<RelayId, Ed25519PublicKey>> {
+        let mut out = vec![&self.rollback_roster, &self.rollback_leaf_directory];
+        if let Some(parked) = &self.superseded_parked {
+            out.push(&parked.rollback_roster);
+            out.push(&parked.rollback_leaf_directory);
+        }
+        out
+    }
+
+    /// Wipes the rollback checkpoints this commit holds before it is dropped.
+    pub(super) fn wipe(&mut self) {
+        let _ = ZeroizingVec(std::mem::take(&mut self.rollback_kms1));
+        if let Some(mut parked) = self.superseded_parked.take() {
+            parked.wipe();
+        }
+    }
 }
 
 pub(super) struct LiveRoom {
@@ -499,6 +524,117 @@ impl<'a> SliceReader<'a> {
         }
         self.take(len)
     }
+}
+
+fn write_pending(plain: &mut Vec<u8>, pending: &PendingOutboundCommit) -> Result<(), RoomFailure> {
+    plain.extend_from_slice(&parse_uuid_16(pending.id.as_str())?);
+    plain.push(u8::from(pending.is_removal));
+    match pending.confirmed_sequence {
+        None => plain.push(0),
+        Some(cs) => {
+            plain.push(1);
+            put_u64(plain, cs);
+        }
+    }
+    put_u64(plain, pending.previous_epoch);
+    put_u64(plain, pending.epoch);
+    put_bytes(plain, &pending.commit_bytes)?;
+    match &pending.welcome_bytes {
+        None => plain.push(0),
+        Some(w) => {
+            plain.push(1);
+            put_bytes(plain, w)?;
+        }
+    }
+    put_bytes(plain, &pending.request_body)?;
+    put_u64(plain, pending.rollback_generation);
+    put_bytes(plain, &pending.rollback_kms1)?;
+    write_directory(plain, &pending.rollback_roster)?;
+    write_directory(plain, &pending.rollback_leaf_directory)?;
+    write_digests(plain, &pending.rollback_seen_digests)?;
+    put_u64(plain, pending.rollback_next_megolm_epoch);
+    write_min_epochs(plain, &pending.rollback_min_megolm_epochs)?;
+    write_sids(plain, &pending.rollback_known_megolm_sids)?;
+    write_outbound_pickle(plain, &pending.rollback_outbound_megolm)?;
+    write_inbound_pickles(plain, &pending.rollback_inbound_megolm)?;
+    Ok(())
+}
+
+/// Reads one pending commit; `expected_epoch` is the epoch it stages (the
+/// durable room epoch for the live pending commit, the staged commit's previous
+/// epoch for a superseded parked commit it carries).
+fn read_pending(
+    r: &mut SliceReader<'_>,
+    last_sequence: u64,
+    expected_epoch: u64,
+) -> Result<PendingOutboundCommit, RoomFailure> {
+    let id_raw: [u8; 16] = r
+        .take(16)?
+        .try_into()
+        .map_err(|_| RoomFailure::InvalidInput)?;
+    let id = format_uuid_16(&id_raw)?;
+    let is_removal = match r.byte()? {
+        0 => false,
+        1 => true,
+        _ => return Err(RoomFailure::InvalidInput),
+    };
+    let confirmed_sequence = match r.byte()? {
+        0 => None,
+        1 => {
+            let cs = r.u64()?;
+            if cs <= last_sequence || cs > MAX_SAFE_INTEGER {
+                return Err(RoomFailure::InvalidInput);
+            }
+            Some(cs)
+        }
+        _ => return Err(RoomFailure::InvalidInput),
+    };
+    let previous_epoch = r.u64()?;
+    let p_epoch = r.u64()?;
+    if p_epoch != expected_epoch || previous_epoch >= p_epoch {
+        return Err(RoomFailure::InvalidInput);
+    }
+    let commit_bytes = r.blob(MAX_HANDSHAKE_BYTES)?.to_vec();
+    let welcome_bytes = match r.byte()? {
+        0 => None,
+        1 => Some(r.blob(MAX_HANDSHAKE_BYTES)?.to_vec()),
+        _ => return Err(RoomFailure::InvalidInput),
+    };
+    let request_body = r.blob(MAX_OUTBOX_ITEM_BYTES)?.to_vec();
+    if deterministic_pending_id(&request_body)? != id {
+        return Err(RoomFailure::InvalidInput);
+    }
+    let rollback_generation = r.u64()?;
+    let rollback_kms1 = r.blob(MAX_KRI1_KMS1_BYTES)?.to_vec();
+    let rollback_roster = read_directory(r)?;
+    let rollback_leaf_directory = read_directory(r)?;
+    let rollback_seen_digests = read_digests(r)?;
+    let rollback_next_megolm_epoch = r.u64()?;
+    let rollback_min_megolm_epochs = read_min_epochs(r)?;
+    let rollback_known_megolm_sids = read_sids(r)?;
+    let rollback_outbound_megolm = read_outbound_pickle(r)?;
+    let rollback_inbound_megolm = read_inbound_pickles(r)?;
+    Ok(PendingOutboundCommit {
+        id,
+        is_removal,
+        confirmed_sequence,
+        previous_epoch,
+        epoch: p_epoch,
+        commit_bytes,
+        welcome_bytes,
+        request_body,
+        rollback_generation,
+        rollback_kms1,
+        rollback_roster,
+        rollback_leaf_directory,
+        rollback_seen_digests,
+        rollback_next_megolm_epoch,
+        rollback_min_megolm_epochs,
+        rollback_known_megolm_sids,
+        rollback_outbound_megolm,
+        rollback_inbound_megolm,
+        superseded_parked: None,
+    })
 }
 
 fn write_directory(
@@ -797,7 +933,7 @@ impl LiveRoom {
     pub(super) fn finalize_confirmed_commit(&mut self, confirmed_seq: u64) {
         if let Some(mut cleared) = self.pending_commit.take() {
             let live_keys: HashSet<_> = self.roster.values().copied().collect();
-            for (sk, min_ep) in cleared.rollback_min_megolm_epochs {
+            for (sk, min_ep) in std::mem::take(&mut cleared.rollback_min_megolm_epochs) {
                 if live_keys.contains(&sk) {
                     let entry = self.min_megolm_epoch_by_sender.entry(sk).or_insert(min_ep);
                     if min_ep > *entry {
@@ -805,35 +941,94 @@ impl LiveRoom {
                     }
                 }
             }
-            for sid in cleared.rollback_known_megolm_sids {
+            for sid in std::mem::take(&mut cleared.rollback_known_megolm_sids) {
                 if self.known_megolm_session_ids.len() < MAX_KNOWN_MEGOLM_SESSIONS {
                     self.known_megolm_session_ids.insert(sid);
                 }
             }
-            let _ = ZeroizingVec(std::mem::take(&mut cleared.rollback_kms1));
+            cleared.wipe();
         }
         if confirmed_seq > self.last_sequence {
             self.last_sequence = confirmed_seq;
         }
     }
 
-    /// A commit confirmed across a sequence gap stays parked so that peers'
-    /// earlier previous-epoch messages still open through the historical
-    /// checkpoint. Staging a new local epoch change ends that catch-up window:
-    /// the host drains the ordered feed through the confirmed sequence first.
-    /// A gap made only of this device's own sends is never read back, so without
-    /// this the parked commit would block every later epoch change. Callers run
-    /// it only once the new commit is built and about to replace `pending_commit`,
-    /// so an epoch change refused or failed before that point leaves the parked
-    /// commit, its checkpoint and the read cursor exactly as they were.
-    pub(super) fn finalize_parked_commit(&mut self) {
-        if let Some(cs) = self
+    /// The one cursor rule. `last_sequence` and a parked commit's previous-epoch
+    /// checkpoint only move forward through these three methods:
+    /// - `confirm_pending_at`: the relay placed this device's commit at `seq`.
+    ///   With no gap it is final; across a gap it parks, keeping the checkpoint
+    ///   so the earlier previous-epoch messages still open.
+    /// - `advance_cursor_on_read`: a message at `seq` was opened. Reading the
+    ///   last gap message (`seq + 1 == cs`) or any message past `cs` ends the
+    ///   parked window.
+    /// - `supersede_parked_commit`: a new local epoch change is staged over a
+    ///   parked commit. Nothing is discarded: the parked commit moves, intact,
+    ///   into the staged one and the cursor stays put, so an abort reinstates
+    ///   both exactly (`reinstate_superseded`). Reads wait (`Conflict`) while it
+    ///   is held. Only confirming the staged commit discards it: messages of the
+    ///   superseded window that were never read are then lost, which is why the
+    ///   host drains the ordered feed before a new epoch change.
+    pub(super) fn confirm_pending_at(&mut self, seq: u64) {
+        if seq == self.last_sequence + 1 {
+            self.finalize_confirmed_commit(seq);
+        } else if let Some(pending) = &mut self.pending_commit {
+            pending.confirmed_sequence = Some(seq);
+            if let Some(mut parked) = pending.superseded_parked.take() {
+                parked.wipe();
+            }
+        }
+    }
+
+    pub(super) fn advance_cursor_on_read(&mut self, seq: u64, finalize_cs: Option<u64>) {
+        self.last_sequence = seq;
+        if let Some(cs) = finalize_cs {
+            self.finalize_confirmed_commit(cs);
+            if seq > self.last_sequence {
+                self.last_sequence = seq;
+            }
+        }
+    }
+
+    pub(super) fn supersede_parked_commit(&mut self) -> Option<Box<PendingOutboundCommit>> {
+        if !self
             .pending_commit
             .as_ref()
-            .and_then(|p| p.confirmed_sequence)
+            .is_some_and(|p| p.confirmed_sequence.is_some())
         {
-            self.finalize_confirmed_commit(cs);
+            return None;
         }
+        let parked = self.pending_commit.take()?;
+        let live_keys: HashSet<_> = self.roster.values().copied().collect();
+        for (sk, min_ep) in &parked.rollback_min_megolm_epochs {
+            if live_keys.contains(sk) {
+                let entry = self
+                    .min_megolm_epoch_by_sender
+                    .entry(*sk)
+                    .or_insert(*min_ep);
+                if *min_ep > *entry {
+                    *entry = *min_ep;
+                }
+            }
+        }
+        for sid in &parked.rollback_known_megolm_sids {
+            if self.known_megolm_session_ids.len() < MAX_KNOWN_MEGOLM_SESSIONS {
+                self.known_megolm_session_ids.insert(sid.clone());
+            }
+        }
+        Some(Box::new(parked))
+    }
+
+    /// Fresh reads wait while a staged epoch change holds a superseded parked
+    /// commit, so that confirming or aborting it never meets a moved cursor.
+    pub(super) fn refuse_read_while_superseded(&self) -> Result<(), RoomFailure> {
+        if self
+            .pending_commit
+            .as_ref()
+            .is_some_and(|p| p.superseded_parked.is_some())
+        {
+            return Err(RoomFailure::Conflict);
+        }
+        Ok(())
     }
 
     pub(super) fn purge_megolm_after_member_removal(
@@ -981,38 +1176,14 @@ impl LiveRoom {
             None => plain.0.push(0),
             Some(pending) => {
                 plain.0.push(1);
-                plain
-                    .0
-                    .extend_from_slice(&parse_uuid_16(pending.id.as_str())?);
-                plain.0.push(u8::from(pending.is_removal));
-                match pending.confirmed_sequence {
+                write_pending(&mut plain.0, pending)?;
+                match &pending.superseded_parked {
                     None => plain.0.push(0),
-                    Some(cs) => {
+                    Some(parked) => {
                         plain.0.push(1);
-                        put_u64(&mut plain.0, cs);
+                        write_pending(&mut plain.0, parked)?;
                     }
                 }
-                put_u64(&mut plain.0, pending.previous_epoch);
-                put_u64(&mut plain.0, pending.epoch);
-                put_bytes(&mut plain.0, &pending.commit_bytes)?;
-                match &pending.welcome_bytes {
-                    None => plain.0.push(0),
-                    Some(w) => {
-                        plain.0.push(1);
-                        put_bytes(&mut plain.0, w)?;
-                    }
-                }
-                put_bytes(&mut plain.0, &pending.request_body)?;
-                put_u64(&mut plain.0, pending.rollback_generation);
-                put_bytes(&mut plain.0, &pending.rollback_kms1)?;
-                write_directory(&mut plain.0, &pending.rollback_roster)?;
-                write_directory(&mut plain.0, &pending.rollback_leaf_directory)?;
-                write_digests(&mut plain.0, &pending.rollback_seen_digests)?;
-                put_u64(&mut plain.0, pending.rollback_next_megolm_epoch);
-                write_min_epochs(&mut plain.0, &pending.rollback_min_megolm_epochs)?;
-                write_sids(&mut plain.0, &pending.rollback_known_megolm_sids)?;
-                write_outbound_pickle(&mut plain.0, &pending.rollback_outbound_megolm)?;
-                write_inbound_pickles(&mut plain.0, &pending.rollback_inbound_megolm)?;
             }
         }
         if self.unacknowledged_receipts.len() > MAX_UNACKNOWLEDGED_RECEIPTS {
@@ -1143,72 +1314,21 @@ impl LiveRoom {
         let pending_commit = match r.byte()? {
             0 => None,
             1 => {
-                let id_raw: [u8; 16] = r
-                    .take(16)?
-                    .try_into()
-                    .map_err(|_| RoomFailure::InvalidInput)?;
-                let id = format_uuid_16(&id_raw)?;
-                let is_removal = match r.byte()? {
-                    0 => false,
-                    1 => true,
-                    _ => return Err(RoomFailure::InvalidInput),
-                };
-                let confirmed_sequence = match r.byte()? {
+                let mut pending = read_pending(&mut r, last_sequence, expected_epoch)?;
+                pending.superseded_parked = match r.byte()? {
                     0 => None,
                     1 => {
-                        let cs = r.u64()?;
-                        if cs <= last_sequence || cs > MAX_SAFE_INTEGER {
+                        let parked = read_pending(&mut r, last_sequence, pending.previous_epoch)?;
+                        if pending.confirmed_sequence.is_some()
+                            || parked.confirmed_sequence.is_none()
+                        {
                             return Err(RoomFailure::InvalidInput);
                         }
-                        Some(cs)
+                        Some(Box::new(parked))
                     }
                     _ => return Err(RoomFailure::InvalidInput),
                 };
-                let previous_epoch = r.u64()?;
-                let p_epoch = r.u64()?;
-                if p_epoch != expected_epoch || previous_epoch >= p_epoch {
-                    return Err(RoomFailure::InvalidInput);
-                }
-                let commit_bytes = r.blob(MAX_HANDSHAKE_BYTES)?.to_vec();
-                let welcome_bytes = match r.byte()? {
-                    0 => None,
-                    1 => Some(r.blob(MAX_HANDSHAKE_BYTES)?.to_vec()),
-                    _ => return Err(RoomFailure::InvalidInput),
-                };
-                let request_body = r.blob(MAX_OUTBOX_ITEM_BYTES)?.to_vec();
-                if deterministic_pending_id(&request_body)? != id {
-                    return Err(RoomFailure::InvalidInput);
-                }
-                let rollback_generation = r.u64()?;
-                let rollback_kms1 = r.blob(MAX_KRI1_KMS1_BYTES)?.to_vec();
-                let rollback_roster = read_directory(&mut r)?;
-                let rollback_leaf_directory = read_directory(&mut r)?;
-                let rollback_seen_digests = read_digests(&mut r)?;
-                let rollback_next_megolm_epoch = r.u64()?;
-                let rollback_min_megolm_epochs = read_min_epochs(&mut r)?;
-                let rollback_known_megolm_sids = read_sids(&mut r)?;
-                let rollback_outbound_megolm = read_outbound_pickle(&mut r)?;
-                let rollback_inbound_megolm = read_inbound_pickles(&mut r)?;
-                Some(PendingOutboundCommit {
-                    id,
-                    is_removal,
-                    confirmed_sequence,
-                    previous_epoch,
-                    epoch: p_epoch,
-                    commit_bytes,
-                    welcome_bytes,
-                    request_body,
-                    rollback_generation,
-                    rollback_kms1,
-                    rollback_roster,
-                    rollback_leaf_directory,
-                    rollback_seen_digests,
-                    rollback_next_megolm_epoch,
-                    rollback_min_megolm_epochs,
-                    rollback_known_megolm_sids,
-                    rollback_outbound_megolm,
-                    rollback_inbound_megolm,
-                })
+                Some(pending)
             }
             _ => return Err(RoomFailure::InvalidInput),
         };

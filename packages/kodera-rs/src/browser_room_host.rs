@@ -17,9 +17,15 @@
 //! `pendingCommit()` after `restoreRoom` re-validates it against a fresh roster.
 //! `pendingCommit()` refuses with `UnauthorisedDevice`, releasing nothing, while
 //! any leaf of the staged epoch is outside the current authorised roster; the
-//! host then calls `abortPendingCommit` with the outbox id. A send or epoch
-//! change whose CAS completed after a revocation was queued likewise rejects
-//! with `UnauthorisedDevice` and withholds its output; its durable write stands.
+//! host then calls `abortPendingCommit` with the outbox id. Every call that
+//! returns publishable bytes (`createRoom` with peers, `addMembers`,
+//! `removeMembers`, `rotateEpoch`, `pendingCommit`, `sealMessage`,
+//! `sealMegolmSessionKey`, `sealMegolmMessage`, `exportSecret`) passes one
+//! release gate after its last await and its last `checkCurrent` callback: a
+//! revocation queued meanwhile rejects it with `UnauthorisedDevice` and withholds
+//! the output, while its durable write stands. While a staged epoch change
+//! carries a superseded parked commit, fresh reads reject with `Conflict`; the
+//! host retries them after confirming or aborting that change.
 
 use std::collections::{BTreeMap, HashSet};
 
