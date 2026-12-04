@@ -576,6 +576,8 @@ mod tests {
     const ORG_ID: &str = "01950000-0000-7000-8000-0000000000a1";
     const USER_ID: &str = "01950000-0000-7000-8000-0000000000b1";
 
+    // Same gate as its only caller: `getrandom` is an optional dependency.
+    #[cfg(feature = "openmls-engine")]
     fn random_test_salt() -> [u8; 16] {
         let mut out = [0u8; 16];
         getrandom::fill(&mut out).expect("os csprng");
