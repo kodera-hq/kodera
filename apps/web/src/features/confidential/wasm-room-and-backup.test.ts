@@ -1980,14 +1980,21 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
     ]
     const abcRoster = [...acRoster, { deviceId: bob.deviceId, publicKey: bob.publicKey }]
     const aliceOnlyRoster = [{ deviceId: alice.deviceId, publicKey: alice.publicKey }]
-    // One-shot hooks: `onHostCheck` runs inside the host's `checkCurrent` callback (the last host
-    // callback of the synchronous reads), `onWrite` once the room CAS has reached the store.
+    // One-shot hooks: `onHostCheck` runs inside the host's `checkCurrent` callback after
+    // `hostChecksToSkip` earlier calls, `onWrite` once the room CAS has reached the store. The
+    // synchronous reads call `checkCurrent` twice (opening and final fence); skipping one makes the
+    // hook run in the final callback, the last host code before the result is returned.
     let onHostCheck: (() => void) | undefined
+    let hostChecksToSkip = 0
     let onWrite: (() => void) | undefined
     const newAliceRoom = (roomId: string) =>
       new BrowserConfidentialRoom(
         alice.makeRoomHost(roomId, {
           current: () => {
+            if (onHostCheck && hostChecksToSkip > 0) {
+              hostChecksToSkip -= 1
+              return true
+            }
             const hook = onHostCheck
             onHostCheck = undefined
             hook?.()
@@ -2095,6 +2102,7 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
 
     // B. `exportSecret`: an omission queued during its final host check withholds the media secret.
     expect(aRoom.exportSecret('kodera-livekit-media-v1').byteLength).toBe(32)
+    hostChecksToSkip = 1
     onHostCheck = () => {
       expect(() => aRoom.rotateEpoch(acRoster)).toThrow('Busy')
     }
@@ -2155,6 +2163,7 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
     aRoom.free()
     aRoom = await restoreAlice(ROOM_R3, 3, abcRoster)
     expect((aRoom.pendingCommit() as { id: string } | null)?.id).toBe(rotAll.pendingCommitId)
+    hostChecksToSkip = 1
     onHostCheck = () => {
       expect(() => aRoom.rotateEpoch(acRoster)).toThrow('Busy')
     }
@@ -2228,5 +2237,212 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
     alice.store.close()
     bob.store.close()
     carol.store.close()
+  })
+
+  it('validates rosters against every binding a superseded parked commit retains, live during CAS and on restore', async () => {
+    const alice = await provisionStoreBackedPeer(
+      OWNER_ALICE,
+      MEMBER_ALICE,
+      DEVICE_ALICE,
+      'alice-r4'
+    )
+    const bob = await provisionStoreBackedPeer(OWNER_BOB, MEMBER_BOB, DEVICE_BOB, 'bob-r4')
+    const carol = await provisionStoreBackedPeer(
+      OWNER_CAROL,
+      MEMBER_CAROL,
+      DEVICE_CAROL,
+      'carol-r4'
+    )
+    // A second key for Bob's device ID: a roster binding it contradicts Bob's retained binding.
+    const bobOtherKey = await provisionStoreBackedPeer(
+      OWNER_BOB,
+      MEMBER_BOB,
+      DEVICE_BOB,
+      'bob-r4-other'
+    )
+    expect(toHex(bobOtherKey.publicKey)).not.toBe(toHex(bob.publicKey))
+    const keyPackageOf = async (peer: Awaited<ReturnType<typeof provisionStoreBackedPeer>>) => {
+      const dev = new BrowserConfidentialDevice(
+        peer.deviceHost,
+        peer.ownerId,
+        ORG_ID,
+        peer.membershipId,
+        peer.deviceId
+      )
+      await dev.openDevice(peer.publicKey, peer.generation, peer.sealedDevice, peer.seed)
+      const kp = (await dev.prepareKeyPackage()) as {
+        generation: number
+        keyPackage: Uint8Array
+        sealedDevice: Uint8Array
+      }
+      dev.close()
+      dev.free()
+      return kp
+    }
+    const bobKp = await keyPackageOf(bob)
+    const carolKp = await keyPackageOf(carol)
+    const ROOM_R4 = '0195f000-0000-7000-8000-000000000c01'
+    const aliceScope: ConfidentialScope = {
+      kind: 'room',
+      ownerId: alice.ownerId,
+      organisationId: ORG_ID,
+      membershipId: alice.membershipId,
+      devicePublicKey: alice.publicKeyHex,
+      roomId: ROOM_R4,
+    }
+    const acRoster = [
+      { deviceId: alice.deviceId, publicKey: alice.publicKey },
+      { deviceId: carol.deviceId, publicKey: carol.publicKey },
+    ]
+    const abcRoster = [...acRoster, { deviceId: bob.deviceId, publicKey: bob.publicKey }]
+    const reboundRoster = [
+      ...acRoster,
+      { deviceId: bob.deviceId, publicKey: bobOtherKey.publicKey },
+    ]
+    let onWrite: (() => void) | undefined
+    const newAliceRoom = () =>
+      new BrowserConfidentialRoom(
+        alice.makeRoomHost(ROOM_R4, {
+          onRoomStoreWriteStarted: () => {
+            const hook = onWrite
+            onWrite = undefined
+            hook?.()
+          },
+        }),
+        alice.ownerId,
+        ORG_ID,
+        alice.membershipId,
+        ROOM_R4,
+        alice.deviceId
+      )
+    const restoreAlice = async (epoch: number, roster: typeof acRoster) => {
+      const stored = (await alice.store.read(aliceScope))!
+      const room = newAliceRoom()
+      await room.restoreRoom(
+        alice.publicKey,
+        epoch,
+        stored.generation,
+        stored.checkpoint,
+        alice.seed,
+        roster
+      )
+      return room
+    }
+
+    let aRoom = newAliceRoom()
+    const created = (await aRoom.createRoom(
+      alice.publicKey,
+      alice.generation,
+      alice.sealedDevice,
+      alice.seed,
+      [
+        { deviceId: carol.deviceId, publicKey: carol.publicKey, keyPackage: carolKp.keyPackage },
+        { deviceId: bob.deviceId, publicKey: bob.publicKey, keyPackage: bobKp.keyPackage },
+      ]
+    )) as { welcome: Uint8Array; pendingCommitId: string }
+    await aRoom.confirmPendingCommit(created.pendingCommitId, 1)
+    const cRoom = new BrowserConfidentialRoom(
+      carol.makeRoomHost(ROOM_R4),
+      carol.ownerId,
+      ORG_ID,
+      carol.membershipId,
+      ROOM_R4,
+      carol.deviceId
+    )
+    await cRoom.joinRoom(
+      carol.publicKey,
+      carolKp.generation,
+      carolKp.sealedDevice,
+      carol.seed,
+      '0195f000-0000-7000-8000-000000000c02',
+      1,
+      1,
+      created.welcome,
+      abcRoster
+    )
+
+    // Alice removes Bob while Carol's `seq = 2` is unread; the removal is confirmed at `seq = 3`
+    // and parks. From here on Bob's ID/key binding survives only in that parked commit's rollback
+    // directories (the live roster and leaf directory are Alice + Carol).
+    const cMsg = (await cRoom.sealMessage(encoder.encode('unread-before-removal'))) as {
+      epoch: number
+      ciphertext: Uint8Array
+    }
+    const removal = (await aRoom.removeMembers([bob.deviceId], acRoster)) as {
+      pendingCommitId: string
+    }
+    await aRoom.confirmPendingCommit(removal.pendingCommitId, 3)
+
+    // 1. Live: a rotation stages over the parked removal, so the removal moves into the staged
+    // commit. A roster that rebinds Bob's ID, arriving while that rotation's CAS is in flight,
+    // contradicts a retained binding: it quarantines at once and aborts the write.
+    const storedBeforeRotation = (await alice.store.read(aliceScope))!
+    // What the contradicting roster sync returned, recorded inside the store callback: it must
+    // quarantine at once (`UnauthorisedDevice`), not be queued (`Busy`) behind the write.
+    let duringWrite: string | undefined
+    onWrite = () => {
+      try {
+        aRoom.rotateEpoch(reboundRoster)
+        duringWrite = 'accepted'
+      } catch (err) {
+        duringWrite = String(err)
+      }
+    }
+    await expect(aRoom.rotateEpoch(acRoster)).rejects.toBe('Storage')
+    expect(duringWrite).toBe('UnauthorisedDevice')
+    const storedAfterAbortedRotation = (await alice.store.read(aliceScope))!
+    expect(storedAfterAbortedRotation.generation).toBe(storedBeforeRotation.generation)
+    expect(toHex(storedAfterAbortedRotation.checkpoint)).toBe(
+      toHex(storedBeforeRotation.checkpoint)
+    )
+    expect(storedAfterAbortedRotation.pendingSends).toEqual([])
+    expect(() => aRoom.epoch()).toThrow('RestoreRequired')
+    aRoom.close()
+    aRoom.free()
+
+    // 2. Restart: stage the rotation over the parked removal, then restore. The fresh roster is
+    // checked against the parked removal's bindings too, exactly as the live actor checks it.
+    aRoom = await restoreAlice(2, acRoster)
+    const rotation = (await aRoom.rotateEpoch(acRoster)) as { pendingCommitId: string }
+    aRoom.close()
+    aRoom.free()
+    const stored = (await alice.store.read(aliceScope))!
+    const rebound = newAliceRoom()
+    await expect(
+      rebound.restoreRoom(
+        alice.publicKey,
+        3,
+        stored.generation,
+        stored.checkpoint,
+        alice.seed,
+        reboundRoster
+      )
+    ).rejects.toBe('UnauthorisedDevice')
+    rebound.close()
+    rebound.free()
+    // Positive control: the same checkpoint restores under a consistent roster and releases.
+    aRoom = await restoreAlice(3, acRoster)
+    expect((aRoom.pendingCommit() as { id: string } | null)?.id).toBe(rotation.pendingCommitId)
+    // The live actor refuses the rebinding roster the same way (synchronous roster ingestion).
+    expect(() => aRoom.abortPendingCommit(rotation.pendingCommitId, reboundRoster)).toThrow(
+      'UnauthorisedDevice'
+    )
+    aRoom.close()
+    aRoom.free()
+    aRoom = await restoreAlice(3, acRoster)
+    await aRoom.abortPendingCommit(rotation.pendingCommitId, acRoster)
+    const opened = (await aRoom.openMessage(carol.publicKey, cMsg.epoch, cMsg.ciphertext, 2)) as {
+      plaintext: Uint8Array
+    }
+    expect(decoder.decode(opened.plaintext)).toBe('unread-before-removal')
+    aRoom.close()
+    aRoom.free()
+
+    cRoom.close()
+    cRoom.free()
+    alice.store.close()
+    bob.store.close()
+    carol.store.close()
+    bobOtherKey.store.close()
   })
 })

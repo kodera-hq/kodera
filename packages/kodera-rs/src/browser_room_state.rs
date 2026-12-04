@@ -526,6 +526,25 @@ impl<'a> SliceReader<'a> {
     }
 }
 
+/// A roster contradicts a binding when it maps the same device ID to another key
+/// or the same key to another device ID.
+pub(super) fn check_bindings<'a>(
+    fresh_roster: &BTreeMap<RelayId, Ed25519PublicKey>,
+    maps: impl IntoIterator<Item = &'a BTreeMap<RelayId, Ed25519PublicKey>>,
+) -> Result<(), RoomFailure> {
+    for map in maps {
+        for (id, pk) in map {
+            if fresh_roster.get(id).is_some_and(|fresh_pk| fresh_pk != pk) {
+                return Err(RoomFailure::UnauthorisedDevice);
+            }
+            if fresh_roster.iter().any(|(fid, fpk)| fpk == pk && fid != id) {
+                return Err(RoomFailure::UnauthorisedDevice);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn write_pending(plain: &mut Vec<u8>, pending: &PendingOutboundCommit) -> Result<(), RoomFailure> {
     plain.extend_from_slice(&parse_uuid_16(pending.id.as_str())?);
     plain.push(u8::from(pending.is_removal));
@@ -1057,6 +1076,20 @@ impl LiveRoom {
             .retain(|r| after_members.contains(&r.sender_key));
     }
 
+    /// The one view of every device ID/key binding this room can still act or
+    /// publish under: the live roster and leaf directory, plus the rollback
+    /// directories of a pending commit and of a superseded parked commit it
+    /// carries. Roster ingestion (idle and busy), the busy-operation directory,
+    /// the pre-CAS and release checks, `finish`, abort and restore all validate
+    /// a roster against exactly this view.
+    pub(super) fn known_bindings(&self) -> Vec<&BTreeMap<RelayId, Ed25519PublicKey>> {
+        let mut out = vec![&self.roster, &self.leaf_directory];
+        if let Some(pending) = &self.pending_commit {
+            out.extend(pending.directories());
+        }
+        out
+    }
+
     pub(super) fn check_roster_and_retain(
         &self,
         own_id: &RelayId,
@@ -1064,18 +1097,7 @@ impl LiveRoom {
         fresh_roster: &BTreeMap<RelayId, Ed25519PublicKey>,
     ) -> Result<BTreeMap<RelayId, Ed25519PublicKey>, RoomFailure> {
         verify_own_roster_entry(fresh_roster, own_id, own_key)?;
-        for map in [&self.roster, &self.leaf_directory] {
-            for (id, pk) in map {
-                if let Some(fresh_pk) = fresh_roster.get(id) {
-                    if fresh_pk != pk {
-                        return Err(RoomFailure::UnauthorisedDevice);
-                    }
-                }
-                if fresh_roster.iter().any(|(fid, fpk)| fpk == pk && fid != id) {
-                    return Err(RoomFailure::UnauthorisedDevice);
-                }
-            }
-        }
+        check_bindings(fresh_roster, self.known_bindings())?;
         let mut retained = BTreeMap::new();
         for (id, pk) in &self.roster {
             if fresh_roster.get(id) == Some(pk) {
@@ -1472,19 +1494,16 @@ impl LiveRoom {
             min_megolm_epoch_by_sender.retain(|sk, _| effective_auth.contains(sk));
             unacknowledged_receipts.retain(|rec| effective_auth.contains(&rec.sender_key));
         }
+        // Same binding view as the live actor (`known_bindings`): the stored leaf
+        // directory and every rollback directory a pending or superseded parked
+        // commit can still restore or publish under.
+        let mut restore_bindings = vec![&stored_directory];
+        if let Some(pending) = &pending_commit {
+            restore_bindings.extend(pending.directories());
+        }
+        check_bindings(&fresh_roster, restore_bindings)?;
         let mut leaf_directory = BTreeMap::new();
         for (id, pk) in stored_directory {
-            if let Some(fresh_pk) = fresh_roster.get(&id) {
-                if fresh_pk != &pk {
-                    return Err(RoomFailure::UnauthorisedDevice);
-                }
-            }
-            if fresh_roster
-                .iter()
-                .any(|(fresh_id, fresh_pk)| fresh_pk == &pk && fresh_id != &id)
-            {
-                return Err(RoomFailure::UnauthorisedDevice);
-            }
             if group_leaf_keys.contains(&pk) || effective_roster.contains_key(&id) {
                 leaf_directory.insert(id, pk);
             }

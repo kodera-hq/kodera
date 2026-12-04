@@ -163,20 +163,6 @@ impl RoomOp {
         let own_key = live.session.device_key();
         let retained =
             live.check_roster_and_retain(&self.actor.binding.device_id, &own_key, def_roster)?;
-        if let Some(p) = &live.pending_commit {
-            for map in p.directories() {
-                for (id, pk) in map {
-                    if let Some(fpk) = def_roster.get(id) {
-                        if fpk != pk {
-                            return Err(RoomFailure::UnauthorisedDevice);
-                        }
-                    }
-                    if def_roster.iter().any(|(fid, fpk)| fpk == pk && fid != id) {
-                        return Err(RoomFailure::UnauthorisedDevice);
-                    }
-                }
-            }
-        }
         if require_unchanged_roster && retained.len() != live.roster.len() {
             return Err(RoomFailure::UnauthorisedDevice);
         }
@@ -329,15 +315,8 @@ impl RoomOp {
             .try_borrow_mut()
             .map_err(|_| RoomFailure::Busy)?;
         known.clear();
-        for (id, pk) in live.leaf_directory.iter().chain(live.roster.iter()) {
-            known.insert(id.clone(), *pk);
-        }
-        if let Some(p) = &live.pending_commit {
-            for (id, pk) in p
-                .rollback_leaf_directory
-                .iter()
-                .chain(p.rollback_roster.iter())
-            {
+        for map in live.known_bindings() {
+            for (id, pk) in map {
                 known.insert(id.clone(), *pk);
             }
         }
@@ -360,20 +339,6 @@ impl RoomOp {
                     &own_key,
                     &def_roster,
                 )?;
-                if let Some(p) = &live.pending_commit {
-                    for map in p.directories() {
-                        for (id, pk) in map {
-                            if let Some(fpk) = def_roster.get(id) {
-                                if fpk != pk {
-                                    return Err(RoomFailure::UnauthorisedDevice);
-                                }
-                            }
-                            if def_roster.iter().any(|(fid, fpk)| fpk == pk && fid != id) {
-                                return Err(RoomFailure::UnauthorisedDevice);
-                            }
-                        }
-                    }
-                }
                 Ok(r)
             })();
             match check_res {
@@ -1152,22 +1117,7 @@ impl BrowserConfidentialRoom {
                         return Err(err);
                     }
                 };
-                if let Some(p) = &live.pending_commit {
-                    for map in p.directories() {
-                        for (id, pk) in map {
-                            if let Some(fpk) = fresh_roster.get(id) {
-                                if fpk != pk {
-                                    let _ = live.session.replace_authorised_roster(HashSet::new());
-                                    return Err(RoomFailure::UnauthorisedDevice);
-                                }
-                            }
-                            if fresh_roster.iter().any(|(fid, fpk)| fpk == pk && fid != id) {
-                                let _ = live.session.replace_authorised_roster(HashSet::new());
-                                return Err(RoomFailure::UnauthorisedDevice);
-                            }
-                        }
-                    }
-                } else {
+                if live.pending_commit.is_none() {
                     live.apply_retained_revocations(retained_cur);
                     op.fence(Some(&own_key), Some(cur_epoch), prev_gen)?;
                     op.finish(live)?;
@@ -3911,20 +3861,6 @@ impl BrowserConfidentialRoom {
         let retained_res = (|| {
             let r =
                 live.check_roster_and_retain(&self.actor.binding.device_id, &own_key, roster)?;
-            if let Some(p) = &live.pending_commit {
-                for map in p.directories() {
-                    for (id, pk) in map {
-                        if let Some(fpk) = roster.get(id) {
-                            if fpk != pk {
-                                return Err(RoomFailure::UnauthorisedDevice);
-                            }
-                        }
-                        if roster.iter().any(|(fid, fpk)| fpk == pk && fid != id) {
-                            return Err(RoomFailure::UnauthorisedDevice);
-                        }
-                    }
-                }
-            }
             Ok(r)
         })();
         match retained_res {
