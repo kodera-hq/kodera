@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Kodera Core API
-  version: 0.71.0
+  version: 0.73.0
   summary: Control plane of kodera.io, consumed by kodera-web and by staff operators.
   description: |
     The Core API is the only backend of `kodera-web` (console ADR-0003) and the system of
@@ -11167,6 +11167,122 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ConfidentialEnvelopePage'
+        '400':
+          $ref: '#/components/responses/MalformedRequest'
+        '401':
+          $ref: '#/components/responses/Unauthenticated'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          description: Authentication, authority, validation, conflict, capacity or temporary contention refusal.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '422':
+          $ref: '#/components/responses/ValidationError'
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          description: Authentication, authority, validation, conflict, capacity or temporary contention refusal.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+            Retry-After:
+              schema:
+                type: integer
+                minimum: 1
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /organisations/{organisation_id}/confidential/rooms/{room_id}/operations/{operation_id}:
+    get:
+      operationId: readConfidentialOperation
+      summary: ReadConfidentialOperation
+      description: Read Core's durable outcome of this device's own epoch Commit or KeyPackage claim by the UUID
+        it sent as Idempotency-Key, after the replay window too. Core records the first outcome of such an operation
+        in the transaction that ran it, once the caller's device and room are resolved, and answers a late copy
+        of the same operation with that outcome. accepted carries the resulting epoch with the commit sequence and
+        SHA-256 of the commit ciphertext, or the claimed KeyPackage and target device. refused with reason refused
+        is a recorded refusal. refused with reason superseded means nothing was recorded and the room has passed
+        epoch, so the operation can never be accepted. unknown means nothing was recorded at the current epoch; publishing
+        the same operation again under the same key decides it. An outcome is kept until the room is two epochs past
+        it. After that, a commit this device had accepted reads unknown and is recognised by its signed envelope
+        when published again under its key, and anything else reads superseded. deviceId must name a device of the authenticated
+        identity and membership. Another device's operation and an identifier never seen get the same answer. Current
+        accepted membership and enabled identity are checked before any effect or replay metadata. Room-scoped operations
+        additionally require explicit device admission and current channel visibility. Staff has no override.
+      tags:
+      - Confidential transport
+      security:
+      - keycloakTenant: []
+      x-kodera-scope: confidential_room:read
+      x-kodera-authz:
+        roles:
+        - org_owner
+        - org_admin
+        - org_billing
+        - org_member
+      parameters:
+      - $ref: '#/components/parameters/OrganisationId'
+      - name: room_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+      - name: operation_id
+        in: path
+        required: true
+        schema:
+          type: string
+          format: uuid
+          pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+      - name: deviceId
+        in: query
+        required: true
+        schema:
+          type: string
+          format: uuid
+          pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+      - name: epoch
+        in: query
+        required: true
+        schema:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+      responses:
+        '200':
+          description: The operation's recorded or derived outcome; no ciphertext or KeyPackage is returned.
+          headers:
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ConfidentialOperationOutcome'
         '400':
           $ref: '#/components/responses/MalformedRequest'
         '401':
@@ -27338,6 +27454,98 @@ components:
         ciphertext: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
       description: ' Examples use public zero-byte wire placeholders, not valid protocol ciphertext, private keys or
         cryptographic evidence.'
+    ConfidentialOperationOutcome:
+      type: object
+      additionalProperties: false
+      required:
+      - idempotencyKey
+      - roomEpoch
+      - outcome
+      - operation
+      properties:
+        idempotencyKey:
+          type: string
+          format: uuid
+          pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+        roomEpoch:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        outcome:
+          type: string
+          enum:
+          - accepted
+          - refused
+          - unknown
+        operation:
+          type:
+          - string
+          - 'null'
+          enum:
+          - commit
+          - claim
+          - null
+        epoch:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+        commitSequence:
+          type: integer
+          minimum: 1
+          maximum: 9007199254740991
+        commitSha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+        targetDeviceId:
+          type: string
+          format: uuid
+          pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+        keyPackageId:
+          type: string
+          format: uuid
+          pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
+        reason:
+          type: string
+          enum:
+          - refused
+          - superseded
+        status:
+          type: integer
+          minimum: 400
+          maximum: 499
+      examples:
+      - idempotencyKey: 01950000-0000-7000-8000-0000000000e1
+        roomEpoch: 2
+        outcome: accepted
+        operation: commit
+        epoch: 2
+        commitSequence: 4
+        commitSha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
+      - idempotencyKey: 01950000-0000-7000-8000-0000000000e2
+        roomEpoch: 1
+        outcome: accepted
+        operation: claim
+        epoch: 1
+        targetDeviceId: 01950000-0000-7000-8000-0000000000a2
+        keyPackageId: 01950000-0000-7000-8000-0000000000b1
+      - idempotencyKey: 01950000-0000-7000-8000-0000000000e3
+        roomEpoch: 1
+        outcome: refused
+        operation: commit
+        reason: refused
+        status: 404
+      - idempotencyKey: 01950000-0000-7000-8000-0000000000e4
+        roomEpoch: 3
+        outcome: refused
+        operation: null
+        reason: superseded
+      - idempotencyKey: 01950000-0000-7000-8000-0000000000e5
+        roomEpoch: 1
+        outcome: unknown
+        operation: null
+      description: 'accepted and refused with reason refused come from the record Core wrote in the transaction that
+        ran the operation. superseded and unknown are derived from the room epoch when nothing is recorded. Examples
+        use zero placeholders, not real digests.'
     ConfidentialEnvelopePage:
       type: object
       additionalProperties: false

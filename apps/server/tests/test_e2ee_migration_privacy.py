@@ -133,6 +133,8 @@ def e2ee_migration_profile(monkeypatch):
     import apps.confidential.services as confidential_services
 
     monkeypatch.setattr(confidential_services, "accept_epoch", lambda **_: None)
+    # The confidential tables are rolled back in this profile, relay operation outcomes included.
+    monkeypatch.setattr(confidential_services, "prune_relay_operations", lambda **_: 0)
     restore_leaves()
     try:
         yield

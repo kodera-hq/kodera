@@ -34,6 +34,7 @@ SELECT = (
     "confidential_mlsroomepoch",
     "confidential_deviceverificationbundle",
     "confidential_keybackuparchive",
+    "confidential_relayoperation",
     "workspaces_workspacerole",
     "workspaces_workspacememberrole",
     "workspaces_workspacechannelroleoverride",
@@ -218,6 +219,7 @@ INSERT = (
     "confidential_mlsroomepoch",
     "confidential_deviceverificationbundle",
     "confidential_keybackuparchive",
+    "confidential_relayoperation",
     "workspaces_workspacerole",
     "workspaces_workspacememberrole",
     "workspaces_workspacechannelroleoverride",
@@ -1068,6 +1070,7 @@ DELETE = (
 EXECUTE_FUNCTIONS = (
     "workspace_iam_permissions(jsonb)",
     "workspace_quota_usage(uuid)",
+    "confidential_prune_relay_operations(uuid)",
     "audit_workspace_resource_event(uuid, text, uuid, uuid, uuid, text)",
     "docs_document_role(uuid, uuid, uuid, uuid, text, text)",
     "docs_document_role(uuid, uuid, uuid, uuid, text, text, uuid)",
