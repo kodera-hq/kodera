@@ -116,6 +116,9 @@ export function classifyConfidentialSession(
   if (verified.size !== evidence.devices.length || verified.size !== evidence.roster.length)
     return 'confidential-unverified'
   for (const member of evidence.roster) {
+    // Discovery must describe exactly the roster's devices (the own device included): equal
+    // sizes alone would let `[own, B]` pass against a discovery set of `[B, C]`.
+    if (!verified.has(member.deviceId)) return 'confidential-unverified'
     if (member.deviceId === evidence.own.deviceId) {
       if (member.signingKey !== evidence.own.signingKey) return 'confidential-unverified'
       continue

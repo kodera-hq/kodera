@@ -75,8 +75,12 @@ against the trusted admission boundary before switching message/media keys. A ma
 cannot make a conforming client accept an unauthorised leaf or emit old media keys.
 When the feed serves a Commit or Welcome, it adds the roster Core accepted at that envelope's
 epoch (device IDs with their signing keys), so a client that was away validates each change
-against the members of its own epoch rather than the head roster. The roster is omitted when
-Core holds no accepted-epoch record for it.
+against the members of its own epoch rather than the head roster. Only a roster bound to an
+accepted commit is served: the `MlsRoomEpoch` row was written by `accept_epoch` in the commit's
+own transaction (`accepted`), its commit sequence and SHA-256 digest match the stored commit
+envelope, and every listed device still has a signing key. Rows the `0002` migration backfilled
+from participant history are marked not accepted (`0004`) and never served; nothing is
+reconstructed. Otherwise the roster is omitted and the client falls back to `catch-up-required`.
 
 An atomic compare-and-swap on `(room, epoch)` prevents concurrent commits from both advancing
 one epoch. Welcome delivery is recipient-device scoped; ordinary application delivery is

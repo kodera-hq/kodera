@@ -377,9 +377,15 @@ function RoomView(
       {view.failure !== null ? (
         <div className="flex flex-wrap items-center gap-2">
           <InlineAlert kind="error">{failureText(copy, view.failure)}</InlineAlert>
-          <Button variant="secondary" size="sm" onClick={() => void controller.sync()}>
-            {copy.retry}
-          </Button>
+          {view.failure === 're-admission-required' ? (
+            <Button variant="primary" size="sm" onClick={() => void controller.rejoin()}>
+              {copy.rejoin}
+            </Button>
+          ) : (
+            <Button variant="secondary" size="sm" onClick={() => void controller.sync()}>
+              {copy.retry}
+            </Button>
+          )}
         </div>
       ) : null}
       <Timeline view={view} copy={copy} />

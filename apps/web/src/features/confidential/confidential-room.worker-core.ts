@@ -168,6 +168,8 @@ const PAYLOAD_MAX_BYTES = 32_768
 const MAX_SENT_RECORDS = 16
 /** Durable history record: `KRY1 | iv(12) | AES-256-GCM(JSON items)`; at most 1 MiB. */
 const KRY1 = [75, 82, 89, 49]
+/** Sealed room marks: `KRM1 | iv(12) | AES-GCM(JSON)` under the room's history key. */
+const KRM1 = [75, 82, 77, 49]
 const HISTORY_MAX_BYTES = 1024 * 1024
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
@@ -206,16 +208,54 @@ function base64(value: Uint8Array): string {
   for (const byte of value) binary += String.fromCharCode(byte)
   return btoa(binary)
 }
-/** The local-state room scope holding a room's history: a UUID derived from the room UUID. */
-export async function historyScopeRoomId(roomId: string): Promise<string> {
+/** A local-state room scope UUID derived from the room UUID under a purpose label. */
+async function derivedScopeRoomId(label: string, roomId: string): Promise<string> {
   id(roomId)
   const hex = toHex(
-    new Uint8Array(
-      await crypto.subtle.digest('SHA-256', encoder.encode(`kodera-room-history-v1\0${roomId}`))
-    )
+    new Uint8Array(await crypto.subtle.digest('SHA-256', encoder.encode(`${label}\0${roomId}`)))
   )
   const variant = ((Number.parseInt(hex[16]!, 16) & 0x3) | 0x8).toString(16)
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-8${hex.slice(13, 16)}-${variant}${hex.slice(17, 20)}-${hex.slice(20, 32)}`
+}
+/** The local-state room scope holding a room's history. */
+export function historyScopeRoomId(roomId: string): Promise<string> {
+  return derivedScopeRoomId('kodera-room-history-v1', roomId)
+}
+/** The local-state room scope holding a room's sealed marks. */
+export function marksScopeRoomId(roomId: string): Promise<string> {
+  return derivedScopeRoomId('kodera-room-marks-v1', roomId)
+}
+
+/**
+ * Per-room facts the page must not lose across a restart, sealed with the history key:
+ * - `state`: the local-state scope of the room's current MLS state (`null`: the room UUID). A
+ *   rejoin after a re-admission switches it to a fresh scope; the older state stays unused.
+ * - `confirmed`: the relay sequence of the last epoch change this device confirmed. A drain is
+ *   complete only once its cursor covers it (a stale terminal page cannot authorise an add).
+ * - `reconcile`: how far the ordered feed was searched for a staged change's commit.
+ */
+interface RoomMarks {
+  readonly state: string | null
+  readonly confirmed: number
+  readonly reconcile: { readonly id: string; readonly after: number } | null
+}
+const NO_MARKS: RoomMarks = Object.freeze({ state: null, confirmed: 0, reconcile: null })
+function parseMarks(value: unknown): RoomMarks {
+  need(value !== null && typeof value === 'object' && !Array.isArray(value))
+  const r = value as Record<string, unknown>
+  need(Object.keys(r).join(',') === 'v,state,confirmed,reconcile' && r.v === 1)
+  if (r.state !== null) id(r.state)
+  integer(r.confirmed, false)
+  let reconcile: RoomMarks['reconcile'] = null
+  if (r.reconcile !== null) {
+    need(r.reconcile !== null && typeof r.reconcile === 'object' && !Array.isArray(r.reconcile))
+    const c = r.reconcile as Record<string, unknown>
+    need(Object.keys(c).join(',') === 'id,after')
+    id(c.id)
+    integer(c.after, false)
+    reconcile = { id: c.id, after: c.after }
+  }
+  return { state: r.state as string | null, confirmed: r.confirmed, reconcile }
 }
 function json(text: unknown, cap = 4096): Record<string, unknown> {
   need(typeof text === 'string' && text.length > 0 && text.length <= cap)
@@ -339,6 +379,8 @@ export class ConfidentialRoomEngine {
   readonly #publicKey: Uint8Array<ArrayBuffer>
   readonly #rooms = new Map<string, Entry>()
   readonly #historyKeys = new Map<string, CryptoKey>()
+  /** The current local-state scope per room (from its sealed marks). */
+  readonly #stateScopes = new Map<string, ConfidentialScope>()
   readonly #historyMaxItems: number
   #closed = false
 
@@ -411,10 +453,9 @@ export class ConfidentialRoomEngine {
     }
   }
 
-  #host(roomId: string, vault: DeviceVault | null) {
+  #host(roomId: string, vault: DeviceVault | null, roomScope: ConfidentialScope) {
     const s = this.#deps.scope
     const store = this.#deps.store
-    const roomScope = this.#roomScope(roomId)
     const deviceScope = this.#deviceScope()
     const check = (meta: Record<string, unknown>) => {
       need(
@@ -549,10 +590,10 @@ export class ConfidentialRoomEngine {
     })
   }
 
-  #construct(roomId: string, vault: DeviceVault | null): RoomHandle {
+  #construct(roomId: string, vault: DeviceVault | null, scope: ConfidentialScope): RoomHandle {
     const s = this.#deps.scope
     return new this.#deps.Room(
-      this.#host(roomId, vault),
+      this.#host(roomId, vault, scope),
       s.ownerId,
       s.organisationId,
       s.membershipId,
@@ -632,6 +673,13 @@ export class ConfidentialRoomEngine {
         return this.#add(request.roomId, request.peers, request.roster)
       case 'confirm': {
         const { handle } = this.#entry(request.roomId)
+        // The watermark is sealed before the change is final: a restart never forgets that the
+        // feed must be read through this sequence before the next epoch change.
+        await this.#updateMarks(request.roomId, (marks) => ({
+          ...marks,
+          confirmed: Math.max(marks.confirmed, request.sequence),
+          reconcile: null,
+        }))
         await handle.confirmPendingCommit(request.pendingCommitId, request.sequence)
         return this.#state(this.#confirmed(request.roomId, handle), null)
       }
@@ -640,6 +688,36 @@ export class ConfidentialRoomEngine {
         await handle.abortPendingCommit(request.pendingCommitId, this.#roster(request.roster))
         return this.#state(handle.epoch(), null, true)
       }
+      case 'marks': {
+        this.#entry(request.roomId)
+        const { marks } = await this.#readMarks(request.roomId)
+        const reconcile = marks.reconcile
+        return Object.freeze({
+          kind: 'marks',
+          confirmed: marks.confirmed,
+          reconcile:
+            reconcile === null
+              ? null
+              : Object.freeze({ pendingCommitId: reconcile.id, after: reconcile.after }),
+        })
+      }
+      case 'reconcile-progress': {
+        this.#entry(request.roomId)
+        const { pendingCommitId, after } = request
+        await this.#updateMarks(request.roomId, (marks) => ({
+          ...marks,
+          reconcile: {
+            id: pendingCommitId,
+            after:
+              marks.reconcile?.id === pendingCommitId
+                ? Math.max(marks.reconcile.after, after)
+                : after,
+          },
+        }))
+        return Object.freeze({ kind: 'done' })
+      }
+      case 'rejoin':
+        return this.#rejoin(request.roomId, request.welcome, request.roster)
       case 'ingest':
         return this.#ingest(request.roomId, request.envelope, request.roster)
       case 'acknowledge':
@@ -681,8 +759,9 @@ export class ConfidentialRoomEngine {
 
   async #create(roomId: string): Promise<RoomReply> {
     if (this.#rooms.has(roomId)) refuse('conflict')
+    const scope = await this.#stateScope(roomId)
     const vault = await this.#vault()
-    const handle = this.#construct(roomId, vault)
+    const handle = this.#construct(roomId, vault, scope)
     try {
       const created = await handle.createRoom(
         this.#publicKey,
@@ -711,9 +790,17 @@ export class ConfidentialRoomEngine {
     roster: readonly RoomRosterEntry[]
   ): Promise<RoomReply> {
     if (this.#rooms.has(roomId)) refuse('conflict')
+    return this.#joinInto(roomId, welcome, roster, await this.#stateScope(roomId))
+  }
+  async #joinInto(
+    roomId: string,
+    welcome: RoomEnvelope,
+    roster: readonly RoomRosterEntry[],
+    scope: ConfidentialScope
+  ): Promise<RoomReply> {
     const authorised = this.#roster(roster)
     const vault = await this.#vault()
-    const handle = this.#construct(roomId, vault)
+    const handle = this.#construct(roomId, vault, scope)
     try {
       await handle.joinRoom(
         this.#publicKey,
@@ -741,21 +828,25 @@ export class ConfidentialRoomEngine {
 
   /**
    * Restore from IndexedDB, then recover a stored epoch change only through `pendingCommit()`
-   * (never from `pendingSends`). A recipient the fresh roster no longer authorises makes it
-   * refuse; the change is then aborted by its outbox ID and nothing is published.
+   * (never from `pendingSends`). Restore only reads: the page republishes the change under its
+   * own operation ID, and Core (the admission authority) accepts, replays or refuses it. A
+   * recipient missing from the roster is expected for an add Core has not accepted yet, and an
+   * accepted add's recipient may have left since, so neither is a reason to roll it back here.
    */
   async #restore(roomId: string, roster: readonly RoomRosterEntry[]): Promise<RoomReply> {
     const authorised = this.#roster(roster)
-    const snapshot = await this.#deps.store.read(this.#roomScope(roomId))
+    // Re-read the marks: another tab may have switched the room to a rejoined state.
+    this.#stateScopes.delete(roomId)
+    const scope = await this.#stateScope(roomId)
+    const snapshot = await this.#deps.store.read(scope)
     this.#fence()
     if (snapshot === null) refuse('absent')
-    const outbox = snapshot.pendingSends[0]?.id ?? null
     const { epoch, sealed } = unwrapRoomCheckpoint(snapshot.checkpoint)
     snapshot.checkpoint.fill(0)
     for (const item of snapshot.pendingSends) item.ciphertext.fill(0)
     const vault = await this.#vault()
     this.#drop(roomId)
-    const handle = this.#construct(roomId, null)
+    const handle = this.#construct(roomId, null, scope)
     let restored: unknown
     try {
       restored = await handle.restoreRoom(
@@ -778,31 +869,41 @@ export class ConfidentialRoomEngine {
     const entry = this.#install(roomId, handle)
     await this.#historyKey(roomId)
     if (field(restored, 'hasPendingCommit') !== true) return this.#state(handle.epoch(), null)
-    try {
-      const pending = this.#pendingCommit(entry.handle)
-      // Host check the frozen 9A ABI does not make: every recipient of the stored change must be
-      // in the fresh relay roster. A lost POST that Core accepted already shows the new device in
-      // the roster (republishing replays it idempotently); one Core never accepted does not, and
-      // its recipient's admission can no longer be assumed, so the change is withheld.
-      if (pending !== null && !this.#recipientsAuthorised(pending, authorised))
-        refuse('unauthorised')
-      return this.#state(handle.epoch(), pending)
-    } catch (error) {
-      if (roomCode(error) !== 'unauthorised' || outbox === null) throw error
-      await handle.abortPendingCommit(outbox, authorised)
-      return this.#state(handle.epoch(), null, true)
-    }
+    return this.#state(handle.epoch(), this.#pendingCommit(entry.handle))
   }
 
-  #recipientsAuthorised(
-    pending: RoomPendingCommit,
-    authorised: readonly { readonly deviceId: string }[]
-  ): boolean {
-    const body = json(decoder.decode(pending.commitRequestBody), 786_432)
-    const ids = body.deviceIds
-    need(Array.isArray(ids) && ids.length >= 1)
-    const allowed = new Set(authorised.map((entry) => entry.deviceId))
-    return ids.every((value) => typeof value === 'string' && allowed.has(value))
+  /**
+   * Re-admission: join from the newer Welcome into a fresh local state scope, and switch the
+   * room's marks to it only once the join succeeded. A refused Welcome changes nothing.
+   */
+  async #rejoin(
+    roomId: string,
+    welcome: RoomEnvelope,
+    roster: readonly RoomRosterEntry[]
+  ): Promise<RoomReply> {
+    this.#stateScopes.delete(roomId)
+    const current = await this.#deps.store.read(await this.#stateScope(roomId))
+    this.#fence()
+    if (current !== null) {
+      const { epoch, sealed } = unwrapRoomCheckpoint(current.checkpoint)
+      current.checkpoint.fill(0)
+      sealed.fill(0)
+      for (const item of current.pendingSends) item.ciphertext.fill(0)
+      // Only a Welcome newer than the stored group: an older or equal one is not a re-admission.
+      if (welcome.epoch <= epoch) refuse('conflict')
+    }
+    const state = crypto.randomUUID()
+    const scope = this.#roomScope(state)
+    this.#drop(roomId)
+    const joined = await this.#joinInto(roomId, welcome, roster, scope)
+    try {
+      await this.#updateMarks(roomId, () => ({ state, confirmed: 0, reconcile: null }))
+    } catch (error) {
+      this.#drop(roomId)
+      throw error
+    }
+    this.#stateScopes.set(roomId, scope)
+    return joined
   }
 
   async #add(
@@ -1003,6 +1104,91 @@ export class ConfidentialRoomEngine {
     }
   }
 
+  /** The local-state scope of the room's current MLS state (see `RoomMarks.state`). */
+  async #stateScope(roomId: string): Promise<ConfidentialScope> {
+    const cached = this.#stateScopes.get(roomId)
+    if (cached) return cached
+    const { marks } = await this.#readMarks(roomId)
+    const scope = this.#roomScope(marks.state ?? roomId)
+    this.#stateScopes.set(roomId, scope)
+    return scope
+  }
+  #marksAad(roomId: string): Uint8Array<ArrayBuffer> {
+    const s = this.#deps.scope
+    return encoder.encode(
+      `KRM1\0${s.ownerId}\0${s.organisationId}\0${s.membershipId}\0${s.devicePublicKey}\0${roomId}`
+    )
+  }
+  async #readMarks(roomId: string): Promise<{ generation: number; marks: RoomMarks }> {
+    const snapshot = await this.#deps.store.read(this.#roomScope(await marksScopeRoomId(roomId)))
+    this.#fence()
+    if (snapshot === null) return { generation: 0, marks: NO_MARKS }
+    const blob = snapshot.checkpoint
+    let plain: Uint8Array | null = null
+    try {
+      need(blob.byteLength > 16 + 12 && KRM1.every((b, i) => blob[i] === b))
+      plain = new Uint8Array(
+        await crypto.subtle.decrypt(
+          { name: 'AES-GCM', iv: blob.slice(4, 16), additionalData: this.#marksAad(roomId) },
+          await this.#historyKey(roomId),
+          blob.slice(16)
+        )
+      )
+      return {
+        generation: snapshot.generation,
+        marks: parseMarks(JSON.parse(decoder.decode(plain))),
+      }
+    } catch (error) {
+      // A refusal from the vault or fence keeps its code; unreadable marks fail closed as
+      // `storage`: the room never opens on guessed state.
+      if (error instanceof RoomRefusal && error.code !== 'invalid-input') throw error
+      return refuse('storage')
+    } finally {
+      blob.fill(0)
+      plain?.fill(0)
+    }
+  }
+  /** Read-modify-write of the sealed marks under the store's CAS (one retry). */
+  async #updateMarks(roomId: string, change: (marks: RoomMarks) => RoomMarks): Promise<void> {
+    const scope = this.#roomScope(await marksScopeRoomId(roomId))
+    for (let attempt = 0; ; attempt++) {
+      const { generation, marks } = await this.#readMarks(roomId)
+      const next = change(marks)
+      const plain = encoder.encode(
+        JSON.stringify({
+          v: 1,
+          state: next.state,
+          confirmed: next.confirmed,
+          reconcile: next.reconcile && { id: next.reconcile.id, after: next.reconcile.after },
+        })
+      )
+      const iv = crypto.getRandomValues(new Uint8Array(12))
+      const sealed = new Uint8Array(
+        await crypto.subtle.encrypt(
+          { name: 'AES-GCM', iv, additionalData: this.#marksAad(roomId) },
+          await this.#historyKey(roomId),
+          plain
+        )
+      )
+      const blob = new Uint8Array(16 + sealed.byteLength)
+      blob.set(KRM1)
+      blob.set(iv, 4)
+      blob.set(sealed, 16)
+      this.#fence()
+      try {
+        await this.#deps.store.compareAndSwap([
+          { scope, expectedGeneration: generation, state: { checkpoint: blob, pendingSends: [] } },
+        ])
+        return
+      } catch (error) {
+        if (attempt >= 1) {
+          if (error instanceof RoomRefusal) throw error
+          refuse('storage')
+        }
+      }
+    }
+  }
+
   /**
    * The per-room history key: HKDF-SHA-256 over the device vault's KWE1 wrapping seed, bound to
    * the owner, organisation, membership, device and room. Non-extractable; never leaves here.
@@ -1124,6 +1310,7 @@ export class ConfidentialRoomEngine {
   close(): void {
     this.#closed = true
     this.#historyKeys.clear()
+    this.#stateScopes.clear()
     for (const roomId of [...this.#rooms.keys()]) this.#drop(roomId)
   }
 }

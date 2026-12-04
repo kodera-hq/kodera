@@ -59,6 +59,7 @@ def accept_epoch(
         commit_sequence=sequence,
         commit_digest=hashlib.sha256(commit).hexdigest(),
         device_ids=sorted(device_ids),
+        accepted=True,
     )
 
 

@@ -48,6 +48,19 @@ describe('the confidential session boundary', () => {
       })
     ).toBe('confidential-unverified')
   })
+  it('needs discovery to describe exactly the roster, the own device included', () => {
+    const C = '00000000-0000-4000-8000-00000000000c'
+    // Roster [A, B]; discovery [B, C]: same size, B pinned, but A is missing and C is extra.
+    expect(
+      classifyConfidentialSession({
+        ...ready,
+        devices: [
+          { deviceId: B, state: 'signed', signingKey: 'key-b', masterKey: 'master-b' },
+          { deviceId: C, state: 'signed', signingKey: 'key-c', masterKey: 'master-c' },
+        ],
+      })
+    ).toBe('confidential-unverified')
+  })
   it('never permits plaintext, whatever the session evidence', () => {
     for (const boundary of [
       'confidential-verified',

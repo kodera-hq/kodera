@@ -76,6 +76,51 @@ describe('the confidential room port protocol', () => {
     })
     expect(sent).toMatchObject({ kind: 'sent', sendId: FILE })
   })
+  it('carries sealed marks, reconcile progress and rejoin strictly', () => {
+    expect(
+      parseRoomReply({
+        kind: 'marks',
+        confirmed: 7,
+        reconcile: { pendingCommitId: FILE, after: 9 },
+      })
+    ).toEqual({ kind: 'marks', confirmed: 7, reconcile: { pendingCommitId: FILE, after: 9 } })
+    expect(parseRoomReply({ kind: 'marks', confirmed: 0, reconcile: null })).toMatchObject({
+      reconcile: null,
+    })
+    expect(() => parseRoomReply({ kind: 'marks', confirmed: -1, reconcile: null })).toThrow()
+    expect(() =>
+      parseRoomReply({ kind: 'marks', confirmed: 1, reconcile: { pendingCommitId: 'x', after: 1 } })
+    ).toThrow()
+    expect(parseRoomRequest({ op: 'marks', roomId: ROOM })).toEqual({ op: 'marks', roomId: ROOM })
+    expect(
+      parseRoomRequest({ op: 'reconcile-progress', roomId: ROOM, pendingCommitId: FILE, after: 4 })
+    ).toEqual({ op: 'reconcile-progress', roomId: ROOM, pendingCommitId: FILE, after: 4 })
+    expect(() =>
+      parseRoomRequest({ op: 'reconcile-progress', roomId: ROOM, pendingCommitId: FILE })
+    ).toThrow()
+    const welcome = {
+      id: FILE,
+      kind: 'welcome',
+      epoch: 3,
+      sequence: 5,
+      senderDeviceId: DEVICE,
+      ciphertext: new Uint8Array(32),
+    }
+    const roster = [{ deviceId: DEVICE, publicKey: new Uint8Array(32) }]
+    expect(parseRoomRequest({ op: 'rejoin', roomId: ROOM, welcome, roster })).toMatchObject({
+      op: 'rejoin',
+      welcome: { epoch: 3 },
+    })
+    // Only a Welcome can start a rejoin.
+    expect(() =>
+      parseRoomRequest({
+        op: 'rejoin',
+        roomId: ROOM,
+        welcome: { ...welcome, kind: 'commit' },
+        roster,
+      })
+    ).toThrow()
+  })
   it('refuses unknown operations, extra keys and inherited fields', () => {
     expect(() => parseRoomRequest({ op: 'export', roomId: ROOM })).toThrow()
     expect(() => parseRoomRequest({ op: 'create', roomId: ROOM, seed: 'x' })).toThrow()
