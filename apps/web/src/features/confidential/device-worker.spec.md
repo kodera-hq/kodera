@@ -97,7 +97,14 @@ acceptance stay in the hosted gates.
 
 The `room` command carries one plain-object `input` that the worker parses again with
 `parseRoomRequest` (create, join, restore, add, confirm, abort, ingest, acknowledge,
-seal-attachment, send, open-attachment, close, identity). It requires the same admitted states
+seal-attachment, send, open-attachment, close, identity, history, record-sent). The
+`identity` reply carries the device ID and its canonical base64 signing key (public). Sealed
+files are refused (`ineligible`): the worker injects no attachment primitive into the engine
+until it reads `File` bytes itself and applies the active-file preflight. A delivered message is
+written to the room's encrypted history before the reply returns it; `history` returns that
+record decrypted, and `record-sent` adds this device's message once the relay accepted it. The
+history key is derived in the worker from the vault seed (HKDF-SHA-256, non-extractable AES-GCM)
+and never leaves it. It requires the same admitted states
 as signing and holds the native operation lock with a 30-second deadline. The worker keeps one
 `ConfidentialRoomEngine` per accepted context and admitted device; its compare-and-swap fence
 requires the worker alive, the context accepted, the installed tuple key and the owned store

@@ -21,6 +21,8 @@ export const ROOM_ATTACHMENTS_MAX = 4
 export const ROOM_ATTACHMENT_MAX_BYTES = 25 * 1024 * 1024 - 16
 export const ROOM_FILENAME_MAX_CHARS = 255
 export const ROOM_MIME_MAX_CHARS = 127
+/** Durable local history kept per room (newest last). */
+export const ROOM_HISTORY_MAX_ITEMS = 200
 
 export type RoomCode =
   | 'invalid-input'
@@ -77,6 +79,12 @@ export interface RoomMessage {
   readonly text: string
   readonly attachments: readonly RoomAttachmentMeta[]
 }
+export interface RoomHistoryItem {
+  readonly sequence: number
+  readonly senderDeviceId: string
+  readonly own: boolean
+  readonly message: RoomMessage
+}
 export interface RoomPendingCommit {
   readonly id: string
   readonly commitRequestBody: Uint8Array<ArrayBuffer>
@@ -112,6 +120,10 @@ export type RoomRequest =
       roster: readonly RoomRosterEntry[]
     }>
   | Readonly<{ op: 'acknowledge'; roomId: string; sequence: number }>
+  /** Read the room's durable local history (decrypted in the worker). */
+  | Readonly<{ op: 'history'; roomId: string }>
+  /** The relay accepted this device's send `sendId` at `sequence`: record it in history. */
+  | Readonly<{ op: 'record-sent'; roomId: string; sendId: string; sequence: number }>
   | Readonly<{ op: 'seal-attachment'; roomId: string; plaintext: Uint8Array<ArrayBuffer> }>
   | Readonly<{
       op: 'send'
@@ -151,12 +163,15 @@ export type RoomReply =
   | Readonly<{
       kind: 'sent'
       epoch: number
+      sendId: string
       sendRequestBody: Uint8Array<ArrayBuffer>
       message: RoomMessage
     }>
+  | Readonly<{ kind: 'history'; items: readonly RoomHistoryItem[] }>
   | Readonly<{ kind: 'attachment'; plaintext: Uint8Array<ArrayBuffer> }>
   | Readonly<{ kind: 'done' }>
-  | Readonly<{ kind: 'identity'; deviceId: string }>
+  /** `signingKey`: canonical base64 of this device's Ed25519 key (as relay rosters carry it). */
+  | Readonly<{ kind: 'identity'; deviceId: string; signingKey: string }>
   | Readonly<{ kind: 'refused'; code: RoomCode }>
 
 const HEX = /^[0-9a-f]{64}$/
@@ -176,8 +191,12 @@ const OPS: readonly string[] = [
   'open-attachment',
   'close',
   'identity',
+  'history',
+  'record-sent',
 ]
 const KINDS: readonly string[] = ['application', 'commit', 'welcome']
+/** Canonical padded base64 of a 32-byte Ed25519 public key. */
+const SIGNING_KEY = /^[A-Za-z0-9+/]{43}=$/
 
 function array(value: unknown, max: number, min = 0): readonly unknown[] {
   need(Array.isArray(value) && Object.getPrototypeOf(value) === Array.prototype)
@@ -296,6 +315,27 @@ export function parseRoomMessage(value: unknown): RoomMessage {
   return result
 }
 
+/** Strict history list: unique, strictly increasing sequences, at most the retained bound. */
+export function parseRoomHistory(value: unknown): readonly RoomHistoryItem[] {
+  let previous = 0
+  return Object.freeze(
+    array(value, ROOM_HISTORY_MAX_ITEMS).map((item) => {
+      const r = object(item, ['sequence', 'senderDeviceId', 'own', 'message'])
+      integer(r.sequence)
+      need(r.sequence > previous)
+      previous = r.sequence
+      id(r.senderDeviceId)
+      need(typeof r.own === 'boolean')
+      return Object.freeze({
+        sequence: r.sequence,
+        senderDeviceId: r.senderDeviceId,
+        own: r.own,
+        message: parseRoomMessage(r.message),
+      })
+    })
+  )
+}
+
 export function parseRoomRequest(value: unknown): RoomRequest {
   need(value !== null && typeof value === 'object')
   const opField = Object.getOwnPropertyDescriptor(value, 'op')
@@ -305,6 +345,7 @@ export function parseRoomRequest(value: unknown): RoomRequest {
   switch (op) {
     case 'create':
     case 'close':
+    case 'history':
     case 'identity': {
       const r = object(value, ['op', 'roomId'])
       id(r.roomId)
@@ -370,6 +411,13 @@ export function parseRoomRequest(value: unknown): RoomRequest {
       id(r.roomId)
       integer(r.sequence)
       return Object.freeze({ op, roomId: r.roomId, sequence: r.sequence })
+    }
+    case 'record-sent': {
+      const r = object(value, ['op', 'roomId', 'sendId', 'sequence'])
+      id(r.roomId)
+      id(r.sendId)
+      integer(r.sequence)
+      return Object.freeze({ op, roomId: r.roomId, sendId: r.sendId, sequence: r.sequence })
     }
     case 'seal-attachment': {
       const r = object(value, ['op', 'roomId', 'plaintext'])
@@ -467,11 +515,13 @@ export function parseRoomReply(value: unknown): RoomReply {
       })
     }
     case 'sent': {
-      const r = object(value, ['kind', 'epoch', 'sendRequestBody', 'message'])
+      const r = object(value, ['kind', 'epoch', 'sendId', 'sendRequestBody', 'message'])
       integer(r.epoch, false)
+      id(r.sendId)
       return Object.freeze({
         kind: 'sent',
         epoch: r.epoch,
+        sendId: r.sendId,
         sendRequestBody: bytes(r.sendRequestBody, 2, ROOM_SEND_BODY_MAX_BYTES),
         message: parseRoomMessage(r.message),
       })
@@ -487,9 +537,14 @@ export function parseRoomReply(value: unknown): RoomReply {
       object(value, ['kind'])
       return Object.freeze({ kind: 'done' })
     case 'identity': {
-      const r = object(value, ['kind', 'deviceId'])
+      const r = object(value, ['kind', 'deviceId', 'signingKey'])
       id(r.deviceId)
-      return Object.freeze({ kind: 'identity', deviceId: r.deviceId })
+      need(typeof r.signingKey === 'string' && SIGNING_KEY.test(r.signingKey))
+      return Object.freeze({ kind: 'identity', deviceId: r.deviceId, signingKey: r.signingKey })
+    }
+    case 'history': {
+      const r = object(value, ['kind', 'items'])
+      return Object.freeze({ kind: 'history', items: parseRoomHistory(r.items) })
     }
     default: {
       need(kind.value === 'refused')

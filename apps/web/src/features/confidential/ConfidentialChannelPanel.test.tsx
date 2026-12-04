@@ -1,8 +1,10 @@
 import { act, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiProblem } from '../../api/client'
 import { confidentialMessages } from '../espace/confidentialMessages'
 import type { RoomReply, RoomRequest } from './confidential-room-protocol'
+import type * as RoomHttp from './confidential-room-http'
 import type * as DeviceWorkerClient from './device-worker-client'
 import type { ConfidentialDeviceSnapshot } from './device-worker-client'
 
@@ -12,20 +14,34 @@ const ROOM = '00000000-0000-4000-8000-0000000000e1'
 const A = '00000000-0000-4000-8000-00000000000a'
 const B = '00000000-0000-4000-8000-00000000000b'
 const ENVELOPE = '00000000-0000-4000-8000-0000000000d1'
+const KEY_A = `A${'a'.repeat(42)}=`
+const KEY_B = `B${'b'.repeat(42)}=`
+const MASTER_B = `M${'m'.repeat(42)}=`
 
 const state = vi.hoisted(() => ({
   snapshot: { phase: 'idle', status: null, code: null } as ConfidentialDeviceSnapshot,
+  listeners: new Set<() => void>(),
   requests: [] as RoomRequest[],
   verified: 'signed' as 'signed' | 'missing',
   boundChannel: '00000000-0000-4000-8000-0000000000c1',
+  member: true,
+  /** The facade shows `busy` for every room request, as the real one does per RPC. */
+  flipBusy: false,
 }))
+function show(snapshot: ConfidentialDeviceSnapshot) {
+  state.snapshot = snapshot
+  for (const listener of [...state.listeners]) listener()
+}
 const device = vi.hoisted(() => ({
   restore: vi.fn(),
   signCreateRoom: vi.fn(),
   signClaimKeyPackage: vi.fn(),
   room: vi.fn(),
   getSnapshot: () => state.snapshot,
-  subscribe: () => () => {},
+  subscribe: (listener: () => void) => {
+    state.listeners.add(listener)
+    return () => state.listeners.delete(listener)
+  },
 }))
 const http = vi.hoisted(() => ({
   createConfidentialRelayRoom: vi.fn(),
@@ -36,24 +52,42 @@ const http = vi.hoisted(() => ({
   uploadConfidentialCiphertext: vi.fn(),
   downloadConfidentialCiphertext: vi.fn(),
 }))
+const discovery = vi.hoisted(() => ({ calls: [] as string[] }))
 
-vi.mock('./device-worker-client', async (original) => ({
-  ...(await original<typeof DeviceWorkerClient>()),
-  useConfidentialDevice: () => device,
-  useConfidentialDeviceSnapshot: () => state.snapshot,
+vi.mock('./device-worker-client', async (original) => {
+  const { useSyncExternalStore } = await import('react')
+  return {
+    ...(await original<typeof DeviceWorkerClient>()),
+    useConfidentialDevice: () => device,
+    useConfidentialDeviceSnapshot: (client: typeof device) =>
+      useSyncExternalStore(client.subscribe, client.getSnapshot),
+  }
+})
+vi.mock('./confidential-room-http', async (original) => ({
+  ...(await original<typeof RoomHttp>()),
+  ...http,
 }))
-vi.mock('./confidential-room-http', () => http)
 vi.mock('./confidential-discovery-http', () => ({
-  discoverConfidentialRoom: vi.fn(async () => ({
-    channelId: state.boundChannel,
-    verificationBundles: [
-      { deviceId: A, signingKey: 'key-a' },
-      { deviceId: B, signingKey: 'key-b' },
-    ],
-  })),
+  discoverConfidentialRoom: vi.fn(async (_org: string, roomOrChannel: string) => {
+    discovery.calls.push(roomOrChannel)
+    if (!state.member) throw new ApiProblem({ type: null, status: 404, title: 'Not Found' })
+    return {
+      roomId: ROOM,
+      channelId: state.boundChannel,
+      verificationBundles: [
+        { deviceId: A, signingKey: KEY_A, masterKey: `N${'n'.repeat(42)}=` },
+        { deviceId: B, signingKey: KEY_B, masterKey: MASTER_B },
+      ],
+    }
+  }),
   verifyDiscoveredDevices: vi.fn(async () => [
-    { deviceId: A, state: 'signed', revision: 1, code: null },
-    { deviceId: B, state: state.verified, revision: 1, code: null },
+    { deviceId: A, state: 'signed', revision: 1, code: ['1111', '1111'] },
+    {
+      deviceId: B,
+      state: state.verified,
+      revision: 1,
+      code: state.verified === 'signed' ? ['4242', '1717'] : null,
+    },
   ]),
 }))
 
@@ -68,10 +102,12 @@ const message = { text: 'hello from B', attachments: [] }
 function reply(request: RoomRequest): RoomReply {
   switch (request.op) {
     case 'identity':
-      return { kind: 'identity', deviceId: A }
+      return { kind: 'identity', deviceId: A, signingKey: KEY_A }
     case 'create':
     case 'restore':
       return { kind: 'state', epoch: 1, pendingCommit: null, aborted: false }
+    case 'history':
+      return { kind: 'history', items: [] }
     case 'ingest':
       return {
         kind: 'ingested',
@@ -82,6 +118,7 @@ function reply(request: RoomRequest): RoomReply {
       return {
         kind: 'sent',
         epoch: 1,
+        sendId: '00000000-0000-4000-8000-0000000000aa',
         sendRequestBody: new TextEncoder().encode('{"ciphertext":"opaque"}'),
         message: { text: request.text, attachments: [] },
       }
@@ -97,8 +134,8 @@ const page = {
   hasMore: false,
   nextAfter: 2,
   devices: [
-    { deviceId: A, signingKey: 'key-a', publicKey: 'pub-a' },
-    { deviceId: B, signingKey: 'key-b', publicKey: 'pub-b' },
+    { deviceId: A, signingKey: KEY_A, publicKey: new Uint8Array(32) },
+    { deviceId: B, signingKey: KEY_B, publicKey: new Uint8Array(32) },
   ],
   envelopes: [
     {
@@ -115,11 +152,21 @@ const page = {
 beforeEach(() => {
   localStorage.clear()
   state.snapshot = { phase: 'idle', status: null, code: null }
+  state.listeners.clear()
   state.requests = []
   state.verified = 'signed'
   state.boundChannel = CHANNEL
+  state.member = true
+  state.flipBusy = false
+  discovery.calls = []
   device.room.mockImplementation(async (request: RoomRequest) => {
     state.requests.push(request)
+    if (state.flipBusy) {
+      const before = state.snapshot
+      show({ ...before, phase: 'busy' })
+      await Promise.resolve()
+      show(before)
+    }
     return { ok: true, reply: reply(request) }
   })
   device.restore.mockResolvedValue({ ok: false, code: 'absent' })
@@ -153,19 +200,34 @@ describe('the confidential channel panel', () => {
     expect(await screen.findByText(/has no admitted encryption device/)).toBeTruthy()
   })
 
-  it('creates the relay, opens it and exchanges messages only through the worker and relay', async () => {
+  it('resolves the room from the channel, exchanges messages and verifies only after codes match', async () => {
     state.snapshot = admitted
+    // The real facade turns `busy` during every request; the room must stay mounted.
+    state.flipBusy = true
     render(<ConfidentialChannelPanel {...props} />)
-    await userEvent.click(screen.getByRole('button', { name: 'Create encrypted room' }))
-    expect(device.signCreateRoom).toHaveBeenCalledWith(CHANNEL)
     expect(await screen.findByText('hello from B')).toBeTruthy()
+    // Core resolved the relay from the channel UUID; no room ID was typed or cached.
+    expect(discovery.calls[0]).toBe(CHANNEL)
+    expect(Object.keys(localStorage).some((key) => key.includes('relay'))).toBe(false)
+    expect(http.listConfidentialRoomEnvelopes.mock.calls[0]![1]).toBe(ROOM)
+    // Delivery is acknowledged after the worker stored the plaintext and the page holds it.
+    const ops = state.requests.map((request) => request.op)
+    expect(ops.indexOf('acknowledge')).toBeGreaterThan(ops.indexOf('ingest'))
+    expect(ops.filter((op) => op === 'identity')).toHaveLength(1)
+
+    // A valid bundle is not enough for the verified label.
+    expect(
+      await screen.findByText('Confidential · end-to-end encrypted · devices not all verified')
+    ).toBeTruthy()
+    await userEvent.click(screen.getByText('Devices in this room'))
+    expect(screen.getByText('4242 1717')).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: 'Codes match' }))
     expect(
       await screen.findByText('Confidential · end-to-end encrypted · all devices verified')
     ).toBeTruthy()
-    expect(localStorage.getItem(`kodera.confidential.relay.${ORG_ID}.${CHANNEL}`)).toBe(ROOM)
-    // Delivery is acknowledged after the plaintext reached the page (9A contract 5).
-    const ops = state.requests.map((request) => request.op)
-    expect(ops.indexOf('acknowledge')).toBeGreaterThan(ops.indexOf('ingest'))
+    expect(JSON.parse(localStorage.getItem(`kodera.confidential.trust.${ORG_ID}.${A}`)!)).toEqual({
+      [B]: MASTER_B,
+    })
 
     await userEvent.type(screen.getByLabelText('Confidential message to #board'), 'secret plan')
     await userEvent.click(screen.getByRole('button', { name: 'Send encrypted' }))
@@ -175,12 +237,51 @@ describe('the confidential channel panel', () => {
     expect(roomId).toBe(ROOM)
     // Only the worker's sealed body crosses to the relay; the plaintext never does.
     expect(new TextDecoder().decode(body as Uint8Array)).not.toContain('secret plan')
+    await waitFor(() =>
+      expect(state.requests.map((request) => request.op)).toContain('record-sent')
+    )
+    // Sealed files are off: no picker on the composer.
+    expect(screen.queryByRole('button', { name: /Attach/ })).toBeNull()
+  })
+
+  it('creates the relay with one retained operation key, then opens it through discovery', async () => {
+    state.snapshot = admitted
+    state.member = false
+    http.createConfidentialRelayRoom.mockRejectedValueOnce(new TypeError('network'))
+    http.createConfidentialRelayRoom.mockImplementation(async () => {
+      state.member = true
+      return { roomId: ROOM }
+    })
+    render(<ConfidentialChannelPanel {...props} />)
+    expect(await screen.findByText(/is not in an encrypted room for this channel/)).toBeTruthy()
+    expect(screen.getByTestId('confidential-own-device').textContent).toContain(A)
+    await userEvent.click(screen.getByRole('button', { name: 'Create encrypted room' }))
+    expect(await screen.findByText(/refused the operation/)).toBeTruthy()
+    await userEvent.click(screen.getByRole('button', { name: 'Create encrypted room' }))
+    expect(device.signCreateRoom).toHaveBeenCalledWith(CHANNEL)
+    const keys = http.createConfidentialRelayRoom.mock.calls.map((call) => call[2])
+    expect(keys).toHaveLength(2)
+    expect(keys[1]).toBe(keys[0])
+    expect(await screen.findByText('hello from B')).toBeTruthy()
+  })
+
+  it('tells a device to ask for an add when the channel already has a room', async () => {
+    state.snapshot = admitted
+    state.member = false
+    http.createConfidentialRelayRoom.mockRejectedValue(
+      new ApiProblem({ type: null, status: 409, title: 'Conflict' })
+    )
+    render(<ConfidentialChannelPanel {...props} />)
+    await userEvent.click(await screen.findByRole('button', { name: 'Create encrypted room' }))
+    expect(await screen.findByText(/already has an encrypted room/)).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Create encrypted room' })).toBeNull()
+    expect(screen.getByTestId('confidential-own-device').textContent).toContain(A)
+    expect(screen.queryByRole('textbox')).toBeNull()
   })
 
   it('labels a room with an unverified device and keeps it encrypted', async () => {
     state.snapshot = admitted
     state.verified = 'missing'
-    localStorage.setItem(`kodera.confidential.relay.${ORG_ID}.${CHANNEL}`, ROOM)
     render(
       <ConfidentialChannelPanel {...props} boundaryLabels={confidentialMessages.fr} language="fr" />
     )
@@ -189,13 +290,15 @@ describe('the confidential channel panel', () => {
         'Confidentiel · chiffré de bout en bout · appareils pas tous vérifiés'
       )
     ).toBeTruthy()
-    expect(screen.getByText(/preuve de signature croisée valide/)).toBeTruthy()
+    expect(screen.getByText(/vous n’avez pas vérifié tous les appareils/)).toBeTruthy()
+    await userEvent.click(screen.getByText('Appareils du salon'))
+    expect(screen.getByText('Pas de preuve de signature croisée valide')).toBeTruthy()
+    expect(screen.queryByRole('button', { name: 'Les codes correspondent' })).toBeNull()
   })
 
   it('pauses sending while the relay requires a rekey', async () => {
     state.snapshot = admitted
     http.listConfidentialRoomEnvelopes.mockResolvedValue({ ...page, rekeyRequired: true })
-    localStorage.setItem(`kodera.confidential.relay.${ORG_ID}.${CHANNEL}`, ROOM)
     render(<ConfidentialChannelPanel {...props} />)
     expect(await screen.findByText(/Sending is paused until an owner rotates/)).toBeTruthy()
     expect(
@@ -211,20 +314,44 @@ describe('the confidential channel panel', () => {
       return { ok: true, reply: reply(request) }
     })
     http.listConfidentialRoomEnvelopes.mockResolvedValue({ ...page, envelopes: [] })
-    localStorage.setItem(`kodera.confidential.relay.${ORG_ID}.${CHANNEL}`, ROOM)
     render(<ConfidentialChannelPanel {...props} />)
     expect(await screen.findByText(/Waiting to be added/)).toBeTruthy()
     expect(screen.getByTestId('confidential-own-device').textContent).toContain(A)
+    expect(state.requests.map((request) => request.op)).not.toContain('create')
     await act(async () => {})
   })
 
-  it('refuses and forgets a room ID that Core binds to another channel', async () => {
+  it('retains one claim operation key per room, target and epoch until it is settled', async () => {
+    const { channelRoomRelay } = await import('./confidential-channel-room')
+    device.signClaimKeyPackage.mockResolvedValue({ ok: true, body: new Uint8Array([123, 125]) })
+    http.claimConfidentialRoomKeyPackage.mockResolvedValue({})
+    const relay = channelRoomRelay({
+      organisationId: ORG_ID,
+      channelId: CHANNEL,
+      roomId: ROOM,
+      deviceId: A,
+      device: device as unknown as DeviceWorkerClient.ConfidentialDeviceClient,
+    })
+    await relay.claim(B, 3)
+    await relay.claim(B, 3)
+    await relay.claim(B, 4)
+    const keys = http.claimConfidentialRoomKeyPackage.mock.calls.map((call) => call[3])
+    expect(keys[1]).toBe(keys[0])
+    expect(keys[2]).not.toBe(keys[0])
+    relay.settleClaim!(B, 3)
+    await relay.claim(B, 3)
+    expect(http.claimConfidentialRoomKeyPackage.mock.calls[3]![3]).not.toBe(keys[0])
+  })
+
+  it('never opens a room Core binds to another channel', async () => {
     state.snapshot = admitted
     state.boundChannel = '00000000-0000-4000-8000-0000000000c2'
-    localStorage.setItem(`kodera.confidential.relay.${ORG_ID}.${CHANNEL}`, ROOM)
     render(<ConfidentialChannelPanel {...props} />)
-    expect(await screen.findByText(/belongs to another channel/)).toBeTruthy()
-    expect(localStorage.getItem(`kodera.confidential.relay.${ORG_ID}.${CHANNEL}`)).toBeNull()
+    expect(await screen.findByText(/another channel/)).toBeTruthy()
+    // Refused at resolution: no room surface was mounted to ask discovery again.
+    await act(async () => {})
+    expect(discovery.calls).toEqual([CHANNEL])
+    expect(http.listConfidentialRoomEnvelopes).not.toHaveBeenCalled()
     expect(screen.queryByRole('button', { name: 'Send encrypted' })).toBeNull()
     expect(http.sendConfidentialRoomEnvelope).not.toHaveBeenCalled()
   })

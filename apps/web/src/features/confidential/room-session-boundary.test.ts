@@ -16,14 +16,37 @@ const ready: ConfidentialSessionEvidence = {
     { deviceId: B, signingKey: 'key-b' },
   ],
   devices: [
-    { deviceId: A, state: 'signed', signingKey: 'key-a' },
-    { deviceId: B, state: 'signed', signingKey: 'key-b' },
+    { deviceId: A, state: 'signed', signingKey: 'key-a', masterKey: 'master-a' },
+    { deviceId: B, state: 'signed', signingKey: 'key-b', masterKey: 'master-b' },
   ],
+  trusted: new Map([[B, 'master-b']]),
+  own: { deviceId: A, signingKey: 'key-a' },
 }
 
 describe('the confidential session boundary', () => {
-  it('is verified only when every roster device has a signed bundle for its exact key', () => {
+  it('is verified only when every other device has a signed bundle and a pinned master key', () => {
     expect(classifyConfidentialSession(ready)).toBe('confidential-verified')
+  })
+  it('never treats a self-published bundle as verification without a pinned master key', () => {
+    expect(classifyConfidentialSession({ ...ready, trusted: new Map() })).toBe(
+      'confidential-unverified'
+    )
+    // A pin for another master key (the bundle was replaced) no longer vouches for the device.
+    expect(classifyConfidentialSession({ ...ready, trusted: new Map([[B, 'master-x']]) })).toBe(
+      'confidential-unverified'
+    )
+  })
+  it('trusts this device only through its own signing key in the roster', () => {
+    expect(
+      classifyConfidentialSession({ ...ready, own: { deviceId: A, signingKey: 'forged' } })
+    ).toBe('confidential-unverified')
+    expect(classifyConfidentialSession({ ...ready, own: null })).toBe('confidential-unverified')
+    expect(
+      classifyConfidentialSession({
+        ...ready,
+        own: { deviceId: '00000000-0000-4000-8000-00000000000c', signingKey: 'key-c' },
+      })
+    ).toBe('confidential-unverified')
   })
   it('never permits plaintext, whatever the session evidence', () => {
     for (const boundary of [
@@ -44,17 +67,22 @@ describe('the confidential session boundary', () => {
     expect(classifyConfidentialSession({ ...ready, roster: [] })).toBe('confidential-unavailable')
   })
   it('labels every weaker proof unverified instead of downgrading', () => {
+    const b = ready.devices[1]!
     const cases: ConfidentialSessionEvidence[] = [
       { ...ready, rekeyRequired: true },
       { ...ready, devices: [ready.devices[0]!] },
-      { ...ready, devices: [ready.devices[0]!, { ...ready.devices[1]!, state: 'missing' }] },
-      { ...ready, devices: [ready.devices[0]!, { ...ready.devices[1]!, state: 'invalid' }] },
+      { ...ready, devices: [ready.devices[0]!, { ...b, state: 'missing' }] },
+      { ...ready, devices: [ready.devices[0]!, { ...b, state: 'invalid' }] },
+      { ...ready, devices: [ready.devices[0]!, { ...b, masterKey: null }] },
       // A valid bundle for another key does not vouch for the roster key.
-      { ...ready, devices: [ready.devices[0]!, { ...ready.devices[1]!, signingKey: 'other' }] },
+      { ...ready, devices: [ready.devices[0]!, { ...b, signingKey: 'other' }] },
       { ...ready, devices: [ready.devices[0]!, ready.devices[0]!] },
       {
         ...ready,
-        devices: [...ready.devices, { deviceId: 'c', state: 'signed', signingKey: 'key-c' }],
+        devices: [
+          ...ready.devices,
+          { deviceId: 'c', state: 'signed', signingKey: 'key-c', masterKey: 'master-c' },
+        ],
       },
     ]
     for (const evidence of cases) {
