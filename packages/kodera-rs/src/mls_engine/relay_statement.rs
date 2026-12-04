@@ -517,6 +517,112 @@ mod tests {
             Err(NativeCryptoError::UnauthorisedDevice)
         ));
     }
+
+    #[cfg(feature = "megolm-engine")]
+    #[test]
+    fn verification_bundle_and_room_session_statements_match_exact_server_wire_contract() {
+        let (own, mut store) = fixture(10);
+        let master_seed = [0x11u8; 32];
+        let self_seed = [0x22u8; 32];
+        let (master_pk, self_pk, req) = own
+            .prepare_verification_bundle(1, &master_seed, &self_seed)
+            .unwrap();
+        assert_eq!(req.operation(), "publish-verification-bundle");
+        assert!(req.room().is_none());
+        verify_public(
+            &own,
+            &req,
+            &[
+                "crossSigningSignature",
+                "deviceId",
+                "deviceSignature",
+                "masterKey",
+                "revision",
+                "selfSigningKey",
+            ],
+        );
+        let parsed: Value = serde_json::from_slice(req.body()).unwrap();
+        assert_eq!(parsed["revision"], 1);
+        assert_eq!(parsed["masterKey"], STANDARD.encode(master_pk));
+        assert_eq!(parsed["selfSigningKey"], STANDARD.encode(self_pk));
+
+        // Identical master and self-signing seeds must fail closed.
+        assert!(matches!(
+            own.prepare_verification_bundle(1, &master_seed, &master_seed),
+            Err(NativeCryptoError::InvalidInput)
+        ));
+
+        // Tampered device signature must fail closed before signing relay transcript.
+        let mut bad_sig = STANDARD
+            .decode(parsed["deviceSignature"].as_str().unwrap())
+            .unwrap();
+        bad_sig[0] ^= 0xff;
+        let bad_sig_arr: [u8; 64] = bad_sig.try_into().unwrap();
+        let cross_sig_arr: [u8; 64] = STANDARD
+            .decode(parsed["crossSigningSignature"].as_str().unwrap())
+            .unwrap()
+            .try_into()
+            .unwrap();
+        assert!(matches!(
+            own.sign_relay_request(RelayStatement::PublishVerificationBundle {
+                revision: 1,
+                master_key: &master_pk,
+                self_signing_key: &self_pk,
+                cross_signing_signature: &cross_sig_arr,
+                device_signature: &bad_sig_arr,
+            }),
+            Err(NativeCryptoError::AuthenticationFailed)
+        ));
+
+        // Room-session relay statements match device-signed relay statements byte-for-byte.
+        let mut own_mut = own;
+        let wrap_key = random_test_wrap_key();
+        let room_wrap = [0x55u8; 32];
+        let room_scope = room(1);
+        let session = finish(own_mut.create_room_and_persist(
+            room_scope.clone(),
+            super::device::MlsDeviceWrappingKeys {
+                device: &wrap_key,
+                room: &room_wrap,
+            },
+            &mut store,
+        ))
+        .unwrap();
+        assert_eq!(
+            session.group_member_keys().unwrap(),
+            vec![own_mut.device_key()]
+        );
+        session.ensure_live_members().unwrap();
+        let dev_id = own_mut.admitted_id().unwrap().clone();
+        let send_req = sign_room_relay_request(
+            &session,
+            own_mut.scope().membership(),
+            &dev_id,
+            RoomRelayStatement::SendApplication {
+                epoch: 0,
+                ciphertext: &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16],
+            },
+        )
+        .unwrap();
+        verify_public(&own_mut, &send_req, &["ciphertext", "deviceId", "epoch"]);
+        let commit_req = sign_room_relay_request(
+            &session,
+            own_mut.scope().membership(),
+            &dev_id,
+            RoomRelayStatement::CommitEpoch {
+                epoch: 0,
+                devices: std::slice::from_ref(&dev_id),
+                ciphertext: &[9u8; 16],
+                welcome: Some(&[8u8; 16]),
+            },
+        )
+        .unwrap();
+        verify_public(
+            &own_mut,
+            &commit_req,
+            &["ciphertext", "deviceId", "deviceIds", "epoch", "welcome"],
+        );
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -535,6 +641,13 @@ pub enum RelayStatement<'a> {
     PublishKeyBackup {
         backup_epoch: u64,
         capsule: &'a [u8],
+    },
+    PublishVerificationBundle {
+        revision: u64,
+        master_key: &'a Ed25519PublicKey,
+        self_signing_key: &'a Ed25519PublicKey,
+        cross_signing_signature: &'a [u8; 64],
+        device_signature: &'a [u8; 64],
     },
     CreateRoom {
         channel: &'a RelayId,
@@ -606,6 +719,131 @@ fn epoch(value: u64) -> Result<Value, NativeCryptoError> {
     Ok(json!(value))
 }
 
+/// Build the exact domain-separated cross-signing JSON statement verified by
+/// `apps/server/apps/confidential/services.py::verification_statement`.
+pub fn build_verification_statement(
+    scope: &MlsDeviceScope,
+    device_id: &RelayId,
+    revision: u64,
+    master_key: &Ed25519PublicKey,
+    self_signing_key: &Ed25519PublicKey,
+    signing_key: &Ed25519PublicKey,
+    purpose: &str,
+) -> Result<Vec<u8>, NativeCryptoError> {
+    if !(1..=MAX_JSON_INTEGER).contains(&revision) {
+        return Err(NativeCryptoError::InvalidInput);
+    }
+    if purpose != "self-signing-key" && purpose != "device-verification" {
+        return Err(NativeCryptoError::InvalidInput);
+    }
+    let mut statement = BTreeMap::<&str, Value>::new();
+    statement.insert("deviceId", json!(device_id.as_str()));
+    statement.insert("masterKey", json!(STANDARD.encode(master_key)));
+    statement.insert("membershipId", json!(scope.membership().as_str()));
+    statement.insert("organisationId", json!(scope.organisation().as_str()));
+    statement.insert("purpose", json!(purpose));
+    statement.insert("revision", json!(revision));
+    statement.insert("selfSigningKey", json!(STANDARD.encode(self_signing_key)));
+    statement.insert("signingKey", json!(STANDARD.encode(signing_key)));
+    serde_json::to_vec(&statement).map_err(failed)
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-bindings",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    )
+))]
+pub(crate) enum RoomRelayStatement<'a> {
+    SendApplication {
+        epoch: u64,
+        ciphertext: &'a [u8],
+    },
+    CommitEpoch {
+        epoch: u64,
+        devices: &'a [RelayId],
+        ciphertext: &'a [u8],
+        welcome: Option<&'a [u8]>,
+    },
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-bindings",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    )
+))]
+pub(crate) fn sign_room_relay_request(
+    session: &OpenMlsSession,
+    membership: &RelayId,
+    device_id: &RelayId,
+    statement: RoomRelayStatement<'_>,
+) -> Result<SignedRelayRequest, NativeCryptoError> {
+    session.ensure_live_members()?;
+    let room_id = RelayId::parse(&session.scope().room().to_string())?;
+    let mut body = BTreeMap::<&str, Value>::new();
+    body.insert("deviceId", json!(device_id.as_str()));
+    let operation = match statement {
+        RoomRelayStatement::SendApplication {
+            epoch: value,
+            ciphertext: bytes,
+        } => {
+            body.insert("epoch", epoch(value)?);
+            body.insert("ciphertext", ciphertext(bytes, MAX_APPLICATION_CIPHERTEXT)?);
+            "send-application"
+        }
+        RoomRelayStatement::CommitEpoch {
+            epoch: value,
+            devices,
+            ciphertext: bytes,
+            welcome,
+        } => {
+            if devices.is_empty() || devices.len() > MAX_MEMBERS {
+                return Err(NativeCryptoError::InvalidInput);
+            }
+            let unique: HashSet<_> = devices.iter().collect();
+            if unique.len() != devices.len() || !devices.contains(device_id) {
+                return Err(NativeCryptoError::InvalidInput);
+            }
+            body.insert("epoch", epoch(value)?);
+            body.insert(
+                "deviceIds",
+                json!(devices.iter().map(RelayId::as_str).collect::<Vec<_>>()),
+            );
+            body.insert("ciphertext", ciphertext(bytes, MAX_HANDSHAKE_CIPHERTEXT)?);
+            if let Some(bytes) = welcome {
+                body.insert("welcome", ciphertext(bytes, MAX_HANDSHAKE_CIPHERTEXT)?);
+            }
+            "commit-epoch"
+        }
+    };
+    let transcript = serde_json::to_vec(&(
+        operation,
+        session.scope().organisation().as_str(),
+        membership.as_str(),
+        Some(room_id.as_str()),
+        &body,
+    ))
+    .map_err(failed)?;
+    let mut payload = b"kodera-e2ee-relay-v1\0".to_vec();
+    payload.extend_from_slice(&transcript);
+    let signature = session.sign_session_statement(&payload)?;
+    body.insert("signature", json!(STANDARD.encode(signature)));
+    let body = serde_json::to_vec(&body).map_err(failed)?;
+    if body.len() > MAX_HTTP_BODY {
+        return Err(NativeCryptoError::Capacity);
+    }
+    Ok(SignedRelayRequest {
+        operation,
+        room: Some(room_id),
+        body,
+    })
+}
+
 impl OpenMlsDevice {
     /// Sign only the exact closed relay protocol. This neither authenticates a
     /// host-supplied admission response nor bypasses the server's current ACLs.
@@ -658,6 +896,57 @@ impl OpenMlsDevice {
                     body.insert("backupEpoch", epoch(backup_epoch)?);
                     body.insert("capsule", json!(STANDARD.encode(capsule)));
                     "publish-key-backup"
+                }
+                RelayStatement::PublishVerificationBundle {
+                    revision,
+                    master_key,
+                    self_signing_key,
+                    cross_signing_signature,
+                    device_signature,
+                } => {
+                    if !(1..=MAX_JSON_INTEGER).contains(&revision) {
+                        return Err(NativeCryptoError::InvalidInput);
+                    }
+                    let signing_key = self.device_key();
+                    if master_key == self_signing_key
+                        || master_key == &signing_key
+                        || self_signing_key == &signing_key
+                    {
+                        return Err(NativeCryptoError::InvalidInput);
+                    }
+                    let crypto = OpenMlsRustCrypto::default();
+                    for (pub_key, sig, purpose) in [
+                        (master_key, cross_signing_signature, "self-signing-key"),
+                        (self_signing_key, device_signature, "device-verification"),
+                    ] {
+                        let statement_bytes = build_verification_statement(
+                            self.scope(),
+                            own,
+                            revision,
+                            master_key,
+                            self_signing_key,
+                            &signing_key,
+                            purpose,
+                        )?;
+                        crypto
+                            .crypto()
+                            .verify_signature(
+                                SUITE.signature_algorithm(),
+                                &statement_bytes,
+                                pub_key,
+                                sig,
+                            )
+                            .map_err(|_| NativeCryptoError::AuthenticationFailed)?;
+                    }
+                    body.insert("revision", epoch(revision)?);
+                    body.insert("masterKey", json!(STANDARD.encode(master_key)));
+                    body.insert("selfSigningKey", json!(STANDARD.encode(self_signing_key)));
+                    body.insert(
+                        "crossSigningSignature",
+                        json!(STANDARD.encode(cross_signing_signature)),
+                    );
+                    body.insert("deviceSignature", json!(STANDARD.encode(device_signature)));
+                    "publish-verification-bundle"
                 }
                 RelayStatement::CreateRoom { channel, algorithm } => {
                     body.insert("channelId", json!(channel.as_str()));
@@ -764,5 +1053,65 @@ impl OpenMlsDevice {
             return Err(NativeCryptoError::ScopeMismatch);
         }
         RelayId::parse(&room.room().to_string())
+    }
+
+    /// Derive master and self-signing Ed25519 keys from 32-byte seeds, endorse
+    /// `self-signing-key` and `device-verification` statements, and sign the
+    /// complete `publish-verification-bundle` relay request.
+    #[cfg(feature = "megolm-engine")]
+    pub fn prepare_verification_bundle(
+        &self,
+        revision: u64,
+        master_seed: &[u8; 32],
+        self_signing_seed: &[u8; 32],
+    ) -> Result<(Ed25519PublicKey, Ed25519PublicKey, SignedRelayRequest), NativeCryptoError> {
+        self.ensure_live()?;
+        let own = self
+            .admitted_id()
+            .ok_or(NativeCryptoError::UnauthorisedDevice)?;
+        if !(1..=MAX_JSON_INTEGER).contains(&revision) {
+            return Err(NativeCryptoError::InvalidInput);
+        }
+        let master_sk = vodozemac::Ed25519SecretKey::from_slice(master_seed);
+        let self_signing_sk = vodozemac::Ed25519SecretKey::from_slice(self_signing_seed);
+        let master_pk = *master_sk.public_key().as_bytes();
+        let self_signing_pk = *self_signing_sk.public_key().as_bytes();
+        let signing_key = self.device_key();
+        if master_pk == self_signing_pk
+            || master_pk == signing_key
+            || self_signing_pk == signing_key
+        {
+            return Err(NativeCryptoError::InvalidInput);
+        }
+        let cross_stmt = build_verification_statement(
+            self.scope(),
+            own,
+            revision,
+            &master_pk,
+            &self_signing_pk,
+            &signing_key,
+            "self-signing-key",
+        )?;
+        let device_stmt = build_verification_statement(
+            self.scope(),
+            own,
+            revision,
+            &master_pk,
+            &self_signing_pk,
+            &signing_key,
+            "device-verification",
+        )?;
+        let cross_sig = master_sk.sign(&cross_stmt).to_bytes();
+        let device_sig = self_signing_sk.sign(&device_stmt).to_bytes();
+        drop(master_sk);
+        drop(self_signing_sk);
+        let request = self.sign_relay_request(RelayStatement::PublishVerificationBundle {
+            revision,
+            master_key: &master_pk,
+            self_signing_key: &self_signing_pk,
+            cross_signing_signature: &cross_sig,
+            device_signature: &device_sig,
+        })?;
+        Ok((master_pk, self_signing_pk, request))
     }
 }

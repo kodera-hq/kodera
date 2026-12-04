@@ -1,6 +1,558 @@
 /* @ts-self-types="./kodera_rs.d.ts" */
-import { kdwAttemptInfo, kdwCapture, kdwCasV2, kdwCas, kdwClock, kdwCurrent, kdwErase, kdwOutcome, kdwPrepareAttempt, kdwPublicBytes, kdwSendAttempt, kdwUuid } from './snippets/kodera-rs-92bfef2d940a5471/inline0.js';
+import { kdwAttemptInfo, kdwCapture, kdwCasV2, kdwCas, kdwClock, kdwCurrent, kdwErase, kdwOutcome, kdwPrepareAttempt, kdwPublicBytes, kdwSendAttempt, kdwUuid } from './snippets/kodera-rs-023c63906915e094/inline0.js';
+import { kdrAbortCas, kdrAscii, kdrCapture, kdrCasDevice, kdrCasInitialRoom, kdrCasRoom, kdrCheckDeviceHost, kdrCheckRoomHost, kdrCurrent, kdrErase, kdrParsePeers, kdrParseRoster, kdrParseUuidList, kdrPublicBytes, kdrUuid, kdrVerifyAck } from './snippets/kodera-rs-023c63906915e094/inline1.js';
 
+
+/**
+ * Worker-local admitted device handle for KeyPackage replenishment, room-relay
+ * statement signing, `KVKB1` key-backup signing/capsule operations, and
+ * cross-signing verification bundle publication.
+ */
+export class BrowserConfidentialDevice {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        BrowserConfidentialDeviceFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_browserconfidentialdevice_free(ptr, 0);
+    }
+    /**
+     * @param {any} public_key
+     * @param {any} expected_generation
+     * @param {any} sealed_or_kwe1
+     * @param {any} wrapping_seed
+     * @returns {Promise<any>}
+     */
+    admitDevice(public_key, expected_generation, sealed_or_kwe1, wrapping_seed) {
+        const ret = wasm.browserconfidentialdevice_admitDevice(this.__wbg_ptr, public_key, expected_generation, sealed_or_kwe1, wrapping_seed);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    close() {
+        wasm.browserconfidentialdevice_close(this.__wbg_ptr);
+    }
+    /**
+     * @returns {string}
+     */
+    deviceId() {
+        let deferred2_0;
+        let deferred2_1;
+        try {
+            const ret = wasm.browserconfidentialdevice_deviceId(this.__wbg_ptr);
+            var ptr1 = ret[0];
+            var len1 = ret[1];
+            if (ret[3]) {
+                ptr1 = 0; len1 = 0;
+                throw takeFromExternrefTable0(ret[2]);
+            }
+            deferred2_0 = ptr1;
+            deferred2_1 = len1;
+            return getStringFromWasm0(ptr1, len1);
+        } finally {
+            wasm.__wbindgen_free(deferred2_0, deferred2_1, 1);
+        }
+    }
+    /**
+     * @returns {number}
+     */
+    generation() {
+        const ret = wasm.browserconfidentialdevice_generation(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0];
+    }
+    /**
+     * @param {any} host
+     * @param {any} owner
+     * @param {any} organisation
+     * @param {any} membership
+     * @param {any} device_id
+     */
+    constructor(host, owner, organisation, membership, device_id) {
+        const ret = wasm.browserconfidentialdevice_new(host, owner, organisation, membership, device_id);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        BrowserConfidentialDeviceFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @param {any} public_key
+     * @param {any} expected_generation
+     * @param {any} sealed_or_kwe1
+     * @param {any} wrapping_seed
+     * @returns {Promise<any>}
+     */
+    openDevice(public_key, expected_generation, sealed_or_kwe1, wrapping_seed) {
+        const ret = wasm.browserconfidentialdevice_openDevice(this.__wbg_ptr, public_key, expected_generation, sealed_or_kwe1, wrapping_seed);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} account_id
+     * @param {any} expected_epoch
+     * @param {any} secret_material
+     * @param {any} capsule
+     * @returns {Uint8Array}
+     */
+    openKvkb1Capsule(account_id, expected_epoch, secret_material, capsule) {
+        const ret = wasm.browserconfidentialdevice_openKvkb1Capsule(this.__wbg_ptr, account_id, expected_epoch, secret_material, capsule);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @returns {any}
+     */
+    prepareDiscardKeyBackup() {
+        const ret = wasm.browserconfidentialdevice_prepareDiscardKeyBackup(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @returns {Promise<any>}
+     */
+    prepareKeyPackage() {
+        const ret = wasm.browserconfidentialdevice_prepareKeyPackage(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} revision
+     * @param {any} master_seed
+     * @param {any} self_signing_seed
+     * @returns {any}
+     */
+    prepareVerificationBundle(revision, master_seed, self_signing_seed) {
+        const ret = wasm.browserconfidentialdevice_prepareVerificationBundle(this.__wbg_ptr, revision, master_seed, self_signing_seed);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @returns {Uint8Array}
+     */
+    publicKey() {
+        const ret = wasm.browserconfidentialdevice_publicKey(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} account_id
+     * @param {any} backup_epoch
+     * @param {any} kdf_kind
+     * @param {any} iterations
+     * @param {any} secret_material
+     * @param {any} salt
+     * @param {any} plaintext
+     * @returns {Uint8Array}
+     */
+    sealKvkb1Capsule(account_id, backup_epoch, kdf_kind, iterations, secret_material, salt, plaintext) {
+        const ret = wasm.browserconfidentialdevice_sealKvkb1Capsule(this.__wbg_ptr, account_id, backup_epoch, kdf_kind, iterations, secret_material, salt, plaintext);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} room_id
+     * @param {any} target_device_id
+     * @param {any} epoch
+     * @returns {Uint8Array}
+     */
+    signClaimKeyPackage(room_id, target_device_id, epoch) {
+        const ret = wasm.browserconfidentialdevice_signClaimKeyPackage(this.__wbg_ptr, room_id, target_device_id, epoch);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} channel_id
+     * @param {any} algorithm
+     * @returns {Uint8Array}
+     */
+    signCreateRoom(channel_id, algorithm) {
+        const ret = wasm.browserconfidentialdevice_signCreateRoom(this.__wbg_ptr, channel_id, algorithm);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} backup_epoch
+     * @param {any} capsule
+     * @param {any} expected_account_id
+     * @returns {Uint8Array}
+     */
+    signPublishKeyBackup(backup_epoch, capsule, expected_account_id) {
+        const ret = wasm.browserconfidentialdevice_signPublishKeyBackup(this.__wbg_ptr, backup_epoch, capsule, expected_account_id);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} room_id
+     * @param {any} target_device_id
+     * @param {any} epoch
+     * @returns {Uint8Array}
+     */
+    signRetireRoomDevice(room_id, target_device_id, epoch) {
+        const ret = wasm.browserconfidentialdevice_signRetireRoomDevice(this.__wbg_ptr, room_id, target_device_id, epoch);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} target_device_id
+     * @returns {Uint8Array}
+     */
+    signRevokeDevice(target_device_id) {
+        const ret = wasm.browserconfidentialdevice_signRevokeDevice(this.__wbg_ptr, target_device_id);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} revision
+     * @param {any} master_key
+     * @param {any} self_signing_key
+     * @param {any} cross_signing_signature
+     * @param {any} device_signature
+     * @returns {Uint8Array}
+     */
+    signVerificationBundle(revision, master_key, self_signing_key, cross_signing_signature, device_signature) {
+        const ret = wasm.browserconfidentialdevice_signVerificationBundle(this.__wbg_ptr, revision, master_key, self_signing_key, cross_signing_signature, device_signature);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} account_id
+     * @param {any} expected_epoch
+     * @param {any} capsule
+     * @returns {any}
+     */
+    validateKvkb1Capsule(account_id, expected_epoch, capsule) {
+        const ret = wasm.browserconfidentialdevice_validateKvkb1Capsule(this.__wbg_ptr, account_id, expected_epoch, capsule);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+}
+if (Symbol.dispose) BrowserConfidentialDevice.prototype[Symbol.dispose] = BrowserConfidentialDevice.prototype.free;
+
+/**
+ * Worker-local confidential room actor supporting RFC 9420 MLS (`io.kodera.mls.v1`),
+ * hybrid Vodozemac Megolm (`m.megolm.v1.aes-sha2`) room-key distribution & ratcheting,
+ * `KRI1`/`KDR1` durable state persistence, pending-commit recovery/rollback, and
+ * domain-separated epoch secret export.
+ */
+export class BrowserConfidentialRoom {
+    __destroy_into_raw() {
+        const ptr = this.__wbg_ptr;
+        this.__wbg_ptr = 0;
+        BrowserConfidentialRoomFinalization.unregister(this);
+        return ptr;
+    }
+    free() {
+        const ptr = this.__destroy_into_raw();
+        wasm.__wbg_browserconfidentialroom_free(ptr, 0);
+    }
+    /**
+     * @param {any} pending_commit_id
+     * @param {any} authorised_roster
+     * @returns {Promise<any>}
+     */
+    abortPendingCommit(pending_commit_id, authorised_roster) {
+        const ret = wasm.browserconfidentialroom_abortPendingCommit(this.__wbg_ptr, pending_commit_id, authorised_roster);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} sequence
+     * @returns {Promise<any>}
+     */
+    acknowledgeDelivery(sequence) {
+        const ret = wasm.browserconfidentialroom_acknowledgeDelivery(this.__wbg_ptr, sequence);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} claimed_peers
+     * @param {any} authorised_roster
+     * @returns {Promise<any>}
+     */
+    addMembers(claimed_peers, authorised_roster) {
+        const ret = wasm.browserconfidentialroom_addMembers(this.__wbg_ptr, claimed_peers, authorised_roster);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} commit_bytes
+     * @param {any} sequence
+     * @param {any} authorised_roster
+     * @returns {Promise<any>}
+     */
+    applyCommit(commit_bytes, sequence, authorised_roster) {
+        const ret = wasm.browserconfidentialroom_applyCommit(this.__wbg_ptr, commit_bytes, sequence, authorised_roster);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    close() {
+        wasm.browserconfidentialroom_close(this.__wbg_ptr);
+    }
+    /**
+     * @param {any} pending_commit_id
+     * @param {any} sequence
+     * @returns {Promise<any>}
+     */
+    confirmPendingCommit(pending_commit_id, sequence) {
+        const ret = wasm.browserconfidentialroom_confirmPendingCommit(this.__wbg_ptr, pending_commit_id, sequence);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} device_public_key
+     * @param {any} device_generation
+     * @param {any} sealed_device_or_kwe1
+     * @param {any} wrapping_seed
+     * @param {any} claimed_peers
+     * @returns {Promise<any>}
+     */
+    createRoom(device_public_key, device_generation, sealed_device_or_kwe1, wrapping_seed, claimed_peers) {
+        const ret = wasm.browserconfidentialroom_createRoom(this.__wbg_ptr, device_public_key, device_generation, sealed_device_or_kwe1, wrapping_seed, claimed_peers);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @returns {number}
+     */
+    epoch() {
+        const ret = wasm.browserconfidentialroom_epoch(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0];
+    }
+    /**
+     * @param {any} domain
+     * @returns {Uint8Array}
+     */
+    exportSecret(domain) {
+        const ret = wasm.browserconfidentialroom_exportSecret(this.__wbg_ptr, domain);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @returns {number}
+     */
+    generation() {
+        const ret = wasm.browserconfidentialroom_generation(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return ret[0];
+    }
+    /**
+     * @param {any} device_public_key
+     * @param {any} device_generation
+     * @param {any} sealed_device_or_kwe1
+     * @param {any} wrapping_seed
+     * @param {any} welcome_envelope_id
+     * @param {any} welcome_sequence
+     * @param {any} expected_epoch
+     * @param {any} welcome_bytes
+     * @param {any} authorised_roster
+     * @returns {Promise<any>}
+     */
+    joinRoom(device_public_key, device_generation, sealed_device_or_kwe1, wrapping_seed, welcome_envelope_id, welcome_sequence, expected_epoch, welcome_bytes, authorised_roster) {
+        const ret = wasm.browserconfidentialroom_joinRoom(this.__wbg_ptr, device_public_key, device_generation, sealed_device_or_kwe1, wrapping_seed, welcome_envelope_id, welcome_sequence, expected_epoch, welcome_bytes, authorised_roster);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} host
+     * @param {any} owner
+     * @param {any} organisation
+     * @param {any} membership
+     * @param {any} room_id
+     * @param {any} device_id
+     */
+    constructor(host, owner, organisation, membership, room_id, device_id) {
+        const ret = wasm.browserconfidentialroom_new(host, owner, organisation, membership, room_id, device_id);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        this.__wbg_ptr = ret[0];
+        BrowserConfidentialRoomFinalization.register(this, this.__wbg_ptr, this);
+        return this;
+    }
+    /**
+     * @param {any} sender_public_key
+     * @param {any} megolm_epoch
+     * @param {any} session_id
+     * @param {any} ciphertext
+     * @param {any} sequence
+     * @returns {Promise<any>}
+     */
+    openMegolmMessage(sender_public_key, megolm_epoch, session_id, ciphertext, sequence) {
+        const ret = wasm.browserconfidentialroom_openMegolmMessage(this.__wbg_ptr, sender_public_key, megolm_epoch, session_id, ciphertext, sequence);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} expected_sender_public_key
+     * @param {any} mls_envelope_epoch
+     * @param {any} key_ciphertext
+     * @param {any} sequence
+     * @returns {Promise<any>}
+     */
+    openMegolmSessionKey(expected_sender_public_key, mls_envelope_epoch, key_ciphertext, sequence) {
+        const ret = wasm.browserconfidentialroom_openMegolmSessionKey(this.__wbg_ptr, expected_sender_public_key, mls_envelope_epoch, key_ciphertext, sequence);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} sender_public_key
+     * @param {any} envelope_epoch
+     * @param {any} ciphertext
+     * @param {any} sequence
+     * @returns {Promise<any>}
+     */
+    openMessage(sender_public_key, envelope_epoch, ciphertext, sequence) {
+        const ret = wasm.browserconfidentialroom_openMessage(this.__wbg_ptr, sender_public_key, envelope_epoch, ciphertext, sequence);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @returns {any}
+     */
+    pendingCommit() {
+        const ret = wasm.browserconfidentialroom_pendingCommit(this.__wbg_ptr);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} removed_device_ids
+     * @param {any} authorised_roster
+     * @returns {Promise<any>}
+     */
+    removeMembers(removed_device_ids, authorised_roster) {
+        const ret = wasm.browserconfidentialroom_removeMembers(this.__wbg_ptr, removed_device_ids, authorised_roster);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} device_public_key
+     * @param {any} expected_epoch
+     * @param {any} expected_generation
+     * @param {any} sealed_room
+     * @param {any} wrapping_seed_or_kwe1
+     * @param {any} authorised_roster
+     * @returns {Promise<any>}
+     */
+    restoreRoom(device_public_key, expected_epoch, expected_generation, sealed_room, wrapping_seed_or_kwe1, authorised_roster) {
+        const ret = wasm.browserconfidentialroom_restoreRoom(this.__wbg_ptr, device_public_key, expected_epoch, expected_generation, sealed_room, wrapping_seed_or_kwe1, authorised_roster);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} authorised_roster
+     * @returns {Promise<any>}
+     */
+    rotateEpoch(authorised_roster) {
+        const ret = wasm.browserconfidentialroom_rotateEpoch(this.__wbg_ptr, authorised_roster);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} plaintext
+     * @returns {Promise<any>}
+     */
+    sealMegolmMessage(plaintext) {
+        const ret = wasm.browserconfidentialroom_sealMegolmMessage(this.__wbg_ptr, plaintext);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} rotate_if_present
+     * @returns {Promise<any>}
+     */
+    sealMegolmSessionKey(rotate_if_present) {
+        const ret = wasm.browserconfidentialroom_sealMegolmSessionKey(this.__wbg_ptr, rotate_if_present);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+    /**
+     * @param {any} plaintext
+     * @returns {Promise<any>}
+     */
+    sealMessage(plaintext) {
+        const ret = wasm.browserconfidentialroom_sealMessage(this.__wbg_ptr, plaintext);
+        if (ret[2]) {
+            throw takeFromExternrefTable0(ret[1]);
+        }
+        return takeFromExternrefTable0(ret[0]);
+    }
+}
+if (Symbol.dispose) BrowserConfidentialRoom.prototype[Symbol.dispose] = BrowserConfidentialRoom.prototype.free;
 
 /**
  * An empty actor is not a usable crypto session. Only a successful persisted
@@ -209,13 +761,6 @@ function __wbg_get_imports() {
             const ret = typeof(v) === 'boolean' ? v : undefined;
             return isLikeNone(ret) ? 0xFFFFFF : ret ? 1 : 0;
         },
-        __wbg___wbindgen_debug_string_f249a2a76caa9a55: function(arg0, arg1) {
-            const ret = debugString(arg1);
-            const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
-            const len1 = WASM_VECTOR_LEN;
-            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
-            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
-        },
         __wbg___wbindgen_is_function_741ff2bb612836f5: function(arg0) {
             const ret = typeof(arg0) === 'function';
             return ret;
@@ -255,64 +800,142 @@ function __wbg_get_imports() {
         __wbg_getRandomValues_8b6f1f663e6f188d: function() { return handleError(function (arg0, arg1) {
             globalThis.crypto.getRandomValues(getArrayU8FromWasm0(arg0, arg1));
         }, arguments); },
-        __wbg_kdwAttemptInfo_b8ce00377b41bf1c: function() { return handleError(function (arg0, arg1, arg2) {
+        __wbg_kdrAbortCas_e28121b41237a9c5: function() { return handleError(function (arg0, arg1) {
+            kdrAbortCas(getStringFromWasm0(arg0, arg1));
+        }, arguments); },
+        __wbg_kdrAscii_70bf410ee4a72dd5: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+            const ret = kdrAscii(arg1, arg2 >>> 0, arg3 >>> 0);
+            const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
+        }, arguments); },
+        __wbg_kdrCapture_c1708ce2b3177c73: function() { return handleError(function (arg0, arg1, arg2) {
+            const ret = kdrCapture(arg0, arg1 >>> 0, arg2 >>> 0);
+            return ret;
+        }, arguments); },
+        __wbg_kdrCasDevice_9249b3eb0bcc9f33: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+            const ret = kdrCasDevice(arg0, getStringFromWasm0(arg1, arg2), arg3);
+            return ret;
+        }, arguments); },
+        __wbg_kdrCasInitialRoom_a195bee0eeeb5c20: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5, arg6) {
+            const ret = kdrCasInitialRoom(getStringFromWasm0(arg0, arg1), arg2, getStringFromWasm0(arg3, arg4), arg5, arg6);
+            return ret;
+        }, arguments); },
+        __wbg_kdrCasRoom_f4e3a9a5d0be4ebb: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4, arg5, arg6, arg7) {
+            const ret = kdrCasRoom(getStringFromWasm0(arg0, arg1), arg2, getStringFromWasm0(arg3, arg4), arg5, arg6, arg7);
+            return ret;
+        }, arguments); },
+        __wbg_kdrCheckDeviceHost_07d68c60eb927a5a: function() { return handleError(function (arg0) {
+            kdrCheckDeviceHost(arg0);
+        }, arguments); },
+        __wbg_kdrCheckRoomHost_b3f1a43d2ece8171: function() { return handleError(function (arg0) {
+            kdrCheckRoomHost(arg0);
+        }, arguments); },
+        __wbg_kdrCurrent_a5fdf398ceca9530: function() { return handleError(function (arg0, arg1, arg2) {
+            const ret = kdrCurrent(arg0, getStringFromWasm0(arg1, arg2));
+            return ret;
+        }, arguments); },
+        __wbg_kdrErase_1fa06885a32ee9fb: function() { return handleError(function (arg0) {
+            kdrErase(arg0);
+        }, arguments); },
+        __wbg_kdrParsePeers_eecc64104792123d: function() { return handleError(function (arg0, arg1) {
+            const ret = kdrParsePeers(arg1);
+            const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
+        }, arguments); },
+        __wbg_kdrParseRoster_25e9c2ba3454836b: function() { return handleError(function (arg0, arg1) {
+            const ret = kdrParseRoster(arg1);
+            const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
+        }, arguments); },
+        __wbg_kdrParseUuidList_3cca18a6c6d4f45c: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+            const ret = kdrParseUuidList(arg1, arg2 >>> 0, arg3 >>> 0);
+            const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
+        }, arguments); },
+        __wbg_kdrPublicBytes_93da714a410d83e2: function() { return handleError(function (arg0) {
+            const ret = kdrPublicBytes(arg0);
+            return ret;
+        }, arguments); },
+        __wbg_kdrUuid_171eb2ebd9a9b61e: function() { return handleError(function (arg0, arg1) {
+            const ret = kdrUuid(arg1);
+            const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
+            const len1 = WASM_VECTOR_LEN;
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
+            getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
+        }, arguments); },
+        __wbg_kdrVerifyAck_6ed0e138bedcec56: function() { return handleError(function (arg0, arg1, arg2) {
+            kdrVerifyAck(arg0, getStringFromWasm0(arg1, arg2));
+        }, arguments); },
+        __wbg_kdwAttemptInfo_97d94b033be90377: function() { return handleError(function (arg0, arg1, arg2) {
             const ret = kdwAttemptInfo(arg1, arg2);
             const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             const len1 = WASM_VECTOR_LEN;
             getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
             getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
         }, arguments); },
-        __wbg_kdwCapture_9aa423830baf651a: function() { return handleError(function (arg0, arg1, arg2) {
+        __wbg_kdwCapture_530882606adc2bbe: function() { return handleError(function (arg0, arg1, arg2) {
             const ret = kdwCapture(arg0, arg1 >>> 0, arg2 >>> 0);
             return ret;
         }, arguments); },
-        __wbg_kdwCasV2_72032f05cef6ca4b: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4) {
+        __wbg_kdwCasV2_c3b523dd25926140: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4) {
             const ret = kdwCasV2(arg0, getStringFromWasm0(arg1, arg2), arg3, arg4);
             return ret;
         }, arguments); },
-        __wbg_kdwCas_ab5ba4414ff7d803: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+        __wbg_kdwCas_202b9b6f2c2309a1: function() { return handleError(function (arg0, arg1, arg2, arg3) {
             const ret = kdwCas(arg0, getStringFromWasm0(arg1, arg2), arg3);
             return ret;
         }, arguments); },
-        __wbg_kdwClock_09cba042e14110c0: function() { return handleError(function (arg0) {
+        __wbg_kdwClock_708b85cba520154c: function() { return handleError(function (arg0) {
             const ret = kdwClock();
             const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             const len1 = WASM_VECTOR_LEN;
             getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
             getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
         }, arguments); },
-        __wbg_kdwCurrent_37ac5dff78b5a797: function() { return handleError(function (arg0, arg1, arg2) {
+        __wbg_kdwCurrent_085df3c01cd42a26: function() { return handleError(function (arg0, arg1, arg2) {
             const ret = kdwCurrent(arg0, getStringFromWasm0(arg1, arg2));
             return ret;
         }, arguments); },
-        __wbg_kdwErase_f525d6d75f4bc87d: function() { return handleError(function (arg0) {
+        __wbg_kdwErase_4874e35eecad0ad3: function() { return handleError(function (arg0) {
             kdwErase(arg0);
         }, arguments); },
-        __wbg_kdwOutcome_9fd98ce3f00bda55: function() { return handleError(function (arg0, arg1) {
+        __wbg_kdwOutcome_76cd8faf0873fa06: function() { return handleError(function (arg0, arg1) {
             const ret = kdwOutcome(arg1);
             const ptr1 = passStringToWasm0(ret, wasm.__wbindgen_malloc, wasm.__wbindgen_realloc);
             const len1 = WASM_VECTOR_LEN;
             getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 1, len1, true);
             getDataViewMemory0().setInt32((arg0 >>> 0) + 4 * 0, ptr1, true);
         }, arguments); },
-        __wbg_kdwPrepareAttempt_46e69eac602bdee9: function() { return handleError(function (arg0, arg1, arg2, arg3) {
+        __wbg_kdwPrepareAttempt_829628b7b7426286: function() { return handleError(function (arg0, arg1, arg2, arg3) {
             const ret = kdwPrepareAttempt(arg0, getStringFromWasm0(arg1, arg2), arg3);
             return ret;
         }, arguments); },
-        __wbg_kdwPublicBytes_044e282d3701a95c: function() { return handleError(function (arg0) {
+        __wbg_kdwPublicBytes_743803aa5d949e39: function() { return handleError(function (arg0) {
             const ret = kdwPublicBytes(arg0);
             return ret;
         }, arguments); },
-        __wbg_kdwSendAttempt_fa58b062540d8fda: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4) {
+        __wbg_kdwSendAttempt_bcf0511d44829922: function() { return handleError(function (arg0, arg1, arg2, arg3, arg4) {
             const ret = kdwSendAttempt(arg0, arg1, getStringFromWasm0(arg2, arg3), arg4);
             return ret;
         }, arguments); },
-        __wbg_kdwUuid_a14bbcf0c309290e: function() { return handleError(function (arg0) {
+        __wbg_kdwUuid_591b6e011cb2222a: function() { return handleError(function (arg0) {
             const ret = kdwUuid(arg0);
             return ret;
         }, arguments); },
         __wbg_length_186163212ffe79c3: function(arg0) {
             const ret = arg0.length;
+            return ret;
+        },
+        __wbg_new_cd4348290afae586: function() {
+            const ret = new Object();
             return ret;
         },
         __wbg_new_from_slice_b8daf545a41c6aa0: function(arg0, arg1) {
@@ -326,7 +949,7 @@ function __wbg_get_imports() {
                     const a = state0.a;
                     state0.a = 0;
                     try {
-                        return wasm_bindgen_b7210f85fb83d23e___convert__closures_____invoke___js_sys_61bb9bc6e98b1830___Function_fn_wasm_bindgen_b7210f85fb83d23e___JsValue_____wasm_bindgen_b7210f85fb83d23e___sys__Undefined___js_sys_61bb9bc6e98b1830___Function_fn_wasm_bindgen_b7210f85fb83d23e___JsValue_____wasm_bindgen_b7210f85fb83d23e___sys__Undefined_______true_(a, state0.b, arg0, arg1);
+                        return wasm_bindgen_236d1d1e5881a767___convert__closures_____invoke___js_sys_1615a6b042125773___Function_fn_wasm_bindgen_236d1d1e5881a767___JsValue_____wasm_bindgen_236d1d1e5881a767___sys__Undefined___js_sys_1615a6b042125773___Function_fn_wasm_bindgen_236d1d1e5881a767___JsValue_____wasm_bindgen_236d1d1e5881a767___sys__Undefined_______true_(a, state0.b, arg0, arg1);
                     } finally {
                         state0.a = a;
                     }
@@ -355,28 +978,10 @@ function __wbg_get_imports() {
             const ret = Promise.resolve(arg0);
             return ret;
         },
-        __wbg_run_5d165842aa3f43db: function(arg0, arg1, arg2) {
-            try {
-                var state0 = {a: arg1, b: arg2};
-                var cb0 = () => {
-                    const a = state0.a;
-                    state0.a = 0;
-                    try {
-                        return wasm_bindgen_b7210f85fb83d23e___convert__closures_____invoke___bool__true_(a, state0.b, );
-                    } finally {
-                        state0.a = a;
-                    }
-                };
-                const ret = arg0.run(cb0);
-                return ret;
-            } finally {
-                state0.a = 0;
-            }
-        },
-        __wbg_static_accessor_CREATE_TASK_45d716e1f7bbe15f: function() {
-            const ret = typeof console === 'undefined' ? undefined : console?.createTask;
-            return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
-        },
+        __wbg_set_2793479888329cb6: function() { return handleError(function (arg0, arg1, arg2) {
+            const ret = Reflect.set(arg0, arg1, arg2);
+            return ret;
+        }, arguments); },
         __wbg_static_accessor_GLOBAL_THIS_003ee833af9699fc: function() {
             const ret = typeof globalThis === 'undefined' ? undefined : globalThis;
             return isLikeNone(ret) ? 0 : addToExternrefTable0(ret);
@@ -402,11 +1007,16 @@ function __wbg_get_imports() {
             return ret;
         },
         __wbindgen_generic_0000000000000001: function(arg0, arg1) {
-            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 295, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
-            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_b7210f85fb83d23e___convert__closures_____invoke___wasm_bindgen_b7210f85fb83d23e___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_b7210f85fb83d23e___JsError___true_);
+            // Cast intrinsic for `Closure(Closure { owned: true, function: Function { arguments: [Externref], shim_idx: 690, ret: Result(Unit), inner_ret: Some(Result(Unit)) }, mutable: true }) -> Externref`.
+            const ret = makeMutClosure(arg0, arg1, wasm_bindgen_236d1d1e5881a767___convert__closures_____invoke___wasm_bindgen_236d1d1e5881a767___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_236d1d1e5881a767___JsError___true_);
             return ret;
         },
-        __wbindgen_generic_0000000000000002: function(arg0, arg1) {
+        __wbindgen_generic_0000000000000002: function(arg0) {
+            // Cast intrinsic for `F64 -> Externref`.
+            const ret = arg0;
+            return ret;
+        },
+        __wbindgen_generic_0000000000000003: function(arg0, arg1) {
             // Cast intrinsic for `Ref(String) -> Externref`.
             const ret = getStringFromWasm0(arg0, arg1);
             return ret;
@@ -426,22 +1036,23 @@ function __wbg_get_imports() {
     };
 }
 
-function wasm_bindgen_b7210f85fb83d23e___convert__closures_____invoke___bool__true_(arg0, arg1) {
-    const ret = wasm.wasm_bindgen_b7210f85fb83d23e___convert__closures_____invoke___bool__true_(arg0, arg1);
-    return ret !== 0;
-}
-
-function wasm_bindgen_b7210f85fb83d23e___convert__closures_____invoke___wasm_bindgen_b7210f85fb83d23e___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_b7210f85fb83d23e___JsError___true_(arg0, arg1, arg2) {
-    const ret = wasm.wasm_bindgen_b7210f85fb83d23e___convert__closures_____invoke___wasm_bindgen_b7210f85fb83d23e___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_b7210f85fb83d23e___JsError___true_(arg0, arg1, arg2);
+function wasm_bindgen_236d1d1e5881a767___convert__closures_____invoke___wasm_bindgen_236d1d1e5881a767___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_236d1d1e5881a767___JsError___true_(arg0, arg1, arg2) {
+    const ret = wasm.wasm_bindgen_236d1d1e5881a767___convert__closures_____invoke___wasm_bindgen_236d1d1e5881a767___JsValue__core_d941ad8722425d2e___result__Result_____wasm_bindgen_236d1d1e5881a767___JsError___true_(arg0, arg1, arg2);
     if (ret[1]) {
         throw takeFromExternrefTable0(ret[0]);
     }
 }
 
-function wasm_bindgen_b7210f85fb83d23e___convert__closures_____invoke___js_sys_61bb9bc6e98b1830___Function_fn_wasm_bindgen_b7210f85fb83d23e___JsValue_____wasm_bindgen_b7210f85fb83d23e___sys__Undefined___js_sys_61bb9bc6e98b1830___Function_fn_wasm_bindgen_b7210f85fb83d23e___JsValue_____wasm_bindgen_b7210f85fb83d23e___sys__Undefined_______true_(arg0, arg1, arg2, arg3) {
-    wasm.wasm_bindgen_b7210f85fb83d23e___convert__closures_____invoke___js_sys_61bb9bc6e98b1830___Function_fn_wasm_bindgen_b7210f85fb83d23e___JsValue_____wasm_bindgen_b7210f85fb83d23e___sys__Undefined___js_sys_61bb9bc6e98b1830___Function_fn_wasm_bindgen_b7210f85fb83d23e___JsValue_____wasm_bindgen_b7210f85fb83d23e___sys__Undefined_______true_(arg0, arg1, arg2, arg3);
+function wasm_bindgen_236d1d1e5881a767___convert__closures_____invoke___js_sys_1615a6b042125773___Function_fn_wasm_bindgen_236d1d1e5881a767___JsValue_____wasm_bindgen_236d1d1e5881a767___sys__Undefined___js_sys_1615a6b042125773___Function_fn_wasm_bindgen_236d1d1e5881a767___JsValue_____wasm_bindgen_236d1d1e5881a767___sys__Undefined_______true_(arg0, arg1, arg2, arg3) {
+    wasm.wasm_bindgen_236d1d1e5881a767___convert__closures_____invoke___js_sys_1615a6b042125773___Function_fn_wasm_bindgen_236d1d1e5881a767___JsValue_____wasm_bindgen_236d1d1e5881a767___sys__Undefined___js_sys_1615a6b042125773___Function_fn_wasm_bindgen_236d1d1e5881a767___JsValue_____wasm_bindgen_236d1d1e5881a767___sys__Undefined_______true_(arg0, arg1, arg2, arg3);
 }
 
+const BrowserConfidentialDeviceFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_browserconfidentialdevice_free(ptr, 1));
+const BrowserConfidentialRoomFinalization = (typeof FinalizationRegistry === 'undefined')
+    ? { register: () => {}, unregister: () => {} }
+    : new FinalizationRegistry(ptr => wasm.__wbg_browserconfidentialroom_free(ptr, 1));
 const BrowserMlsDeviceFinalization = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(ptr => wasm.__wbg_browsermlsdevice_free(ptr, 1));
@@ -458,64 +1069,6 @@ function addToExternrefTable0(obj) {
 const CLOSURE_DTORS = (typeof FinalizationRegistry === 'undefined')
     ? { register: () => {}, unregister: () => {} }
     : new FinalizationRegistry(state => wasm.__wbindgen_destroy_closure(state.a, state.b));
-
-function debugString(val) {
-    switch (typeof val) {
-        // primitive types
-        case 'number':
-        case 'boolean':
-        case 'undefined':
-        return `${val}`;
-        case 'string':
-        return JSON.stringify(val);
-        case 'bigint':
-        return `${val}n`;
-        case 'symbol':
-        return val.description !== undefined
-            ? `Symbol(${val.description})`
-            : 'Symbol';
-        case 'function':
-        return typeof val.name === 'string' && val.name !== ''
-            ? `Function(${val.name})`
-            : 'Function';
-        case 'object': {
-            if (val === null) {
-                return 'null';
-            }
-            // objects
-            if (Array.isArray(val)) {
-                return '[' + Array.from(val, debugString).join(', ') + ']';
-            }
-            // errors
-            if (val instanceof Error) {
-                return `${val.name}: ${val.message}\n${val.stack}`;
-            }
-
-            const toStringOutput = toString.call(val);
-            // Test for built-in
-            const className = /\[object ([^\]]+)\]/.exec(toStringOutput)?.[1];
-
-            // Failed to match the standard '[object ClassName]'
-            if (className === undefined) {
-                return toStringOutput;
-            }
-            if (className === 'Object') {
-                // we're a user defined class or Object
-                // JSON.stringify avoids problems with cycles, and is generally much
-                // easier than looping through ownProperties of `val`.
-                try {
-                    return 'Object(' + JSON.stringify(val) + ')';
-                } catch (_) {
-                    return 'Object';
-                }
-            }
-            // TODO we could test for more things here, like `Set`s and `Map`s.
-            return className;
-        }
-        // Per MDN: 'This list of values is exhaustive.'
-        // https://developer.mozilla.org/en-US/docs/Web/JavaScript/Reference/Operators/typeof#description
-    }
-}
 
 function getArrayU8FromWasm0(ptr, len) {
     ptr = ptr >>> 0;

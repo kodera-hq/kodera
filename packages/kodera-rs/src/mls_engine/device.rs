@@ -284,6 +284,38 @@ impl OpenMlsDevice {
             .collect())
     }
 
+    /// Select the unique pending local KeyPackage referenced by an incoming Welcome.
+    pub fn matching_welcome_package(
+        &self,
+        welcome: &[u8],
+    ) -> Result<PendingMlsPackageId, NativeCryptoError> {
+        self.ensure_live()?;
+        if welcome.is_empty() || welcome.len() > MAX_HANDSHAKE_BYTES {
+            return Err(NativeCryptoError::InvalidInput);
+        }
+        let incoming = MlsMessageIn::tls_deserialize_exact(welcome).map_err(failed)?;
+        let MlsMessageBodyIn::Welcome(welcome) = incoming.extract() else {
+            return Err(NativeCryptoError::InvalidInput);
+        };
+        if welcome.ciphersuite() != SUITE {
+            return Err(NativeCryptoError::AuthenticationFailed);
+        }
+        let mut matched: Option<PendingMlsPackageId> = None;
+        for secret in welcome.secrets() {
+            let Ok(candidate) = <[u8; 32]>::try_from(secret.new_member().as_slice()) else {
+                continue;
+            };
+            let id = PendingMlsPackageId(candidate);
+            if self.pending.contains_key(&id) {
+                if matched.is_some_and(|existing| existing != id) {
+                    return Err(NativeCryptoError::InvalidInput);
+                }
+                matched = Some(id);
+            }
+        }
+        matched.ok_or(NativeCryptoError::Replay)
+    }
+
     pub fn registration_request(
         &self,
     ) -> Result<super::relay_statement::SignedRelayRequest, NativeCryptoError> {

@@ -1,27 +1,626 @@
 {
-  "schema": "historical-device-worker-bootstrap-v1",
-  "freshCombinedNativeBuild": false,
-  "scope": "Captured historical generated bootstrap only; not a fresh native build or Core HTTP qualification",
+  "schema": "combined-confidential-worker-native-v1",
+  "freshCombinedNativeBuild": true,
+  "scope": "SHA-256-pinned release WASM/JS/TS artifacts for BrowserMlsDevice, BrowserMlsHttpDevice, BrowserConfidentialDevice, and BrowserConfidentialRoom built from packages/kodera-rs with rustc 1.100.0 (release opt-level=s, codegen-units=1, path-remapped) and wasm-bindgen 0.2.130; CI dev-profile proof cross-verifies source hashes, generated declarations, inline JS bridges, and normalized WebAssembly.Module imports/exports",
+  "rustcVersion": "rustc 1.100.0",
+  "wasmBindgenVersion": "0.2.130",
+  "cargoLockSha256": "a12ab7b3316409983dd9791756a6027205b4d1e4a990f185be2e1750aeb5dae7",
+  "nativeSources": [
+    {
+      "path": "Cargo.toml",
+      "sha256": "413fb772f33ca7535b8b255ff6a0c7c14034d834f256c4608767ecaf5b4a0535"
+    },
+    {
+      "path": "apps/desktop/src-tauri/Cargo.toml",
+      "sha256": "15e51f2fc34b798fc0843189665561d7e75b635b8c0cba229078df2059ec52f6"
+    },
+    {
+      "path": "packages/kodera-rs/Cargo.toml",
+      "sha256": "189d1b0e8fb609fb1d5a93c202ad95589f40ad209c349fb5b90eb6c2e7b15103"
+    },
+    {
+      "path": "packages/kodera-rs/src/browser_bindings.rs",
+      "sha256": "105bbd713b534ee73e35fba6b277d7fcc850a3c0f585a8ac30194f78ba10d2d6"
+    },
+    {
+      "path": "packages/kodera-rs/src/browser_room_bindings.rs",
+      "sha256": "1a3a69ef6a4ece82b0ea9e05b212beffb381f8d116f29afd8dcabf502c41fd59"
+    },
+    {
+      "path": "packages/kodera-rs/src/browser_room_state.rs",
+      "sha256": "e04cfcd35d90128c54ac5d72b3dc5442de28e8951dbfad3275df71d888d59ba6"
+    },
+    {
+      "path": "packages/kodera-rs/src/device_http_record.rs",
+      "sha256": "bc97df91faa6c82507c87114ce4c66676e03cf9322ff0784cb7124f5a514fd7d"
+    },
+    {
+      "path": "packages/kodera-rs/src/device_http_record_tests.rs",
+      "sha256": "2fd365087dbf20b537713b666c454b69c159e4f3b8ef94c53c6ab16bcca14f6d"
+    },
+    {
+      "path": "packages/kodera-rs/src/key_backup.rs",
+      "sha256": "3f8d1748d85d112d0b87bc0cf6970e9fceb1c3f6d3fa502a48a2051aa20c022e"
+    },
+    {
+      "path": "packages/kodera-rs/src/lib.rs",
+      "sha256": "55370358663157745f08d0f5ba00a29d201d607999a08609d95cf6bbbfa528ea"
+    },
+    {
+      "path": "packages/kodera-rs/src/megolm_engine.rs",
+      "sha256": "aea99d579b3b066c9f0f9a7cf4d98a30dcf32af36880b40e3f97cbea8d755ea5"
+    },
+    {
+      "path": "packages/kodera-rs/src/mls_engine.rs",
+      "sha256": "3113ef34dc538f211801f21448370a3a15793fe7279d10c565a28d141526a0f7"
+    },
+    {
+      "path": "packages/kodera-rs/src/mls_engine/device.rs",
+      "sha256": "0267933df6b5a26295b4da9e1cf3228c6800051e024d8b0e5ba56182ecdf72dd"
+    },
+    {
+      "path": "packages/kodera-rs/src/mls_engine/persistence.rs",
+      "sha256": "02eee992178e597a25ace14bbefb2caecc451947709f263c2488f7b0b7ad30ce"
+    },
+    {
+      "path": "packages/kodera-rs/src/mls_engine/provider_generation_tests.rs",
+      "sha256": "d02144be824a257698b4cabe5446b0f5cc133f3f62fa089b659c94a27ff72937"
+    },
+    {
+      "path": "packages/kodera-rs/src/mls_engine/relay_statement.rs",
+      "sha256": "a288ec5821f157716c7874e5df657e1bdaad0751e98e2eae1f2bdd9b2b9f5658"
+    },
+    {
+      "path": "packages/kodera-rs/src/mls_engine/session.rs",
+      "sha256": "d84eb1b343a7ae58f90f93bc4654e7b858ab0ef57ce6165c306148d17e88b73a"
+    },
+    {
+      "path": "packages/kodera-rs/src/mobile_calls.rs",
+      "sha256": "79a7eaacb1a12c405281b002ef9a2513d232c75be9c5a5e952cb050867f0d295"
+    },
+    {
+      "path": "packages/kodera-rs/src/mobile_ffi.rs",
+      "sha256": "c5b3ec2f108bff3b8f76826113a0708883ba27734c374d82d5ba2c4cc4265f5c"
+    },
+    {
+      "path": "packages/kodera-rs/src/native_scope.rs",
+      "sha256": "71f5b50469da40c5c98ff41789967aa9a9be370de1ea210adc5254df42bf4bc0"
+    },
+    {
+      "path": "packages/kodera-rs/src/passkey_binding.rs",
+      "sha256": "583a82ba792667cae63a84578e15324d6e161ceabef5b60c37a2889688196749"
+    },
+    {
+      "path": "packages/kodera-rs/src/poll_connector.rs",
+      "sha256": "a067e6eb6f6ce46183b66739c39cb8c533f3b7896c05c96d70325cb477a0dcc1"
+    },
+    {
+      "path": "packages/kodera-rs/src/proximity.rs",
+      "sha256": "ebe0386c5129c971775ba97343837cdc3236250eee44e2cb358a99934d2ac04e"
+    },
+    {
+      "path": "packages/kodera-rs/src/proximity_beacon_v2.rs",
+      "sha256": "a7a5bcf67853a7f13b9199441357f213492f037ab6022f65ee473245e3d0a0ee"
+    },
+    {
+      "path": "packages/kodera-rs/src/proximity_frame_vectors.rs",
+      "sha256": "e6cf70c0085690add95c2f70f6a477252547a68a508e9c92cd6c2a0756025d85"
+    },
+    {
+      "path": "packages/kodera-rs/src/proximity_handle.rs",
+      "sha256": "cd263b6d2a0797815b075d003f79a4ce13ee90a37dc8528e4af17fdbae350dda"
+    },
+    {
+      "path": "packages/kodera-rs/src/sframe_media.rs",
+      "sha256": "ae6a6058a3b19546476f6d72c0113eb9935ed2a543c9ac528737be0998cb217d"
+    },
+    {
+      "path": "packages/kodera-rs/src/workspace_prefs.rs",
+      "sha256": "7c7252ce6ae914828663bb7ce3c44b1e19568837c5eaba1f8bf7ea91ae6f1b99"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/Cargo.toml",
+      "sha256": "bcd52d812b4c111864ae8e88ba6c0a8311eb0cf781b5e81634950b4619592132"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/benches/gstring.rs",
+      "sha256": "17387e7dab0bd4002cc8b4bac315e60a171a271b152acaebe709551f4d494589"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/alias.rs",
+      "sha256": "55c23867766bc1f570c9d51dd165eb0f96ba606eae6ee4c15d9f3c7a8ccd19e5"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/checksum.rs",
+      "sha256": "2c7f7d139aff5a28ba1672f633e0f76a79e4527e5abed0d9d588d823a3002646"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/constants.rs",
+      "sha256": "c2fa5757279dcc2a357daa56cef643c622b2c387ddc48f88024f67bb72a4cd00"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/date_time.rs",
+      "sha256": "fc05d7c90e522d5ef1cb7cef6d41de49b8357a8349c48745dff3f769b42d0fda"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/enums.rs",
+      "sha256": "70685084d7462df9cf4f9a1a5254b298f0de8ea587cbd7f8ff28e468c306386a"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/flags.rs",
+      "sha256": "c2f77a0bdeeea8af3d0a39d7afeb2b75affae58905522b5fa65922d460052d4e"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/functions.rs",
+      "sha256": "e9b0cd6ddde7a2fcb157221e712d9f33f419aeae1aa3d206987ebce526152e7e"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/key_file.rs",
+      "sha256": "263c41a0df370671ef65dbf77f4a1311c349ebbb2a7b6d0a4a19525d57788e9d"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/main_context.rs",
+      "sha256": "6c8d3b897b821e73e1653aeff2ddfcffcfd7dd3805bb1d850656c1b8100cab84"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/main_loop.rs",
+      "sha256": "79d3273a2e8357b7d1cf2e3d53ed98e85f3260ae9780a7a559234c0d2d797b57"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/markup_parse_context.rs",
+      "sha256": "979a1e49c8cd5cbca751d40cb37defe20c2f0a72dd9e4b65838c527d0ae0d291"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/mod.rs",
+      "sha256": "74aa2e241ebca146a4843974b2c83087bc93fb71e70d86d2011172cbc5616ce4"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/source.rs",
+      "sha256": "b2360784363f49c9a2e63e2e7873bc478d93eb09dda22f0018ee69b84a5f92b8"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/time_zone.rs",
+      "sha256": "62a86aac66665ec0843bb0ad0d202d72b03224b4b072895034c7daf1f09aba81"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/auto/uri.rs",
+      "sha256": "dd30e5981df044c95a3900c983da28c06fd8fa399b03c76acb45ec2f6c59fcae"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/boxed.rs",
+      "sha256": "1bb1a003c82fc5903b398aef6f07d8f828446eff0a793e4aa94abbadff79f3fa"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/boxed_any_object.rs",
+      "sha256": "bd11c46e03dea925ae9b15ba6c2c70f38e207aa70530f30c4a1e7b7322f19404"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/boxed_inline.rs",
+      "sha256": "9dd644d5be6a11e8a56dbb16f70c1570affdeceaaf2622f88d661fa5769b487d"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/bridged_logging.rs",
+      "sha256": "a74ff5afc558ac072d083703d234bb79d77362d56c6a2b50934c49a7abfe0eb1"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/byte_array.rs",
+      "sha256": "b859699a50b69878cbf4d7d83c25a3e34402147bc7febe481e92c6d01e31898c"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/bytes.rs",
+      "sha256": "2c4d37050af422a475380fdc05dda58a5179b7a54ac67d14e8ab1131833f5619"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/char.rs",
+      "sha256": "edb208444ce0760c6b52a86e90db0fe2b18472c2436f75b2d241acfaeb89c3f6"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/checksum.rs",
+      "sha256": "fc98c34788d878d2461a394b442a4d8797602b3d380d96260c71160c552faa6f"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/clone.rs",
+      "sha256": "87ff5bf8fca591fb8236d61c8b1bee0db54c645b0af1c1f97dd36298c4f0f79b"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/closure.rs",
+      "sha256": "2008243add8ac242fad14e79626ba4fcf3eac2eed72666ae9f9936bad163714a"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/collections/list.rs",
+      "sha256": "53887e634a8dc22fd79ad7d38f9e914d06a013061831f5e4bd2ba9095c668220"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/collections/mod.rs",
+      "sha256": "0a6967d4d9f22bcfa6dcc35b2ce4f26ce1cc82f83111812ab0815f4b33e2c81f"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/collections/ptr_slice.rs",
+      "sha256": "6fcb10ac7d9b4ba58cdbed9dc0ad40a4f4d4f608a3572403f8a7c77fc99c2221"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/collections/slice.rs",
+      "sha256": "64d450ea2799db681a2d8d505bcac94c9f3a9ab0e52deb8c7ad0eada7d9b15a8"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/collections/slist.rs",
+      "sha256": "15b7ae76a09001e2df9c43feed8f28e06385d6032d53010358e58eb4a693e54b"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/collections/strv.rs",
+      "sha256": "e519528d5006592cf682be0ddca09a7eb2b5997115df28184b19e81881c03f03"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/control_flow.rs",
+      "sha256": "9610f16228f2f57a426fbb0c8a9513cb22631d0dc52fa65dfdc5f5372757a40e"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/convert.rs",
+      "sha256": "78fb8fa4fcc6d4c42be9eacb782f456daa35fdab20698dbcc1b67c11e66cb05a"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/date.rs",
+      "sha256": "bed49f44abb204d94c062f137f7a39e3ad722adf90b11b833aaae12733871650"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/date_time.rs",
+      "sha256": "99cff4cd4e19d57bf81187bc6e74fe7f6936cbb6575728027bfe16595ec478d4"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/enums.rs",
+      "sha256": "a436d253d4f03bffacb488a890784304f231297607460c49ceab64bef21e5338"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/error.rs",
+      "sha256": "7350aca6f26e415d3fe653c6ec94e1e6b735d3f2cefbdae7131cb1342762b29a"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/exit_code.rs",
+      "sha256": "a3de4048a143860c2d38dd1067b91bc52da9c3994491d5f8ca5187100739ff48"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/future_with_timeout.rs",
+      "sha256": "59c508f47dd247b680ed4a31f05124ae753845a5416c8fec0e31f6218849972c"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/gobject/auto/binding.rs",
+      "sha256": "9fcf34d5a4e30234890ecf00af8c7b73362597d12007483d630c6fa94099106b"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/gobject/auto/binding_group.rs",
+      "sha256": "fa4186b216f273ad2d7d531018d60a4b2a68243e1c1526f20d11bc10dc45b662"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/gobject/auto/flags.rs",
+      "sha256": "9a900bdfccfa61f6b222df9cc2bd1859438f72fc17cbe807a268a17079599af3"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/gobject/auto/mod.rs",
+      "sha256": "71208f4ba80a250bd47ea5216e17da250b344f6e5c8cbd2fc154771bab0f1124"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/gobject/auto/signal_group.rs",
+      "sha256": "5ccbc1ee15564464d8107baf2631daa5dd426f8649d9710679f49f1407797a2b"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/gobject/binding.rs",
+      "sha256": "ff7537c94681056aba4cdb603653e1d781ae2d2c6728d55fc5b8b9786b13758a"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/gobject/binding_group.rs",
+      "sha256": "79705410a96508115ab8a601e13251a27a62507e93b1c88f9c90c590ed6f302b"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/gobject/flags.rs",
+      "sha256": "6c2bb2afff339f54225ebbe9d4ab7ef06e8f783612e1e079bc18a3be6ef0ba1d"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/gobject/mod.rs",
+      "sha256": "ad5a8530e2bb7e3a4e49d9d78f66451b0aa8c5b16b88e7185c4a8759d5aa3329"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/gobject/signal_group.rs",
+      "sha256": "17eb4995d8f13d37d25d3a0465ca135d69fc4e548db712c2bd80c5419d8812e6"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/gstring.rs",
+      "sha256": "f3fe8d70bd1e58b070d4ed9d34cdd3e39f511f341424a632b9d8acdf2aec8741"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/gstring_builder.rs",
+      "sha256": "bfb1b131433531af2efa8765853ef35bbe02dc86120a04b55e6ec97e60cc8fac"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/key_file.rs",
+      "sha256": "018b398bc1bd50fd0f9925408d6898d2974c7f510d79575cb655dad7e17243de"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/lib.rs",
+      "sha256": "70abc92bf0d02f3c4989034501065cdf64d70901e511f6720d8cd65fcbb662e1"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/log.rs",
+      "sha256": "d5458fa20083efdd1f46bc1464d46fcd32fb1af926f3151881f0c0ec37e330e1"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/main_context.rs",
+      "sha256": "a1dc45489f318659f0c4a94d3143807270e6cce6a8d127afa25944838ce66b25"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/main_context_channel.rs",
+      "sha256": "e619173fc993bb1ffa350ef692b50b3b268ed5b294208caede8271ae742d80e8"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/main_context_futures.rs",
+      "sha256": "49a56a433d4f57929d7ced0d438b8dcdbe05b78d097e28d27ead09821cb802be"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/manual_functions.rs",
+      "sha256": "8e9bea0686535b5a464c82fe8b0356734e82c6aafe8bec9c717d208a6fb76059"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/object.rs",
+      "sha256": "61304201fc2dd2ec7d0e8db7343bc62db6e9c81be07b2b16ad3f530a8972f017"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/param_spec.rs",
+      "sha256": "3ffc0efc67226b180ae4f625d6579749c1d74e58fc8790d4ad837697a65ea3ff"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/prelude.rs",
+      "sha256": "75479bc1c16d719f472d44f08450b6972af5b4b18a77bcba381fa34428b0a567"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/property.rs",
+      "sha256": "c35ba9d518b0866f4bd07de5b2433fd70ef0ed38a1fb68839d2e481ab77bd887"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/quark.rs",
+      "sha256": "edfba293a1a4fcce1d057f961a182fd6aa5bfe142ecf03a692593d6951a1af5c"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/shared.rs",
+      "sha256": "24678285b9553298767c5a866aa9005dd84e0b3dae4760fcbbc6d3bf32adab8a"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/signal.rs",
+      "sha256": "09af50bf7e406b7c36f0fcbcfdb2855d6db259ca14fd4922c25c13b62db45b1d"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/source.rs",
+      "sha256": "2b5ed41c030a532be71b8525f73e6097d43380899e352dc2b1db07e4ff2d4cc5"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/source_futures.rs",
+      "sha256": "7d2fde280f9830916e3392eb7cdb69e1dd731084089699a2ad1bc0ddcb7dbcd6"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/subclass/basic.rs",
+      "sha256": "e671bd06f057c34b0b0b1dbb8c2b49c1d088b8697a0143d592969162744601ae"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/subclass/boxed.rs",
+      "sha256": "77825d5f8f7c6a2c78e10a696bbcd379984c1174ab9e3ce5a67d0942c38c4d16"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/subclass/interface.rs",
+      "sha256": "7ce87736717fdba007b649501e6cd4121c69e18a6cf0bcaf79a5512b4864ca53"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/subclass/mod.rs",
+      "sha256": "c3b6cb807d4e5ba7bd88153fedff76de11bcd53797905fc94d1dfadc51caa3c9"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/subclass/object.rs",
+      "sha256": "77da557b5e346ae3cde5ddfe525eeba22054b5beeb8335ae4a54a95cafab8701"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/subclass/object_impl_ref.rs",
+      "sha256": "7395e7e9bd5f8e6221883daaf2918758171bd75a002c5ec45b3099449a088c5d"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/subclass/shared.rs",
+      "sha256": "d60b0164b5d71412d9e7ef7a405cf730eecc3825dea2889810512124f50aae80"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/subclass/signal.rs",
+      "sha256": "006c9ad5a763fa2922b933f18b19b253d771f4a89e3115acca9c445c26c361b2"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/subclass/types.rs",
+      "sha256": "a2ad0aa5a551d95e73eb31d0339007bc615ebcbdf72953a92ddcc66ba09f4e4e"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/thread_guard.rs",
+      "sha256": "33995f6ba5bb78698ce049be3129579b9d7cc7d101b64bc8252e2d46150369a8"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/thread_pool.rs",
+      "sha256": "82766026df3d2f06fc4917eab56c4c205d95eaebd46b06f3c53ec4b406b2b050"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/time_span.rs",
+      "sha256": "7c0ca119e080a460d2e2f4d92d0e4b2909e215b52126351a74d2c4f2a0d94857"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/time_zone.rs",
+      "sha256": "8f54373db83b228a3459d71c18b3229fe37646fe3deeba23ad5592f6f5aad9d9"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/translate.rs",
+      "sha256": "f7b8c4b8a778e02d9ab18a1e018c27504e79e77b78353805bce156c694a0e85f"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/types.rs",
+      "sha256": "37137fe328dd321ceb4c9bfb439b40c630204711d4b24cc78c31800f539be4af"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/unichar.rs",
+      "sha256": "b489b849e3d7fbfd6563f43526d07647c5344e25f3a0a27803294f2695b7b9ce"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/unicollate.rs",
+      "sha256": "0bf8fe3d5aca3dc7f9ebba97984b775f0bcbf3b158cdfac03fc71c5b2a11f77d"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/utils.rs",
+      "sha256": "3c05a182c7e19409198d560e04de9136d3dbbb6beba166def08a76c181be75df"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/value.rs",
+      "sha256": "37eb2396c22f6eec372da9561d2c1651e4a9aff1f5fc634ac6db78f885f8be80"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/value_array.rs",
+      "sha256": "61b40654fe0771b5fafde9b54f2fba8db9c81cb27f114376024b66b775a785e7"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/variant.rs",
+      "sha256": "b48295eca732e862b2c5347ee431c2f800c7b0c6b30f6a0f0879cd16fe13eb9b"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/variant_dict.rs",
+      "sha256": "7b22eeb2804a2ec07d32612b712374559f23ed1e2cc59f0d05b7f28e168d706b"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/variant_iter.rs",
+      "sha256": "a0f5ee8acb8faa089bcdfbc9a57372609fce7654026ccef7d9a224d05a654ccc"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/variant_type.rs",
+      "sha256": "3e0ed2dd6119876bac19599b3aa729d5252d5449fe7f40329fb702c8f224c6b8"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/win32.rs",
+      "sha256": "a221643d9be5f9cee911fad60890d3727fdd700f70da6dcf947b2631be2fcee6"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/src/wrapper.rs",
+      "sha256": "1356b5423ac469b1778a6f06d3855251f5f8f5246bbbe05812502deeadadca54"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/check_gir.rs",
+      "sha256": "8984c8e380221bb61475e329b6206eaa5702efe7e3501ec14e56e0e7773e0101"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/clone.rs",
+      "sha256": "2aee80da279e7072e853bcf15088e56748aebad3c9e15d1c3c62db0c0541f3d5"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/derive.rs",
+      "sha256": "59ec971ff0de81728ddd8c528f590e962090a0eadda276b75951745b0aaf6b40"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/log.rs",
+      "sha256": "04bb3d80acd39e8f58660ec590087e8a3f414794be97fcbe86535f6356182204"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/print.rs",
+      "sha256": "07baf16c95976c35723a9e0ba4fe1b5d1916f22887a358a76b1010ade6aa4d87"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/structured_log.rs",
+      "sha256": "023503c632375ce1f3196fa1249e1b7a79aedfa28b458036657ea0b389064b05"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/subclass_compiletest.rs",
+      "sha256": "06fd13974d96c0a21ce9a906010f82db1fdf1b17c192716510cc93ed2ef79547"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/subclass_compiletest/01-auto-send-sync.rs",
+      "sha256": "8ff975b8f4b5c94c4cb823f27668446e3f8da5c0cf359e1bd8ac6a86334d1aa4"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/subclass_compiletest/02-no-auto-send-sync.rs",
+      "sha256": "39d1a1dd156bc2eaaf6a5ca57525b1f9c5b069ac6ee70ecea9455138c2eebe13"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/subclass_compiletest/03-object-no-auto-send-sync.rs",
+      "sha256": "f7d3ae563cbb02b07253b396bb9af5fa31394e4d64ee9b6d4ffa1641e1a50b52"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/subclass_compiletest/04-auto-send-sync-with-send-sync-parent.rs",
+      "sha256": "6832dc8851d0fdabc906acc1af8234d8ae1143a1fe8f7d7f2134e706538b6dbe"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/subclass_compiletest/05-no-auto-send-sync-with-non-send-sync-parent.rs",
+      "sha256": "2b05fad36e3311bd1f6bef737431b96bbbb579b3071aef685debaaa16b95cbda"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/subclass_compiletest/06-no-auto-send-sync-with-non-send-sync-ffi-parent.rs",
+      "sha256": "a37119bff708de5c84e8a82affa6cc9abe73595b08c9e0539d9cbe33af5e9f7a"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/value.rs",
+      "sha256": "c796ea2b30559e9c8ab6ebbb6c59c575d365a27b461c20f9ca0b1989dbe01d79"
+    },
+    {
+      "path": "security/backports/glib-0.18.5/tests/variant_str_iter_out_pointer.rs",
+      "sha256": "b059f595bf7e8806f2abf1137da5c140ed730b9a893f18c4a27b2478a93e6c80"
+    },
+    {
+      "path": "security/backports/openmls_basic_credential-0.6.0/Cargo.toml",
+      "sha256": "672ea52d042e3ee893a29feacd5ad5767a3ae3b3d25e27ef174da362dfb0a92d"
+    },
+    {
+      "path": "security/backports/openmls_basic_credential-0.6.0/src/lib.rs",
+      "sha256": "7b5ac8e2a7e634ea6ea1641454ece2c8996c314687488b59b6f8cb54e2409d41"
+    },
+    {
+      "path": "security/backports/openmls_rust_crypto-0.6.0/Cargo.toml",
+      "sha256": "13918b7d0010f66373c85daaec85703ff474b57bda95d11c33d0abd52097143c"
+    },
+    {
+      "path": "security/backports/openmls_rust_crypto-0.6.0/src/ff1.rs",
+      "sha256": "5aeb4851e0db8587235bb87cd84d60e2d58c626a3693391d8e09fe91b56c4969"
+    },
+    {
+      "path": "security/backports/openmls_rust_crypto-0.6.0/src/hmac.rs",
+      "sha256": "526b66462cfdd486dfc636b25b1a0faad3ac2e6bc44eb849d99d19a8127d9f18"
+    },
+    {
+      "path": "security/backports/openmls_rust_crypto-0.6.0/src/lib.rs",
+      "sha256": "4041db25bf29bd9046227257891086595426005789d34e52db322e7ccf641a60"
+    },
+    {
+      "path": "security/backports/openmls_rust_crypto-0.6.0/src/provider.rs",
+      "sha256": "892589b84aeb85d48a233371979309edd0503c7914f210bf8b917d6051e78202"
+    },
+    {
+      "path": "security/backports/openmls_rust_crypto-0.6.0/src/provider_generation_psk_tests.rs",
+      "sha256": "f273255aee505ab4148d8db7ae4512b46831158f20cf280e8b80099585e5ee6c"
+    }
+  ],
   "files": [
     {
       "path": "kodera_rs.d.ts",
-      "sha256": "05b1c3a0f99799b6025b44c38df55159726b2913bf89e67dc94f705f2bf7de6a"
+      "bytes": 14788,
+      "sha256": "266d9cac5c0cf765d0db6b830193cda5684edbd382327a02d87f5fbcca923e9b"
     },
     {
       "path": "kodera_rs.js",
-      "sha256": "d50ef2cb68ccba44ec34f5c1a1c0dfadb2ecdee4916ddae5d3cd001b485d4333"
+      "bytes": 52500,
+      "sha256": "f282bdcbddf02205b4def91108af3f384fbaec63b21de570dae5767644fa0acb"
     },
     {
       "path": "kodera_rs_bg.wasm",
-      "sha256": "8c2c0b02a5deb14f890ffd5690fd1c53478e8f211e08ca86f98cdd438229ad04"
+      "bytes": 3992210,
+      "sha256": "9524117c402430c077759d4df8c273fd78fd6491407b721ca7db2abe3011d93c"
     },
     {
       "path": "kodera_rs_bg.wasm.d.ts",
-      "sha256": "1b99e8118927c3bde7742beef0694f975a36a31bb82e135bc02c89d7241d0ddc"
+      "bytes": 7633,
+      "sha256": "8d0020f9065182f49fff4dd3a7b24d5dfbce15661bb86ab6205dbb08a99d453c"
     },
     {
-      "path": "snippets/kodera-rs-92bfef2d940a5471/inline0.js",
+      "path": "snippets/kodera-rs-023c63906915e094/inline0.js",
+      "bytes": 5434,
       "sha256": "eff57309462f227afc1d862462ab516079e01c0e25a296799b31a5a840ea5729"
+    },
+    {
+      "path": "snippets/kodera-rs-023c63906915e094/inline1.js",
+      "bytes": 8046,
+      "sha256": "621f7c59b39dbfc106fe6916d62a1d7d3a71f4b6892ebbba5cd8645d15540d4c"
     }
   ]
 }

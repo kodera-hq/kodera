@@ -591,6 +591,27 @@ impl DurableMlsRoom {
     pub fn is_catching_up(&self) -> bool {
         matches!(self.mode, Mode::CatchingUp(_))
     }
+    pub fn export_epoch_secret<S: DurableMlsStore>(
+        &self,
+        domain: MlsExporterDomain,
+        access: &DurableMlsAccess<'_, S>,
+    ) -> Result<Vec<u8>> {
+        self.check(access, DurableMlsCapability::Read)?;
+        if !matches!(self.mode, Mode::Live) || self.pending.is_some() {
+            return Err(DurableMlsError::PendingRequest);
+        }
+        if access.authority.epoch != self.epoch()
+            || access.authority.rekey_required
+            || group_keys(&self.session)? != access.authority.room_roster.keys()
+            || !access
+                .authority
+                .room_roster
+                .eligible_in(&access.authority.eligible)
+        {
+            return Err(DurableMlsError::ContextChanged);
+        }
+        Ok(self.session.export_epoch_secret(domain)?)
+    }
     fn check<S: DurableMlsStore>(
         &self,
         access: &DurableMlsAccess<'_, S>,
