@@ -1,7 +1,20 @@
-import initialize, { BrowserMlsDevice, BrowserMlsHttpDevice } from './generated/kodera_rs.js'
+import initialize, {
+  BrowserConfidentialDevice,
+  BrowserConfidentialRoom,
+  BrowserMlsDevice,
+  BrowserMlsHttpDevice,
+} from './generated/kodera_rs.js'
 
-export async function declarationCalls(host: unknown, owner: string, organisation: string, membership: string,
-  seed: Uint8Array, identity: Uint8Array, publicKey: Uint8Array, checkpoint: Uint8Array): Promise<void> {
+export async function declarationCalls(
+  host: unknown,
+  owner: string,
+  organisation: string,
+  membership: string,
+  seed: Uint8Array,
+  identity: Uint8Array,
+  publicKey: Uint8Array,
+  checkpoint: Uint8Array
+): Promise<void> {
   await initialize()
   const actor = new BrowserMlsDevice(host, owner, organisation, membership)
   // Generated Promise<any>/JsValue signatures are deliberately not strengthened.
@@ -9,18 +22,32 @@ export async function declarationCalls(host: unknown, owner: string, organisatio
   await create
   const publicValue: unknown = actor.publicKey()
   const proof: unknown = actor.registrationRequest()
-  void publicValue; void proof
-  actor.close(); actor.free()
+  void publicValue
+  void proof
+  actor.close()
+  actor.free()
   const restored = new BrowserMlsDevice(host, owner, organisation, membership)
   const open: Promise<unknown> = restored.openDevice(publicKey, 1, checkpoint, seed)
-  await open; restored.close(); restored.free()
+  await open
+  restored.close()
+  restored.free()
 }
 
 // Semantic checking only; this function is never served or executed. Calls use
 // the actual generated declarations without strengthening JsValue/Promise<any>.
-export async function httpDeclarationCalls(host: unknown, owner: string, organisation: string, membership: string,
-  seed: Uint8Array, identity: Uint8Array, publicKey: Uint8Array, checkpoint: Uint8Array,
-  manifest: Uint8Array, recordId: string, operationId: string): Promise<void> {
+export async function httpDeclarationCalls(
+  host: unknown,
+  owner: string,
+  organisation: string,
+  membership: string,
+  seed: Uint8Array,
+  identity: Uint8Array,
+  publicKey: Uint8Array,
+  checkpoint: Uint8Array,
+  manifest: Uint8Array,
+  recordId: string,
+  operationId: string
+): Promise<void> {
   await initialize()
   const actor = new BrowserMlsHttpDevice(host, owner, organisation, membership)
   const create: Promise<unknown> = actor.createHttpDevice(identity, seed, true)
@@ -32,11 +59,148 @@ export async function httpDeclarationCalls(host: unknown, owner: string, organis
   await attempt
   const publication: Promise<unknown> = actor.preparePublication(operationId)
   await publication
-  void key; actor.close(); actor.free()
+  void key
+  actor.close()
+  actor.free()
   const restored = new BrowserMlsHttpDevice(host, owner, organisation, membership)
-  const open: Promise<unknown> = restored.openHttpDevice(publicKey, 3, 8, checkpoint, manifest, seed)
-  await open; restored.close(); restored.free()
+  const open: Promise<unknown> = restored.openHttpDevice(
+    publicKey,
+    3,
+    8,
+    checkpoint,
+    manifest,
+    seed
+  )
+  await open
+  restored.close()
+  restored.free()
   const legacy = new BrowserMlsHttpDevice(host, owner, organisation, membership)
   const empty: Promise<unknown> = legacy.openHttpDevice(publicKey, 1, 1, checkpoint, null, seed)
-  await empty; legacy.close(); legacy.free()
+  await empty
+  legacy.close()
+  legacy.free()
+}
+
+export async function confidentialRoomAndBackupDeclarationCalls(
+  host: unknown,
+  owner: string,
+  organisation: string,
+  membership: string,
+  deviceId: string,
+  roomId: string,
+  channelId: string,
+  accountId: string,
+  seed: Uint8Array,
+  salt: Uint8Array,
+  publicKey: Uint8Array,
+  checkpoint: Uint8Array,
+  peers: unknown,
+  roster: unknown,
+  bytes: Uint8Array
+): Promise<void> {
+  await initialize()
+  const device = new BrowserConfidentialDevice(host, owner, organisation, membership, deviceId)
+  const admitted = await device.admitDevice(publicKey, 1, checkpoint, seed)
+  const opened = await device.openDevice(publicKey, 2, checkpoint, seed)
+  const pk: Uint8Array = device.publicKey()
+  const id: string = device.deviceId()
+  const gen: number = device.generation()
+  const kp = await device.prepareKeyPackage()
+  const createRoomBody: Uint8Array = device.signCreateRoom(channelId, 'io.kodera.mls.v1')
+  const claimBody: Uint8Array = device.signClaimKeyPackage(roomId, deviceId, 0)
+  const retireBody: Uint8Array = device.signRetireRoomDevice(roomId, deviceId, 1)
+  const revokeBody: Uint8Array = device.signRevokeDevice(deviceId)
+  const sealedCapsule: Uint8Array = device.sealKvkb1Capsule(
+    accountId,
+    1,
+    'passphrase',
+    600_000,
+    seed,
+    salt,
+    bytes
+  )
+  const validatedCapsule: unknown = device.validateKvkb1Capsule(accountId, 1, sealedCapsule)
+  const openedCapsule: Uint8Array = device.openKvkb1Capsule(accountId, 1, seed, sealedCapsule)
+  const publishBackupBody: Uint8Array = device.signPublishKeyBackup(1, sealedCapsule, accountId)
+  const discardBackup: unknown = device.prepareDiscardKeyBackup()
+  const preparedVerification: unknown = device.prepareVerificationBundle(1, seed, seed)
+  const signedVerification: Uint8Array = device.signVerificationBundle(
+    1,
+    publicKey,
+    publicKey,
+    bytes,
+    bytes
+  )
+  void admitted
+  void opened
+  void pk
+  void id
+  void gen
+  void kp
+  void createRoomBody
+  void claimBody
+  void retireBody
+  void revokeBody
+  void validatedCapsule
+  void openedCapsule
+  void publishBackupBody
+  void discardBackup
+  void preparedVerification
+  void signedVerification
+  device.close()
+  device.free()
+
+  const room = new BrowserConfidentialRoom(host, owner, organisation, membership, roomId, deviceId)
+  const created = await room.createRoom(publicKey, 2, checkpoint, seed, peers)
+  const joined = await room.joinRoom(
+    publicKey,
+    2,
+    checkpoint,
+    seed,
+    roomId,
+    1,
+    1,
+    bytes,
+    roster
+  )
+  const restoredRoom = await room.restoreRoom(publicKey, 1, 2, bytes, seed, roster)
+  const pending: unknown = room.pendingCommit()
+  const confirmed = await room.confirmPendingCommit(roomId, 2)
+  const aborted = await room.abortPendingCommit(roomId, roster)
+  const added = await room.addMembers(peers, roster)
+  const removed = await room.removeMembers([deviceId], roster)
+  const rotated = await room.rotateEpoch(roster)
+  const applied = await room.applyCommit(bytes, 3, roster)
+  const sealedMsg = await room.sealMessage(bytes)
+  const openedMsg = await room.openMessage(publicKey, 1, bytes, 4)
+  const sealedKey = await room.sealMegolmSessionKey(true)
+  const openedKey = await room.openMegolmSessionKey(publicKey, 1, bytes, 5)
+  const sealedMegolm = await room.sealMegolmMessage(bytes)
+  const openedMegolm = await room.openMegolmMessage(publicKey, 1, 's', bytes, 6)
+  const acked = await room.acknowledgeDelivery(6)
+  const secret: Uint8Array = room.exportSecret('kodera-livekit-media-v1')
+  const ep: number = room.epoch()
+  const rgen: number = room.generation()
+  void created
+  void joined
+  void restoredRoom
+  void pending
+  void confirmed
+  void aborted
+  void added
+  void removed
+  void rotated
+  void applied
+  void sealedMsg
+  void openedMsg
+  void sealedKey
+  void openedKey
+  void sealedMegolm
+  void openedMegolm
+  void acked
+  void secret
+  void ep
+  void rgen
+  room.close()
+  room.free()
 }

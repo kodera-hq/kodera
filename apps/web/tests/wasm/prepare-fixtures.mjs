@@ -215,6 +215,77 @@ need(
     httpMethods.every((name) => httpMandatory.includes(name) || name === '[Symbol.dispose]'),
   'closed actual HTTP class methods'
 )
+const confidentialDeviceClass = source.statements.find(
+  (node) => ts.isClassDeclaration(node) && node.name?.text === 'BrowserConfidentialDevice'
+)
+need(confidentialDeviceClass, 'actual confidential device class absent')
+const confidentialDeviceMandatory = [
+  'openDevice',
+  'admitDevice',
+  'publicKey',
+  'deviceId',
+  'generation',
+  'prepareKeyPackage',
+  'signCreateRoom',
+  'signClaimKeyPackage',
+  'signRetireRoomDevice',
+  'signRevokeDevice',
+  'signPublishKeyBackup',
+  'prepareDiscardKeyBackup',
+  'prepareVerificationBundle',
+  'signVerificationBundle',
+  'sealKvkb1Capsule',
+  'openKvkb1Capsule',
+  'validateKvkb1Capsule',
+  'close',
+  'free',
+]
+const confidentialDeviceMethods = confidentialDeviceClass.members
+  .filter(ts.isMethodDeclaration)
+  .map((node) => node.name.getText(source))
+need(
+  confidentialDeviceMandatory.every((name) => confidentialDeviceMethods.includes(name)) &&
+    confidentialDeviceMethods.every(
+      (name) => confidentialDeviceMandatory.includes(name) || name === '[Symbol.dispose]'
+    ),
+  'closed actual confidential device class methods'
+)
+const roomClass = source.statements.find(
+  (node) => ts.isClassDeclaration(node) && node.name?.text === 'BrowserConfidentialRoom'
+)
+need(roomClass, 'actual confidential room class absent')
+const roomMandatory = [
+  'createRoom',
+  'joinRoom',
+  'restoreRoom',
+  'pendingCommit',
+  'confirmPendingCommit',
+  'abortPendingCommit',
+  'addMembers',
+  'removeMembers',
+  'rotateEpoch',
+  'applyCommit',
+  'sealMessage',
+  'openMessage',
+  'sealMegolmSessionKey',
+  'openMegolmSessionKey',
+  'sealMegolmMessage',
+  'openMegolmMessage',
+  'acknowledgeDelivery',
+  'exportSecret',
+  'epoch',
+  'generation',
+  'close',
+  'free',
+]
+const roomMethods = roomClass.members
+  .filter(ts.isMethodDeclaration)
+  .map((node) => node.name.getText(source))
+need(
+  roomMandatory.every((name) => roomMethods.includes(name)) &&
+    roomMethods.every((name) => roomMandatory.includes(name) || name === '[Symbol.dispose]'),
+  'closed actual confidential room class methods'
+)
 const storageSource = program.getSourceFile(storage)
 need(
   storageSource &&
@@ -271,32 +342,144 @@ const result = program.emit(undefined, (name, text) => {
   })
 })
 need(!result.emitSkipped && emitted.length === 3, 'actual storage and transport emit')
-for (const [target, method] of [
-  [klass, 'publicKey'],
-  [httpClass, 'attemptHttp'],
-]) {
-  const member = target.members.find(
-    (node) => ts.isMethodDeclaration(node) && node.name.getText(source) === method
-  )
-  need(member, 'actual declaration mutant member absent')
-  const mutated = source.text.slice(0, member.getFullStart()) + source.text.slice(member.end)
+// Declaration-removal mutants. Each group removes its methods from the generated declaration in
+// one mutant program, and every removed method must still be refused on its own: a "does not
+// exist" diagnostic in the ABI fixture naming that method on that class. Batching per class
+// keeps the per-method evidence while type-checking four programs instead of one per method.
+const mutantGroups = [
+  [klass, ['publicKey']],
+  [httpClass, ['attemptHttp']],
+  [confidentialDeviceClass, confidentialDeviceMandatory],
+  [roomClass, roomMandatory],
+]
+for (const [target, methods] of mutantGroups) {
+  const members = methods.map((method) => {
+    const member = target.members.find(
+      (node) => ts.isMethodDeclaration(node) && node.name.getText(source) === method
+    )
+    need(member, `actual declaration mutant member absent: ${method}`)
+    return member
+  })
+  let mutated = source.text
+  for (const member of [...members].sort((a, b) => b.getFullStart() - a.getFullStart())) {
+    mutated = mutated.slice(0, member.getFullStart()) + mutated.slice(member.end)
+  }
   const host = ts.createCompilerHost(options)
   const original = host.getSourceFile.bind(host)
   host.getSourceFile = (name, languageVersion, onError, shouldCreateNewSourceFile) =>
     path.resolve(name) === declaration
       ? ts.createSourceFile(name, mutated, languageVersion, true)
       : original(name, languageVersion, onError, shouldCreateNewSourceFile)
-  const negative = ts.getPreEmitDiagnostics(ts.createProgram(inputs, options, host))
-  need(
-    negative.some(
-      (row) =>
-        row.code === 2339 &&
-        row.file?.fileName === abi &&
-        ts.flattenDiagnosticMessageText(row.messageText, ' ').includes(method)
-    ),
-    'declaration-removal mutant survived'
-  )
+  const negative = ts
+    .getPreEmitDiagnostics(ts.createProgram(inputs, options, host, program))
+    .filter((row) => (row.code === 2339 || row.code === 2551) && row.file?.fileName === abi)
+    .map((row) => ts.flattenDiagnosticMessageText(row.messageText, ' '))
+  const className = target.name.text
+  for (const method of methods) {
+    need(
+      negative.some((text) =>
+        text.startsWith(`Property '${method}' does not exist on type '${className}'`)
+      ),
+      `declaration-removal mutant survived: ${className}.${method}`
+    )
+  }
 }
+
+// Cross-verify the checked-in `apps/web/src/features/confidential/native/` export and
+// `provenance.json` against the freshly built `root/generated/` module and Rust sources.
+const checkedNativeDir = path.resolve('apps/web/src/features/confidential/native')
+const provenance = JSON.parse(
+  fs.readFileSync(path.resolve('apps/web/tests/worker-device/provenance.json'), 'utf8')
+)
+need(
+  provenance.schema === 'combined-confidential-worker-native-v1' &&
+    provenance.freshCombinedNativeBuild === true &&
+    provenance.cargoLockSha256 === hash(fs.readFileSync(path.resolve('Cargo.lock'))),
+  'checked-in native provenance header/Cargo.lock mismatch'
+)
+const collectNativeTree = (dir, allowCargoToml = false) => {
+  const out = []
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    const full = path.join(dir, entry.name)
+    if (entry.isDirectory()) out.push(...collectNativeTree(full, allowCargoToml))
+    else if (
+      entry.isFile() &&
+      (entry.name.endsWith('.rs') || (allowCargoToml && entry.name === 'Cargo.toml'))
+    ) {
+      out.push(path.relative(process.cwd(), full).split(path.sep).join('/'))
+    }
+  }
+  return out
+}
+const expectedNativeSourcePaths = [
+  'Cargo.toml',
+  'apps/desktop/src-tauri/Cargo.toml',
+  'packages/kodera-rs/Cargo.toml',
+  ...collectNativeTree(path.resolve('packages/kodera-rs/src'), false),
+  ...collectNativeTree(path.resolve('security/backports'), true),
+].sort()
+need(
+  Array.isArray(provenance.nativeSources) &&
+    JSON.stringify(provenance.nativeSources.map((r) => r.path)) ===
+      JSON.stringify(expectedNativeSourcePaths) &&
+    provenance.nativeSources.every((r) => hash(fs.readFileSync(path.resolve(r.path))) === r.sha256),
+  'checked-in native provenance Rust source drift'
+)
+const collectFiles = (baseDir) => {
+  const out = []
+  const walk = (dir) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) walk(full)
+      else if (entry.isFile()) {
+        out.push(path.relative(baseDir, full).split(path.sep).join('/'))
+      }
+    }
+  }
+  walk(baseDir)
+  return out.sort()
+}
+const actualCheckedPaths = collectFiles(checkedNativeDir)
+need(
+  Array.isArray(provenance.files) &&
+    JSON.stringify(provenance.files.map((r) => r.path)) === JSON.stringify(actualCheckedPaths) &&
+    provenance.files.every((r) => {
+      const b = fs.readFileSync(path.join(checkedNativeDir, r.path))
+      return b.length === r.bytes && hash(b) === r.sha256
+    }),
+  'checked-in native files drifted from provenance.json'
+)
+const stripInternalClosureShims = (text) =>
+  text
+    .split('\n')
+    .filter((line) => !line.includes('___convert__closures___'))
+    .join('\n')
+for (const dtsName of ['kodera_rs.d.ts', 'kodera_rs_bg.wasm.d.ts']) {
+  const freshDts = stripInternalClosureShims(
+    fs.readFileSync(path.join(root, 'generated', dtsName), 'utf8')
+  )
+  const checkedDts = stripInternalClosureShims(
+    fs.readFileSync(path.join(checkedNativeDir, dtsName), 'utf8')
+  )
+  need(freshDts === checkedDts, `checked-in ${dtsName} differs from freshly compiled Rust ABI`)
+}
+const snippetHashes = (baseDir) =>
+  collectFiles(baseDir)
+    .filter((rel) => rel.startsWith('snippets/') && rel.endsWith('.js'))
+    .map((rel) => hash(fs.readFileSync(path.join(baseDir, rel))))
+    .sort()
+need(
+  JSON.stringify(snippetHashes(path.join(root, 'generated'))) ===
+    JSON.stringify(snippetHashes(checkedNativeDir)),
+  'checked-in inline JS snippets differ from freshly compiled Rust bridges'
+)
+const checkedWasmBytes = fs.readFileSync(path.join(checkedNativeDir, 'kodera_rs_bg.wasm'))
+need(
+  !checkedWasmBytes.includes(Buffer.from('/Users/')) &&
+    !checkedWasmBytes.includes(Buffer.from('/home/')),
+  'checked-in wasm leaks workstation host paths'
+)
+const checkedModule = new WebAssembly.Module(checkedWasmBytes)
 const gluePath = path.join(root, 'generated/kodera_rs.js')
 const glue = fs.readFileSync(gluePath, 'utf8')
 const glueAST = ts.createSourceFile(gluePath, glue, ts.ScriptTarget.Latest, true, ts.ScriptKind.JS)
@@ -312,12 +495,49 @@ need(
   httpGlueClass?.modifiers?.some((node) => node.kind === ts.SyntaxKind.ExportKeyword),
   'actual generated HTTP class export absent'
 )
+for (const exportedClassName of ['BrowserConfidentialDevice', 'BrowserConfidentialRoom']) {
+  const targetGlueClass = glueAST.statements.find(
+    (node) => ts.isClassDeclaration(node) && node.name?.text === exportedClassName
+  )
+  need(
+    targetGlueClass?.modifiers?.some((node) => node.kind === ts.SyntaxKind.ExportKeyword),
+    `actual generated ${exportedClassName} export absent`
+  )
+}
 const mutantGlue = glue.slice(0, exported.getStart(glueAST)) + glue.slice(exported.end)
 fs.writeFileSync(path.join(root, 'mutant-kodera_rs.js'), mutantGlue, { flag: 'wx', mode: 0o600 })
 // Inspect the public module without instantiating it; worker creation remains
 // the first execution of any native device operation.
 const publicModule = new WebAssembly.Module(
   fs.readFileSync(path.join(root, 'generated/kodera_rs_bg.wasm'))
+)
+const normalizeExports = (mod) =>
+  WebAssembly.Module.exports(mod)
+    .filter((e) => !e.name.includes('___convert__closures___'))
+    .map((e) => `${e.kind}:${e.name}`)
+    .sort()
+need(
+  JSON.stringify(normalizeExports(publicModule)) ===
+    JSON.stringify(normalizeExports(checkedModule)),
+  'checked-in wasm exports differ from freshly compiled Rust module'
+)
+need(
+  WebAssembly.Module.imports(publicModule).every((imp) => imp.module === './kodera_rs_bg.js') &&
+    WebAssembly.Module.imports(checkedModule).every((imp) => imp.module === './kodera_rs_bg.js'),
+  'wasm module imports unexpected host namespace'
+)
+const normalizeBridgeImports = (mod) =>
+  WebAssembly.Module.imports(mod)
+    .flatMap((imp) => {
+      const m = /^__wbg_((?:mb|kdr)[A-Za-z0-9]+)_[0-9a-f]{16}$/.exec(imp.name)
+      return m ? [`${imp.kind}:${m[1]}`] : []
+    })
+    .sort()
+need(
+  normalizeBridgeImports(checkedModule).length > 0 &&
+    JSON.stringify(normalizeBridgeImports(publicModule)) ===
+      JSON.stringify(normalizeBridgeImports(checkedModule)),
+  'checked-in wasm bridge imports differ from freshly compiled Rust module'
 )
 const receipt = {
   schema: 'wasm-device-abi-v1',
@@ -331,6 +551,9 @@ const receipt = {
   declarationRemovalMutantRefused: true,
   httpDeclarationMethods: httpMethods,
   httpDeclarationRemovalMutantRefused: true,
+  confidentialDeviceDeclarationMethods: confidentialDeviceMethods,
+  confidentialRoomDeclarationMethods: roomMethods,
+  checkedNativeProvenanceVerified: true,
   compiledTransport,
   httpInventorySha256: hash(httpInventoryBytes),
   httpHostOracleOnly: true,

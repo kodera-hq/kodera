@@ -174,9 +174,7 @@ fn decode_standard_base64_exact<const N: usize>(encoded: &str) -> Result<[u8; N]
     if vec.len() != N || encode_standard_base64(&vec) != encoded {
         return Err(KeyBackupError::InvalidEncoding);
     }
-    let mut out = [0u8; N];
-    out.copy_from_slice(&vec);
-    Ok(out)
+    <[u8; N]>::try_from(vec.as_slice()).map_err(|_| KeyBackupError::InvalidEncoding)
 }
 
 fn is_valid_json_principal(value: &str) -> bool {
@@ -403,12 +401,188 @@ pub fn validate_relay_kvkb1_capsule(
     Ok(parsed)
 }
 
+/// Seals plaintext into a canonical `KVKB1` archive using RFC 5869 `HKDF-SHA-256`
+/// and `AES-256-GCM` over the exact 7-element canonical header AAD.
+///
+/// For `RecoveryKey`, `secret_material` is the 32-byte raw recovery secret (`iterations == 0`).
+/// For `Passphrase`, `secret_material` is the 32-byte PBKDF2-SHA-512 hardened secret
+/// (`600_000..=2_000_000` iterations) and `explicit_salt` MUST be `Some([u8; 16])`
+/// matching the exact salt passed to PBKDF2 so `key-backup.worker.ts` can recover
+/// the archive from the stored header salt.
+#[allow(clippy::too_many_arguments)]
+#[cfg(feature = "openmls-engine")]
+pub fn seal_kvkb1_capsule_with_secret(
+    organisation_id: &str,
+    account_id: &str,
+    backup_epoch: u64,
+    kdf_kind: KeyBackupKdfKind,
+    iterations: u32,
+    secret_material: &[u8; 32],
+    explicit_salt: Option<[u8; 16]>,
+    plaintext: &[u8],
+) -> Result<Vec<u8>, KeyBackupError> {
+    use aes_gcm::{aead::AeadInOut, Aes256Gcm, KeyInit, Nonce};
+    use tls_codec::SecretVLBytes;
+
+    if !is_canonical_uuid(organisation_id) || !is_canonical_uuid(account_id) {
+        return Err(KeyBackupError::InvalidPrincipal);
+    }
+    if !(1..=MAX_KVKB1_EPOCH).contains(&backup_epoch) {
+        return Err(KeyBackupError::InvalidEpoch);
+    }
+    let salt = match kdf_kind {
+        KeyBackupKdfKind::RecoveryKey => {
+            if iterations != 0 {
+                return Err(KeyBackupError::InvalidKdfParameters);
+            }
+            match explicit_salt {
+                Some(s) => s,
+                None => {
+                    let mut s = [0u8; 16];
+                    getrandom::fill(&mut s).map_err(|_| KeyBackupError::CapsuleBounds)?;
+                    s
+                }
+            }
+        }
+        KeyBackupKdfKind::Passphrase => {
+            if !(MIN_KVKB1_PASSPHRASE_ITERATIONS..=MAX_KVKB1_PASSPHRASE_ITERATIONS)
+                .contains(&iterations)
+            {
+                return Err(KeyBackupError::InvalidKdfParameters);
+            }
+            explicit_salt.ok_or(KeyBackupError::InvalidKdfParameters)?
+        }
+    };
+    if plaintext.is_empty()
+        || plaintext.len() > MAX_RELAY_KEY_BACKUP_CAPSULE_BYTES - MIN_KVKB1_CAPSULE_BYTES
+    {
+        return Err(KeyBackupError::CapsuleBounds);
+    }
+    let mut iv = [0u8; 12];
+    getrandom::fill(&mut iv).map_err(|_| KeyBackupError::CapsuleBounds)?;
+    let salt_b64 = encode_standard_base64(&salt);
+    let iv_b64 = encode_standard_base64(&iv);
+    let aad = format!(
+        "[\"{}\",{},{:?},{:?},{},\"{}\",{}]",
+        KVKB1_DOMAIN,
+        KVKB1_VERSION,
+        organisation_id,
+        account_id,
+        backup_epoch,
+        kdf_kind.as_str(),
+        iterations,
+    );
+    let header = format!(
+        "[\"{}\",{},{:?},{:?},{},\"{}\",{},\"{}\",\"{}\"]",
+        KVKB1_DOMAIN,
+        KVKB1_VERSION,
+        organisation_id,
+        account_id,
+        backup_epoch,
+        kdf_kind.as_str(),
+        iterations,
+        salt_b64,
+        iv_b64,
+    );
+    if header.len() > MAX_KVKB1_HEADER_BYTES {
+        return Err(KeyBackupError::InvalidHeader);
+    }
+    let mut derived = crate::hkdf_sha256::<32>(&salt, secret_material, aad.as_bytes())
+        .map_err(|_| KeyBackupError::InvalidKdfParameters)?;
+    let cipher_res = Aes256Gcm::new_from_slice(&derived);
+    for byte in &mut derived {
+        *byte = std::hint::black_box(0);
+    }
+    std::hint::black_box(&derived);
+    let cipher = cipher_res.map_err(|_| KeyBackupError::InvalidHeader)?;
+    let mut body = plaintext.to_vec();
+    let tag = match cipher.encrypt_inout_detached(
+        &Nonce::from(iv),
+        aad.as_bytes(),
+        body.as_mut_slice().into(),
+    ) {
+        Ok(tag) => tag,
+        Err(_) => {
+            drop(SecretVLBytes::new(body));
+            return Err(KeyBackupError::InvalidHeader);
+        }
+    };
+    let total = 9 + header.len() + body.len() + 16;
+    if total > MAX_RELAY_KEY_BACKUP_CAPSULE_BYTES {
+        return Err(KeyBackupError::CapsuleBounds);
+    }
+    let mut capsule = Vec::with_capacity(total);
+    capsule.extend_from_slice(KVKB1_MAGIC);
+    capsule.extend_from_slice(&(header.len() as u32).to_be_bytes());
+    capsule.extend_from_slice(header.as_bytes());
+    capsule.extend_from_slice(&body);
+    capsule.extend_from_slice(&tag);
+    validate_relay_kvkb1_capsule(&capsule, organisation_id, account_id, backup_epoch)?;
+    Ok(capsule)
+}
+
+/// Validates and decrypts a canonical `KVKB1` archive using RFC 5869 `HKDF-SHA-256`
+/// and `AES-256-GCM`, rejecting wrong scope, epoch, or authentication tags.
+#[cfg(feature = "openmls-engine")]
+pub fn open_kvkb1_capsule_with_secret(
+    capsule: &[u8],
+    expected_organisation_id: &str,
+    expected_account_id: &str,
+    expected_epoch: u64,
+    secret_material: &[u8; 32],
+) -> Result<Vec<u8>, KeyBackupError> {
+    use aes_gcm::{aead::AeadInOut, Aes256Gcm, KeyInit, Nonce, Tag};
+    use tls_codec::SecretVLBytes;
+
+    let parsed = validate_relay_kvkb1_capsule(
+        capsule,
+        expected_organisation_id,
+        expected_account_id,
+        expected_epoch,
+    )?;
+    let mut derived = crate::hkdf_sha256::<32>(&parsed.salt, secret_material, &parsed.aad_bytes)
+        .map_err(|_| KeyBackupError::InvalidKdfParameters)?;
+    let cipher_res = Aes256Gcm::new_from_slice(&derived);
+    for byte in &mut derived {
+        *byte = std::hint::black_box(0);
+    }
+    std::hint::black_box(&derived);
+    let cipher = cipher_res.map_err(|_| KeyBackupError::InvalidHeader)?;
+    let tag_start = capsule.len() - 16;
+    let mut plain = capsule[parsed.ciphertext_offset..tag_start].to_vec();
+    let tag = Tag::from(
+        <[u8; 16]>::try_from(&capsule[tag_start..])
+            .map_err(|_| KeyBackupError::CiphertextTooShort)?,
+    );
+    if cipher
+        .decrypt_inout_detached(
+            &Nonce::from(parsed.iv),
+            &parsed.aad_bytes,
+            plain.as_mut_slice().into(),
+            &tag,
+        )
+        .is_err()
+    {
+        drop(SecretVLBytes::new(plain));
+        return Err(KeyBackupError::InvalidHeader);
+    }
+    Ok(plain)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     const ORG_ID: &str = "01950000-0000-7000-8000-0000000000a1";
     const USER_ID: &str = "01950000-0000-7000-8000-0000000000b1";
+
+    // Same gate as its only caller: `getrandom` is an optional dependency.
+    #[cfg(feature = "openmls-engine")]
+    fn random_test_salt() -> [u8; 16] {
+        let mut out = [0u8; 16];
+        getrandom::fill(&mut out).expect("os csprng");
+        out
+    }
 
     fn build_capsule(header_json: &str, ciphertext: &[u8]) -> Vec<u8> {
         let mut out = Vec::with_capacity(9 + header_json.len() + ciphertext.len());
@@ -573,5 +747,69 @@ mod tests {
                 bad["name"]
             );
         }
+    }
+
+    #[cfg(feature = "openmls-engine")]
+    #[test]
+    fn seals_and_opens_kvkb1_capsules_and_refuses_tampering_or_wrong_secret() {
+        let secret = [0x77u8; 32];
+        let payload = b"opaque-encrypted-vault-snapshot";
+        let capsule = seal_kvkb1_capsule_with_secret(
+            ORG_ID,
+            USER_ID,
+            3,
+            KeyBackupKdfKind::RecoveryKey,
+            0,
+            &secret,
+            None,
+            payload,
+        )
+        .unwrap();
+        let opened = open_kvkb1_capsule_with_secret(&capsule, ORG_ID, USER_ID, 3, &secret).unwrap();
+        assert_eq!(opened, payload);
+
+        // Passphrase mode MUST receive the exact 16-byte PBKDF2 salt.
+        assert_eq!(
+            seal_kvkb1_capsule_with_secret(
+                ORG_ID,
+                USER_ID,
+                4,
+                KeyBackupKdfKind::Passphrase,
+                600_000,
+                &secret,
+                None,
+                payload,
+            ),
+            Err(KeyBackupError::InvalidKdfParameters)
+        );
+        let pbkdf2_salt = random_test_salt();
+        let pass_capsule = seal_kvkb1_capsule_with_secret(
+            ORG_ID,
+            USER_ID,
+            4,
+            KeyBackupKdfKind::Passphrase,
+            600_000,
+            &secret,
+            Some(pbkdf2_salt),
+            payload,
+        )
+        .unwrap();
+        let pass_header =
+            parse_kvkb1_capsule(&pass_capsule, MAX_RELAY_KEY_BACKUP_CAPSULE_BYTES).unwrap();
+        assert_eq!(pass_header.salt, pbkdf2_salt);
+        assert_eq!(
+            open_kvkb1_capsule_with_secret(&pass_capsule, ORG_ID, USER_ID, 4, &secret).unwrap(),
+            payload
+        );
+
+        assert!(
+            open_kvkb1_capsule_with_secret(&capsule, ORG_ID, USER_ID, 3, &[0x78u8; 32]).is_err()
+        );
+        assert!(open_kvkb1_capsule_with_secret(&capsule, ORG_ID, USER_ID, 4, &secret).is_err());
+
+        let mut tampered = capsule.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(open_kvkb1_capsule_with_secret(&tampered, ORG_ID, USER_ID, 3, &secret).is_err());
     }
 }

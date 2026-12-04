@@ -38,16 +38,24 @@ IDB with a fake, or evaluates operational setup through Playwright page.evaluate
 The test-only fault entry instruments only actual record-creation transactions;
 normal create/restore cases use the unmodified production worker entry directly.
 
-`provenance.json` pins the five historical generated assets recovered with this
-source packet. The ordinary application browser suite builds the actual worker
-and its test client with Vite into an owned temporary directory, serves only that
-output with a restrictive proof CSP, and removes it after the six serial cases.
-No historical asset is presented as a fresh combined native export. The fixture
-manifest explicitly marks `freshCombinedNativeBuild: false`.
+`provenance.json` pins the SHA-256 digests and byte lengths of the six generated
+WASM/JS/TS assets in `apps/web/src/features/confidential/native/` produced from
+current `packages/kodera-rs` (`rustc 1.100.0`, path-remapped `release`
+`opt-level="s"`, `codegen-units=1`, `wasm-bindgen 0.2.130`), along with
+`Cargo.lock`, workspace manifests, `security/backports/**/{*.rs,Cargo.toml}`,
+and every Rust source file in `packages/kodera-rs/src/`. The ordinary application browser suite
+builds the actual worker and its test client with Vite into an owned temporary
+directory, serves only that output with a restrictive proof CSP, and executes
+the checked-in `.wasm` binary across the six serial cases (while Vitest executes
+it across unit/integration room and key-backup flows). The fixture manifest
+marks `freshCombinedNativeBuild: true` (`combined-confidential-worker-native-v1`).
 
-A fresh combined generated export, real Core/PG HTTP, production private factory,
-actual credential retirement and process/browser restart remain separate gates.
-The existing 85-case native component qualification still rebuilds current Rust
-on hosted runners; these six browser cases prove this captured module's worker
-composition and real IndexedDB behavior only. No production facade is mounted,
-no dependency or workflow changes, and no operational account is contacted.
+Real Core/PG HTTP, production private factory, actual credential retirement and
+process/browser restart remain separate gates. The hosted WASM qualification
+(`scripts/ci/build-wasm-browser-proof.py` + `prepare-fixtures.mjs`) compiles
+current Rust on hosted runners (`dev` profile) and cross-verifies all source
+hashes, generated TypeScript declarations, inline JS bridge snippets, and
+normalized `WebAssembly.Module` imports/exports against the SHA-256-pinned
+release artifacts in `provenance.json` (which is not bit-for-bit rebuilt by the
+`dev`-profile proof job). No production facade is mounted, no dependency or
+workflow changes, and no operational account is contacted.

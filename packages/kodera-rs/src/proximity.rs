@@ -193,8 +193,14 @@ pub fn hkdf_expand_sha256(
         prev_len = 32;
     }
 
-    prev.fill(0);
-    input.fill(0);
+    for byte in &mut prev {
+        *byte = std::hint::black_box(0);
+    }
+    std::hint::black_box(&prev);
+    for byte in &mut input {
+        *byte = std::hint::black_box(0);
+    }
+    std::hint::black_box(input.as_slice());
     Ok(())
 }
 
@@ -207,7 +213,10 @@ pub fn hkdf_sha256<const N: usize>(
     let mut prk = hkdf_extract_sha256(salt, ikm);
     let mut okm = [0u8; N];
     let result = hkdf_expand_sha256(&prk, info, &mut okm);
-    prk.fill(0);
+    for byte in &mut prk {
+        *byte = std::hint::black_box(0);
+    }
+    std::hint::black_box(&prk);
     result?;
     Ok(okm)
 }
