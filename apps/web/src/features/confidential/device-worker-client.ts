@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo } from 'react'
+import { useLayoutEffect, useMemo, useSyncExternalStore } from 'react'
 import { useAuth, useAuthLifetime } from '@/auth/AuthProvider'
 import type { AuthLifetime } from '@/auth/AuthProvider'
 import { bindConfidentialDeviceDispatch } from '@/api/confidential-device-dispatch'
@@ -53,6 +53,8 @@ export interface ConfidentialDeviceClient {
   /** Prepares and signs `publish-verification-bundle` at `revision` with the admitted device. */
   signVerificationBundle(revision: number): Promise<ConfidentialDeviceSignedResult>
   getSnapshot(): ConfidentialDeviceSnapshot
+  /** Notifies after every snapshot change (asynchronously, never during a render). */
+  subscribe(listener: () => void): () => void
   close(): void
 }
 
@@ -134,12 +136,25 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
     status: null,
     code: 'closed',
   })
+  // The snapshot changes inside worker callbacks, auth notifications and the mount effect, none
+  // of which React observes: subscribers hear about every change. Notification is deferred to a
+  // microtask because `getSnapshot` may itself retire a stale root while React renders.
+  const listeners = new Set<() => void>()
+  let notifying = false
+  const notify = () => {
+    notifying = false
+    for (const listener of [...listeners]) contain(listener)
+  }
   const show = (
     phase: ConfidentialDeviceSnapshot['phase'],
     status: DeviceStatus | null,
     code: DeviceWorkerCode | null
   ) => {
     snapshot = Object.freeze({ phase, status, code })
+    if (!notifying && listeners.size > 0) {
+      notifying = true
+      queueMicrotask(notify)
+    }
   }
   function authMatches(scope: Root): boolean {
     if (permanent || !scope.active || root !== scope) return false
@@ -581,6 +596,13 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
       if (root) currentRoot(root)
       return snapshot
     },
+    subscribe: (listener: () => void) => {
+      if (typeof listener !== 'function') return () => {}
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
+    },
     close: () => {
       permanent = true
       if (root) retireRoot(root, 'closed')
@@ -653,4 +675,14 @@ export function useConfidentialDevice(organisationSlug: string): ConfidentialDev
   )
   useLayoutEffect(() => client.mount(), [client])
   return client.facade
+}
+
+/**
+ * The facade's live snapshot for rendering. The facade starts `closed` and becomes `idle` only
+ * once its mount effect runs, so a render-time read alone would keep the stale `closed` view.
+ */
+export function useConfidentialDeviceSnapshot(
+  device: ConfidentialDeviceClient
+): ConfidentialDeviceSnapshot {
+  return useSyncExternalStore(device.subscribe, device.getSnapshot, device.getSnapshot)
 }

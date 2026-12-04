@@ -114,6 +114,27 @@ def test_verification_conflict_problem_names_the_next_revision():
     assert "X-Kodera-Next-Verification-Revision" not in plain
 
 
+def test_the_console_can_read_the_next_revision_across_origins(settings):
+    from django.test import RequestFactory
+
+    from apps.confidential.api.views import _problem
+    from core.api.edge import ConsoleCorsMiddleware
+
+    console = "https://app.kodera.io"
+    settings.KODERA_CONSOLE_ORIGINS = console
+    conflict = services.RefusalError(409, next_verification_revision=3)
+    request = RequestFactory().post(
+        "/api/v1/organisations/x/confidential/verification-bundles", HTTP_ORIGIN=console
+    )
+    response = ConsoleCorsMiddleware(
+        lambda _: _problem(conflict, str(uuid4()), "publishDeviceVerificationBundle")
+    )(request)
+    assert response["Access-Control-Allow-Origin"] == console
+    exposed = {name.strip() for name in response["Access-Control-Expose-Headers"].split(",")}
+    assert "X-Kodera-Next-Verification-Revision" in exposed
+    assert response["X-Kodera-Next-Verification-Revision"] == "3"
+
+
 def test_unadmitted_or_revoked_device_cannot_discover_or_publish(relay):
     with pytest.raises(services.RefusalError):
         discover(relay, index=1)

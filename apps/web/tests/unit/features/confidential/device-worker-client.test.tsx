@@ -8,7 +8,10 @@ import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AuthAdapter, AuthSessionSnapshot } from '@/auth/AuthAdapter'
 import { AuthProvider, useAuth } from '@/auth/AuthProvider'
-import { useConfidentialDevice } from '@/features/confidential/device-worker-client'
+import {
+  useConfidentialDevice,
+  useConfidentialDeviceSnapshot,
+} from '@/features/confidential/device-worker-client'
 import type { ConfidentialDeviceClient } from '@/features/confidential/device-worker-client'
 import type {
   DeviceCommandFrame,
@@ -293,9 +296,48 @@ describe('fixed confidential-device facade', () => {
       'restore',
       'signKeyBackup',
       'signVerificationBundle',
+      'subscribe',
     ])
     expect(Object.isFrozen(result.current.device)).toBe(true)
     expect(result.current.device.getSnapshot()).toEqual({ phase: 'idle', status: null, code: null })
+  })
+  it('notifies subscribers of the mounted idle snapshot and of later command results', async () => {
+    const auth = authFixture()
+    const seen: string[] = []
+    const { result } = renderHook(
+      () => {
+        const device = useConfidentialDevice('spec-org')
+        const view = useConfidentialDeviceSnapshot(device)
+        seen.push(view.phase)
+        return { device, view }
+      },
+      {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <AuthProvider adapter={auth.adapter}>{children}</AuthProvider>
+        ),
+      }
+    )
+    // The first render reads `closed`; the mount effect's change must reach React.
+    expect(seen[0]).toBe('closed')
+    await act(turns)
+    expect(result.current.view).toEqual({ phase: 'idle', status: null, code: null })
+    const listener = vi.fn()
+    const unsubscribe = result.current.device.subscribe(listener)
+    const pending = result.current.device.create()
+    const worker = lastWorker()
+    worker.ready()
+    await sent(worker, 1)
+    worker.result(status())
+    await act(turns)
+    expect(await pending).toEqual({ ok: true, status: status() })
+    expect(listener).toHaveBeenCalled()
+    expect(result.current.view).toEqual({ phase: 'ready', status: status(), code: null })
+    unsubscribe()
+    listener.mockClear()
+    result.current.device.close()
+    await act(turns)
+    expect(listener).not.toHaveBeenCalled()
+    expect(result.current.view.phase).toBe('closed')
   })
   it('uses a fixed module URL and two genuinely transferred independent channels, binding transport only', async () => {
     const { result } = mount()

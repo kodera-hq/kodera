@@ -29,6 +29,7 @@ import { createBackupVaultClient } from '../confidential/key-backup-vault-client
 import {
   deviceCanSign,
   useConfidentialDevice,
+  useConfidentialDeviceSnapshot,
   type ConfidentialDeviceSnapshot,
 } from '../confidential/device-worker-client'
 import {
@@ -113,13 +114,8 @@ export default function SecuritySettings(props: SecuritySettingsProps) {
   } | null>(null)
   const device = useConfidentialDevice(props.org ?? '')
   const deviceGeneration = useRef(0)
-  // The snapshot is read per facade: a new workspace facade starts from its own snapshot.
-  const [deviceState, setDeviceState] = useState<{
-    device: typeof device
-    view: ConfidentialDeviceSnapshot
-  }>(() => ({ device, view: device.getSnapshot() }))
-  const deviceView = deviceState.device === device ? deviceState.view : device.getSnapshot()
-  const setDeviceView = (view: ConfidentialDeviceSnapshot) => setDeviceState({ device, view })
+  // Subscribed, not cached: the facade becomes `idle` only after its mount effect runs.
+  const deviceView = useConfidentialDeviceSnapshot(device)
   const [deviceBusy, setDeviceBusy] = useState(false),
     [deviceError, setDeviceError] = useState(false)
   const [ownDeviceId, setOwnDeviceId] = useState<string | null>(null),
@@ -230,10 +226,7 @@ export default function SecuritySettings(props: SecuritySettingsProps) {
     } catch {
       if (fresh()) setDeviceError(true)
     } finally {
-      if (fresh()) {
-        setDeviceBusy(false)
-        setDeviceView(device.getSnapshot())
-      }
+      if (fresh()) setDeviceBusy(false)
     }
   }
   async function unlockDevice() {
@@ -431,7 +424,6 @@ export default function SecuritySettings(props: SecuritySettingsProps) {
     const capsuleB64 = encodeCapsuleBase64(pending.bytes)
     // The admitted device signs inside its worker; only the exact public request bytes return.
     const signed = await device.signKeyBackup(pending.epoch, pending.bytes)
-    setDeviceView(device.getSnapshot())
     if (!signed.ok) throw new Error(signed.code)
     let published: ConfidentialKeyBackupPublished
     try {
