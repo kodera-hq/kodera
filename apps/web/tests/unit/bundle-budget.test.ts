@@ -194,25 +194,23 @@ describe('the per-profile entry budgets and optional regression limit', () => {
 
   it('enforces per-profile entry budgets well below the 180 kB ceiling, with no regression limit needed', () => {
     expect(ENTRY_BUDGETS).toEqual({
-      production: 163_200,
-      'production-telemetry': 163_700,
-      staging: 165_200,
+      production: 158_000,
+      'production-telemetry': 158_500,
+      staging: 160_000,
     })
     expect(ENTRY_BUDGETS.production).toBeLessThanOrEqual(CEILINGS.entryGzip)
     expect(ENTRY_BUDGETS['production-telemetry']).toBeLessThanOrEqual(CEILINGS.entryGzip)
     expect(ENTRY_BUDGETS.staging).toBeLessThanOrEqual(CEILINGS.entryGzip)
-    expect(budgetsFor('production')).toEqual({ ...BUDGETS, entryGzip: 163_200 })
-    expect(budgetsFor('production-telemetry')).toEqual({ ...BUDGETS, entryGzip: 163_700 })
-    expect(budgetsFor('staging')).toEqual({ ...BUDGETS, entryGzip: 165_200 })
+    expect(budgetsFor('production')).toEqual({ ...BUDGETS, entryGzip: 158_000 })
+    expect(budgetsFor('production-telemetry')).toEqual({ ...BUDGETS, entryGzip: 158_500 })
+    expect(budgetsFor('staging')).toEqual({ ...BUDGETS, entryGzip: 160_000 })
     expect(() => budgetsFor('preview')).toThrow('unknown profile "preview"')
   })
 
   it('only ever goes down: raising one means changing this line, and saying why', () => {
-    // +5 200 bytes each: the confidential device dispatch in `src/api/client.ts` became reachable
-    // once security settings used the device worker; it cannot leave the entry-loaded module.
-    expect(ENTRY_BUDGETS.production).toBeLessThanOrEqual(163_200)
-    expect(ENTRY_BUDGETS['production-telemetry']).toBeLessThanOrEqual(163_700)
-    expect(ENTRY_BUDGETS.staging).toBeLessThanOrEqual(165_200)
+    expect(ENTRY_BUDGETS.production).toBeLessThanOrEqual(158_000)
+    expect(ENTRY_BUDGETS['production-telemetry']).toBeLessThanOrEqual(158_500)
+    expect(ENTRY_BUDGETS.staging).toBeLessThanOrEqual(160_000)
   })
 
   it('holds at the limit and is refused one byte over it, by its own name', () => {
