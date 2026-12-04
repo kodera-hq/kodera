@@ -24,6 +24,7 @@ export const confidentialChannelCopy = {
     device: (id: string) => `Device ${id.slice(0, 8)}`,
     sending: 'Sending…',
     delivered: 'Delivered',
+    unsaved: 'Delivered · not kept on this device after a reload',
     failed: 'Not sent',
     undecryptable: 'This message cannot be decrypted on this device.',
     attachmentUnavailable: (name: string) =>
@@ -58,7 +59,9 @@ export const confidentialChannelCopy = {
       'channel-mismatch':
         'Core named an encrypted room of another channel. It was not opened here and nothing was sent.',
       'catch-up-required':
-        'The room changed members more than once while this device was away. It cannot safely catch up: ask an owner to rotate the room or add this device again.',
+        'The relay did not say which devices an older membership change of this room had, so this device cannot check it and stopped. Nothing was read or sent.',
+      're-admission-required':
+        'This device was added to the room again, but this browser still holds an older copy of the room that cannot follow. Nothing is read or sent here: set up this browser as a new device and ask an owner to add it.',
     },
   },
   fr: {
@@ -85,6 +88,7 @@ export const confidentialChannelCopy = {
     device: (id: string) => `Appareil ${id.slice(0, 8)}`,
     sending: 'Envoi…',
     delivered: 'Distribué',
+    unsaved: 'Distribué · non conservé sur cet appareil après un rechargement',
     failed: 'Non envoyé',
     undecryptable: 'Ce message ne peut pas être déchiffré sur cet appareil.',
     attachmentUnavailable: (name: string) =>
@@ -120,7 +124,9 @@ export const confidentialChannelCopy = {
       'channel-mismatch':
         'Core a désigné le salon chiffré d’un autre canal. Il n’a pas été ouvert ici et rien n’a été envoyé.',
       'catch-up-required':
-        'Les membres du salon ont changé plusieurs fois pendant l’absence de cet appareil. Il ne peut pas se remettre à jour sans risque : demandez à un propriétaire de faire tourner les clés du salon ou d’ajouter à nouveau cet appareil.',
+        'Le relais n’a pas indiqué les appareils d’un ancien changement de membres de ce salon : cet appareil ne peut pas le vérifier et s’est arrêté. Rien n’a été lu ni envoyé.',
+      're-admission-required':
+        'Cet appareil a été ajouté de nouveau au salon, mais ce navigateur garde une ancienne copie du salon qui ne peut pas suivre. Rien n’est lu ni envoyé ici : configurez ce navigateur comme un nouvel appareil et demandez à un propriétaire de l’ajouter.',
     },
   },
 } as const

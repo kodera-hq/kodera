@@ -128,6 +128,8 @@ export interface RoomEngineDeps {
   /** The device vault moved to a new host generation through a room create or join. */
   readonly onDeviceVaultWritten?: (hostGeneration: number) => void
   readonly onEpochConfirmed?: RoomEpochListener
+  /** Durable history bound, 1..`ROOM_HISTORY_MAX_ITEMS` (lower only in tests). */
+  readonly historyMaxItems?: number
 }
 
 export class RoomRefusal extends Error {
@@ -337,12 +339,17 @@ export class ConfidentialRoomEngine {
   readonly #publicKey: Uint8Array<ArrayBuffer>
   readonly #rooms = new Map<string, Entry>()
   readonly #historyKeys = new Map<string, CryptoKey>()
+  readonly #historyMaxItems: number
   #closed = false
 
   constructor(deps: RoomEngineDeps) {
     const s = deps.scope
     for (const value of [s.ownerId, s.organisationId, s.membershipId, s.deviceId]) id(value)
     this.#publicKey = hexBytes(s.devicePublicKey)
+    const limit = deps.historyMaxItems ?? ROOM_HISTORY_MAX_ITEMS
+    if (!Number.isSafeInteger(limit) || limit < 1 || limit > ROOM_HISTORY_MAX_ITEMS)
+      throw new RangeError('historyMaxItems')
+    this.#historyMaxItems = limit
     this.#deps = deps
   }
 
@@ -838,8 +845,13 @@ export class ConfidentialRoomEngine {
       Object.freeze({ kind: 'ingested', sequence: envelope.sequence, result })
     if (envelope.kind === 'welcome') return done({ type: 'skipped' })
     if (envelope.kind === 'commit') {
-      // A peer commit, or the echo of this device's own commit whose confirmation was lost.
-      if (own && this.#pendingCommit(entry.handle) === null) return done({ type: 'skipped' })
+      // A commit envelope carries the epoch it produced, and Core accepts one commit per epoch:
+      // at or below the local epoch it was already applied (or was this device's own, already
+      // merged). Refuse it as a replay before native, which checks a parked confirmation first
+      // and would answer `Conflict` for an already-applied peer commit after a restart.
+      if (envelope.epoch <= entry.handle.epoch()) refuse('replay')
+      // A newer peer commit, or the echo of this device's own commit (native finalizes a parked
+      // confirmation from it, and refuses an own commit it no longer holds).
       await entry.handle.applyCommit(envelope.ciphertext, envelope.sequence, authorised)
       this.#fence()
       return done({ type: 'epoch', epoch: this.#confirmed(roomId, entry.handle) })
@@ -1069,13 +1081,19 @@ export class ConfidentialRoomEngine {
     for (let attempt = 0; ; attempt++) {
       const { generation, items } = await this.#loadHistory(roomId)
       if (items.some((entry) => entry.sequence === item.sequence)) return
-      const merged = [...items, item].sort((a, b) => a.sequence - b.sequence)
-      let kept = merged.slice(-ROOM_HISTORY_MAX_ITEMS)
-      let plain = encoder.encode(JSON.stringify(kept))
-      while (plain.byteLength > HISTORY_MAX_BYTES - 64 && kept.length > 1) {
-        kept = kept.slice(1)
-        plain = encoder.encode(JSON.stringify(kept))
+      // Retention drops the oldest *other* items: the item being handed off is always kept,
+      // even when it is older than everything stored (an older peer message read after newer
+      // own messages), because the page acknowledges it once this write succeeds.
+      const order = (a: RoomHistoryItem, b: RoomHistoryItem) => a.sequence - b.sequence
+      const sorted = [...items].sort(order)
+      let others = sorted.slice(Math.max(0, sorted.length - (this.#historyMaxItems - 1)))
+      const build = () => encoder.encode(JSON.stringify([...others, item].sort(order)))
+      let plain = build()
+      while (plain.byteLength > HISTORY_MAX_BYTES - 64 && others.length > 0) {
+        others = others.slice(1)
+        plain = build()
       }
+      if (plain.byteLength > HISTORY_MAX_BYTES - 64) refuse('storage')
       const iv = crypto.getRandomValues(new Uint8Array(12))
       const sealed = new Uint8Array(
         await crypto.subtle.encrypt(

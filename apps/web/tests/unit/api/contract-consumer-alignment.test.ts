@@ -27,11 +27,11 @@ const contactType = 'https://kodera.io/problems/owner-claim-contact-unverified'
 const serviceType = 'https://kodera.io/problems/service-unavailable'
 const expectedLock = {
   repository: 'kodera-hq/kodera',
-  ref: 'blob:668bc6c2725dbb1c8d2607ecf21fca5a3eb980ed',
-  blob: '668bc6c2725dbb1c8d2607ecf21fca5a3eb980ed',
+  ref: 'blob:cdb0a5dbb72e686e14733206a07248f63c0d5384',
+  blob: 'cdb0a5dbb72e686e14733206a07248f63c0d5384',
   path: 'packages/api-contract/core-api.openapi.yaml',
   version: '0.72.0',
-  sha256: '1ad79daf33a9b66a66835f08a1bd1613e9adaee07ed1352d46a9378b10320b0f',
+  sha256: '83f7e08b2a466683b0480067d84f4346a961b15a82eb9659d7693091f0d31fea',
 }
 const blobOidPattern = /^[0-9a-f]{40}(?![\s\S])/
 const maxPinnedBlobBytes = 4 * 1024 * 1024
@@ -356,7 +356,7 @@ describe('the immutable contract consumer', () => {
         '59c2316d662cc504fe1f385bbf91847b1dde20de7d5827215913b97d9d645394',
       'src/mocks/generated/handlers.ts':
         'c54ce47565d20172bd364dcab36a2e0817c6a89c4ed250b7b9a16fb4f4c18bb8',
-      'src/api/schema.d.ts': '3206a8218700799e926f4f1ad32de0bddf73daeb4529067d1d76e48f1c29836e',
+      'src/api/schema.d.ts': 'a67bfed3352d5db0b77d1abeff8205230d0f7f6e25475a204015d3a6eec3c18a',
     }
     for (const [path, expected] of Object.entries(hashes)) {
       expect(sha(readFileSync(join(root, path)))).toBe(expected)

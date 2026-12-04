@@ -46,16 +46,21 @@ export interface ConfidentialDeviceIdentity {
   readonly deviceId: string
   readonly signingKey: string
 }
-/** The admitted device the worker acts as, or `null` when it cannot act. */
+/**
+ * The admitted device the worker acts as, `busy` while the facade runs another device request
+ * (ask again once it is ready), or `null` when it cannot act.
+ */
 export async function deviceRoomIdentity(
   port: RoomPort,
   channelId: string
-): Promise<ConfidentialDeviceIdentity | null> {
+): Promise<ConfidentialDeviceIdentity | 'busy' | null> {
   let reply: RoomReply
   try {
     reply = await port({ op: 'identity', roomId: channelId })
-  } catch {
-    return null
+  } catch (error) {
+    return error instanceof ConfidentialDeviceUnavailableError && error.code === 'busy'
+      ? 'busy'
+      : null
   }
   return reply.kind === 'identity'
     ? Object.freeze({ deviceId: reply.deviceId, signingKey: reply.signingKey })
@@ -94,16 +99,26 @@ export async function resolveChannelRoom(options: {
 function claimKey(organisationId: string, roomId: string, target: string, epoch: number): string {
   return `kodera.confidential.claim.${organisationId}.${roomId}.${target}.${epoch}`
 }
-/** One operation key per room, target and epoch, kept until the claim is used or refused. */
+/** Claim keys this page holds when storage refuses them (kept for the page's lifetime). */
+const claimKeysInMemory = new Map<string, string>()
+/**
+ * One operation key per room, target and epoch, kept until the claim is used or definitively
+ * refused. When storage refuses, the page still reuses one key, so a lost response replays
+ * instead of meeting Core's existing claim with a new key.
+ */
 function retainedClaimKey(storageKey: string): string {
+  const held = claimKeysInMemory.get(storageKey)
   try {
     const stored = globalThis.localStorage?.getItem(storageKey) ?? null
     if (stored !== null && UUID.test(stored)) return stored
-    const fresh = crypto.randomUUID()
+    const fresh = held ?? crypto.randomUUID()
     globalThis.localStorage?.setItem(storageKey, fresh)
+    claimKeysInMemory.set(storageKey, fresh)
     return fresh
   } catch {
-    return crypto.randomUUID()
+    const fresh = held ?? crypto.randomUUID()
+    claimKeysInMemory.set(storageKey, fresh)
+    return fresh
   }
 }
 
@@ -131,8 +146,10 @@ export function channelRoomRelay(options: {
       )
     },
     settleClaim(targetDeviceId, epoch) {
+      const storageKey = claimKey(organisationId, roomId, targetDeviceId, epoch)
+      claimKeysInMemory.delete(storageKey)
       try {
-        globalThis.localStorage?.removeItem(claimKey(organisationId, roomId, targetDeviceId, epoch))
+        globalThis.localStorage?.removeItem(storageKey)
       } catch {
         /* Storage refused: nothing was retained. */
       }

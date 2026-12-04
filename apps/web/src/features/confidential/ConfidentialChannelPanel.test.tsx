@@ -1,4 +1,5 @@
 import { act, render, screen, waitFor } from '@testing-library/react'
+import { StrictMode } from 'react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiProblem } from '../../api/client'
@@ -341,6 +342,91 @@ describe('the confidential channel panel', () => {
     relay.settleClaim!(B, 3)
     await relay.claim(B, 3)
     expect(http.claimConfidentialRoomKeyPackage.mock.calls[3]![3]).not.toBe(keys[0])
+  })
+
+  it('keeps one claim key when storage refuses it, until the claim is settled', async () => {
+    const { channelRoomRelay } = await import('./confidential-channel-room')
+    device.signClaimKeyPackage.mockResolvedValue({ ok: true, body: new Uint8Array([123, 125]) })
+    http.claimConfidentialRoomKeyPackage.mockResolvedValue({})
+    const refuse = () => {
+      throw new DOMException('quota', 'QuotaExceededError')
+    }
+    const get = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(refuse)
+    const set = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(refuse)
+    try {
+      const relay = channelRoomRelay({
+        organisationId: ORG_ID,
+        channelId: CHANNEL,
+        roomId: ROOM,
+        deviceId: A,
+        device: device as unknown as DeviceWorkerClient.ConfidentialDeviceClient,
+      })
+      await relay.claim(B, 7)
+      await relay.claim(B, 7)
+      const keys = http.claimConfidentialRoomKeyPackage.mock.calls.map((call) => call[3])
+      expect(keys[1]).toBe(keys[0])
+      relay.settleClaim!(B, 7)
+      await relay.claim(B, 7)
+      expect(http.claimConfidentialRoomKeyPackage.mock.calls[2]![3]).not.toBe(keys[0])
+    } finally {
+      get.mockRestore()
+      set.mockRestore()
+    }
+  })
+
+  it('asks for the device identity again once a busy facade is free', async () => {
+    state.snapshot = admitted
+    let refusals = 2
+    device.room.mockImplementation(async (request: RoomRequest) => {
+      state.requests.push(request)
+      if (request.op === 'identity' && refusals > 0) {
+        refusals -= 1
+        show({ ...admitted, phase: 'busy' })
+        setTimeout(() => show(admitted), 10)
+        return { ok: false, code: 'busy' }
+      }
+      return { ok: true, reply: reply(request) }
+    })
+    render(<ConfidentialChannelPanel {...props} />)
+    expect(await screen.findByText('hello from B', undefined, { timeout: 3000 })).toBeTruthy()
+    expect(state.requests.filter((request) => request.op === 'identity')).toHaveLength(3)
+  })
+
+  it('keeps the room controller open through StrictMode effect replays', async () => {
+    // An earlier test's unmounted controller closes one task later: let it land first.
+    await act(() => new Promise((resolve) => setTimeout(resolve, 0)))
+    state.requests = []
+    state.snapshot = admitted
+    const view = render(
+      <StrictMode>
+        <ConfidentialChannelPanel {...props} />
+      </StrictMode>
+    )
+    expect(await screen.findByText('hello from B')).toBeTruthy()
+    await userEvent.type(screen.getByLabelText('Confidential message to #board'), 'still open')
+    await userEvent.click(screen.getByRole('button', { name: 'Send encrypted' }))
+    await waitFor(() => expect(screen.getByText('Delivered')).toBeTruthy())
+    expect(state.requests.map((request) => request.op)).not.toContain('close')
+    view.unmount()
+    await waitFor(() => expect(state.requests.map((request) => request.op)).toContain('close'))
+  })
+
+  it('shows a delivered message this device could not keep in its history', async () => {
+    state.snapshot = admitted
+    device.room.mockImplementation(async (request: RoomRequest) => {
+      state.requests.push(request)
+      if (request.op === 'record-sent')
+        return { ok: true, reply: { kind: 'refused', code: 'storage' } }
+      return { ok: true, reply: reply(request) }
+    })
+    render(<ConfidentialChannelPanel {...props} />)
+    await screen.findByText('hello from B')
+    await userEvent.type(screen.getByLabelText('Confidential message to #board'), 'unsaved')
+    await userEvent.click(screen.getByRole('button', { name: 'Send encrypted' }))
+    expect(
+      await screen.findByText('Delivered · not kept on this device after a reload')
+    ).toBeTruthy()
+    expect(screen.queryByText('Delivered')).toBeNull()
   })
 
   it('never opens a room Core binds to another channel', async () => {

@@ -217,9 +217,11 @@ class ForgingRoom extends BrowserConfidentialRoom {
 function engineFor(
   peer: Peer,
   epochs?: number[],
-  Room: typeof BrowserConfidentialRoom = BrowserConfidentialRoom
+  Room: typeof BrowserConfidentialRoom = BrowserConfidentialRoom,
+  historyMaxItems?: number
 ): ConfidentialRoomEngine {
   return new ConfidentialRoomEngine({
+    ...(historyMaxItems === undefined ? {} : { historyMaxItems }),
     Room,
     store: peer.store,
     scope: {
@@ -264,12 +266,46 @@ class FakeCore {
   verifyFails = false
   verifiedRoomId = ROOM
   lists = 0
+  /** Core records the roster accepted at each epoch and serves it on commits and Welcomes. */
+  servesRosters = true
+  readonly #rosters = new Map<number, string[]>()
+  /** The next feed reads return a terminal page with nothing past the cursor (stale). */
+  staleLists = 0
+  /** The next claim answers 404 (the target has not published a package yet). */
+  claimMissingOnce = false
+  readonly settled: string[] = []
+  /** Discovery returns this master key instead of the device's own (a replaced bundle). */
+  readonly masterKeys = new Map<string, string>()
   readonly #commits = new Map<string, ConfidentialEpochCommitted>()
   #failNextList = false
   verified = new Map<string, 'signed' | 'missing'>()
   #sequence = 0
   #ids = 0x9000
 
+  /** Core's idempotency window expired: an accepted commit no longer replays by its key. */
+  forgetReplays(): void {
+    this.#commits.clear()
+  }
+  /** Core admits `peer` again (after a removal this suite cannot express): commit + Welcome. */
+  readmit(by: Peer, peer: Peer): void {
+    this.epoch += 1
+    this.#append('commit', by.deviceId, webcrypto.getRandomValues(new Uint8Array(64)), null)
+    this.#append(
+      'welcome',
+      by.deviceId,
+      webcrypto.getRandomValues(new Uint8Array(64)),
+      peer.deviceId
+    )
+  }
+  #rosterOf(epoch: number) {
+    if (!this.servesRosters) return undefined
+    const ids = this.#rosters.get(epoch)
+    if (ids === undefined) return undefined
+    return ids.map((id) => {
+      const p = peers.get(id)!
+      return { deviceId: p.deviceId, publicKey: p.publicKey, signingKey: p.signingKey }
+    })
+  }
   #append(
     kind: RoomEnvelope['kind'],
     sender: string,
@@ -295,9 +331,13 @@ class FakeCore {
           this.#failNextList = false
           throw new TypeError('network')
         }
-        const visible = this.envelopes.filter(
-          (e) => e.sequence > after && (e.recipient === null || e.recipient === peer.deviceId)
-        )
+        const stale = this.staleLists > 0
+        if (stale) this.staleLists -= 1
+        const visible = stale
+          ? []
+          : this.envelopes.filter(
+              (e) => e.sequence > after && (e.recipient === null || e.recipient === peer.deviceId)
+            )
         const page = visible.slice(0, 100)
         return {
           roomId: ROOM,
@@ -310,7 +350,10 @@ class FakeCore {
             publicKey: p.publicKey,
             signingKey: p.signingKey,
           })),
-          envelopes: page.map(({ recipient: _r, ...e }) => e),
+          envelopes: page.map(({ recipient: _r, ...e }) => {
+            const roster = e.kind === 'application' ? undefined : this.#rosterOf(e.epoch)
+            return roster ? { ...e, roster } : e
+          }),
         }
       },
       send: async (body, key) => {
@@ -343,6 +386,7 @@ class FakeCore {
         const ids = parsed.deviceIds as string[]
         const added = ids.filter((id) => !this.roster.has(id))
         this.epoch += 1
+        this.#rosters.set(this.epoch, [...ids])
         const commitSequence = this.#append(
           'commit',
           peer.deviceId,
@@ -374,8 +418,15 @@ class FakeCore {
       },
       claim: async (target, epoch) => {
         expect(epoch).toBe(this.epoch)
+        if (this.claimMissingOnce) {
+          this.claimMissingOnce = false
+          throw new ApiProblem({ type: null, status: 404, title: 'Not Found' })
+        }
         const p = peers.get(target)!
         return { deviceId: target, publicKey: p.publicKey, keyPackage: p.keyPackage, epoch }
+      },
+      settleClaim: (target, epoch) => {
+        this.settled.push(`${target}@${epoch}`)
       },
       upload: async (ciphertext, digest) => {
         expect(await sha(ciphertext)).toBe(digest)
@@ -403,7 +454,8 @@ class FakeCore {
               deviceId: p.deviceId,
               state,
               signingKey: state === 'signed' ? p.signingKey : null,
-              masterKey: state === 'signed' ? masterKeyOf(p) : null,
+              masterKey:
+                state === 'signed' ? (this.masterKeys.get(p.deviceId) ?? masterKeyOf(p)) : null,
               code:
                 state === 'signed'
                   ? ['0001', '0002', '0003', '0004', '0005', '0006', '0007', '0008']
@@ -784,12 +836,13 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     expect(snapshot.boundary).toBe('confidential-unverified')
   })
 
-  it('stops with catch-up-required when a Welcome predates a later membership change', async () => {
+  it('stops with catch-up-required when a relay without per-epoch rosters serves an older Welcome', async () => {
     const alice = await provision(1, 'alice')
     const bob = await provision(2, 'bob')
     const carol = await provision(3, 'carol')
     for (const p of [alice, bob, carol]) peers.set(p.deviceId, p)
     const core = new FakeCore()
+    core.servesRosters = false
     core.roster.set(alice.deviceId, alice)
     const aliceEngine = engineFor(alice)
     await aliceEngine.handle({ op: 'create', roomId: ROOM })
@@ -805,6 +858,179 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     // Carol joined at the head and is unaffected.
     const carolRoom = controllerFor(carol, engineFor(carol), core)
     expect((await carolRoom.sync()).phase).toBe('ready')
+  })
+
+  it('applies missed membership changes with the roster of each epoch, for members and joiners', async () => {
+    const alice = await provision(1, 'alice')
+    const bob = await provision(2, 'bob')
+    const carol = await provision(3, 'carol')
+    const dave = await provision(4, 'dave')
+    for (const p of [alice, bob, carol, dave]) peers.set(p.deviceId, p)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+    const aliceEngine = engineFor(alice)
+    await aliceEngine.handle({ op: 'create', roomId: ROOM })
+    const aliceRoom = controllerFor(alice, aliceEngine, core)
+    await aliceRoom.sync()
+    expect(await aliceRoom.addDevice(bob.deviceId)).toBe(true)
+    const bobRoom = controllerFor(bob, engineFor(bob), core)
+    expect((await bobRoom.sync()).phase).toBe('ready')
+    // Bob is away while alice adds carol, then dave: two membership changes to apply offline.
+    expect(await aliceRoom.addDevice(carol.deviceId)).toBe(true)
+    expect(await aliceRoom.addDevice(dave.deviceId)).toBe(true)
+    expect(await aliceRoom.send('all four of us')).toBe(true)
+    expect(await bobRoom.sync()).toMatchObject({ phase: 'ready', epoch: 3, failure: null })
+    expect(bobRoom.getSnapshot().items.at(-1)?.message?.text).toBe('all four of us')
+    // Carol first reads after dave's add: her epoch-2 Welcome is checked with the epoch-2 roster.
+    const carolRoom = controllerFor(carol, engineFor(carol), core)
+    expect(await carolRoom.sync()).toMatchObject({ phase: 'ready', epoch: 3 })
+    expect(carolRoom.getSnapshot().items.at(-1)?.message?.text).toBe('all four of us')
+    expect(await carolRoom.send('carol here')).toBe(true)
+    expect((await bobRoom.sync()).items.at(-1)?.message?.text).toBe('carol here')
+
+    // Core admits bob again while his browser holds the older group: fail closed, explicitly.
+    core.readmit(alice, bob)
+    expect(await bobRoom.sync()).toMatchObject({ phase: 'error', failure: 're-admission-required' })
+    expect(await bobRoom.send('stale group')).toBe(false)
+    expect(core.envelopes.filter((e) => e.kind === 'application')).toHaveLength(2)
+    const restarted = controllerFor(bob, engineFor(bob), core)
+    expect(await restarted.sync()).toMatchObject({ failure: 're-admission-required' })
+  })
+
+  it('restarts past an applied peer commit while its own later change is parked', async () => {
+    const alice = await provision(1, 'alice')
+    const bob = await provision(2, 'bob')
+    const carol = await provision(3, 'carol')
+    const dave = await provision(4, 'dave')
+    for (const p of [alice, bob, carol, dave]) peers.set(p.deviceId, p)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+    const aliceEngine = engineFor(alice)
+    await aliceEngine.handle({ op: 'create', roomId: ROOM })
+    const aliceRoom = controllerFor(alice, aliceEngine, core)
+    await aliceRoom.sync()
+    expect(await aliceRoom.addDevice(bob.deviceId)).toBe(true)
+    const bobRoom = controllerFor(bob, engineFor(bob), core)
+    await bobRoom.sync()
+    // Bob adds carol: alice never sees carol's Welcome, so her next commit leaves a gap.
+    expect(await bobRoom.addDevice(carol.deviceId)).toBe(true)
+    expect((await aliceRoom.sync()).epoch).toBe(2)
+    core.failListAfterCommit = true
+    expect(await aliceRoom.addDevice(dave.deviceId)).toBe(false)
+    expect(core.epoch).toBe(3)
+    // A fresh page reads from sequence zero: the applied commits are replays, the parked own
+    // change is finalized by its echo, and nothing loops on Conflict.
+    aliceEngine.close()
+    const restarted = controllerFor(alice, engineFor(alice), core)
+    expect(await restarted.sync()).toMatchObject({ phase: 'ready', epoch: 3, failure: null })
+    expect(await restarted.send('after the gap')).toBe(true)
+    const daveRoom = controllerFor(dave, engineFor(dave), core)
+    expect((await daveRoom.sync()).items.at(-1)?.message?.text).toBe('after the gap')
+  })
+
+  it('reconciles a commit Core accepted past its replay window instead of rolling it back', async () => {
+    const alice = await provision(1, 'alice')
+    const bob = await provision(2, 'bob')
+    for (const p of [alice, bob]) peers.set(p.deviceId, p)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+    const engine = engineFor(alice)
+    await engine.handle({ op: 'create', roomId: ROOM })
+    const room = controllerFor(alice, engine, core)
+    await room.sync()
+    core.failNextCommit = 'lost'
+    expect(await room.addDevice(bob.deviceId)).toBe(false)
+    expect(core.epoch).toBe(1)
+    // The republished body now meets the epoch check again (409): the feed proves acceptance.
+    core.forgetReplays()
+    engine.close()
+    const ops: RoomRequest['op'][] = []
+    const restarted = controllerFor(alice, engineFor(alice), core, { ops })
+    expect(await restarted.sync()).toMatchObject({ phase: 'ready', epoch: 1, failure: null })
+    expect(ops).toContain('confirm')
+    expect(ops).not.toContain('abort')
+    expect(core.envelopes.filter((e) => e.kind === 'commit')).toHaveLength(1)
+    expect(await restarted.send('kept')).toBe(true)
+    const bobRoom = controllerFor(bob, engineFor(bob), core)
+    expect((await bobRoom.sync()).items.at(-1)?.message?.text).toBe('kept')
+  })
+
+  it('drops the verified label for an unconfirmed add and for a replaced master key', async () => {
+    const alice = await provision(1, 'alice')
+    const bob = await provision(2, 'bob')
+    const carol = await provision(3, 'carol')
+    for (const p of [alice, bob, carol]) peers.set(p.deviceId, p)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+    const engine = engineFor(alice)
+    await engine.handle({ op: 'create', roomId: ROOM })
+    const room = controllerFor(alice, engine, core)
+    await room.sync()
+    expect(await room.addDevice(bob.deviceId)).toBe(true)
+    expect(room.trustDevice(bob.deviceId)).toBe(true)
+    expect((await room.sync()).boundary).toBe('confidential-verified')
+    // Core now serves a different master key for bob (same signing key): polling notices.
+    core.masterKeys.set(bob.deviceId, `X${bob.signingKey.slice(1)}`)
+    expect((await room.sync()).boundary).toBe('confidential-unverified')
+    core.masterKeys.clear()
+    expect((await room.sync()).boundary).toBe('confidential-verified')
+    // Core accepts carol's add but the response is lost: the label drops before the POST.
+    core.failNextCommit = 'lost'
+    expect(await room.addDevice(carol.deviceId)).toBe(false)
+    expect(room.getSnapshot().verification).toEqual([])
+    expect(room.getSnapshot().boundary).not.toBe('confidential-verified')
+  })
+
+  it('refuses an add over a stale terminal page and retires a claim key Core refused', async () => {
+    const alice = await provision(1, 'alice')
+    const bob = await provision(2, 'bob')
+    const carol = await provision(3, 'carol')
+    for (const p of [alice, bob, carol]) peers.set(p.deviceId, p)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+    const engine = engineFor(alice)
+    await engine.handle({ op: 'create', roomId: ROOM })
+    const room = controllerFor(alice, engine, core)
+    await room.sync()
+    // The target has not published a package yet: the 404 retires the operation key.
+    core.claimMissingOnce = true
+    expect(await room.addDevice(bob.deviceId)).toBe(false)
+    expect(core.settled).toEqual([`${bob.deviceId}@0`])
+    expect(core.epoch).toBe(0)
+    // From here the relay serves terminal pages that never reach the commit alice confirms.
+    core.staleLists = 3
+    expect(await room.addDevice(bob.deviceId)).toBe(true)
+    expect(core.epoch).toBe(1)
+    const before = core.envelopes.length
+    expect(await room.addDevice(carol.deviceId)).toBe(false)
+    expect(room.getSnapshot().failure).toBe('not-ready')
+    expect(core.envelopes).toHaveLength(before)
+    expect(await room.addDevice(carol.deviceId)).toBe(true)
+  })
+
+  it('keeps an older incoming message in a full history before acknowledging it', async () => {
+    const alice = await provision(1, 'alice')
+    const bob = await provision(2, 'bob')
+    for (const p of [alice, bob]) peers.set(p.deviceId, p)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+    const aliceEngine = engineFor(alice)
+    await aliceEngine.handle({ op: 'create', roomId: ROOM })
+    const aliceRoom = controllerFor(alice, aliceEngine, core)
+    await aliceRoom.sync()
+    expect(await aliceRoom.addDevice(bob.deviceId)).toBe(true)
+    const bobEngine = engineFor(bob, undefined, undefined, 3)
+    const bobRoom = controllerFor(bob, bobEngine, core)
+    expect((await bobRoom.sync()).phase).toBe('ready')
+    // Alice's message is older than bob's three own messages, which fill his history first.
+    expect(await aliceRoom.send('older but unread')).toBe(true)
+    for (const text of ['one', 'two', 'three']) expect(await bobRoom.send(text)).toBe(true)
+    await bobRoom.sync()
+    bobEngine.close()
+    const restarted = controllerFor(bob, engineFor(bob, undefined, undefined, 3), core)
+    const texts = (await restarted.sync()).items.map((item) => item.message?.text)
+    expect(texts).toContain('older but unread')
+    expect(texts).toHaveLength(3)
   })
 
   it('binds the relay to the channel before reading it, and finishes an interrupted creation', async () => {

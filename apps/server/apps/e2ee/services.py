@@ -1064,6 +1064,34 @@ def read_envelopes(
         for identifier, value in sorted(active.items())
     ]
     envelope_budget = max(1, MAX_PAGE_BYTES - utf8_json_size(devices))
+    # A member that was offline applies each membership change against the members of that
+    # change's own epoch, not the head roster: commits and Welcomes carry the accepted roster.
+    rosters: dict[int, list[dict[str, str]] | None] = {}
+
+    def roster_at(epoch: int) -> list[dict[str, str]] | None:
+        if epoch not in rosters:
+            from apps.confidential.models import MlsRoomEpoch
+
+            accepted = MlsRoomEpoch.objects.filter(room_id=room.id, epoch=epoch).first()
+            if accepted is None:
+                rosters[epoch] = None
+            else:
+                keys = {
+                    str(row.id): base64.b64encode(bytes(row.signing_key)).decode()
+                    for row in Device.objects.filter(
+                        id__in=accepted.device_ids, organisation_id=room.organisation_id
+                    )
+                }
+                # A partial roster would fail to verify anyway: omit it, so the client stops
+                # with its explicit catch-up state instead of refusing the whole page.
+                identifiers = sorted(str(item) for item in accepted.device_ids)
+                rosters[epoch] = (
+                    [{"deviceId": item, "signingKey": keys[item]} for item in identifiers]
+                    if identifiers and set(identifiers) <= set(keys)
+                    else None
+                )
+        return rosters[epoch]
+
     rows: list[Envelope] = []
     envelopes: list[dict[str, Any]] = []
     total = 0
@@ -1080,6 +1108,10 @@ def read_envelopes(
                 "senderDeviceId": str(row.sender_id),
                 "ciphertext": base64.b64encode(bytes(row.ciphertext)).decode(),
             }
+            if row.kind in ("commit", "welcome"):
+                roster = roster_at(row.epoch)
+                if roster is not None:
+                    item["roster"] = roster
             item_bytes = utf8_json_size(item) + (2 if envelopes else 0)
             if len(rows) >= 100 or (rows and total + item_bytes > envelope_budget):
                 more = True
