@@ -1,6 +1,6 @@
 # Confidential room messaging boundary
 
-Status: Partial implementation — plaintext refusal and honest unavailable-state UI are implemented; usable confidential room messaging is blocked on the durable native room bridge.
+Status: Partial implementation — plaintext refusal, the unavailable/unverified/verified labels and an MLS vertical slice for confidential channels (text and sealed attachments over the Core relay, through the device worker) are implemented; Megolm, persistent history, release qualification and Core/Synapse interoperability are deferred.
 
 ## Contract and product behavior
 
@@ -20,12 +20,17 @@ session observes either protection indicator, removing it cannot enable a
 plaintext fallback. Unsupported markers, mismatched algorithms, additional
 encryption fields and foreign state authors quarantine the room.
 
-Until a verified native room actor exists, marked rooms show keys unavailable.
-Headers distinguish ordinary workspace messaging, public Community rooms and
-unavailable confidential protection. A public Community label requires the
-canonical `community.` homeserver and a public join rule; transport openness
-alone is never labelled confidentiality. The client shows no verified lock or
-end-to-end encryption success claim.
+Matrix rooms carrying the marker still show keys unavailable: no Matrix room
+actor exists. Headers distinguish ordinary workspace messaging, public
+Community rooms and confidential protection. A public Community label requires
+the canonical `community.` homeserver and a public join rule; transport
+openness alone is never labelled confidentiality. A confidential channel's
+messages use the MLS relay described below, never the Matrix timeline. Its
+header says `confidential-verified` only when `classifyConfidentialSession`
+finds a ready session and a locally verified cross-signing bundle for exactly
+each roster device's signing key; anything weaker is `confidential-unverified`,
+and no session is `confidential-unavailable`. None of the three permits
+plaintext.
 
 Message bodies, edits, thread replies, attachment references, reactions, failed
 message resends, pin updates, read markers, older-history pagination and typing
@@ -53,11 +58,35 @@ prevents converting an ordinary room into a confidential one. Confidential
 upload wiring still requires ciphertext bytes and opaque metadata; dispatch
 guards alone do not encrypt an ordinary attachment.
 
-`attachment-crypto.worker.ts` separately implements genuine attachment AEAD.
-Its ciphertext digest describes ciphertext bytes. The key, IV, context and
-digest descriptor must be sealed within the authenticated room payload before
-that primitive can be connected to uploads. It is deliberately not exposed by
-the public upload transport or presented as a shipped room integration.
+`attachment-crypto.worker.ts` implements attachment AEAD. Its ciphertext
+digest describes ciphertext bytes. In a confidential channel the device worker
+seals each file with it, keeps the secret descriptor, and carries it only
+inside the MLS application payload; the page uploads opaque ciphertext under a
+random `.bin` name as `application/octet-stream`. The public upload transport
+still never sees a key, file name or type.
+
+## Confidential channel MLS slice
+
+`ConfidentialChannelPanel.tsx` (a lazy chunk) replaces the Matrix timeline and
+composer for a channel flagged confidential. `ConfidentialRoomController`
+orchestrates the Core relay (`confidential-room-http.ts`) on the page and sends
+every cryptographic step as a `room` command to the device worker, where
+`ConfidentialRoomEngine` (`confidential-room.worker-core.ts`) hosts the 9A
+`BrowserConfidentialRoom`. Room checkpoints and the single pending send live in
+the worker's `ConfidentialStateStore`; the page never receives key material.
+The engine honours the 9A host contracts: the ordered feed is drained before an
+epoch change, a stored change is republished only from `pendingCommit()` after
+`restoreRoom`, a withheld or refused change is aborted by its outbox ID, reads
+refused with `Conflict` retry after confirm or abort, and deliveries are
+acknowledged after the plaintext reaches the page. Creating or joining a room
+rebinds the device's KDH1 record atomically with the first room write, and
+refuses while a device HTTP operation is pending.
+
+Core has no channel-to-relay lookup, so the panel keeps a per-browser pointer
+from channel to relay room ID; members open a room by ID and wait for an
+owner or admin to add their device ID. A device added to a room receives no
+history from before its Welcome, and decrypted messages are not stored: after
+a reload only new messages appear.
 
 A narrow successful native channel join emits `channel_joined` with only
 `kind: chat|voice`, using the existing event dispatcher. It carries no room,
@@ -110,8 +139,16 @@ tests verify no pre-classification plaintext restore and ordinary post-sync
 writes. Attachment primitive tests cover AEAD tamper, wrong scope/epoch,
 ciphertext digest and descriptor tamper separately.
 
-Status: Deferred — usable multi-device room sessions, authenticated receive,
-durable epoch/replay recovery, encrypted attachment upload/download wiring,
-compiled-worker acceptance, real Core/Synapse interoperability and release
-qualification. Unit fixtures cannot establish these properties or justify
-turning the unavailable badge into a verified confidentiality claim.
+`confidential-room.worker-core.test.ts` runs the engine and controller over the
+compiled WASM, a real IndexedDB-backed store and an in-memory relay: create,
+add, Welcome join, text and sealed attachments both ways, restart without
+re-delivery, a lost commit republished from `pendingCommit()` after restore,
+abort on a relay conflict, attachment descriptor and size forgery refusal, and
+refusal while a device HTTP operation is pending. `ConfidentialChannelPanel.test.tsx`
+covers the locked, awaiting-Welcome, verified, unverified and rekey states.
+
+Status: Deferred — Megolm and rooms above the MLS member bound, a Core
+channel-to-relay lookup and device directory, persisted local history and
+outgoing-send recovery across reloads, device removal and rotation UI, the
+Matrix room actor, real Core/Synapse interoperability and release
+qualification.

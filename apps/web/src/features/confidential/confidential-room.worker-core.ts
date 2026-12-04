@@ -1,0 +1,899 @@
+// Worker-only production host for the 9A `BrowserConfidentialRoom`. Lint admits only dedicated
+// workers as importers. The device checkpoint, room checkpoints, ratchet state and attachment
+// secret descriptors stay here; replies carry public envelopes, signed bodies and plaintext.
+import {
+  ROOM_ATTACHMENTS_MAX,
+  parseRoomMessage,
+  type RoomAttachmentMeta,
+  type RoomCode,
+  type RoomEnvelope,
+  type RoomMessage,
+  type RoomPendingCommit,
+  type RoomPeerPackage,
+  type RoomReply,
+  type RoomRequest,
+  type RoomRosterEntry,
+} from './confidential-room-protocol'
+import { decodeDeviceHttpRecord, rebindDeviceHttpRecord } from './device-http-record'
+import {
+  deviceWorkerBytes as bytes,
+  deviceWorkerId as id,
+  deviceWorkerInteger as integer,
+  deviceWorkerNeed as need,
+} from './device-worker-protocol'
+import type { ConfidentialScope, ConfidentialStateStore } from './local-state'
+
+/** The subset of the generated `BrowserConfidentialRoom` this host drives. */
+export interface RoomHandle {
+  createRoom(
+    publicKey: unknown,
+    generation: unknown,
+    kwe1: unknown,
+    seed: unknown,
+    peers: unknown
+  ): Promise<unknown>
+  joinRoom(
+    publicKey: unknown,
+    generation: unknown,
+    kwe1: unknown,
+    seed: unknown,
+    welcomeId: unknown,
+    welcomeSequence: unknown,
+    epoch: unknown,
+    welcome: unknown,
+    roster: unknown
+  ): Promise<unknown>
+  restoreRoom(
+    publicKey: unknown,
+    epoch: unknown,
+    generation: unknown,
+    sealedRoom: unknown,
+    kwe1: unknown,
+    roster: unknown
+  ): Promise<unknown>
+  addMembers(peers: unknown, roster: unknown): Promise<unknown>
+  pendingCommit(): unknown
+  confirmPendingCommit(id: unknown, sequence: unknown): Promise<unknown>
+  abortPendingCommit(id: unknown, roster: unknown): Promise<unknown>
+  applyCommit(commit: unknown, sequence: unknown, roster: unknown): Promise<unknown>
+  openMessage(
+    sender: unknown,
+    epoch: unknown,
+    ciphertext: unknown,
+    sequence: unknown
+  ): Promise<unknown>
+  acknowledgeDelivery(sequence: unknown): Promise<unknown>
+  sealMessage(plaintext: unknown): Promise<unknown>
+  epoch(): number
+  close(): void
+  free(): void
+}
+export type RoomConstructor = new (
+  host: unknown,
+  owner: unknown,
+  organisation: unknown,
+  membership: unknown,
+  roomId: unknown,
+  deviceId: unknown
+) => RoomHandle
+
+/** The admitted device this worker restored and bound to its accepted principal. */
+export interface RoomDeviceScope {
+  readonly ownerId: string
+  readonly organisationId: string
+  readonly membershipId: string
+  readonly deviceId: string
+  readonly devicePublicKey: string
+}
+/** Composition seam for epoch-secret handoff (Wave 10A): called after each confirmed epoch. */
+export type RoomEpochListener = (event: {
+  readonly roomId: string
+  readonly epoch: number
+  readonly room: RoomHandle
+}) => void
+/** Mirrors `attachment-crypto.worker`'s context (structural: no import across the fence). */
+export interface RoomAttachmentContext {
+  readonly roomId: string
+  readonly epoch: number
+  readonly attachmentId: string
+}
+export interface RoomEngineDeps {
+  /** `attachment-crypto.worker` primitives, injected by the dedicated worker (lint fence). */
+  readonly attachments: {
+    readonly encrypt: (input: {
+      readonly context: RoomAttachmentContext
+      readonly plaintext: Uint8Array
+    }) => Promise<{
+      readonly ciphertext: Uint8Array<ArrayBuffer>
+      readonly upload: { readonly ciphertextSha256: string; readonly ciphertextBytes: number }
+      readonly secretDescriptor: string
+    }>
+    readonly decrypt: (input: {
+      readonly context: RoomAttachmentContext
+      readonly ciphertext: Uint8Array
+      readonly secretDescriptor: string
+    }) => Promise<Uint8Array<ArrayBuffer>>
+  }
+  readonly Room: RoomConstructor
+  readonly store: ConfidentialStateStore
+  readonly scope: RoomDeviceScope
+  /** Throws when the worker RPC, accepted principal or installed vault is no longer current. */
+  readonly fence: () => void
+  /** The device vault moved to a new host generation through a room create or join. */
+  readonly onDeviceVaultWritten?: (hostGeneration: number) => void
+  readonly onEpochConfirmed?: RoomEpochListener
+}
+
+export class RoomRefusal extends Error {
+  constructor(readonly code: RoomCode) {
+    super(code)
+    this.name = 'RoomRefusal'
+  }
+}
+const NATIVE_CODES: Readonly<Record<string, RoomCode>> = {
+  Conflict: 'conflict',
+  UnauthorisedDevice: 'unauthorised',
+  Busy: 'busy',
+  Storage: 'storage',
+  Replay: 'replay',
+  Crypto: 'crypto',
+  InvalidInput: 'invalid-input',
+  EpochMismatch: 'epoch-mismatch',
+  Capacity: 'capacity',
+  RestoreRequired: 'restore-required',
+}
+/** Native refusals are closed string codes; anything else is an invalid input. */
+export function roomCode(error: unknown): RoomCode {
+  if (error instanceof RoomRefusal) return error.code
+  const text = typeof error === 'string' ? error : error instanceof Error ? error.message : ''
+  return NATIVE_CODES[text] ?? 'invalid-input'
+}
+function refuse(code: RoomCode): never {
+  throw new RoomRefusal(code)
+}
+
+const HEX = /^[0-9a-f]{64}$/
+const KRH1 = [75, 82, 72, 49]
+const MAX_RETAINED_ATTACHMENTS = 512
+const MAX_PENDING_ATTACHMENTS = 16
+const PAYLOAD_MAX_BYTES = 32_768
+const encoder = new TextEncoder()
+const decoder = new TextDecoder('utf-8', { fatal: true })
+
+function hexBytes(value: string): Uint8Array<ArrayBuffer> {
+  need(HEX.test(value))
+  const out = new Uint8Array(32)
+  for (let i = 0; i < 32; i++) out[i] = Number.parseInt(value.slice(i * 2, i * 2 + 2), 16)
+  return out
+}
+function toHex(value: Uint8Array): string {
+  return Array.from(value, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+async function sha256(value: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(value.byteLength)
+  copy.set(value)
+  return toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', copy)))
+}
+function sameBytes(a: Uint8Array, b: Uint8Array): boolean {
+  return a.length === b.length && a.every((value, index) => value === b[index])
+}
+/** WASM returns plain objects; read only own data properties. */
+function field(value: unknown, key: string): unknown {
+  need(value !== null && typeof value === 'object')
+  const item = Object.getOwnPropertyDescriptor(value, key)
+  need(item && 'value' in item)
+  return item.value
+}
+function optional(value: unknown, key: string): unknown {
+  if (value === null || typeof value !== 'object') return undefined
+  const item = Object.getOwnPropertyDescriptor(value, key)
+  return item && 'value' in item ? item.value : undefined
+}
+function json(text: unknown, cap = 4096): Record<string, unknown> {
+  need(typeof text === 'string' && text.length > 0 && text.length <= cap)
+  const parsed: unknown = JSON.parse(text)
+  need(parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed))
+  return parsed as Record<string, unknown>
+}
+
+/** Host wrapper around the native room checkpoint: `KRH1 | epoch u64 BE | KRI1/KDR1`. */
+export function wrapRoomCheckpoint(epoch: number, sealed: Uint8Array): Uint8Array<ArrayBuffer> {
+  integer(epoch, false)
+  const out = new Uint8Array(12 + sealed.byteLength)
+  out.set(KRH1)
+  new DataView(out.buffer).setBigUint64(4, BigInt(epoch))
+  out.set(sealed, 12)
+  return out
+}
+export function unwrapRoomCheckpoint(value: Uint8Array): {
+  epoch: number
+  sealed: Uint8Array<ArrayBuffer>
+} {
+  need(value.byteLength > 12 + 33 && KRH1.every((b, i) => value[i] === b))
+  const epoch = Number(new DataView(value.buffer, value.byteOffset, 12).getBigUint64(4))
+  integer(epoch, false)
+  const sealed = new Uint8Array(value.byteLength - 12)
+  sealed.set(value.subarray(12))
+  const magic = String.fromCharCode(...sealed.subarray(0, 4))
+  need(magic === 'KRI1' || magic === 'KDR1')
+  return { epoch, sealed }
+}
+
+// --- Encrypted room payload -------------------------------------------------------------
+// The application plaintext is canonical JSON `{"v":1,"text":…,"attachments":[…]}`; each
+// attachment carries its AEAD secret descriptor, so only room members can open the file.
+interface SealedAttachment extends RoomAttachmentMeta {
+  readonly descriptor: string
+}
+function encodePayload(text: string, items: readonly SealedAttachment[]): Uint8Array<ArrayBuffer> {
+  const payload = {
+    v: 1,
+    text,
+    attachments: items.map((a) => ({
+      attachmentId: a.attachmentId,
+      attachmentRef: a.attachmentRef,
+      name: a.name,
+      mime: a.mime,
+      size: a.size,
+      descriptor: a.descriptor,
+    })),
+  }
+  const out = encoder.encode(JSON.stringify(payload))
+  if (out.byteLength > PAYLOAD_MAX_BYTES) refuse('capacity')
+  return out
+}
+function decodePayload(plaintext: Uint8Array): {
+  message: RoomMessage
+  sealed: readonly SealedAttachment[]
+} {
+  need(plaintext.byteLength >= 2 && plaintext.byteLength <= PAYLOAD_MAX_BYTES)
+  const text = decoder.decode(plaintext)
+  const raw: unknown = JSON.parse(text)
+  need(raw !== null && typeof raw === 'object' && !Array.isArray(raw))
+  const keys = Object.keys(raw)
+  need(keys.length === 3 && keys[0] === 'v' && keys[1] === 'text' && keys[2] === 'attachments')
+  const record = raw as Record<string, unknown>
+  need(record.v === 1 && Array.isArray(record.attachments))
+  need(record.attachments.length <= ROOM_ATTACHMENTS_MAX)
+  const sealed: SealedAttachment[] = []
+  const metas = record.attachments.map((item: unknown) => {
+    need(item !== null && typeof item === 'object' && !Array.isArray(item))
+    const entry = item as Record<string, unknown>
+    need(Object.keys(entry).join(',') === 'attachmentId,attachmentRef,name,mime,size,descriptor')
+    need(typeof entry.descriptor === 'string' && entry.descriptor.length <= 1024)
+    const meta = {
+      attachmentId: entry.attachmentId,
+      attachmentRef: entry.attachmentRef,
+      name: entry.name,
+      mime: entry.mime,
+      size: entry.size,
+    }
+    sealed.push({ ...(meta as RoomAttachmentMeta), descriptor: entry.descriptor })
+    return meta
+  })
+  // Same strict shape as every page-bound message; re-serialisation rejects alternate encodings.
+  const message = parseRoomMessage({ text: record.text, attachments: metas })
+  need(JSON.stringify(raw) === text)
+  for (const item of sealed) {
+    const descriptor = json(item.descriptor, 1024)
+    need(
+      descriptor.attachmentId === item.attachmentId && descriptor.ciphertextBytes === item.size + 16
+    )
+  }
+  return { message, sealed }
+}
+function descriptorEpoch(descriptor: string): number {
+  const value = json(descriptor, 1024).epoch
+  integer(value, false)
+  return value
+}
+
+// --- Store-backed native host -----------------------------------------------------------
+interface DeviceVault {
+  readonly hostGeneration: number
+  readonly nativeGeneration: number
+  readonly kwe1: Uint8Array<ArrayBuffer>
+  readonly recordId: string
+  readonly record: Awaited<ReturnType<typeof decodeDeviceHttpRecord>>
+}
+interface Entry {
+  readonly handle: RoomHandle
+  /** Descriptors of attachments this device sealed or received, by attachment UUID. */
+  readonly known: Map<string, string>
+  /** Descriptors sealed for a message not yet sent. */
+  readonly pending: Map<string, string>
+}
+
+export class ConfidentialRoomEngine {
+  readonly #deps: RoomEngineDeps
+  readonly #publicKey: Uint8Array<ArrayBuffer>
+  readonly #rooms = new Map<string, Entry>()
+  #closed = false
+
+  constructor(deps: RoomEngineDeps) {
+    const s = deps.scope
+    for (const value of [s.ownerId, s.organisationId, s.membershipId, s.deviceId]) id(value)
+    this.#publicKey = hexBytes(s.devicePublicKey)
+    this.#deps = deps
+  }
+
+  #deviceScope(): ConfidentialScope {
+    const s = this.#deps.scope
+    return {
+      kind: 'device-vault',
+      ownerId: s.ownerId,
+      organisationId: s.organisationId,
+      membershipId: s.membershipId,
+      devicePublicKey: s.devicePublicKey,
+    }
+  }
+  #roomScope(roomId: string): ConfidentialScope {
+    return { ...this.#deviceScope(), kind: 'room', roomId }
+  }
+  #fence(): void {
+    if (this.#closed) refuse('restore-required')
+    try {
+      this.#deps.fence()
+    } catch {
+      refuse('restore-required')
+    }
+  }
+
+  /** The admitted vault: KWE1 checkpoint plus exactly one KDH1 record with no pending HTTP. */
+  async #vault(): Promise<DeviceVault> {
+    const snapshot = await this.#deps.store.read(this.#deviceScope())
+    this.#fence()
+    if (snapshot === null) refuse('ineligible')
+    try {
+      const item = snapshot.pendingSends[0]
+      if (snapshot.pendingSends.length !== 1 || item === undefined) refuse('ineligible')
+      const record = await decodeDeviceHttpRecord(item.ciphertext)
+      const s = this.#deps.scope
+      const kwe1 = new Uint8Array(snapshot.checkpoint)
+      need(kwe1.length >= 92 && String.fromCharCode(...kwe1.subarray(0, 4)) === 'KWE1')
+      need(new DataView(kwe1.buffer).getUint32(52) === kwe1.length - 56)
+      if (record.admission?.deviceId !== s.deviceId || record.pending !== null) refuse('ineligible')
+      need(record.recordId === item.id)
+      need(
+        record.scope[0] === s.ownerId &&
+          record.scope[1] === s.organisationId &&
+          record.scope[2] === s.membershipId &&
+          record.scope[3] === s.devicePublicKey
+      )
+      need(record.sealedSha256 === (await sha256(kwe1.subarray(56))))
+      this.#fence()
+      return {
+        hostGeneration: snapshot.generation,
+        nativeGeneration: record.nativeGeneration,
+        kwe1,
+        recordId: item.id,
+        record,
+      }
+    } finally {
+      snapshot.checkpoint.fill(0)
+      for (const item of snapshot.pendingSends) item.ciphertext.fill(0)
+    }
+  }
+
+  #host(roomId: string, vault: DeviceVault | null) {
+    const s = this.#deps.scope
+    const store = this.#deps.store
+    const roomScope = this.#roomScope(roomId)
+    const deviceScope = this.#deviceScope()
+    const check = (meta: Record<string, unknown>) => {
+      need(
+        meta.version === 1 &&
+          meta.ownerId === s.ownerId &&
+          meta.organisationId === s.organisationId &&
+          meta.membershipId === s.membershipId &&
+          meta.roomId === roomId &&
+          meta.admittedDeviceId === s.deviceId &&
+          meta.devicePublicKey === s.devicePublicKey
+      )
+      integer(meta.epoch, false)
+      integer(meta.roomGeneration)
+      integer(meta.expectedRoomGeneration, false)
+      need(meta.roomGeneration === meta.expectedRoomGeneration + 1)
+    }
+    return Object.freeze({
+      checkCurrent: (): boolean => {
+        try {
+          this.#fence()
+          return true
+        } catch {
+          return false
+        }
+      },
+      compareAndSwapInitialRoom: async (
+        metadata: unknown,
+        sealedDevice: unknown,
+        sealedRoom: unknown,
+        signal?: AbortSignal
+      ) => {
+        this.#fence()
+        need(vault)
+        const meta = json(metadata)
+        check(meta)
+        need(meta.expectedRoomGeneration === 0)
+        integer(meta.deviceGeneration)
+        need(meta.expectedDeviceGeneration === vault.nativeGeneration)
+        need(meta.deviceGeneration === vault.nativeGeneration + 1)
+        const device = bytes(sealedDevice, 36, 16 * 1024 * 1024)
+        const room = bytes(sealedRoom, 33, 16 * 1024 * 1024)
+        try {
+          need(String.fromCharCode(...device.subarray(0, 4)) === 'KDV1')
+          const deviceSha = await sha256(device)
+          const roomSha = await sha256(room)
+          need(deviceSha === meta.sealedDeviceSha256 && roomSha === meta.sealedRoomSha256)
+          // Same wrap as the device worker: keep the KWE1 header (vault ID + seed) unchanged.
+          const kwe1 = new Uint8Array(56 + device.length)
+          kwe1.set(vault.kwe1.subarray(0, 52))
+          new DataView(kwe1.buffer).setUint32(52, device.length)
+          kwe1.set(device, 56)
+          const record = rebindDeviceHttpRecord(vault.record, meta.deviceGeneration, deviceSha)
+          this.#fence()
+          const [deviceGeneration] = await store.compareAndSwap(
+            [
+              {
+                scope: deviceScope,
+                expectedGeneration: vault.hostGeneration,
+                state: {
+                  checkpoint: kwe1,
+                  pendingSends: [{ id: vault.recordId, ciphertext: record }],
+                },
+              },
+              {
+                scope: roomScope,
+                expectedGeneration: 0,
+                state: {
+                  checkpoint: wrapRoomCheckpoint(meta.epoch as number, room),
+                  pendingSends: [],
+                },
+              },
+            ],
+            signal === undefined ? undefined : { signal }
+          )
+          kwe1.fill(0)
+          need(deviceGeneration === vault.hostGeneration + 1)
+          this.#deps.onDeviceVaultWritten?.(deviceGeneration)
+          return {
+            deviceGeneration: meta.deviceGeneration,
+            roomGeneration: 1,
+            sealedDeviceSha256: deviceSha,
+            sealedRoomSha256: roomSha,
+          }
+        } finally {
+          device.fill(0)
+          room.fill(0)
+        }
+      },
+      compareAndSwapRoom: async (
+        metadata: unknown,
+        sealedRoom: unknown,
+        pendingSends: unknown,
+        signal?: AbortSignal
+      ) => {
+        this.#fence()
+        const meta = json(metadata)
+        check(meta)
+        const room = bytes(sealedRoom, 33, 16 * 1024 * 1024)
+        need(Array.isArray(pendingSends) && pendingSends.length <= 1)
+        const sends = (pendingSends as unknown[]).map((item) => {
+          const sendId = field(item, 'id')
+          id(sendId)
+          return { id: sendId, ciphertext: bytes(field(item, 'ciphertext'), 1, 65_536) }
+        })
+        const first = sends[0] ?? null
+        const roomSha = await sha256(room)
+        const pendingSha = first ? await sha256(first.ciphertext) : null
+        need(roomSha === meta.sealedRoomSha256)
+        need((first?.id ?? null) === meta.pendingSendId && pendingSha === meta.pendingSendSha256)
+        this.#fence()
+        const [roomGeneration] = await store.compareAndSwap(
+          [
+            {
+              scope: roomScope,
+              expectedGeneration: meta.expectedRoomGeneration as number,
+              state: {
+                checkpoint: wrapRoomCheckpoint(meta.epoch as number, room),
+                pendingSends: sends,
+              },
+            },
+          ],
+          signal === undefined ? undefined : { signal }
+        )
+        room.fill(0)
+        return {
+          roomGeneration,
+          sealedRoomSha256: roomSha,
+          pendingSendId: first?.id ?? null,
+          pendingSendSha256: pendingSha,
+        }
+      },
+    })
+  }
+
+  #construct(roomId: string, vault: DeviceVault | null): RoomHandle {
+    const s = this.#deps.scope
+    return new this.#deps.Room(
+      this.#host(roomId, vault),
+      s.ownerId,
+      s.organisationId,
+      s.membershipId,
+      roomId,
+      s.deviceId
+    )
+  }
+  #entry(roomId: string): Entry {
+    const entry = this.#rooms.get(roomId)
+    if (!entry) refuse('absent')
+    return entry
+  }
+  #install(roomId: string, handle: RoomHandle): Entry {
+    this.#rooms.get(roomId)?.handle.close()
+    const entry: Entry = { handle, known: new Map(), pending: new Map() }
+    this.#rooms.set(roomId, entry)
+    return entry
+  }
+  #drop(roomId: string): void {
+    const entry = this.#rooms.get(roomId)
+    if (!entry) return
+    this.#rooms.delete(roomId)
+    try {
+      entry.handle.close()
+      entry.handle.free()
+    } catch {
+      /* An already-closed native handle has nothing to release. */
+    }
+  }
+  #roster(roster: readonly RoomRosterEntry[]) {
+    const own = roster.find((entry) => entry.deviceId === this.#deps.scope.deviceId)
+    if (!own || !sameBytes(own.publicKey, this.#publicKey)) refuse('unauthorised')
+    return roster.map((entry) => ({ deviceId: entry.deviceId, publicKey: entry.publicKey }))
+  }
+  #confirmed(roomId: string, handle: RoomHandle): number {
+    const epoch = handle.epoch()
+    this.#deps.onEpochConfirmed?.({ roomId, epoch, room: handle })
+    return epoch
+  }
+  #pendingCommit(handle: RoomHandle): RoomPendingCommit | null {
+    const value = handle.pendingCommit()
+    if (value === null || value === undefined) return null
+    const pendingId = field(value, 'id')
+    id(pendingId)
+    const welcome = optional(value, 'welcome')
+    return Object.freeze({
+      id: pendingId,
+      commitRequestBody: bytes(field(value, 'commitRequestBody'), 2, 786_432),
+      welcome: welcome === null || welcome === undefined ? null : bytes(welcome, 16, 262_144),
+    })
+  }
+  #state(epoch: number, pendingCommit: RoomPendingCommit | null, aborted = false): RoomReply {
+    return Object.freeze({ kind: 'state', epoch, pendingCommit, aborted })
+  }
+
+  /** One request, one reply. Native refusals become closed room codes; nothing else leaks. */
+  async handle(request: RoomRequest): Promise<RoomReply> {
+    try {
+      this.#fence()
+      return await this.#dispatch(request)
+    } catch (error) {
+      const code = roomCode(error)
+      if (code === 'restore-required') this.#drop(request.roomId)
+      return Object.freeze({ kind: 'refused', code })
+    }
+  }
+
+  async #dispatch(request: RoomRequest): Promise<RoomReply> {
+    switch (request.op) {
+      case 'create':
+        return this.#create(request.roomId)
+      case 'join':
+        return this.#join(request.roomId, request.welcome, request.roster)
+      case 'restore':
+        return this.#restore(request.roomId, request.roster)
+      case 'add':
+        return this.#add(request.roomId, request.peers, request.roster)
+      case 'confirm': {
+        const { handle } = this.#entry(request.roomId)
+        await handle.confirmPendingCommit(request.pendingCommitId, request.sequence)
+        return this.#state(this.#confirmed(request.roomId, handle), null)
+      }
+      case 'abort': {
+        const { handle } = this.#entry(request.roomId)
+        await handle.abortPendingCommit(request.pendingCommitId, this.#roster(request.roster))
+        return this.#state(handle.epoch(), null, true)
+      }
+      case 'ingest':
+        return this.#ingest(request.roomId, request.envelope, request.roster)
+      case 'acknowledge':
+        await this.#entry(request.roomId).handle.acknowledgeDelivery(request.sequence)
+        return Object.freeze({ kind: 'done' })
+      case 'seal-attachment':
+        return this.#sealAttachment(request.roomId, request.plaintext)
+      case 'send':
+        return this.#send(request.roomId, request.text, request.attachments)
+      case 'open-attachment':
+        return this.#openAttachment(request.roomId, request.attachmentId, request.ciphertext)
+      case 'identity':
+        return Object.freeze({ kind: 'identity', deviceId: this.#deps.scope.deviceId })
+      case 'close':
+        this.#drop(request.roomId)
+        return Object.freeze({ kind: 'done' })
+    }
+  }
+
+  async #create(roomId: string): Promise<RoomReply> {
+    if (this.#rooms.has(roomId)) refuse('conflict')
+    const vault = await this.#vault()
+    const handle = this.#construct(roomId, vault)
+    try {
+      const created = await handle.createRoom(
+        this.#publicKey,
+        vault.nativeGeneration,
+        vault.kwe1,
+        null,
+        []
+      )
+      this.#fence()
+      integer(field(created, 'epoch'), false)
+    } catch (error) {
+      handle.close()
+      handle.free()
+      throw error
+    } finally {
+      vault.kwe1.fill(0)
+    }
+    this.#install(roomId, handle)
+    return this.#state(this.#confirmed(roomId, handle), null)
+  }
+
+  async #join(
+    roomId: string,
+    welcome: RoomEnvelope,
+    roster: readonly RoomRosterEntry[]
+  ): Promise<RoomReply> {
+    if (this.#rooms.has(roomId)) refuse('conflict')
+    const authorised = this.#roster(roster)
+    const vault = await this.#vault()
+    const handle = this.#construct(roomId, vault)
+    try {
+      await handle.joinRoom(
+        this.#publicKey,
+        vault.nativeGeneration,
+        vault.kwe1,
+        null,
+        welcome.id,
+        welcome.sequence,
+        welcome.epoch,
+        welcome.ciphertext,
+        authorised
+      )
+      this.#fence()
+    } catch (error) {
+      handle.close()
+      handle.free()
+      throw error
+    } finally {
+      vault.kwe1.fill(0)
+    }
+    this.#install(roomId, handle)
+    return this.#state(this.#confirmed(roomId, handle), null)
+  }
+
+  /**
+   * Restore from IndexedDB, then recover a stored epoch change only through `pendingCommit()`
+   * (never from `pendingSends`). A recipient the fresh roster no longer authorises makes it
+   * refuse; the change is then aborted by its outbox ID and nothing is published.
+   */
+  async #restore(roomId: string, roster: readonly RoomRosterEntry[]): Promise<RoomReply> {
+    const authorised = this.#roster(roster)
+    const snapshot = await this.#deps.store.read(this.#roomScope(roomId))
+    this.#fence()
+    if (snapshot === null) refuse('absent')
+    const outbox = snapshot.pendingSends[0]?.id ?? null
+    const { epoch, sealed } = unwrapRoomCheckpoint(snapshot.checkpoint)
+    snapshot.checkpoint.fill(0)
+    for (const item of snapshot.pendingSends) item.ciphertext.fill(0)
+    const vault = await this.#vault()
+    this.#drop(roomId)
+    const handle = this.#construct(roomId, null)
+    let restored: unknown
+    try {
+      restored = await handle.restoreRoom(
+        this.#publicKey,
+        epoch,
+        snapshot.generation,
+        sealed,
+        vault.kwe1,
+        authorised
+      )
+      this.#fence()
+    } catch (error) {
+      handle.close()
+      handle.free()
+      throw error
+    } finally {
+      vault.kwe1.fill(0)
+      sealed.fill(0)
+    }
+    const entry = this.#install(roomId, handle)
+    if (field(restored, 'hasPendingCommit') !== true) return this.#state(handle.epoch(), null)
+    try {
+      return this.#state(handle.epoch(), this.#pendingCommit(entry.handle))
+    } catch (error) {
+      if (roomCode(error) !== 'unauthorised' || outbox === null) throw error
+      await handle.abortPendingCommit(outbox, authorised)
+      return this.#state(handle.epoch(), null, true)
+    }
+  }
+
+  async #add(
+    roomId: string,
+    peers: readonly RoomPeerPackage[],
+    roster: readonly RoomRosterEntry[]
+  ): Promise<RoomReply> {
+    const { handle } = this.#entry(roomId)
+    const authorised = this.#roster(roster)
+    for (const peer of peers)
+      if (
+        !authorised.some(
+          (entry) => entry.deviceId === peer.deviceId && sameBytes(entry.publicKey, peer.publicKey)
+        )
+      )
+        refuse('unauthorised')
+    await handle.addMembers(
+      peers.map((p) => ({
+        deviceId: p.deviceId,
+        publicKey: p.publicKey,
+        keyPackage: p.keyPackage,
+      })),
+      authorised
+    )
+    this.#fence()
+    const pending = this.#pendingCommit(handle)
+    if (!pending) refuse('conflict')
+    return this.#state(handle.epoch(), pending)
+  }
+
+  async #ingest(
+    roomId: string,
+    envelope: RoomEnvelope,
+    roster: readonly RoomRosterEntry[]
+  ): Promise<RoomReply> {
+    const entry = this.#entry(roomId)
+    const authorised = this.#roster(roster)
+    const own = envelope.senderDeviceId === this.#deps.scope.deviceId
+    const done = (result: Extract<RoomReply, { kind: 'ingested' }>['result']): RoomReply =>
+      Object.freeze({ kind: 'ingested', sequence: envelope.sequence, result })
+    if (envelope.kind === 'welcome') return done({ type: 'skipped' })
+    if (envelope.kind === 'commit') {
+      // A peer commit, or the echo of this device's own commit whose confirmation was lost.
+      if (own && this.#pendingCommit(entry.handle) === null) return done({ type: 'skipped' })
+      await entry.handle.applyCommit(envelope.ciphertext, envelope.sequence, authorised)
+      this.#fence()
+      return done({ type: 'epoch', epoch: this.#confirmed(roomId, entry.handle) })
+    }
+    // MLS cannot decrypt its own application messages; the page keeps its local echo.
+    if (own) return done({ type: 'skipped' })
+    const sender = authorised.find((item) => item.deviceId === envelope.senderDeviceId)
+    if (!sender) refuse('unauthorised')
+    const opened = await entry.handle.openMessage(
+      sender.publicKey,
+      envelope.epoch,
+      envelope.ciphertext,
+      envelope.sequence
+    )
+    this.#fence()
+    const plaintext = bytes(field(opened, 'plaintext'), 0, 65_536)
+    try {
+      const { message, sealed } = decodePayload(plaintext)
+      for (const item of sealed) this.#retain(entry.known, item.attachmentId, item.descriptor)
+      return done({ type: 'message', senderDeviceId: envelope.senderDeviceId, message })
+    } catch (error) {
+      if (error instanceof RoomRefusal) throw error
+      // An authenticated but malformed payload is still consumed; acknowledge and show nothing.
+      return done({ type: 'skipped' })
+    } finally {
+      plaintext.fill(0)
+    }
+  }
+
+  #retain(map: Map<string, string>, attachmentId: string, descriptor: string): void {
+    map.delete(attachmentId)
+    map.set(attachmentId, descriptor)
+    while (map.size > MAX_RETAINED_ATTACHMENTS) {
+      const oldest = map.keys().next().value
+      if (oldest === undefined) break
+      map.delete(oldest)
+    }
+  }
+
+  async #sealAttachment(roomId: string, plaintext: Uint8Array<ArrayBuffer>): Promise<RoomReply> {
+    const entry = this.#entry(roomId)
+    if (entry.pending.size >= MAX_PENDING_ATTACHMENTS) refuse('capacity')
+    const attachmentId = crypto.randomUUID()
+    try {
+      const sealed = await this.#deps.attachments.encrypt({
+        context: { roomId, epoch: entry.handle.epoch(), attachmentId },
+        plaintext,
+      })
+      this.#fence()
+      entry.pending.set(attachmentId, sealed.secretDescriptor)
+      return Object.freeze({
+        kind: 'sealed-attachment',
+        attachmentId,
+        ciphertext: sealed.ciphertext,
+        ciphertextSha256: sealed.upload.ciphertextSha256,
+      })
+    } finally {
+      plaintext.fill(0)
+    }
+  }
+
+  async #send(
+    roomId: string,
+    text: string,
+    attachments: readonly RoomAttachmentMeta[]
+  ): Promise<RoomReply> {
+    const entry = this.#entry(roomId)
+    const sealed = attachments.map((meta) => {
+      const descriptor = entry.pending.get(meta.attachmentId)
+      if (descriptor === undefined) refuse('invalid-input')
+      const parsed = json(descriptor, 1024)
+      if (parsed.ciphertextBytes !== meta.size + 16) refuse('invalid-input')
+      return { ...meta, descriptor }
+    })
+    const payload = encodePayload(text, sealed)
+    let sent: unknown
+    try {
+      sent = await entry.handle.sealMessage(payload)
+    } finally {
+      payload.fill(0)
+    }
+    this.#fence()
+    const epoch = field(sent, 'epoch')
+    integer(epoch, false)
+    const body = bytes(field(sent, 'sendRequestBody'), 2, 120_000)
+    for (const item of sealed) {
+      entry.pending.delete(item.attachmentId)
+      this.#retain(entry.known, item.attachmentId, item.descriptor)
+    }
+    return Object.freeze({
+      kind: 'sent',
+      epoch,
+      sendRequestBody: body,
+      message: parseRoomMessage({ text, attachments: attachments.map((a) => ({ ...a })) }),
+    })
+  }
+
+  async #openAttachment(
+    roomId: string,
+    attachmentId: string,
+    ciphertext: Uint8Array<ArrayBuffer>
+  ): Promise<RoomReply> {
+    const entry = this.#entry(roomId)
+    const descriptor = entry.known.get(attachmentId) ?? entry.pending.get(attachmentId)
+    if (descriptor === undefined) refuse('absent')
+    try {
+      const plaintext = await this.#deps.attachments.decrypt({
+        context: { roomId, epoch: descriptorEpoch(descriptor), attachmentId },
+        ciphertext,
+        secretDescriptor: descriptor,
+      })
+      this.#fence()
+      return Object.freeze({ kind: 'attachment', plaintext })
+    } catch (error) {
+      if (error instanceof RoomRefusal) throw error
+      refuse('crypto')
+    } finally {
+      ciphertext.fill(0)
+    }
+  }
+
+  /** Close every native room handle; later requests refuse. */
+  close(): void {
+    this.#closed = true
+    for (const roomId of [...this.#rooms.keys()]) this.#drop(roomId)
+  }
+}

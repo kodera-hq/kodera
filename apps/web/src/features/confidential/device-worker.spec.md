@@ -85,6 +85,27 @@ unchanged. The main thread sends those bytes verbatim to Core under its own bear
 closes the worker like any accepted-command failure, so an explicit restore precedes the next
 signature.
 
+`sign-create-room` (`{channelId, algorithm: io.kodera.mls.v1}`) and
+`sign-claim-key-package` (`{roomId, targetDeviceId, epoch}`) follow the same rules and reply
+with the exact `create-room` or `claim-key-package` body.
+
+## Confidential room command
+
+Status: Implemented; the engine and page controller are tested over the compiled WASM with a
+real IndexedDB store (`confidential-room.worker-core.test.ts`). Browser and live Core
+acceptance stay in the hosted gates.
+
+The `room` command carries one plain-object `input` that the worker parses again with
+`parseRoomRequest` (create, join, restore, add, confirm, abort, ingest, acknowledge,
+seal-attachment, send, open-attachment, close, identity). It requires the same admitted states
+as signing and holds the native operation lock with a 30-second deadline. The worker keeps one
+`ConfidentialRoomEngine` per accepted context and admitted device; its compare-and-swap fence
+requires the worker alive, the context accepted, the installed tuple key and the owned store
+unchanged. The reply is a `room` control frame whose `result` is a `RoomReply`: room refusals
+(`{kind: refused, code}`) are ordinary replies and leave the worker running; the device status
+is unchanged. After a create or join the worker rereads the vault and reinstalls the tuple,
+because the first room write rebinds the KDH1 record to the native device generation.
+
 No production flag, native API, dependency, workflow or operator configuration
 is changed by this slice. Generated assets currently remain a source-bound
 local bootstrap; production bundle/CSP/Docker and WebView acceptance are separate.

@@ -1,0 +1,681 @@
+// @vitest-environment node
+// End to end over the compiled 9A WASM, real IndexedDB-backed `ConfidentialStateStore` and real
+// WebCrypto: the production room engine (worker side) and controller (page side), with an
+// in-memory relay that reproduces Core's ordered feed, roster and Welcome addressing.
+import {
+  decryptConfidentialAttachment,
+  encryptConfidentialAttachment,
+} from './attachment-crypto.worker'
+import { webcrypto } from 'node:crypto'
+import { readFile } from 'node:fs/promises'
+import { fileURLToPath } from 'node:url'
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest'
+import { ApiProblem } from '../../api/client'
+import { clearLocalSessionStorage } from '../../auth/localSession'
+import { createTestVaultIndexedDb } from '../espace/matrix/testVaultIdb'
+import {
+  ConfidentialRoomController,
+  type ConfidentialRoomRelay,
+  type VerifiedDevices,
+} from './confidential-room-controller'
+import { base64, base64Bytes, type ConfidentialEnvelopePage } from './confidential-room-http'
+import type { RoomEnvelope, RoomReply, RoomRequest } from './confidential-room-protocol'
+import { ConfidentialRoomEngine, unwrapRoomCheckpoint } from './confidential-room.worker-core'
+import { decodeDeviceHttpRecord } from './device-http-record'
+import { initializeConfidentialState, type ConfidentialStateStore } from './local-state'
+import initializeNative, {
+  BrowserConfidentialDevice,
+  BrowserConfidentialRoom,
+  BrowserMlsDevice,
+} from './native/kodera_rs.js'
+
+const ORG = '01950000-0000-7000-8000-0000000000a1'
+const ROOM = '01950000-0000-7000-8000-0000000000a3'
+const encoder = new TextEncoder()
+const decoder = new TextDecoder()
+
+function hex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, '0')).join('')
+}
+async function sha(bytes: Uint8Array): Promise<string> {
+  const copy = new Uint8Array(bytes)
+  return hex(new Uint8Array(await webcrypto.subtle.digest('SHA-256', copy)))
+}
+function conflict(): ApiProblem {
+  return new ApiProblem({ type: null, status: 409, title: 'Conflict' })
+}
+function uuid(n: number): string {
+  return `01950000-0000-7000-8000-${n.toString(16).padStart(12, '0')}`
+}
+function kwe1(vaultId: Uint8Array, seed: Uint8Array, kdv1: Uint8Array): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(56 + kdv1.byteLength)
+  out.set(encoder.encode('KWE1'))
+  out.set(vaultId, 4)
+  out.set(seed, 20)
+  new DataView(out.buffer).setUint32(52, kdv1.byteLength)
+  out.set(kdv1, 56)
+  return out
+}
+function kdh1(record: object): Uint8Array<ArrayBuffer> {
+  const body = encoder.encode(JSON.stringify(record))
+  const out = new Uint8Array(8 + body.length)
+  out.set(encoder.encode('KDH1'))
+  new DataView(out.buffer).setUint32(4, body.length)
+  out.set(body, 8)
+  return out
+}
+
+interface Peer {
+  readonly name: string
+  readonly ownerId: string
+  readonly membershipId: string
+  readonly deviceId: string
+  readonly publicKey: Uint8Array<ArrayBuffer>
+  readonly publicKeyHex: string
+  readonly signingKey: string
+  readonly store: ConfidentialStateStore
+  readonly keyPackage: Uint8Array<ArrayBuffer>
+}
+
+/** Device created, admitted and holding one KeyPackage, stored as the device worker stores it. */
+async function provision(n: number, name: string): Promise<Peer> {
+  const ownerId = uuid(0xb0 + n),
+    membershipId = uuid(0xc0 + n),
+    deviceId = uuid(0xd0 + n)
+  const store = await initializeConfidentialState(ownerId)
+  const seed = webcrypto.getRandomValues(new Uint8Array(32))
+  const vaultId = webcrypto.getRandomValues(new Uint8Array(16))
+  vaultId[6] = ((vaultId[6] ?? 0) & 0x0f) | 0x40
+  vaultId[8] = ((vaultId[8] ?? 0) & 0x3f) | 0x80
+  let initial: Uint8Array | null = null
+  const bootstrap = {
+    checkCurrent: () => true,
+    async compareAndSwapDevice(text: string, sealed: Uint8Array) {
+      const meta = JSON.parse(text) as {
+        expectedGeneration: number
+        generation: number
+        devicePublicKey: string
+      }
+      initial = new Uint8Array(sealed)
+      const digest = new Uint8Array(
+        await webcrypto.subtle.digest('SHA-256', new Uint8Array(sealed))
+      )
+      const ack = new Uint8Array(192)
+      let offset = 0
+      const put = (chunk: Uint8Array) => {
+        ack.set(chunk, offset)
+        offset += chunk.byteLength
+      }
+      put(encoder.encode('KDA1'))
+      put(encoder.encode(ownerId))
+      put(encoder.encode(ORG))
+      put(encoder.encode(membershipId))
+      put(Buffer.from(meta.devicePublicKey, 'hex'))
+      const gens = new DataView(new ArrayBuffer(16))
+      gens.setBigUint64(0, BigInt(meta.expectedGeneration))
+      gens.setBigUint64(8, BigInt(meta.generation))
+      put(new Uint8Array(gens.buffer))
+      put(digest)
+      return ack
+    },
+  }
+  const creator = new BrowserMlsDevice(bootstrap, ownerId, ORG, membershipId)
+  await creator.createDevice(encoder.encode(name), seed, true)
+  const publicKey = new Uint8Array(creator.publicKey() as Uint8Array)
+  creator.close()
+  creator.free()
+  // Admission and KeyPackage preparation only capture the sealed device; storage comes after.
+  let sealed: Uint8Array = initial!
+  const capture = {
+    checkCurrent: () => true,
+    async compareAndSwapDevice(text: string, next: Uint8Array) {
+      const meta = JSON.parse(text) as { deviceGeneration: number }
+      sealed = new Uint8Array(next)
+      return { deviceGeneration: meta.deviceGeneration, sealedDeviceSha256: await sha(next) }
+    },
+  }
+  const device = new BrowserConfidentialDevice(capture, ownerId, ORG, membershipId, deviceId)
+  const admitted = (await device.admitDevice(publicKey, 1, initial, seed)) as { generation: number }
+  const pkg = (await device.prepareKeyPackage()) as { generation: number; keyPackage: Uint8Array }
+  device.close()
+  device.free()
+  const nativeGeneration = pkg.generation
+  expect(nativeGeneration).toBe(admitted.generation + 1)
+  const publicKeyHex = hex(publicKey)
+  const recordId = uuid(0xe0 + n)
+  const record = kdh1({
+    version: 1,
+    recordId,
+    scope: [ownerId, ORG, membershipId, publicKeyHex],
+    nativeGeneration,
+    sealedSha256: await sha(sealed),
+    admission: {
+      operationId: uuid(0xf0 + n),
+      bodySha256: '1'.repeat(64),
+      deviceId,
+      responseSha256: '2'.repeat(64),
+    },
+    pending: null,
+    publication: null,
+  })
+  // Host generation G >= native generation N, as the device worker keeps it.
+  const scope = {
+    kind: 'device-vault' as const,
+    ownerId,
+    organisationId: ORG,
+    membershipId,
+    devicePublicKey: publicKeyHex,
+  }
+  for (let g = 0; g < nativeGeneration + 1; g++)
+    await store.compareAndSwap([
+      {
+        scope,
+        expectedGeneration: g,
+        state: {
+          checkpoint: kwe1(vaultId, seed, sealed),
+          pendingSends: [{ id: recordId, ciphertext: record }],
+        },
+      },
+    ])
+  return {
+    name,
+    ownerId,
+    membershipId,
+    deviceId,
+    publicKey,
+    publicKeyHex,
+    signingKey: base64(publicKey),
+    store,
+    keyPackage: new Uint8Array(pkg.keyPackage),
+  }
+}
+
+function engineFor(peer: Peer, epochs?: number[]): ConfidentialRoomEngine {
+  return new ConfidentialRoomEngine({
+    Room: BrowserConfidentialRoom,
+    store: peer.store,
+    scope: {
+      ownerId: peer.ownerId,
+      organisationId: ORG,
+      membershipId: peer.membershipId,
+      deviceId: peer.deviceId,
+      devicePublicKey: peer.publicKeyHex,
+    },
+    fence: () => {},
+    attachments: {
+      encrypt: encryptConfidentialAttachment,
+      decrypt: decryptConfidentialAttachment,
+    },
+    ...(epochs ? { onEpochConfirmed: (event) => epochs.push(event.epoch) } : {}),
+  })
+}
+function portFor(engine: ConfidentialRoomEngine, log?: RoomRequest['op'][]) {
+  return (request: RoomRequest): Promise<RoomReply> => {
+    log?.push(request.op)
+    // Structured clone, as a MessagePort would apply.
+    return engine.handle(structuredClone(request))
+  }
+}
+
+/** Core relay semantics needed here: ordered feed, roster, epochs, Welcome addressing. */
+class FakeCore {
+  readonly envelopes: (RoomEnvelope & { readonly recipient: string | null })[] = []
+  readonly roster = new Map<string, Peer>()
+  readonly blobs = new Map<string, Uint8Array<ArrayBuffer>>()
+  readonly sent: { body: Uint8Array; key: string }[] = []
+  epoch = 0
+  rekeyRequired = false
+  failNextCommit: 'network' | 409 | null = null
+  verified = new Map<string, 'signed' | 'missing'>()
+  #sequence = 0
+  #ids = 0x9000
+
+  #append(
+    kind: RoomEnvelope['kind'],
+    sender: string,
+    ciphertext: Uint8Array,
+    recipient: string | null
+  ) {
+    this.envelopes.push({
+      id: uuid(++this.#ids),
+      kind,
+      epoch: this.epoch,
+      sequence: ++this.#sequence,
+      senderDeviceId: sender,
+      ciphertext: new Uint8Array(ciphertext),
+      recipient,
+    })
+    return this.#sequence
+  }
+  relay(peer: Peer): ConfidentialRoomRelay {
+    return {
+      list: async (after: number): Promise<ConfidentialEnvelopePage> => {
+        const visible = this.envelopes.filter(
+          (e) => e.sequence > after && (e.recipient === null || e.recipient === peer.deviceId)
+        )
+        const page = visible.slice(0, 100)
+        return {
+          roomId: ROOM,
+          epoch: this.epoch,
+          rekeyRequired: this.rekeyRequired,
+          hasMore: visible.length > 100,
+          nextAfter: page.at(-1)?.sequence ?? after,
+          devices: [...this.roster.values()].map((p) => ({
+            deviceId: p.deviceId,
+            publicKey: p.publicKey,
+            signingKey: p.signingKey,
+          })),
+          envelopes: page.map(({ recipient: _r, ...e }) => e),
+        }
+      },
+      send: async (body, key) => {
+        this.sent.push({ body, key })
+        const parsed = JSON.parse(decoder.decode(body)) as Record<string, unknown>
+        expect(Object.keys(parsed).sort()).toEqual(['ciphertext', 'deviceId', 'epoch', 'signature'])
+        expect(parsed.deviceId).toBe(peer.deviceId)
+        if (parsed.epoch !== this.epoch) throw conflict()
+        const sequence = this.#append(
+          'application',
+          peer.deviceId,
+          base64Bytes(parsed.ciphertext, 16, 262_144),
+          null
+        )
+        return { envelopeId: uuid(this.#ids), sequence, epoch: this.epoch }
+      },
+      commit: async (body) => {
+        if (this.failNextCommit !== null) {
+          const failure = this.failNextCommit
+          this.failNextCommit = null
+          if (failure === 409) throw conflict()
+          throw new TypeError('network')
+        }
+        const parsed = JSON.parse(decoder.decode(body)) as Record<string, unknown>
+        expect(parsed.deviceId).toBe(peer.deviceId)
+        if (parsed.epoch !== this.epoch) throw conflict()
+        const ids = parsed.deviceIds as string[]
+        const added = ids.filter((id) => !this.roster.has(id))
+        this.epoch += 1
+        const commitSequence = this.#append(
+          'commit',
+          peer.deviceId,
+          base64Bytes(parsed.ciphertext, 16, 262_144),
+          null
+        )
+        for (const id of added) {
+          expect(typeof parsed.welcome).toBe('string')
+          this.#append('welcome', peer.deviceId, base64Bytes(parsed.welcome, 16, 262_144), id)
+          this.roster.set(id, peers.get(id)!)
+        }
+        return {
+          epoch: this.epoch,
+          commitEnvelopeId: uuid(this.#ids),
+          commitSequence,
+          headSequence: this.#sequence,
+          deviceIds: ids,
+        }
+      },
+      claim: async (target, epoch) => {
+        expect(epoch).toBe(this.epoch)
+        const p = peers.get(target)!
+        return { deviceId: target, publicKey: p.publicKey, keyPackage: p.keyPackage, epoch }
+      },
+      upload: async (ciphertext, digest) => {
+        expect(await sha(ciphertext)).toBe(digest)
+        const ref = uuid(++this.#ids)
+        this.blobs.set(ref, new Uint8Array(ciphertext))
+        return ref
+      },
+      download: async (ref, bytes) => {
+        const blob = this.blobs.get(ref)!
+        expect(blob.byteLength).toBe(bytes)
+        return new Uint8Array(blob)
+      },
+      verify: async (): Promise<VerifiedDevices> =>
+        [...this.roster.values()].map((p) => {
+          const state = this.verified.get(p.deviceId) ?? 'signed'
+          return {
+            deviceId: p.deviceId,
+            state,
+            signingKey: state === 'signed' ? p.signingKey : null,
+          }
+        }),
+    }
+  }
+}
+const peers = new Map<string, Peer>()
+
+describe('confidential room engine and controller over the compiled 9A WASM', () => {
+  beforeAll(async () => {
+    const wasm = await readFile(
+      fileURLToPath(new URL('./native/kodera_rs_bg.wasm', import.meta.url))
+    )
+    await initializeNative({ module_or_path: wasm })
+  })
+  beforeEach(async () => {
+    vi.stubGlobal('crypto', webcrypto)
+    const key = await webcrypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, [
+      'encrypt',
+      'decrypt',
+    ])
+    vi.stubGlobal('CryptoKey', key.constructor)
+    vi.stubGlobal('isSecureContext', true)
+    vi.stubGlobal('indexedDB', createTestVaultIndexedDb())
+    peers.clear()
+  })
+  afterEach(() => {
+    clearLocalSessionStorage()
+    vi.unstubAllGlobals()
+  })
+
+  it('creates, adds a device, exchanges text and a sealed attachment, and survives a restart', async () => {
+    const alice = await provision(1, 'alice')
+    const bob = await provision(2, 'bob')
+    peers.set(alice.deviceId, alice).set(bob.deviceId, bob)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+
+    // Room creation rebinds the device vault atomically with the first room record.
+    const deviceScope = {
+      kind: 'device-vault' as const,
+      ownerId: alice.ownerId,
+      organisationId: ORG,
+      membershipId: alice.membershipId,
+      devicePublicKey: alice.publicKeyHex,
+    }
+    const before = (await alice.store.read(deviceScope))!
+    const beforeRecord = await decodeDeviceHttpRecord(before.pendingSends[0]!.ciphertext)
+    const aliceEpochs: number[] = []
+    const aliceEngine = engineFor(alice, aliceEpochs)
+    const created = await aliceEngine.handle({ op: 'create', roomId: ROOM })
+    expect(created).toEqual({ kind: 'state', epoch: 0, pendingCommit: null, aborted: false })
+    const after = (await alice.store.read(deviceScope))!
+    const afterRecord = await decodeDeviceHttpRecord(after.pendingSends[0]!.ciphertext)
+    expect(after.generation).toBe(before.generation + 1)
+    expect(afterRecord.nativeGeneration).toBe(beforeRecord.nativeGeneration + 1)
+    expect(afterRecord.sealedSha256).toBe(await sha(after.checkpoint.subarray(56)))
+    expect(after.checkpoint.subarray(0, 52)).toEqual(before.checkpoint.subarray(0, 52))
+    expect({ ...afterRecord, nativeGeneration: 0, sealedSha256: '' }).toEqual({
+      ...beforeRecord,
+      nativeGeneration: 0,
+      sealedSha256: '',
+    })
+    const storedRoom = (await alice.store.read({ ...deviceScope, kind: 'room', roomId: ROOM }))!
+    expect(unwrapRoomCheckpoint(storedRoom.checkpoint).epoch).toBe(0)
+
+    const aliceRoom = new ConfidentialRoomController({
+      roomId: ROOM,
+      deviceId: alice.deviceId,
+      port: portFor(aliceEngine),
+      relay: core.relay(alice),
+    })
+    expect((await aliceRoom.sync()).phase).toBe('ready')
+
+    // Contract: drain, claim at the current epoch, stage, publish, confirm.
+    expect(await aliceRoom.addDevice(bob.deviceId)).toBe(true)
+    expect(core.epoch).toBe(1)
+    expect(aliceRoom.getSnapshot().epoch).toBe(1)
+    expect(aliceEpochs).toEqual([0, 1])
+    expect(core.envelopes.map((e) => e.kind)).toEqual(['commit', 'welcome'])
+
+    const bobEngine = engineFor(bob)
+    const bobRoom = new ConfidentialRoomController({
+      roomId: ROOM,
+      deviceId: bob.deviceId,
+      port: portFor(bobEngine),
+      relay: core.relay(bob),
+    })
+    const joined = await bobRoom.sync()
+    expect(joined.phase).toBe('ready')
+    expect(joined.epoch).toBe(1)
+
+    // Text plus a sealed attachment: the relay only ever sees ciphertext.
+    const file = encoder.encode('quarterly numbers: 42')
+    expect(
+      await aliceRoom.send('hello bob', [
+        { name: 'q4.txt', mime: 'text/plain', bytes: new Uint8Array(file) },
+      ])
+    ).toBe(true)
+    const own = aliceRoom.getSnapshot().items.at(-1)!
+    expect(own).toMatchObject({ own: true, state: 'delivered', message: { text: 'hello bob' } })
+    const [blob] = [...core.blobs.values()]
+    expect(blob!.byteLength).toBe(file.byteLength + 16)
+    expect(decoder.decode(blob!)).not.toContain('quarterly')
+    for (const envelope of core.envelopes)
+      expect(decoder.decode(envelope.ciphertext)).not.toContain('hello bob')
+
+    const received = await bobRoom.sync()
+    const message = received.items.at(-1)!
+    expect(message).toMatchObject({
+      own: false,
+      senderDeviceId: alice.deviceId,
+      state: 'delivered',
+      message: { text: 'hello bob' },
+    })
+    const meta = message.message!.attachments[0]!
+    expect(meta).toMatchObject({ name: 'q4.txt', mime: 'text/plain', size: file.byteLength })
+    expect(Object.keys(meta).sort()).toEqual([
+      'attachmentId',
+      'attachmentRef',
+      'mime',
+      'name',
+      'size',
+    ])
+    const opened = await bobRoom.openAttachment(meta.attachmentId, meta.attachmentRef, meta.size)
+    expect(decoder.decode(opened)).toBe('quarterly numbers: 42')
+
+    expect(await bobRoom.send('hi alice')).toBe(true)
+    expect((await aliceRoom.sync()).items.at(-1)).toMatchObject({
+      own: false,
+      message: { text: 'hi alice', attachments: [] },
+    })
+
+    // Restart: a fresh engine restores from IndexedDB; consumed sequences are not re-delivered.
+    bobRoom.close()
+    bobEngine.close()
+    const bobAgain = new ConfidentialRoomController({
+      roomId: ROOM,
+      deviceId: bob.deviceId,
+      port: portFor(engineFor(bob)),
+      relay: core.relay(bob),
+    })
+    expect((await bobAgain.sync()).items).toEqual([])
+    expect(await aliceRoom.send('after restart')).toBe(true)
+    expect((await bobAgain.sync()).items.map((i) => i.message?.text)).toEqual(['after restart'])
+
+    // Verification badge: every roster device signed for its roster key, else unverified.
+    await bobAgain.refreshVerification()
+    expect(bobAgain.getSnapshot().boundary).toBe('confidential-verified')
+    core.verified.set(alice.deviceId, 'missing')
+    await bobAgain.refreshVerification()
+    expect(bobAgain.getSnapshot().boundary).toBe('confidential-unverified')
+    core.rekeyRequired = true
+    await bobAgain.sync()
+    expect(bobAgain.getSnapshot().boundary).toBe('confidential-unverified')
+    expect(await bobAgain.send('blocked')).toBe(false)
+    expect(bobAgain.getSnapshot().failure).toBe('rekey-required')
+  })
+
+  it('publishes a stored epoch change only through pendingCommit after restore, and aborts on 409', async () => {
+    const alice = await provision(1, 'alice')
+    const bob = await provision(2, 'bob')
+    const carol = await provision(3, 'carol')
+    for (const p of [alice, bob, carol]) peers.set(p.deviceId, p)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+    const engine = engineFor(alice)
+    await engine.handle({ op: 'create', roomId: ROOM })
+    const room = new ConfidentialRoomController({
+      roomId: ROOM,
+      deviceId: alice.deviceId,
+      port: portFor(engine),
+      relay: core.relay(alice),
+    })
+    await room.sync()
+
+    // The commit POST is lost: the staged change stays in the KDR1 checkpoint.
+    core.failNextCommit = 'network'
+    expect(await room.addDevice(bob.deviceId)).toBe(false)
+    expect(core.epoch).toBe(0)
+    engine.close()
+
+    // A fresh worker: restore returns the change from `pendingCommit()`; sync publishes it.
+    const ops: RoomRequest['op'][] = []
+    const restarted = new ConfidentialRoomController({
+      roomId: ROOM,
+      deviceId: alice.deviceId,
+      port: portFor(engineFor(alice), ops),
+      relay: core.relay(alice),
+    })
+    const synced = await restarted.sync()
+    expect(synced.phase).toBe('ready')
+    expect(ops.slice(0, 2)).toEqual(['restore', 'confirm'])
+    expect(core.epoch).toBe(1)
+    expect(core.roster.has(bob.deviceId)).toBe(true)
+
+    // Relay refuses the next change (stale epoch): the controller aborts it by ID.
+    core.failNextCommit = 409
+    ops.length = 0
+    expect(await restarted.addDevice(carol.deviceId)).toBe(false)
+    expect(restarted.getSnapshot().failure).toBe('conflict')
+    expect(ops).toContain('abort')
+    expect(restarted.getSnapshot().epoch).toBe(1)
+    // Nothing is left to publish after the abort.
+    const engine3 = engineFor(alice)
+    const state = await engine3.handle({
+      op: 'restore',
+      roomId: ROOM,
+      roster: [...core.roster.values()].map((p) => ({
+        deviceId: p.deviceId,
+        publicKey: p.publicKey,
+      })),
+    })
+    expect(state).toMatchObject({ kind: 'state', epoch: 1, pendingCommit: null })
+  })
+
+  it('keeps attachment secrets in the worker and refuses unknown or foreign attachments', async () => {
+    const alice = await provision(1, 'alice')
+    peers.set(alice.deviceId, alice)
+    const engine = engineFor(alice)
+    await engine.handle({ op: 'create', roomId: ROOM })
+    const sealed = await engine.handle({
+      op: 'seal-attachment',
+      roomId: ROOM,
+      plaintext: encoder.encode('secret file'),
+    })
+    expect(sealed.kind).toBe('sealed-attachment')
+    if (sealed.kind !== 'sealed-attachment') return
+    expect(Object.keys(sealed).sort()).toEqual([
+      'attachmentId',
+      'ciphertext',
+      'ciphertextSha256',
+      'kind',
+    ])
+    // Size must match the sealed descriptor; a forged size is refused before sealing.
+    expect(
+      await engine.handle({
+        op: 'send',
+        roomId: ROOM,
+        text: 'x',
+        attachments: [
+          {
+            attachmentId: sealed.attachmentId,
+            attachmentRef: uuid(7),
+            name: 'a',
+            mime: 'text/plain',
+            size: 99,
+          },
+        ],
+      })
+    ).toEqual({ kind: 'refused', code: 'invalid-input' })
+    expect(
+      await engine.handle({
+        op: 'open-attachment',
+        roomId: ROOM,
+        attachmentId: uuid(8),
+        ciphertext: sealed.ciphertext,
+      })
+    ).toEqual({ kind: 'refused', code: 'absent' })
+    const tampered = new Uint8Array(sealed.ciphertext)
+    tampered[0]! ^= 1
+    expect(
+      await engine.handle({
+        op: 'open-attachment',
+        roomId: ROOM,
+        attachmentId: sealed.attachmentId,
+        ciphertext: tampered,
+      })
+    ).toEqual({ kind: 'refused', code: 'crypto' })
+    const reply = await engine.handle({
+      op: 'send',
+      roomId: ROOM,
+      text: 'with file',
+      attachments: [
+        {
+          attachmentId: sealed.attachmentId,
+          attachmentRef: uuid(7),
+          name: 'a.txt',
+          mime: 'text/plain',
+          size: 'secret file'.length,
+        },
+      ],
+    })
+    expect(reply.kind).toBe('sent')
+    if (reply.kind !== 'sent') return
+    // The signed relay body carries ciphertext only: no descriptor, key or file name.
+    const body = decoder.decode(reply.sendRequestBody)
+    expect(body).not.toContain('keyBase64')
+    expect(body).not.toContain('a.txt')
+    expect(JSON.stringify(reply.message)).not.toContain('keyBase64')
+    // A different device (the fence) closes the engine for good.
+    engine.close()
+    expect(await engine.handle({ op: 'close', roomId: ROOM })).toEqual({
+      kind: 'refused',
+      code: 'restore-required',
+    })
+  })
+
+  it('refuses rooms while the device has a pending HTTP operation or is not admitted', async () => {
+    const alice = await provision(1, 'alice')
+    const scope = {
+      kind: 'device-vault' as const,
+      ownerId: alice.ownerId,
+      organisationId: ORG,
+      membershipId: alice.membershipId,
+      devicePublicKey: alice.publicKeyHex,
+    }
+    const vault = (await alice.store.read(scope))!
+    const record = await decodeDeviceHttpRecord(vault.pendingSends[0]!.ciphertext)
+    const body = encoder.encode('{}')
+    const pending = kdh1({
+      ...record,
+      pending: {
+        operation: 'publish-package',
+        operationId: uuid(0x77),
+        bodyBase64: base64(body),
+        bodySha256: await sha(body),
+        nativePackageId: '3'.repeat(64),
+        packageWireSha256: '4'.repeat(64),
+        phase: 'prepared',
+        recoverySpent: 0,
+        firstAttemptAtMs: null,
+        retryBeforeMs: null,
+      },
+    })
+    await alice.store.compareAndSwap([
+      {
+        scope,
+        expectedGeneration: vault.generation,
+        state: {
+          checkpoint: vault.checkpoint,
+          pendingSends: [{ id: record.recordId, ciphertext: pending }],
+        },
+      },
+    ])
+    const engine = engineFor(alice)
+    expect(await engine.handle({ op: 'create', roomId: ROOM })).toEqual({
+      kind: 'refused',
+      code: 'ineligible',
+    })
+    expect(await alice.store.read({ ...scope, kind: 'room', roomId: ROOM })).toBeNull()
+  })
+})

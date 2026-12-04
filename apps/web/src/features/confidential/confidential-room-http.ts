@@ -1,0 +1,386 @@
+// Core confidential relay over HTTP. Everything handled here is public: exact device-signed
+// request bytes, opaque MLS ciphertext, sequence numbers and the current device roster.
+// Plaintext and keys never reach this module.
+import { coreApi } from '../../api/client'
+import { getFromStorage } from '../messaging/attachments/storageTransport'
+import { uploadAttachment } from '../messaging/attachments/uploadAttachment'
+import type { RoomEnvelope, RoomRosterEntry } from './confidential-room-protocol'
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const B64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/
+const HEX = /^[0-9a-f]{64}$/
+const MAX_SAFE = Number.MAX_SAFE_INTEGER
+const decoder = new TextDecoder('utf-8', { fatal: true })
+
+/** A download address Core issued: https only, no credentials in it (as `MessageAttachments`). */
+function safeDownloadUrl(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  try {
+    const url = new URL(value)
+    if (url.protocol !== 'https:' || url.username !== '' || url.password !== '') return null
+    return url.href
+  } catch {
+    return null
+  }
+}
+
+export class ConfidentialRelayResponseError extends Error {
+  constructor() {
+    super('Unexpected confidential relay response.')
+    this.name = 'ConfidentialRelayResponseError'
+  }
+}
+function need(value: unknown): asserts value {
+  if (!value) throw new ConfidentialRelayResponseError()
+}
+function record(value: unknown, keys: readonly string[], optional: readonly string[] = []) {
+  need(value !== null && typeof value === 'object' && !Array.isArray(value))
+  const actual = Object.keys(value)
+  need(actual.every((key) => keys.includes(key) || optional.includes(key)))
+  need(keys.every((key) => actual.includes(key)))
+  return value as Record<string, unknown>
+}
+function uuid(value: unknown): string {
+  need(typeof value === 'string' && UUID.test(value))
+  return value
+}
+function integer(value: unknown, minimum = 0): number {
+  need(typeof value === 'number' && Number.isSafeInteger(value) && value >= minimum)
+  need(value <= MAX_SAFE)
+  return value
+}
+/** Canonical padded standard base64 within `[minimum, maximum]` decoded bytes. */
+export function base64Bytes(
+  value: unknown,
+  minimum: number,
+  maximum: number
+): Uint8Array<ArrayBuffer> {
+  need(typeof value === 'string' && B64.test(value))
+  const binary = atob(value)
+  need(binary.length >= minimum && binary.length <= maximum)
+  const out = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
+  need(base64(out) === value)
+  return out
+}
+export function base64(value: Uint8Array): string {
+  let binary = ''
+  for (let i = 0; i < value.length; i += 0x8000)
+    binary += String.fromCharCode(...value.subarray(i, i + 0x8000))
+  return btoa(binary)
+}
+function idempotency(value: string): string {
+  if (!UUID.test(value)) throw new Error('Invalid idempotency key.')
+  return value
+}
+/** Signed bodies are sent verbatim: Core verifies the device signature over these bytes. */
+function signedJson(body: Uint8Array, max: number): { parsed: object; text: string } {
+  if (body.byteLength < 2 || body.byteLength > max) throw new Error('Invalid signed request.')
+  const text = decoder.decode(body)
+  const parsed: unknown = JSON.parse(text)
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed))
+    throw new Error('Invalid signed request.')
+  return { parsed, text }
+}
+
+export interface ConfidentialRoomCreated {
+  readonly roomId: string
+  readonly epoch: 0
+  readonly deviceIds: readonly string[]
+}
+export interface ConfidentialKeyPackageClaim {
+  readonly deviceId: string
+  readonly publicKey: Uint8Array<ArrayBuffer>
+  readonly keyPackage: Uint8Array<ArrayBuffer>
+  readonly epoch: number
+}
+export interface ConfidentialEpochCommitted {
+  readonly epoch: number
+  readonly commitEnvelopeId: string
+  readonly commitSequence: number
+  readonly headSequence: number
+  readonly deviceIds: readonly string[]
+}
+export interface ConfidentialEnvelopeAccepted {
+  readonly envelopeId: string
+  readonly sequence: number
+  readonly epoch: number
+}
+export interface ConfidentialEnvelopePage {
+  readonly roomId: string
+  readonly epoch: number
+  readonly rekeyRequired: boolean
+  readonly hasMore: boolean
+  readonly nextAfter: number
+  /** Current roster with canonical base64 signing keys (for verification comparison). */
+  readonly devices: readonly (RoomRosterEntry & { readonly signingKey: string })[]
+  readonly envelopes: readonly RoomEnvelope[]
+}
+
+export function parseConfidentialRoomCreated(value: unknown): ConfidentialRoomCreated {
+  const r = record(value, ['roomId', 'algorithm', 'epoch', 'deviceIds'])
+  need(r.algorithm === 'io.kodera.mls.v1' && r.epoch === 0)
+  need(Array.isArray(r.deviceIds) && r.deviceIds.length === 1)
+  return Object.freeze({
+    roomId: uuid(r.roomId),
+    epoch: 0,
+    deviceIds: Object.freeze(r.deviceIds.map(uuid)),
+  })
+}
+export function parseConfidentialKeyPackageClaim(value: unknown): ConfidentialKeyPackageClaim {
+  const r = record(value, ['keyPackageId', 'deviceId', 'signingKey', 'keyPackage', 'epoch'])
+  uuid(r.keyPackageId)
+  return Object.freeze({
+    deviceId: uuid(r.deviceId),
+    publicKey: base64Bytes(r.signingKey, 32, 32),
+    keyPackage: base64Bytes(r.keyPackage, 1, 16_384),
+    epoch: integer(r.epoch),
+  })
+}
+function deviceIds(value: unknown): readonly string[] {
+  need(Array.isArray(value) && value.length >= 1 && value.length <= 128)
+  const ids = value.map(uuid)
+  need(new Set(ids).size === ids.length)
+  return Object.freeze(ids)
+}
+export function parseConfidentialEpochCommitted(value: unknown): ConfidentialEpochCommitted {
+  const r = record(value, [
+    'epoch',
+    'commitEnvelopeId',
+    'commitSequence',
+    'headSequence',
+    'deviceIds',
+  ])
+  const commitSequence = integer(r.commitSequence, 1)
+  const headSequence = integer(r.headSequence, 1)
+  need(headSequence >= commitSequence)
+  return Object.freeze({
+    epoch: integer(r.epoch, 1),
+    commitEnvelopeId: uuid(r.commitEnvelopeId),
+    commitSequence,
+    headSequence,
+    deviceIds: deviceIds(r.deviceIds),
+  })
+}
+export function parseConfidentialEnvelopeAccepted(value: unknown): ConfidentialEnvelopeAccepted {
+  const r = record(value, ['envelopeId', 'sequence', 'epoch'])
+  return Object.freeze({
+    envelopeId: uuid(r.envelopeId),
+    sequence: integer(r.sequence, 1),
+    epoch: integer(r.epoch),
+  })
+}
+export function parseConfidentialEnvelopePage(
+  value: unknown,
+  roomId: string,
+  after: number
+): ConfidentialEnvelopePage {
+  const r = record(value, [
+    'roomId',
+    'algorithm',
+    'epoch',
+    'rekeyRequired',
+    'hasMore',
+    'nextAfter',
+    'devices',
+    'envelopes',
+  ])
+  need(r.roomId === roomId && r.algorithm === 'io.kodera.mls.v1')
+  need(typeof r.rekeyRequired === 'boolean' && typeof r.hasMore === 'boolean')
+  need(Array.isArray(r.devices) && r.devices.length >= 1 && r.devices.length <= 128)
+  need(Array.isArray(r.envelopes) && r.envelopes.length <= 100)
+  const seen = new Set<string>()
+  const devices = r.devices.map((item: unknown) => {
+    const d = record(item, ['deviceId', 'signingKey'])
+    const deviceId = uuid(d.deviceId)
+    need(!seen.has(deviceId))
+    seen.add(deviceId)
+    const publicKey = base64Bytes(d.signingKey, 32, 32)
+    return Object.freeze({ deviceId, publicKey, signingKey: d.signingKey as string })
+  })
+  let previous = after
+  const envelopes = r.envelopes.map((item: unknown): RoomEnvelope => {
+    const e = record(item, ['id', 'kind', 'epoch', 'sequence', 'senderDeviceId', 'ciphertext'])
+    need(e.kind === 'application' || e.kind === 'commit' || e.kind === 'welcome')
+    const sequence = integer(e.sequence, 1)
+    // The relay is an ordered feed: strictly increasing and past the requested cursor.
+    need(sequence > previous)
+    previous = sequence
+    return Object.freeze({
+      id: uuid(e.id),
+      kind: e.kind,
+      epoch: integer(e.epoch),
+      sequence,
+      senderDeviceId: uuid(e.senderDeviceId),
+      ciphertext: base64Bytes(e.ciphertext, 16, 262_144),
+    })
+  })
+  const nextAfter = integer(r.nextAfter)
+  need(nextAfter >= previous)
+  return Object.freeze({
+    roomId,
+    epoch: integer(r.epoch),
+    rekeyRequired: r.rekeyRequired,
+    hasMore: r.hasMore,
+    nextAfter,
+    devices: Object.freeze(devices),
+    envelopes: Object.freeze(envelopes),
+  })
+}
+
+export async function createConfidentialRelayRoom(
+  organisationId: string,
+  signedBody: Uint8Array,
+  idempotencyKey: string
+): Promise<ConfidentialRoomCreated> {
+  const { parsed, text } = signedJson(signedBody, 4096)
+  const { data } = await coreApi().POST('/organisations/{organisation_id}/confidential/rooms', {
+    params: {
+      path: { organisation_id: organisationId },
+      header: { 'Idempotency-Key': idempotency(idempotencyKey) },
+    },
+    body: parsed as never,
+    bodySerializer: () => text,
+  })
+  return parseConfidentialRoomCreated(data)
+}
+
+export async function claimConfidentialRoomKeyPackage(
+  organisationId: string,
+  roomId: string,
+  signedBody: Uint8Array,
+  idempotencyKey: string
+): Promise<ConfidentialKeyPackageClaim> {
+  const { parsed, text } = signedJson(signedBody, 4096)
+  const { data } = await coreApi().POST(
+    '/organisations/{organisation_id}/confidential/rooms/{room_id}/key-packages/claims',
+    {
+      params: {
+        path: { organisation_id: organisationId, room_id: uuid(roomId) },
+        header: { 'Idempotency-Key': idempotency(idempotencyKey) },
+      },
+      body: parsed as never,
+      bodySerializer: () => text,
+    }
+  )
+  return parseConfidentialKeyPackageClaim(data)
+}
+
+export async function commitConfidentialRoomEpoch(
+  organisationId: string,
+  roomId: string,
+  signedBody: Uint8Array,
+  idempotencyKey: string
+): Promise<ConfidentialEpochCommitted> {
+  const { parsed, text } = signedJson(signedBody, 786_432)
+  const { data } = await coreApi().POST(
+    '/organisations/{organisation_id}/confidential/rooms/{room_id}/commits',
+    {
+      params: {
+        path: { organisation_id: organisationId, room_id: uuid(roomId) },
+        header: { 'Idempotency-Key': idempotency(idempotencyKey) },
+      },
+      body: parsed as never,
+      bodySerializer: () => text,
+    }
+  )
+  return parseConfidentialEpochCommitted(data)
+}
+
+export async function sendConfidentialRoomEnvelope(
+  organisationId: string,
+  roomId: string,
+  signedBody: Uint8Array,
+  idempotencyKey: string
+): Promise<ConfidentialEnvelopeAccepted> {
+  const { parsed, text } = signedJson(signedBody, 120_000)
+  const { data } = await coreApi().POST(
+    '/organisations/{organisation_id}/confidential/rooms/{room_id}/envelopes',
+    {
+      params: {
+        path: { organisation_id: organisationId, room_id: uuid(roomId) },
+        header: { 'Idempotency-Key': idempotency(idempotencyKey) },
+      },
+      body: parsed as never,
+      bodySerializer: () => text,
+    }
+  )
+  return parseConfidentialEnvelopeAccepted(data)
+}
+
+export async function listConfidentialRoomEnvelopes(
+  organisationId: string,
+  roomId: string,
+  deviceId: string,
+  after: number,
+  signal?: AbortSignal
+): Promise<ConfidentialEnvelopePage> {
+  const { data } = await coreApi().GET(
+    '/organisations/{organisation_id}/confidential/rooms/{room_id}/envelopes',
+    {
+      params: {
+        path: { organisation_id: organisationId, room_id: uuid(roomId) },
+        query: { deviceId: uuid(deviceId), after: integer(after) },
+      },
+      ...(signal ? { signal } : {}),
+    }
+  )
+  return parseConfidentialEnvelopePage(data, roomId, after)
+}
+
+/**
+ * Stores attachment ciphertext under an opaque name and content type; the real name, type
+ * and key travel only inside the encrypted room message.
+ */
+export async function uploadConfidentialCiphertext(
+  organisationId: string,
+  channelId: string,
+  ciphertext: Uint8Array<ArrayBuffer>,
+  ciphertextSha256: string,
+  signal?: AbortSignal
+): Promise<string> {
+  if (!HEX.test(ciphertextSha256)) throw new Error('Invalid ciphertext digest.')
+  const blob = new Blob([ciphertext], { type: 'application/octet-stream' })
+  const stored = await uploadAttachment({
+    organisationId,
+    file: blob,
+    checked: {
+      ok: true,
+      filename: `${crypto.randomUUID()}.bin`,
+      contentType: 'application/octet-stream',
+      sizeBytes: ciphertext.byteLength,
+    },
+    channelId: uuid(channelId),
+    ...(signal ? { signal } : {}),
+  })
+  need(stored.sha256 === ciphertextSha256 && stored.sizeBytes === ciphertext.byteLength)
+  return uuid(stored.id)
+}
+
+export async function downloadConfidentialCiphertext(
+  organisationId: string,
+  attachmentRef: string,
+  expectedBytes: number,
+  signal?: AbortSignal
+): Promise<Uint8Array<ArrayBuffer>> {
+  const { data } = await coreApi().GET(
+    '/organisations/{organisation_id}/workspace/attachments/{attachment_id}',
+    {
+      params: { path: { organisation_id: organisationId, attachment_id: uuid(attachmentRef) } },
+      ...(signal ? { signal } : {}),
+    }
+  )
+  need(data?.sizeBytes === expectedBytes)
+  const href = safeDownloadUrl(data.downloadUrl)
+  need(href)
+  const response = await getFromStorage(href, {
+    credentials: 'omit',
+    referrerPolicy: 'no-referrer',
+    mode: 'cors',
+    ...(signal ? { signal } : {}),
+  })
+  need(response.ok)
+  const out = new Uint8Array(await response.arrayBuffer())
+  need(out.byteLength === expectedBytes)
+  return out
+}
