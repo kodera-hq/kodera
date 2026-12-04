@@ -114,7 +114,8 @@ DISCOVERY_SCHEMAS = (
 # Rebound at 0.71.0: channel deletion and category overrides; discovery is unchanged.
 # Rebound at 0.71.0: publishDeviceVerificationBundle 409 names the next verification revision; discovery is unchanged.
 # Rebound at 0.73.0: readConfidentialOperation and ConfidentialOperationOutcome; discovery is unchanged.
-UNCHANGED_SHA = "3101f15c556c1a972c3f437fe14b19f694f4a984eb67739a0db0f2420300b270"
+# Rebound at 0.73.0: the confidential operation read is a signed POST, claim and commit take a UUID key, claim declares 410 package-unavailable (a new problem type) and a commit answers commitSha256; discovery is unchanged.
+UNCHANGED_SHA = "744fa16a4fc7f783422d50f395643759ca8f80c6f2c9c4d80a2ff2789442a02e"
 # Approved schema/key semantics; prose is removed before hashing.
 # Rebound at 0.26.0: discoverRealm declares 403 forbidden, a browser request refused from its
 # headers before any quota charge; the rest of the discovery wire is unchanged.

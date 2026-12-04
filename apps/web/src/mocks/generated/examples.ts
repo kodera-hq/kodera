@@ -6598,7 +6598,8 @@ export const EXAMPLES = {
       "headSequence": 1,
       "deviceIds": [
         "01950000-0000-7000-8000-0000000000a2"
-      ]
+      ],
+      "commitSha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     },
     isList: false,
     idempotent: true,
@@ -6675,7 +6676,7 @@ export const EXAMPLES = {
   },
   "readConfidentialOperation": {
     operationId: "readConfidentialOperation",
-    method: "get",
+    method: "post",
     path: "/organisations/{organisation_id}/confidential/rooms/{room_id}/operations/{operation_id}",
     status: 200,
     headers: {
@@ -6685,7 +6686,8 @@ export const EXAMPLES = {
       "idempotencyKey": "01950000-0000-7000-8000-0000000000e5",
       "roomEpoch": 1,
       "outcome": "unknown",
-      "operation": null
+      "operation": "commit",
+      "requestEpoch": 1
     },
     isList: false,
     idempotent: false,

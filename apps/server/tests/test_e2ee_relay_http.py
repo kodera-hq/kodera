@@ -425,6 +425,7 @@ def test_http_package_claim_commit_retirement_and_rekey_under_real_writer_role(r
             "commitSequence",
             "headSequence",
             "deviceIds",
+            "commitSha256",
         }
         marker = Envelope.objects.get(pk=result["commitEnvelopeId"])
         assert str(marker.room_id) == str(relay[6]) and str(marker.sender_id) == owner

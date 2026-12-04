@@ -1,12 +1,13 @@
-"""Durable commit and KeyPackage claim outcomes by operation ID, with privacy erasure.
+"""Durable refusals of commits and KeyPackage claims by operation ID, with privacy erasure.
 
-Core answers a relay operation's outcome from these rows after its idempotency replay window has
-passed. Rows hold identifiers and digests only. Organisation erasure deletes them first; the
+Core answers a relay operation's outcome after its idempotency replay window has passed:
+acceptance from the signed commit envelope or the KeyPackage claim record, a refusal from these
+rows. Rows hold identifiers and digests only. Organisation erasure deletes them first; the
 organisation and person purge and inventory functions are replaced only over the exact bodies
 that `0003_key_backup_archive` installed, and the reverse restores those bodies byte for byte.
-Person erasure deletes the rows whose device sent or was named by the operation: the erased
-membership is refused before any late copy could be recorded. A row is pruned once its room is
-two epochs past it, where Core answers from the commit envelopes and the room epoch alone.
+Person erasure deletes the rows of the person's devices: the erased membership is refused before
+any late copy could be recorded. A row is pruned only once its room has passed the epoch its
+signed request names, when that request can no longer be accepted.
 """
 
 import django.db.models.deletion
@@ -27,37 +28,35 @@ CREATE FUNCTION public.confidential_relayoperation_guard() RETURNS trigger LANGU
 SET search_path=pg_catalog,public,pg_temp AS $$
 BEGIN
  IF TG_OP='DELETE' THEN
-  -- Erasure of the organisation, or of the person whose device sent or was named by the
-  -- operation; otherwise only a row whose room has moved two epochs past it is pruned.
+  -- Erasure of the organisation, or of the person whose device sent the operation; otherwise
+  -- only a refusal whose room has passed the epoch its signed request names is pruned.
   IF NOT public.privacy_erasure_context(OLD.organisation_id)
    AND NOT EXISTS(SELECT 1 FROM public.e2ee_device d JOIN public.orgs_membership m ON m.id=d.membership_id
-                  WHERE d.id IN (OLD.device_id,OLD.target_device_id) AND public.privacy_account_context(m.user_id))
-   AND NOT EXISTS(SELECT 1 FROM public.e2ee_room r WHERE r.id=OLD.room_id AND r.epoch>=OLD.base_epoch+2)
-  THEN RAISE EXCEPTION 'relay operation deletion requires privacy erasure worker context or a superseded epoch' USING ERRCODE='23514'; END IF;
+                  WHERE d.id=OLD.device_id AND public.privacy_account_context(m.user_id))
+   AND NOT EXISTS(SELECT 1 FROM public.e2ee_room r WHERE r.id=OLD.room_id AND r.epoch>OLD.base_epoch)
+  THEN RAISE EXCEPTION 'relay operation deletion requires privacy erasure worker context or a passed epoch' USING ERRCODE='23514'; END IF;
   RETURN OLD;
  END IF;
  IF TG_OP='UPDATE' THEN RAISE EXCEPTION 'relay operation outcome is immutable' USING ERRCODE='23514'; END IF;
  IF NOT EXISTS(SELECT 1 FROM public.e2ee_room r WHERE r.id=NEW.room_id AND r.organisation_id=NEW.organisation_id)
   OR NOT EXISTS(SELECT 1 FROM public.e2ee_device d WHERE d.id=NEW.device_id AND d.organisation_id=NEW.organisation_id)
-  OR NEW.target_device_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.e2ee_device d WHERE d.id=NEW.target_device_id AND d.organisation_id=NEW.organisation_id)
-  OR NEW.key_package_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM public.e2ee_keypackage p WHERE p.id=NEW.key_package_id AND p.organisation_id=NEW.organisation_id AND p.device_id=NEW.target_device_id AND p.claimed_for_id=NEW.room_id AND p.claimed_by_id=NEW.device_id AND p.claimed_epoch=NEW.result_epoch)
  THEN RAISE EXCEPTION 'relay operation scope refused' USING ERRCODE='23514'; END IF;
  IF EXISTS(SELECT 1 FROM public.orgs_privacyerasure WHERE organisation_reference=NEW.organisation_id)
   OR EXISTS(SELECT 1 FROM public.e2ee_device d JOIN public.orgs_membership m ON m.id=d.membership_id
             JOIN public.orgs_accounterasure a ON a.user_reference=m.user_id
-            WHERE d.id IN (NEW.device_id,NEW.target_device_id))
+            WHERE d.id=NEW.device_id)
  THEN RAISE EXCEPTION 'relay operation after erasure cutoff refused' USING ERRCODE='23514'; END IF;
  RETURN NEW;
 END $$;
 
 -- The API role holds no DELETE on the table: it prunes through this function, which removes
--- only the rows the guard would also let go, those two or more epochs behind their room.
+-- only the rows the guard would also let go, those whose room has passed their request's epoch.
 CREATE FUNCTION public.confidential_prune_relay_operations(scope uuid) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,public,pg_temp AS $$
 DECLARE n bigint;
 BEGIN
  DELETE FROM public.confidential_relayoperation o USING public.e2ee_room r
-  WHERE o.room_id=scope AND r.id=scope AND r.epoch>=o.base_epoch+2;
+  WHERE o.room_id=scope AND r.id=scope AND r.epoch>o.base_epoch;
  GET DIAGNOSTICS n=ROW_COUNT;
  RETURN n;
 END $$;
@@ -106,7 +105,7 @@ SET search_path=pg_catalog,public,pg_temp AS $$
 DECLARE result jsonb:='{}'; n bigint;
 BEGIN
  IF NOT public.privacy_account_context(person) THEN RAISE EXCEPTION 'e2ee account purge requires worker context' USING ERRCODE='23514'; END IF;
- DELETE FROM public.confidential_relayoperation WHERE device_id IN (SELECT d.id FROM public.e2ee_device d JOIN public.orgs_membership m ON m.id=d.membership_id WHERE m.user_id=person) OR target_device_id IN (SELECT d.id FROM public.e2ee_device d JOIN public.orgs_membership m ON m.id=d.membership_id WHERE m.user_id=person); GET DIAGNOSTICS n=ROW_COUNT; result:=result||jsonb_build_object('relay_operations',n);
+ DELETE FROM public.confidential_relayoperation WHERE device_id IN (SELECT d.id FROM public.e2ee_device d JOIN public.orgs_membership m ON m.id=d.membership_id WHERE m.user_id=person); GET DIAGNOSTICS n=ROW_COUNT; result:=result||jsonb_build_object('relay_operations',n);
  DELETE FROM public.confidential_keybackuparchive WHERE membership_id IN (SELECT id FROM public.orgs_membership WHERE user_id=person); GET DIAGNOSTICS n=ROW_COUNT; result:=result||jsonb_build_object('key_backups',n);
  UPDATE public.workspaces_singlechannelguestgrant SET revoked_at=coalesce(revoked_at,clock_timestamp()),updated_at=clock_timestamp() WHERE revoked_at IS NULL AND guest_identity_id IN (SELECT id FROM public.identity_identity WHERE user_id=person); GET DIAGNOSTICS n=ROW_COUNT; result:=result||jsonb_build_object('guest_grants_revoked',n);
  DELETE FROM public.confidential_deviceverificationbundle WHERE device_id IN (SELECT d.id FROM public.e2ee_device d JOIN public.orgs_membership m ON m.id=d.membership_id WHERE m.user_id=person); GET DIAGNOSTICS n=ROW_COUNT; result:=result||jsonb_build_object('verification_bundles',n);
@@ -120,7 +119,7 @@ REVOKE ALL ON FUNCTION public.e2ee_purge_account(uuid) FROM PUBLIC;
 
 CREATE OR REPLACE FUNCTION public.e2ee_account_inventory(person uuid) RETURNS jsonb LANGUAGE sql SECURITY DEFINER
 SET search_path=pg_catalog,public,pg_temp AS $$ SELECT jsonb_build_object('e2ee',jsonb_build_object(
- 'relay_operations',(SELECT count(*) FROM public.confidential_relayoperation o WHERE o.device_id IN (SELECT d.id FROM public.e2ee_device d JOIN public.orgs_membership m ON m.id=d.membership_id WHERE m.user_id=person) OR o.target_device_id IN (SELECT d.id FROM public.e2ee_device d JOIN public.orgs_membership m ON m.id=d.membership_id WHERE m.user_id=person)),
+ 'relay_operations',(SELECT count(*) FROM public.confidential_relayoperation o WHERE o.device_id IN (SELECT d.id FROM public.e2ee_device d JOIN public.orgs_membership m ON m.id=d.membership_id WHERE m.user_id=person)),
  'key_backups',(SELECT count(*) FROM public.confidential_keybackuparchive b JOIN public.orgs_membership m ON m.id=b.membership_id WHERE m.user_id=person),
  'guest_grants',(SELECT count(*) FROM public.workspaces_singlechannelguestgrant g JOIN public.identity_identity i ON i.id=g.guest_identity_id WHERE i.user_id=person),
  'verification_bundles',(SELECT count(*) FROM public.confidential_deviceverificationbundle b JOIN public.e2ee_device d ON d.id=b.device_id JOIN public.orgs_membership m ON m.id=d.membership_id WHERE m.user_id=person),
@@ -221,21 +220,16 @@ class Migration(migrations.Migration):
                 ('operation_id', models.UUIDField()),
                 ('kind', models.TextField()),
                 ('base_epoch', models.BigIntegerField()),
-                ('outcome', models.TextField()),
-                ('refusal_status', models.SmallIntegerField(null=True)),
+                ('refusal_status', models.SmallIntegerField()),
                 ('refusal_kind', models.TextField(default='')),
-                ('result_epoch', models.BigIntegerField(null=True)),
-                ('commit_sequence', models.BigIntegerField(null=True)),
-                ('commit_sha256', models.TextField(default='')),
-                ('device_ids', models.JSONField(null=True)),
+                ('request_sha256', models.TextField()),
                 ('device', models.ForeignKey(on_delete=django.db.models.deletion.RESTRICT, related_name='relay_operations', to='e2ee.device')),
-                ('key_package', models.ForeignKey(null=True, on_delete=django.db.models.deletion.RESTRICT, related_name='+', to='e2ee.keypackage')),
                 ('organisation', models.ForeignKey(on_delete=django.db.models.deletion.RESTRICT, to='orgs.organisation')),
                 ('room', models.ForeignKey(on_delete=django.db.models.deletion.RESTRICT, to='e2ee.room')),
-                ('target_device', models.ForeignKey(null=True, on_delete=django.db.models.deletion.RESTRICT, related_name='+', to='e2ee.device')),
             ],
             options={
-                'constraints': [models.UniqueConstraint(fields=('device', 'operation_id'), name='relay_operation_unique'), models.CheckConstraint(condition=models.Q(('base_epoch__gte', 0), ('kind__in', ['commit', 'claim'])), name='relay_operation_kind'), models.CheckConstraint(condition=models.Q(models.Q(('commit_sequence__isnull', True), ('commit_sha256', ''), ('device_ids__isnull', True), ('key_package__isnull', True), ('outcome', 'refused'), ('refusal_status__gte', 400), ('refusal_status__lte', 499), ('result_epoch__isnull', True), ('target_device__isnull', True)), models.Q(('commit_sequence__gte', 1), ('commit_sha256__regex', '^[0-9a-f]{64}$'), ('device_ids__isnull', False), ('key_package__isnull', True), ('kind', 'commit'), ('outcome', 'accepted'), ('refusal_kind', ''), ('refusal_status__isnull', True), ('result_epoch__gte', 1), ('target_device__isnull', True)), models.Q(('commit_sequence__isnull', True), ('commit_sha256', ''), ('device_ids__isnull', True), ('key_package__isnull', False), ('kind', 'claim'), ('outcome', 'accepted'), ('refusal_kind', ''), ('refusal_status__isnull', True), ('result_epoch__gte', 0), ('target_device__isnull', False)), _connector='OR'), name='relay_operation_outcome')],
+                'indexes': [models.Index(fields=['device', 'room', 'request_sha256'], name='relay_operation_request')],
+                'constraints': [models.UniqueConstraint(fields=('device', 'operation_id'), name='relay_operation_unique'), models.CheckConstraint(condition=models.Q(('base_epoch__gte', 0), ('kind__in', ['commit', 'claim']), ('refusal_status__gte', 400), ('refusal_status__lte', 499), ('request_sha256__regex', '^[0-9a-f]{64}$')), name='relay_operation_refusal')],
             },
         ),
 

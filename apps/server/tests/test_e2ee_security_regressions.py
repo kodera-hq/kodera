@@ -110,8 +110,13 @@ def test_captured_claim_proof_cannot_consume_a_new_package_after_epoch_advance(
         assert replay.status_code == 200 and replay.content == accepted.content
         assert replay["Idempotency-Replayed"] == "true"
         assert snapshot() == before
+        # Under a new key the signed claim is still answered as accepted at its epoch, but
+        # its package bytes are gone: it never consumes the newer package.
         stale = raw_post(relay, http, suffix, signed, str(uuid4()))
-        assert stale.status_code == 409, stale.content
+        assert stale.status_code == 410, stale.content
+        assert stale.json()["type"].endswith("/package-unavailable")
+        # Only the new key's replay record is added; no package, envelope or room changes.
+        assert snapshot()[:6] == before[:6]
         first.refresh_from_db()
         second.refresh_from_db()
         assert first.package is None and first.discarded_at is not None
@@ -163,8 +168,11 @@ def test_distinct_replay_keys_cannot_drain_the_same_room_epoch(
         first = claim(relay, http, 0)
         assert first.status_code == 200, first.content
         for _ in range(services.MAX_PACKAGES - 1):
-            refused = claim(relay, http, 0)
-            assert refused.status_code == 409, refused.content
+            # A new key for the same claimant, target and epoch is answered with the one
+            # package already claimed; it never consumes another.
+            again = claim(relay, http, 0)
+            assert again.status_code == 200, again.content
+            assert again.json()["keyPackageId"] == first.json()["keyPackageId"]
     assert KeyPackage.objects.filter(device_id=relay[5][2], claimed_at__isnull=False).count() == 1
     assert KeyPackage.objects.filter(device_id=relay[5][2], claimed_at__isnull=True).count() == 15
     first_row = KeyPackage.objects.get(pk=first.json()["keyPackageId"])
@@ -212,7 +220,8 @@ def test_stale_claim_metadata_cannot_admit_a_device_until_a_fresh_epoch_claim(
         assert not Participant.objects.filter(room_id=relay[6], device_id=relay[5][2]).exists()
         assert Room.objects.get(pk=relay[6]).epoch == 0
         # The old scope remains consumed, even after its bytes are discarded.
-        assert claim(relay, http, 0).status_code == 409
+        gone = claim(relay, http, 0)
+        assert gone.status_code == 410 and gone.json()["type"].endswith("/package-unavailable")
         assert commit(relay, http, 0, [relay[5][0]]).status_code == 201
         publish(relay, http)
         assert claim(relay, http, 1).status_code == 200

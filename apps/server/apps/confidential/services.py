@@ -11,7 +11,6 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from django.conf import settings
 from django.db import IntegrityError, connection, transaction
-from django.db.models import Q
 from django.utils import timezone
 
 from apps.e2ee.services import (
@@ -438,8 +437,8 @@ def discard_key_backup(
 
 
 def prune_relay_operations(*, room_id: UUID) -> int:
-    """Delete this room's operation outcomes two or more epochs behind it, through the database
-    function the API role may execute (it holds no DELETE on the table)."""
+    """Delete this room's refusals whose signed request names an epoch the room has passed, through
+    the database function the API role may execute (it holds no DELETE on the table)."""
     with connection.cursor() as cursor:
         cursor.execute("SELECT public.confidential_prune_relay_operations(%s)", [room_id])
         return int(cursor.fetchone()[0])
@@ -490,10 +489,5 @@ def count_residual_confidential_for_user(*, user_id: UUID) -> int:
             DeviceVerificationBundle.objects.filter(device__membership__user_id=user_id).count()
         )
     if has_operations:
-        total += int(
-            RelayOperation.objects.filter(
-                Q(device__membership__user_id=user_id)
-                | Q(target_device__membership__user_id=user_id)
-            ).count()
-        )
+        total += int(RelayOperation.objects.filter(device__membership__user_id=user_id).count())
     return total

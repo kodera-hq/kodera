@@ -11,13 +11,20 @@ Licensed under `Apache-2.0`.
 
 ## Confidential relay operation outcomes 0.73.0
 
-Additive. `readConfidentialOperation` answers the durable outcome of a device's own epoch Commit or
-KeyPackage claim by the UUID it sent as `Idempotency-Key`: `accepted` (with the epoch and the
-commit sequence and SHA-256, or the claimed KeyPackage), `refused` (recorded, or `superseded`
-when the room has passed the operation's epoch with nothing recorded) or `unknown`. Core records
-the first outcome in the transaction that ran the operation and answers a late copy with it, past
-the idempotency replay window too, until the room is two epochs past it: then an accepted commit
-is still recognised by its signed envelope and anything else reads `superseded`. This version follows `0.72.0` of the verification-bundle change.
+`readConfidentialOperation` answers Core's outcome of a device's own epoch Commit or KeyPackage
+claim: the device posts the exact signed request it sent under that operation's UUID
+`Idempotency-Key`, and Core checks its device proof as for the relay POST. The answer is
+`accepted` (with the epoch and the commit sequence and SHA-256, or the claimed KeyPackage), read
+from the signed commit envelope or the KeyPackage claim record under any key; `refused` with a
+recorded refusal (for a commit, of those signed bytes under any key; for a claim, of that key);
+`superseded` when the room has passed the request's epoch without accepting it; or `unknown`.
+`commitConfidentialEpoch` and `claimConfidentialKeyPackage` take a canonical UUID key
+(`ConfidentialOperationKey`, 400 otherwise, before any effect), record a refusal at admission
+or from the effect while the room has not passed the request's epoch, answer an accepted commit
+again with the roster its signed request names and `commitSha256`, and answer an accepted claim
+whose package bytes are gone with 410 `package-unavailable` (a problem type the registry gains),
+never a refusal. Compared with
+`0.72.0` this narrows the commit and claim key to a UUID. This version follows `0.72.0` of the verification-bundle change.
 
 ## Channel deletion and category role overrides 0.71.0
 

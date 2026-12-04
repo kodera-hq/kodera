@@ -13,7 +13,7 @@ export const CONFIDENTIAL_RELAY_DEMO_ROUTES: readonly string[] = [
   'POST /organisations/:organisation_id/confidential/rooms/:room_id/envelopes',
   'POST /organisations/:organisation_id/confidential/rooms/:room_id/commits',
   'POST /organisations/:organisation_id/confidential/rooms/:room_id/key-packages/claims',
-  'GET /organisations/:organisation_id/confidential/rooms/:room_id/operations/:operation_id',
+  'POST /organisations/:organisation_id/confidential/rooms/:room_id/operations/:operation_id',
   'POST /organisations/:organisation_id/confidential/verification-bundles',
 ]
 
@@ -28,7 +28,7 @@ export function confidentialRelayDemoHandlers(base: string): HttpHandler[] {
     http.post(`${rooms}/:room_id/envelopes`, refused),
     http.post(`${rooms}/:room_id/commits`, refused),
     http.post(`${rooms}/:room_id/key-packages/claims`, refused),
-    http.get(`${rooms}/:room_id/operations/:operation_id`, absent),
+    http.post(`${rooms}/:room_id/operations/:operation_id`, absent),
     http.post(`${base}/organisations/:organisation_id/confidential/verification-bundles`, refused),
   ]
 }

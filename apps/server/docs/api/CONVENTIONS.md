@@ -133,6 +133,7 @@ Every non-2xx response is `application/problem+json` (RFC 9457). The `type` regi
 | `owner-claim-revoked` | 410 | An owner claim presented after its revocation | `organisation_id` |
 | `invitation-expired` | 410 | An invitation accepted or resent after its `expires_at` ([`../specs/INVITATIONS.md`](../specs/INVITATIONS.md) §3) | — |
 | `invitation-revoked` | 410 | An invitation accepted or resent after an administrator revoked it | — |
+| `package-unavailable` | 410 | A confidential KeyPackage claim Core accepted at an epoch the room has passed, or whose package bytes were since discarded (expiry, the target's revocation); the signed claim stays accepted and is never answered as a refusal ([`../specs/CONFIDENTIAL_ENVELOPE_RELAY.md`](../specs/CONFIDENTIAL_ENVELOPE_RELAY.md)) | — |
 | `owner-claim-consumed` | 409 | An owner claim presented after its consumption, other than as a replay of the consuming request (§8) | `organisation_id` |
 | `owner-claim-identity-mismatch` | 403 | An owner claim of the caller's organisation bound to another identity of the same realm; the declared `403`-over-`404` case of `AUTHZ.md` §6 | `organisation_id` |
 | `owner-claim-contact-unverified` | 403 | The claimant's contact in the realm is not verified | `organisation_id` |

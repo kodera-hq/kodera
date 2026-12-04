@@ -10677,8 +10677,8 @@ paths:
       operationId: claimConfidentialKeyPackage
       summary: ClaimConfidentialKeyPackage
       description: 'Claim one eligible target device package once, bound to this room, current epoch and claimant.
-        At most one claim is admitted for a target device in the same room and epoch; a duplicate claim under a new
-        idempotency key returns 409. Only an admitted owner/admin can claim; concurrent claimants never receive the
+        At most one claim is admitted for a target device in the same room and epoch; the same claimant device asking
+        again, under any key, gets the same package, and another claimant gets 409. Only an admitted owner/admin can claim; concurrent claimants never receive the
         same package. A successful
         same-key retry may return its original public package only while current caller and target authority hold.
         Current accepted membership and enabled identity are checked before any effect or replay metadata. Room-scoped
@@ -10693,7 +10693,11 @@ paths:
         escapes and forward slashes are not escaped. Integer fields use plain decimal notation, arrays retain their
         supplied order, and signature is omitted from unsigned body. All binary fields use canonical padded standard
         base64. Duplicate JSON keys, unknown fields, non-finite numbers and bodies over 786432 bytes are refused.
-        Signing operation is claim-key-package. Resource coordinate is the path room UUID. The required signed epoch must equal the current room epoch; stale epochs return 409.'
+        Signing operation is claim-key-package. Resource coordinate is the path room UUID. The required signed epoch must equal the current room epoch; stale epochs return 409.
+        Idempotency-Key must be a canonical lower-case UUID (400 otherwise, before any effect): readConfidentialOperation
+        answers this claim by it. A refusal, at admission or by the effect, is recorded for this key and answered again
+        to it. A claim Core accepted stays accepted: once the room has passed its epoch, or the package bytes have expired
+        or their device was revoked, the same signed request gets 410 package-unavailable, never a refusal.'
       tags:
       - Confidential transport
       security:
@@ -10712,7 +10716,7 @@ paths:
           type: string
           format: uuid
           pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
-      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/ConfidentialOperationKey'
       responses:
         '200':
           description: Opaque transport operation accepted; plaintext and private keys are never returned.
@@ -10754,6 +10758,21 @@ paths:
                 $ref: '#/components/schemas/Problem'
         '409':
           $ref: '#/components/responses/Conflict'
+        '410':
+          description: The claim was accepted, but its KeyPackage bytes are no longer available.
+          headers:
+            Idempotency-Replayed:
+              $ref: '#/components/headers/IdempotencyReplayed'
+            X-Request-Id:
+              $ref: '#/components/headers/XRequestId'
+            Cache-Control:
+              schema:
+                type: string
+                const: no-store
+          content:
+            application/problem+json:
+              schema:
+                $ref: '#/components/schemas/Problem'
         '422':
           $ref: '#/components/responses/ValidationError'
         '429':
@@ -10800,7 +10819,11 @@ paths:
         Integer fields use plain decimal notation, arrays retain their supplied order, and signature is omitted from
         unsigned body. All binary fields use canonical padded standard base64. Duplicate JSON keys, unknown fields,
         non-finite numbers and bodies over 786432 bytes are refused. Signing operation is commit-epoch. Resource coordinate
-        is the path room UUID.'
+        is the path room UUID. Idempotency-Key must be a canonical lower-case UUID (400 otherwise, before any effect):
+        readConfidentialOperation answers this commit by its signed request. Core recognises an accepted commit by its
+        signed bytes under any key and answers it again with the roster that request names. A refusal, at admission
+        or by the effect, is final for those signed bytes under any key while the room has not passed their epoch;
+        afterwards the epoch check refuses them. commitSha256 is the SHA-256 of the accepted commit ciphertext.'
       tags:
       - Confidential transport
       security:
@@ -10821,7 +10844,7 @@ paths:
           type: string
           format: uuid
           pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
-      - $ref: '#/components/parameters/IdempotencyKey'
+      - $ref: '#/components/parameters/ConfidentialOperationKey'
       responses:
         '201':
           description: Opaque transport operation accepted; plaintext and private keys are never returned.
@@ -11212,22 +11235,23 @@ paths:
               schema:
                 $ref: '#/components/schemas/Problem'
   /organisations/{organisation_id}/confidential/rooms/{room_id}/operations/{operation_id}:
-    get:
+    post:
       operationId: readConfidentialOperation
       summary: ReadConfidentialOperation
-      description: Read Core's durable outcome of this device's own epoch Commit or KeyPackage claim by the UUID
-        it sent as Idempotency-Key, after the replay window too. Core records the first outcome of such an operation
-        in the transaction that ran it, once the caller's device and room are resolved, and answers a late copy
-        of the same operation with that outcome. accepted carries the resulting epoch with the commit sequence and
-        SHA-256 of the commit ciphertext, or the claimed KeyPackage and target device. refused with reason refused
-        is a recorded refusal. refused with reason superseded means nothing was recorded and the room has passed
-        epoch, so the operation can never be accepted. unknown means nothing was recorded at the current epoch; publishing
-        the same operation again under the same key decides it. An outcome is kept until the room is two epochs past
-        it. After that, a commit this device had accepted reads unknown and is recognised by its signed envelope
-        when published again under its key, and anything else reads superseded. deviceId must name a device of the authenticated
-        identity and membership. Another device's operation and an identifier never seen get the same answer. Current
-        accepted membership and enabled identity are checked before any effect or replay metadata. Room-scoped operations
-        additionally require explicit device admission and current channel visibility. Staff has no override.
+      description: Read Core's outcome of this device's own epoch Commit or KeyPackage claim, after the replay window
+        too. The body carries the exact signed request the device sent under operation_id as its Idempotency-Key, and
+        Core checks that request's device proof as it would for the relay POST, so only the device holding it can ask.
+        This POST only reads; it takes no Idempotency-Key and is never replayed. accepted means Core accepted those signed
+        bytes, under any key, with the resulting epoch, commit sequence and SHA-256 of the commit ciphertext, or the
+        claimed KeyPackage and target device. It holds after the KeyPackage bytes are gone. refused with reason refused
+        is a recorded refusal (for a commit, of those signed bytes under any key; for a claim, of this key). refused
+        with reason superseded means the room has passed the request's epoch without accepting it, so it can never be
+        accepted. unknown means nothing is recorded and the room is still at or before the request's epoch; publishing
+        the same request again under the same key decides it. A refusal is kept while the room has not passed its
+        request's epoch; one device keeps at most 64 refusals in one room, and past that bound a refused request reads
+        unknown until the room moves on. Current accepted membership and enabled identity are checked before any answer.
+        Room-scoped operations additionally require explicit device admission and current channel visibility. Staff
+        has no override.
       tags:
       - Confidential transport
       security:
@@ -11255,20 +11279,12 @@ paths:
           type: string
           format: uuid
           pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
-      - name: deviceId
-        in: query
+      requestBody:
         required: true
-        schema:
-          type: string
-          format: uuid
-          pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
-      - name: epoch
-        in: query
-        required: true
-        schema:
-          type: integer
-          minimum: 0
-          maximum: 9007199254740991
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/ConfidentialOperationQuery'
       responses:
         '200':
           description: The operation's recorded or derived outcome; no ciphertext or KeyPackage is returned.
@@ -15657,6 +15673,19 @@ components:
         minLength: 16
         maxLength: 255
         pattern: ^[!-~][ -~]{14,253}[!-~](?![\s\S])
+    ConfidentialOperationKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      description: |
+        The operation ID of a confidential commit or KeyPackage claim: a canonical lower-case UUID, generated once
+        per operation and kept across every retry of it. It is also the Idempotency-Key, with the same replay rules,
+        and readConfidentialOperation answers the operation by it after the replay window. Any other key is refused
+        with 400 before any effect.
+      schema:
+        type: string
+        format: uuid
+        pattern: ^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$
     IdempotencyKey:
       name: Idempotency-Key
       in: header
@@ -19435,6 +19464,7 @@ components:
         | `owner-claim-revoked` | 410 | the owner claim was revoked | same as expired |
         | `invitation-expired` | 410 | the invitation's `expires_at` has passed | tell the person to ask for a new invitation; do not retry |
         | `invitation-revoked` | 410 | an administrator revoked the invitation | same as expired |
+        | `package-unavailable` | 410 | a confidential KeyPackage claim Core accepted at an epoch the room has passed, or whose package bytes were since discarded: still accepted, never refused | claim again at the room's current epoch under a new key |
         | `owner-claim-consumed` | 409 | the owner claim was already consumed, and this is not a replay of the consuming request | the organisation has its owner; send the person to sign in normally |
         | `owner-claim-identity-mismatch` | 403 | the claim of this organisation is bound to another identity of the same realm | tell the person to sign in as the intended owner; do not retry |
         | `owner-claim-contact-unverified` | 403 | the caller's contact in the realm is not verified | send the person through verification, then retry with a new logical key |
@@ -19481,6 +19511,7 @@ components:
         - https://kodera.io/problems/owner-claim-consumed
         - https://kodera.io/problems/invitation-expired
         - https://kodera.io/problems/invitation-revoked
+        - https://kodera.io/problems/package-unavailable
         - https://kodera.io/problems/owner-claim-identity-mismatch
         - https://kodera.io/problems/owner-claim-contact-unverified
         - https://kodera.io/problems/payment-required
@@ -27273,7 +27304,12 @@ components:
       - commitSequence
       - headSequence
       - deviceIds
+      - commitSha256
       properties:
+        commitSha256:
+          type: string
+          pattern: ^[0-9a-f]{64}$
+          description: SHA-256 of the accepted commit ciphertext, so the client confirms only its own commit.
         epoch:
           type: integer
           minimum: 1
@@ -27308,6 +27344,7 @@ components:
         headSequence: 1
         deviceIds:
         - 01950000-0000-7000-8000-0000000000a2
+        commitSha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
       description: 'When a Commit also appends a Welcome, headSequence can exceed commitSequence. Examples use public zero-byte wire placeholders, not valid protocol ciphertext, private keys or
         cryptographic evidence.'
     ConfidentialApplication:
@@ -27454,6 +27491,33 @@ components:
         ciphertext: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
       description: ' Examples use public zero-byte wire placeholders, not valid protocol ciphertext, private keys or
         cryptographic evidence.'
+    ConfidentialOperationQuery:
+      type: object
+      additionalProperties: false
+      required:
+      - operation
+      - request
+      properties:
+        operation:
+          type: string
+          enum:
+          - commit-epoch
+          - claim-key-package
+          description: The signing operation of request.
+        request:
+          oneOf:
+          - $ref: '#/components/schemas/ConfidentialEpochCommit'
+          - $ref: '#/components/schemas/ConfidentialEpochTargetDevice'
+          description: The exact signed request body the device sent under the operation's Idempotency-Key.
+      examples:
+      - operation: claim-key-package
+        request:
+          epoch: 0
+          deviceId: 01950000-0000-7000-8000-0000000000a2
+          targetDeviceId: 01950000-0000-7000-8000-0000000000a3
+          signature: AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==
+      description: ' Examples use public zero-byte wire placeholders, not valid protocol ciphertext, private keys or
+        cryptographic evidence.'
     ConfidentialOperationOutcome:
       type: object
       additionalProperties: false
@@ -27462,6 +27526,7 @@ components:
       - roomEpoch
       - outcome
       - operation
+      - requestEpoch
       properties:
         idempotencyKey:
           type: string
@@ -27478,17 +27543,20 @@ components:
           - refused
           - unknown
         operation:
-          type:
-          - string
-          - 'null'
+          type: string
           enum:
           - commit
           - claim
-          - null
+        requestEpoch:
+          type: integer
+          minimum: 0
+          maximum: 9007199254740991
+          description: The epoch the signed request names.
         epoch:
           type: integer
           minimum: 0
           maximum: 9007199254740991
+          description: For accepted, the epoch the commit produced or the epoch of the claim.
         commitSequence:
           type: integer
           minimum: 1
@@ -27518,6 +27586,7 @@ components:
         roomEpoch: 2
         outcome: accepted
         operation: commit
+        requestEpoch: 1
         epoch: 2
         commitSequence: 4
         commitSha256: 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08
@@ -27525,6 +27594,7 @@ components:
         roomEpoch: 1
         outcome: accepted
         operation: claim
+        requestEpoch: 1
         epoch: 1
         targetDeviceId: 01950000-0000-7000-8000-0000000000a2
         keyPackageId: 01950000-0000-7000-8000-0000000000b1
@@ -27532,20 +27602,23 @@ components:
         roomEpoch: 1
         outcome: refused
         operation: commit
+        requestEpoch: 1
         reason: refused
-        status: 404
+        status: 403
       - idempotencyKey: 01950000-0000-7000-8000-0000000000e4
         roomEpoch: 3
         outcome: refused
-        operation: null
+        operation: commit
+        requestEpoch: 1
         reason: superseded
       - idempotencyKey: 01950000-0000-7000-8000-0000000000e5
         roomEpoch: 1
         outcome: unknown
-        operation: null
-      description: 'accepted and refused with reason refused come from the record Core wrote in the transaction that
-        ran the operation. superseded and unknown are derived from the room epoch when nothing is recorded. Examples
-        use zero placeholders, not real digests.'
+        operation: commit
+        requestEpoch: 1
+      description: 'accepted is read from the signed commit envelope or the KeyPackage claim record, which outlive
+        any refusal record. refused with reason refused comes from the refusal Core recorded. superseded and unknown
+        are derived from the room epoch and the request''s epoch. Examples use zero placeholders, not real digests.'
     ConfidentialEnvelopePage:
       type: object
       additionalProperties: false

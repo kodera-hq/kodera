@@ -35,7 +35,7 @@ OPERATIONS = {
     ),
     (ROOM + "envelopes", "post"): ("sendConfidentialEnvelope", "confidential_envelope:create"),
     (ROOM + "envelopes", "get"): ("listConfidentialEnvelopes", "confidential_envelope:read"),
-    (ROOM + "operations/{operation_id}", "get"): (
+    (ROOM + "operations/{operation_id}", "post"): (
         "readConfidentialOperation",
         "confidential_room:read",
     ),
@@ -67,8 +67,23 @@ def guard(value):
         assert {"400", "401", "403", "404", "409", "422", "429", "503"} <= operation[
             "responses"
         ].keys()
-        if method == "post":
-            assert {"$ref": "#/components/parameters/IdempotencyKey"} in operation["parameters"]
+        keys = {
+            p.get("$ref", "").rsplit("/", 1)[-1]
+            for p in operation["parameters"]
+            if p.get("$ref", "").endswith("Key")
+        }
+        if name == "readConfidentialOperation":
+            # A signed read: never replayed, so it takes no key; its body is the signed request.
+            assert method == "post" and not keys
+            reference = operation["requestBody"]["content"]["application/json"]["schema"]["$ref"]
+            assert reference == "#/components/schemas/ConfidentialOperationQuery"
+            query = value["components"]["schemas"]["ConfidentialOperationQuery"]
+            assert query["additionalProperties"] is False
+            assert set(query["required"]) == {"operation", "request"}
+        elif method == "post":
+            # A commit or claim is decided by its key, which must be a canonical UUID.
+            recorded = name in {"commitConfidentialEpoch", "claimConfidentialKeyPackage"}
+            assert keys == {"ConfidentialOperationKey" if recorded else "IdempotencyKey"}
             reference = operation["requestBody"]["content"]["application/json"]["schema"]["$ref"]
             schema = value["components"]["schemas"][reference.rsplit("/", 1)[1]]
             assert schema["additionalProperties"] is False
@@ -84,6 +99,16 @@ def guard(value):
                     "minimum": 0,
                     "maximum": 2**53 - 1,
                 }
+    key = value["components"]["parameters"]["ConfidentialOperationKey"]
+    assert key["name"] == "Idempotency-Key" and key["required"] is True
+    assert key["schema"]["format"] == "uuid" and key["schema"]["pattern"].startswith(
+        "^[0-9a-f]{8}-"
+    )
+    assert "410" in value["paths"][ROOM + "key-packages/claims"]["post"]["responses"]
+    committed = value["components"]["schemas"]["ConfidentialEpochCommitted"]
+    assert "commitSha256" in committed["required"]
+    outcome = value["components"]["schemas"]["ConfidentialOperationOutcome"]
+    assert {"operation", "requestEpoch"} <= set(outcome["required"])
     guard_commit_marker(value)
     schemas = value["components"]["schemas"]
     assert schemas["ConfidentialApplication"]["properties"]["epoch"]["maximum"] == 2**53 - 1
@@ -189,6 +214,10 @@ def test_binary_fields_have_standard_padding_and_size_boundaries():
         "anonymous",
         "member-admin",
         "missing-replay",
+        "loose-operation-key",
+        "keyed-read",
+        "unsigned-read",
+        "no-gone",
         "open-request",
         "optional-proof",
         "unbounded-epoch",
@@ -213,6 +242,22 @@ def test_contract_refusal_guards_reject_independent_mutations(mutation):
         operation["parameters"] = [
             p for p in operation["parameters"] if not p.get("$ref", "").endswith("/IdempotencyKey")
         ]
+    elif mutation == "loose-operation-key":
+        commit = value["paths"][ROOM + "commits"]["post"]
+        commit["parameters"] = [
+            {"$ref": "#/components/parameters/IdempotencyKey"}
+            if p.get("$ref", "").endswith("/ConfidentialOperationKey")
+            else p
+            for p in commit["parameters"]
+        ]
+    elif mutation == "keyed-read":
+        value["paths"][ROOM + "operations/{operation_id}"]["post"]["parameters"].append(
+            {"$ref": "#/components/parameters/IdempotencyKey"}
+        )
+    elif mutation == "unsigned-read":
+        schemas["ConfidentialOperationQuery"]["required"].remove("request")
+    elif mutation == "no-gone":
+        value["paths"][ROOM + "key-packages/claims"]["post"]["responses"].pop("410")
     elif mutation == "open-request":
         schemas["ConfidentialDeviceRegistration"]["additionalProperties"] = True
     elif mutation == "optional-proof":
@@ -253,6 +298,7 @@ def guard_commit_marker(value):
         "commitSequence",
         "headSequence",
         "deviceIds",
+        "commitSha256",
     }
     assert schema["properties"]["commitEnvelopeId"] == {
         "type": "string",
@@ -275,6 +321,7 @@ def committed():
         "commitSequence": 1,
         "headSequence": 1,
         "deviceIds": [IDENTIFIER],
+        "commitSha256": "0" * 64,
     }
 
 
