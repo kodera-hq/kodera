@@ -107,10 +107,41 @@ any protection. Existing obligations prevent that downgrade even after their pay
 
 Idempotent retries recheck current authority before replaying a stored response. A replayed
 answer, a refusal included, carries `Idempotency-Replayed: true`; a refusal from authentication or
-authorisation, which run before the idempotency store, never does. Clients therefore treat only a
-replayed refusal as Core's final answer to an operation key. Package claims
+authorisation, which run before the idempotency store, never does. Package claims
 retain one logical result for the same authorised retry; a different claimant cannot consume
 the same package. Raw request bodies are neither logged nor retained in the idempotency store.
+
+Epoch commits and KeyPackage claims also have a durable outcome that outlives the 24-hour replay
+window (`confidential.RelayOperation`, `readConfidentialOperation`, contract 0.73.0):
+
+- An operation sent with a UUID `Idempotency-Key` is recorded once Core has resolved the
+  caller's device and room. The record is written in the same transaction as the effect:
+  `accepted` with the resulting epoch, the commit sequence and the SHA-256 of the commit
+  ciphertext (or the claimed KeyPackage and its target), or `refused` with the 4xx status.
+  Authentication, authorisation and unknown device or room refusals are never recorded.
+- The first outcome is final. A late copy under the same key gets the accepted answer again,
+  or the same refusal, even after the room has moved on. One key never names two operations
+  or two rooms (409). A commit accepted before it was recorded is recognised by its signed
+  envelope when the same body is published again under a key.
+- A device's own claim at the current epoch is answered again under any of its keys; another
+  device's claim at that epoch is a conflict. A refused commit never cancels a claim.
+- `readConfidentialOperation` answers only for the caller's own device: `deviceId` must be a
+  device of the authenticated identity and membership, and anything else is refused exactly
+  like a device that does not exist. Another device's operation and an identifier never seen
+  get the same `unknown` answer. The read locks the room row, so a running commit finishes first.
+  The answers are:
+  - `accepted` or `refused` (`reason: refused`): the recorded outcome;
+  - `refused` (`reason: superseded`): nothing recorded and the room has passed the operation's
+    epoch, which Core checks under the same lock, so the operation can never be accepted;
+  - `unknown`: nothing recorded at the room's current epoch, or this device has an unrecorded
+    commit for the next epoch. Publishing the operation again under the same key decides it.
+- Each accepted commit prunes the room's outcomes two or more epochs behind it, through
+  `confidential_prune_relay_operations`; the API role holds no `DELETE` on the table. After
+  pruning, an accepted commit is still found by its signed envelope and anything else reads
+  `superseded`. Outcomes at the current and previous epoch are kept.
+- Organisation erasure deletes every outcome. Person erasure deletes the outcomes whose device
+  sent or was named by the operation; the erased membership is refused before a late copy could
+  be recorded, and the database refuses new outcomes for that person after the cutoff.
 
 The outer Ed25519 request proof authorizes a server mutation; it is not a delivery signature
 and is intentionally absent from ciphertext reads. Recipients authenticate the inner MLS

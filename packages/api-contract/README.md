@@ -2,12 +2,22 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.72.0` and `agent-api.openapi.yaml` at `0.13.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.73.0` and `agent-api.openapi.yaml` at `0.13.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
 
 Licensed under `Apache-2.0`.
+
+## Confidential relay operation outcomes 0.73.0
+
+Additive. `readConfidentialOperation` answers the durable outcome of a device's own epoch Commit or
+KeyPackage claim by the UUID it sent as `Idempotency-Key`: `accepted` (with the epoch and the
+commit sequence and SHA-256, or the claimed KeyPackage), `refused` (recorded, or `superseded`
+when the room has passed the operation's epoch with nothing recorded) or `unknown`. Core records
+the first outcome in the transaction that ran the operation and answers a late copy with it, past
+the idempotency replay window too, until the room is two epochs past it: then an accepted commit
+is still recognised by its signed envelope and anything else reads `superseded`. This version follows `0.72.0` of the verification-bundle change.
 
 ## Next verification revision on a stale bundle 0.72.0
 

@@ -11,6 +11,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from django.conf import settings
 from django.db import IntegrityError, connection, transaction
+from django.db.models import Q
 from django.utils import timezone
 
 from apps.e2ee.services import (
@@ -24,7 +25,7 @@ from apps.e2ee.services import (
 )
 from services.identity.access_tokens import VerifiedAccessToken
 
-from .models import DeviceVerificationBundle, KeyBackupArchive, MlsRoomEpoch
+from .models import DeviceVerificationBundle, KeyBackupArchive, MlsRoomEpoch, RelayOperation
 
 KVKB1_MAGIC = b"KVKB1"
 KVKB1_DOMAIN = "kodera-zk-key-backup"
@@ -436,17 +437,27 @@ def discard_key_backup(
     return int(row.backup_epoch + 1)
 
 
+def prune_relay_operations(*, room_id: UUID) -> int:
+    """Delete this room's operation outcomes two or more epochs behind it, through the database
+    function the API role may execute (it holds no DELETE on the table)."""
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT public.confidential_prune_relay_operations(%s)", [room_id])
+        return int(cursor.fetchone()[0])
+
+
 def count_residual_confidential_for_organisation(*, organisation_id: UUID) -> int:
-    """Count remaining confidential key backups, verification bundles, and MLS epochs for an erased organisation."""
+    """Count remaining confidential key backups, verification bundles, MLS epochs, and relay
+    operation outcomes for an erased organisation."""
     total = 0
     with connection.cursor() as cursor:
         cursor.execute(
             """SELECT
                  to_regclass('public.confidential_keybackuparchive') IS NOT NULL,
                  to_regclass('public.confidential_deviceverificationbundle') IS NOT NULL,
-                 to_regclass('public.confidential_mlsroomepoch') IS NOT NULL"""
+                 to_regclass('public.confidential_mlsroomepoch') IS NOT NULL,
+                 to_regclass('public.confidential_relayoperation') IS NOT NULL"""
         )
-        has_backups, has_bundles, has_epochs = cursor.fetchone()
+        has_backups, has_bundles, has_epochs, has_operations = cursor.fetchone()
     if has_backups:
         total += int(KeyBackupArchive.objects.filter(organisation_id=organisation_id).count())
     if has_bundles:
@@ -455,23 +466,34 @@ def count_residual_confidential_for_organisation(*, organisation_id: UUID) -> in
         )
     if has_epochs:
         total += int(MlsRoomEpoch.objects.filter(room__organisation_id=organisation_id).count())
+    if has_operations:
+        total += int(RelayOperation.objects.filter(organisation_id=organisation_id).count())
     return total
 
 
 def count_residual_confidential_for_user(*, user_id: UUID) -> int:
-    """Count remaining confidential key backups and verification bundles for an erased person."""
+    """Count remaining confidential key backups, verification bundles, and relay operation
+    outcomes for an erased person."""
     total = 0
     with connection.cursor() as cursor:
         cursor.execute(
             """SELECT
                  to_regclass('public.confidential_keybackuparchive') IS NOT NULL,
-                 to_regclass('public.confidential_deviceverificationbundle') IS NOT NULL"""
+                 to_regclass('public.confidential_deviceverificationbundle') IS NOT NULL,
+                 to_regclass('public.confidential_relayoperation') IS NOT NULL"""
         )
-        has_backups, has_bundles = cursor.fetchone()
+        has_backups, has_bundles, has_operations = cursor.fetchone()
     if has_backups:
         total += int(KeyBackupArchive.objects.filter(membership__user_id=user_id).count())
     if has_bundles:
         total += int(
             DeviceVerificationBundle.objects.filter(device__membership__user_id=user_id).count()
+        )
+    if has_operations:
+        total += int(
+            RelayOperation.objects.filter(
+                Q(device__membership__user_id=user_id)
+                | Q(target_device__membership__user_id=user_id)
+            ).count()
         )
     return total

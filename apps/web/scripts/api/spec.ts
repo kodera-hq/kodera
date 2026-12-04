@@ -159,6 +159,11 @@ export const EXAMPLE_CHOICES: Readonly<Record<string, ExampleChoice>> = {
       return value !== undefined && !('enrollment_window' in value)
     },
   },
+  // A relay operation Core has not seen: the neutral answer, which decides nothing.
+  ConfidentialOperationOutcome: {
+    name: 'unknown',
+    matches: (example) => asObject(example)?.['outcome'] === 'unknown',
+  },
 }
 
 function chosenExample(

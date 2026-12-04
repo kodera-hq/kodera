@@ -86,13 +86,20 @@ def body(request: HttpRequest, operation: str) -> dict[str, Any]:
     return value
 
 
-def query(request: HttpRequest) -> tuple[str, int]:
-    if set(request.GET) - {"deviceId", "after"} or any(
+READS = {"read-envelopes": "after", "read-operation": "epoch"}
+# Only these operations are recorded under their Idempotency-Key (`RelayOperation`).
+RECORDED = frozenset({"commit-epoch", "claim-key-package"})
+
+
+def query(request: HttpRequest, counter: str = "after") -> tuple[str, int]:
+    if set(request.GET) - {"deviceId", counter} or any(
         len(request.GET.getlist(key)) != 1 for key in request.GET
     ):
         raise services.RefusalError(422)
     device = request.GET.get("deviceId", "")
-    value = request.GET.get("after", "0")
+    # A page cursor starts at zero; an operation's epoch has no default, since reading an
+    # outcome against the wrong epoch could call a live operation superseded.
+    value = request.GET.get(counter, "0" if counter == "after" else "")
     if not COUNTER.fullmatch(value) or int(value) > services.MAX_EPOCH:
         raise services.RefusalError(422)
     return device, int(value)
@@ -106,12 +113,13 @@ def serve(
     effect: Callable[..., dict[str, Any]],
     room_id: UUID | None = None,
     status: int = 200,
+    path: dict[str, Any] | None = None,
 ) -> HttpResponse:
     request_id = responses.request_id(request)
     try:
         if getattr(settings, "KODERA_E2EE_RELAY_ENABLED", False) is not True:
             raise services.RefusalError(503)
-        expected = "GET" if operation == "read-envelopes" else "POST"
+        expected = "GET" if operation in READS else "POST"
         if request.method != expected:
             response = problem(services.RefusalError(405), request_id)
             response["Allow"] = expected
@@ -126,8 +134,11 @@ def serve(
         if room_id is not None:
             arguments["room_id"] = room_id
         if expected == "GET":
-            device, after = query(request)
-            response = json_response(effect(**arguments, device_id=device, after=after))
+            counter = READS[operation]
+            device, value = query(request, counter)
+            response = json_response(
+                effect(**arguments, **(path or {}), device_id=device, **{counter: value})
+            )
         else:
             data = body(request, operation)
 
@@ -139,9 +150,14 @@ def serve(
             authority(None)
 
             def execute() -> StoredResponse:
+                recorded = (
+                    {"operation_key": request.headers.get("Idempotency-Key", "")}
+                    if operation in RECORDED
+                    else {}
+                )
                 try:
                     result = json_response(
-                        effect(**arguments, body=data, request_id=request_id), status
+                        effect(**arguments, body=data, request_id=request_id, **recorded), status
                     )
                 except services.RefusalError as failure:
                     # Each service owns a savepoint. Its partial mutation has

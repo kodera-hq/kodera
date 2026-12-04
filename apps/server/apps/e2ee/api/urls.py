@@ -15,4 +15,5 @@ urlpatterns = [
     path(ROOM + "commits", views.commits),
     path(ROOM + "participants/retire", views.retire),
     path(ROOM + "envelopes", views.envelopes),
+    path(ROOM + "operations/<uuid:operation_id>", views.operations),
 ]

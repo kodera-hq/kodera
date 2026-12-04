@@ -6673,6 +6673,24 @@ export const EXAMPLES = {
     idempotent: true,
     requiresIfMatch: false,
   },
+  "readConfidentialOperation": {
+    operationId: "readConfidentialOperation",
+    method: "get",
+    path: "/organisations/{organisation_id}/confidential/rooms/{room_id}/operations/{operation_id}",
+    status: 200,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "idempotencyKey": "01950000-0000-7000-8000-0000000000e5",
+      "roomEpoch": 1,
+      "outcome": "unknown",
+      "operation": null
+    },
+    isList: false,
+    idempotent: false,
+    requiresIfMatch: false,
+  },
   "getWorkspaceAiPolicy": {
     operationId: "getWorkspaceAiPolicy",
     method: "get",

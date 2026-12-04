@@ -4474,6 +4474,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/organisations/{organisation_id}/confidential/rooms/{room_id}/operations/{operation_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * ReadConfidentialOperation
+         * @description Read Core's durable outcome of this device's own epoch Commit or KeyPackage claim by the UUID it sent as Idempotency-Key, after the replay window too. Core records the first outcome of such an operation in the transaction that ran it, once the caller's device and room are resolved, and answers a late copy of the same operation with that outcome. accepted carries the resulting epoch with the commit sequence and SHA-256 of the commit ciphertext, or the claimed KeyPackage and target device. refused with reason refused is a recorded refusal. refused with reason superseded means nothing was recorded and the room has passed epoch, so the operation can never be accepted. unknown means nothing was recorded at the current epoch; publishing the same operation again under the same key decides it. An outcome is kept until the room is two epochs past it. After that, a commit this device had accepted reads unknown and is recognised by its signed envelope when published again under its key, and anything else reads superseded. deviceId must name a device of the authenticated identity and membership. Another device's operation and an identifier never seen get the same answer. Current accepted membership and enabled identity are checked before any effect or replay metadata. Room-scoped operations additionally require explicit device admission and current channel visibility. Staff has no override.
+         */
+        get: operations["readConfidentialOperation"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/organisations/{organisation_id}/workspace/ai/policy": {
         parameters: {
             query?: never;
@@ -14646,6 +14666,67 @@ export interface components {
             ciphertext: string;
             /** @description Commit and Welcome envelopes of an MLS room carry the devices accepted at the envelope's own epoch, so a member that was offline applies each membership change against that epoch's members rather than the head roster. Absent on application envelopes. */
             roster?: components["schemas"]["ConfidentialDevice"][];
+        };
+        /**
+         * @description accepted and refused with reason refused come from the record Core wrote in the transaction that ran the operation. superseded and unknown are derived from the room epoch when nothing is recorded. Examples use zero placeholders, not real digests.
+         * @example {
+         *       "idempotencyKey": "01950000-0000-7000-8000-0000000000e1",
+         *       "roomEpoch": 2,
+         *       "outcome": "accepted",
+         *       "operation": "commit",
+         *       "epoch": 2,
+         *       "commitSequence": 4,
+         *       "commitSha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+         *     }
+         * @example {
+         *       "idempotencyKey": "01950000-0000-7000-8000-0000000000e2",
+         *       "roomEpoch": 1,
+         *       "outcome": "accepted",
+         *       "operation": "claim",
+         *       "epoch": 1,
+         *       "targetDeviceId": "01950000-0000-7000-8000-0000000000a2",
+         *       "keyPackageId": "01950000-0000-7000-8000-0000000000b1"
+         *     }
+         * @example {
+         *       "idempotencyKey": "01950000-0000-7000-8000-0000000000e3",
+         *       "roomEpoch": 1,
+         *       "outcome": "refused",
+         *       "operation": "commit",
+         *       "reason": "refused",
+         *       "status": 404
+         *     }
+         * @example {
+         *       "idempotencyKey": "01950000-0000-7000-8000-0000000000e4",
+         *       "roomEpoch": 3,
+         *       "outcome": "refused",
+         *       "operation": null,
+         *       "reason": "superseded"
+         *     }
+         * @example {
+         *       "idempotencyKey": "01950000-0000-7000-8000-0000000000e5",
+         *       "roomEpoch": 1,
+         *       "outcome": "unknown",
+         *       "operation": null
+         *     }
+         */
+        ConfidentialOperationOutcome: {
+            /** Format: uuid */
+            idempotencyKey: string;
+            roomEpoch: number;
+            /** @enum {string} */
+            outcome: "accepted" | "refused" | "unknown";
+            /** @enum {string|null} */
+            operation: "commit" | "claim" | null;
+            epoch?: number;
+            commitSequence?: number;
+            commitSha256?: string;
+            /** Format: uuid */
+            targetDeviceId?: string;
+            /** Format: uuid */
+            keyPackageId?: string;
+            /** @enum {string} */
+            reason?: "refused" | "superseded";
+            status?: number;
         };
         /**
          * @description A protocol stream continuation, not a generic CursorPage. At most 100 envelopes and 512 KiB of raw ciphertext are returned. Continue with after=nextAfter while hasMore is true. Sequence gaps may belong to another device Welcome and do not grant access to it. New or rejoining devices receive no pre-admission history. Examples use public zero-byte wire placeholders, not valid protocol ciphertext, private keys or cryptographic evidence.
@@ -28213,6 +28294,65 @@ export interface operations {
                      *     `false`.
                      */
                     "Idempotency-Replayed"?: "true";
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+            /** @description Authentication, authority, validation, conflict, capacity or temporary contention refusal. */
+            503: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    "Cache-Control"?: "no-store";
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    readConfidentialOperation: {
+        parameters: {
+            query: {
+                deviceId: string;
+                epoch: number;
+            };
+            header?: never;
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+                room_id: string;
+                operation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description The operation's recorded or derived outcome; no ciphertext or KeyPackage is returned. */
+            200: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfidentialOperationOutcome"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description Authentication, authority, validation, conflict, capacity or temporary contention refusal. */
+            405: {
+                headers: {
                     "X-Request-Id": components["headers"]["XRequestId"];
                     "Cache-Control"?: "no-store";
                     [name: string]: unknown;
