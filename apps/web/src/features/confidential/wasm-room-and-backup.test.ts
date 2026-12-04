@@ -1681,4 +1681,252 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
     bob.store.close()
     carol.store.close()
   })
+
+  it('keeps a parked commit through a failed add, withholds a recovered commit from a revoked recipient, and withholds send output after a revocation queued during CAS', async () => {
+    const alice = await provisionStoreBackedPeer(
+      OWNER_ALICE,
+      MEMBER_ALICE,
+      DEVICE_ALICE,
+      'alice-r2'
+    )
+    const bob = await provisionStoreBackedPeer(OWNER_BOB, MEMBER_BOB, DEVICE_BOB, 'bob-r2')
+    const carol = await provisionStoreBackedPeer(
+      OWNER_CAROL,
+      MEMBER_CAROL,
+      DEVICE_CAROL,
+      'carol-r2'
+    )
+    const keyPackageOf = async (peer: Awaited<ReturnType<typeof provisionStoreBackedPeer>>) => {
+      const dev = new BrowserConfidentialDevice(
+        peer.deviceHost,
+        peer.ownerId,
+        ORG_ID,
+        peer.membershipId,
+        peer.deviceId
+      )
+      await dev.openDevice(peer.publicKey, peer.generation, peer.sealedDevice, peer.seed)
+      const kp = (await dev.prepareKeyPackage()) as {
+        generation: number
+        keyPackage: Uint8Array
+        sealedDevice: Uint8Array
+      }
+      dev.close()
+      dev.free()
+      return kp
+    }
+    const bobKp = await keyPackageOf(bob)
+    const carolKp = await keyPackageOf(carol)
+
+    const ROOM_R2 = '0195f000-0000-7000-8000-000000000a01'
+    const aliceScope: ConfidentialScope = {
+      kind: 'room',
+      ownerId: alice.ownerId,
+      organisationId: ORG_ID,
+      membershipId: alice.membershipId,
+      devicePublicKey: alice.publicKeyHex,
+      roomId: ROOM_R2,
+    }
+    const acRoster = [
+      { deviceId: alice.deviceId, publicKey: alice.publicKey },
+      { deviceId: carol.deviceId, publicKey: carol.publicKey },
+    ]
+    const abcRoster = [...acRoster, { deviceId: bob.deviceId, publicKey: bob.publicKey }]
+    const aliceOnlyRoster = [{ deviceId: alice.deviceId, publicKey: alice.publicKey }]
+    const newAliceRoom = (opts?: Parameters<typeof alice.makeRoomHost>[1]) =>
+      new BrowserConfidentialRoom(
+        alice.makeRoomHost(ROOM_R2, opts),
+        alice.ownerId,
+        ORG_ID,
+        alice.membershipId,
+        ROOM_R2,
+        alice.deviceId
+      )
+
+    const aRoom = newAliceRoom()
+    const created = (await aRoom.createRoom(
+      alice.publicKey,
+      alice.generation,
+      alice.sealedDevice,
+      alice.seed,
+      [{ deviceId: carol.deviceId, publicKey: carol.publicKey, keyPackage: carolKp.keyPackage }]
+    )) as { welcome: Uint8Array; pendingCommitId: string }
+    await aRoom.confirmPendingCommit(created.pendingCommitId, 1)
+    const cRoom = new BrowserConfidentialRoom(
+      carol.makeRoomHost(ROOM_R2),
+      carol.ownerId,
+      ORG_ID,
+      carol.membershipId,
+      ROOM_R2,
+      carol.deviceId
+    )
+    await cRoom.joinRoom(
+      carol.publicKey,
+      carolKp.generation,
+      carolKp.sealedDevice,
+      carol.seed,
+      '0195f000-0000-7000-8000-000000000a02',
+      1,
+      1,
+      created.welcome,
+      acRoster
+    )
+
+    // 1. A failed epoch change leaves a parked confirmed commit exactly as it was.
+    // Carol's epoch-1 message (`seq = 2`) is still unread when Alice's rotation is confirmed
+    // at `seq = 3`, so the commit stays parked behind the gap.
+    const cMsg = (await cRoom.sealMessage(encoder.encode('unread-before-rotation'))) as {
+      epoch: number
+      ciphertext: Uint8Array
+    }
+    const aRot = (await aRoom.rotateEpoch(acRoster)) as { pendingCommitId: string }
+    await aRoom.confirmPendingCommit(aRot.pendingCommitId, 3)
+    expect(aRoom.pendingCommit()).toBeNull()
+    const genBeforeFailedAdd = aRoom.generation()
+    const storedBeforeFailedAdd = (await alice.store.read(aliceScope))!
+    // Bob's key package with its signature corrupted fails inside the staged MLS add.
+    const tamperedKp = new Uint8Array(bobKp.keyPackage)
+    tamperedKp[tamperedKp.length - 1] = tamperedKp[tamperedKp.length - 1]! ^ 0x01
+    await expect(
+      aRoom.addMembers(
+        [{ deviceId: bob.deviceId, publicKey: bob.publicKey, keyPackage: tamperedKp }],
+        abcRoster
+      )
+    ).rejects.toBe('Crypto')
+    expect(aRoom.generation()).toBe(genBeforeFailedAdd)
+    expect(aRoom.epoch()).toBe(2)
+    const storedAfterFailedAdd = (await alice.store.read(aliceScope))!
+    expect(storedAfterFailedAdd.generation).toBe(storedBeforeFailedAdd.generation)
+    expect(toHex(storedAfterFailedAdd.checkpoint)).toBe(toHex(storedBeforeFailedAdd.checkpoint))
+    // The commit is still parked (confirmed, so not abortable) and the gap still opens.
+    await expect(aRoom.abortPendingCommit(aRot.pendingCommitId, acRoster)).rejects.toBe('Conflict')
+    const openedGap = (await aRoom.openMessage(
+      carol.publicKey,
+      cMsg.epoch,
+      cMsg.ciphertext,
+      2
+    )) as {
+      plaintext: Uint8Array
+    }
+    expect(decoder.decode(openedGap.plaintext)).toBe('unread-before-rotation')
+    expect(((await aRoom.acknowledgeDelivery(2)) as { acknowledged: boolean }).acknowledged).toBe(
+      true
+    )
+
+    // 2. A recovered pending commit is never released to a recipient the fresh roster omits.
+    const added = (await aRoom.addMembers(
+      [{ deviceId: bob.deviceId, publicKey: bob.publicKey, keyPackage: bobKp.keyPackage }],
+      abcRoster
+    )) as { epoch: number; pendingCommitId: string }
+    expect(added.epoch).toBe(3)
+    aRoom.close()
+    aRoom.free()
+    const storedWithPending = (await alice.store.read(aliceScope))!
+    expect(storedWithPending.pendingSends).toHaveLength(1)
+
+    const aStillAuthorised = newAliceRoom()
+    const restoredFull = (await aStillAuthorised.restoreRoom(
+      alice.publicKey,
+      3,
+      storedWithPending.generation,
+      storedWithPending.checkpoint,
+      alice.seed,
+      abcRoster
+    )) as { hasPendingCommit: boolean }
+    expect(restoredFull.hasPendingCommit).toBe(true)
+    const releasable = aStillAuthorised.pendingCommit() as {
+      id: string
+      welcome: Uint8Array | null
+    } | null
+    expect(releasable?.id).toBe(added.pendingCommitId)
+    expect(releasable?.welcome?.byteLength).toBeGreaterThan(0)
+    aStillAuthorised.close()
+    aStillAuthorised.free()
+
+    const aBobRevoked = newAliceRoom()
+    const restoredRevoked = (await aBobRevoked.restoreRoom(
+      alice.publicKey,
+      3,
+      storedWithPending.generation,
+      storedWithPending.checkpoint,
+      alice.seed,
+      acRoster
+    )) as { hasPendingCommit: boolean }
+    expect(restoredRevoked.hasPendingCommit).toBe(true)
+    expect(() => aBobRevoked.pendingCommit()).toThrow('UnauthorisedDevice')
+    // Withholding is a clean refusal: the handle stays usable and the host aborts the commit.
+    expect(aBobRevoked.epoch()).toBe(3)
+    await aBobRevoked.abortPendingCommit(added.pendingCommitId, acRoster)
+    expect(aBobRevoked.pendingCommit()).toBeNull()
+    expect(aBobRevoked.epoch()).toBe(2)
+    aBobRevoked.close()
+    aBobRevoked.free()
+
+    // 3. A revocation queued while the send's CAS is in flight withholds the output. The ratchet
+    // advance is already durable and stands; the handle applies the revocation and stays usable.
+    let revokeDuringWrite: (() => void) | undefined
+    const sends: [string, (room: BrowserConfidentialRoom) => Promise<unknown>][] = [
+      ['mls', (room) => room.sealMessage(encoder.encode('withheld-mls'))],
+      ['megolm-key', (room) => room.sealMegolmSessionKey(false)],
+      ['megolm-message', (room) => room.sealMegolmMessage(encoder.encode('withheld-megolm'))],
+    ]
+    for (const [label, send] of sends) {
+      const stored = (await alice.store.read(aliceScope))!
+      const room = newAliceRoom({ onRoomStoreWriteStarted: () => revokeDuringWrite?.() })
+      await room.restoreRoom(
+        alice.publicKey,
+        2,
+        stored.generation,
+        stored.checkpoint,
+        alice.seed,
+        acRoster
+      )
+      revokeDuringWrite = () => {
+        revokeDuringWrite = undefined
+        expect(() => room.rotateEpoch(aliceOnlyRoster)).toThrow('Busy')
+      }
+      await expect(send(room), label).rejects.toBe('UnauthorisedDevice')
+      expect(revokeDuringWrite, label).toBeUndefined()
+      expect((await alice.store.read(aliceScope))!.generation, label).toBe(stored.generation + 1)
+      expect(room.generation(), label).toBe(stored.generation + 1)
+      expect(room.epoch(), label).toBe(2)
+      room.close()
+      room.free()
+    }
+
+    // The same holds for an epoch change: the staged commit is durable in the outbox, but neither
+    // the commit nor its signed request leaves WASM, `pendingCommit()` refuses it, and the host
+    // aborts it by the outbox id.
+    const storedBeforeRotation = (await alice.store.read(aliceScope))!
+    const aRotating = newAliceRoom({ onRoomStoreWriteStarted: () => revokeDuringWrite?.() })
+    await aRotating.restoreRoom(
+      alice.publicKey,
+      2,
+      storedBeforeRotation.generation,
+      storedBeforeRotation.checkpoint,
+      alice.seed,
+      acRoster
+    )
+    revokeDuringWrite = () => {
+      revokeDuringWrite = undefined
+      expect(() => aRotating.rotateEpoch(aliceOnlyRoster)).toThrow('Busy')
+    }
+    await expect(aRotating.rotateEpoch(acRoster)).rejects.toBe('UnauthorisedDevice')
+    expect(revokeDuringWrite).toBeUndefined()
+    const storedWithheldRotation = (await alice.store.read(aliceScope))!
+    expect(storedWithheldRotation.generation).toBe(storedBeforeRotation.generation + 1)
+    expect(storedWithheldRotation.pendingSends).toHaveLength(1)
+    expect(aRotating.epoch()).toBe(3)
+    expect(() => aRotating.pendingCommit()).toThrow('UnauthorisedDevice')
+    await aRotating.abortPendingCommit(storedWithheldRotation.pendingSends[0]!.id, aliceOnlyRoster)
+    expect(aRotating.pendingCommit()).toBeNull()
+    expect(aRotating.epoch()).toBe(2)
+    aRotating.close()
+    aRotating.free()
+
+    cRoom.close()
+    cRoom.free()
+    alice.store.close()
+    bob.store.close()
+    carol.store.close()
+  })
 })

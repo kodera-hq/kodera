@@ -191,6 +191,17 @@ impl RoomOp {
         self.check_deferred_pre_cas(live, true)
     }
 
+    /// Final authority check before an outbound send or epoch change crosses the
+    /// WASM boundary. A roster queued while the CAS was in flight that revokes a
+    /// peer withholds the ciphertext, signed request, commit and Welcome: the
+    /// durable write stands and the clean `finish` applies the revocation, but no
+    /// output reaches a leaf set this device already knows is no longer
+    /// authorised. A staged commit withheld this way is then refused by
+    /// `pendingCommit` as well, and the host aborts it.
+    fn release_send_after_cas(&self, live: &LiveRoom) -> Result<(), RoomFailure> {
+        self.check_deferred_pre_cas(live, true)
+    }
+
     async fn cas_initial_room(
         &self,
         device_key: &Ed25519PublicKey,
@@ -992,6 +1003,18 @@ impl BrowserConfidentialRoom {
             else {
                 return Ok(JsValue::NULL);
             };
+            // Every leaf of the staged epoch receives the commit, and added leaves
+            // the Welcome. A restore under a fresh roster, or a later roster sync,
+            // that no longer authorises one of them withholds both: the host aborts
+            // the pending commit instead of publishing it to a revoked device.
+            let authorised: HashSet<Ed25519PublicKey> = live.roster.values().copied().collect();
+            let recipients = live
+                .session
+                .group_member_keys()
+                .map_err(RoomFailure::from)?;
+            if recipients.iter().any(|pk| !authorised.contains(pk)) {
+                return Err(RoomFailure::UnauthorisedDevice);
+            }
             let out = Object::new();
             set_prop(&out, "id", JsValue::from_str(pending.id.as_str()))?;
             set_prop(
@@ -1357,7 +1380,6 @@ impl BrowserConfidentialRoom {
                         return Err(err);
                     }
                 };
-                live.finalize_parked_commit();
                 let (rollback_kms1, rb_out, rb_in) =
                     live.capture_commit_rollback(&op.actor.binding, next_gen)?;
                 let auth_keys: HashSet<Ed25519PublicKey> = roster.values().copied().collect();
@@ -1429,6 +1451,7 @@ impl BrowserConfidentialRoom {
                         return Err(err);
                     }
                 };
+                live.finalize_parked_commit();
                 let rb_roster = std::mem::replace(&mut live.roster, roster.clone());
                 let rb_leaf = std::mem::replace(&mut live.leaf_directory, roster);
                 let rb_seen = std::mem::take(&mut live.seen_mls_digests);
@@ -1469,6 +1492,9 @@ impl BrowserConfidentialRoom {
                     Some((&pending_id, &req_body)),
                 )
                 .await?;
+                let release = op.release_send_after_cas(&live);
+                op.finish(live)?;
+                release?;
                 let out = Object::new();
                 set_prop(&out, "previousEpoch", JsValue::from_f64(prev_epoch as f64))?;
                 set_prop(&out, "epoch", JsValue::from_f64(bundle.epoch as f64))?;
@@ -1482,7 +1508,6 @@ impl BrowserConfidentialRoom {
                     JsValue::from_str(pending_id.as_str()),
                 )?;
                 set_prop(&out, "sealedRoom", output_bytes(kdr1.as_bytes())?.into())?;
-                op.finish(live)?;
                 Ok(out.into())
             }
             .await
@@ -1607,7 +1632,6 @@ impl BrowserConfidentialRoom {
                         return Err(err);
                     }
                 };
-                live.finalize_parked_commit();
                 let (rollback_kms1, rb_out, rb_in) =
                     live.capture_commit_rollback(&op.actor.binding, next_gen)?;
                 let auth_keys: HashSet<Ed25519PublicKey> = roster.values().copied().collect();
@@ -1673,6 +1697,7 @@ impl BrowserConfidentialRoom {
                         return Err(err);
                     }
                 };
+                live.finalize_parked_commit();
                 let rb_roster = std::mem::replace(&mut live.roster, roster.clone());
                 let rb_leaf = std::mem::replace(&mut live.leaf_directory, roster);
                 let rb_seen = std::mem::take(&mut live.seen_mls_digests);
@@ -1713,6 +1738,9 @@ impl BrowserConfidentialRoom {
                     Some((&pending_id, &req_body)),
                 )
                 .await?;
+                let release = op.release_send_after_cas(&live);
+                op.finish(live)?;
+                release?;
                 let out = Object::new();
                 set_prop(&out, "previousEpoch", JsValue::from_f64(prev_epoch as f64))?;
                 set_prop(&out, "epoch", JsValue::from_f64(bundle.epoch as f64))?;
@@ -1725,7 +1753,6 @@ impl BrowserConfidentialRoom {
                     JsValue::from_str(pending_id.as_str()),
                 )?;
                 set_prop(&out, "sealedRoom", output_bytes(kdr1.as_bytes())?.into())?;
-                op.finish(live)?;
                 Ok(out.into())
             }
             .await
@@ -1786,7 +1813,6 @@ impl BrowserConfidentialRoom {
                         return Err(err);
                     }
                 };
-                live.finalize_parked_commit();
                 let (rollback_kms1, rb_out, rb_in) =
                     live.capture_commit_rollback(&op.actor.binding, next_gen)?;
                 let auth_keys: HashSet<Ed25519PublicKey> = roster.values().copied().collect();
@@ -1849,6 +1875,7 @@ impl BrowserConfidentialRoom {
                         return Err(err);
                     }
                 };
+                live.finalize_parked_commit();
                 let rb_roster = std::mem::replace(&mut live.roster, roster.clone());
                 let rb_leaf = std::mem::replace(&mut live.leaf_directory, roster);
                 let rb_seen = std::mem::take(&mut live.seen_mls_digests);
@@ -1889,6 +1916,9 @@ impl BrowserConfidentialRoom {
                     Some((&pending_id, &req_body)),
                 )
                 .await?;
+                let release = op.release_send_after_cas(&live);
+                op.finish(live)?;
+                release?;
                 let out = Object::new();
                 set_prop(&out, "previousEpoch", JsValue::from_f64(prev_epoch as f64))?;
                 set_prop(&out, "epoch", JsValue::from_f64(bundle.epoch as f64))?;
@@ -1901,7 +1931,6 @@ impl BrowserConfidentialRoom {
                     JsValue::from_str(pending_id.as_str()),
                 )?;
                 set_prop(&out, "sealedRoom", output_bytes(kdr1.as_bytes())?.into())?;
-                op.finish(live)?;
                 Ok(out.into())
             }
             .await
@@ -2179,6 +2208,9 @@ impl BrowserConfidentialRoom {
                     None,
                 )
                 .await?;
+                let release = op.release_send_after_cas(&live);
+                op.finish(live)?;
+                release?;
                 let out = Object::new();
                 set_prop(&out, "epoch", JsValue::from_f64(envelope.epoch as f64))?;
                 set_prop(&out, "generation", JsValue::from_f64(next_gen as f64))?;
@@ -2198,7 +2230,6 @@ impl BrowserConfidentialRoom {
                     output_bytes(send_req.body())?.into(),
                 )?;
                 set_prop(&out, "sealedRoom", output_bytes(kdr1.as_bytes())?.into())?;
-                op.finish(live)?;
                 Ok(out.into())
             }
             .await
@@ -2662,6 +2693,9 @@ impl BrowserConfidentialRoom {
                     None,
                 )
                 .await?;
+                let release = op.release_send_after_cas(&live);
+                op.finish(live)?;
+                release?;
                 let out = Object::new();
                 set_prop(&out, "mlsEpoch", JsValue::from_f64(envelope.epoch as f64))?;
                 set_prop(&out, "megolmEpoch", JsValue::from_f64(megolm_epoch as f64))?;
@@ -2678,7 +2712,6 @@ impl BrowserConfidentialRoom {
                     output_bytes(send_req.body())?.into(),
                 )?;
                 set_prop(&out, "sealedRoom", output_bytes(kdr1.as_bytes())?.into())?;
-                op.finish(live)?;
                 Ok(out.into())
             }
             .await
@@ -3336,6 +3369,9 @@ impl BrowserConfidentialRoom {
                     None,
                 )
                 .await?;
+                let release = op.release_send_after_cas(&live);
+                op.finish(live)?;
+                release?;
                 let out = Object::new();
                 set_prop(&out, "megolmEpoch", JsValue::from_f64(packet.epoch as f64))?;
                 set_prop(&out, "sessionId", JsValue::from_str(&packet.session_id))?;
@@ -3347,7 +3383,6 @@ impl BrowserConfidentialRoom {
                     output_bytes(send_req.body())?.into(),
                 )?;
                 set_prop(&out, "sealedRoom", output_bytes(kdr1.as_bytes())?.into())?;
-                op.finish(live)?;
                 Ok(out.into())
             }
             .await

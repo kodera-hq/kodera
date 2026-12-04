@@ -28,15 +28,15 @@
     },
     {
       "path": "packages/kodera-rs/src/browser_room_bindings.rs",
-      "sha256": "d96dd25190dd693cbb4c56840aab8f72810a897ff3ed181fb0e62e8c685eb1ee"
+      "sha256": "f407fc3ee1be8f1a3cdfb4a0fb7a2d567a48c9bd84c73af410180300a69c121c"
     },
     {
       "path": "packages/kodera-rs/src/browser_room_host.rs",
-      "sha256": "827749805886860118ceb51cc7e049918b46b9ba21eca84c636b19d5cbb1231e"
+      "sha256": "7a25f17c26cca1ed09851dc907c2d12948d8a8ff070cc3d572cf26ac038ad193"
     },
     {
       "path": "packages/kodera-rs/src/browser_room_state.rs",
-      "sha256": "5a04a332b82ead0aacb8580a71f87e7e549afa8b1e0a938cad636b1e827307d6"
+      "sha256": "c5c0cfb8d27feedb85ce8ab31dfcbce7f97f34b2482d527b58ae28641b30393a"
     },
     {
       "path": "packages/kodera-rs/src/device_http_record.rs",
@@ -612,8 +612,8 @@
     },
     {
       "path": "kodera_rs_bg.wasm",
-      "bytes": 3992374,
-      "sha256": "1f2a2a900f0cac9efd2fca6b8b3f4f19f0dbe7e3eabb740b878f5c2b8d8aca79"
+      "bytes": 3993058,
+      "sha256": "05cc372ecccf6bf8f228b07d51db2c4396f9d63c91fd6af9225682819edfda9a"
     },
     {
       "path": "kodera_rs_bg.wasm.d.ts",

@@ -15,6 +15,11 @@
 //! cannot be undone: the actor then quarantines without releasing any output,
 //! and the host may publish a stored pending send only through
 //! `pendingCommit()` after `restoreRoom` re-validates it against a fresh roster.
+//! `pendingCommit()` refuses with `UnauthorisedDevice`, releasing nothing, while
+//! any leaf of the staged epoch is outside the current authorised roster; the
+//! host then calls `abortPendingCommit` with the outbox id. A send or epoch
+//! change whose CAS completed after a revocation was queued likewise rejects
+//! with `UnauthorisedDevice` and withholds its output; its durable write stands.
 
 use std::collections::{BTreeMap, HashSet};
 

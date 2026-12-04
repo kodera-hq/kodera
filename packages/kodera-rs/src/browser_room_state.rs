@@ -819,10 +819,13 @@ impl LiveRoom {
 
     /// A commit confirmed across a sequence gap stays parked so that peers'
     /// earlier previous-epoch messages still open through the historical
-    /// checkpoint. Starting a new local epoch change ends that catch-up window:
+    /// checkpoint. Staging a new local epoch change ends that catch-up window:
     /// the host drains the ordered feed through the confirmed sequence first.
     /// A gap made only of this device's own sends is never read back, so without
-    /// this the parked commit would block every later epoch change.
+    /// this the parked commit would block every later epoch change. Callers run
+    /// it only once the new commit is built and about to replace `pending_commit`,
+    /// so an epoch change refused or failed before that point leaves the parked
+    /// commit, its checkpoint and the read cursor exactly as they were.
     pub(super) fn finalize_parked_commit(&mut self) {
         if let Some(cs) = self
             .pending_commit
