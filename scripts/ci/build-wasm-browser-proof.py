@@ -635,6 +635,8 @@ def component_sources(repo):
         'packages/kodera-rs/src/lib.rs', 'packages/kodera-rs/src/browser_bindings.rs',
         'packages/kodera-rs/src/browser_room_state.rs',
         'packages/kodera-rs/src/browser_room_bindings.rs',
+        'packages/kodera-rs/src/browser_room_host.rs',
+        'packages/kodera-rs/src/browser_device_bindings.rs',
         'packages/kodera-rs/src/device_http_record.rs',
     )
     result = {}

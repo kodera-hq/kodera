@@ -163,13 +163,19 @@ interface StoreBackedPeer {
   }
   makeRoomHost: (
     roomId?: string,
-    opts?: { current?: () => boolean; failRoomCas?: () => boolean }
+    opts?: {
+      current?: () => boolean
+      failRoomCas?: () => boolean
+      onBeforeRoomStoreWrite?: () => Promise<void> | void
+      onRoomStoreWriteStarted?: () => void
+    }
   ) => {
     checkCurrent: () => boolean
     compareAndSwapInitialRoom: (
       metadataJson: string,
       sealedDevice: Uint8Array,
-      sealedRoom: Uint8Array
+      sealedRoom: Uint8Array,
+      signal?: AbortSignal
     ) => Promise<{
       deviceGeneration: number
       roomGeneration: number
@@ -179,7 +185,8 @@ interface StoreBackedPeer {
     compareAndSwapRoom: (
       metadataJson: string,
       sealedRoom: Uint8Array,
-      pendingSends: { id: string; ciphertext: Uint8Array }[]
+      pendingSends: { id: string; ciphertext: Uint8Array }[],
+      signal?: AbortSignal
     ) => Promise<{
       roomGeneration: number
       sealedRoomSha256: string
@@ -295,6 +302,7 @@ async function provisionStoreBackedPeer(
       current?: () => boolean
       failRoomCas?: () => boolean
       onBeforeRoomStoreWrite?: () => Promise<void> | void
+      onRoomStoreWriteStarted?: () => void
     }
   ) => {
     const roomScope: ConfidentialScope = {
@@ -330,19 +338,22 @@ async function provisionStoreBackedPeer(
         const roomSha = await sha256Hex(roomCopy)
         expect(devSha).toBe(meta.sealedDeviceSha256)
         expect(roomSha).toBe(meta.sealedRoomSha256)
-        if (signal?.aborted) throw new Error('Context')
-        const [dGen, rGen] = await store.compareAndSwap([
-          {
-            scope: deviceScope,
-            expectedGeneration: meta.expectedDeviceGeneration,
-            state: { checkpoint: wrapKwe1(vaultIdBytes, seed, devCopy), pendingSends: [] },
-          },
-          {
-            scope: roomScope,
-            expectedGeneration: meta.expectedRoomGeneration,
-            state: { checkpoint: roomCopy, pendingSends: [] },
-          },
-        ])
+        // The engine's abort signal fences the store until the IndexedDB commit.
+        const [dGen, rGen] = await store.compareAndSwap(
+          [
+            {
+              scope: deviceScope,
+              expectedGeneration: meta.expectedDeviceGeneration,
+              state: { checkpoint: wrapKwe1(vaultIdBytes, seed, devCopy), pendingSends: [] },
+            },
+            {
+              scope: roomScope,
+              expectedGeneration: meta.expectedRoomGeneration,
+              state: { checkpoint: roomCopy, pendingSends: [] },
+            },
+          ],
+          { signal }
+        )
         return {
           deviceGeneration: dGen!,
           roomGeneration: rGen!,
@@ -379,14 +390,20 @@ async function provisionStoreBackedPeer(
         expect(pendingId).toBe(meta.pendingSendId)
         expect(pendingSha).toBe(meta.pendingSendSha256)
         await opts?.onBeforeRoomStoreWrite?.()
-        if (signal?.aborted) throw new Error('Context')
-        const [rGen] = await store.compareAndSwap([
-          {
-            scope: roomScope,
-            expectedGeneration: meta.expectedRoomGeneration,
-            state: { checkpoint: roomCopy, pendingSends: mappedPending },
-          },
-        ])
+        // The engine's abort signal fences the store until the IndexedDB commit; the host
+        // itself never re-checks it, so a refused write proves the storage-level fence.
+        const writing = store.compareAndSwap(
+          [
+            {
+              scope: roomScope,
+              expectedGeneration: meta.expectedRoomGeneration,
+              state: { checkpoint: roomCopy, pendingSends: mappedPending },
+            },
+          ],
+          { signal }
+        )
+        opts?.onRoomStoreWriteStarted?.()
+        const [rGen] = await writing
         return {
           roomGeneration: rGen!,
           sealedRoomSha256: roomSha,
@@ -1145,7 +1162,11 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
       commitRequestBody: Uint8Array
       pendingCommitId: string
     }
+    // Alice never reads back her own sends at `seq = 2..5`, so this confirmation crosses a
+    // gap and stays parked for late previous-epoch peer messages; her next epoch change
+    // (`removeMembers` below) finalizes it instead of failing `Conflict` forever.
     await aliceRecovered.confirmPendingCommit(removed.pendingCommitId, 6)
+    expect(aliceRecovered.pendingCommit()).toBeNull()
     await carolRoom.applyCommit(removed.commit, 6, postRemovalRoster)
     expect(carolRoom.epoch()).toBe(2)
 
@@ -1195,10 +1216,15 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
     // 7. Concurrent peer-revocation while `Busy` is queued in `deferred_roster` and applied upon
     // completion of the in-flight operation; `removeMembers` then evicts Carol, and empty `[]`
     // roster immediately quarantines the self-revoked room handle!
+    // The queued revocation is known before the in-flight seal touches the ratchet, so the seal
+    // is refused cleanly (no ciphertext readable by revoked Carol is released, nothing is
+    // quarantined) and the revocation is applied when the operation completes.
     const aliceOnlyRoster = [{ deviceId: alice.deviceId, publicKey: alice.publicKey }]
+    const genBeforeRevokedSeal = aliceRecovered.generation()
     const inflightSeal = aliceRecovered.sealMessage(encoder.encode('pre-revocation-inflight'))
     expect(() => aliceRecovered.applyCommit(new Uint8Array(4), 9, aliceOnlyRoster)).toThrow('Busy')
-    await inflightSeal
+    await expect(inflightSeal).rejects.toBe('UnauthorisedDevice')
+    expect(aliceRecovered.generation()).toBe(genBeforeRevokedSeal)
     expect(() => aliceRecovered.exportSecret('kodera-livekit-media-v1')).toThrow(
       'UnauthorisedDevice'
     )
@@ -1289,7 +1315,7 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
       bob.deviceId
     )
     await bobDev.openDevice(bob.publicKey, bob.generation, bob.sealedDevice, bob.seed)
-    const bobKp = (await bobDev.prepareKeyPackage(4_102_444_800)) as {
+    const bobKp = (await bobDev.prepareKeyPackage()) as {
       generation: number
       keyPackage: Uint8Array
       sealedDevice: Uint8Array
@@ -1302,7 +1328,7 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
       carol.deviceId
     )
     await carolDev.openDevice(carol.publicKey, carol.generation, carol.sealedDevice, carol.seed)
-    const carolKp = (await carolDev.prepareKeyPackage(4_102_444_800)) as {
+    const carolKp = (await carolDev.prepareKeyPackage()) as {
       generation: number
       keyPackage: Uint8Array
       sealedDevice: Uint8Array
@@ -1414,6 +1440,7 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
         ]
       )
     ).rejects.toBe('Storage')
+    expect(midCasHook).toBeUndefined()
     // Verify host CAS was aborted via AbortSignal before IndexedDB write: stored generation & pendingSends unchanged!
     const storedAfterAbortedCas = await bob.store.read(bobScope)
     expect(storedAfterAbortedCas?.generation).toBe(genBeforeAddConflict)
@@ -1421,6 +1448,54 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
     expect(() => bSoleSurvivor.epoch()).toThrow('RestoreRequired')
     bSoleSurvivor.close()
     bSoleSurvivor.free()
+
+    // The same conflict raised after the host already handed the checkpoint and the signed
+    // commit + Welcome to storage (store write in flight, host no longer looking at the signal)
+    // is still fenced by the store itself: IndexedDB keeps the previous generation and outbox.
+    let writeStartedHook: (() => void) | undefined
+    const bRestored = new BrowserConfidentialRoom(
+      bob.makeRoomHost(ROOM_ID, { onRoomStoreWriteStarted: () => writeStartedHook?.() }),
+      bob.ownerId,
+      ORG_ID,
+      bob.membershipId,
+      ROOM_ID,
+      bob.deviceId
+    )
+    const storedBeforeRetry = (await bob.store.read(bobScope))!
+    await bRestored.restoreRoom(
+      bob.publicKey,
+      2,
+      storedBeforeRetry.generation,
+      storedBeforeRetry.checkpoint,
+      bob.seed,
+      bobOnlyRoster
+    )
+    writeStartedHook = () => {
+      writeStartedHook = undefined
+      expect(() =>
+        bRestored.rotateEpoch([
+          { deviceId: bob.deviceId, publicKey: bob.publicKey },
+          { deviceId: carol.deviceId, publicKey: alice.publicKey },
+        ])
+      ).toThrow('UnauthorisedDevice')
+    }
+    await expect(
+      bRestored.addMembers(
+        [{ deviceId: carol.deviceId, publicKey: carol.publicKey, keyPackage: carolKp.keyPackage }],
+        [
+          { deviceId: bob.deviceId, publicKey: bob.publicKey },
+          { deviceId: carol.deviceId, publicKey: carol.publicKey },
+        ]
+      )
+    ).rejects.toBe('Storage')
+    expect(writeStartedHook).toBeUndefined()
+    const storedAfterInflightAbort = await bob.store.read(bobScope)
+    expect(storedAfterInflightAbort?.generation).toBe(genBeforeAddConflict)
+    expect(toHex(storedAfterInflightAbort!.checkpoint)).toBe(toHex(storedBeforeRetry.checkpoint))
+    expect(storedAfterInflightAbort?.pendingSends).toEqual([])
+    expect(() => bRestored.epoch()).toThrow('RestoreRequired')
+    bRestored.close()
+    bRestored.free()
 
     // 3. Out-of-order `confirmPendingCommit` gap (`seq = 6` confirmed while `last_sequence == 1` before
     // earlier `epoch = 1` messages `seq = 2` and `seq = 3`) + pipelined unacknowledged delivery receipts!
@@ -1434,7 +1509,7 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
       carol.deviceId
     )
     const carolCurrentVault = await carol.store.read({
-      kind: 'device',
+      kind: 'device-vault',
       ownerId: carol.ownerId,
       organisationId: ORG_ID,
       membershipId: carol.membershipId,
@@ -1446,7 +1521,7 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
       carolCurrentVault!.checkpoint,
       null
     )
-    const carolKp2 = (await carolDev2.prepareKeyPackage(4_102_444_800)) as {
+    const carolKp2 = (await carolDev2.prepareKeyPackage()) as {
       generation: number
       keyPackage: Uint8Array
       sealedDevice: Uint8Array
@@ -1455,7 +1530,7 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
     carolDev2.free()
 
     const aliceVault2 = await alice.store.read({
-      kind: 'device',
+      kind: 'device-vault',
       ownerId: alice.ownerId,
       organisationId: ORG_ID,
       membershipId: alice.membershipId,

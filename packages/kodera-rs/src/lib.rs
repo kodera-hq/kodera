@@ -104,7 +104,19 @@ mod browser_bindings;
     target_arch = "wasm32",
     target_os = "unknown"
 ))]
+mod browser_device_bindings;
+#[cfg(all(
+    feature = "browser-bindings",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
 mod browser_room_bindings;
+#[cfg(all(
+    feature = "browser-bindings",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+mod browser_room_host;
 #[cfg(all(
     feature = "browser-bindings",
     target_arch = "wasm32",
@@ -122,7 +134,13 @@ pub use browser_bindings::{BrowserMlsDevice, BrowserMlsHttpDevice};
     target_arch = "wasm32",
     target_os = "unknown"
 ))]
-pub use browser_room_bindings::{BrowserConfidentialDevice, BrowserConfidentialRoom};
+pub use browser_device_bindings::BrowserConfidentialDevice;
+#[cfg(all(
+    feature = "browser-bindings",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+pub use browser_room_bindings::BrowserConfidentialRoom;
 
 #[cfg(feature = "megolm-engine")]
 mod megolm_engine;

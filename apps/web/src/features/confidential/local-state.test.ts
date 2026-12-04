@@ -123,3 +123,91 @@ it('aborts an active confidential transaction during synchronous sign-out', asyn
   expect(abort).toHaveBeenCalled()
   await rejected
 })
+
+it('refuses or aborts a fenced compare-and-swap before it commits', async () => {
+  const idb = createTestVaultIndexedDb()
+  vi.stubGlobal('indexedDB', idb)
+  const opened = vi.spyOn(idb, 'open')
+  const store = await initializeConfidentialState(owner)
+  const db = opened.mock.results[0]!.value.result as IDBDatabase
+  const openTransaction = db.transaction.bind(db)
+  const scope = {
+    kind: 'room' as const,
+    ownerId: owner,
+    organisationId: owner,
+    membershipId: owner,
+    devicePublicKey: '42'.repeat(32),
+    roomId: owner,
+  }
+  const state = (byte: number) => ({
+    checkpoint: new Uint8Array([byte]),
+    pendingSends: [{ id: owner, ciphertext: new Uint8Array([byte, byte]) }],
+  })
+  expect(await store.compareAndSwap([{ scope, expectedGeneration: 0, state: state(1) }])).toEqual([
+    1,
+  ])
+  const unchanged = async () => {
+    const stored = await store.read(scope)
+    expect(stored?.generation).toBe(1)
+    expect(Array.from(stored!.checkpoint)).toEqual([1])
+    expect(Array.from(stored!.pendingSends[0]!.ciphertext)).toEqual([1, 1])
+  }
+
+  // Already aborted: refused before any encryption.
+  const early = new AbortController()
+  early.abort()
+  await expect(
+    store.compareAndSwap([{ scope, expectedGeneration: 1, state: state(2) }], {
+      signal: early.signal,
+    })
+  ).rejects.toMatchObject({ code: 'conflict' })
+  await unchanged()
+
+  // Aborted while encryption is suspended: refused before the readwrite transaction opens.
+  let release!: () => void
+  const held = new Promise<void>((resolve) => {
+    release = resolve
+  })
+  const encrypt = webcrypto.subtle.encrypt.bind(webcrypto.subtle)
+  const delayed = vi.spyOn(webcrypto.subtle, 'encrypt').mockImplementation(async (...args) => {
+    const ciphertext = await encrypt(...args)
+    await held
+    return ciphertext
+  })
+  const starting = vi.spyOn(db, 'transaction')
+  const mid = new AbortController()
+  const midWrite = store.compareAndSwap([{ scope, expectedGeneration: 1, state: state(3) }], {
+    signal: mid.signal,
+  })
+  const midRejected = expect(midWrite).rejects.toMatchObject({ code: 'conflict' })
+  await vi.waitFor(() => expect(delayed).toHaveBeenCalledOnce())
+  mid.abort()
+  release()
+  await midRejected
+  expect(starting.mock.calls.some(([, mode]) => mode === 'readwrite')).toBe(false)
+  delayed.mockRestore()
+  await unchanged()
+
+  // Aborted while the readwrite transaction is pending: the transaction is rolled back.
+  const late = new AbortController()
+  starting.mockClear()
+  starting.mockImplementation((...args) => {
+    const tx = openTransaction(...args)
+    if (args[1] === 'readwrite') queueMicrotask(() => late.abort())
+    return tx
+  })
+  await expect(
+    store.compareAndSwap([{ scope, expectedGeneration: 1, state: state(4) }], {
+      signal: late.signal,
+    })
+  ).rejects.toMatchObject({ code: 'conflict' })
+  expect(starting.mock.calls.some(([, mode]) => mode === 'readwrite')).toBe(true)
+  starting.mockRestore()
+  await unchanged()
+
+  // An unfenced write still commits at the next generation.
+  expect(await store.compareAndSwap([{ scope, expectedGeneration: 1, state: state(5) }])).toEqual([
+    2,
+  ])
+  store.close()
+})
