@@ -1,7 +1,6 @@
 // @vitest-environment node
 // Actual configured policy controls; no replacement parser or source rewriting.
 import { ESLint } from 'eslint'
-import type { Linter } from 'eslint'
 import { readFile, readdir } from 'node:fs/promises'
 import { join } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -138,7 +137,7 @@ describe('configured confidential device native exception', () => {
   it('strictly bans native and globalThis fetch in sibling src/api modules including dispatchGuard.ts', async () => {
     for (const relative of ['../../../src/api/dispatchGuard.ts', '../../../src/api/mutations.ts']) {
       const target = fileURLToPath(new URL(relative, import.meta.url))
-      const configured: Linter.Config | undefined = await lint.calculateConfigForFile(target)
+      const configured = await lint.calculateConfigForFile(target)
       expect(configured?.rules?.[nativeRule]).toBeUndefined()
       refused(
         await one(lint, "export const call = () => fetch('https://core.invalid/')\n", target),
@@ -162,16 +161,17 @@ describe('configured internal dispatcher import boundary', () => {
   it('audits actual production imports with the configured rule and inline disabling ignored', async () => {
     // This test is the non-overridable import-policy gate. Ordinary lint keeps
     // unrelated source suppressions; only this policy's diagnostics are judged.
-    const configured: Linter.Config | undefined = await lint.calculateConfigForFile(other)
+    const configured = await lint.calculateConfigForFile(other)
     if (!configured) throw new Error('DEVICE_POLICY_CONFIG_MISSING')
     const rule = configured.rules?.[importRule],
       workerRule = configured.rules?.[workerImportRule],
       plugin = configured.plugins?.kodera
+    // Calculated configurations normalize rule severities to numeric levels.
     const severity = Array.isArray(rule) ? rule[0] : rule
     const workerSeverity = Array.isArray(workerRule) ? workerRule[0] : workerRule
     if (
-      (severity !== 2 && severity !== 'error') ||
-      (workerSeverity !== 2 && workerSeverity !== 'error') ||
+      severity !== 2 ||
+      workerSeverity !== 2 ||
       !rule ||
       !workerRule ||
       !plugin?.rules?.['confidential-device-private-import'] ||

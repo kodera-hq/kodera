@@ -2,6 +2,8 @@
 node_modules/
 dist/
 dist-journey/
+dist-docs-browser/
+dist-command-composer/
 dist-smoke/
 coverage/
 *.tsbuildinfo

@@ -20,8 +20,9 @@ export default defineConfig({
       VITE_MOCK_UNSERVED: '1',
       VITE_TENANT_DOMAIN: 'kodera.test',
     },
+    // A sibling of dist survives parallel main builds; the strict port isolates the preview.
     command:
-      'VITE_ENABLE_MSW=1 VITE_AUTH_MODE=mock npx vite build --outDir dist/command-composer && npx vite preview --outDir dist/command-composer --host 127.0.0.1 --port 5193 --strictPort',
+      'VITE_ENABLE_MSW=1 VITE_AUTH_MODE=mock npx vite build --outDir dist-command-composer --bypass-lock && npx vite preview --outDir dist-command-composer --host 127.0.0.1 --port 5193 --strictPort --bypass-lock',
     url: 'http://127.0.0.1:5193',
     reuseExistingServer: false,
     timeout: 90_000,
