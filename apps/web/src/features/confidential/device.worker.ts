@@ -152,18 +152,17 @@ let startupTimer: ReturnType<typeof setTimeout> | undefined
 // Additive room-host seam: only worker-local native actors may provision these ports.
 // A future room host must close on roster revocation and publish after each accepted commit.
 const roomHandoffs = new Set<ReturnType<typeof createRoomEpochHandoff>>()
-export function provisionRoomEpochHandoff(room: BrowserConfidentialRoom, roomId: string) {
+export function provisionRoomEpochHandoff(
+  room: BrowserConfidentialRoom,
+  roomId: string,
+  scopeKey: string
+) {
   need(alive)
-  const handoff = createRoomEpochHandoff(room, roomId)
+  const handoff = createRoomEpochHandoff(room, roomId, scopeKey, () => roomHandoffs.delete(handoff))
   roomHandoffs.add(handoff)
-  return Object.freeze({
-    ...handoff,
-    close() {
-      handoff.close()
-      roomHandoffs.delete(handoff)
-    },
-  })
+  return handoff
 }
+
 function fail(code: DeviceWorkerCode): never {
   throw new Refusal(code)
 }

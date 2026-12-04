@@ -40,3 +40,8 @@ The worker-only [room epoch handoff](../confidential/collab-crypto-handoff.spec.
 native KDE1 exports and bounded rollover. The cipher's public epoch follows installation; this
 session's grant/policy remains fixed. A controller must replace it with a matching relay grant
 and policy after rotation. Epoch mismatch continues to quarantine the existing session.
+
+Expected KDE1 epoch timing refusals carry `CollabFrameDroppedError`. Send, checkpoint and open
+paths discard that operation while the granted cipher authority still matches. Actual grant/epoch
+mismatch and integrity failures still quarantine the Pages session; its consumer close leaves
+other documents and the room media handoff active.

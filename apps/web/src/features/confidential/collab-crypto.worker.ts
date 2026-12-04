@@ -1,4 +1,5 @@
 // Worker-only confidential Yjs frame envelope and port host.
+import { CollabFrameDroppedError } from './collab-crypto-errors'
 import {
   WorkerFrameCryptor,
   fields,
@@ -155,13 +156,21 @@ export function createCollabCryptoSession(
     seal: (frame: Uint8Array, options?: CollabSealOptions) => {
       need(!closed)
       const active = current
-      return active.seal(frame, options).then((result) => {
-        if (closed || current !== active) {
-          result.fill(0)
-          need(false)
+      return active.seal(frame, options).then(
+        (result) => {
+          if (closed || current !== active) {
+            result.fill(0)
+            need(!closed)
+            throw new CollabFrameDroppedError('epoch-changed')
+          }
+          return result
+        },
+        (error: unknown) => {
+          need(!closed)
+          if (current !== active) throw new CollabFrameDroppedError('epoch-changed')
+          throw error
         }
-        return result
-      })
+      )
     },
     open: async (frame: Uint8Array) => {
       const copy = ownedBytes(frame, 35, 1024 * 1024 + 2048)
@@ -180,10 +189,22 @@ export function createCollabCryptoSession(
         )
         integer(meta.epoch)
         const slot = meta.epoch === current.epoch ? current : previous?.session
-        need(slot && slot.epoch === meta.epoch)
-        result = await slot.open(copy)
+        if (!slot || slot.epoch !== meta.epoch)
+          throw new CollabFrameDroppedError('epoch-unavailable')
+        try {
+          result = await slot.open(copy)
+        } catch (error) {
+          need(!closed)
+          if (!slot.isActive() || (slot !== current && slot !== previous?.session)) {
+            throw new CollabFrameDroppedError('epoch-changed')
+          }
+          throw error
+        }
         if (previous && now() >= previous.expires) purge()
-        need(!closed && slot.isActive() && (slot === current || slot === previous?.session))
+        need(!closed)
+        if (!slot.isActive() || (slot !== current && slot !== previous?.session)) {
+          throw new CollabFrameDroppedError('epoch-changed')
+        }
         const output = result
         result = undefined
         return output
@@ -239,13 +260,15 @@ export function hostCollabCryptoSession(
     } catch {
       /* Already retired. */
     }
+    try {
+      control.postMessage({ kind: 'closed' })
+    } catch {
+      /* Control already lost. */
+    }
     control.close()
     epochPort.close()
   }
-  const refuse = () => {
-    if (!closed) control.postMessage({ kind: 'closed' })
-    close()
-  }
+  const refuse = close
   epochPort.onmessage = (event: MessageEvent<unknown>) => {
     let secret: Uint8Array<ArrayBuffer> | undefined
     try {
@@ -330,8 +353,10 @@ export function hostCollabCryptoSession(
           need(!closed && active.isActive())
           control.postMessage({ kind: 'result', id, frame: output }, [output.buffer])
           output = undefined
-        } catch {
-          refuse()
+        } catch (error) {
+          if (!closed && active.isActive() && error instanceof CollabFrameDroppedError) {
+            control.postMessage({ kind: 'dropped', id, code: error.code })
+          } else refuse()
         } finally {
           frame.fill(0)
           output?.fill(0)
@@ -346,6 +371,7 @@ export function hostCollabCryptoSession(
   epochPort.onmessageerror = refuse
   control.start()
   epochPort.start()
+  epochPort.postMessage({ kind: 'hello' })
   return close
 }
 /** Worker-side deterministic adapter: the returned port carries public frames only. */

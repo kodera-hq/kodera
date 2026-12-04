@@ -969,8 +969,8 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
     expect(toHex(carolRoom.exportSecret('kodera-livekit-media-v1'))).toBe(toHex(mediaEpoch1))
 
     // Worker-only handoff proof uses actual native exports, not a supplied key DTO.
-    const handoffAlice = createRoomEpochHandoff(aliceRecovered, ROOM_ID)
-    const handoffBob = createRoomEpochHandoff(bobRoom, ROOM_ID)
+    const handoffAlice = createRoomEpochHandoff(aliceRecovered, ROOM_ID, ORG_ID)
+    const handoffBob = createRoomEpochHandoff(bobRoom, ROOM_ID, ORG_ID)
     const collabScope = { scopeKey: ORG_ID, documentId: CHANNEL_ID, epoch: 1, senderClientId: 11 }
     const bobScope = { ...collabScope, senderClientId: 22 }
     const aliceCipher = createConfidentialCollabCipherFromPort(

@@ -43,5 +43,9 @@ a confidential-capable relay and authenticated epoch source must explicitly prov
 The worker-only [room handoff contract](collab-crypto-handoff.spec.md) provisions native exports
 with `kodera-docs-collab-v1`. A current epoch sends; one preceding receive slot survives for at
 most 2000 ms, with immediate purge on installed member-removal rotation. Unknown epochs refuse
-without export or fallback. Public epoch notifications update the client getter; existing Pages
+without export or fallback. Unavailable epochs and operations invalidated by rotation return a
+typed non-fatal `CollabFrameDroppedError`; the worker and client remain available for subsequent
+frames. Integrity/replay/authority failures still close that consumer. Pages ignores typed drops
+while its granted authority matches; epoch mismatch still quarantines that Pages consumer.
+Public epoch notifications update the client getter; existing Pages
 relay grants still require a matching new session after epoch change.

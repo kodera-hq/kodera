@@ -1,3 +1,5 @@
+import { CollabFrameDroppedError } from './collab-crypto-errors'
+export { CollabFrameDroppedError, type CollabFrameDropCode } from './collab-crypto-errors'
 export interface ConfidentialCollabSealOptions {
   readonly checkpoint?: boolean | undefined
   readonly sequence?: number | undefined
@@ -73,11 +75,7 @@ function copyFrame(frame: Uint8Array): Uint8Array<ArrayBuffer> {
   return new Uint8Array(new Uint8Array(buffer, offset, length))
 }
 /** Public-frame RPC only. The epoch port transfers directly to the dedicated worker. */
-function portClient(
-  context: ConfidentialCollabContext,
-  port: MessagePort,
-  retire: () => void = () => {}
-) {
+function portClient(context: ConfidentialCollabContext, port: MessagePort, retire?: () => void) {
   context = captureContext(context)
   let active = true,
     ready = false,
@@ -98,6 +96,12 @@ function portClient(
     }
   >()
   let queue = Promise.resolve()
+  let retirementTimer: ReturnType<typeof setTimeout> | undefined
+  const finishRetirement = () => {
+    clearTimeout(retirementTimer)
+    port.close()
+    retire?.()
+  }
   const close = () => {
     if (!active) return
     active = false
@@ -108,14 +112,34 @@ function portClient(
       item.reject(new Error('Confidential collaboration closed.'))
     }
     pending.clear()
-    port.postMessage({ kind: 'close' })
-    port.close()
-    retire()
+    // Give the worker time to notify its producer before terminating it.
+    if (retire) retirementTimer = setTimeout(finishRetirement, 1000)
+    try {
+      port.postMessage({ kind: 'close' })
+    } catch {
+      finishRetirement()
+      return
+    }
+    if (!retire) port.close()
   }
   const startupTimer = setTimeout(close, 10000)
   port.onmessage = (event: MessageEvent<unknown>) => {
-    if (!active) return
-    const reply = event.data as { kind?: unknown; id?: unknown; frame?: unknown; epoch?: unknown }
+    if (!active) {
+      if ((event.data as { kind?: unknown })?.kind === 'closed') finishRetirement()
+      return
+    }
+    const reply = event.data as {
+      kind?: unknown
+      id?: unknown
+      frame?: unknown
+      epoch?: unknown
+      code?: unknown
+    }
+    if (reply?.kind === 'closed') {
+      close()
+      finishRetirement()
+      return
+    }
     if (reply?.kind === 'ready' && !ready) {
       ready = true
       clearTimeout(startupTimer)
@@ -128,6 +152,21 @@ function portClient(
         currentEpoch = epoch
         return
       }
+    }
+    if (
+      reply?.kind === 'dropped' &&
+      typeof reply.id === 'number' &&
+      (reply.code === 'epoch-changed' || reply.code === 'epoch-unavailable')
+    ) {
+      const item = pending.get(reply.id)
+      if (!item) {
+        close()
+        return
+      }
+      pending.delete(reply.id)
+      clearTimeout(item.timer)
+      item.reject(new CollabFrameDroppedError(reply.code))
+      return
     }
     if (
       reply?.kind !== 'result' ||

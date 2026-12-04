@@ -1048,12 +1048,16 @@ export function hostMediaCryptoSession(
       pipeline.abort.abort()
     }
     pipelines.clear()
+    try {
+      control.postMessage({ kind: 'closed' })
+    } catch {
+      /* Control already lost. */
+    }
     control.close()
     epochPort.close()
   }
   const refuse = () => {
     if (closed) return
-    control.postMessage({ kind: 'closed' })
     workerScope?.postMessage({
       kind: 'error',
       data: { error: new Error('Confidential media closed.') },
@@ -1348,6 +1352,7 @@ export function hostMediaCryptoSession(
   epochPort.onmessageerror = refuse
   control.start()
   epochPort.start()
+  epochPort.postMessage({ kind: 'hello' })
   return Object.freeze({ close, sdkMessage, transform })
 }
 

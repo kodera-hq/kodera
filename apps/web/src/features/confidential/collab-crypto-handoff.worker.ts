@@ -12,15 +12,27 @@ interface Room {
   exportSecret(domain: (typeof ROOM_EXPORT_LABELS)[keyof typeof ROOM_EXPORT_LABELS]): Uint8Array
 }
 type Context = ConfidentialCollabContext | ConfidentialMediaContext
+class ConsumerHandoffError extends Error {
+  constructor() {
+    super('Room epoch handoff consumer refused.')
+  }
+}
 
 /**
  * The trusted room host supplies the same roomId used to construct the native actor.
  * Call publish only after confirmed/accepted commits; close before revocation, rollback,
  * restore, or host retirement. Neither this handle nor the native actor crosses a port.
  */
-export function createRoomEpochHandoff(room: Room, roomId: string) {
+export function createRoomEpochHandoff(
+  room: Room,
+  roomId: string,
+  scopeKey: string,
+  onClose: () => void = () => {}
+) {
   text(roomId)
+  text(scopeKey)
   let closed = false
+  let publishing = false
   let epoch: number
   try {
     epoch = room.epoch()
@@ -32,7 +44,10 @@ export function createRoomEpochHandoff(room: Room, roomId: string) {
     port: MessagePort
     purpose: 'collab' | 'media'
     context: Context
+    hello: boolean
     installed: Promise<void>
+    resolveInitial: () => void
+    rejectInitial: (error: Error) => void
     pending?:
       | {
           epoch: number
@@ -43,23 +58,45 @@ export function createRoomEpochHandoff(room: Room, roomId: string) {
       | undefined
   }
   const consumers = new Set<Consumer>()
+  const retire = (consumer: Consumer, failed = false) => {
+    if (!consumers.has(consumer)) return
+    consumers.delete(consumer)
+    clearTimeout(consumer.pending?.timer)
+    // Normal retirement withdraws this consumer from any installation barrier.
+    if (failed) {
+      consumer.pending?.reject()
+      consumer.rejectInitial(new ConsumerHandoffError())
+      try {
+        consumer.port.postMessage({ kind: 'revoke' })
+      } catch {
+        /* Port already lost. */
+      }
+    } else {
+      consumer.pending?.resolve()
+      consumer.resolveInitial()
+    }
+    consumer.pending = undefined
+    consumer.port.onmessage = null
+    consumer.port.onmessageerror = null
+    consumer.port.close()
+  }
   const close = () => {
     if (closed) return
     closed = true
     for (const consumer of consumers) {
-      clearTimeout(consumer.pending?.timer)
+      consumer.rejectInitial(new Error('Room epoch handoff closed.'))
       consumer.pending?.reject()
-      consumer.pending = undefined
       try {
         consumer.port.postMessage({ kind: 'revoke' })
       } catch {
         /* Retirement remains final. */
       }
-      consumer.port.close()
+      retire(consumer)
     }
-    consumers.clear()
+    onClose()
   }
-  function send(consumer: Consumer, initial: boolean, memberRemoved: boolean): Promise<void> {
+  async function send(consumer: Consumer, initial: boolean, memberRemoved: boolean): Promise<void> {
+    let delivery = false
     let exported: Uint8Array | undefined
     let secret: Uint8Array<ArrayBuffer> | undefined
     try {
@@ -69,12 +106,14 @@ export function createRoomEpochHandoff(room: Room, roomId: string) {
       // Wipe the WASM-to-JS output before transferring our exactly sized allocation.
       exported.fill(0)
       need(room.epoch() === epoch && !closed)
+      delivery = true
       const installed = new Promise<void>((resolve, reject) => {
         consumer.pending = {
           epoch,
           resolve,
-          reject: () => reject(new Error('Room epoch handoff closed.')),
-          timer: setTimeout(close, 10000),
+          reject: () =>
+            reject(closed ? new Error('Room epoch handoff closed.') : new ConsumerHandoffError()),
+          timer: setTimeout(() => retire(consumer, true), 10000),
         }
       })
       // Attaching is synchronous; keep startup refusal handled until the host awaits publish.
@@ -92,6 +131,10 @@ export function createRoomEpochHandoff(room: Room, roomId: string) {
       )
       return installed
     } catch {
+      if (delivery && !closed) {
+        retire(consumer, true)
+        throw new ConsumerHandoffError()
+      }
       close()
       throw new Error('Room epoch handoff closed.')
     } finally {
@@ -102,7 +145,7 @@ export function createRoomEpochHandoff(room: Room, roomId: string) {
   function attach(purpose: Consumer['purpose'], input: unknown): MessagePort {
     let channel: MessageChannel | undefined
     try {
-      need(!closed && consumers.size < 32 && room.epoch() === epoch)
+      need(!closed && !publishing && consumers.size < 32 && room.epoch() === epoch)
       const value = fields(
         input,
         purpose === 'collab'
@@ -112,6 +155,7 @@ export function createRoomEpochHandoff(room: Room, roomId: string) {
       integer(value.epoch)
       need(value.epoch === epoch)
       if (purpose === 'collab') {
+        need(value.scopeKey === scopeKey)
         text(value.scopeKey)
         text(value.documentId)
         integer(value.senderClientId)
@@ -120,15 +164,38 @@ export function createRoomEpochHandoff(room: Room, roomId: string) {
         text(value.participantIdentity)
       }
       channel = new MessageChannel()
+      let resolveInitial!: () => void, rejectInitial!: (error: Error) => void
+      const installed = new Promise<void>((resolve, reject) => {
+        resolveInitial = resolve
+        rejectInitial = reject
+      })
+      void installed.catch(() => undefined)
       const consumer: Consumer = {
         port: channel.port1,
         purpose,
-        installed: Promise.resolve(),
+        hello: false,
+        installed,
+        resolveInitial,
+        rejectInitial,
         context: Object.freeze({ ...value }) as unknown as Context,
       }
       consumers.add(consumer)
       consumer.port.onmessage = (event: MessageEvent<unknown>) => {
         try {
+          if (!consumers.has(consumer)) return
+          const kind = (event.data as { kind?: unknown })?.kind
+          if (kind === 'closed') {
+            fields(event.data, ['kind'])
+            retire(consumer)
+            return
+          }
+          if (kind === 'hello') {
+            fields(event.data, ['kind'])
+            need(!consumer.hello)
+            consumer.hello = true
+            void send(consumer, true, false).then(resolveInitial, rejectInitial)
+            return
+          }
           const reply = fields(event.data, ['kind', 'epoch'])
           need(
             !closed &&
@@ -140,41 +207,59 @@ export function createRoomEpochHandoff(room: Room, roomId: string) {
           consumer.pending.resolve()
           consumer.pending = undefined
         } catch {
-          close()
+          retire(consumer, true)
         }
       }
-      consumer.port.onmessageerror = close
+      consumer.port.onmessageerror = () => retire(consumer, true)
       consumer.port.start()
-      send(consumer, true, false)
       return channel.port2
     } catch {
       channel?.port2.close()
-      close()
-      throw new Error('Room epoch handoff closed.')
+      throw new Error('Room epoch handoff refused.')
     }
   }
   return Object.freeze({
     attachCollab: (context: ConfidentialCollabContext) => attach('collab', context),
     attachMedia: (context: ConfidentialMediaContext) => attach('media', context),
-    ready: () =>
-      Promise.all([...consumers].map((consumer) => consumer.installed)).then(() => {
+    async ready(): Promise<void> {
+      // Re-snapshot after every await: consumers can attach while earlier ones start.
+      while (true) {
+        const snapshot = [...consumers]
+        await Promise.all(snapshot.map((consumer) => consumer.installed))
         if (closed) throw new Error('Room epoch handoff closed.')
-      }),
+        if (
+          [...consumers].every(
+            (consumer) => snapshot.includes(consumer) && consumer.hello && !consumer.pending
+          )
+        )
+          return
+      }
+    },
     async publish(memberRemoved: boolean): Promise<void> {
+      // Host scheduling mistakes refuse the call without revoking installed authority.
+      if (
+        closed ||
+        publishing ||
+        typeof memberRemoved !== 'boolean' ||
+        [...consumers].some((consumer) => !consumer.hello || consumer.pending)
+      ) {
+        throw new Error('Room epoch handoff refused.')
+      }
+      publishing = true
       try {
-        need(!closed && typeof memberRemoved === 'boolean')
-        // Drain initial/previous installation before exporting another epoch.
-        need([...consumers].every((consumer) => !consumer.pending))
         const nextEpoch = room.epoch()
         integer(nextEpoch)
         need(nextEpoch > epoch)
         epoch = nextEpoch
         await Promise.all([...consumers].map((consumer) => send(consumer, false, memberRemoved)))
         need(!closed && room.epoch() === epoch)
-      } catch {
+      } catch (error) {
+        if (error instanceof ConsumerHandoffError && !closed) throw error
         close()
-        throw new Error('Room epoch handoff closed.')
+      } finally {
+        publishing = false
       }
+      if (closed) throw new Error('Room epoch handoff closed.')
     },
     isActive: () => !closed,
     close,

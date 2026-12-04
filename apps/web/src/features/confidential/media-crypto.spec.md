@@ -52,5 +52,6 @@ feature detection and document-context import refusal.
 The worker-only [room handoff contract](collab-crypto-handoff.spec.md) provisions
 `kodera-livekit-media-v1` native exports and pins `sframe-v1` on its dedicated port. Installation
 ACKs carry only the epoch. Producer revocation closes transforms and purges keys; consumer
-retirement revokes the room's other handoffs. Grace expiry is rechecked after decrypt completion.
+retirement affects only that media consumer. The worker sends `hello` before any native export
+is delivered, so its cold start does not consume the producer's ACK timeout. Grace expiry is rechecked after decrypt completion.
 The device-worker hook is additive; production room lifecycle orchestration remains deferred.

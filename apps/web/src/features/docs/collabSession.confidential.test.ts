@@ -4,7 +4,10 @@ import * as Y from 'yjs'
 import * as encoding from 'lib0/encoding'
 import * as sync from 'y-protocols/sync'
 import { createCollabCryptoSession } from '../confidential/collab-crypto.worker'
-import type { ConfidentialCollabCipher } from '../confidential/collab-crypto-client'
+import {
+  CollabFrameDroppedError,
+  type ConfidentialCollabCipher,
+} from '../confidential/collab-crypto-client'
 import { CollabSessionController, maySeedFromMarkdown, type WebSocketLike } from './collabSession'
 
 class Socket implements WebSocketLike {
@@ -85,6 +88,23 @@ const settle = async () => {
 }
 
 describe('confidential collaboration transport', () => {
+  it('drops expected frame timing refusals while the granted cipher authority remains live', async () => {
+    const cipher = fakeCipher({
+      seal: vi.fn().mockRejectedValue(new CollabFrameDroppedError('epoch-changed')),
+      open: vi.fn().mockRejectedValue(new CollabFrameDroppedError('epoch-unavailable')),
+    })
+    const { session, socket } = create(cipher)
+    await session.connect()
+    socket.open()
+    await settle()
+    socket.receive(new Uint8Array([75, 68, 69, 49, 1]))
+    await settle()
+    expect(cipher.seal).toHaveBeenCalled()
+    expect(cipher.open).toHaveBeenCalled()
+    expect(cipher.close).not.toHaveBeenCalled()
+    expect(socket.readyState).toBe(1)
+  })
+
   it('never opens plaintext IndexedDB and actively deletes kodera-docs-yjs:* DBs when confidential.required is true or roomBoundary is non-ordinary', async () => {
     const open = vi.fn()
     const deleteDatabase = vi.fn()
@@ -323,7 +343,7 @@ describe('real encrypted Yjs peer transport', () => {
     }
     expect(open).not.toHaveBeenCalled()
   })
-  it.each(['tamper', 'wrong-document', 'wrong-scope', 'wrong-epoch'] as const)(
+  it.each(['tamper', 'wrong-document', 'wrong-scope'] as const)(
     'rejects %s without applying an unauthenticated update',
     async (attack) => {
       const sender = realCipher(
@@ -332,9 +352,7 @@ describe('real encrypted Yjs peer transport', () => {
           ? { documentId: 'different-page' }
           : attack === 'wrong-scope'
             ? { scopeKey: 'different-workspace' }
-            : attack === 'wrong-epoch'
-              ? { epoch: 8 }
-              : {}
+            : {}
       )
       const target = create(realCipher(202))
       await target.session.connect()
@@ -348,6 +366,26 @@ describe('real encrypted Yjs peer transport', () => {
       sender.close()
     }
   )
+  it('drops an early epoch frame and still applies a subsequent current-epoch update', async () => {
+    const sender = realCipher(101, { epoch: 8 })
+    const current = realCipher(102)
+    const target = create(realCipher(202))
+    try {
+      await target.session.connect()
+      target.socket.open()
+      target.socket.receive(await sender.seal(updateFrame('early update')))
+      await settle()
+      expect(target.session.ydoc.getText('body').toString()).toBe('')
+      expect(target.socket.readyState).toBe(1)
+      target.socket.receive(await current.seal(updateFrame('current update')))
+      await vi.waitFor(() =>
+        expect(target.session.ydoc.getText('body').toString()).toBe('current update')
+      )
+    } finally {
+      sender.close()
+      current.close()
+    }
+  })
   it('survives 4401 ticket renewal reconnect and journal replay without self-quarantining, and auto-compacts >= 64 updates as kind=3 checkpoints', async () => {
     const aliceCipher = realCipher(101)
     const bobCipher = realCipher(202)
