@@ -16,6 +16,7 @@ import {
   type RoomReply,
   type RoomRequest,
   type RoomRosterEntry,
+  type RoomStop,
 } from './confidential-room-protocol'
 import { decodeDeviceHttpRecord, rebindDeviceHttpRecord } from './device-http-record'
 import {
@@ -170,6 +171,9 @@ const MAX_SENT_RECORDS = 16
 const KRY1 = [75, 82, 89, 49]
 /** Sealed room marks: `KRM1 | iv(12) | AES-GCM(JSON)` under the room's history key. */
 const KRM1 = [75, 82, 77, 49]
+/** A stopped room's checkpoint: `KRS1 | stop`. Its MLS state is gone; its history stays. */
+const KRS1 = [75, 82, 83, 49]
+const STOP_CODES: readonly RoomStop[] = ['re-admission-required', 'catch-up-required']
 const HISTORY_MAX_BYTES = 1024 * 1024
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
@@ -227,48 +231,28 @@ export function marksScopeRoomId(roomId: string): Promise<string> {
 }
 
 /**
- * Per-room facts the page must not lose across a restart, sealed with the history key and bound
- * to the room checkpoint:
- * - `room`: the local-state generation of the room checkpoint these marks belong to. Every
- *   checkpoint write rewrites the marks in the same transaction, so an absent record, or an
- *   older one replayed beside a newer checkpoint, is refused (`storage`) instead of read.
+ * Per-room facts the page must not lose across a restart, sealed with the history key. The
+ * record is written only in the transaction that writes the room checkpoint, and its AAD names
+ * that checkpoint's generation: each generation has exactly one marks record, so a record kept
+ * from another generation (replayed, or left behind) cannot be opened and fails `storage`.
+ * - `room`: the local-state generation of the room checkpoint these marks belong to.
  * - `confirmed`: the relay sequence of the last epoch change this device confirmed. A drain is
  *   complete only once its cursor covers it (a stale terminal page cannot authorise an add).
- * - `head`: the highest Core head epoch seen while reconciling a staged change (never lowered).
- * - `reconcile`: how far the ordered feed was searched for a staged change's commit.
- * - `readmitted`: Core admitted this device again after a removal; this state never opens again.
+ * - `stop`: this stored room stopped for good; the checkpoint beside it is a `KRS1` record.
  */
 interface RoomMarks {
   readonly room: number
   readonly confirmed: number
-  readonly head: number
-  readonly reconcile: { readonly id: string; readonly after: number } | null
-  readonly readmitted: boolean
+  readonly stop: RoomStop | null
 }
 function parseMarks(value: unknown): RoomMarks {
   need(value !== null && typeof value === 'object' && !Array.isArray(value))
   const r = value as Record<string, unknown>
-  need(Object.keys(r).join(',') === 'v,room,confirmed,head,reconcile,readmitted' && r.v === 2)
+  need(Object.keys(r).join(',') === 'v,room,confirmed,stop' && r.v === 3)
   integer(r.room)
   integer(r.confirmed, false)
-  integer(r.head, false)
-  need(typeof r.readmitted === 'boolean')
-  let reconcile: RoomMarks['reconcile'] = null
-  if (r.reconcile !== null) {
-    need(r.reconcile !== null && typeof r.reconcile === 'object' && !Array.isArray(r.reconcile))
-    const c = r.reconcile as Record<string, unknown>
-    need(Object.keys(c).join(',') === 'id,after')
-    id(c.id)
-    integer(c.after, false)
-    reconcile = { id: c.id, after: c.after }
-  }
-  return {
-    room: r.room,
-    confirmed: r.confirmed,
-    head: r.head,
-    reconcile,
-    readmitted: r.readmitted,
-  }
+  need(r.stop === null || STOP_CODES.includes(r.stop as RoomStop))
+  return { room: r.room, confirmed: r.confirmed, stop: r.stop as RoomStop | null }
 }
 function json(text: unknown, cap = 4096): Record<string, unknown> {
   need(typeof text === 'string' && text.length > 0 && text.length <= cap)
@@ -392,6 +376,8 @@ export class ConfidentialRoomEngine {
   readonly #publicKey: Uint8Array<ArrayBuffer>
   readonly #rooms = new Map<string, Entry>()
   readonly #historyKeys = new Map<string, CryptoKey>()
+  /** The sequence a confirm in progress carries into the checkpoint write that finalizes it. */
+  readonly #confirming = new Map<string, number>()
   readonly #historyMaxItems: number
   #closed = false
 
@@ -521,13 +507,7 @@ export class ConfidentialRoomEngine {
           const record = rebindDeviceHttpRecord(vault.record, meta.deviceGeneration, deviceSha)
           // A new room starts with fresh marks bound to its first checkpoint (generation 1).
           const marks = await this.#marksSlot(roomId)
-          const sealedMarks = await this.#sealMarks(roomId, {
-            room: 1,
-            confirmed: 0,
-            head: 0,
-            reconcile: null,
-            readmitted: false,
-          })
+          const sealedMarks = await this.#sealMarks(roomId, { room: 1, confirmed: 0, stop: null })
           this.#fence()
           const [deviceGeneration] = await store.compareAndSwap(
             [
@@ -591,13 +571,16 @@ export class ConfidentialRoomEngine {
         need(roomSha === meta.sealedRoomSha256)
         need((first?.id ?? null) === meta.pendingSendId && pendingSha === meta.pendingSendSha256)
         // The marks move with the checkpoint, in the same transaction: they must belong to the
-        // checkpoint being replaced, and are rebound to the one replacing it.
-        const marks = await this.#readMarks(roomId)
-        if (marks.marks === null || marks.marks.room !== meta.expectedRoomGeneration)
-          refuse('storage')
+        // checkpoint being replaced, and a new record is sealed for the one replacing it. A
+        // stopped room is never written again, from this handle or any other tab's.
+        const marks = await this.#currentMarks(roomId)
+        if (marks.marks.stop !== null) refuse(marks.marks.stop)
+        if (marks.marks.room !== meta.expectedRoomGeneration) refuse('storage')
+        const confirming = this.#confirming.get(roomId) ?? 0
         const sealedMarks = await this.#sealMarks(roomId, {
-          ...marks.marks,
           room: meta.roomGeneration as number,
+          confirmed: Math.max(marks.marks.confirmed, confirming),
+          stop: null,
         })
         this.#fence()
         const [roomGeneration] = await store.compareAndSwap(
@@ -619,6 +602,7 @@ export class ConfidentialRoomEngine {
           signal === undefined ? undefined : { signal }
         )
         room.fill(0)
+        if (this.#confirming.get(roomId) === confirming) this.#confirming.delete(roomId)
         return {
           roomGeneration,
           sealedRoomSha256: roomSha,
@@ -644,6 +628,72 @@ export class ConfidentialRoomEngine {
     const entry = this.#rooms.get(roomId)
     if (!entry) refuse('absent')
     return entry
+  }
+  /**
+   * The open room, unless its stored record carries a stop: a room another tab or controller
+   * stopped is refused here, before any read of its history or any native step.
+   */
+  async #live(roomId: string): Promise<Entry> {
+    const entry = this.#entry(roomId)
+    const { marks } = await this.#currentMarks(roomId)
+    if (marks.stop !== null) {
+      this.#drop(roomId)
+      refuse(marks.stop)
+    }
+    return entry
+  }
+  /**
+   * Stop the stored room for good in one transaction: its checkpoint becomes a `KRS1` record at
+   * the next generation and new marks carrying the stop are sealed for it. Any handle still open
+   * on the old generation (another tab's) fails its next checkpoint write, and every later read
+   * meets the stop. A room never stored (a join that could not be checked) is stopped the same
+   * way at generation 1. The encrypted history stays.
+   */
+  async #halt(roomId: string, stop: RoomStop): Promise<void> {
+    await this.#historyKey(roomId)
+    const scope = this.#roomScope(roomId)
+    const room = await this.#deps.store.read(scope)
+    this.#fence()
+    const generation = room?.generation ?? 0
+    if (room !== null) {
+      room.checkpoint.fill(0)
+      for (const item of room.pendingSends) item.ciphertext.fill(0)
+    }
+    let confirmed = 0
+    if (room !== null) {
+      const current = await this.#currentMarks(roomId)
+      if (current.marks.stop !== null) {
+        this.#drop(roomId)
+        if (current.marks.stop === stop) return
+        refuse(current.marks.stop)
+      }
+      confirmed = current.marks.confirmed
+    }
+    const marks = await this.#marksSlot(roomId)
+    const sealedMarks = await this.#sealMarks(roomId, { room: generation + 1, confirmed, stop })
+    const record = new Uint8Array(5)
+    record.set(KRS1)
+    record[4] = STOP_CODES.indexOf(stop) + 1
+    this.#fence()
+    try {
+      await this.#deps.store.compareAndSwap([
+        {
+          scope,
+          expectedGeneration: generation,
+          state: { checkpoint: record, pendingSends: [] },
+        },
+        {
+          scope: marks.scope,
+          expectedGeneration: marks.generation,
+          state: { checkpoint: sealedMarks, pendingSends: [] },
+        },
+      ])
+    } catch (error) {
+      if (error instanceof RoomRefusal && error.code !== 'invalid-input') throw error
+      refuse('storage')
+    } finally {
+      this.#drop(roomId)
+    }
   }
   #install(roomId: string, handle: RoomHandle): Entry {
     this.#rooms.get(roomId)?.handle.close()
@@ -709,63 +759,38 @@ export class ConfidentialRoomEngine {
       case 'restore':
         return this.#restore(request.roomId, request.roster)
       case 'add':
-        return this.#add(request.roomId, request.peers, request.roster)
+        return this.#addMembers(request.roomId, request.peers, request.roster)
       case 'confirm': {
-        const { handle } = this.#entry(request.roomId)
-        // The watermark is sealed before the change is final: a restart never forgets that the
-        // feed must be read through this sequence before the next epoch change.
-        await this.#updateMarks(request.roomId, (marks) => ({
-          ...marks,
-          confirmed: Math.max(marks.confirmed, request.sequence),
-          reconcile: null,
-        }))
-        await handle.confirmPendingCommit(request.pendingCommitId, request.sequence)
+        const { handle } = await this.#live(request.roomId)
+        // The watermark rides in the checkpoint write that finalizes the change: a restart never
+        // forgets that the feed must be read through this sequence before the next change.
+        this.#confirming.set(request.roomId, request.sequence)
+        try {
+          await handle.confirmPendingCommit(request.pendingCommitId, request.sequence)
+        } finally {
+          this.#confirming.delete(request.roomId)
+        }
+        const { marks } = await this.#currentMarks(request.roomId)
+        if (marks.confirmed < request.sequence) refuse('storage')
         return this.#state(this.#confirmed(request.roomId, handle), null)
       }
       case 'abort': {
-        const { handle } = this.#entry(request.roomId)
+        const { handle } = await this.#live(request.roomId)
         await handle.abortPendingCommit(request.pendingCommitId, this.#roster(request.roster))
         return this.#state(handle.epoch(), null, true)
       }
       case 'marks': {
         this.#entry(request.roomId)
         const { marks } = await this.#currentMarks(request.roomId)
-        const reconcile = marks.reconcile
-        return Object.freeze({
-          kind: 'marks',
-          confirmed: marks.confirmed,
-          head: marks.head,
-          readmitted: marks.readmitted,
-          reconcile:
-            reconcile === null
-              ? null
-              : Object.freeze({ pendingCommitId: reconcile.id, after: reconcile.after }),
-        })
-      }
-      case 'reconcile-progress': {
-        this.#entry(request.roomId)
-        const { pendingCommitId, after, head } = request
-        await this.#updateMarks(request.roomId, (marks) => ({
-          ...marks,
-          head: Math.max(marks.head, head),
-          reconcile: {
-            id: pendingCommitId,
-            after:
-              marks.reconcile?.id === pendingCommitId
-                ? Math.max(marks.reconcile.after, after)
-                : after,
-          },
-        }))
-        return Object.freeze({ kind: 'done' })
+        return Object.freeze({ kind: 'marks', confirmed: marks.confirmed, stop: marks.stop })
       }
       case 'halt':
-        this.#entry(request.roomId)
-        await this.#updateMarks(request.roomId, (marks) => ({ ...marks, readmitted: true }))
+        await this.#halt(request.roomId, request.stop)
         return Object.freeze({ kind: 'done' })
       case 'ingest':
         return this.#ingest(request.roomId, request.envelope, request.roster)
       case 'acknowledge':
-        await this.#entry(request.roomId).handle.acknowledgeDelivery(request.sequence)
+        await (await this.#live(request.roomId)).handle.acknowledgeDelivery(request.sequence)
         return Object.freeze({ kind: 'done' })
       case 'seal-attachment':
         return this.#sealAttachment(request.roomId, request.plaintext)
@@ -777,13 +802,14 @@ export class ConfidentialRoomEngine {
         return Object.freeze({
           kind: 'identity',
           deviceId: this.#deps.scope.deviceId,
+          membershipId: this.#deps.scope.membershipId,
           signingKey: base64(this.#publicKey),
         })
       case 'history':
-        this.#entry(request.roomId)
+        await this.#live(request.roomId)
         return Object.freeze({ kind: 'history', items: await this.#readHistory(request.roomId) })
       case 'record-sent': {
-        const entry = this.#entry(request.roomId)
+        const entry = await this.#live(request.roomId)
         const message = entry.sent.get(request.sendId)
         if (message === undefined) refuse('absent')
         await this.#appendHistory(request.roomId, {
@@ -878,6 +904,12 @@ export class ConfidentialRoomEngine {
     const snapshot = await this.#deps.store.read(scope)
     this.#fence()
     if (snapshot === null) refuse('absent')
+    // The marks sealed for this checkpoint decide first: a stopped room never opens again.
+    const { marks } = await this.#currentMarks(roomId)
+    if (marks.stop !== null) {
+      snapshot.checkpoint.fill(0)
+      refuse(marks.stop)
+    }
     const { epoch, sealed } = unwrapRoomCheckpoint(snapshot.checkpoint)
     snapshot.checkpoint.fill(0)
     for (const item of snapshot.pendingSends) item.ciphertext.fill(0)
@@ -909,12 +941,12 @@ export class ConfidentialRoomEngine {
     return this.#state(handle.epoch(), this.#pendingCommit(entry.handle))
   }
 
-  async #add(
+  async #addMembers(
     roomId: string,
     peers: readonly RoomPeerPackage[],
     roster: readonly RoomRosterEntry[]
   ): Promise<RoomReply> {
-    const { handle } = this.#entry(roomId)
+    const { handle } = await this.#live(roomId)
     const authorised = this.#roster(roster)
     for (const peer of peers)
       if (
@@ -942,7 +974,7 @@ export class ConfidentialRoomEngine {
     envelope: RoomEnvelope,
     roster: readonly RoomRosterEntry[]
   ): Promise<RoomReply> {
-    const entry = this.#entry(roomId)
+    const entry = await this.#live(roomId)
     const authorised = this.#roster(roster)
     const own = envelope.senderDeviceId === this.#deps.scope.deviceId
     const done = (result: Extract<RoomReply, { kind: 'ingested' }>['result']): RoomReply =>
@@ -1019,7 +1051,7 @@ export class ConfidentialRoomEngine {
   }
 
   async #sealAttachment(roomId: string, plaintext: Uint8Array<ArrayBuffer>): Promise<RoomReply> {
-    const entry = this.#entry(roomId)
+    const entry = await this.#live(roomId)
     const attachments = this.#deps.attachments
     if (attachments === undefined) refuse('ineligible')
     if (entry.pending.size >= MAX_PENDING_ATTACHMENTS) refuse('capacity')
@@ -1047,7 +1079,7 @@ export class ConfidentialRoomEngine {
     text: string,
     attachments: readonly RoomAttachmentMeta[]
   ): Promise<RoomReply> {
-    const entry = this.#entry(roomId)
+    const entry = await this.#live(roomId)
     const sealed = attachments.map((meta) => {
       const descriptor = entry.pending.get(meta.attachmentId)
       if (descriptor === undefined) refuse('invalid-input')
@@ -1086,7 +1118,7 @@ export class ConfidentialRoomEngine {
     attachmentId: string,
     ciphertext: Uint8Array<ArrayBuffer>
   ): Promise<RoomReply> {
-    const entry = this.#entry(roomId)
+    const entry = await this.#live(roomId)
     const attachments = this.#deps.attachments
     if (attachments === undefined) refuse('ineligible')
     const descriptor = entry.known.get(attachmentId) ?? entry.pending.get(attachmentId)
@@ -1107,10 +1139,11 @@ export class ConfidentialRoomEngine {
     }
   }
 
-  #marksAad(roomId: string): Uint8Array<ArrayBuffer> {
+  /** The marks AAD names the room checkpoint generation they were sealed for. */
+  #marksAad(roomId: string, generation: number): Uint8Array<ArrayBuffer> {
     const s = this.#deps.scope
     return encoder.encode(
-      `KRM1\0${s.ownerId}\0${s.organisationId}\0${s.membershipId}\0${s.devicePublicKey}\0${roomId}`
+      `KRM1\0${s.ownerId}\0${s.organisationId}\0${s.membershipId}\0${s.devicePublicKey}\0${roomId}\0${generation}`
     )
   }
   /** The marks record's scope and stored generation (0: absent), without opening it. */
@@ -1124,20 +1157,13 @@ export class ConfidentialRoomEngine {
   }
   async #sealMarks(roomId: string, marks: RoomMarks): Promise<Uint8Array<ArrayBuffer>> {
     const plain = encoder.encode(
-      JSON.stringify({
-        v: 2,
-        room: marks.room,
-        confirmed: marks.confirmed,
-        head: marks.head,
-        reconcile: marks.reconcile && { id: marks.reconcile.id, after: marks.reconcile.after },
-        readmitted: marks.readmitted,
-      })
+      JSON.stringify({ v: 3, room: marks.room, confirmed: marks.confirmed, stop: marks.stop })
     )
     try {
       const iv = crypto.getRandomValues(new Uint8Array(12))
       const sealed = new Uint8Array(
         await crypto.subtle.encrypt(
-          { name: 'AES-GCM', iv, additionalData: this.#marksAad(roomId) },
+          { name: 'AES-GCM', iv, additionalData: this.#marksAad(roomId, marks.room) },
           await this.#historyKey(roomId),
           plain
         )
@@ -1151,26 +1177,36 @@ export class ConfidentialRoomEngine {
       plain.fill(0)
     }
   }
-  /** The stored marks record as written (`null`: absent), not yet checked against the room. */
-  async #readMarks(roomId: string): Promise<{ generation: number; marks: RoomMarks | null }> {
+  /**
+   * The marks of the room checkpoint at `generation`: opened only with that generation in the
+   * AAD, so a record sealed for any other generation fails closed (`storage`), as does an absent
+   * or unreadable one.
+   */
+  async #readMarks(
+    roomId: string,
+    generation: number
+  ): Promise<{ generation: number; marks: RoomMarks }> {
     const snapshot = await this.#deps.store.read(this.#roomScope(await marksScopeRoomId(roomId)))
     this.#fence()
-    if (snapshot === null) return { generation: 0, marks: null }
+    if (snapshot === null) refuse('storage')
     const blob = snapshot.checkpoint
     let plain: Uint8Array | null = null
     try {
       need(blob.byteLength > 16 + 12 && KRM1.every((b, i) => blob[i] === b))
       plain = new Uint8Array(
         await crypto.subtle.decrypt(
-          { name: 'AES-GCM', iv: blob.slice(4, 16), additionalData: this.#marksAad(roomId) },
+          {
+            name: 'AES-GCM',
+            iv: blob.slice(4, 16),
+            additionalData: this.#marksAad(roomId, generation),
+          },
           await this.#historyKey(roomId),
           blob.slice(16)
         )
       )
-      return {
-        generation: snapshot.generation,
-        marks: parseMarks(JSON.parse(decoder.decode(plain))),
-      }
+      const marks = parseMarks(JSON.parse(decoder.decode(plain)))
+      need(marks.room === generation)
+      return { generation: snapshot.generation, marks }
     } catch (error) {
       // A refusal from the vault or fence keeps its code; unreadable marks fail closed as
       // `storage`: the room never opens on guessed state.
@@ -1182,43 +1218,22 @@ export class ConfidentialRoomEngine {
     }
   }
   /**
-   * The marks of the room's current checkpoint. A missing record, or one naming another
-   * checkpoint generation (an older record replayed beside a newer checkpoint, which could
-   * lower the confirmed watermark), fails closed with `storage`. A checkpoint written between
-   * the two reads is read again once.
+   * The marks of the room's current checkpoint. A missing record, or one sealed for another
+   * checkpoint generation (replayed beside a newer checkpoint, which could lower the confirmed
+   * watermark or lift a stop), fails closed with `storage`. A checkpoint written between the two
+   * reads by another tab is read again once.
    */
   async #currentMarks(roomId: string): Promise<{ generation: number; marks: RoomMarks }> {
     for (let attempt = 0; ; attempt++) {
-      const read = await this.#readMarks(roomId)
       const room = await this.#deps.store.read(this.#roomScope(roomId))
       this.#fence()
-      if (room !== null) {
-        room.checkpoint.fill(0)
-        for (const item of room.pendingSends) item.ciphertext.fill(0)
-      }
-      if (read.marks !== null && room !== null && read.marks.room === room.generation)
-        return { generation: read.generation, marks: read.marks }
-      if (attempt >= 1) refuse('storage')
-    }
-  }
-  /** Read-modify-write of the current marks under the store's CAS (one retry). */
-  async #updateMarks(roomId: string, change: (marks: RoomMarks) => RoomMarks): Promise<void> {
-    const scope = this.#roomScope(await marksScopeRoomId(roomId))
-    for (let attempt = 0; ; attempt++) {
-      const { generation, marks } = await this.#currentMarks(roomId)
-      // The binding is not the caller's to change: it moves only with a checkpoint write.
-      const blob = await this.#sealMarks(roomId, { ...change(marks), room: marks.room })
-      this.#fence()
+      if (room === null) refuse('storage')
+      room.checkpoint.fill(0)
+      for (const item of room.pendingSends) item.ciphertext.fill(0)
       try {
-        await this.#deps.store.compareAndSwap([
-          { scope, expectedGeneration: generation, state: { checkpoint: blob, pendingSends: [] } },
-        ])
-        return
+        return await this.#readMarks(roomId, room.generation)
       } catch (error) {
-        if (attempt >= 1) {
-          if (error instanceof RoomRefusal) throw error
-          refuse('storage')
-        }
+        if (attempt >= 1 || !(error instanceof RoomRefusal) || error.code !== 'storage') throw error
       }
     }
   }

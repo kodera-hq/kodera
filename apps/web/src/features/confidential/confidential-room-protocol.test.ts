@@ -27,16 +27,12 @@ describe('the confidential room port protocol', () => {
       roomId: ROOM,
     })
     const signingKey = `A${'a'.repeat(42)}=`
-    expect(parseRoomReply({ kind: 'identity', deviceId: DEVICE, signingKey })).toEqual({
-      kind: 'identity',
-      deviceId: DEVICE,
-      signingKey,
-    })
-    expect(() => parseRoomReply({ kind: 'identity', deviceId: 'not-a-uuid', signingKey })).toThrow()
-    expect(() => parseRoomReply({ kind: 'identity', deviceId: DEVICE })).toThrow()
-    expect(() =>
-      parseRoomReply({ kind: 'identity', deviceId: DEVICE, signingKey: 'short=' })
-    ).toThrow()
+    const identity = { kind: 'identity', deviceId: DEVICE, membershipId: REF, signingKey }
+    expect(parseRoomReply(identity)).toEqual(identity)
+    expect(() => parseRoomReply({ ...identity, deviceId: 'not-a-uuid' })).toThrow()
+    expect(() => parseRoomReply({ ...identity, membershipId: 'not-a-uuid' })).toThrow()
+    expect(() => parseRoomReply({ kind: 'identity', deviceId: DEVICE, signingKey })).toThrow()
+    expect(() => parseRoomReply({ ...identity, signingKey: 'short=' })).toThrow()
   })
   it('carries durable history and the own-send record strictly', () => {
     const message = { text: 'hi', attachments: [] }
@@ -76,31 +72,28 @@ describe('the confidential room port protocol', () => {
     })
     expect(sent).toMatchObject({ kind: 'sent', sendId: FILE })
   })
-  it('carries sealed marks, reconcile progress and the re-admission stop strictly', () => {
-    const marks = { kind: 'marks', confirmed: 7, head: 3, readmitted: false }
-    expect(parseRoomReply({ ...marks, reconcile: { pendingCommitId: FILE, after: 9 } })).toEqual({
-      ...marks,
-      reconcile: { pendingCommitId: FILE, after: 9 },
-    })
-    expect(parseRoomReply({ ...marks, readmitted: true, reconcile: null })).toMatchObject({
-      readmitted: true,
-      reconcile: null,
-    })
-    expect(() => parseRoomReply({ ...marks, confirmed: -1, reconcile: null })).toThrow()
-    expect(() => parseRoomReply({ ...marks, head: -1, reconcile: null })).toThrow()
-    expect(() => parseRoomReply({ ...marks, readmitted: 'yes', reconcile: null })).toThrow()
-    expect(() =>
-      parseRoomReply({ kind: 'marks', confirmed: 0, head: 0, reconcile: null })
-    ).toThrow()
-    expect(() =>
-      parseRoomReply({ ...marks, reconcile: { pendingCommitId: 'x', after: 1 } })
-    ).toThrow()
+  it('carries the sealed marks and the durable stops strictly', () => {
+    const marks = { kind: 'marks', confirmed: 7, stop: null }
+    expect(parseRoomReply(marks)).toEqual(marks)
+    for (const stop of ['re-admission-required', 'catch-up-required'])
+      expect(parseRoomReply({ ...marks, stop })).toEqual({ ...marks, stop })
+    expect(() => parseRoomReply({ ...marks, stop: 'storage' })).toThrow()
+    expect(() => parseRoomReply({ ...marks, confirmed: -1 })).toThrow()
+    expect(() => parseRoomReply({ kind: 'marks', confirmed: 0 })).toThrow()
+    // The feed-reconciliation fields are gone.
+    expect(() => parseRoomReply({ ...marks, head: 0 })).toThrow()
+    expect(() => parseRoomReply({ ...marks, readmitted: false })).toThrow()
     expect(parseRoomRequest({ op: 'marks', roomId: ROOM })).toEqual({ op: 'marks', roomId: ROOM })
-    expect(parseRoomRequest({ op: 'halt', roomId: ROOM })).toEqual({ op: 'halt', roomId: ROOM })
+    for (const stop of ['re-admission-required', 'catch-up-required'])
+      expect(parseRoomRequest({ op: 'halt', roomId: ROOM, stop })).toEqual({
+        op: 'halt',
+        roomId: ROOM,
+        stop,
+      })
+    expect(() => parseRoomRequest({ op: 'halt', roomId: ROOM })).toThrow()
+    expect(() => parseRoomRequest({ op: 'halt', roomId: ROOM, stop: 'conflict' })).toThrow()
     const progress = { op: 'reconcile-progress', roomId: ROOM, pendingCommitId: FILE, after: 4 }
-    expect(parseRoomRequest({ ...progress, head: 2 })).toEqual({ ...progress, head: 2 })
-    expect(() => parseRoomRequest(progress)).toThrow()
-    expect(() => parseRoomRequest({ ...progress, head: -1 })).toThrow()
+    expect(() => parseRoomRequest({ ...progress, head: 2 })).toThrow()
     // The in-browser rejoin was removed: a re-admission stops and needs a new device.
     const welcome = {
       id: FILE,

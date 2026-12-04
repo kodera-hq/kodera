@@ -101,6 +101,28 @@ export interface ConfidentialEpochCommitted {
   readonly headSequence: number
   readonly deviceIds: readonly string[]
 }
+/**
+ * Core's durable answer for one operation ID of this device: `accepted` (with what it
+ * accepted), `refused` (Core recorded a refusal for this ID, or the room moved past the epoch
+ * with nothing recorded, so no copy can ever be accepted), or `unknown` (nothing recorded and
+ * the room is still at the epoch: the operation may yet be sent and accepted).
+ */
+export type ConfidentialOperationOutcome =
+  | {
+      readonly outcome: 'accepted'
+      readonly operation: 'commit'
+      readonly epoch: number
+      readonly commitSequence: number
+      readonly commitSha256: string
+    }
+  | {
+      readonly outcome: 'accepted'
+      readonly operation: 'claim'
+      readonly epoch: number
+      readonly targetDeviceId: string
+    }
+  | { readonly outcome: 'refused'; readonly reason: 'refused' | 'superseded' }
+  | { readonly outcome: 'unknown' }
 export interface ConfidentialEnvelopeAccepted {
   readonly envelopeId: string
   readonly sequence: number
@@ -320,6 +342,81 @@ export async function commitConfidentialRoomEpoch(
     }
   )
   return parseConfidentialEpochCommitted(data)
+}
+
+export function parseConfidentialOperationOutcome(
+  value: unknown,
+  operationId: string
+): ConfidentialOperationOutcome {
+  const r = record(
+    value,
+    ['idempotencyKey', 'roomEpoch', 'outcome', 'operation'],
+    [
+      'epoch',
+      'commitSequence',
+      'commitSha256',
+      'targetDeviceId',
+      'keyPackageId',
+      'reason',
+      'status',
+    ]
+  )
+  need(uuid(r.idempotencyKey) === operationId)
+  integer(r.roomEpoch)
+  if (r.outcome === 'accepted' && r.operation === 'commit') {
+    need(typeof r.commitSha256 === 'string' && HEX.test(r.commitSha256))
+    return Object.freeze({
+      outcome: 'accepted',
+      operation: 'commit',
+      epoch: integer(r.epoch, 1),
+      commitSequence: integer(r.commitSequence, 1),
+      commitSha256: r.commitSha256,
+    })
+  }
+  if (r.outcome === 'accepted' && r.operation === 'claim') {
+    uuid(r.keyPackageId)
+    return Object.freeze({
+      outcome: 'accepted',
+      operation: 'claim',
+      epoch: integer(r.epoch),
+      targetDeviceId: uuid(r.targetDeviceId),
+    })
+  }
+  if (r.outcome === 'refused') {
+    need(r.reason === 'refused' || r.reason === 'superseded')
+    return Object.freeze({ outcome: 'refused', reason: r.reason })
+  }
+  need(r.outcome === 'unknown' && r.operation === null)
+  return Object.freeze({ outcome: 'unknown' })
+}
+
+/**
+ * What Core recorded for this device's operation ID, asked for at the epoch the operation was
+ * built on. Only the caller's own device is read; another device's ID answers like an unknown.
+ */
+export async function readConfidentialOperation(
+  organisationId: string,
+  roomId: string,
+  deviceId: string,
+  operationId: string,
+  epoch: number,
+  signal?: AbortSignal
+): Promise<ConfidentialOperationOutcome> {
+  const { data } = await coreApi().GET(
+    '/organisations/{organisation_id}/confidential/rooms/{room_id}/operations/{operation_id}',
+    {
+      params: {
+        path: {
+          organisation_id: organisationId,
+          room_id: uuid(roomId),
+          operation_id: idempotency(operationId),
+        },
+        query: { deviceId: uuid(deviceId), epoch: integer(epoch) },
+      },
+      ...(signal ? { signal } : {}),
+    }
+  )
+  return parseConfidentialOperationOutcome(data, operationId)
 }
 
 export async function sendConfidentialRoomEnvelope(
