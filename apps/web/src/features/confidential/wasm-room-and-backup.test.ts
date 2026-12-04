@@ -2167,6 +2167,62 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
     aRoom.close()
     aRoom.free()
 
+    // E. `removeMembers` and `addMembers`: a revocation queued while the CAS is in flight withholds
+    // the commit (and Welcome); the staged commit is aborted by its outbox id.
+    aRoom = await restoreAlice(ROOM_R3, 2, acRoster)
+    onWrite = () => {
+      expect(() => aRoom.rotateEpoch(aliceOnlyRoster)).toThrow('Busy')
+    }
+    await expect(aRoom.removeMembers([bob.deviceId], acRoster)).rejects.toBe('UnauthorisedDevice')
+    expect(onWrite).toBeUndefined()
+    const storedWithheldRemoval = (await alice.store.read(aliceScope(ROOM_R3)))!
+    expect(storedWithheldRemoval.pendingSends).toHaveLength(1)
+    expect(() => aRoom.pendingCommit()).toThrow('UnauthorisedDevice')
+    await aRoom.abortPendingCommit(storedWithheldRemoval.pendingSends[0]!.id, aliceOnlyRoster)
+    aRoom.close()
+    aRoom.free()
+    aRoom = await restoreAlice(ROOM_R3, 2, acRoster)
+    const removedBob = (await aRoom.removeMembers([bob.deviceId], acRoster)) as {
+      epoch: number
+      pendingCommitId: string
+    }
+    await aRoom.confirmPendingCommit(removedBob.pendingCommitId, 4)
+    const bobVault = (await bob.store.read({
+      kind: 'device-vault',
+      ownerId: bob.ownerId,
+      organisationId: ORG_ID,
+      membershipId: bob.membershipId,
+      devicePublicKey: bob.publicKeyHex,
+    }))!
+    const bobDev2 = new BrowserConfidentialDevice(
+      bob.deviceHost,
+      bob.ownerId,
+      ORG_ID,
+      bob.membershipId,
+      bob.deviceId
+    )
+    await bobDev2.openDevice(bob.publicKey, bobVault.generation, bobVault.checkpoint, null)
+    const bobKp2 = (await bobDev2.prepareKeyPackage()) as { keyPackage: Uint8Array }
+    bobDev2.close()
+    bobDev2.free()
+    onWrite = () => {
+      expect(() => aRoom.rotateEpoch(aliceOnlyRoster)).toThrow('Busy')
+    }
+    await expect(
+      aRoom.addMembers(
+        [{ deviceId: bob.deviceId, publicKey: bob.publicKey, keyPackage: bobKp2.keyPackage }],
+        abcRoster
+      )
+    ).rejects.toBe('UnauthorisedDevice')
+    expect(onWrite).toBeUndefined()
+    const storedWithheldAdd = (await alice.store.read(aliceScope(ROOM_R3)))!
+    expect(storedWithheldAdd.pendingSends).toHaveLength(1)
+    expect(() => aRoom.pendingCommit()).toThrow('UnauthorisedDevice')
+    await aRoom.abortPendingCommit(storedWithheldAdd.pendingSends[0]!.id, aliceOnlyRoster)
+    expect(aRoom.epoch()).toBe(removedBob.epoch)
+    aRoom.close()
+    aRoom.free()
+
     cRoom.close()
     cRoom.free()
     alice.store.close()
