@@ -8,8 +8,8 @@ Status: Deterministic cryptographic engines, wire codecs, `wasm32` browser devic
 
 1. **Transport-Independent Identifiers (`UuidV7`):** RFC 9562 monotonic identifiers isolating client navigation and caches from backend Matrix/Synapse room identifiers.
 2. **Device Identity, `SFrame v1`, `KVKB1`, `KDV1` & Crypto Providers:**
-   - OpenMLS (`RFC 9420`, [`src/mls_engine.rs`](src/mls_engine.rs)) over `openmls_rust_crypto` (`0.6.0` backport) and Vodozemac Megolm v1 ([`src/megolm_engine.rs`](src/megolm_engine.rs)) with staged copy-on-write transitions and `kodera-livekit-media-v1` epoch secret export.
-   - `wasm32-unknown-unknown` browser device-proof bindings ([`src/browser_bindings.rs`](src/browser_bindings.rs)).
+   - OpenMLS (`RFC 9420`, [`src/mls_engine.rs`](src/mls_engine.rs)) over `openmls_rust_crypto` (`0.6.0` backport) and Vodozemac Megolm v1 ([`src/megolm_engine.rs`](src/megolm_engine.rs)) with staged copy-on-write transitions and domain-separated 32-byte `kodera-livekit-media-v1` / `kodera-docs-collab-v1` epoch secret export.
+   - `wasm32-unknown-unknown` browser device, room (`KRI1` / `KDR1`), Megolm hybrid key-distribution, and signed `KVKB1` / verification-bundle bindings ([`src/browser_bindings.rs`](src/browser_bindings.rs), [`src/browser_room_bindings.rs`](src/browser_room_bindings.rs)).
    - RFC 9605-aligned `SFrame v1` real-time media framing ([`src/sframe_media.rs`](src/sframe_media.rs), [`vectors/sframe-media-v1.json`](vectors/sframe-media-v1.json)): two-stage `HKDF-SHA-256` (`kodera-sframe-media-v1`), `AES-256-GCM`, codec cleartext prefix AAD and a 1024-frame sliding replay window.
    - `KVKB1` zero-knowledge key-backup capsule header & KDF/checksum validation ([`src/lib.rs`](src/lib.rs)), plus `KDV1` (`0x4b445631`) `AES-256-GCM` `(organisation_id, device_id)` AAD mobile session vaults and `PacketDispatcher` ([`src/mobile_ffi.rs`](src/mobile_ffi.rs), [`vectors/mobile-ffi-v1.txt`](vectors/mobile-ffi-v1.txt)).
    - Universal WebAuthn Level 3 ES256 passkey binding without AAGUID lock-in ([`src/passkey_binding.rs`](src/passkey_binding.rs)).

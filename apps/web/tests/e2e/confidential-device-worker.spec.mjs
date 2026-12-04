@@ -13,17 +13,33 @@ test.describe.configure({ mode: 'serial', retries: 0 })
 let server, directory, origin
 test.beforeAll(async () => {
   const root = fileURLToPath(new URL('../../', import.meta.url))
+  const repoRoot = path.resolve(root, '../..')
   const provenance = JSON.parse(
     await readFile(new URL('../worker-device/provenance.json', import.meta.url), 'utf8')
   )
-  assert.equal(provenance.schema, 'historical-device-worker-bootstrap-v1')
-  assert.equal(provenance.freshCombinedNativeBuild, false)
+  assert.equal(provenance.schema, 'combined-confidential-worker-native-v1')
+  assert.equal(provenance.freshCombinedNativeBuild, true)
+  const lockBytes = await readFile(path.join(repoRoot, 'Cargo.lock'))
+  assert.equal(
+    createHash('sha256').update(lockBytes).digest('hex'),
+    provenance.cargoLockSha256,
+    'Cargo.lock drifted from provenance.json'
+  )
+  for (const sourceRecord of provenance.nativeSources) {
+    const srcBytes = await readFile(path.join(repoRoot, sourceRecord.path))
+    assert.equal(
+      createHash('sha256').update(srcBytes).digest('hex'),
+      sourceRecord.sha256,
+      `native source drifted: ${sourceRecord.path}`
+    )
+  }
   for (const record of provenance.files) {
     const bytes = await readFile(path.join(root, 'src/features/confidential/native', record.path))
+    assert.equal(bytes.length, record.bytes, `generated asset size drift: ${record.path}`)
     assert.equal(
       createHash('sha256').update(bytes).digest('hex'),
       record.sha256,
-      'historical asset drift'
+      `generated asset hash drift: ${record.path}`
     )
   }
   directory = await mkdtemp(path.join(tmpdir(), 'device-worker-proof-'))

@@ -12,6 +12,109 @@ use crate::{NativeCryptoError, NativeRoomScope, MAX_NATIVE_MESSAGE_BYTES};
 const MAX_EPOCH_MESSAGES: usize = 4096;
 const MAX_EPOCHS: usize = 4096;
 
+struct ZeroizingBuf(Vec<u8>);
+
+impl Drop for ZeroizingBuf {
+    fn drop(&mut self) {
+        for byte in &mut self.0 {
+            *byte = std::hint::black_box(0);
+        }
+        std::hint::black_box(self.0.as_slice());
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-bindings",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    )
+))]
+struct ZeroizingPickleKey([u8; 32]);
+
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-bindings",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    )
+))]
+impl Drop for ZeroizingPickleKey {
+    fn drop(&mut self) {
+        for byte in &mut self.0 {
+            *byte = std::hint::black_box(0);
+        }
+        let _ = std::hint::black_box(&self.0);
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-bindings",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    )
+))]
+fn fresh_salted_pickle_key(
+    pickle_key: &[u8; 32],
+) -> Result<(String, ZeroizingPickleKey), NativeCryptoError> {
+    let mut salt = [0u8; 16];
+    getrandom::fill(&mut salt).map_err(|_| NativeCryptoError::Storage)?;
+    let derived = crate::hkdf_sha256::<32>(&salt, pickle_key, b"kodera-megolm-pickle-salt-v2\0")
+        .map_err(|_| NativeCryptoError::AuthenticationFailed)?;
+    let mut salt_hex = String::with_capacity(32);
+    for b in salt {
+        use std::fmt::Write;
+        let _ = write!(&mut salt_hex, "{b:02x}");
+    }
+    for byte in &mut salt {
+        *byte = std::hint::black_box(0);
+    }
+    Ok((salt_hex, ZeroizingPickleKey(derived)))
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-bindings",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    )
+))]
+fn parse_salted_pickle<'a>(
+    encoded: &'a str,
+    pickle_key: &[u8; 32],
+) -> Result<(&'a str, ZeroizingPickleKey), NativeCryptoError> {
+    let rest = encoded
+        .strip_prefix("v2:")
+        .ok_or(NativeCryptoError::InvalidInput)?;
+    if rest.len() <= 33 || rest.as_bytes().get(32) != Some(&b':') {
+        return Err(NativeCryptoError::InvalidInput);
+    }
+    let hex_part = &rest[..32];
+    let body = &rest[33..];
+    let mut salt = [0u8; 16];
+    for (i, slot) in salt.iter_mut().enumerate() {
+        let pair = &hex_part[i * 2..i * 2 + 2];
+        if !pair
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(NativeCryptoError::InvalidInput);
+        }
+        *slot = u8::from_str_radix(pair, 16).map_err(|_| NativeCryptoError::InvalidInput)?;
+    }
+    let derived = crate::hkdf_sha256::<32>(&salt, pickle_key, b"kodera-megolm-pickle-salt-v2\0")
+        .map_err(|_| NativeCryptoError::AuthenticationFailed)?;
+    for byte in &mut salt {
+        *byte = std::hint::black_box(0);
+    }
+    Ok((body, ZeroizingPickleKey(derived)))
+}
+
 /// A sensitive room key. It has no plaintext Debug/Display or implicit serialization.
 pub struct MegolmEpochKey {
     scope: NativeRoomScope,
@@ -22,6 +125,24 @@ pub struct MegolmEpochKey {
 impl fmt::Debug for MegolmEpochKey {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("MegolmEpochKey([redacted])")
+    }
+}
+
+#[cfg(any(
+    test,
+    all(
+        feature = "browser-bindings",
+        target_arch = "wasm32",
+        target_os = "unknown"
+    )
+))]
+impl MegolmEpochKey {
+    pub(crate) fn session_key_bytes(&self) -> Vec<u8> {
+        self.key.to_bytes()
+    }
+
+    pub(crate) fn from_session_key(scope: NativeRoomScope, epoch: u64, key: SessionKey) -> Self {
+        Self { scope, epoch, key }
     }
 }
 
@@ -58,8 +179,74 @@ impl MegolmEpochSender {
         }
     }
 
+    pub fn new_at_epoch(scope: NativeRoomScope, epoch: u64) -> Result<Self, NativeCryptoError> {
+        if epoch == 0 || epoch > ((1u64 << 53) - 1) {
+            return Err(NativeCryptoError::InvalidInput);
+        }
+        Ok(Self {
+            scope,
+            epoch,
+            session: GroupSession::new(SessionConfig::version_1()),
+            messages: 0,
+        })
+    }
+
     pub fn epoch(&self) -> u64 {
         self.epoch
+    }
+
+    pub fn session_id(&self) -> String {
+        self.session.session_id()
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            feature = "browser-bindings",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        )
+    ))]
+    pub(crate) fn seal_pickle(
+        &self,
+        pickle_key: &[u8; 32],
+    ) -> Result<(u64, u32, String), NativeCryptoError> {
+        let (salt_hex, derived) = fresh_salted_pickle_key(pickle_key)?;
+        let ct = self.session.pickle().encrypt(&derived.0);
+        Ok((
+            self.epoch,
+            self.messages as u32,
+            format!("v2:{salt_hex}:{ct}"),
+        ))
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            feature = "browser-bindings",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        )
+    ))]
+    pub(crate) fn restore_pickle(
+        scope: NativeRoomScope,
+        epoch: u64,
+        messages: u32,
+        encrypted_pickle: &str,
+        pickle_key: &[u8; 32],
+    ) -> Result<Self, NativeCryptoError> {
+        if epoch == 0 || (messages as usize) > MAX_EPOCH_MESSAGES || encrypted_pickle.len() > 8192 {
+            return Err(NativeCryptoError::InvalidInput);
+        }
+        let (ct, derived) = parse_salted_pickle(encrypted_pickle, pickle_key)?;
+        let pickle = vodozemac::megolm::GroupSessionPickle::from_encrypted(ct, &derived.0)
+            .map_err(|_| NativeCryptoError::AuthenticationFailed)?;
+        Ok(Self {
+            scope,
+            epoch,
+            session: GroupSession::from_pickle(pickle),
+            messages: messages as usize,
+        })
     }
 
     pub fn export_key(&self) -> MegolmEpochKey {
@@ -92,10 +279,11 @@ impl MegolmEpochSender {
         if self.messages == MAX_EPOCH_MESSAGES {
             return Err(NativeCryptoError::Capacity);
         }
-        let mut bound = self.scope.binding();
-        bound.extend_from_slice(&self.epoch.to_be_bytes());
-        bound.extend_from_slice(plaintext);
-        let ciphertext = self.session.encrypt(&bound).to_bytes();
+        let mut bound = ZeroizingBuf(self.scope.binding());
+        bound.0.extend_from_slice(&self.epoch.to_be_bytes());
+        bound.0.extend_from_slice(plaintext);
+        let ciphertext = self.session.encrypt(&bound.0).to_bytes();
+        drop(bound);
         self.messages += 1;
         Ok(MegolmPacket {
             scope: self.scope.clone(),
@@ -142,6 +330,104 @@ impl MegolmEpochReceiver {
         self.epoch
     }
 
+    pub fn session_id(&self) -> String {
+        self.session.session_id()
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            feature = "browser-bindings",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        )
+    ))]
+    pub(crate) fn seal_pickle(
+        &self,
+        pickle_key: &[u8; 32],
+    ) -> Result<(u64, String, Vec<u32>, Vec<String>), NativeCryptoError> {
+        let (salt_hex, derived) = fresh_salted_pickle_key(pickle_key)?;
+        let mut ids: Vec<String> = self.session_ids.iter().cloned().collect();
+        ids.sort_unstable();
+        let ct = self.session.pickle().encrypt(&derived.0);
+        Ok((
+            self.epoch,
+            format!("v2:{salt_hex}:{ct}"),
+            self.seen.iter().copied().collect(),
+            ids,
+        ))
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            feature = "browser-bindings",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        )
+    ))]
+    pub(crate) fn restore_pickle(
+        scope: NativeRoomScope,
+        epoch: u64,
+        encrypted_pickle: &str,
+        seen_indices: Vec<u32>,
+        session_ids: Vec<String>,
+        pickle_key: &[u8; 32],
+    ) -> Result<Self, NativeCryptoError> {
+        if epoch == 0
+            || encrypted_pickle.len() > 8192
+            || seen_indices.len() > MAX_EPOCH_MESSAGES
+            || session_ids.is_empty()
+            || session_ids.len() > MAX_EPOCHS
+        {
+            return Err(NativeCryptoError::InvalidInput);
+        }
+        let mut seen = BTreeSet::new();
+        for index in seen_indices {
+            if !seen.insert(index) {
+                return Err(NativeCryptoError::InvalidInput);
+            }
+        }
+        let mut ids = HashSet::with_capacity(session_ids.len());
+        for id in session_ids {
+            if id.is_empty() || id.len() > 128 || !ids.insert(id) {
+                return Err(NativeCryptoError::InvalidInput);
+            }
+        }
+        let (ct, derived) = parse_salted_pickle(encrypted_pickle, pickle_key)?;
+        let pickle = vodozemac::megolm::InboundGroupSessionPickle::from_encrypted(ct, &derived.0)
+            .map_err(|_| NativeCryptoError::AuthenticationFailed)?;
+        let session = InboundGroupSession::from_pickle(pickle);
+        if !ids.contains(&session.session_id()) {
+            return Err(NativeCryptoError::AuthenticationFailed);
+        }
+        Ok(Self {
+            scope,
+            epoch,
+            session,
+            seen,
+            session_ids: ids,
+        })
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            feature = "browser-bindings",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        )
+    ))]
+    pub(crate) fn can_install_session(&self, sid: &str) -> Result<(), NativeCryptoError> {
+        if self.session_ids.len() >= MAX_EPOCHS {
+            return Err(NativeCryptoError::Capacity);
+        }
+        if self.session_ids.contains(sid) {
+            return Err(NativeCryptoError::Replay);
+        }
+        Ok(())
+    }
+
     pub fn install_key(&mut self, key: &MegolmEpochKey) -> Result<(), NativeCryptoError> {
         if key.scope != self.scope {
             return Err(NativeCryptoError::ScopeMismatch);
@@ -181,22 +467,24 @@ impl MegolmEpochReceiver {
             .session
             .decrypt(&message)
             .map_err(|_| NativeCryptoError::AuthenticationFailed)?;
+        let message_index = decrypted.message_index;
+        let decrypted_buf = ZeroizingBuf(decrypted.plaintext);
         let mut binding = self.scope.binding();
         binding.extend_from_slice(&self.epoch.to_be_bytes());
-        if !decrypted.plaintext.starts_with(&binding) {
+        if !decrypted_buf.0.starts_with(&binding) {
             return Err(NativeCryptoError::ScopeMismatch);
         }
-        if self.seen.contains(&decrypted.message_index) {
+        if self.seen.contains(&message_index) {
             return Err(NativeCryptoError::Replay);
         }
         if self.seen.len() == MAX_EPOCH_MESSAGES {
             return Err(NativeCryptoError::Capacity);
         }
-        let plaintext = &decrypted.plaintext[binding.len()..];
+        let plaintext = &decrypted_buf.0[binding.len()..];
         if plaintext.len() > MAX_NATIVE_MESSAGE_BYTES {
             return Err(NativeCryptoError::InvalidInput);
         }
-        self.seen.insert(decrypted.message_index);
+        self.seen.insert(message_index);
         Ok(plaintext.to_vec())
     }
 }
@@ -222,6 +510,8 @@ impl MegolmEpochKey {
     }
 
     /// Require the expected sender from the trusted room-key distribution policy.
+    /// Validates the payload inside the staged MLS transaction so a malformed or
+    /// mis-typed payload never consumes the MLS ratchet.
     pub fn open_from_mls(
         mls: &mut crate::OpenMlsSession,
         envelope: &crate::MlsCiphertextEnvelope,
@@ -230,26 +520,23 @@ impl MegolmEpochKey {
         if &envelope.sender_device_key != expected_sender {
             return Err(NativeCryptoError::UnauthorisedDevice);
         }
-        let owned = tls_codec::SecretVLBytes::new(mls.open(envelope)?);
-        let plaintext = owned.as_slice();
-        let prefix = b"kodera-megolm-key-v1:\0";
-        if !plaintext.starts_with(prefix) || plaintext.len() < prefix.len() + 8 {
-            return Err(NativeCryptoError::InvalidInput);
-        }
-        let epoch = u64::from_be_bytes(
-            plaintext[prefix.len()..prefix.len() + 8]
-                .try_into()
-                .map_err(|_| NativeCryptoError::InvalidInput)?,
-        );
-        if epoch == 0 {
-            return Err(NativeCryptoError::InvalidInput);
-        }
-        let key = SessionKey::from_bytes(&plaintext[prefix.len() + 8..])
-            .map_err(|_| NativeCryptoError::AuthenticationFailed)?;
-        Ok(Self {
-            scope: mls.scope().clone(),
-            epoch,
-            key,
+        let scope = mls.scope().clone();
+        mls.open_validated(envelope, |plaintext| {
+            let prefix = b"kodera-megolm-key-v1:\0";
+            if !plaintext.starts_with(prefix) || plaintext.len() < prefix.len() + 8 {
+                return Err(NativeCryptoError::InvalidInput);
+            }
+            let epoch = u64::from_be_bytes(
+                plaintext[prefix.len()..prefix.len() + 8]
+                    .try_into()
+                    .map_err(|_| NativeCryptoError::InvalidInput)?,
+            );
+            if epoch == 0 {
+                return Err(NativeCryptoError::InvalidInput);
+            }
+            let key = SessionKey::from_bytes(&plaintext[prefix.len() + 8..])
+                .map_err(|_| NativeCryptoError::AuthenticationFailed)?;
+            Ok(Self { scope, epoch, key })
         })
     }
 }
@@ -323,6 +610,10 @@ mod tests {
         let next = sender.rotate().unwrap();
         receiver.install_key(&next).unwrap();
         old.epoch = next.epoch + 1;
+        assert_eq!(
+            receiver.can_install_session(&receiver.session_id()),
+            Err(NativeCryptoError::Replay)
+        );
         assert_eq!(receiver.install_key(&old), Err(NativeCryptoError::Replay));
         assert_eq!(receiver.epoch(), next.epoch);
         let mut relabelled_key = sender.export_key();
@@ -376,6 +667,68 @@ mod tests {
         assert_eq!(
             receiver.open(&sender.seal(b"fresh key").unwrap()).unwrap(),
             b"fresh key"
+        );
+    }
+
+    #[test]
+    fn encrypted_pickle_persistence_preserves_sender_ratchet_and_receiver_replay_sets() {
+        let pickle_key = [0x5au8; 32];
+        let mut sender = MegolmEpochSender::new(scope(3));
+        let key = sender.export_key();
+        let mut receiver = MegolmEpochReceiver::new(scope(3), &key).unwrap();
+        let first = sender.seal(b"before restart").unwrap();
+        assert_eq!(receiver.open(&first).unwrap(), b"before restart");
+
+        let (s_ep, s_msgs, s_pickle) = sender.seal_pickle(&pickle_key).unwrap();
+        let (_, _, s_pickle_2) = sender.seal_pickle(&pickle_key).unwrap();
+        assert_ne!(s_pickle, s_pickle_2);
+        let (r_ep, r_pickle, seen, s_ids) = receiver.seal_pickle(&pickle_key).unwrap();
+        let (_, r_pickle_2, _, _) = receiver.seal_pickle(&pickle_key).unwrap();
+        assert_ne!(r_pickle, r_pickle_2);
+        assert!(
+            MegolmEpochSender::restore_pickle(scope(3), s_ep, s_msgs, &s_pickle, &[0u8; 32])
+                .is_err()
+        );
+        assert!(MegolmEpochReceiver::restore_pickle(
+            scope(3),
+            r_ep,
+            &r_pickle,
+            seen.clone(),
+            s_ids.clone(),
+            &[0u8; 32]
+        )
+        .is_err());
+
+        let mut restored_sender =
+            MegolmEpochSender::restore_pickle(scope(3), s_ep, s_msgs, &s_pickle, &pickle_key)
+                .unwrap();
+        let mut restored_receiver = MegolmEpochReceiver::restore_pickle(
+            scope(3),
+            r_ep,
+            &r_pickle,
+            seen,
+            s_ids,
+            &pickle_key,
+        )
+        .unwrap();
+        assert_eq!(
+            restored_receiver.open(&first),
+            Err(NativeCryptoError::Replay)
+        );
+        let second = restored_sender.seal(b"after restart").unwrap();
+        assert_eq!(restored_receiver.open(&second).unwrap(), b"after restart");
+
+        let mut replacement = MegolmEpochSender::new_at_epoch(scope(3), 5).unwrap();
+        assert_eq!(replacement.epoch(), 5);
+        let raw_sk = replacement.export_key().session_key_bytes();
+        let rebuilt =
+            MegolmEpochKey::from_session_key(scope(3), 5, SessionKey::from_bytes(&raw_sk).unwrap());
+        restored_receiver.install_key(&rebuilt).unwrap();
+        assert_eq!(
+            restored_receiver
+                .open(&replacement.seal(b"post-removal epoch 5").unwrap())
+                .unwrap(),
+            b"post-removal epoch 5"
         );
     }
 }

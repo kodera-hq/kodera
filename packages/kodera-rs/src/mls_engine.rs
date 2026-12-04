@@ -36,7 +36,15 @@ pub use device::{
     MlsDeviceWrappingKeys, MlsDeviceWrite, OpenMlsDevice, PendingMlsPackageId, PendingMlsWelcome,
     PreparedMlsKeyPackage, SealedMlsDeviceState, MAX_SEALED_MLS_DEVICE_BYTES,
 };
-pub use relay_statement::{RelayAlgorithm, RelayId, RelayStatement, SignedRelayRequest};
+pub use relay_statement::{
+    build_verification_statement, RelayAlgorithm, RelayId, RelayStatement, SignedRelayRequest,
+};
+#[cfg(all(
+    feature = "browser-bindings",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+pub(crate) use relay_statement::{sign_room_relay_request, RoomRelayStatement};
 
 const SUITE: Ciphersuite = Ciphersuite::MLS_128_DHKEMX25519_AES128GCM_SHA256_Ed25519;
 const MAX_MEMBERS: usize = 128;
@@ -255,6 +263,32 @@ impl OpenMlsMember {
     }
 }
 
+/// Closed domain labels permitted for 32-byte RFC 9420 epoch secret export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MlsExporterDomain {
+    /// LiveKit `SFrame v1` / `KSM1` media transform epoch root (`"kodera-livekit-media-v1"`).
+    LiveKitMediaV1,
+    /// Collaborative document `KDE1` Yjs AEAD epoch root (`"kodera-docs-collab-v1"`).
+    DocsCollabV1,
+}
+
+impl MlsExporterDomain {
+    pub fn parse(label: &str) -> Result<Self, NativeCryptoError> {
+        match label {
+            "kodera-livekit-media-v1" => Ok(Self::LiveKitMediaV1),
+            "kodera-docs-collab-v1" => Ok(Self::DocsCollabV1),
+            _ => Err(NativeCryptoError::InvalidInput),
+        }
+    }
+
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::LiveKitMediaV1 => "kodera-livekit-media-v1",
+            Self::DocsCollabV1 => "kodera-docs-collab-v1",
+        }
+    }
+}
+
 /// Serialized real MLS commit and optional encrypted welcome, not an epoch counter command.
 #[derive(Debug, Clone)]
 pub struct MlsCommitBundle {
@@ -279,12 +313,69 @@ impl fmt::Debug for OpenMlsSession {
     }
 }
 
+fn drain_crypto_provider(provider: &OpenMlsRustCrypto) {
+    let mut map = provider
+        .storage()
+        .values
+        .write()
+        .unwrap_or_else(|e| e.into_inner());
+    for (key, value) in map.drain() {
+        drop(tls_codec::SecretVLBytes::new(key));
+        drop(tls_codec::SecretVLBytes::new(value));
+    }
+}
+
+struct StagedProviderGuard(Option<OpenMlsRustCrypto>);
+
+impl StagedProviderGuard {
+    fn provider(&self) -> &OpenMlsRustCrypto {
+        self.0.as_ref().expect("staged provider present")
+    }
+
+    fn take(mut self) -> OpenMlsRustCrypto {
+        self.0.take().expect("staged provider present")
+    }
+}
+
+impl Drop for StagedProviderGuard {
+    fn drop(&mut self) {
+        if let Some(provider) = &self.0 {
+            drain_crypto_provider(provider);
+        }
+    }
+}
+
+impl Drop for OpenMlsSession {
+    fn drop(&mut self) {
+        drain_crypto_provider(&self.provider);
+    }
+}
+
 impl OpenMlsSession {
     pub fn scope(&self) -> &NativeRoomScope {
         &self.scope
     }
     pub fn epoch(&self) -> u64 {
         self.group.epoch().as_u64()
+    }
+
+    /// Export a domain-separated 32-byte secret bound to this room and current MLS epoch.
+    ///
+    /// No key may be exported while any admitted group leaf has been revoked from
+    /// the current authorised roster.
+    pub fn export_epoch_secret(
+        &self,
+        domain: MlsExporterDomain,
+    ) -> Result<Vec<u8>, NativeCryptoError> {
+        if !self.authorised.contains(&self.device_key()) {
+            return Err(NativeCryptoError::UnauthorisedDevice);
+        }
+        self.check_members(&self.group)?;
+        let mut context = self.scope.binding();
+        context.extend_from_slice(&self.epoch().to_be_bytes());
+        self.group
+            .export_secret(self.provider.crypto(), domain.label(), &context, 32)
+            .map_err(failed)
     }
 
     /// Export the 32-byte LiveKit key material for this room and current MLS epoch.
@@ -294,20 +385,64 @@ impl OpenMlsSession {
     /// identity and unique nonces. This exporter alone does not encrypt media.
     /// No key may be exported while an admitted group leaf has been revoked.
     pub fn export_media_key(&self) -> Result<Vec<u8>, NativeCryptoError> {
+        self.export_epoch_secret(MlsExporterDomain::LiveKitMediaV1)
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            feature = "browser-bindings",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        )
+    ))]
+    pub(crate) fn group_member_keys(&self) -> Result<Vec<Ed25519PublicKey>, NativeCryptoError> {
+        if self.group.members().count() > MAX_MEMBERS {
+            return Err(NativeCryptoError::Capacity);
+        }
+        self.group
+            .members()
+            .map(|member| {
+                member
+                    .signature_key
+                    .as_slice()
+                    .try_into()
+                    .map_err(|_| NativeCryptoError::UnauthorisedDevice)
+            })
+            .collect()
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            feature = "browser-bindings",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        )
+    ))]
+    pub(crate) fn ensure_live_members(&self) -> Result<(), NativeCryptoError> {
         if !self.authorised.contains(&self.device_key()) {
             return Err(NativeCryptoError::UnauthorisedDevice);
         }
-        self.check_members(&self.group)?;
-        let mut context = self.scope.binding();
-        context.extend_from_slice(&self.epoch().to_be_bytes());
-        self.group
-            .export_secret(
-                self.provider.crypto(),
-                "kodera-livekit-media-v1",
-                &context,
-                32,
-            )
-            .map_err(failed)
+        self.check_members(&self.group)
+    }
+
+    #[cfg(any(
+        test,
+        all(
+            feature = "browser-bindings",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        )
+    ))]
+    pub(crate) fn sign_session_statement(
+        &self,
+        statement: &[u8],
+    ) -> Result<Vec<u8>, NativeCryptoError> {
+        if !self.authorised.contains(&self.device_key()) {
+            return Err(NativeCryptoError::UnauthorisedDevice);
+        }
+        checked_possession_signature(&self.signer, &self.device_key(), statement)
     }
     pub fn device_key(&self) -> Ed25519PublicKey {
         self.signer
@@ -351,7 +486,7 @@ impl OpenMlsSession {
         &mut self,
         operation: impl FnOnce(&Self, &OpenMlsRustCrypto, &mut MlsGroup) -> Result<T, NativeCryptoError>,
     ) -> Result<T, NativeCryptoError> {
-        let staged_provider = OpenMlsRustCrypto::default();
+        let staged_guard = StagedProviderGuard(Some(OpenMlsRustCrypto::default()));
         {
             let values = self
                 .provider
@@ -365,17 +500,20 @@ impl OpenMlsSession {
             if !size.is_some_and(|size| size <= MAX_STORAGE_BYTES) {
                 return Err(NativeCryptoError::Capacity);
             }
-            *staged_provider
+            *staged_guard
+                .provider()
                 .storage()
                 .values
                 .write()
                 .map_err(|_| NativeCryptoError::Storage)? = values.clone();
         }
-        let mut staged_group = MlsGroup::load(staged_provider.storage(), self.group.group_id())
-            .map_err(|_| NativeCryptoError::Storage)?
-            .ok_or(NativeCryptoError::Storage)?;
-        let result = operation(self, &staged_provider, &mut staged_group)?;
-        self.provider = staged_provider;
+        let mut staged_group =
+            MlsGroup::load(staged_guard.provider().storage(), self.group.group_id())
+                .map_err(|_| NativeCryptoError::Storage)?
+                .ok_or(NativeCryptoError::Storage)?;
+        let result = operation(self, staged_guard.provider(), &mut staged_group)?;
+        let old_provider = std::mem::replace(&mut self.provider, staged_guard.take());
+        drain_crypto_provider(&old_provider);
         self.group = staged_group;
         Ok(result)
     }
@@ -385,27 +523,70 @@ impl OpenMlsSession {
         key_package: &[u8],
         expected_key: &Ed25519PublicKey,
     ) -> Result<MlsCommitBundle, NativeCryptoError> {
-        if key_package.is_empty() || key_package.len() > 16_384 {
+        self.add_members(&[(key_package, *expected_key)])
+    }
+
+    pub fn add_members(
+        &mut self,
+        additions: &[(&[u8], Ed25519PublicKey)],
+    ) -> Result<MlsCommitBundle, NativeCryptoError> {
+        if additions.is_empty() || additions.len() > MAX_MEMBERS {
             return Err(NativeCryptoError::InvalidInput);
         }
-        if !self.authorised.contains(expected_key) || self.group.members().count() >= MAX_MEMBERS {
+        let own_key = self.device_key();
+        if !self.authorised.contains(&own_key)
+            || self
+                .group
+                .members()
+                .count()
+                .checked_add(additions.len())
+                .map_or(true, |total| total > MAX_MEMBERS)
+        {
             return Err(NativeCryptoError::UnauthorisedDevice);
+        }
+        let existing: HashSet<Vec<u8>> = self
+            .group
+            .members()
+            .map(|member| member.signature_key.clone())
+            .collect();
+        let mut seen = HashSet::with_capacity(additions.len());
+        for (key_package, expected_key) in additions {
+            if key_package.is_empty() || key_package.len() > 16_384 || !seen.insert(*expected_key) {
+                return Err(NativeCryptoError::InvalidInput);
+            }
+            if expected_key == &own_key
+                || !self.authorised.contains(expected_key)
+                || existing.contains(expected_key.as_slice())
+            {
+                return Err(NativeCryptoError::UnauthorisedDevice);
+            }
         }
         self.transaction(|own, provider, group| {
             own.check_members(group)?;
-            let package = KeyPackageIn::tls_deserialize_exact(key_package)
-                .map_err(failed)?
-                .validate(provider.crypto(), ProtocolVersion::Mls10)
-                .map_err(failed)?;
-            if package.leaf_node().signature_key().as_slice() != expected_key {
-                return Err(NativeCryptoError::UnauthorisedDevice);
+            let previous = group.epoch().as_u64();
+            let mut packages = Vec::with_capacity(additions.len());
+            for (raw_package, expected_key) in additions {
+                let package = KeyPackageIn::tls_deserialize_exact(raw_package)
+                    .map_err(failed)?
+                    .validate(provider.crypto(), ProtocolVersion::Mls10)
+                    .map_err(failed)?;
+                if package.ciphersuite() != SUITE || package.last_resort() {
+                    return Err(NativeCryptoError::AuthenticationFailed);
+                }
+                if package.leaf_node().signature_key().as_slice() != expected_key {
+                    return Err(NativeCryptoError::UnauthorisedDevice);
+                }
+                packages.push(package);
             }
             let (commit, welcome, _) = group
-                .add_members(provider, &own.signer, &[package])
+                .add_members(provider, &own.signer, &packages)
                 .map_err(failed)?;
             let commit = commit.tls_serialize_detached().map_err(failed)?;
             let welcome = welcome.tls_serialize_detached().map_err(failed)?;
             group.merge_pending_commit(provider).map_err(failed)?;
+            if previous.checked_add(1) != Some(group.epoch().as_u64()) {
+                return Err(NativeCryptoError::EpochMismatch);
+            }
             own.check_members(group)?;
             Ok(MlsCommitBundle {
                 commit,
@@ -560,6 +741,14 @@ impl OpenMlsSession {
     }
 
     pub fn open(&mut self, envelope: &MlsCiphertextEnvelope) -> Result<Vec<u8>, NativeCryptoError> {
+        self.open_validated(envelope, |plaintext| Ok(plaintext.to_vec()))
+    }
+
+    pub(crate) fn open_validated<T>(
+        &mut self,
+        envelope: &MlsCiphertextEnvelope,
+        validate: impl FnOnce(&[u8]) -> Result<T, NativeCryptoError>,
+    ) -> Result<T, NativeCryptoError> {
         if envelope.algorithm != CryptoAlgorithm::OpenMlsDraft
             || envelope.channel_id != self.scope.room()
         {
@@ -602,11 +791,11 @@ impl OpenMlsSession {
             else {
                 return Err(NativeCryptoError::InvalidInput);
             };
-            let plaintext = application.into_bytes();
-            if plaintext.len() > MAX_NATIVE_MESSAGE_BYTES {
+            let secret = tls_codec::SecretVLBytes::new(application.into_bytes());
+            if secret.as_slice().len() > MAX_NATIVE_MESSAGE_BYTES {
                 return Err(NativeCryptoError::InvalidInput);
             }
-            Ok(plaintext)
+            validate(secret.as_slice())
         })
     }
 }
@@ -807,5 +996,52 @@ mod tests {
             bob.join(scope(1), &welcome, roster),
             Err(NativeCryptoError::AuthenticationFailed)
         ));
+    }
+
+    #[test]
+    fn exporter_domains_are_strictly_separated_and_multi_member_add_agrees_across_all_peers() {
+        let alice = OpenMlsMember::new(b"public-device-a").unwrap();
+        let bob = OpenMlsMember::new(b"public-device-b").unwrap();
+        let carol = OpenMlsMember::new(b"public-device-c").unwrap();
+        let roster = HashSet::from([alice.device_key(), bob.device_key(), carol.device_key()]);
+        let bob_key = bob.device_key();
+        let carol_key = carol.device_key();
+        let mut a = alice.create(scope(7)).unwrap();
+        a.replace_authorised_roster(roster.clone()).unwrap();
+        let bundle = a
+            .add_members(&[
+                (bob.key_package(), bob_key),
+                (carol.key_package(), carol_key),
+            ])
+            .unwrap();
+        assert_eq!(bundle.epoch, 1);
+        let welcome = bundle.welcome.unwrap();
+        let b = bob.join(scope(7), &welcome, roster.clone()).unwrap();
+        let c = carol.join(scope(7), &welcome, roster).unwrap();
+
+        let a_media = a
+            .export_epoch_secret(MlsExporterDomain::LiveKitMediaV1)
+            .unwrap();
+        let a_collab = a
+            .export_epoch_secret(MlsExporterDomain::DocsCollabV1)
+            .unwrap();
+        assert_eq!(a_media.len(), 32);
+        assert_eq!(a_collab.len(), 32);
+        assert_ne!(a_media, a_collab);
+        assert_eq!(a_media, a.export_media_key().unwrap());
+        assert_eq!(
+            a_media,
+            b.export_epoch_secret(MlsExporterDomain::LiveKitMediaV1)
+                .unwrap()
+        );
+        assert_eq!(
+            a_collab,
+            c.export_epoch_secret(MlsExporterDomain::DocsCollabV1)
+                .unwrap()
+        );
+        assert_eq!(
+            MlsExporterDomain::parse("kodera-unknown-v1"),
+            Err(NativeCryptoError::InvalidInput)
+        );
     }
 }

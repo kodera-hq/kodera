@@ -29,6 +29,8 @@ mod native_scope;
 pub use native_scope::{NativeCryptoError, NativeRoomScope, MAX_NATIVE_MESSAGE_BYTES};
 
 pub mod key_backup;
+#[cfg(feature = "openmls-engine")]
+pub use key_backup::{open_kvkb1_capsule_with_secret, seal_kvkb1_capsule_with_secret};
 pub use key_backup::{
     parse_kvkb1_capsule, validate_relay_kvkb1_capsule, KeyBackupError, KeyBackupKdfKind,
     ParsedKeyBackupHeader, KVKB1_DOMAIN, KVKB1_MAGIC, KVKB1_VERSION, MAX_KVKB1_EPOCH,
@@ -77,16 +79,17 @@ pub use proximity::{
 mod mls_engine;
 #[cfg(feature = "openmls-engine")]
 pub use mls_engine::{
-    DurableMlsAccess, DurableMlsAuthority, DurableMlsBinding, DurableMlsCacheHandoff,
-    DurableMlsCapability, DurableMlsChange, DurableMlsCommitMarker, DurableMlsCommitObligation,
-    DurableMlsCommitResolution, DurableMlsDelivery, DurableMlsEnvelopeKind, DurableMlsError,
-    DurableMlsIncoming, DurableMlsInitialCursor, DurableMlsLogicalId, DurableMlsOutcome,
-    DurableMlsPendingSend, DurableMlsReadItem, DurableMlsReadObligation, DurableMlsRequest,
-    DurableMlsRetirement, DurableMlsRoom, DurableMlsRoster, DurableMlsStore, DurableMlsWrite,
-    InitialMlsRoomWrite, MlsCommitBundle, MlsDeviceScope, MlsDeviceStore, MlsDeviceStoreError,
-    MlsDeviceWrappingKeys, MlsDeviceWrite, OpenMlsDevice, OpenMlsMember, OpenMlsSession,
-    PendingMlsPackageId, PendingMlsWelcome, PreparedMlsKeyPackage, RelayAlgorithm, RelayId,
-    RelayStatement, SealedDurableMlsRoom, SealedMlsDeviceState, SealedMlsState, SignedRelayRequest,
+    build_verification_statement, DurableMlsAccess, DurableMlsAuthority, DurableMlsBinding,
+    DurableMlsCacheHandoff, DurableMlsCapability, DurableMlsChange, DurableMlsCommitMarker,
+    DurableMlsCommitObligation, DurableMlsCommitResolution, DurableMlsDelivery,
+    DurableMlsEnvelopeKind, DurableMlsError, DurableMlsIncoming, DurableMlsInitialCursor,
+    DurableMlsLogicalId, DurableMlsOutcome, DurableMlsPendingSend, DurableMlsReadItem,
+    DurableMlsReadObligation, DurableMlsRequest, DurableMlsRetirement, DurableMlsRoom,
+    DurableMlsRoster, DurableMlsStore, DurableMlsWrite, InitialMlsRoomWrite, MlsCommitBundle,
+    MlsDeviceScope, MlsDeviceStore, MlsDeviceStoreError, MlsDeviceWrappingKeys, MlsDeviceWrite,
+    MlsExporterDomain, OpenMlsDevice, OpenMlsMember, OpenMlsSession, PendingMlsPackageId,
+    PendingMlsWelcome, PreparedMlsKeyPackage, RelayAlgorithm, RelayId, RelayStatement,
+    SealedDurableMlsRoom, SealedMlsDeviceState, SealedMlsState, SignedRelayRequest,
     MAX_SEALED_MLS_DEVICE_BYTES,
 };
 
@@ -101,7 +104,25 @@ mod browser_bindings;
     target_arch = "wasm32",
     target_os = "unknown"
 ))]
-pub use browser_bindings::BrowserMlsDevice;
+mod browser_room_bindings;
+#[cfg(all(
+    feature = "browser-bindings",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+mod browser_room_state;
+#[cfg(all(
+    feature = "browser-bindings",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+pub use browser_bindings::{BrowserMlsDevice, BrowserMlsHttpDevice};
+#[cfg(all(
+    feature = "browser-bindings",
+    target_arch = "wasm32",
+    target_os = "unknown"
+))]
+pub use browser_room_bindings::{BrowserConfidentialDevice, BrowserConfidentialRoom};
 
 #[cfg(feature = "megolm-engine")]
 mod megolm_engine;
@@ -1692,11 +1713,11 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     ];
 
     let bit_len = (data.len() as u64) * 8;
-    let mut padded = data.to_vec();
+    let padded_len = (data.len() + 9).div_ceil(64) * 64;
+    let mut padded = Vec::with_capacity(padded_len);
+    padded.extend_from_slice(data);
     padded.push(0x80);
-    while (padded.len() % 64) != 56 {
-        padded.push(0x00);
-    }
+    padded.resize(padded_len - 8, 0x00);
     padded.extend_from_slice(&bit_len.to_be_bytes());
 
     for chunk in padded.chunks_exact(64) {
@@ -1752,20 +1773,37 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         h[5] = h[5].wrapping_add(f);
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
+
+        for word in &mut w {
+            *word = std::hint::black_box(0);
+        }
+        std::hint::black_box(&w);
     }
 
     let mut out = [0u8; 32];
     for (i, word) in h.iter().enumerate() {
         out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
     }
+    for word in &mut h {
+        *word = std::hint::black_box(0);
+    }
+    std::hint::black_box(&h);
+    for byte in &mut padded {
+        *byte = std::hint::black_box(0);
+    }
+    std::hint::black_box(padded.as_slice());
     out
 }
 
 pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     let mut key_block = [0u8; 64];
     if key.len() > 64 {
-        let hashed = sha256(key);
+        let mut hashed = sha256(key);
         key_block[0..32].copy_from_slice(&hashed);
+        for byte in &mut hashed {
+            *byte = std::hint::black_box(0);
+        }
+        std::hint::black_box(&hashed);
     } else {
         key_block[0..key.len()].copy_from_slice(key);
     }
@@ -1776,16 +1814,41 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
         ipad[i] ^= key_block[i];
         opad[i] ^= key_block[i];
     }
+    for byte in &mut key_block {
+        *byte = std::hint::black_box(0);
+    }
+    std::hint::black_box(&key_block);
 
     let mut inner = Vec::with_capacity(64 + message.len());
     inner.extend_from_slice(&ipad);
     inner.extend_from_slice(message);
-    let inner_hash = sha256(&inner);
+    for byte in &mut ipad {
+        *byte = std::hint::black_box(0);
+    }
+    std::hint::black_box(&ipad);
+    let mut inner_hash = sha256(&inner);
+    for byte in &mut inner {
+        *byte = std::hint::black_box(0);
+    }
+    std::hint::black_box(inner.as_slice());
 
     let mut outer = [0u8; 96];
     outer[0..64].copy_from_slice(&opad);
     outer[64..96].copy_from_slice(&inner_hash);
-    sha256(&outer)
+    for byte in &mut opad {
+        *byte = std::hint::black_box(0);
+    }
+    std::hint::black_box(&opad);
+    for byte in &mut inner_hash {
+        *byte = std::hint::black_box(0);
+    }
+    std::hint::black_box(&inner_hash);
+    let mac = sha256(&outer);
+    for byte in &mut outer {
+        *byte = std::hint::black_box(0);
+    }
+    std::hint::black_box(&outer);
+    mac
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
