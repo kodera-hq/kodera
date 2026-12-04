@@ -25,6 +25,10 @@ import {
 import { MESSAGING_DEMO_ROUTES, messagingDemoHandlers } from '../demo/messagingMedia'
 import { GOVERNANCE_DEMO_ROUTES, governanceDemoHandlers } from '../demo/workspaceGovernance'
 import {
+  CONFIDENTIAL_RELAY_DEMO_ROUTES,
+  confidentialRelayDemoHandlers,
+} from '../demo/confidentialRelay'
+import {
   WORKSPACE_DOCS_DEMO_ROUTES,
   workspaceDocumentsDemoHandlers,
 } from '../demo/workspaceDocuments'
@@ -189,6 +193,7 @@ export const DEMO_ROUTES: readonly string[] = [
   ...WAVE4_COLLECTIONS_DEMO_ROUTES,
   ...MESSAGING_DEMO_ROUTES,
   ...GOVERNANCE_DEMO_ROUTES,
+  ...CONFIDENTIAL_RELAY_DEMO_ROUTES,
   ...WORKSPACE_DOCS_DEMO_ROUTES,
   ...WAVE4_BILLING_PRIVACY_DEMO_ROUTES,
   ...WORKSPACE_MIGRATOR_DEMO_ROUTES,
@@ -895,6 +900,7 @@ export const handlers: HttpHandler[] = [
   ...wave4CollectionsDemoHandlers(BASE, headers),
   ...messagingDemoHandlers(BASE, headers),
   ...governanceDemoHandlers(BASE, headers),
+  ...confidentialRelayDemoHandlers(BASE),
   http.get(`${BASE}/organisations/:organisation_id/workspace/monetization`, ({ params }) => {
     const workspace = findLocalWorkspace(params.organisation_id)
       ? localWorkspace(findLocalWorkspace(params.organisation_id)!)

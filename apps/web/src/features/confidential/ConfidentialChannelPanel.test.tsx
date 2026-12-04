@@ -14,6 +14,7 @@ const CHANNEL = '00000000-0000-4000-8000-0000000000c1'
 const ROOM = '00000000-0000-4000-8000-0000000000e1'
 const A = '00000000-0000-4000-8000-00000000000a'
 const B = '00000000-0000-4000-8000-00000000000b'
+const MEMBER_A = '00000000-0000-4000-8000-0000000000ba'
 const ENVELOPE = '00000000-0000-4000-8000-0000000000d1'
 const KEY_A = `A${'a'.repeat(42)}=`
 const KEY_B = `B${'b'.repeat(42)}=`
@@ -50,6 +51,7 @@ const http = vi.hoisted(() => ({
   sendConfidentialRoomEnvelope: vi.fn(),
   commitConfidentialRoomEpoch: vi.fn(),
   claimConfidentialRoomKeyPackage: vi.fn(),
+  readConfidentialOperation: vi.fn(),
   uploadConfidentialCiphertext: vi.fn(),
   downloadConfidentialCiphertext: vi.fn(),
 }))
@@ -126,12 +128,12 @@ const message = { text: 'hello from B', attachments: [] }
 function reply(request: RoomRequest): RoomReply {
   switch (request.op) {
     case 'identity':
-      return { kind: 'identity', deviceId: A, signingKey: KEY_A }
+      return { kind: 'identity', deviceId: A, membershipId: MEMBER_A, signingKey: KEY_A }
     case 'create':
     case 'restore':
       return { kind: 'state', epoch: 1, pendingCommit: null, aborted: false }
     case 'marks':
-      return { kind: 'marks', confirmed: 0, head: 0, readmitted: false, reconcile: null }
+      return { kind: 'marks', confirmed: 0, stop: null }
     case 'history':
       return { kind: 'history', items: [] }
     case 'ingest':
@@ -360,6 +362,7 @@ describe('the confidential channel panel', () => {
       channelId: CHANNEL,
       roomId: ROOM,
       deviceId: A,
+      membershipId: MEMBER_A,
       device: device as unknown as DeviceWorkerClient.ConfidentialDeviceClient,
     })
     await relay.claim(B, 3)
@@ -383,6 +386,7 @@ describe('the confidential channel panel', () => {
       channelId: CHANNEL,
       roomId: ROOM,
       deviceId: A,
+      membershipId: MEMBER_A,
       device: device as unknown as DeviceWorkerClient.ConfidentialDeviceClient,
     })
     const refuse = () => {
@@ -420,10 +424,11 @@ describe('the confidential channel panel', () => {
         channelId: CHANNEL,
         roomId: ROOM,
         deviceId: A,
+        membershipId: MEMBER_A,
         device: device as unknown as DeviceWorkerClient.ConfidentialDeviceClient,
       })
     const [one, two, three] = [tab(), tab(), tab()]
-    const slot = `kodera.confidential.claim.${ORG_ID}.${ROOM}.${B}.5`
+    const slot = `kodera.confidential.claim.${ORG_ID}.${MEMBER_A}.${A}.${ROOM}.${B}.5`
     // Every read, write and removal of a claim slot happens while its lock is held.
     let outside = 0
     const spies = (['getItem', 'setItem', 'removeItem'] as const).map((name) => {
@@ -466,6 +471,41 @@ describe('the confidential channel panel', () => {
     await expect(three.claim(B, 6)).rejects.toMatchObject({ code: 'storage' })
     expect(device.signClaimKeyPackage.mock.calls).toHaveLength(signed)
     expect(http.claimConfidentialRoomKeyPackage.mock.calls).toHaveLength(3)
+  })
+
+  it('keeps claim keys apart for two admins signed in to the same origin', async () => {
+    const { channelRoomRelay } = await import('./confidential-channel-room')
+    device.signClaimKeyPackage.mockResolvedValue({ ok: true, body: new Uint8Array([123, 125]) })
+    http.claimConfidentialRoomKeyPackage.mockResolvedValue({})
+    const C = '00000000-0000-4000-8000-00000000000c'
+    const relayOf = (deviceId: string, membershipId: string) =>
+      channelRoomRelay({
+        organisationId: ORG_ID,
+        channelId: CHANNEL,
+        roomId: ROOM,
+        deviceId,
+        membershipId,
+        device: device as unknown as DeviceWorkerClient.ConfidentialDeviceClient,
+      })
+    // Admin one (device A) and admin two (device C) both add B at epoch 9 from one origin.
+    const one = relayOf(A, MEMBER_A)
+    const two = relayOf(C, '00000000-0000-4000-8000-0000000000bc')
+    await one.claim(B, 9)
+    await two.claim(B, 9)
+    const keys = () => http.claimConfidentialRoomKeyPackage.mock.calls.map((call) => call[3])
+    expect(keys()[1]).not.toBe(keys()[0])
+    // Admin one settles: admin two's key stays and replays unchanged.
+    await one.settleClaim!(B, 9)
+    await two.claim(B, 9)
+    expect(keys()[2]).toBe(keys()[1])
+    // A claim outcome is read with the key this page used, as its own device.
+    http.readConfidentialOperation.mockResolvedValue({ outcome: 'unknown' })
+    await two.claimOutcome(B, 9)
+    expect(http.readConfidentialOperation).toHaveBeenLastCalledWith(ORG_ID, ROOM, C, keys()[1], 9)
+    // A page that never claimed holds no key: the answer is unknown, and Core is not asked.
+    const calls = http.readConfidentialOperation.mock.calls.length
+    expect(await relayOf(A, MEMBER_A).claimOutcome(B, 9)).toEqual({ outcome: 'unknown' })
+    expect(http.readConfidentialOperation.mock.calls).toHaveLength(calls)
   })
 
   it('asks for the device identity again once a busy facade is free', async () => {
@@ -552,9 +592,15 @@ describe('the confidential channel panel', () => {
       expect(ops()).not.toContain('ingest')
       expect(ops()).not.toContain('history')
       expect(ops()).toContain('halt')
-      // No action that cannot work: neither Retry nor an in-browser rejoin.
+      // No action that cannot work: no Retry, no in-browser rejoin, no composer, no add,
+      // no verification refresh and no pin from a copy that stopped for good.
       expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
       expect(screen.queryByRole('button', { name: /Rejoin/ })).toBeNull()
+      expect(screen.queryByLabelText('Confidential message to #board')).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Send encrypted' })).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Add device' })).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Check verification' })).toBeNull()
+      expect(screen.queryByRole('button', { name: 'Codes match' })).toBeNull()
       // The panel stops polling a room this browser can no longer follow.
       const polls = sync.mock.calls.length
       const lists = http.listConfidentialRoomEnvelopes.mock.calls.length
@@ -568,6 +614,49 @@ describe('the confidential channel panel', () => {
       vi.useRealTimers()
     }
   })
+
+  it.each(['refused', 'thrown'] as const)(
+    'treats a re-admission stop the worker could not keep (%s) as a storage failure, not a stop',
+    async (mode) => {
+      state.snapshot = admitted
+      http.listConfidentialRoomEnvelopes.mockResolvedValue({
+        ...page,
+        epoch: 3,
+        nextAfter: 3,
+        envelopes: [
+          ...page.envelopes,
+          {
+            id: '00000000-0000-4000-8000-0000000000f5',
+            kind: 'welcome',
+            epoch: 3,
+            sequence: 3,
+            senderDeviceId: B,
+            ciphertext: new Uint8Array(32),
+            roster: page.devices,
+          },
+        ],
+      })
+      device.room.mockImplementation(async (request: RoomRequest) => {
+        state.requests.push(request)
+        if (request.op === 'halt')
+          return mode === 'refused'
+            ? { ok: true, reply: { kind: 'refused', code: 'storage' } }
+            : { ok: false, code: 'unavailable' }
+        return { ok: true, reply: reply(request) }
+      })
+      render(<ConfidentialChannelPanel {...props} />)
+      expect(await screen.findByText(/could not keep the data this step needs/)).toBeTruthy()
+      // Not terminal: Retry is offered and halts again; nothing of the old group was used.
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()
+      const ops = () => state.requests.map((request) => request.op)
+      expect(ops()).not.toContain('ingest')
+      expect(ops()).not.toContain('history')
+      const halts = ops().filter((op) => op === 'halt').length
+      await userEvent.click(screen.getByRole('button', { name: 'Retry' }))
+      await waitFor(() => expect(ops().filter((op) => op === 'halt').length).toBe(halts + 1))
+      expect(ops()).not.toContain('ingest')
+    }
+  )
 
   it('stops for good when an older membership change cannot be checked, with no Retry', async () => {
     state.snapshot = admitted
@@ -597,7 +686,12 @@ describe('the confidential channel panel', () => {
     expect(await screen.findByText(/no longer has the device list/)).toBeTruthy()
     expect(screen.getByText(/set up encryption in another browser/)).toBeTruthy()
     expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Send encrypted' })).toBeNull()
     expect(state.requests.map((request) => request.op)).not.toContain('history')
+    // The stop is sealed in the worker, so a reload stops too.
+    expect(state.requests.find((request) => request.op === 'halt')).toMatchObject({
+      stop: 'catch-up-required',
+    })
   })
 
   it('never opens a room Core binds to another channel', async () => {

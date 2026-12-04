@@ -37,6 +37,13 @@ export type RoomCode =
   | 'capacity'
   | 'restore-required'
   | 'ineligible'
+  /** This stored room stopped for good: Core admitted this device again after a removal. */
+  | 're-admission-required'
+  /** This stored room stopped for good: an older membership change cannot be checked. */
+  | 'catch-up-required'
+/** The durable stops a room's record can carry; the recovery is a new device. */
+export type RoomStop = Extract<RoomCode, 're-admission-required' | 'catch-up-required'>
+export const ROOM_STOPS: readonly string[] = ['re-admission-required', 'catch-up-required']
 const ROOM_CODES: readonly string[] = [
   'invalid-input',
   'absent',
@@ -50,6 +57,7 @@ const ROOM_CODES: readonly string[] = [
   'capacity',
   'restore-required',
   'ineligible',
+  ...ROOM_STOPS,
 ]
 
 export interface RoomRosterEntry {
@@ -139,23 +147,15 @@ export type RoomRequest =
     }>
   | Readonly<{ op: 'close'; roomId: string }>
   /**
-   * The room's sealed marks, bound to its current checkpoint: the last confirmed epoch-change
-   * sequence, the highest head epoch seen while reconciling, reconcile progress and the stop.
+   * The room's sealed marks, written only with its checkpoint and bound to its generation: the
+   * last confirmed epoch-change sequence and the durable stop, if any.
    */
   | Readonly<{ op: 'marks'; roomId: string }>
   /**
-   * The ordered feed holds no commit for this staged change before `after`, and Core's head
-   * epoch was seen at `head` (both persisted; neither ever moves back).
+   * Stop this stored room for good, in one transaction with its checkpoint: no tab or restart
+   * reads, publishes or sends in it again. `done` only once that record is written.
    */
-  | Readonly<{
-      op: 'reconcile-progress'
-      roomId: string
-      pendingCommitId: string
-      after: number
-      head: number
-    }>
-  /** Core admitted this device again: this stored room never opens for use again (sealed). */
-  | Readonly<{ op: 'halt'; roomId: string }>
+  | Readonly<{ op: 'halt'; roomId: string; stop: RoomStop }>
   /** The admitted device ID the worker acts as (public; the relay addresses it). */
   | Readonly<{ op: 'identity'; roomId: string }>
 export type RoomOp = RoomRequest['op']
@@ -171,13 +171,7 @@ export type RoomReply =
       pendingCommit: RoomPendingCommit | null
       aborted: boolean
     }>
-  | Readonly<{
-      kind: 'marks'
-      confirmed: number
-      head: number
-      readmitted: boolean
-      reconcile: Readonly<{ pendingCommitId: string; after: number }> | null
-    }>
+  | Readonly<{ kind: 'marks'; confirmed: number; stop: RoomStop | null }>
   | Readonly<{ kind: 'ingested'; sequence: number; result: RoomIngested }>
   | Readonly<{
       kind: 'sealed-attachment'
@@ -195,8 +189,11 @@ export type RoomReply =
   | Readonly<{ kind: 'history'; items: readonly RoomHistoryItem[] }>
   | Readonly<{ kind: 'attachment'; plaintext: Uint8Array<ArrayBuffer> }>
   | Readonly<{ kind: 'done' }>
-  /** `signingKey`: canonical base64 of this device's Ed25519 key (as relay rosters carry it). */
-  | Readonly<{ kind: 'identity'; deviceId: string; signingKey: string }>
+  /**
+   * `signingKey`: canonical base64 of this device's Ed25519 key (as relay rosters carry it);
+   * `membershipId`: the membership this device acts for.
+   */
+  | Readonly<{ kind: 'identity'; deviceId: string; membershipId: string; signingKey: string }>
   | Readonly<{ kind: 'refused'; code: RoomCode }>
 
 const HEX = /^[0-9a-f]{64}$/
@@ -219,7 +216,6 @@ const OPS: readonly string[] = [
   'history',
   'record-sent',
   'marks',
-  'reconcile-progress',
   'halt',
 ]
 const KINDS: readonly string[] = ['application', 'commit', 'welcome']
@@ -371,11 +367,16 @@ export function parseRoomRequest(value: unknown): RoomRequest {
   const op = opField.value
   need(OPS.includes(op))
   switch (op) {
+    case 'halt': {
+      const r = object(value, ['op', 'roomId', 'stop'])
+      id(r.roomId)
+      need(typeof r.stop === 'string' && ROOM_STOPS.includes(r.stop))
+      return Object.freeze({ op, roomId: r.roomId, stop: r.stop as RoomStop })
+    }
     case 'create':
     case 'close':
     case 'history':
     case 'marks':
-    case 'halt':
     case 'identity': {
       const r = object(value, ['op', 'roomId'])
       id(r.roomId)
@@ -434,20 +435,6 @@ export function parseRoomRequest(value: unknown): RoomRequest {
         roomId: r.roomId,
         envelope: parseRoomEnvelope(r.envelope),
         roster: parseRoomRoster(r.roster),
-      })
-    }
-    case 'reconcile-progress': {
-      const r = object(value, ['op', 'roomId', 'pendingCommitId', 'after', 'head'])
-      id(r.roomId)
-      id(r.pendingCommitId)
-      integer(r.after, false)
-      integer(r.head, false)
-      return Object.freeze({
-        op,
-        roomId: r.roomId,
-        pendingCommitId: r.pendingCommitId,
-        after: r.after,
-        head: r.head,
       })
     }
     case 'acknowledge': {
@@ -543,23 +530,13 @@ export function parseRoomReply(value: unknown): RoomReply {
       })
     }
     case 'marks': {
-      const r = object(value, ['kind', 'confirmed', 'head', 'readmitted', 'reconcile'])
+      const r = object(value, ['kind', 'confirmed', 'stop'])
       integer(r.confirmed, false)
-      integer(r.head, false)
-      need(typeof r.readmitted === 'boolean')
-      let reconcile: Readonly<{ pendingCommitId: string; after: number }> | null = null
-      if (r.reconcile !== null) {
-        const c = object(r.reconcile, ['pendingCommitId', 'after'])
-        id(c.pendingCommitId)
-        integer(c.after, false)
-        reconcile = Object.freeze({ pendingCommitId: c.pendingCommitId, after: c.after })
-      }
+      need(r.stop === null || (typeof r.stop === 'string' && ROOM_STOPS.includes(r.stop)))
       return Object.freeze({
         kind: 'marks',
         confirmed: r.confirmed,
-        head: r.head,
-        readmitted: r.readmitted,
-        reconcile,
+        stop: r.stop as RoomStop | null,
       })
     }
     case 'ingested': {
@@ -601,10 +578,16 @@ export function parseRoomReply(value: unknown): RoomReply {
       object(value, ['kind'])
       return Object.freeze({ kind: 'done' })
     case 'identity': {
-      const r = object(value, ['kind', 'deviceId', 'signingKey'])
+      const r = object(value, ['kind', 'deviceId', 'membershipId', 'signingKey'])
       id(r.deviceId)
+      id(r.membershipId)
       need(typeof r.signingKey === 'string' && SIGNING_KEY.test(r.signingKey))
-      return Object.freeze({ kind: 'identity', deviceId: r.deviceId, signingKey: r.signingKey })
+      return Object.freeze({
+        kind: 'identity',
+        deviceId: r.deviceId,
+        membershipId: r.membershipId,
+        signingKey: r.signingKey,
+      })
     }
     case 'history': {
       const r = object(value, ['kind', 'items'])

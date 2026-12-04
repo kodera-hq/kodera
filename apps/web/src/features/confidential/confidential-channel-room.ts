@@ -18,6 +18,7 @@ import {
   createConfidentialRelayRoom,
   downloadConfidentialCiphertext,
   listConfidentialRoomEnvelopes,
+  readConfidentialOperation,
   sendConfidentialRoomEnvelope,
   uploadConfidentialCiphertext,
 } from './confidential-room-http'
@@ -44,6 +45,8 @@ export function deviceRoomPort(device: ConfidentialDeviceClient): RoomPort {
 
 export interface ConfidentialDeviceIdentity {
   readonly deviceId: string
+  /** The organisation membership the device is admitted under. */
+  readonly membershipId: string
   readonly signingKey: string
 }
 /**
@@ -63,7 +66,11 @@ export async function deviceRoomIdentity(
       : null
   }
   return reply.kind === 'identity'
-    ? Object.freeze({ deviceId: reply.deviceId, signingKey: reply.signingKey })
+    ? Object.freeze({
+        deviceId: reply.deviceId,
+        membershipId: reply.membershipId,
+        signingKey: reply.signingKey,
+      })
     : null
 }
 
@@ -96,8 +103,18 @@ export async function resolveChannelRoom(options: {
   }
 }
 
-function claimKey(organisationId: string, roomId: string, target: string, epoch: number): string {
-  return `kodera.confidential.claim.${organisationId}.${roomId}.${target}.${epoch}`
+/**
+ * One slot per claimant (membership and device), room, target and epoch: two admins, or two
+ * devices of one admin, signed in to the same origin never share or settle each other's key.
+ */
+function claimKey(
+  organisationId: string,
+  claimant: { readonly membershipId: string; readonly deviceId: string },
+  roomId: string,
+  target: string,
+  epoch: number
+): string {
+  return `kodera.confidential.claim.${organisationId}.${claimant.membershipId}.${claimant.deviceId}.${roomId}.${target}.${epoch}`
 }
 /**
  * Every tab reads, creates and settles a claim slot only while holding its Web Lock, so the
@@ -138,18 +155,27 @@ export function channelRoomRelay(options: {
   channelId: string
   roomId: string
   deviceId: string
+  membershipId: string
   device: ConfidentialDeviceClient
 }): ConfidentialRoomRelay {
   const { organisationId, channelId, roomId, deviceId, device } = options
+  const claimant = { membershipId: options.membershipId, deviceId }
   /** The operation key this tab used per claim slot: the only one it may settle. */
   const used = new Map<string, string>()
   return {
     list: (after) => listConfidentialRoomEnvelopes(organisationId, roomId, deviceId, after),
     send: (body, key) => sendConfidentialRoomEnvelope(organisationId, roomId, body, key),
     commit: (body, key) => commitConfidentialRoomEpoch(organisationId, roomId, body, key),
+    outcome: (operationId, epoch) =>
+      readConfidentialOperation(organisationId, roomId, deviceId, operationId, epoch),
+    async claimOutcome(targetDeviceId, epoch) {
+      const key = used.get(claimKey(organisationId, claimant, roomId, targetDeviceId, epoch))
+      if (key === undefined) return Object.freeze({ outcome: 'unknown' as const })
+      return readConfidentialOperation(organisationId, roomId, deviceId, key, epoch)
+    },
     async claim(targetDeviceId, epoch) {
       // The key first: nothing is signed or sent unless it can be replayed after a reload.
-      const storageKey = claimKey(organisationId, roomId, targetDeviceId, epoch)
+      const storageKey = claimKey(organisationId, claimant, roomId, targetDeviceId, epoch)
       const key = await retainedClaimKey(storageKey)
       used.set(storageKey, key)
       // Ed25519 is deterministic: the same request signs to the same body, so Core replays it.
@@ -158,7 +184,7 @@ export function channelRoomRelay(options: {
       return claimConfidentialRoomKeyPackage(organisationId, roomId, signed.body, key)
     },
     async settleClaim(targetDeviceId, epoch) {
-      const storageKey = claimKey(organisationId, roomId, targetDeviceId, epoch)
+      const storageKey = claimKey(organisationId, claimant, roomId, targetDeviceId, epoch)
       const key = used.get(storageKey)
       used.delete(storageKey)
       if (key === undefined) return

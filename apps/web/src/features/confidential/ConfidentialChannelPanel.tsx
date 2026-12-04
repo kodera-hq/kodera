@@ -290,7 +290,7 @@ function RoomSurface(
 ) {
   const { device, identity, roomId, organisationId, channelId } = props
   // Keyed by value: a repeated identity lookup returns an equal identity, not a new room.
-  const { deviceId, signingKey } = identity
+  const { deviceId, membershipId, signingKey } = identity
   const controller = useMemo(
     () =>
       new ConfidentialRoomController({
@@ -304,11 +304,12 @@ function RoomSurface(
           channelId,
           roomId,
           deviceId,
+          membershipId,
           device,
         }),
         trust: channelTrustStore(organisationId, deviceId),
       }),
-    [device, deviceId, signingKey, roomId, organisationId, channelId]
+    [device, deviceId, membershipId, signingKey, roomId, organisationId, channelId]
   )
   // Closing is deferred one task: StrictMode runs cleanup and setup again at once with the same
   // controller, which must stay open (a closed controller refuses every later request).
@@ -360,6 +361,8 @@ function RoomView(
     if (mismatch) onChannelMismatch()
   }, [mismatch, onChannelMismatch])
   const sendable = view.phase === 'ready' && !view.rekeyRequired
+  // This browser's copy stopped for good: nothing is sent, added, verified or pinned from it.
+  const stopped = controller.halted || terminalFailure(view.failure)
   return (
     <Shell copy={copy} boundary={view.boundary}>
       {props.header(view.boundary, view.epoch)}
@@ -388,12 +391,14 @@ function RoomView(
         </div>
       ) : null}
       <Timeline view={view} copy={copy} />
-      <Composer
-        controller={controller}
-        copy={copy}
-        channelName={props.channelName}
-        disabled={!sendable}
-      />
+      {stopped ? null : (
+        <Composer
+          controller={controller}
+          copy={copy}
+          channelName={props.channelName}
+          disabled={!sendable}
+        />
+      )}
       <details className="text-xs text-c-ink-3">
         <summary className="cursor-pointer">{copy.devices}</summary>
         <div className="flex flex-col gap-2 pt-2">
@@ -403,17 +408,27 @@ function RoomView(
           <span className="font-mono">
             {copy.deviceId}: {props.identity.deviceId}
           </span>
-          <Devices view={view} controller={controller} copy={copy} own={props.identity.deviceId} />
-          <AddDevice controller={controller} copy={copy} disabled={!sendable} />
-          <div>
-            <Button
-              variant="tertiary"
-              size="sm"
-              onClick={() => void controller.refreshVerification()}
-            >
-              {copy.verify}
-            </Button>
-          </div>
+          <Devices
+            view={view}
+            controller={controller}
+            copy={copy}
+            own={props.identity.deviceId}
+            stopped={stopped}
+          />
+          {stopped ? null : (
+            <>
+              <AddDevice controller={controller} copy={copy} disabled={!sendable} />
+              <div>
+                <Button
+                  variant="tertiary"
+                  size="sm"
+                  onClick={() => void controller.refreshVerification()}
+                >
+                  {copy.verify}
+                </Button>
+              </div>
+            </>
+          )}
         </div>
       </details>
     </Shell>
@@ -426,6 +441,7 @@ function Devices(props: {
   controller: ConfidentialRoomController
   copy: ConfidentialChannelCopy
   own: string
+  stopped: boolean
 }) {
   const { view, copy } = props
   const verified = new Map(view.verification.map((entry) => [entry.deviceId, entry]))
@@ -456,7 +472,7 @@ function Devices(props: {
                   <span className="font-mono text-c-ink-2">{device.code!.join(' ')}</span>
                   {pinned ? (
                     <span className="text-c-ink-2">{copy.trusted}</span>
-                  ) : (
+                  ) : props.stopped ? null : (
                     <Button
                       variant="secondary"
                       size="sm"
