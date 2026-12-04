@@ -31,6 +31,7 @@ import initializeNative, {
 
 const ORG = '01950000-0000-7000-8000-0000000000a1'
 const ROOM = '01950000-0000-7000-8000-0000000000a3'
+const CHANNEL = '00000000-0000-4000-8000-0000000000c1'
 const encoder = new TextEncoder()
 const decoder = new TextDecoder()
 
@@ -190,9 +191,27 @@ async function provision(n: number, name: string): Promise<Peer> {
   }
 }
 
-function engineFor(peer: Peer, epochs?: number[]): ConfidentialRoomEngine {
+/** Replaces the next opened plaintext: what a malicious authorised member could have sealed. */
+const forge: { next: ((plaintext: Uint8Array) => Uint8Array) | null } = { next: null }
+class ForgingRoom extends BrowserConfidentialRoom {
+  override async openMessage(
+    ...args: Parameters<BrowserConfidentialRoom['openMessage']>
+  ): ReturnType<BrowserConfidentialRoom['openMessage']> {
+    const opened = await super.openMessage(...args)
+    const replace = forge.next
+    if (replace === null) return opened
+    forge.next = null
+    return { ...opened, plaintext: replace(opened.plaintext) }
+  }
+}
+
+function engineFor(
+  peer: Peer,
+  epochs?: number[],
+  Room: typeof BrowserConfidentialRoom = BrowserConfidentialRoom
+): ConfidentialRoomEngine {
   return new ConfidentialRoomEngine({
-    Room: BrowserConfidentialRoom,
+    Room,
     store: peer.store,
     scope: {
       ownerId: peer.ownerId,
@@ -219,6 +238,8 @@ function portFor(engine: ConfidentialRoomEngine, log?: RoomRequest['op'][]) {
 
 /** Core relay semantics needed here: ordered feed, roster, epochs, Welcome addressing. */
 class FakeCore {
+  /** The channel Core bound this relay to (discovery returns it). */
+  channelId = CHANNEL
   readonly envelopes: (RoomEnvelope & { readonly recipient: string | null })[] = []
   readonly roster = new Map<string, Peer>()
   readonly blobs = new Map<string, Uint8Array<ArrayBuffer>>()
@@ -330,8 +351,9 @@ class FakeCore {
         expect(blob.byteLength).toBe(bytes)
         return new Uint8Array(blob)
       },
-      verify: async (): Promise<VerifiedDevices> =>
-        [...this.roster.values()].map((p) => {
+      verify: async (): Promise<{ channelId: string; devices: VerifiedDevices }> => ({
+        channelId: this.channelId,
+        devices: [...this.roster.values()].map((p) => {
           const state = this.verified.get(p.deviceId) ?? 'signed'
           return {
             deviceId: p.deviceId,
@@ -339,6 +361,7 @@ class FakeCore {
             signingKey: state === 'signed' ? p.signingKey : null,
           }
         }),
+      }),
     }
   }
 }
@@ -404,6 +427,7 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
 
     const aliceRoom = new ConfidentialRoomController({
       roomId: ROOM,
+      channelId: CHANNEL,
       deviceId: alice.deviceId,
       port: portFor(aliceEngine),
       relay: core.relay(alice),
@@ -417,9 +441,10 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     expect(aliceEpochs).toEqual([0, 1])
     expect(core.envelopes.map((e) => e.kind)).toEqual(['commit', 'welcome'])
 
-    const bobEngine = engineFor(bob)
+    const bobEngine = engineFor(bob, undefined, ForgingRoom)
     const bobRoom = new ConfidentialRoomController({
       roomId: ROOM,
+      channelId: CHANNEL,
       deviceId: bob.deviceId,
       port: portFor(bobEngine),
       relay: core.relay(bob),
@@ -463,6 +488,36 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     const opened = await bobRoom.openAttachment(meta.attachmentId, meta.attachmentRef, meta.size)
     expect(decoder.decode(opened)).toBe('quarterly numbers: 42')
 
+    // A later message reusing a known attachment ID cannot substitute its key: it is skipped and
+    // the original download still opens with the first descriptor.
+    const evil = await encryptConfidentialAttachment({
+      context: { roomId: ROOM, epoch: 1, attachmentId: meta.attachmentId },
+      plaintext: encoder.encode('attacker numbers: 99'.padEnd(meta.size, '!')),
+    })
+    forge.next = () =>
+      encoder.encode(
+        JSON.stringify({
+          v: 1,
+          text: 'swap',
+          attachments: [
+            {
+              attachmentId: meta.attachmentId,
+              attachmentRef: uuid(9),
+              name: 'q4.txt',
+              mime: 'text/plain',
+              size: meta.size,
+              descriptor: evil.secretDescriptor,
+            },
+          ],
+        })
+      )
+    expect(await aliceRoom.send('innocent')).toBe(true)
+    const afterForgery = await bobRoom.sync()
+    expect(forge.next).toBeNull()
+    expect(afterForgery.items.map((i) => i.message?.text)).toEqual(['hello bob'])
+    const reopened = await bobRoom.openAttachment(meta.attachmentId, meta.attachmentRef, meta.size)
+    expect(decoder.decode(reopened)).toBe('quarterly numbers: 42')
+
     expect(await bobRoom.send('hi alice')).toBe(true)
     expect((await aliceRoom.sync()).items.at(-1)).toMatchObject({
       own: false,
@@ -474,6 +529,7 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     bobEngine.close()
     const bobAgain = new ConfidentialRoomController({
       roomId: ROOM,
+      channelId: CHANNEL,
       deviceId: bob.deviceId,
       port: portFor(engineFor(bob)),
       relay: core.relay(bob),
@@ -493,6 +549,22 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     expect(bobAgain.getSnapshot().boundary).toBe('confidential-unverified')
     expect(await bobAgain.send('blocked')).toBe(false)
     expect(bobAgain.getSnapshot().failure).toBe('rekey-required')
+
+    // Discovery binds the relay to another channel: refuse it for good and never send there.
+    core.rekeyRequired = false
+    core.channelId = uuid(10)
+    const sentBefore = core.sent.length
+    await bobAgain.refreshVerification()
+    expect(bobAgain.getSnapshot()).toMatchObject({
+      phase: 'error',
+      failure: 'channel-mismatch',
+      boundary: 'confidential-unavailable',
+    })
+    core.channelId = CHANNEL
+    await bobAgain.sync()
+    expect(await bobAgain.send('elsewhere')).toBe(false)
+    expect(bobAgain.getSnapshot().failure).toBe('channel-mismatch')
+    expect(core.sent.length).toBe(sentBefore)
   })
 
   it('publishes a stored epoch change only through pendingCommit after restore, and aborts on 409', async () => {
@@ -506,6 +578,7 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     await engine.handle({ op: 'create', roomId: ROOM })
     const room = new ConfidentialRoomController({
       roomId: ROOM,
+      channelId: CHANNEL,
       deviceId: alice.deviceId,
       port: portFor(engine),
       relay: core.relay(alice),
@@ -522,6 +595,7 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     const ops: RoomRequest['op'][] = []
     const restarted = new ConfidentialRoomController({
       roomId: ROOM,
+      channelId: CHANNEL,
       deviceId: alice.deviceId,
       port: portFor(engineFor(alice), ops),
       relay: core.relay(alice),

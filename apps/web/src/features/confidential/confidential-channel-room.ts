@@ -73,13 +73,14 @@ export function channelRoomRelay(options: {
       const discovery = await discoverConfidentialRoom(organisationId, roomId, deviceId)
       const verified = await verifyDiscoveredDevices(organisationId, discovery)
       const keys = new Map(discovery.verificationBundles.map((b) => [b.deviceId, b.signingKey]))
-      return verified.map((entry) =>
+      const devices = verified.map((entry) =>
         Object.freeze({
           deviceId: entry.deviceId,
           state: entry.state,
           signingKey: keys.get(entry.deviceId) ?? null,
         })
       )
+      return { channelId: discovery.channelId, devices }
     },
   }
 }

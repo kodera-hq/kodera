@@ -41,11 +41,15 @@ export interface ConfidentialRoomRelay {
   claim(targetDeviceId: string, epoch: number): Promise<ConfidentialKeyPackageClaim>
   upload(ciphertext: Uint8Array<ArrayBuffer>, ciphertextSha256: string): Promise<string>
   download(attachmentRef: string, bytes: number): Promise<Uint8Array<ArrayBuffer>>
-  /** Room discovery plus local cross-signing verification, with each bundle's signing key. */
-  verify(): Promise<VerifiedDevices>
+  /**
+   * Room discovery plus local cross-signing verification, with each bundle's signing key, and
+   * the channel Core bound the relay to (the page refuses a relay bound to another channel).
+   */
+  verify(): Promise<{ readonly channelId: string; readonly devices: VerifiedDevices }>
 }
 
-export type ConfidentialRoomFailure = RoomCode | 'network' | 'rekey-required' | 'not-ready'
+export type ConfidentialRoomFailure =
+  RoomCode | 'network' | 'rekey-required' | 'not-ready' | 'channel-mismatch'
 export interface ConfidentialTimelineItem {
   readonly key: string
   readonly sequence: number | null
@@ -101,6 +105,7 @@ function relayFailure(error: unknown): ConfidentialRoomFailure {
 export class ConfidentialRoomController {
   readonly roomId: string
   readonly deviceId: string
+  readonly channelId: string
   readonly #port: RoomPort
   readonly #relay: ConfidentialRoomRelay
   readonly #listeners = new Set<() => void>()
@@ -110,15 +115,20 @@ export class ConfidentialRoomController {
   #cursor = 0
   #roster: readonly (RoomRosterEntry & { readonly signingKey: string })[] = []
   #closed = false
+  /** Core's discovery named this relay's channel as `channelId` (required to send or add). */
+  #channelBound = false
+  #channelMismatch = false
 
   constructor(options: {
     roomId: string
     deviceId: string
+    channelId: string
     port: RoomPort
     relay: ConfidentialRoomRelay
   }) {
     this.roomId = options.roomId
     this.deviceId = options.deviceId
+    this.channelId = options.channelId
     this.#port = options.port
     this.#relay = options.relay
   }
@@ -162,8 +172,10 @@ export class ConfidentialRoomController {
   /** Drain the ordered feed through its head, opening or joining the room first. */
   sync(): Promise<ConfidentialRoomSnapshot> {
     return this.#serial(async () => {
+      if (this.#channelMismatch) return this.#snapshot
       try {
         await this.#drain()
+        if (!this.#channelBound && this.#snapshot.phase === 'ready') await this.#verify()
       } catch (error) {
         this.#set({ phase: 'error', failure: relayFailure(error) })
       }
@@ -287,15 +299,23 @@ export class ConfidentialRoomController {
     if (reply.kind === 'ingested') {
       const result = reply.result
       if (result.type === 'epoch') this.#set({ epoch: result.epoch })
-      if (result.type !== 'message') return
-      this.#push({
-        key: `seq:${envelope.sequence}`,
-        sequence: envelope.sequence,
-        senderDeviceId: result.senderDeviceId,
-        own: false,
-        state: 'delivered',
-        message: result.message,
-      })
+      // A peer's opened but refused payload (malformed, or reusing a known attachment ID) was
+      // consumed by the ratchet: acknowledge it so a restart does not deliver it again.
+      const consumedSkip =
+        result.type === 'skipped' &&
+        envelope.kind === 'application' &&
+        envelope.senderDeviceId !== this.deviceId
+      if (result.type !== 'message' && !consumedSkip) return
+      if (result.type === 'message') {
+        this.#push({
+          key: `seq:${envelope.sequence}`,
+          sequence: envelope.sequence,
+          senderDeviceId: result.senderDeviceId,
+          own: false,
+          state: 'delivered',
+          message: result.message,
+        })
+      }
       const acknowledged = await this.#call({
         op: 'acknowledge',
         roomId: this.roomId,
@@ -370,7 +390,9 @@ export class ConfidentialRoomController {
     })
   }
   #ready(): void {
-    if (!this.#opened || this.#snapshot.phase !== 'ready') throw new Stop('not-ready')
+    if (this.#channelMismatch) throw new Stop('channel-mismatch')
+    if (!this.#opened || this.#snapshot.phase !== 'ready' || !this.#channelBound)
+      throw new Stop('not-ready')
     if (this.#snapshot.rekeyRequired) throw new Stop('rekey-required')
   }
   async #deliver(body: Uint8Array): Promise<ConfidentialEnvelopeAccepted> {
@@ -444,14 +466,25 @@ export class ConfidentialRoomController {
 
   /** Re-run discovery and local cross-signing verification. */
   refreshVerification(): Promise<void> {
-    return this.#serial(async () => {
-      try {
-        const verification = await this.#relay.verify()
-        this.#set({ verification: Object.freeze([...verification]) })
-      } catch {
-        this.#set({ verification: Object.freeze([]) })
+    return this.#serial(() => this.#verify())
+  }
+  async #verify(): Promise<void> {
+    if (this.#channelMismatch) return
+    try {
+      const verified = await this.#relay.verify()
+      if (verified.channelId !== this.channelId) {
+        // A room ID typed or stored for this channel names another channel's relay: never
+        // send there and never show its verification as this channel's.
+        this.#channelMismatch = true
+        this.#channelBound = false
+        this.#set({ phase: 'error', failure: 'channel-mismatch', verification: Object.freeze([]) })
+        return
       }
-    })
+      this.#channelBound = true
+      this.#set({ verification: Object.freeze([...verified.devices]) })
+    } catch {
+      this.#set({ verification: Object.freeze([]) })
+    }
   }
 
   close(): void {

@@ -156,6 +156,12 @@ export default function ConfidentialChannelPanel(props: ConfidentialChannelPanel
       roomId={roomId}
       copy={copy}
       header={header}
+      onChannelMismatch={() => {
+        // Core bound this relay to another channel: forget the pointer, never send there.
+        writeChannelRoomBinding(props.organisationId, props.channelId, null)
+        setRoomId(null)
+        setFailure('channel-mismatch')
+      }}
     />
   )
 }
@@ -209,6 +215,7 @@ function ConfidentialRoomSurface(
     roomId: string
     copy: ConfidentialChannelCopy
     header: (boundary: ConfidentialBoundary, epoch: number | null) => ReactNode
+    onChannelMismatch: () => void
   }
 ) {
   const { device, roomId, copy, organisationId, channelId } = props
@@ -232,6 +239,7 @@ function ConfidentialRoomSurface(
         : new ConfidentialRoomController({
             roomId,
             deviceId,
+            channelId,
             port: deviceRoomPort(device),
             relay: channelRoomRelay({ organisationId, channelId, roomId, deviceId, device }),
           }),
@@ -279,14 +287,19 @@ function RoomView(
     roomId: string
     copy: ConfidentialChannelCopy
     header: (boundary: ConfidentialBoundary, epoch: number | null) => ReactNode
+    onChannelMismatch: () => void
   }
 ) {
-  const { controller, copy } = props
+  const { controller, copy, onChannelMismatch } = props
   const view: ConfidentialRoomSnapshot = useSyncExternalStore(
     controller.subscribe,
     controller.getSnapshot,
     controller.getSnapshot
   )
+  const mismatch = view.failure === 'channel-mismatch'
+  useEffect(() => {
+    if (mismatch) onChannelMismatch()
+  }, [mismatch, onChannelMismatch])
   const sendable = view.phase === 'ready' && !view.rekeyRequired
   return (
     <section
