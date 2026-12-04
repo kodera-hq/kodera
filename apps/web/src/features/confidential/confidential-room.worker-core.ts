@@ -788,6 +788,14 @@ export class ConfidentialRoomEngine {
     const plaintext = bytes(field(opened, 'plaintext'), 0, 65_536)
     try {
       const { message, sealed } = decodePayload(plaintext)
+      // First descriptor wins: a later message (even from an authorised member) reusing an
+      // attachment ID must not substitute the key another message's download will use.
+      if (
+        sealed.some(
+          (item) => entry.known.has(item.attachmentId) || entry.pending.has(item.attachmentId)
+        )
+      )
+        return done({ type: 'skipped' })
       for (const item of sealed) this.#retain(entry.known, item.attachmentId, item.descriptor)
       return done({ type: 'message', senderDeviceId: envelope.senderDeviceId, message })
     } catch (error) {
@@ -800,7 +808,7 @@ export class ConfidentialRoomEngine {
   }
 
   #retain(map: Map<string, string>, attachmentId: string, descriptor: string): void {
-    map.delete(attachmentId)
+    if (map.has(attachmentId)) return
     map.set(attachmentId, descriptor)
     while (map.size > MAX_RETAINED_ATTACHMENTS) {
       const oldest = map.keys().next().value

@@ -17,6 +17,7 @@ const state = vi.hoisted(() => ({
   snapshot: { phase: 'idle', status: null, code: null } as ConfidentialDeviceSnapshot,
   requests: [] as RoomRequest[],
   verified: 'signed' as 'signed' | 'missing',
+  boundChannel: '00000000-0000-4000-8000-0000000000c1',
 }))
 const device = vi.hoisted(() => ({
   restore: vi.fn(),
@@ -44,6 +45,7 @@ vi.mock('./device-worker-client', async (original) => ({
 vi.mock('./confidential-room-http', () => http)
 vi.mock('./confidential-discovery-http', () => ({
   discoverConfidentialRoom: vi.fn(async () => ({
+    channelId: state.boundChannel,
     verificationBundles: [
       { deviceId: A, signingKey: 'key-a' },
       { deviceId: B, signingKey: 'key-b' },
@@ -115,6 +117,7 @@ beforeEach(() => {
   state.snapshot = { phase: 'idle', status: null, code: null }
   state.requests = []
   state.verified = 'signed'
+  state.boundChannel = CHANNEL
   device.room.mockImplementation(async (request: RoomRequest) => {
     state.requests.push(request)
     return { ok: true, reply: reply(request) }
@@ -213,5 +216,16 @@ describe('the confidential channel panel', () => {
     expect(await screen.findByText(/Waiting to be added/)).toBeTruthy()
     expect(screen.getByTestId('confidential-own-device').textContent).toContain(A)
     await act(async () => {})
+  })
+
+  it('refuses and forgets a room ID that Core binds to another channel', async () => {
+    state.snapshot = admitted
+    state.boundChannel = '00000000-0000-4000-8000-0000000000c2'
+    localStorage.setItem(`kodera.confidential.relay.${ORG_ID}.${CHANNEL}`, ROOM)
+    render(<ConfidentialChannelPanel {...props} />)
+    expect(await screen.findByText(/belongs to another channel/)).toBeTruthy()
+    expect(localStorage.getItem(`kodera.confidential.relay.${ORG_ID}.${CHANNEL}`)).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Send encrypted' })).toBeNull()
+    expect(http.sendConfidentialRoomEnvelope).not.toHaveBeenCalled()
   })
 })

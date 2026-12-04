@@ -49,6 +49,8 @@ export const confidentialChannelCopy = {
         'This device cannot act for this room right now (a device operation is still pending).',
       unauthorised: 'This device is not allowed to perform that room change.',
       generic: 'The encrypted session refused the operation. Nothing was sent in plaintext.',
+      'channel-mismatch':
+        'That encrypted room belongs to another channel. It was not opened here and nothing was sent.',
     },
   },
   fr: {
@@ -101,6 +103,8 @@ export const confidentialChannelCopy = {
         'Cet appareil ne peut pas agir pour ce salon pour l’instant (une opération d’appareil est en attente).',
       unauthorised: 'Cet appareil n’est pas autorisé à effectuer ce changement.',
       generic: 'La session chiffrée a refusé l’opération. Rien n’a été envoyé en clair.',
+      'channel-mismatch':
+        'Ce salon chiffré appartient à un autre salon. Il n’a pas été ouvert ici et rien n’a été envoyé.',
     },
   },
 } as const

@@ -84,7 +84,12 @@ refuses while a device HTTP operation is pending.
 
 Core has no channel-to-relay lookup, so the panel keeps a per-browser pointer
 from channel to relay room ID; members open a room by ID and wait for an
-owner or admin to add their device ID. A device added to a room receives no
+owner or admin to add their device ID. Nothing is sent and no device is added
+until room discovery names this channel as the relay's channel; a relay bound
+to another channel is refused for the rest of the session and its pointer is
+forgotten. In the worker the first descriptor for an attachment ID wins: a
+later message reusing a known ID is consumed, acknowledged and not shown, so
+it cannot substitute the key another message's download uses. A device added to a room receives no
 history from before its Welcome, and decrypted messages are not stored: after
 a reload only new messages appear.
 
