@@ -13,10 +13,11 @@ import { ORGANISATION_NAMESPACES } from '@/i18n/namespaces'
 import '@/index.css'
 import { EspaceLiveView, type EspaceStoreLike } from '@/features/espace/EspaceLiveView'
 import type { AudioCallLike } from '@/features/espace/liveViewModel'
-import type { CallSnapshot } from '@/features/espace/audio/call'
+import type { CallSnapshot, VideoFeed } from '@/features/espace/audio/call'
 import type { EspaceSnapshot, RoomSummary } from '@/features/espace/matrix/store'
 import type { MessageView } from '@/features/espace/matrix/timeline'
 import type { Workspace } from '@/features/workspace/workspace'
+import type { MemberProfileRole } from '@/features/profile/UserProfilePopover'
 
 export interface LayoutHarness {
   /** Draws #général with `count` messages, oldest first. */
@@ -36,9 +37,15 @@ export interface LayoutHarness {
   /**
    * Draws #général beside the audio room « Salon vocal » over a call that connects as soon as it
    * is joined, with `people` in it (the member first), for stage.spec.ts: the member clicks the
-   * room and the call's stage opens above the channel's log.
+   * room and the call's stage opens above the channel's log. `role` is every other person's role,
+   * whose label their card's pill carries; `screen` has the first of them share a screen.
    */
-  call(people: number): void
+  call(people: number, options?: CallOptions): void
+}
+
+export interface CallOptions {
+  role?: MemberProfileRole
+  screen?: boolean
 }
 
 declare global {
@@ -215,7 +222,7 @@ const NO_CALL: CallSnapshot = {
 }
 
 /** A call that is through the moment it is joined, with `people` in it, the member first. */
-function connectingCall(people: number): AudioCallLike {
+function connectingCall(people: number, screen: boolean): AudioCallLike {
   const participants = [
     ME,
     ...Array.from(
@@ -223,6 +230,11 @@ function connectingCall(people: number): AudioCallLike {
       (_, index) => `@guest${index + 1}:matrix.acme.kodera.io`
     ),
   ]
+  // A shared screen draws no frame here: its tile keeps its size and shows the sharer's name.
+  const videos: readonly VideoFeed[] =
+    screen && participants.length > 1
+      ? [{ key: 'screen-1', userId: participants[1]!, source: 'screen', local: false }]
+      : []
   let snapshot = NO_CALL
   const listeners = new Set<() => void>()
   const publish = (next: CallSnapshot) => {
@@ -236,7 +248,7 @@ function connectingCall(people: number): AudioCallLike {
     },
     getSnapshot: () => snapshot,
     join: async (roomId) =>
-      publish({ ...NO_CALL, status: 'connected', roomId, participants, self: ME }),
+      publish({ ...NO_CALL, status: 'connected', roomId, participants, self: ME, videos }),
     leave: async () => publish(NO_CALL),
     setMuted: async (muted) => publish({ ...snapshot, muted }),
     setDeafened: async (deafened) => publish({ ...snapshot, deafened }),
@@ -244,6 +256,7 @@ function connectingCall(people: number): AudioCallLike {
     // As the real call does: the member's level and track, which draw the voice visualizer.
     micLevel: () => 0,
     localMicTrack: () => null,
+    ...(screen ? { attachVideo: () => () => undefined } : {}),
   }
 }
 
@@ -318,11 +331,11 @@ window.layoutHarness = {
     flushSync(publish)
     return performance.now() - started
   },
-  call(people) {
+  call(people, options = {}) {
     root.render(
       createElement(
         'div',
-        { key: `call-${people}`, className: 'flex h-screen' },
+        { key: `call-${people}-${options.role}-${options.screen}`, className: 'flex h-screen' },
         createElement(EspaceLiveView, {
           org: 'acme',
           organisationName: 'Acme SA',
@@ -333,8 +346,10 @@ window.layoutHarness = {
             ...storeWith([]),
             getSnapshot: () => WITH_VOICE_ROOMS,
             getRoomBoundary: () => 'ordinary' as const,
+            getProfileRole: (_roomId: string, userId: string) =>
+              userId === ME ? 'member' : (options.role ?? 'member'),
           },
-          call: connectingCall(people),
+          call: connectingCall(people, options.screen === true),
         })
       )
     )

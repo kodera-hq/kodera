@@ -307,6 +307,18 @@ it('gives the studio participants the room under a header that keeps its own hei
   expect(dock.className).toContain('min-h-0')
 })
 
+it('keeps its content height on the stage when an expanded video hides the participants', () => {
+  setup({
+    layout: 'studio',
+    hideParticipants: true,
+    participantsLabel: 'Participants',
+    participants: [{ id: 'fixture-0', name: 'Ari', speaking: false }],
+  })
+  expect(screen.queryByRole('region', { name: 'Participants' })).toBeNull()
+  // Nothing of the dock gives way: the stage scrolls instead of the video running over it.
+  expect(screen.getByRole('region', { name: 'Appel en cours' }).className).not.toContain('min-h-0')
+})
+
 it('toggles only the local simulated camera tile without accessing devices', async () => {
   const user = userEvent.setup()
   const getUserMedia = vi.fn()

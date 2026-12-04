@@ -1,17 +1,21 @@
 // The call's stage above a channel's log (VoiceCallDock.tsx, AudioDock.tsx's studio layout), in a
 // real browser with the console's own styles: once the member is in an audio room, its first row
-// of participant cards — avatar, « Vous · Écoute », the name — is whole above the call's controls,
-// further rows scroll inside the participants' region, and the stage still stops at its bound
-// (`.call-stage-bounded`) so the log below keeps its room. jsdom lays nothing out, so none of this
-// can be seen there.
+// of participant cards — avatar, role pill, name — is whole above the call's controls, further
+// rows scroll inside the participants' region, an expanded shared screen never runs over what
+// follows it, and the stage still stops at its bound (`.call-stage-bounded`) so the log below
+// keeps its room. jsdom lays nothing out, so none of this can be seen there.
 // Needs no stack: `npx playwright test -c playwright.espace.config.ts tests/espace/layout/stage.spec.ts`.
 
 import { expect, test, type Page } from '@playwright/test'
 
 // The page's hook (harness.ts), restated for this file: log.spec.ts declares `window.layoutHarness`
 // with only the method it uses, so these read it through their own type.
+interface CallOptions {
+  role?: 'maintainer' | 'core' | 'partner' | 'member' | 'admin'
+  screen?: boolean
+}
 interface StageHarness {
-  call(people: number): void
+  call(people: number, options?: CallOptions): void
 }
 type StageWindow = { layoutHarness: StageHarness }
 
@@ -25,16 +29,16 @@ const VIEWPORTS = [
   { name: 'mobile', width: 390, height: 844 },
 ] as const
 
-interface Scene {
+interface Scene extends CallOptions {
   theme: Theme
   people: number
   /** The captions bar: off, drawn, or opened on its consent prompt (the tallest it gets). */
   captions: 'off' | 'on' | 'open'
-  /** Whatever else the stage holds (a poll, a video), standing in as this much more height. */
+  /** Whatever else the stage holds (a poll, say), standing in as this much more height. */
   crowdedBy?: number
 }
 
-async function join(page: Page, { theme, people, captions, crowdedBy }: Scene) {
+async function join(page: Page, { theme, people, captions, crowdedBy, ...options }: Scene) {
   await page.goto('/tests/espace/layout/harness.html')
   await page.waitForFunction(() => (window as unknown as StageWindow).layoutHarness !== undefined)
   await page.evaluate((name) => {
@@ -49,19 +53,32 @@ async function join(page: Page, { theme, people, captions, crowdedBy }: Scene) {
       content: `[data-testid="live-captions-bar"]{min-height:${crowdedBy}px!important}`,
     })
   }
-  await page.evaluate((n) => (window as unknown as StageWindow).layoutHarness.call(n), people)
+  await page.evaluate(([n, o]) => (window as unknown as StageWindow).layoutHarness.call(n, o), [
+    people,
+    options,
+  ] as const)
+  // The workspace is drawn once either way in is: the room in the sidebar, or « Salons » on a
+  // phone, which has the rooms behind it.
   const room = page.getByRole('button', { name: /Rejoindre Salon vocal/ })
-  // On a phone the rooms are behind « Salons ».
-  if (!(await room.isVisible())) await page.getByRole('button', { name: 'Salons' }).click()
+  const rooms = page.getByRole('button', { name: 'Salons', exact: true })
+  await expect(room.or(rooms).first()).toBeVisible()
+  if (!(await room.isVisible())) await rooms.click()
   await room.click()
-  await expect(page.getByRole('region', { name: PARTICIPANTS, exact: true })).toBeVisible()
+  if (options.screen === true) {
+    await expect(page.locator('[data-stage="expanded"]')).toBeVisible()
+  } else {
+    await expect(page.getByRole('region', { name: PARTICIPANTS, exact: true })).toBeVisible()
+  }
   if (captions !== 'off') await expect(page.getByTestId('live-captions-toggle')).toBeVisible()
   if (captions === 'open') {
     await page.getByTestId('live-captions-toggle').click()
     await expect(page.getByTestId('live-captions-consent-banner')).toBeVisible()
   }
-  // The stage's height settles once the lazily loaded captions bar is in.
-  await page.evaluate(() => new Promise((resolve) => requestAnimationFrame(resolve)))
+  // The stage's height settles once the lazily loaded captions bar is in, and the cards' floor
+  // once their first row is measured.
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  )
 }
 
 /** The stage and its bound, the participants' region, its first row of cards, the controls. */
@@ -78,24 +95,21 @@ async function measure(page: Page) {
       (button) => button.getAttribute('aria-label') === 'Quitter'
     )
     const regionBox = region.getBoundingClientRect()
-    const stageBox = stage.getBoundingClientRect()
     return {
-      stageHeight: stageBox.height,
-      stageBottom: stageBox.bottom,
+      stageHeight: stage.getBoundingClientRect().height,
       stageBound: parseFloat(getComputedStyle(stage).maxHeight),
       regionHeight: regionBox.height,
       regionFloor: parseFloat(getComputedStyle(region).minHeight),
       regionTop: regionBox.top,
       regionBottom: regionBox.bottom,
       regionOverflow: region.scrollHeight - region.clientHeight,
-      cardHeight: cards[0]!.getBoundingClientRect().height,
       rowTop: Math.min(...row.map((card) => card.getBoundingClientRect().top)),
       rowBottom: Math.max(...row.map((card) => card.getBoundingClientRect().bottom)),
+      rowHeight: Math.max(...row.map((card) => card.getBoundingClientRect().height)),
       // Avatar, pill, name: each card draws its three lines.
       rowLines: row.map((card) => card.children.length),
       nameText: row[0]!.lastElementChild?.textContent ?? '',
       controlsTop: leave?.getBoundingClientRect().top ?? Number.NaN,
-      controlsBottom: leave?.getBoundingClientRect().bottom ?? Number.NaN,
     }
   }, PARTICIPANTS)
 }
@@ -108,6 +122,33 @@ function expectWholeFirstRow(at: Measure) {
   expect(at.rowTop).toBeGreaterThanOrEqual(at.regionTop - 1)
   expect(at.rowBottom).toBeLessThanOrEqual(at.regionBottom + 1)
   expect(at.rowBottom).toBeLessThanOrEqual(at.controlsTop)
+}
+
+/** Whether the element is the one drawn at its own centre: in view, and covered by nothing. */
+function hitAtCentre(page: Page, selector: string) {
+  return page.evaluate((target) => {
+    const element = document.querySelector(target)
+    if (element === null) return false
+    const box = element.getBoundingClientRect()
+    const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2)
+    return hit !== null && element.contains(hit)
+  }, selector)
+}
+
+const LEAVE = '[data-call-placement="stage"] button[aria-label="Quitter"]'
+const REGION = `[role="region"][aria-label="${PARTICIPANTS}"]`
+
+/** Scrolls the participants to their last card: it shows whole inside the region. */
+async function expectLastCardReachable(page: Page) {
+  const reached = await page.evaluate((target) => {
+    const region = document.querySelector(target)!
+    region.scrollTop = region.scrollHeight
+    const last = region.querySelector('li:last-child')!.getBoundingClientRect()
+    const box = region.getBoundingClientRect()
+    return { scrolled: region.scrollTop, inside: last.bottom <= box.bottom + 1 }
+  }, REGION)
+  expect(reached.scrolled).toBeGreaterThan(0)
+  expect(reached.inside).toBe(true)
 }
 
 for (const viewport of VIEWPORTS) {
@@ -139,20 +180,91 @@ for (const viewport of VIEWPORTS) {
       expect(at.stageHeight).toBeGreaterThanOrEqual(at.stageBound - 1)
       expect(at.stageHeight).toBeLessThanOrEqual(at.stageBound + 1)
       expectWholeFirstRow(at)
+      // « Quitter » is in view without scrolling, and nothing covers it.
+      expect(await hitAtCentre(page, LEAVE)).toBe(true)
       expect(at.regionOverflow).toBeGreaterThan(0)
-      expect(at.controlsBottom).toBeLessThanOrEqual(at.stageBottom + 1)
+      await expectLastCardReachable(page)
     })
 
-    test('a stage filled by everything else: the participants keep one whole row, and the stage its bound', async ({
+    test('a stage filled by everything else: the participants keep one whole row, the stage its bound, and the controls are a scroll away', async ({
       page,
     }) => {
       await join(page, { theme: 'dark', people: 12, captions: 'on', crowdedBy: 400 })
       const at = await measure(page)
       expect(at.stageHeight).toBeLessThanOrEqual(at.stageBound + 1)
-      // Down to its floor, which is exactly one card: the region shrinks no further.
-      expect(Math.abs(at.regionFloor - at.cardHeight)).toBeLessThanOrEqual(1)
-      expect(at.regionHeight).toBeGreaterThanOrEqual(at.cardHeight - 1)
+      // Down to its floor, which is its first row: the region shrinks no further…
+      expect(Math.abs(at.regionFloor - at.rowHeight)).toBeLessThanOrEqual(1)
+      expect(at.regionHeight).toBeGreaterThanOrEqual(at.rowHeight - 1)
       expectWholeFirstRow(at)
+      await expectLastCardReachable(page)
+      // …and the stage scrolls to what no longer fits: the controls, reachable and uncovered.
+      await page.locator(LEAVE).scrollIntoViewIfNeeded()
+      expect(await hitAtCentre(page, LEAVE)).toBe(true)
+    })
+  })
+}
+
+test.describe('layout/stage mobile, long role labels', () => {
+  test.use({ viewport: { width: 390, height: 844 } })
+
+  test('a pill that wraps makes the first row taller, and the floor follows it', async ({
+    page,
+  }) => {
+    await join(page, {
+      theme: 'dark',
+      people: 12,
+      role: 'partner',
+      captions: 'on',
+      crowdedBy: 400,
+    })
+    const at = await measure(page)
+    // « Design Partner · Écoute » wraps in a phone's half-width card: the row is taller than one
+    // line of pill allows…
+    expect(at.rowHeight).toBeGreaterThan(130)
+    // …and the region holds to that row, not to the one-line card.
+    expect(Math.abs(at.regionFloor - at.rowHeight)).toBeLessThanOrEqual(1)
+    expectWholeFirstRow(at)
+  })
+})
+
+// A shared screen expanded on a short stage, the participant cards hidden, keeps its tile's
+// height and pushes what follows it down, where the stage scrolls to it. Nothing is drawn over
+// anything else.
+for (const viewport of [
+  { name: 'desktop', width: 1912, height: 700 },
+  { name: 'mobile', width: 390, height: 844 },
+] as const) {
+  test.describe(`layout/stage ${viewport.name} ${viewport.width}×${viewport.height}`, () => {
+    test.use({ viewport: { width: viewport.width, height: viewport.height } })
+
+    test('an expanded shared screen overlaps neither the captions bar nor the controls', async ({
+      page,
+    }) => {
+      await join(page, { theme: 'dark', people: 3, screen: true, captions: 'on' })
+      const at = await page.evaluate(() => {
+        const stage = document.querySelector('[data-call-placement="stage"]')!
+        const box = (selector: string) => stage.querySelector(selector)!.getBoundingClientRect()
+        return {
+          stageHeight: stage.getBoundingClientRect().height,
+          stageBound: parseFloat(getComputedStyle(stage).maxHeight),
+          video: box('[data-stage="expanded"]'),
+          tiles: box('[data-stage="expanded"] ul'),
+          captions: box('[data-testid="live-captions-bar"]'),
+          // The call's own dock (AudioDock), drawn right after the captions bar.
+          dock: stage
+            .querySelector('[data-testid="live-captions-bar"]')!
+            .nextElementSibling!.getBoundingClientRect(),
+          cards: stage.querySelector('[role="region"] li') !== null,
+        }
+      })
+      expect(at.cards).toBe(false)
+      expect(at.stageHeight).toBeLessThanOrEqual(at.stageBound + 1)
+      // The tiles stay inside the video's own box, and each block starts below the last.
+      expect(at.tiles.bottom).toBeLessThanOrEqual(at.video.bottom + 1)
+      expect(at.video.bottom).toBeLessThanOrEqual(at.captions.top + 1)
+      expect(at.captions.bottom).toBeLessThanOrEqual(at.dock.top + 1)
+      await page.locator(LEAVE).scrollIntoViewIfNeeded()
+      expect(await hitAtCentre(page, LEAVE)).toBe(true)
     })
   })
 }
