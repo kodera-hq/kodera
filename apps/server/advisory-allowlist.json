@@ -3,35 +3,19 @@
   "advisories": [
     {
       "ecosystem": "npm",
-      "advisory": "GHSA-ghv9-86vm-4v8m",
-      "package": "cross-spawn",
-      "severity": "critical",
-      "range": ">=7.0.0 <7.1.0",
-      "reason": "cross-spawn 7.0.6 remains compiled into the integrity-pinned @redocly/cli 2.86.0, the latest npm release reviewed. Root dependency overrides cannot replace code compiled into this self-contained package. In the installed lib/chunks/767AFMCY.js, the MCP StdioClientTransport calls cross-spawn; lib/index.js imports that chunk lazily for introspect-mcp. The repository invokes only lint and --version, including the declarative-config contract refusal probes, and does not select that command or load executable lint plugins. The reviewed cross-spawn parser also returns before its cmd.exe escaping path on non-Windows platforms; contract CI runs on ubuntu-latest. This exception does not cover Windows batch-file spawning or future MCP command use. Reassess on any CLI upgrade, invocation or plugin change (a reviewer check, not an enforced version binding); remove when upstream bundles cross-spawn >=7.1.0 or removes it."
-    },
-    {
-      "ecosystem": "npm",
-      "advisory": "GHSA-2rq8-3rm6-2w8f",
-      "package": "react-router",
+      "advisory": "GHSA-hrxw-jjj6-2g2j",
+      "package": "dompurify",
       "severity": "high",
-      "range": ">=7.0.0 <7.18.5",
-      "reason": "react-router 7.18.4 remains compiled into the integrity-pinned @redocly/cli 2.86.0, the latest npm release reviewed; root dependency overrides cannot replace it. The installed documentation/preview rendering bundles (lib/chunks/HSJP4ZWY.js, lib/chunks/D2XUAALW.js, and lib/chunks/redoc.standalone.js) carry the react-router code; lib/index.js lazily imports HSJP4ZWY.js and D2XUAALW.js only for build-docs and preview commands, whereas lint imports lib/chunks/TUJJXA6U.js. The repository invokes only lint and --version, including its declarative-config contract refusal probes, with no executable plugins, documentation rendering or preview server. That activity does not load those chunks or perform the server-side route discovery required by this SSR/RSC resource-exhaustion advisory. This does not claim that Redocly rendering or preview commands are safe. Reassess on any CLI upgrade, invocation or plugin change (a reviewer check, not an enforced version binding); remove when upstream bundles react-router >=7.18.5 or removes it."
+      "range": "<3.5.0",
+      "reason": "DOMPurify 3.4.17 remains compiled into the integrity-pinned @redocly/cli 2.87.0, the latest npm release reviewed; the package declares no dependencies, so root overrides cannot replace it. In the installed package it appears only in lib/chunks/NH5SYRBW.js and lib/chunks/redoc.standalone.js. lib/index.js imports NH5SYRBW.js lazily, and only in the build-docs handler; NH5SYRBW.js is the only module that resolves #redoc.standalone.js, and it reads that file as bytes to hash and inline into generated HTML rather than executing it. The lint handler (lib/chunks/ZD5GFVVV.js), with every chunk it imports statically or dynamically plus the entry's static imports, reaches 17 chunks, none of which contains DOMPurify. The repository invokes only lint and --version, including its declarative-config contract refusal probes, with no executable plugins, documentation rendering or preview server, so no DOMPurify code runs, in Node or in a browser. This does not claim that HTML produced by build-docs is safe to serve. Reassess on any CLI upgrade, invocation or plugin change (a reviewer check, not an enforced version binding); remove when upstream bundles dompurify >=3.5.0 or removes it."
     },
     {
       "ecosystem": "npm",
-      "advisory": "GHSA-qhgm-jj2j-75wj",
-      "package": "react-router",
-      "severity": "high",
-      "range": ">=7.0.0 <7.18.5",
-      "reason": "react-router 7.18.4 remains compiled into the integrity-pinned @redocly/cli 2.86.0, the latest npm release reviewed; root dependency overrides cannot replace it. The installed documentation/preview rendering bundles (lib/chunks/HSJP4ZWY.js, lib/chunks/D2XUAALW.js, and lib/chunks/redoc.standalone.js) carry the react-router and vendored turbo-stream code, and lib/index.js lazily imports HSJP4ZWY.js and D2XUAALW.js for build-docs and preview rather than lint or --version. Those two are the only repository invocations, including the declarative-config contract refusal probes, with no executable plugins. They do not load those rendering chunks or consume React Router Framework serialized data through its vendored turbo-stream decoder; parsing OpenAPI documents is not that decoder path. This exception does not cover documentation rendering, preview commands or attacker-controlled Framework data. Reassess on any CLI upgrade, invocation or plugin change (a reviewer check, not an enforced version binding); remove when upstream bundles react-router >=7.18.5 or removes it."
-    },
-    {
-      "ecosystem": "npm",
-      "advisory": "GHSA-qxr8-q827-836c",
-      "package": "glob",
+      "advisory": "GHSA-qm7q-q8h9-jg8q",
+      "package": "dompurify",
       "severity": "moderate",
-      "range": ">=13.0.5 <=14.0.5",
-      "reason": "glob 14.0.3 remains compiled into the integrity-pinned @redocly/cli 2.86.0, the latest npm release reviewed; root dependency overrides cannot replace it. The installed lib/chunks/6KVRUT2O.js imports glob from FKA3OWLO.js to expand API path patterns and calls it with only { cwd: configDirectory }, without an ignore option. The repository invokes only lint and --version, including its declarative-config contract refusal probes, with no executable plugins. This activity supplies no glob ignore patterns, so it does not reach the advisory-specific Ignore pattern expansion that omits braceExpandMax. Redocly lint diagnostic ignores are separate from glob ignore options. This does not claim that arbitrary glob patterns or traversal cannot be expensive. Reassess on any CLI upgrade, invocation or plugin change (a reviewer check, not an enforced version binding); remove when upstream bundles glob >=14.0.6 or removes it."
+      "range": "<3.4.18",
+      "reason": "DOMPurify 3.4.17 remains compiled into the integrity-pinned @redocly/cli 2.87.0, the latest npm release reviewed; the package declares no dependencies, so root overrides cannot replace it. In the installed package it appears only in lib/chunks/NH5SYRBW.js and lib/chunks/redoc.standalone.js. lib/index.js imports NH5SYRBW.js lazily, and only in the build-docs handler; NH5SYRBW.js is the only module that resolves #redoc.standalone.js, and it reads that file as bytes to hash and inline into generated HTML rather than executing it. The lint handler (lib/chunks/ZD5GFVVV.js), with every chunk it imports statically or dynamically plus the entry's static imports, reaches 17 chunks, none of which contains DOMPurify. The repository invokes only lint and --version, including its declarative-config contract refusal probes, with no executable plugins, documentation rendering or preview server, so no DOMPurify code runs, in Node or in a browser. This does not claim that HTML produced by build-docs is safe to serve. Reassess on any CLI upgrade, invocation or plugin change (a reviewer check, not an enforced version binding); remove when upstream bundles dompurify >=3.4.18 or removes it."
     }
   ]
 }
