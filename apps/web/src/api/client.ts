@@ -249,6 +249,16 @@ export async function withAttachmentDispatchGuard<T>(
   }
 }
 
+// POSTs the contract marks `x-kodera-read-only`: they only read, are never replayed, and take
+// no Idempotency-Key.
+const READ_ONLY_POSTS: readonly RegExp[] = [
+  /\/confidential\/rooms\/[0-9a-f-]{36}\/operations\/[0-9a-f-]{36}$/,
+]
+function readOnlyPost(request: Request): boolean {
+  const path = new URL(request.url).pathname
+  return READ_ONLY_POSTS.some((pattern) => pattern.test(path))
+}
+
 const middleware: Middleware = {
   onRequest({ request }) {
     const session = captureSessionGeneration()
@@ -257,7 +267,11 @@ const middleware: Middleware = {
     // The contract requires a key on every POST, and a retried order that creates a
     // second one is exactly what it prevents. A caller that supplies its own — a
     // deliberate retry of the same intent — keeps it.
-    if (request.method === 'POST' && !request.headers.has('Idempotency-Key')) {
+    if (
+      request.method === 'POST' &&
+      !request.headers.has('Idempotency-Key') &&
+      !readOnlyPost(request)
+    ) {
       request.headers.set('Idempotency-Key', crypto.randomUUID())
     }
     const key = request.headers.get('Idempotency-Key')

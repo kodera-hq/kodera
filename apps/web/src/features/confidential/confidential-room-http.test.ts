@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import {
   ConfidentialRelayResponseError,
   parseConfidentialEnvelopePage,
+  parseConfidentialEpochCommitted,
   parseConfidentialOperationOutcome,
   workerEnvelope,
 } from './confidential-room-http'
@@ -127,9 +128,9 @@ describe('Core answers to the relay commit', () => {
 
 describe('Core answers about a relay operation', () => {
   const KEY = '00000000-0000-4000-8000-0000000000aa'
-  const base = { idempotencyKey: KEY, roomEpoch: 4 }
+  const base = { idempotencyKey: KEY, roomEpoch: 4, requestEpoch: 3 }
   const SHA = 'a'.repeat(64)
-  it('parses accepted, refused and unknown, bound to the operation asked about', () => {
+  it('parses accepted and refused, bound to the operation and request epoch', () => {
     expect(
       parseConfidentialOperationOutcome(
         {
@@ -145,6 +146,7 @@ describe('Core answers about a relay operation', () => {
     ).toEqual({
       outcome: 'accepted',
       operation: 'commit',
+      requestEpoch: 3,
       epoch: 4,
       commitSequence: 9,
       commitSha256: SHA,
@@ -161,24 +163,57 @@ describe('Core answers about a relay operation', () => {
         },
         KEY
       )
-    ).toEqual({ outcome: 'accepted', operation: 'claim', epoch: 3, targetDeviceId: B })
-    for (const reason of ['refused', 'superseded'])
-      expect(
-        parseConfidentialOperationOutcome(
-          { ...base, outcome: 'refused', operation: null, reason },
-          KEY
-        )
-      ).toEqual({ outcome: 'refused', reason })
+    ).toEqual({
+      outcome: 'accepted',
+      operation: 'claim',
+      requestEpoch: 3,
+      epoch: 3,
+      targetDeviceId: B,
+    })
     expect(
-      parseConfidentialOperationOutcome({ ...base, outcome: 'unknown', operation: null }, KEY)
-    ).toEqual({ outcome: 'unknown' })
-    // Another operation's answer, a malformed digest, an unknown reason or an extra field.
-    const unknown = { ...base, outcome: 'unknown', operation: null }
+      parseConfidentialOperationOutcome(
+        { ...base, outcome: 'refused', operation: 'commit', reason: 'refused', status: 403 },
+        KEY
+      )
+    ).toEqual({
+      outcome: 'refused',
+      operation: 'commit',
+      requestEpoch: 3,
+      reason: 'refused',
+      status: 403,
+    })
+    expect(
+      parseConfidentialOperationOutcome(
+        { ...base, outcome: 'refused', operation: 'claim', reason: 'superseded' },
+        KEY
+      )
+    ).toEqual({
+      outcome: 'refused',
+      operation: 'claim',
+      requestEpoch: 3,
+      reason: 'superseded',
+      status: null,
+    })
+    // Another operation's answer, no operation or request epoch, a malformed digest, an unknown
+    // reason, a refusal without its status or outside 4xx, an extra field, or a body saying
+    // `unknown` (Core says it knows nothing with a 404, never with a body).
+    const superseded = { ...base, outcome: 'refused', operation: 'commit', reason: 'superseded' }
+    const { requestEpoch: _epoch, ...noEpoch } = superseded
     for (const [value, key] of [
-      [unknown, '00000000-0000-4000-8000-0000000000ab'],
-      [{ ...unknown, operation: 'commit' }, KEY],
-      [{ ...unknown, extra: 1 }, KEY],
-      [{ ...base, outcome: 'refused', operation: null, reason: 'maybe' }, KEY],
+      [superseded, '00000000-0000-4000-8000-0000000000ab'],
+      [{ ...superseded, operation: null }, KEY],
+      [{ ...superseded, operation: 'send' }, KEY],
+      [noEpoch, KEY],
+      [{ ...superseded, requestEpoch: -1 }, KEY],
+      [{ ...superseded, extra: 1 }, KEY],
+      [{ ...base, outcome: 'unknown', operation: 'commit' }, KEY],
+      [{ ...base, outcome: 'refused', operation: 'commit', reason: 'maybe' }, KEY],
+      [{ ...base, outcome: 'refused', operation: 'commit', reason: 'refused' }, KEY],
+      [{ ...base, outcome: 'refused', operation: 'commit', reason: 'refused', status: 503 }, KEY],
+      [
+        { ...base, outcome: 'refused', operation: 'commit', reason: 'superseded', status: 409 },
+        KEY,
+      ],
       [
         {
           ...base,
@@ -196,6 +231,21 @@ describe('Core answers about a relay operation', () => {
       )
   })
 
+  it('requires the accepted commit digest on a commit answer', () => {
+    const committed = {
+      epoch: 4,
+      commitEnvelopeId: A,
+      commitSequence: 9,
+      headSequence: 9,
+      deviceIds: [A, B],
+      commitSha256: SHA,
+    }
+    expect(parseConfidentialEpochCommitted(committed).commitSha256).toBe(SHA)
+    const { commitSha256: _sha, ...without } = committed
+    for (const value of [without, { ...committed, commitSha256: 'A'.repeat(64) }])
+      expect(() => parseConfidentialEpochCommitted(value)).toThrow(ConfidentialRelayResponseError)
+  })
+
   beforeEach(() => {
     vi.resetModules()
     vi.stubEnv('VITE_CORE_API_URL', 'https://core.example.test/api/v1')
@@ -204,23 +254,69 @@ describe('Core answers about a relay operation', () => {
     vi.unstubAllEnvs()
     vi.unstubAllGlobals()
   })
-  it('asks as this device, at the operation epoch', async () => {
-    const fetch = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ ...base, outcome: 'unknown', operation: null }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      })
-    )
+  it('presents the exact signed request, and nothing names a device or epoch apart from it', async () => {
+    const problem = (status: number, type: string) =>
+      new Response(
+        JSON.stringify({ type: `https://kodera.io/problems/${type}`, title: 'x', status }),
+        {
+          status,
+          headers: { 'Content-Type': 'application/problem+json' },
+        }
+      )
+    const fetch = vi
+      .fn()
+      .mockResolvedValueOnce(problem(404, 'not-found'))
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({ ...base, outcome: 'refused', operation: 'claim', reason: 'superseded' }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        )
+      )
+      .mockResolvedValueOnce(problem(403, 'forbidden'))
     vi.stubGlobal('fetch', fetch)
     const { readConfidentialOperation } = await import('./confidential-room-http')
     const ORG = '00000000-0000-4000-8000-0000000000f0'
-    expect(await readConfidentialOperation(ORG, ROOM, A, KEY, 3)).toEqual({ outcome: 'unknown' })
+    // Not the canonical form a parser would print again: the exact signed bytes are sent.
+    const signed = `{"deviceId": "${A}", "epoch": 3, "note": "\\u00e9", "signature": "c2ln"}`
+    expect(
+      await readConfidentialOperation(
+        ORG,
+        ROOM,
+        KEY,
+        'commit-epoch',
+        new TextEncoder().encode(signed)
+      )
+    ).toEqual({ outcome: 'unknown', operation: 'commit', requestEpoch: 3 })
+    // Core's uniform 404 decides nothing: it reads `unknown`, about the request presented.
     const request = fetch.mock.calls[0]![0] as Request
     const url = new URL(request.url)
-    expect(request.method).toBe('GET')
+    expect(request.method).toBe('POST')
     expect(url.pathname).toBe(
       `/api/v1/organisations/${ORG}/confidential/rooms/${ROOM}/operations/${KEY}`
     )
-    expect(Object.fromEntries(url.searchParams)).toEqual({ deviceId: A, epoch: '3' })
+    expect([...url.searchParams]).toEqual([])
+    // The read only reads: it names its operation in the path and carries no Idempotency-Key.
+    expect(request.headers.has('Idempotency-Key')).toBe(false)
+    expect(await request.text()).toBe(`{"operation":"commit-epoch","request":${signed}}`)
+    const claim = `{"deviceId":"${A}","epoch":3,"signature":"c2ln","targetDeviceId":"${B}"}`
+    expect(
+      await readConfidentialOperation(
+        ORG,
+        ROOM,
+        KEY,
+        'claim-key-package',
+        new TextEncoder().encode(claim)
+      )
+    ).toEqual({
+      outcome: 'refused',
+      operation: 'claim',
+      requestEpoch: 3,
+      reason: 'superseded',
+      status: null,
+    })
+    // Any other failure is not an answer.
+    await expect(
+      readConfidentialOperation(ORG, ROOM, KEY, 'commit-epoch', new TextEncoder().encode(signed))
+    ).rejects.toMatchObject({ status: 403 })
   })
 })

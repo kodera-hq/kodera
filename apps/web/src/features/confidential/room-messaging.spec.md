@@ -111,15 +111,27 @@ storage cannot keep (it throws, or drops the write), or a browser without the
 Web Locks API, never gets a key: the claim is refused with `storage` before
 anything is signed or sent.
 
-Core records the first outcome of every keyed epoch commit and KeyPackage
-claim in the transaction that ran it, and serves it to the device that sent it
-(`readConfidentialOperation`, asked at the operation's epoch): `accepted`,
-`refused` (a recorded refusal, or the room passed the epoch with nothing
-recorded, so no copy can ever be accepted), or `unknown` (nothing recorded and
-the room is still at the epoch). Refusals Core makes before it records
-anything (authentication, authorisation, an unknown device or room), a
-network error, a 5xx, 408, 429 and `idempotency-key-in-flight` record nothing,
-so they decide nothing.
+Core answers what happened to a commit or claim from its ground truth for the
+exact signed request (`readConfidentialOperation`, a signed POST that presents
+that request under its operation ID, so only the device that signed it can
+ask): `accepted` once a commit envelope or KeyPackage claim record holds those
+bytes, `refused` with the recorded status once Core recorded a refusal of them
+(at admission, such as a mute, or from the effect), or when the room passed
+their epoch through a commit Core holds without accepting them. Otherwise Core
+answers a uniform 404, the same for bytes it knows nothing about and for a
+proof it does not take, which the adapter reads as `unknown`. The read only
+reads: it carries no `Idempotency-Key`. Every answer names
+the operation and the request epoch, and the controller acts only on an answer
+about the commit or claim it asked about, at that epoch. A refusal of commit
+bytes holds under any key; a claim refusal holds for its key. A claim Core
+accepted whose package bytes are gone is answered `410 package-unavailable`,
+never a refusal: the controller settles its key and, within the same add,
+claims again from the head under a new key; a second 410 ends the add with
+`conflict` and Retry, nothing staged. Refusals Core makes before it can prove
+the request (an expired session, an unknown device or room), a network error,
+a 5xx, 408, 429 (`operation-cap` included: Core keeps at most 64 refusals per
+device and room, and past that bound gives no refusal it cannot keep) and
+`idempotency-key-in-flight` record nothing, so they decide nothing.
 
 The read cursor advances only past an envelope that was fully handled, and an
 add is staged only after the drain reached the relay's head with the local
@@ -142,16 +154,18 @@ whatever the POST answers; every poll then runs discovery and local
 verification again, so a replaced master key or a new member removes the
 verified label without a reopen.
 
-A staged change for epoch E is published under its own operation ID. When the
-POST gives no answer, Core's recorded outcome for that ID decides: `accepted`
-confirms the change at Core's sequence once its epoch is E+1 and its SHA-256
-matches the staged commit bytes; `refused` aborts it by ID; `unknown`, a
-mismatched answer or an outcome that cannot be read leaves it staged, and the
-next sync publishes it again under the same ID, which Core then decides.
-`unknown` therefore lasts only while the POST cannot reach Core. Core keeps an
-outcome until the room is two epochs past it; after that, a commit this device
-had accepted is recognised by its signed envelope when published again. The
-ordered feed no longer decides whether a change was accepted.
+A staged change for epoch E is published under its own operation ID. A 2xx
+confirms it only when it names epoch E+1 and the SHA-256 of the staged commit
+bytes (`commitSha256`). Otherwise (no answer, a refusal, or a 2xx about other
+bytes) Core's answer about the staged signed request decides: `accepted`
+confirms it under the same check; a refusal of that commit at epoch E aborts it
+by ID, shown as `forbidden` when Core recorded a 403 (a mute or a lost
+permission: Retry once allowed) and as `conflict` otherwise; `unknown`, any
+other answer or an outcome that cannot be read leaves it staged, and the next
+sync publishes it again under the same ID, which Core then decides. A refusal
+is kept until the room passes its epoch, and an acceptance is answered from the
+signed envelope for good. The ordered feed no longer decides whether a change
+was accepted.
 In the worker a
 commit envelope at or below the local epoch is a replay (Core accepts one
 commit per epoch), so a restart reads past applied peer commits while a later
@@ -173,9 +187,16 @@ The worker keeps either stop durably before the controller treats it as final:
 in one transaction the room checkpoint becomes a `KRS1` stop record at the next
 generation and new marks carrying the stop are sealed for it. Every later
 restore and every room operation of any tab meets the stop, and a handle
-another tab still holds fails its next step. A stop the worker could not keep
-(the write is refused or fails) is a `storage` failure with Retry, never a
-terminal state; the next sync meets the same evidence and halts again.
+another tab still holds fails its next step. Before the controller asks the
+worker to seal a stop, it keeps the stop as an obligation in this browser's
+storage (per organisation, membership, device and room). A stop the worker
+could not keep (the write is refused or fails) is a `storage` failure with
+Retry, never a terminal state, and the obligation stays: every later open, in
+any tab or after a reload, seals it first and opens nothing until that
+succeeds, even over a page that no longer shows the evidence. A restored room
+whose sealed marks carry a stop also stops before anything is published or
+shown. A parked window that finishes this device's own staged change reopens
+the room over a fresh page, with the roster Core accepted for that change.
 
 Both stops are terminal. No retry can recover them, so the controller refuses
 every later poll, send, add and file open before it touches the relay or the
@@ -281,7 +302,17 @@ old group's staged change, `catch-up-required` for a migrated room stopping for
 good across a restart, both recovered by a second device of the same person and
 membership exchanging messages, the
 label dropped for an unconfirmed add and a replaced master key, a stale
-terminal page refusing an add, a 404 claim key retired, an older incoming message kept in a full history, binding
+terminal page refusing an add, a 404 claim key retired, a muted commit aborted
+only on Core's recorded 403 of its bytes (also after an unreadable outcome and
+an unmute) and recovered by Retry, a muted claim's key retired, a 2xx or an
+outcome about other bytes, another operation or another request epoch
+confirming or aborting nothing, a claim whose package is gone (410) settled
+and claimed again under a new key within the same add (a second 410 ending it
+with Retry), a mute walked end to end (recorded refusal, `forbidden` and
+aborted, fresh bytes accepted after the unmute, the old bytes refused again), a
+change kept staged on `429 operation-cap` and the same bytes accepted on Retry,
+a failed halt that opens nothing over a later page
+without the newer Welcome and is sealed by a reload, an older incoming message kept in a full history, binding
 before any read, an interrupted creation finished, files refused while off,
 attachment descriptor and size forgery refusal, and refusal while a device HTTP
 operation is pending. `ConfidentialChannelPanel.test.tsx` covers the locked,
@@ -291,7 +322,9 @@ turns `busy` during every request, an identity request retried after a busy
 refusal, the controller kept open through StrictMode, an unsaved own message,
 a claim refused when storage cannot keep its key, one claim key shared across
 tabs and settled only by its holder, claim keys kept apart for two admins in
-one origin, a re-admission stopping for good without Retry, composer, add,
+one origin, a claim outcome read presenting the claim signed again (and no
+read from a page that never claimed), the halt obligation kept per device and
+room, a re-admission stopping for good without Retry, composer, add,
 verification refresh, pin or further polling, a re-admission stop the worker
 could not keep shown as `storage` with Retry, and `catch-up-required` without
 Retry and sealed in the worker. `confidential-room-http.test.ts` checks that

@@ -498,14 +498,58 @@ describe('the confidential channel panel', () => {
     await one.settleClaim!(B, 9)
     await two.claim(B, 9)
     expect(keys()[2]).toBe(keys()[1])
-    // A claim outcome is read with the key this page used, as its own device.
+    // A claim outcome is read with the key this page used, presenting the claim signed again.
     http.readConfidentialOperation.mockResolvedValue({ outcome: 'unknown' })
+    const signs = device.signClaimKeyPackage.mock.calls.length
     await two.claimOutcome(B, 9)
-    expect(http.readConfidentialOperation).toHaveBeenLastCalledWith(ORG_ID, ROOM, C, keys()[1], 9)
-    // A page that never claimed holds no key: the answer is unknown, and Core is not asked.
+    expect(device.signClaimKeyPackage.mock.calls).toHaveLength(signs + 1)
+    expect(device.signClaimKeyPackage).toHaveBeenLastCalledWith(ROOM, B, 9)
+    expect(http.readConfidentialOperation).toHaveBeenLastCalledWith(
+      ORG_ID,
+      ROOM,
+      keys()[1],
+      'claim-key-package',
+      new Uint8Array([123, 125])
+    )
+    // A commit outcome presents the staged signed commit itself, under its operation ID.
+    const staged = new Uint8Array([123, 34, 101, 34, 58, 49, 125])
+    await two.outcome(keys()[0]!, staged)
+    expect(http.readConfidentialOperation).toHaveBeenLastCalledWith(
+      ORG_ID,
+      ROOM,
+      keys()[0],
+      'commit-epoch',
+      staged
+    )
+    // A page that never claimed holds no key: no answer, and Core is not asked.
     const calls = http.readConfidentialOperation.mock.calls.length
-    expect(await relayOf(A, MEMBER_A).claimOutcome(B, 9)).toEqual({ outcome: 'unknown' })
+    expect(await relayOf(A, MEMBER_A).claimOutcome(B, 9)).toBeNull()
     expect(http.readConfidentialOperation.mock.calls).toHaveLength(calls)
+  })
+
+  it('keeps a found stop per device and room until it is sealed, and only a known stop', async () => {
+    const { channelHaltObligation } = await import('./confidential-channel-room')
+    const C = '00000000-0000-4000-8000-00000000000c'
+    const of = (deviceId: string) =>
+      channelHaltObligation({
+        organisationId: ORG_ID,
+        membershipId: MEMBER_A,
+        deviceId,
+        roomId: ROOM,
+      })
+    const mine = of(A)
+    expect(mine.read()).toBeNull()
+    expect(mine.write('re-admission-required')).toBe(true)
+    // Another tab or a reload of this device reads it; another device of the origin does not.
+    expect(of(A).read()).toBe('re-admission-required')
+    expect(of(C).read()).toBeNull()
+    of(A).clear()
+    expect(mine.read()).toBeNull()
+    // A value that names no stop is ignored.
+    const key = `kodera.confidential.halt.${ORG_ID}.${MEMBER_A}.${A}.${ROOM}`
+    globalThis.localStorage.setItem(key, 'ready')
+    expect(mine.read()).toBeNull()
+    globalThis.localStorage.removeItem(key)
   })
 
   it('asks for the device identity again once a busy facade is free', async () => {
