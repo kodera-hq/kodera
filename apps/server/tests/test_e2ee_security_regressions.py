@@ -106,17 +106,20 @@ def test_captured_claim_proof_cannot_consume_a_new_package_after_epoch_advance(
         assert commit(relay, http, 0, [relay[5][0], relay[5][2]], welcome=True).status_code == 201
         second = publish(relay, http)
         before = snapshot()
+        # A claim is never answered from a stored response: under its own key too, Core's
+        # ground truth decides, and the bytes of the accepted claim are gone with its epoch.
         replay = raw_post(relay, http, suffix, signed, original_key)
-        assert replay.status_code == 200 and replay.content == accepted.content
-        assert replay["Idempotency-Replayed"] == "true"
+        assert replay.status_code == 410, replay.content
+        assert replay.json()["type"].endswith("/package-unavailable")
+        assert "Idempotency-Replayed" not in replay
         assert snapshot() == before
         # Under a new key the signed claim is still answered as accepted at its epoch, but
         # its package bytes are gone: it never consumes the newer package.
         stale = raw_post(relay, http, suffix, signed, str(uuid4()))
         assert stale.status_code == 410, stale.content
         assert stale.json()["type"].endswith("/package-unavailable")
-        # Only the new key's replay record is added; no package, envelope or room changes.
-        assert snapshot()[:6] == before[:6]
+        # No replay record either: nothing about the request is kept, and nothing changes.
+        assert snapshot() == before
         first.refresh_from_db()
         second.refresh_from_db()
         assert first.package is None and first.discarded_at is not None

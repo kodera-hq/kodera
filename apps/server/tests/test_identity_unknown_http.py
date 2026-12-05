@@ -1098,6 +1098,7 @@ def test_every_customer_operation_that_resolves_a_principal_is_listed():
         "putPushSubscription",
         "putWorkspaceCollectionRow",
         "queryWorkspaceCollection",
+        "readConfidentialOperation",
         "reconcileStaffDelivery",
         "reconcileStaffJob",
         "recordStaffFinopsSnapshot",

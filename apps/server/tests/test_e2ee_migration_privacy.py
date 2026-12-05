@@ -105,11 +105,10 @@ def restore_leaves():
     executor = MigrationExecutor(connection)
     # Keep downstream document grants out of the refusal snapshot: Django commits
     # each reverse migration before reaching the e2ee migration that must refuse.
-    # Later e2ee migrations (0003 releases expired claim slots) step back to TARGET too.
     targets = [
         node
         for node in executor.loader.graph.leaf_nodes()
-        if node[0] not in {"e2ee", "confidential", "docs", "orgs", "tenancy", "idempotency"}
+        if node[0] not in {"confidential", "docs", "orgs", "tenancy", "idempotency"}
     ]
     targets.extend(
         [
