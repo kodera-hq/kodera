@@ -100,7 +100,7 @@ class RelayOperation(StoredModel):
     kind = models.TextField()
     # The epoch the signed request names (the room's epoch when the request names none).
     base_epoch = models.BigIntegerField()
-    refusal_status = models.SmallIntegerField()
+    refusal_status = models.PositiveSmallIntegerField()
     refusal_kind = models.TextField(default="")
     # SHA-256 of the request's Ed25519 signature: the same signed bytes under any key.
     request_sha256 = models.TextField()

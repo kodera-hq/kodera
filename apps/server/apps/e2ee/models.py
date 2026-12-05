@@ -101,17 +101,9 @@ class KeyPackage(StoredModel):
                 name="e2ee_package_expiry",
             ),
             models.UniqueConstraint(fields=["device", "reference"], name="e2ee_package_unique"),
-            # One live claim of a target per room and epoch, so no claimer can drain its pool. A
-            # claim is released only when its bytes went at or after the package's own expiry,
-            # which its owner set and no claimer can cause; bytes taken by a later epoch (the
-            # add's own commit), a revocation or an erasure keep the slot taken.
             models.UniqueConstraint(
                 fields=["claimed_for", "device", "claimed_epoch"],
-                condition=models.Q(claimed_at__isnull=False)
-                & (
-                    models.Q(discarded_at__isnull=True)
-                    | models.Q(discarded_at__lt=models.F("expires_at"))
-                ),
+                condition=models.Q(claimed_at__isnull=False),
                 name="e2ee_package_epoch_claim_unique",
             ),
             models.CheckConstraint(

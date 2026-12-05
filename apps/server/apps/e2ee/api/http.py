@@ -11,7 +11,17 @@ from django.core.exceptions import RequestDataTooBig
 from django.http import HttpRequest, HttpResponse
 
 from core.api import lanes
-from core.api.idempotency import StoredResponse, respond_once
+from core.api.idempotency import (
+    KEY_HEADER,
+    MALFORMED,
+    MISSING,
+    StoredResponse,
+    is_malformed,
+    is_missing,
+    problem as key_problem,
+    render,
+    respond_once,
+)
 from services.identity.access_tokens import TokenVerificationError
 from services.identity.trusted_issuers import verify_configured_token
 
@@ -146,38 +156,37 @@ def serve(
         elif operation in SIGNED_READS:
             data = body(request, operation)
             response = json_response(effect(**arguments, **(path or {}), body=data))
+        elif operation in RECORDED:
+            # A commit or claim is never answered from a stored response. Its key is checked
+            # first, before any admission; then every attempt, first or retried under any key,
+            # runs the service, whose one transaction admits, applies and records together and
+            # answers from Core's ground truth for the signed request.
+            supplied = request.headers.get(KEY_HEADER, "")
+            if is_missing(supplied):
+                response = render(key_problem(MISSING, request_id))
+            elif is_malformed(supplied):
+                response = render(key_problem(MALFORMED, request_id))
+            else:
+                services.operation_identifier(supplied)
+                data = body(request, operation)
+                response = json_response(
+                    effect(**arguments, body=data, request_id=request_id, operation_key=supplied),
+                    status,
+                )
         else:
             data = body(request, operation)
-            key = request.headers.get("Idempotency-Key")
 
             def authority(_: Any) -> None:
                 services.authorize_request(**arguments, operation=operation, body=data)
 
             # Admission also precedes missing-key errors. The replay callbacks repeat it
             # inside the store-owned transaction before exposing any stored metadata.
-            try:
-                authority(None)
-            except services.RefusalError as failure:
-                # A commit or claim refused at admission is refused for good: recorded, so the
-                # device's outcome read decides it instead of answering `unknown`.
-                if operation in RECORDED and room_id is not None:
-                    raise services.record_admission_refusal(
-                        **arguments,
-                        operation=operation,
-                        body=data,
-                        operation_key=key,
-                        failure=failure,
-                    ) from None
-                raise
-            # A recorded operation runs only under a key its outcome read can name.
-            if operation in RECORDED and key is not None:
-                services.operation_identifier(key)
+            authority(None)
 
             def execute() -> StoredResponse:
-                recorded = {"operation_key": key or ""} if operation in RECORDED else {}
                 try:
                     result = json_response(
-                        effect(**arguments, body=data, request_id=request_id, **recorded), status
+                        effect(**arguments, body=data, request_id=request_id), status
                     )
                 except services.RefusalError as failure:
                     # Each service owns a savepoint. Its partial mutation has

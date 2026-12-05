@@ -33,17 +33,21 @@ retention; account cleanup revokes devices and discards bytes, while organisatio
 the metadata rows. Removing
 bytes does not revive authority: the database permits only monotonic payload removal with all
 claim/binding fields unchanged, without waiting on a foreign claimant's erasure fence after a
-workspace lock. Expired packages are discarded on subsequent owned directory activity; room
-admission also discards expired or superseded claimed payloads. There is no background TTL
-worker in this increment, so inactive rooms still require the existing erasure/operator policy.
+workspace lock. Expired packages are discarded on subsequent owned directory activity; a claim
+discards the target's expired payloads inside its own transaction, an accepted commit discards
+expired or superseded claimed payloads, and the admission of other room requests does too. There
+is no background TTL worker in this increment, so inactive rooms still require the existing
+erasure/operator policy.
 
 Claim and retirement requests carry a required signed current epoch. A proof captured for an
-older epoch cannot execute again with a fresh Idempotency-Key. A retry using the original key
-may replay its prior result after a later epoch only while current authority still permits it;
-that replay does not repeat the effect. Each target/room/epoch accepts one claim, enforced by
-both the serialized service and a database uniqueness constraint, including after payload
-removal. Expired or discarded claim metadata cannot authorize an added device: advance the
-room and make a fresh current-epoch claim before admission.
+older epoch cannot execute again with a fresh Idempotency-Key. A claim retry is never replayed
+from a stored response: it is answered again from what Core holds (below). Each
+target/room/epoch accepts one claim, enforced by both the serialized service and a database
+uniqueness constraint, including after payload removal; an expired or discarded claim keeps its
+slot. Expired or discarded claim metadata cannot authorize an added device: the claimer
+publishes a self-update commit (its current roster, no proposals and no welcome) so the room
+moves to the next epoch, then makes a fresh claim at that epoch. An add built at the earlier
+epoch then fails the epoch check.
 
 The relay binds an explicit room to one existing text channel; it never upgrades the channel's
 ordinary Matrix room in place. Only an administrator with current channel visibility may create
@@ -105,25 +109,42 @@ Relay privacy hooks install after the Enterprise and proximity replacements of C
 Downgrade checks retained relay rows and durable erasure inventory/count markers before removing
 any protection. Existing obligations prevent that downgrade even after their payloads are purged.
 
-Idempotent retries recheck current authority before replaying a stored response. A replayed
-answer, a refusal included, carries `Idempotency-Replayed: true`; a refusal from authentication or
-authorisation, which run before the idempotency store, never does. Package claims
-retain one logical result for the same authorised retry; a different claimant cannot consume
-the same package. Raw request bodies are neither logged nor retained in the idempotency store.
+Idempotent retries of the other relay writes recheck current authority before replaying a
+stored response. A replayed answer, a refusal included, carries `Idempotency-Replayed: true`; a
+refusal from authentication or authorisation, which run before the idempotency store, never does.
+Epoch commits and package claims never pass through the replay store (below). A different
+claimant cannot consume the same package. Raw request bodies are neither logged nor retained in
+the idempotency store.
 
 Epoch commits and KeyPackage claims also have a durable outcome that outlives the 24-hour replay
 window (`confidential.RelayOperation`, `readConfidentialOperation`, contract 0.73.0):
 
-- Their `Idempotency-Key` is the operation ID and must be a canonical lower-case UUID; any other
-  key is refused with 400 before any effect.
-- Acceptance is never stored as an outcome row. A commit is accepted exactly when its signed
-  envelope exists (same device, same Ed25519 signature); a claim exactly when the KeyPackage's
-  claim record names this device, target and epoch. Both outlive any refusal record and the
-  package bytes. An accepted commit published again under any key is answered again with the
-  roster its signed request names and the SHA-256 of its ciphertext (`commitSha256`). An
-  accepted claim at the current epoch is answered again under any key; once its package bytes
-  are gone (a later epoch, expiry or the target's revocation) the same request gets 410
-  `package-unavailable`, never a refusal.
+- Their `Idempotency-Key` is the operation ID and must be a canonical lower-case UUID. It is
+  checked first: a missing, malformed or non-canonical key is refused with 400 before any
+  authorisation, lock or write.
+- Nothing about them is kept in the 24-hour replay store. Every attempt, a retry under the same
+  key included, runs once: Core admits the request (device, participation, designation, mute and
+  permission), applies it and records a refusal in one transaction, so no admission write (the
+  rekey barrier, a package discard) is kept unless that transaction commits. A refusal found at
+  admission is recorded like a refusal by the effect.
+- Participation is checked before anything else about the room: a device that is not an active
+  participant gets the uniform 404 `not-found`, nothing is recorded, and the answer does not
+  differ between an existing room and an absent one, nor with the refusal cap.
+- Acceptance is never stored as an outcome row. A commit is accepted exactly when the room holds
+  a commit envelope for the next epoch from the same device with the same MLS ciphertext; the
+  outer Ed25519 signature is not part of that identity, so the same MLS commit signed again (a
+  roster listed in another order) reads as the same accepted commit. A claim is accepted exactly
+  when the KeyPackage's claim record names this device, target and epoch. Both outlive any
+  refusal record and the package bytes. An accepted commit published again under any key is
+  answered again with the roster Core recorded for that epoch in an MLS room (a Megolm room's
+  rosters are not recorded, so there it is the roster the presented request names, which its
+  device signed) and the SHA-256 of its ciphertext (`commitSha256`). An accepted claim at the current epoch is answered again under any key with
+  the same package while its bytes are held; once they are gone (a later epoch or expiry) the
+  same request gets 410 `package-unavailable`, never a refusal. If the target is no longer an
+  active device, an accepted claim at the current epoch gets a final 404 `not-found`: the client
+  settles the claim and stops the add. An expired claim keeps its slot, so a new claim at the
+  same epoch also gets 410; the claimer publishes a self-update commit and claims at the next
+  epoch.
 - A refusal, by the effect or at admission (a mute or a lost permission, once the request's
   device proof verifies), is recorded with the epoch the signed request names and the SHA-256 of
   its signature. A commit refusal is final for those signed bytes under any key: the same bytes
@@ -132,8 +153,8 @@ window (`confidential.RelayOperation`, `readConfidentialOperation`, contract 0.7
   Nothing is recorded for a request whose epoch the room has passed (the epoch check refuses it
   for good) or for a request Core already accepted. Past 64 refusals for one device in one room a
   refusal cannot be kept, so it is not given: Core answers the retryable 429 `operation-cap`,
-  with no effect and no record, and the replay store never keeps it, so the same request under
-  the same key runs again later and may be accepted then.
+  and the transaction rolls back, so nothing that attempt observed or wrote is kept and the same
+  request under the same key runs again later and may be accepted then.
 - `readConfidentialOperation` is a POST that only reads and is never replayed. Its body is
   `{"operation", "request"}`: the exact signed request the device sent under that operation ID.
   Core checks the request's device proof as for the relay POST, so only the device that holds
@@ -141,12 +162,13 @@ window (`confidential.RelayOperation`, `readConfidentialOperation`, contract 0.7
   no side effects: it consumes no nonce or replay entry, writes no row or counter, and the proof
   has no freshness window, so the same body reads the same answer later. It takes no
   `Idempotency-Key` (`x-kodera-read-only`), and its body shape is refused by the relay POSTs as
-  theirs is by it. The read locks the room row, so a running commit finishes first. The answers are:
+  theirs is by it; an `operation` or `request` of the wrong type is a 400, an unknown operation
+  name a 422. The read takes no lock and writes nothing, the rekey barrier included, so it can be
+  repeated at any time; it reads committed state only. The answers are:
   - `accepted`: Core accepted those signed bytes (commit) or that claim, under any key;
   - `refused` (`reason: refused`): a recorded refusal of those bytes (commit) or of this key (claim);
   - `refused` (`reason: superseded`): nothing accepted and the room has passed the request's
-    epoch through a commit Core holds for the next epoch, which Core checks under the same lock,
-    so it can never be accepted;
+    epoch through a commit Core holds for the next epoch, so it can never be accepted;
   - otherwise a uniform 404 `not-found`: nothing is known about those bytes for this device
     (nothing recorded and the room at or before the request's epoch, or the commit that passed
     it missing), the request is another device's, or its device proof is missing, bad or
@@ -160,7 +182,10 @@ window (`confidential.RelayOperation`, `readConfidentialOperation`, contract 0.7
 - A refusal is kept while its request could still be accepted. Each accepted commit prunes the
   room's refusals whose request names an epoch the room has passed, through
   `confidential_prune_relay_operations`; the API role holds no `DELETE` on the table, and the
-  database refuses to delete a refusal whose request could still succeed.
+  database refuses to delete a refusal whose request could still succeed. A key whose refused
+  commit was pruned may later read `accepted` when another signed request carrying the same MLS
+  commit was accepted under another key; a client treats a key it has settled (accepted or
+  refused) as terminal and never reads or acts on it again.
 - Rows hold identifiers and digests only: no roster, target, KeyPackage or ciphertext.
   Organisation erasure deletes every row. Person erasure deletes the rows of the person's
   devices; the erased membership is refused before a late copy could be recorded, and the

@@ -4,6 +4,8 @@ import base64
 import binascii
 import hashlib
 import json
+from collections.abc import Iterable
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
@@ -442,6 +444,126 @@ def prune_relay_operations(*, room_id: UUID) -> int:
     with connection.cursor() as cursor:
         cursor.execute("SELECT public.confidential_prune_relay_operations(%s)", [room_id])
         return int(cursor.fetchone()[0])
+
+
+@dataclass(frozen=True)
+class RecordedRefusal:
+    """Core's recorded refusal of one signed relay request: its final answer."""
+
+    kind: str
+    room_id: UUID
+    request_sha256: str
+    status: int
+    refusal_kind: str
+
+
+@dataclass(frozen=True)
+class AcceptedEpoch:
+    """The commit Core accepted into an MLS epoch and the roster it recorded for it."""
+
+    commit_sequence: int
+    commit_digest: str
+    device_ids: list[str]
+
+
+def _refusal(row: RelayOperation | None) -> RecordedRefusal | None:
+    if row is None:
+        return None
+    return RecordedRefusal(
+        kind=row.kind,
+        room_id=row.room_id,
+        request_sha256=row.request_sha256,
+        status=int(row.refusal_status),
+        refusal_kind=row.refusal_kind,
+    )
+
+
+def relay_refusal_by_key(*, device_id: UUID, operation_id: UUID) -> RecordedRefusal | None:
+    """The refusal recorded under this device's operation key, if any."""
+    return _refusal(
+        RelayOperation.objects.filter(device_id=device_id, operation_id=operation_id).first()
+    )
+
+
+def relay_refusal_of_request(
+    *,
+    device_id: UUID,
+    room_id: UUID,
+    kind: str,
+    request_sha256: str,
+    operation_id: UUID | None = None,
+) -> RecordedRefusal | None:
+    """The refusal recorded for these signed bytes: a commit's under any key, a claim's only
+    under its own key."""
+    rows = RelayOperation.objects.filter(
+        device_id=device_id, room_id=room_id, kind=kind, request_sha256=request_sha256
+    )
+    if kind == "claim":
+        rows = rows.filter(operation_id=operation_id)
+    return _refusal(rows.first())
+
+
+def count_relay_refusals(*, device_id: UUID, room_id: UUID) -> int:
+    """How many refusals Core holds for this device in this room (the per-device bound)."""
+    return int(RelayOperation.objects.filter(device_id=device_id, room_id=room_id).count())
+
+
+def record_relay_refusal(
+    *,
+    organisation_id: UUID,
+    room_id: UUID,
+    device_id: UUID,
+    operation_id: UUID,
+    kind: str,
+    base_epoch: int,
+    status: int,
+    refusal_kind: str,
+    request_sha256: str,
+) -> None:
+    """Called only by the relay transaction that refused the request, so the record commits or
+    rolls back with it."""
+    if not transaction.get_connection().in_atomic_block:
+        raise RuntimeError("a relay refusal is recorded only inside the relay transaction")
+    RelayOperation.objects.create(
+        organisation_id=organisation_id,
+        room_id=room_id,
+        device_id=device_id,
+        operation_id=operation_id,
+        kind=kind,
+        base_epoch=base_epoch,
+        refusal_status=status,
+        refusal_kind=refusal_kind,
+        request_sha256=request_sha256,
+    )
+
+
+def accepted_epoch_roster(
+    *, room_id: UUID, epoch: int, commit_sequence: int, commit_digest: str
+) -> list[str] | None:
+    """The roster Core recorded for exactly this accepted commit, or `None` (a Megolm room, or
+    another commit)."""
+    row = MlsRoomEpoch.objects.filter(
+        room_id=room_id,
+        epoch=epoch,
+        accepted=True,
+        commit_sequence=commit_sequence,
+        commit_digest=commit_digest,
+    ).first()
+    return None if row is None else list(row.device_ids)
+
+
+def accepted_epochs(*, room_id: UUID, epochs: Iterable[int]) -> dict[int, AcceptedEpoch]:
+    """The accepted commits and recorded rosters of these MLS epochs past the first, by epoch."""
+    return {
+        row.epoch: AcceptedEpoch(
+            commit_sequence=row.commit_sequence,
+            commit_digest=row.commit_digest,
+            device_ids=list(row.device_ids),
+        )
+        for row in MlsRoomEpoch.objects.filter(
+            room_id=room_id, epoch__in=list(epochs), epoch__gt=0, accepted=True
+        )
+    }
 
 
 def count_residual_confidential_for_organisation(*, organisation_id: UUID) -> int:

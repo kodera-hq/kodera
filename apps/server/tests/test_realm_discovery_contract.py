@@ -116,7 +116,8 @@ DISCOVERY_SCHEMAS = (
 # Rebound at 0.73.0: readConfidentialOperation and ConfidentialOperationOutcome; discovery is unchanged.
 # Rebound at 0.73.0: the confidential operation read is a signed POST, claim and commit take a UUID key, claim declares 410 package-unavailable (a new problem type) and a commit answers commitSha256; discovery is unchanged.
 # Rebound at 0.73.0: the operation read answers 404 for an unknown outcome and is marked read-only, claim and commit declare 429 operation-cap (a new problem type); discovery is unchanged.
-UNCHANGED_SHA = "ac1369d3c6e080a4de58337b2be53b071e5b66126c8546e01972de35743b333d"
+# Rebound at 0.73.0: commits and claims leave the replay store and the operation key schema says so; discovery is unchanged.
+UNCHANGED_SHA = "4be5c58b2e73538cc237db9e7735d56bbe0c6a4f5a56535054d174da4fa58d58"
 # Approved schema/key semantics; prose is removed before hashing.
 # Rebound at 0.26.0: discoverRealm declares 403 forbidden, a browser request refused from its
 # headers before any quota charge; the rest of the discovery wire is unchanged.

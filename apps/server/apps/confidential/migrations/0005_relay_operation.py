@@ -220,7 +220,7 @@ class Migration(migrations.Migration):
                 ('operation_id', models.UUIDField()),
                 ('kind', models.TextField()),
                 ('base_epoch', models.BigIntegerField()),
-                ('refusal_status', models.SmallIntegerField()),
+                ('refusal_status', models.PositiveSmallIntegerField()),
                 ('refusal_kind', models.TextField(default='')),
                 ('request_sha256', models.TextField()),
                 ('device', models.ForeignKey(on_delete=django.db.models.deletion.RESTRICT, related_name='relay_operations', to='e2ee.device')),
