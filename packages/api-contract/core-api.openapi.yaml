@@ -10697,7 +10697,9 @@ paths:
         Idempotency-Key must be a canonical lower-case UUID (400 otherwise, before any effect): readConfidentialOperation
         answers this claim by it. A refusal, at admission or by the effect, is recorded for this key and answered again
         to it. A claim Core accepted stays accepted: once the room has passed its epoch, or the package bytes have expired
-        or their device was revoked, the same signed request gets 410 package-unavailable, never a refusal.'
+        or their device was revoked, the same signed request gets 410 package-unavailable, never a refusal. Past the
+        bound of 64 kept refusals per device and room, a refusal is not given: 429 operation-cap, without effect or
+        record, retryable under the same key.'
       tags:
       - Confidential transport
       security:
@@ -10823,7 +10825,9 @@ paths:
         readConfidentialOperation answers this commit by its signed request. Core recognises an accepted commit by its
         signed bytes under any key and answers it again with the roster that request names. A refusal, at admission
         or by the effect, is final for those signed bytes under any key while the room has not passed their epoch;
-        afterwards the epoch check refuses them. commitSha256 is the SHA-256 of the accepted commit ciphertext.'
+        afterwards the epoch check refuses them. Past the bound of 64 kept refusals per device and room, a refusal is
+        not given: 429 operation-cap, without effect or record, retryable under the same key. commitSha256 is the
+        SHA-256 of the accepted commit ciphertext.'
       tags:
       - Confidential transport
       security:
@@ -11245,11 +11249,15 @@ paths:
         bytes, under any key, with the resulting epoch, commit sequence and SHA-256 of the commit ciphertext, or the
         claimed KeyPackage and target device. It holds after the KeyPackage bytes are gone. refused with reason refused
         is a recorded refusal (for a commit, of those signed bytes under any key; for a claim, of this key). refused
-        with reason superseded means the room has passed the request's epoch without accepting it, so it can never be
-        accepted. unknown means nothing is recorded and the room is still at or before the request's epoch; publishing
-        the same request again under the same key decides it. A refusal is kept while the room has not passed its
-        request's epoch; one device keeps at most 64 refusals in one room, and past that bound a refused request reads
-        unknown until the room moves on. Current accepted membership and enabled identity are checked before any answer.
+        with reason superseded means the room has passed the request's epoch through a commit Core holds that is not
+        these bytes, so they can never be accepted. Otherwise the answer is a uniform 404 not-found, the same for
+        bytes Core knows nothing about (nothing recorded, the room still at or before the request's epoch, or the
+        commit that passed it missing), for another device's request, and for a missing, bad or foreign device proof,
+        which is checked before any lookup; publishing the same request again under the same key decides it. The read
+        writes nothing (no replay entry, nonce, refusal or counter) and the proof has no freshness window, so the same
+        body reads the same answer later. A refusal is kept while the room has not passed its request's epoch; one
+        device keeps at most 64 refusals in one room, and past that bound Core refuses without effect or record with
+        the retryable 429 operation-cap instead of a refusal it cannot keep. Current accepted membership and enabled identity are checked before any answer.
         Room-scoped operations additionally require explicit device admission and current channel visibility. Staff
         has no override.
       tags:
@@ -11257,6 +11265,7 @@ paths:
       security:
       - keycloakTenant: []
       x-kodera-scope: confidential_room:read
+      x-kodera-read-only: true
       x-kodera-authz:
         roles:
         - org_owner
@@ -19454,6 +19463,7 @@ components:
         | `payload-too-large` | 413 | body over the endpoint's limit | show the limit from `limit_bytes` |
         | `unsupported-media-type` | 415 | not `application/json` | a client bug |
         | `rate-limited` | 429 | bucket exhausted | back off for `Retry-After` seconds |
+        | `operation-cap` | 429 | a confidential commit or KeyPackage claim would be refused, but the device already holds the most refusals Core keeps in this room, so the refusal is neither recorded nor given | keep the request and retry it under the same key after `Retry-After`; never treat it as a refusal |
         | `invalid-state-transition` | 409 | the transition is not in the state machine's allowed table | show the current status and the ones in `allowed_states` |
         | `tenant-locked` | 409 | a job holds the tenant's advisory lock | wait for the job in `job_id` and poll it |
         | `quota-exceeded` | 409 | plan, capacity tier or provider quota would be exceeded | show the upgrade prompt |
@@ -19500,6 +19510,7 @@ components:
         - https://kodera.io/problems/payload-too-large
         - https://kodera.io/problems/unsupported-media-type
         - https://kodera.io/problems/rate-limited
+        - https://kodera.io/problems/operation-cap
         - https://kodera.io/problems/invalid-state-transition
         - https://kodera.io/problems/tenant-locked
         - https://kodera.io/problems/quota-exceeded
@@ -27541,7 +27552,6 @@ components:
           enum:
           - accepted
           - refused
-          - unknown
         operation:
           type: string
           enum:
@@ -27611,14 +27621,11 @@ components:
         operation: commit
         requestEpoch: 1
         reason: superseded
-      - idempotencyKey: 01950000-0000-7000-8000-0000000000e5
-        roomEpoch: 1
-        outcome: unknown
-        operation: commit
-        requestEpoch: 1
       description: 'accepted is read from the signed commit envelope or the KeyPackage claim record, which outlive
-        any refusal record. refused with reason refused comes from the refusal Core recorded. superseded and unknown
-        are derived from the room epoch and the request''s epoch. Examples use zero placeholders, not real digests.'
+        any refusal record. refused with reason refused comes from the refusal Core recorded. superseded is derived
+        from the room epoch, the request''s epoch and the commit Core holds for the next epoch. When Core knows
+        nothing about the signed bytes there is no outcome body: the read answers 404. Examples use zero
+        placeholders, not real digests.'
     ConfidentialEnvelopePage:
       type: object
       additionalProperties: false

@@ -13,8 +13,8 @@ from uuid import UUID
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from django.conf import settings
-from django.db import OperationalError, connection, transaction
-from django.db.models import Q
+from django.db import IntegrityError, OperationalError, connection, transaction
+from django.db.models import F, Q
 from django.utils import timezone
 
 from apps.audit.services import record_workspace_resource_event
@@ -814,9 +814,15 @@ def _accepted_commit(room: Room, device: Device, signature: bytes) -> Envelope |
     ).first()
 
 
+# A claim holds its target's slot at its epoch unless its bytes went at or after the package's
+# own expiry: a reason its owner set and no claimer can cause (the database index agrees).
+LIVE_CLAIM = Q(discarded_at__isnull=True) | Q(discarded_at__lt=F("expires_at"))
+
+
 def _claimed(room: Room, device: Device, body: dict[str, Any]) -> KeyPackage | None:
     """The KeyPackage this device claimed with exactly this signed request (device, target and
-    epoch), under any key. The claim record outlives the package bytes."""
+    epoch), under any key: its live claim, else the newest released one. The claim record
+    outlives the package bytes, and a released claim is never answered once a newer one holds."""
     epoch = body.get("epoch")
     try:
         target = _uuid(body.get("targetDeviceId"))
@@ -824,16 +830,16 @@ def _claimed(room: Room, device: Device, body: dict[str, Any]) -> KeyPackage | N
         return None
     if type(epoch) is not int:
         return None
+    claims = KeyPackage.objects.select_related("device").filter(
+        claimed_for=room,
+        claimed_by=device,
+        device_id=target,
+        claimed_epoch=epoch,
+        claimed_at__isnull=False,
+    )
     return (
-        KeyPackage.objects.select_related("device")
-        .filter(
-            claimed_for=room,
-            claimed_by=device,
-            device_id=target,
-            claimed_epoch=epoch,
-            claimed_at__isnull=False,
-        )
-        .first()
+        claims.filter(LIVE_CLAIM).first()
+        or claims.order_by("-claimed_at", "-discarded_at", "-id").first()
     )
 
 
@@ -859,29 +865,32 @@ def _record_refusal(
     body: dict[str, Any],
     signature: bytes,
     failure: RefusalError,
-) -> None:
-    """Record a refusal as the operation's final answer while its request could still succeed.
+) -> RefusalError:
+    """Record a refusal as the operation's final answer while its request could still succeed,
+    and return the answer the caller gives.
 
     Nothing is recorded for a request whose epoch the room has passed (it can never be accepted,
-    and Core answers it as superseded), for a key that already has a record, for a request Core
-    accepted under another key, or past the per-device bound.
+    and Core answers it as superseded), for a key that already has a record, or for a request
+    Core accepted under another key; those keep their refusal. Past the per-device bound the
+    refusal cannot be recorded, so it is not given either: the caller answers the retryable
+    429 `operation-cap`, which the replay store never keeps, and the client keeps its change.
     """
     if operation is None or not 400 <= failure.status <= 499:
-        return
+        return failure
     epoch = _request_epoch(body, room)
     if epoch < room.epoch:
-        return
+        return failure
     if RelayOperation.objects.filter(device=device, operation_id=operation).exists():
-        return
+        return failure
     accepted = (
         _accepted_commit(room, device, signature)
         if kind == "commit"
         else _claimed(room, device, body)
     )
     if accepted is not None:
-        return
+        return failure
     if RelayOperation.objects.filter(device=device, room=room).count() >= MAX_RELAY_REFUSALS:
-        return
+        return RefusalError(429, "operation-cap")
     RelayOperation.objects.create(
         organisation_id=room.organisation_id,
         room=room,
@@ -893,6 +902,7 @@ def _record_refusal(
         refusal_kind=failure.kind or "",
         request_sha256=_digest(signature),
     )
+    return failure
 
 
 @transaction.atomic
@@ -905,27 +915,29 @@ def record_admission_refusal(
     body: dict[str, Any],
     operation_key: str | None,
     failure: RefusalError,
-) -> None:
+) -> RefusalError:
     """A commit or claim refused at admission (a mute, a lost permission) is refused for good,
     like one refused by its effect, once the request is proven to come from the caller's device.
-    Without this record its outcome would read `unknown` for as long as the refusal lasts."""
+    Without this record its outcome would read `unknown` for as long as the refusal lasts.
+    Returns the answer to give: the refusal, or 429 `operation-cap` when it cannot be recorded."""
     kind = RECORDED_KINDS.get(operation)
     if kind is None or not 400 <= failure.status <= 499:
-        return
+        return failure
     try:
         recorded = operation_identifier(operation_key)
         workspace, principal = _context(verified, organisation_id, body=body, room_id=room_id)
         device = _device(body.get("deviceId"), principal, workspace)
         signature = _proof(bytes(device.signing_key), operation, principal, room_id, body)
     except RefusalError:
-        return
+        return failure
     room = (
         Room.objects.select_for_update()
         .filter(id=room_id, organisation_id=principal.organisation_id)
         .first()
     )
-    if room is not None:
-        _record_refusal(room, device, recorded, kind, body, signature, failure)
+    if room is None:
+        return failure
+    return _record_refusal(room, device, recorded, kind, body, signature, failure)
 
 
 def _claim_answer(row: KeyPackage, target: Device) -> dict[str, Any]:
@@ -966,9 +978,15 @@ def claim_package(
             with transaction.atomic():
                 return _claim(principal, workspace, device, room, access, body, request_id)
         except RefusalError as failure:
-            refused = failure
+            # Claimed before, its package released (expired) and nothing left to take, or the
+            # target revoked since: still accepted, never refused, and deterministic.
+            refused = (
+                RefusalError(410, "package-unavailable")
+                if claimed is not None and failure.status == 404
+                else failure
+            )
         # The effect rolled back; its refusal is this operation's first and final answer.
-        _record_refusal(room, device, operation, "claim", body, signature, refused)
+        refused = _record_refusal(room, device, operation, "claim", body, signature, refused)
     raise refused
 
 
@@ -994,19 +1012,21 @@ def _claim(
         target, workspace, access, principal.authority_revision
     ):
         raise RefusalError(404)
-    existing = KeyPackage.objects.filter(
+    now = timezone.now()
+    # Expired bytes go first: an expired claim releases its slot (see LIVE_CLAIM).
+    KeyPackage.objects.filter(device=target, expires_at__lte=now, package__isnull=False).update(
+        package=None, discarded_at=now, updated_at=now
+    )
+    live = KeyPackage.objects.filter(
         device=target, claimed_for=room, claimed_epoch=room.epoch, claimed_at__isnull=False
-    ).first()
+    ).filter(LIVE_CLAIM)
+    existing = live.first()
     if existing is not None:
         # This device's own claim at this epoch is answered again, under any of its keys:
         # a claim whose key was lost is not stranded. Another device's claim is a conflict.
         if existing.claimed_by_id != device.id:
             raise RefusalError(409)
         return _claim_answer(existing, target)
-    now = timezone.now()
-    KeyPackage.objects.filter(device=target, expires_at__lte=now, package__isnull=False).update(
-        package=None, discarded_at=now, updated_at=now
-    )
     row = (
         KeyPackage.objects.select_for_update()
         .filter(
@@ -1026,9 +1046,26 @@ def _claim(
         device,
         room.epoch,
     )
-    row.save(
-        update_fields=["claimed_at", "claimed_for", "claimed_by", "claimed_epoch", "updated_at"]
-    )
+    try:
+        with transaction.atomic():
+            row.save(
+                update_fields=[
+                    "claimed_at",
+                    "claimed_for",
+                    "claimed_by",
+                    "claimed_epoch",
+                    "updated_at",
+                ]
+            )
+    except IntegrityError:
+        # Backstop: writing any claim row takes a key-share lock on its room, which this claim
+        # holds for update, so no writer should fill the slot in between. If one ever does, the
+        # same request is answered with the winner's package, never a second one; another
+        # claimer's is a conflict.
+        winner = live.first()
+        if winner is None or winner.claimed_by_id != device.id:
+            raise RefusalError(409) from None
+        return _claim_answer(winner, target)
     _audit(principal, "package_claimed", row.id, request_id)
     return _claim_answer(row, target)
 
@@ -1155,7 +1192,7 @@ def commit_epoch(
             except RefusalError as failure:
                 refused = failure
         # The effect rolled back; its refusal is this operation's first and final answer.
-        _record_refusal(room, device, operation, "commit", body, signature, refused)
+        refused = _record_refusal(room, device, operation, "commit", body, signature, refused)
     raise refused
 
 
@@ -1310,8 +1347,12 @@ def read_operation(
     device signature as it would for the relay POST, so only the device holding that request
     can ask, and the answer is about those signed bytes under any key: `accepted` once a commit
     envelope or KeyPackage claim records them, `refused` once a refusal of them is recorded,
-    `superseded` once the room has passed their epoch without accepting them, else `unknown`.
+    `superseded` once the room has passed their epoch through a commit Core still holds without
+    accepting them. Otherwise the answer is the uniform 404: nothing is known about these bytes,
+    and a missing, bad or foreign device proof gets the same answer before any lookup.
     The room row is locked, so a commit or claim still running finishes before the answer.
+    The read writes nothing: no replay entry, no nonce, no refusal and no counter, and the
+    proof has no freshness window, so the same body reads the same answer at any later time.
     """
     statement = body.get("operation")
     request = body.get("request")
@@ -1319,8 +1360,11 @@ def read_operation(
         raise RefusalError(422)
     kind = RECORDED_KINDS[statement]
     workspace, principal = _context(verified, organisation_id, body=request, room_id=room_id)
-    device = _device(request.get("deviceId"), principal, workspace)
-    signature = _proof(bytes(device.signing_key), statement, principal, room_id, request)
+    try:
+        device = _device(request.get("deviceId"), principal, workspace)
+        signature = _proof(bytes(device.signing_key), statement, principal, room_id, request)
+    except RefusalError:
+        raise RefusalError(404) from None
     room, _, _ = _room(room_id, principal, workspace, device)
     epoch = request.get("epoch")
     if type(epoch) is not int or not 0 <= epoch <= MAX_EPOCH:
@@ -1359,11 +1403,18 @@ def read_operation(
                 "targetDeviceId": str(claimed.device_id),
                 "keyPackageId": str(claimed.id),
             }
-    if room.epoch > epoch:
+    if (
+        room.epoch > epoch
+        and Envelope.objects.filter(
+            room=room, kind="commit", epoch=epoch + 1, recipient__isnull=True
+        ).exists()
+    ):
         # Core checks the request's epoch under this lock in the transaction that would accept
-        # it, so a request for an epoch the room has passed can no longer be accepted.
+        # it, so a request for an epoch the room has passed can no longer be accepted; the commit
+        # that passed it is present and is not these bytes (checked above). Without that commit
+        # Core cannot tell, and says nothing.
         return answer | {"outcome": "refused", "reason": "superseded"}
-    return answer | {"outcome": "unknown"}
+    raise RefusalError(404)
 
 
 @transaction.atomic

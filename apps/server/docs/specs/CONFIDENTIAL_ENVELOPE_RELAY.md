@@ -130,18 +130,33 @@ window (`confidential.RelayOperation`, `readConfidentialOperation`, contract 0.7
   under another key are refused again and recorded for that key. A claim refusal is final for
   its key; a claim never changes the group, so a new key may claim once a package exists.
   Nothing is recorded for a request whose epoch the room has passed (the epoch check refuses it
-  for good), for a request Core already accepted, or past 64 refusals for one device in one room.
+  for good) or for a request Core already accepted. Past 64 refusals for one device in one room a
+  refusal cannot be kept, so it is not given: Core answers the retryable 429 `operation-cap`,
+  with no effect and no record, and the replay store never keeps it, so the same request under
+  the same key runs again later and may be accepted then.
 - `readConfidentialOperation` is a POST that only reads and is never replayed. Its body is
   `{"operation", "request"}`: the exact signed request the device sent under that operation ID.
   Core checks the request's device proof as for the relay POST, so only the device that holds
-  the request can ask; a sibling device of the same member signs only as itself. The read locks
-  the room row, so a running commit finishes first. The answers are:
+  the request can ask; a sibling device of the same member signs only as itself. The read has
+  no side effects: it consumes no nonce or replay entry, writes no row or counter, and the proof
+  has no freshness window, so the same body reads the same answer later. It takes no
+  `Idempotency-Key` (`x-kodera-read-only`), and its body shape is refused by the relay POSTs as
+  theirs is by it. The read locks the room row, so a running commit finishes first. The answers are:
   - `accepted`: Core accepted those signed bytes (commit) or that claim, under any key;
   - `refused` (`reason: refused`): a recorded refusal of those bytes (commit) or of this key (claim);
   - `refused` (`reason: superseded`): nothing accepted and the room has passed the request's
-    epoch, which Core checks under the same lock, so it can never be accepted;
-  - `unknown`: nothing recorded and the room is at or before the request's epoch. Publishing the
-    same request again under the same key decides it.
+    epoch through a commit Core holds for the next epoch, which Core checks under the same lock,
+    so it can never be accepted;
+  - otherwise a uniform 404 `not-found`: nothing is known about those bytes for this device
+    (nothing recorded and the room at or before the request's epoch, or the commit that passed
+    it missing), the request is another device's, or its device proof is missing, bad or
+    foreign. The proof is checked before any lookup, so the answer never depends on whether the
+    operation exists. Publishing the same request again under the same key decides it.
+- The feed never serves a request signature or a signed request: an envelope item carries its
+  ID, kind, epochs, sequence, sender, ciphertext and the accepted roster only. A sibling device
+  can therefore not present another device's signed request, and replaying a captured read
+  reveals only that device's own outcome to the same bearer. Only an organisation purge deletes
+  relay envelopes, and it deletes the room with them; no retention, expiry or compaction job does.
 - A refusal is kept while its request could still be accepted. Each accepted commit prunes the
   room's refusals whose request names an epoch the room has passed, through
   `confidential_prune_relay_operations`; the API role holds no `DELETE` on the table, and the

@@ -123,6 +123,7 @@ Every non-2xx response is `application/problem+json` (RFC 9457). The `type` regi
 | `payload-too-large` | 413 | Body over the endpoint's limit | `limit_bytes` |
 | `unsupported-media-type` | 415 | Not `application/json` | `supported[]` |
 | `rate-limited` | 429 | Bucket exhausted (§11) | `scope`, `limit`, `reset_at` |
+| `operation-cap` | 429 | A confidential commit or KeyPackage claim would be refused, but the device already holds the most refusals Core keeps in that room (64), so the refusal is neither recorded nor given; nothing ran ([`../specs/CONFIDENTIAL_ENVELOPE_RELAY.md`](../specs/CONFIDENTIAL_ENVELOPE_RELAY.md)) | `Retry-After` |
 | `invalid-state-transition` | 409 | The transition is not in the state machine's allowed table | `from`, `to`, `allowed[]` |
 | `tenant-locked` | 409 | A job holds the tenant's advisory lock | `job_id`, `retry_after_s` |
 | `quota-exceeded` | 409 | Plan, capacity tier, or Scaleway quota would be exceeded | `quota`, `limit`, `current` |
