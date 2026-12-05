@@ -6,10 +6,12 @@
 //    refuses unless the drain reached the head).
 // 2. A stored epoch change is published only from `pendingCommit()` after a restore (the
 //    worker returns it in the restore reply); never from IndexedDB `pendingSends`.
-// 3. A staged epoch change is aborted by ID only on Core's durable answer for its operation ID:
-//    `refused` (a recorded refusal, or the room passed its epoch with nothing recorded), so no
-//    copy of it can ever be accepted. `accepted` confirms it at Core's sequence once the
-//    accepted commit bytes and epoch match; `unknown` or no answer leaves it staged.
+// 3. A staged epoch change is aborted by ID only on Core's durable answer about its exact signed
+//    request: `refused` (a recorded refusal of those bytes, or the room passed their epoch
+//    without accepting them), so no copy of it can ever be accepted, and only once the answer
+//    names a commit at the staged epoch. `accepted` (and a 2xx answer) confirms it at Core's
+//    sequence once the accepted commit bytes and epoch are the staged ones; `unknown`, any other
+//    answer or no answer leaves it staged.
 // 4. Reads refused with `Conflict` during a superseded window wait for confirm/abort, then retry.
 // 5. Deliveries are acknowledged only after the worker wrote them to the room's encrypted
 //    history (durable handoff) and the page state holds them.
@@ -58,12 +60,15 @@ export interface ConfidentialRoomRelay {
   send(body: Uint8Array, idempotencyKey: string): Promise<ConfidentialEnvelopeAccepted>
   commit(body: Uint8Array, idempotencyKey: string): Promise<ConfidentialEpochCommitted>
   /**
-   * Core's durable outcome of this device's operation ID, asked at the epoch the operation was
-   * built on. Only this device's own operations are read.
+   * Core's durable answer about this device's signed commit, sent under `operationId`: the read
+   * presents the exact signed request, so it is answered for those bytes and this device only.
    */
-  outcome(operationId: string, epoch: number): Promise<ConfidentialOperationOutcome>
-  /** Core's outcome of the claim key this page used for target and epoch (`unknown` if none). */
-  claimOutcome(targetDeviceId: string, epoch: number): Promise<ConfidentialOperationOutcome>
+  outcome(operationId: string, signedBody: Uint8Array): Promise<ConfidentialOperationOutcome>
+  /**
+   * Core's answer about the claim this page sent for target and epoch (signed again: Ed25519
+   * is deterministic), or `null` when this page sent none.
+   */
+  claimOutcome(targetDeviceId: string, epoch: number): Promise<ConfidentialOperationOutcome | null>
   /**
    * Signs `claim-key-package` with this device and claims the target's package. The adapter
    * retains one operation key per room, target and epoch, so a lost response replays.
@@ -87,6 +92,18 @@ export interface ConfidentialRoomRelay {
     readonly devices: VerifiedDevices
   }>
 }
+/**
+ * A stop this device found but the worker has not sealed yet. It is kept before the seal is
+ * attempted, so a failed seal cannot let a later open (this tab, another, or after a reload
+ * over a page that no longer shows the evidence) proceed in the old group: every open retries
+ * the seal first and opens nothing until it succeeds.
+ */
+export interface ConfidentialHaltObligation {
+  read(): ConfidentialRoomTerminal | null
+  /** `false` when it could not be kept durably (the in-memory obligation still holds). */
+  write(stop: ConfidentialRoomTerminal): boolean
+  clear(): void
+}
 /** Master keys a person pinned on this browser after comparing security codes. */
 export interface ConfidentialTrustStore {
   read(): ReadonlyMap<string, string>
@@ -96,6 +113,11 @@ export interface ConfidentialTrustStore {
 export type ConfidentialRoomFailure =
   | RoomCode
   | 'network'
+  /**
+   * Core refuses this device's writes in this channel (a mute or a lost permission). The
+   * change was not accepted and Core recorded that it never will be; retry once permitted.
+   */
+  | 'forbidden'
   | 'rekey-required'
   | 'not-ready'
   | 'channel-mismatch'
@@ -200,12 +222,27 @@ async function sha256Hex(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
 function relayFailure(error: unknown): ConfidentialRoomFailure {
   if (error instanceof Stop) return error.failure
   if (storageRefusal(error)) return 'storage'
-  if (error instanceof ApiProblem) return error.status === 409 ? 'conflict' : 'network'
+  if (error instanceof ApiProblem) {
+    if (error.status === 409) return 'conflict'
+    if (error.status === 403) return 'forbidden'
+  }
   return 'network'
 }
 function memoryTrust(): ConfidentialTrustStore {
   const pins = new Map<string, string>()
   return { read: () => new Map(pins), pin: (deviceId, key) => void pins.set(deviceId, key) }
+}
+function memoryObligation(): ConfidentialHaltObligation {
+  let owed: ConfidentialRoomTerminal | null = null
+  return {
+    read: () => owed,
+    write: (stop) => ((owed = stop), true),
+    clear: () => void (owed = null),
+  }
+}
+/** The commit identity a 2xx or `accepted` answer must name to confirm a staged change. */
+async function stagedDigest(staged: { ciphertext: string }): Promise<string> {
+  return sha256Hex(base64Bytes(staged.ciphertext, 16, 262_144))
 }
 
 export class ConfidentialRoomController {
@@ -216,6 +253,9 @@ export class ConfidentialRoomController {
   readonly #port: RoomPort
   readonly #relay: ConfidentialRoomRelay
   readonly #trust: ConfidentialTrustStore
+  readonly #obligation: ConfidentialHaltObligation
+  /** A stop found in this controller whose seal has not succeeded yet. */
+  #owed: ConfidentialRoomTerminal | null = null
   readonly #attachments: boolean
   readonly #listeners = new Set<() => void>()
   #snapshot: ConfidentialRoomSnapshot = EMPTY
@@ -249,6 +289,8 @@ export class ConfidentialRoomController {
     port: RoomPort
     relay: ConfidentialRoomRelay
     trust?: ConfidentialTrustStore
+    /** Where a stop is kept until the worker seals it (durable across reloads and tabs). */
+    obligation?: ConfidentialHaltObligation
     /** Sealed files. Off until the worker reads `File` bytes and applies the file preflight. */
     attachments?: boolean
     /** Feed pages one drain reads before it yields (lower only in tests). */
@@ -261,6 +303,7 @@ export class ConfidentialRoomController {
     this.#port = options.port
     this.#relay = options.relay
     this.#trust = options.trust ?? memoryTrust()
+    this.#obligation = options.obligation ?? memoryObligation()
     this.#attachments = options.attachments ?? false
     this.#pageBudget = options.pageBudget ?? MAX_PAGES
     this.#snapshot = Object.freeze({ ...EMPTY, trusted: this.#trust.read() })
@@ -289,20 +332,36 @@ export class ConfidentialRoomController {
   }
   /**
    * Seal the stop in the worker (the room's checkpoint and marks, in one transaction) before
-   * this controller treats it as final. A refused or failed write stops nothing for good: it
-   * is a storage failure, and the next sync meets the same evidence and halts again.
+   * this controller treats it as final. The stop is first kept as an obligation, so a refused
+   * or failed seal still opens nothing: it is a storage failure, and every later open retries
+   * the seal before it reads the room, whatever the page then shows.
    */
   async #halt(stop: ConfidentialRoomTerminal): Promise<never> {
+    this.#owed = stop
+    this.#obligation.write(stop)
     let reply: RoomReply
     try {
       reply = await this.#call({ op: 'halt', roomId: this.roomId, stop })
     } catch (error) {
       // The room already holds another durable stop: that one stands.
-      if (error instanceof Stop && this.#terminal !== null) throw error
+      if (error instanceof Stop && this.#terminal !== null) {
+        this.#settleObligation()
+        throw error
+      }
       throw new Stop('storage')
     }
     if (reply.kind !== 'done') throw new Stop('storage')
+    this.#settleObligation()
     this.#stop(stop)
+  }
+  #settleObligation(): void {
+    this.#owed = null
+    this.#obligation.clear()
+  }
+  /** A stop found earlier and not sealed yet: seal it now, before anything is opened. */
+  async #honourObligation(): Promise<void> {
+    const owed = this.#owed ?? this.#obligation.read()
+    if (owed !== null) await this.#halt(owed)
   }
   getSnapshot = (): ConfidentialRoomSnapshot => this.#snapshot
   subscribe = (listener: () => void): (() => void) => {
@@ -403,10 +462,17 @@ export class ConfidentialRoomController {
       if (local !== null) await this.#stopOnReadmission(page, local, this.#cursor)
       // Core accepted the local epoch, so its head is never below it.
       this.#maxHead = Math.max(this.#maxHead, local ?? 0)
+      let reread = false
       for (const envelope of page.envelopes) {
         if (envelope.sequence <= this.#cursor) continue
-        await this.#ingest(envelope)
+        if ((await this.#ingest(envelope)) === 'reread') {
+          reread = true
+          break
+        }
       }
+      // A parked window finished our staged change: the room reopens over a fresh page, with
+      // the roster Core accepted for it, from the envelope that was parked.
+      if (reread) continue
       this.#cursor = Math.max(this.#cursor, page.nextAfter)
       if (!page.hasMore) {
         // A terminal page must cover the last epoch change this device confirmed; otherwise the
@@ -453,6 +519,7 @@ export class ConfidentialRoomController {
    * closed again so it reopens over a fresh page with Core's current roster.
    */
   async #open(page: ConfidentialEnvelopePage): Promise<boolean | 'reread'> {
+    await this.#honourObligation()
     const restored = await this.#call({
       op: 'restore',
       roomId: this.roomId,
@@ -462,6 +529,8 @@ export class ConfidentialRoomController {
       // Restore only reads, and a stopped room never restores. The feed is checked before a
       // staged change is published or the history shown.
       const marks = await this.#marks()
+      // A sealed stop is final whatever the page shows: nothing is published or shown.
+      if (marks.stop !== null) this.#stop(marks.stop)
       await this.#stopOnReadmission(page, restored.epoch, this.#cursor)
       // The confirmed-sequence watermark survives restarts in the worker's sealed marks.
       this.#mustReach = Math.max(this.#mustReach, marks.confirmed)
@@ -541,55 +610,78 @@ export class ConfidentialRoomController {
 
   /**
    * Publish a stored or fresh epoch change under its own operation ID, then confirm it at the
-   * relay's sequence. When the POST gives no answer (a lost response, a refusal, a 5xx), Core's
-   * durable outcome for that ID decides: `accepted` confirms the change once Core's commit
-   * bytes and epoch are the staged ones; `refused` aborts it (no copy can ever be accepted);
-   * `unknown`, a mismatched answer or an unreadable outcome leaves it staged for the next sync,
-   * which publishes it again under the same ID.
+   * relay's sequence once Core's answer names the staged commit bytes and epoch. Otherwise
+   * (no answer, a refusal, a 5xx, or an answer about other bytes) Core's durable answer about
+   * the exact signed request decides: `accepted` confirms it, a recorded refusal (or a passed
+   * epoch) of that commit at the staged epoch aborts it, and anything else leaves it staged
+   * for the next sync, which publishes it again under the same ID.
    */
   async #publish(pending: RoomPendingCommit): Promise<void> {
     // The membership may change from here on, whatever the POST answers (a lost response can
     // still mean Core admitted the device): the verified label waits for the next verification.
     this.#reverify = true
     this.#set({ verification: Object.freeze([]) })
-    let committed: ConfidentialEpochCommitted
+    const staged = commitIdentity(pending.commitRequestBody)
+    let failure: unknown
     try {
-      committed = await this.#relay.commit(pending.commitRequestBody, pending.id)
-    } catch (error) {
-      const sequence = await this.#decide(pending)
-      if (sequence === 'refused') {
-        const aborted = await this.#call({
-          op: 'abort',
-          roomId: this.roomId,
-          pendingCommitId: pending.id,
-          roster: this.#rosterRequest(),
-        })
-        if (aborted.kind !== 'state') refusal(aborted)
-        this.#set({ epoch: aborted.epoch })
-        throw new Stop('conflict')
+      const committed = await this.#relay.commit(pending.commitRequestBody, pending.id)
+      if (
+        staged !== null &&
+        committed.epoch === staged.epoch + 1 &&
+        committed.commitSha256 === (await stagedDigest(staged))
+      ) {
+        this.#maxHead = Math.max(this.#maxHead, committed.epoch)
+        await this.#confirm(pending, committed.commitSequence)
+        return
       }
-      if (sequence === null) throw error
-      await this.#confirm(pending, sequence)
+      // A success about other bytes or another epoch confirms nothing: Core's record decides.
+      failure = new Stop('conflict')
+    } catch (error) {
+      failure = error
+    }
+    const decision = await this.#decide(pending)
+    if (typeof decision === 'number') {
+      await this.#confirm(pending, decision)
       return
     }
-    this.#maxHead = Math.max(this.#maxHead, committed.epoch)
-    await this.#confirm(pending, committed.commitSequence)
+    if (decision !== null) {
+      const aborted = await this.#call({
+        op: 'abort',
+        roomId: this.roomId,
+        pendingCommitId: pending.id,
+        roster: this.#rosterRequest(),
+      })
+      if (aborted.kind !== 'state') refusal(aborted)
+      this.#set({ epoch: aborted.epoch })
+      // A mute or lost permission: aborted (Core recorded that it never accepts these bytes);
+      // the person retries once permitted, as a new change.
+      throw new Stop(decision.status === 403 ? 'forbidden' : 'conflict')
+    }
+    // Undecided: staged for the next sync. A refusal Core has not recorded is still shown.
+    if (failure instanceof Stop && failure.failure === 'conflict') throw new Stop('network')
+    throw failure
   }
-  /** Core's recorded answer for a staged change: its sequence, `refused`, or `null` (undecided). */
-  async #decide(pending: RoomPendingCommit): Promise<number | 'refused' | null> {
+  /**
+   * Core's answer about a staged change's signed request: its sequence (accepted with the
+   * staged bytes and epoch), a refusal (recorded, or the epoch passed) of a commit at the
+   * staged epoch, or `null` (undecided, unreadable, or about anything else).
+   */
+  async #decide(
+    pending: RoomPendingCommit
+  ): Promise<number | { readonly status: number | null } | null> {
     const staged = commitIdentity(pending.commitRequestBody)
     if (staged === null) return null
     let outcome: ConfidentialOperationOutcome
     try {
-      outcome = await this.#relay.outcome(pending.id, staged.epoch)
+      outcome = await this.#relay.outcome(pending.id, pending.commitRequestBody)
     } catch {
       return null
     }
-    if (outcome.outcome === 'refused') return 'refused'
+    if (outcome.operation !== 'commit' || outcome.requestEpoch !== staged.epoch) return null
+    if (outcome.outcome === 'refused') return { status: outcome.status }
     if (outcome.outcome !== 'accepted' || outcome.operation !== 'commit') return null
     if (outcome.epoch !== staged.epoch + 1) return null
-    const digest = await sha256Hex(base64Bytes(staged.ciphertext, 16, 262_144))
-    if (outcome.commitSha256 !== digest) return null
+    if (outcome.commitSha256 !== (await stagedDigest(staged))) return null
     this.#maxHead = Math.max(this.#maxHead, outcome.epoch)
     return outcome.commitSequence
   }
@@ -610,7 +702,7 @@ export class ConfidentialRoomController {
     this.#confirmedInDrain = true
     this.#set({ epoch: confirmed.epoch })
   }
-  async #ingest(envelope: RelayEnvelope): Promise<void> {
+  async #ingest(envelope: RelayEnvelope): Promise<void | 'reread'> {
     // A membership change is checked against the roster Core accepted at its own epoch.
     const roster = this.#rosterRequest(envelope.roster)
     let reply = await this.#call({
@@ -627,7 +719,13 @@ export class ConfidentialRoomController {
         roster: this.#rosterRequest(),
       })
       if (restored.kind !== 'state') refusal(restored)
-      if (restored.pendingCommit) await this.#publish(restored.pendingCommit)
+      if (restored.pendingCommit) {
+        // Published (confirmed or aborted): the roster in hand predates it, so the room is
+        // closed and read again rather than checked against a stale roster.
+        await this.#publish(restored.pendingCommit)
+        this.#opened = false
+        return 'reread'
+      }
       reply = await this.#call({
         op: 'ingest',
         roomId: this.roomId,
@@ -787,14 +885,23 @@ export class ConfidentialRoomController {
       let claimed: number | null = null
       if (this.#refuseHalted()) return false
       try {
-        if (!(await this.#catchUp())) throw new Stop('not-ready')
-        this.#ready()
-        const epoch = this.#snapshot.epoch
-        // The local group must be at the relay's head epoch (every confirmed change consumed).
-        if (epoch === null || epoch !== this.#headEpoch) throw new Stop('not-ready')
-        if (this.#roster.some((entry) => entry.deviceId === targetDeviceId))
-          throw new Stop('conflict')
-        const claim = await this.#claim(targetDeviceId, epoch)
+        let epoch: number
+        let claim: ConfidentialKeyPackageClaim | 'gone'
+        for (let attempt = 0; ; attempt++) {
+          if (!(await this.#catchUp())) throw new Stop('not-ready')
+          this.#ready()
+          const head = this.#snapshot.epoch
+          // The local group must be at the relay's head epoch (every confirmed change consumed).
+          if (head === null || head !== this.#headEpoch) throw new Stop('not-ready')
+          if (this.#roster.some((entry) => entry.deviceId === targetDeviceId))
+            throw new Stop('conflict')
+          epoch = head
+          claim = await this.#claim(targetDeviceId, epoch)
+          if (claim !== 'gone') break
+          // A claim Core accepted whose package is gone (410): its key is settled, and the add
+          // goes on with a fresh claim under a new key, from the head, once.
+          if (attempt > 0) throw new Stop('conflict')
+        }
         claimed = epoch
         if (claim.deviceId !== targetDeviceId || claim.epoch !== epoch) throw new Stop('conflict')
         const added = { deviceId: claim.deviceId, publicKey: claim.publicKey }
@@ -822,9 +929,13 @@ export class ConfidentialRoomController {
         return true
       } catch (error) {
         const failure = relayFailure(error)
-        // Only a decided conflict (a mismatched claim, or a change aborted on evidence) retires
-        // the claim key; an uncertain commit answer leaves the change staged and keeps it.
-        if (error instanceof Stop && error.failure === 'conflict' && claimed !== null)
+        // Only a decided refusal (a mismatched claim, or a change aborted on Core's record)
+        // retires the claim key; an uncertain commit answer leaves the change staged and keeps it.
+        if (
+          error instanceof Stop &&
+          (error.failure === 'conflict' || error.failure === 'forbidden') &&
+          claimed !== null
+        )
           await this.#relay.settleClaim?.(targetDeviceId, claimed)?.catch(() => undefined)
         // A lost commit response stays staged: the next sync restores and publishes or aborts.
         this.#opened = false
@@ -840,13 +951,27 @@ export class ConfidentialRoomController {
    * retires it so the next attempt is a new request; any other failure keeps it, so Core
    * answers the claim it may hold again.
    */
-  async #claim(targetDeviceId: string, epoch: number): Promise<ConfidentialKeyPackageClaim> {
+  async #claim(
+    targetDeviceId: string,
+    epoch: number
+  ): Promise<ConfidentialKeyPackageClaim | 'gone'> {
     try {
       return await this.#relay.claim(targetDeviceId, epoch)
     } catch (error) {
       if (storageRefusal(error)) throw error
+      // Accepted, but its package is gone (the room passed its epoch, or the bytes expired):
+      // never refused. The key is spent; the caller claims again under a new one.
+      if (error instanceof ApiProblem && error.status === 410) {
+        await this.#relay.settleClaim?.(targetDeviceId, epoch)
+        return 'gone'
+      }
       const outcome = await this.#relay.claimOutcome(targetDeviceId, epoch).catch(() => null)
-      if (outcome?.outcome === 'refused') await this.#relay.settleClaim?.(targetDeviceId, epoch)
+      if (
+        outcome?.outcome === 'refused' &&
+        outcome.operation === 'claim' &&
+        outcome.requestEpoch === epoch
+      )
+        await this.#relay.settleClaim?.(targetDeviceId, epoch)
       throw error
     }
   }

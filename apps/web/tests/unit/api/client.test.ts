@@ -109,6 +109,38 @@ describe('idempotency', () => {
     )
     expect(box.seen?.headers.get('Idempotency-Key')).toBe('the-callers-own-key')
   })
+  it('puts no key on the one POST the contract marks read-only, and still on its neighbours', async () => {
+    const contract = readNativeSource(
+      nativeJoin(process.cwd(), 'contracts/core-api.openapi.yaml'),
+      'utf8'
+    )
+    expect(contract.match(/^ {6}x-kodera-read-only: true$/gm)).toHaveLength(1)
+    const ORG = '00000000-0000-4000-8000-0000000000f0'
+    const ROOM = '00000000-0000-4000-8000-0000000000f1'
+    const OP = '00000000-0000-4000-8000-0000000000f2'
+    const base = `/api/v1/organisations/${ORG}/confidential/rooms/${ROOM}/`
+    const read = capture('post', `${base}operations/${OP}`)
+    await coreApi()
+      .POST(
+        '/organisations/{organisation_id}/confidential/rooms/{room_id}/operations/{operation_id}',
+        {
+          params: { path: { organisation_id: ORG, room_id: ROOM, operation_id: OP } },
+          body: { operation: 'commit-epoch', request: {} } as never,
+        }
+      )
+      .catch(() => undefined)
+    expect(read.seen?.method).toBe('POST')
+    expect(read.seen?.headers.has('Idempotency-Key')).toBe(false)
+    const commit = capture('post', `${base}commits`)
+    await coreApi()
+      .POST('/organisations/{organisation_id}/confidential/rooms/{room_id}/commits', {
+        // The middleware supplies the key the contract requires.
+        params: { path: { organisation_id: ORG, room_id: ROOM } } as never,
+        body: {} as never,
+      })
+      .catch(() => undefined)
+    expect(commit.seen?.headers.get('Idempotency-Key')).toMatch(/^[0-9a-f-]{36}$/)
+  })
 })
 
 describe('the request id', () => {

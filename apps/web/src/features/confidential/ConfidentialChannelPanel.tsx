@@ -25,6 +25,7 @@ import {
   type ConfidentialRoomSnapshot,
 } from './confidential-room-controller'
 import {
+  channelHaltObligation,
   channelRoomRelay,
   channelTrustStore,
   createChannelRelayRoom,
@@ -308,6 +309,7 @@ function RoomSurface(
           device,
         }),
         trust: channelTrustStore(organisationId, deviceId),
+        obligation: channelHaltObligation({ organisationId, membershipId, deviceId, roomId }),
       }),
     [device, deviceId, membershipId, signingKey, roomId, organisationId, channelId]
   )

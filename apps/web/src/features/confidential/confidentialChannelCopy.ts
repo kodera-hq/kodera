@@ -49,6 +49,8 @@ export const confidentialChannelCopy = {
     failures: {
       network: 'The relay could not be reached. Nothing was sent in plaintext.',
       conflict: 'The room changed at the same time. Retry to continue from the latest state.',
+      forbidden:
+        'You cannot post or change members in this channel right now (you may be muted, or a permission was removed). The change was not applied and nothing was sent in plaintext. Retry once you are allowed to post again.',
       'not-ready': 'The encrypted session is not ready yet.',
       'rekey-required': 'Sending is paused until the room is rotated.',
       'restore-required': 'The encrypted session was closed. Unlock the device again.',
@@ -116,6 +118,8 @@ export const confidentialChannelCopy = {
       network: 'Le relais est injoignable. Rien n’a été envoyé en clair.',
       conflict:
         'Le salon a changé au même moment. Réessayez pour repartir de l’état le plus récent.',
+      forbidden:
+        'Vous ne pouvez pas publier ni modifier les membres de ce canal pour l’instant (vous êtes peut-être en sourdine, ou une permission a été retirée). Le changement n’a pas été appliqué et rien n’a été envoyé en clair. Réessayez lorsque vous pourrez de nouveau publier.',
       'not-ready': 'La session chiffrée n’est pas encore prête.',
       'rekey-required': 'L’envoi est suspendu jusqu’à la rotation du salon.',
       'restore-required': 'La session chiffrée a été fermée. Déverrouillez à nouveau l’appareil.',

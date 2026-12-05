@@ -7,7 +7,9 @@
 import { ApiProblem } from '../../api/client'
 import type { ConfidentialDeviceClient } from './device-worker-client'
 import type {
+  ConfidentialHaltObligation,
   ConfidentialRoomRelay,
+  ConfidentialRoomTerminal,
   ConfidentialTrustStore,
   RoomPort,
 } from './confidential-room-controller'
@@ -166,12 +168,21 @@ export function channelRoomRelay(options: {
     list: (after) => listConfidentialRoomEnvelopes(organisationId, roomId, deviceId, after),
     send: (body, key) => sendConfidentialRoomEnvelope(organisationId, roomId, body, key),
     commit: (body, key) => commitConfidentialRoomEpoch(organisationId, roomId, body, key),
-    outcome: (operationId, epoch) =>
-      readConfidentialOperation(organisationId, roomId, deviceId, operationId, epoch),
+    outcome: (operationId, signedBody) =>
+      readConfidentialOperation(organisationId, roomId, operationId, 'commit-epoch', signedBody),
     async claimOutcome(targetDeviceId, epoch) {
       const key = used.get(claimKey(organisationId, claimant, roomId, targetDeviceId, epoch))
-      if (key === undefined) return Object.freeze({ outcome: 'unknown' as const })
-      return readConfidentialOperation(organisationId, roomId, deviceId, key, epoch)
+      if (key === undefined) return null
+      // Ed25519 is deterministic: signing again presents the exact request Core received.
+      const signed = await device.signClaimKeyPackage(roomId, targetDeviceId, epoch)
+      if (!signed.ok) throw new ConfidentialDeviceUnavailableError(signed.code)
+      return readConfidentialOperation(
+        organisationId,
+        roomId,
+        key,
+        'claim-key-package',
+        signed.body
+      )
     },
     async claim(targetDeviceId, epoch) {
       // The key first: nothing is signed or sent unless it can be replayed after a reload.
@@ -236,6 +247,46 @@ export async function createChannelRelayRoom(options: {
   } catch (error) {
     if (error instanceof ApiProblem && error.status === 409) return 'exists'
     throw error
+  }
+}
+
+/**
+ * A room stop this device found but has not sealed in its worker yet, kept per claimant and
+ * room in this browser's storage, so every tab and every reload seals it before opening the
+ * room. It holds only the stop's name.
+ */
+export function channelHaltObligation(options: {
+  organisationId: string
+  membershipId: string
+  deviceId: string
+  roomId: string
+}): ConfidentialHaltObligation {
+  const key = `kodera.confidential.halt.${options.organisationId}.${options.membershipId}.${options.deviceId}.${options.roomId}`
+  const stops: readonly string[] = ['catch-up-required', 're-admission-required']
+  return {
+    read() {
+      try {
+        const value = globalThis.localStorage?.getItem(key) ?? null
+        return value !== null && stops.includes(value) ? (value as ConfidentialRoomTerminal) : null
+      } catch {
+        return null
+      }
+    },
+    write(stop) {
+      try {
+        globalThis.localStorage.setItem(key, stop)
+        return globalThis.localStorage.getItem(key) === stop
+      } catch {
+        return false
+      }
+    },
+    clear() {
+      try {
+        globalThis.localStorage?.removeItem(key)
+      } catch {
+        /* The worker holds the sealed stop: a leftover obligation only seals it again. */
+      }
+    },
   }
 }
 

@@ -1,7 +1,7 @@
 // Core confidential relay over HTTP. Everything handled here is public: exact device-signed
 // request bytes, opaque MLS ciphertext, sequence numbers and the current device roster.
 // Plaintext and keys never reach this module.
-import { coreApi } from '../../api/client'
+import { ApiProblem, coreApi } from '../../api/client'
 import { getFromStorage } from '../messaging/attachments/storageTransport'
 import { uploadAttachment } from '../messaging/attachments/uploadAttachment'
 import type { RoomEnvelope, RoomRosterEntry } from './confidential-room-protocol'
@@ -100,14 +100,24 @@ export interface ConfidentialEpochCommitted {
   readonly commitSequence: number
   readonly headSequence: number
   readonly deviceIds: readonly string[]
+  /** SHA-256 of the commit ciphertext Core accepted: the client confirms only its own. */
+  readonly commitSha256: string
 }
+/** The signed request an outcome read presents, and the operation it names. */
+export type ConfidentialOperationKind = 'commit' | 'claim'
 /**
- * Core's durable answer for one operation ID of this device: `accepted` (with what it
- * accepted), `refused` (Core recorded a refusal for this ID, or the room moved past the epoch
- * with nothing recorded, so no copy can ever be accepted), or `unknown` (nothing recorded and
- * the room is still at the epoch: the operation may yet be sent and accepted).
+ * Core's durable answer about one signed commit or claim of this device, for the exact request
+ * presented: `accepted` (with what it accepted), `refused` (Core recorded a refusal of it, with
+ * its status, or the room passed its epoch without accepting it, so it never can be), or
+ * `unknown`: Core's uniform 404, which it gives when it knows nothing about those bytes for this
+ * device (it may yet accept them) and for a proof it does not take. It decides nothing.
+ * Every answer names the operation and the request epoch it is about, so the caller acts only
+ * on an answer about the request it asked about.
  */
-export type ConfidentialOperationOutcome =
+export type ConfidentialOperationOutcome = {
+  readonly operation: ConfidentialOperationKind
+  readonly requestEpoch: number
+} & (
   | {
       readonly outcome: 'accepted'
       readonly operation: 'commit'
@@ -121,8 +131,14 @@ export type ConfidentialOperationOutcome =
       readonly epoch: number
       readonly targetDeviceId: string
     }
-  | { readonly outcome: 'refused'; readonly reason: 'refused' | 'superseded' }
+  | {
+      readonly outcome: 'refused'
+      readonly reason: 'refused' | 'superseded'
+      /** The recorded refusal's HTTP status (`null` for `superseded`). */
+      readonly status: number | null
+    }
   | { readonly outcome: 'unknown' }
+)
 export interface ConfidentialEnvelopeAccepted {
   readonly envelopeId: string
   readonly sequence: number
@@ -193,7 +209,9 @@ export function parseConfidentialEpochCommitted(value: unknown): ConfidentialEpo
     'commitSequence',
     'headSequence',
     'deviceIds',
+    'commitSha256',
   ])
+  need(typeof r.commitSha256 === 'string' && HEX.test(r.commitSha256))
   const commitSequence = integer(r.commitSequence, 1)
   const headSequence = integer(r.headSequence, 1)
   need(headSequence >= commitSequence)
@@ -203,6 +221,7 @@ export function parseConfidentialEpochCommitted(value: unknown): ConfidentialEpo
     commitSequence,
     headSequence,
     deviceIds: deviceIds(r.deviceIds),
+    commitSha256: r.commitSha256,
   })
 }
 export function parseConfidentialEnvelopeAccepted(value: unknown): ConfidentialEnvelopeAccepted {
@@ -350,7 +369,7 @@ export function parseConfidentialOperationOutcome(
 ): ConfidentialOperationOutcome {
   const r = record(
     value,
-    ['idempotencyKey', 'roomEpoch', 'outcome', 'operation'],
+    ['idempotencyKey', 'roomEpoch', 'outcome', 'operation', 'requestEpoch'],
     [
       'epoch',
       'commitSequence',
@@ -363,9 +382,12 @@ export function parseConfidentialOperationOutcome(
   )
   need(uuid(r.idempotencyKey) === operationId)
   integer(r.roomEpoch)
+  need(r.operation === 'commit' || r.operation === 'claim')
+  const about = { operation: r.operation, requestEpoch: integer(r.requestEpoch) } as const
   if (r.outcome === 'accepted' && r.operation === 'commit') {
     need(typeof r.commitSha256 === 'string' && HEX.test(r.commitSha256))
     return Object.freeze({
+      ...about,
       outcome: 'accepted',
       operation: 'commit',
       epoch: integer(r.epoch, 1),
@@ -376,46 +398,68 @@ export function parseConfidentialOperationOutcome(
   if (r.outcome === 'accepted' && r.operation === 'claim') {
     uuid(r.keyPackageId)
     return Object.freeze({
+      ...about,
       outcome: 'accepted',
       operation: 'claim',
       epoch: integer(r.epoch),
       targetDeviceId: uuid(r.targetDeviceId),
     })
   }
-  if (r.outcome === 'refused') {
-    need(r.reason === 'refused' || r.reason === 'superseded')
-    return Object.freeze({ outcome: 'refused', reason: r.reason })
+  if (r.outcome === 'refused' && r.reason === 'refused') {
+    const status = integer(r.status, 400)
+    need(status <= 499)
+    return Object.freeze({ ...about, outcome: 'refused', reason: 'refused', status })
   }
-  need(r.outcome === 'unknown' && r.operation === null)
-  return Object.freeze({ outcome: 'unknown' })
+  if (r.outcome === 'refused') {
+    need(r.reason === 'superseded' && r.status === undefined)
+    return Object.freeze({ ...about, outcome: 'refused', reason: 'superseded', status: null })
+  }
+  // Core says it knows nothing with a 404, never with a body.
+  throw new ConfidentialRelayResponseError()
 }
 
 /**
- * What Core recorded for this device's operation ID, asked for at the epoch the operation was
- * built on. Only the caller's own device is read; another device's ID answers like an unknown.
+ * What Core holds about this device's signed commit or claim, sent under `operationId`. The
+ * read presents the exact signed request, so Core checks it is this device's own and answers
+ * about those bytes; nothing in the read names a device or an epoch apart from them.
  */
 export async function readConfidentialOperation(
   organisationId: string,
   roomId: string,
-  deviceId: string,
   operationId: string,
-  epoch: number,
+  operation: 'commit-epoch' | 'claim-key-package',
+  signedBody: Uint8Array,
   signal?: AbortSignal
 ): Promise<ConfidentialOperationOutcome> {
-  const { data } = await coreApi().GET(
-    '/organisations/{organisation_id}/confidential/rooms/{room_id}/operations/{operation_id}',
-    {
-      params: {
-        path: {
-          organisation_id: organisationId,
-          room_id: uuid(roomId),
-          operation_id: idempotency(operationId),
+  const { parsed, text } = signedJson(signedBody, 786_432)
+  const about = {
+    operation: operation === 'commit-epoch' ? 'commit' : 'claim',
+    requestEpoch: integer((parsed as { epoch?: unknown }).epoch),
+  } as const
+  let data: unknown
+  try {
+    ;({ data } = await coreApi().POST(
+      '/organisations/{organisation_id}/confidential/rooms/{room_id}/operations/{operation_id}',
+      {
+        params: {
+          path: {
+            organisation_id: organisationId,
+            room_id: uuid(roomId),
+            operation_id: idempotency(operationId),
+          },
         },
-        query: { deviceId: uuid(deviceId), epoch: integer(epoch) },
-      },
-      ...(signal ? { signal } : {}),
-    }
-  )
+        body: { operation, request: parsed } as never,
+        // The signed request crosses as the exact bytes the device signed.
+        bodySerializer: () => `{"operation":${JSON.stringify(operation)},"request":${text}}`,
+        ...(signal ? { signal } : {}),
+      }
+    ))
+  } catch (error) {
+    // Core's uniform answer when it knows nothing about these bytes for this device.
+    if (error instanceof ApiProblem && error.status === 404)
+      return Object.freeze({ ...about, outcome: 'unknown' })
+    throw error
+  }
   return parseConfidentialOperationOutcome(data, operationId)
 }
 
