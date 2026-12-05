@@ -9,6 +9,8 @@ export const confidentialChannelCopy = {
     noDevice:
       'This browser has no admitted encryption device. Set one up in Security settings, then return here.',
     resolving: 'Looking for this channel’s encrypted room…',
+    relayUnavailable:
+      'Confidential messaging is unavailable on this server right now. This channel stays end-to-end encrypted: nothing is shown or sent in plaintext. It opens here as soon as the relay is available.',
     noRoom:
       'This device is not in an encrypted room for this channel. If the channel already has one, share this device ID with an owner or admin so they add it. Otherwise an owner or admin creates it.',
     roomExists:
@@ -49,6 +51,8 @@ export const confidentialChannelCopy = {
     failures: {
       network: 'The relay could not be reached. Nothing was sent in plaintext.',
       conflict: 'The room changed at the same time. Retry to continue from the latest state.',
+      'operation-cap':
+        'The relay was reached but kept nothing: this device has too many refused room changes waiting at this key epoch. Your change is kept here, not lost and not sent in plaintext. Retry in a moment; it is decided once the room moves on.',
       forbidden:
         'You cannot post or change members in this channel right now (you may be muted, or a permission was removed). Nothing was sent in plaintext. A membership change counts only once the relay accepts it; one still waiting here is confirmed or withdrawn when you retry. Retry once you are allowed to post again.',
       'device-unavailable':
@@ -79,6 +83,8 @@ export const confidentialChannelCopy = {
     noDevice:
       'Ce navigateur n’a pas d’appareil de chiffrement admis. Configurez-en un dans les paramètres de sécurité, puis revenez ici.',
     resolving: 'Recherche du salon chiffré de ce canal…',
+    relayUnavailable:
+      'La messagerie confidentielle est indisponible sur ce serveur pour l’instant. Ce canal reste chiffré de bout en bout : rien n’est affiché ni envoyé en clair. Il s’ouvrira ici dès que le relais sera disponible.',
     noRoom:
       'Cet appareil ne fait partie d’aucun salon chiffré pour ce canal. Si le canal en a déjà un, partagez l’identifiant de cet appareil avec un propriétaire ou un administrateur pour qu’il l’ajoute. Sinon, un propriétaire ou un administrateur le crée.',
     roomExists:
@@ -120,6 +126,8 @@ export const confidentialChannelCopy = {
       network: 'Le relais est injoignable. Rien n’a été envoyé en clair.',
       conflict:
         'Le salon a changé au même moment. Réessayez pour repartir de l’état le plus récent.',
+      'operation-cap':
+        'Le relais a répondu sans rien conserver : cet appareil a trop de changements du salon refusés en attente à cette époque de clés. Votre changement est gardé ici, ni perdu ni envoyé en clair. Réessayez dans un instant ; il sera tranché dès que le salon avancera.',
       forbidden:
         'Vous ne pouvez pas publier ni modifier les membres de ce canal pour l’instant (vous êtes peut-être en sourdine, ou une permission a été retirée). Rien n’a été envoyé en clair. Un changement de membres ne compte qu’une fois accepté par le relais ; s’il attend encore ici, il est confirmé ou retiré quand vous réessayez. Réessayez lorsque vous pourrez de nouveau publier.',
       'device-unavailable':

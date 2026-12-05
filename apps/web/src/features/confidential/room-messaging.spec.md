@@ -98,7 +98,11 @@ operation is pending.
 The relay room is never typed, pasted or cached. Core's discovery resolves it
 from the channel UUID for a participating device; a device that is not yet a
 member sees its own device ID to share with an owner or admin, and the panel
-looks again until the add lands. The controller reads, opens or shows nothing
+looks again until the add lands. When Core answers discovery with 503 (the
+relay switched off on this server, which is the default, or briefly
+unavailable), the panel shows an explicit unavailable state: it creates no
+room, offers no composer, sends nothing and never falls back to the plaintext
+Matrix timeline. The controller reads, opens or shows nothing
 from the relay before discovery names this channel and room; a relay bound to
 another channel or room is refused for the rest of the session. Room creation
 keeps one operation key until Core answers, so a lost response replays; when
@@ -113,7 +117,13 @@ holds the slot's Web Lock, so creation is create-if-absent across tabs, and a
 tab settles the slot only while it still holds the key that tab used. A key
 storage cannot keep (it throws, or drops the write), or a browser without the
 Web Locks API, never gets a key: the claim is refused with `storage` before
-anything is signed or sent.
+anything is signed or sent. A settled key is settled for every tab: the
+settlement is recorded in this browser's storage beside the slot (its last
+eight keys) and in the page, and a slot whose key cannot be removed gets a
+tombstone in its place. The slot is read again under its Web Lock before an
+outcome read and right before a claim is sent, so a key another tab settled is
+never read, sent or returned by a retry; a settlement nothing could keep is a
+`storage` failure, never ignored.
 
 Core answers what happened to a commit or claim from its ground truth for the
 exact signed request (`readConfidentialOperation`, a signed POST that presents
@@ -135,7 +145,11 @@ bytes holds under any key; a claim refusal holds for its key. Core never
 answers a commit or claim from a stored response: every POST, a retry under
 the same key included, is answered from its ground truth. A claim Core
 accepted whose package bytes are gone is answered `410 package-unavailable`,
-never a refusal, and its slot at that epoch stays held under any key: the
+never a refusal, and its slot at that epoch stays held under any key; Core
+gives the same typed 410 to another claimant when the slot it would take holds
+an expired claim (an inherited spent slot), and 409 while that claim is live.
+Only Core's typed 410 decides anything; any other 410 (an edge's) is a network
+failure that keeps the key. On the typed 410 the
 controller settles its key and, within the same add, publishes a self-update
 commit (the current roster, no add, no Welcome) through the `rotate` worker
 operation, so the room moves to the next epoch, then claims there under a new
@@ -143,9 +157,17 @@ key. The self-update is an ordinary staged change under every commit rule (its
 own UUID operation key, decided from the signed outcome read, aborted only on
 Core's recorded refusal or a room past its epoch): refused or left `unknown`,
 the add ends there with no claim, and an undecided one stays staged for the
-next sync like any other. An add built from the spent package fails Core's epoch check. A claim
-spent again after that one self-update ends the add with `conflict` and Retry,
-nothing staged. A claim answered with Core's registered 404 `not-found` is
+next sync like any other. An add built from the spent package fails Core's epoch check. The
+add keeps every spent epoch it met: a second spent slot in one add, after its
+self-update or because a peer moved the head meanwhile, ends the add with
+`conflict` and Retry, nothing staged. Liveness is bounded per add, not across
+claimants: one add makes at most one self-update and claims at most twice
+before it stops with Retry, and Core takes no lock between claimants. An
+authorised admin who keeps claiming a target ahead of another can therefore
+delay that other admin's add for as long as it keeps doing so, spending one of
+the target's KeyPackages under its own device each time; it can never make an
+add publish anything wrong. Ending such a delay is an administrative act (a
+mute or a removal of that admin), not a protocol one. A claim answered with Core's registered 404 `not-found` is
 final (the target is no longer active or has no package): its key is settled
 and the add stops with `device-unavailable`, never `network`. An edge's 404
 (no registered problem type) decides nothing. A settled claim key is never read or
@@ -156,6 +178,7 @@ the request (an expired session, an unknown device or room), a network error,
 a 5xx, 408, 429 (`operation-cap` included: Core keeps at most 64 refusals per
 device and room, and past that bound gives no refusal it cannot keep) and
 `idempotency-key-in-flight` record nothing, so they decide nothing.
+`operation-cap` is shown as its own failure, never as `network`.
 
 The read cursor advances only past an envelope that was fully handled, and an
 add is staged only after the drain reached the relay's head with the local
@@ -192,7 +215,11 @@ other answer or an outcome that cannot be read leaves it staged, and the next
 sync publishes it again under the same ID, which Core then decides. A refusal
 is kept until the room passes its epoch, and an acceptance is answered from the
 signed envelope for good. The ordered feed no longer decides whether a change
-was accepted.
+was accepted. A retry of an accepted commit or claim is answered under current
+admission (a muted signer gets 403, nothing recorded), never with a roster Core
+did not admit: without roster evidence for it (a Megolm room, or an MLS epoch
+the `0004` migration carried over) the answer names no roster, and the
+controller relies only on its staged commit, which `commitSha256` binds.
 In the worker a
 commit envelope at or below the local epoch is a replay (Core accepts one
 commit per epoch), so a restart reads past applied peer commits while a later
@@ -220,12 +247,22 @@ storage (per organisation, membership, device and room). A stop the worker
 could not keep (the write is refused or fails) is a `storage` failure with
 Retry, never a terminal state, and the obligation stays: every later open, in
 any tab or after a reload, seals it first and opens nothing until that
-succeeds, even over a page that no longer shows the evidence. A controller that
-is already open reads the obligation again before every publish (a commit, a
-claim or a message), so a stop another tab found stops it before it writes
-anything in the old group. When neither the obligation nor the seal can be
-kept, nothing durable remembers the stop: the controller shows the stop as its
-terminal state at once and publishes nothing more. A restored room
+succeeds, even over a page that no longer shows the evidence. Every poll, send
+and add checks for a kept or latched stop first, before it reads the feed or
+answers anything else (`not-ready` included). A controller that
+is already open reads the obligation again before every transmission: each
+commit, each send attempt (retries included), each attachment upload, and each
+claim once the adapter holds the claim slot and signed it, right before it is
+sent. A stop another tab found therefore stops it before it writes anything in
+the old group. An obligation storage cannot read counts as a stop for that
+attempt (`storage`), never as none. Before it is kept or sealed anywhere, a
+stop is also latched in the page and announced on a `BroadcastChannel` to the
+other tabs of this browser, so when neither the obligation nor the seal can be
+kept, every controller of that device and room in this browser session (a
+sibling, or one a remount creates) stops before it reads or publishes anything;
+the latch is dropped once the worker's seal holds the stop. In that case the
+controller shows the stop as its terminal state at once and publishes nothing
+more; a full reload loses the latch, since nothing durable remained. A restored room
 whose sealed marks carry a stop also stops before anything is published or
 shown. A parked window that finishes this device's own staged change reopens
 the room over a fresh page, with the roster Core accepted for that change.
@@ -342,7 +379,15 @@ outcome about other bytes, another operation or another request epoch
 confirming or aborting nothing, a claim whose package expired (410 at its
 epoch) settled, a self-update published and the device claimed and added at
 the next epoch within the same add, with the joiner reading the room (a second
-spent claim after the one self-update ending it with Retry), a self-update
+spent claim after the one self-update ending it with Retry), a second spent
+slot after a peer moved the head ending the add with `conflict` and no
+self-update while an untyped 410 settles nothing and moves nothing, a commit
+answer without a roster confirmed from the staged commit, a stop latched in the
+page reaching a replacement controller after both the obligation and the seal
+failed and a stop announced by another tab stopping a claim, an unreadable
+obligation (reported or thrown) refusing every claim and send, a stop found
+before a send retry, after the claim slot and signature, and before an
+attachment upload sending nothing, a self-update
 refused on Core's record aborted and one left `unknown` kept staged, neither
 followed by a claim, the staged one published on the next sync and the claim
 made only by the next add, a final claim 404
@@ -354,7 +399,7 @@ the claim's epoch, an open controller sealing a stop another tab could not seal
 before its next claim, commit or send and publishing nothing, a stop whose obligation and seal both failed shown as
 terminal with nothing more read or published, a mute walked end to end (recorded refusal, `forbidden` and
 aborted, fresh bytes accepted after the unmute, the old bytes refused again), a
-change kept staged on `429 operation-cap` and the same bytes accepted on Retry,
+change kept staged on `429 operation-cap` (shown as `operation-cap`) and the same bytes accepted on Retry,
 a failed halt that opens nothing over a later page
 without the newer Welcome and is sealed by a reload, an older incoming message kept in a full history, binding
 before any read, an interrupted creation finished, files refused while off,
@@ -369,7 +414,12 @@ read or used again (even once Core would answer it accepted), one claim key shar
 tabs and settled only by its holder, claim keys kept apart for two admins in
 one origin, a claim outcome read presenting the claim signed again (and no
 read from a page that never claimed), the halt obligation kept per device and
-room, a re-admission stopping for good without Retry, composer, add,
+room and read as unreadable when storage throws, a discovery 503 shown as the
+explicit unavailable state with no create, composer or send, a settled key
+never reused by another page (even written back) and replaced by a tombstone
+when it cannot be removed, a settlement nothing could keep failing as `storage`
+with the key never returned again, a claim never sent when another page settled
+its key during signing or when its caller's last check refuses, a re-admission stopping for good without Retry, composer, add,
 verification refresh, pin or further polling, a re-admission stop the worker
 could not keep shown as `storage` with Retry, and `catch-up-required` without
 Retry and sealed in the worker. `confidential-room-http.test.ts` checks that
@@ -377,7 +427,8 @@ only a refusal Core replayed is marked as such, and that an operation outcome
 is read as this device at the operation's epoch and bound to the operation ID
 asked about, keeps the room epoch (a non-integer or negative one refused), refuses a 429 as
 a recorded refusal and
-refuses a `superseded` whose room epoch is not past the request's.
+refuses a `superseded` whose room epoch is not past the request's, and reads a
+commit answer without `deviceIds` as naming no roster.
 `confidential-room-protocol.test.ts` checks the `rotate` self-update request.
 
 Status: Deferred — sealed files in the panel (worker-side `File` reads and the

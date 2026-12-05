@@ -72,9 +72,15 @@ export interface ConfidentialRoomRelay {
   claimOutcome(targetDeviceId: string, epoch: number): Promise<ConfidentialOperationOutcome | null>
   /**
    * Signs `claim-key-package` with this device and claims the target's package. The adapter
-   * retains one operation key per room, target and epoch, so a lost response replays.
+   * retains one operation key per room, target and epoch, so a lost response replays. `ready`
+   * runs once the slot is held and the request signed, immediately before it is sent; when it
+   * throws, nothing is sent.
    */
-  claim(targetDeviceId: string, epoch: number): Promise<ConfidentialKeyPackageClaim>
+  claim(
+    targetDeviceId: string,
+    epoch: number,
+    ready?: () => Promise<void>
+  ): Promise<ConfidentialKeyPackageClaim>
   /**
    * The claim for this target and epoch was used, or Core recorded its refusal: forget its
    * operation key, unless
@@ -100,7 +106,11 @@ export interface ConfidentialRoomRelay {
  * the seal first and opens nothing until it succeeds.
  */
 export interface ConfidentialHaltObligation {
-  read(): ConfidentialRoomTerminal | null
+  /**
+   * The stop owed, `null` when none is, or `'unreadable'` when storage could not be read: an
+   * unreadable obligation counts as a stop for this attempt (fail closed), never as none.
+   */
+  read(): ConfidentialRoomTerminal | 'unreadable' | null
   /** `false` when it could not be kept durably (the in-memory obligation still holds). */
   write(stop: ConfidentialRoomTerminal): boolean
   clear(): void
@@ -114,6 +124,11 @@ export interface ConfidentialTrustStore {
 export type ConfidentialRoomFailure =
   | RoomCode
   | 'network'
+  /**
+   * Core reached but could not record a refusal for this device (its bound of refused changes
+   * at this epoch): nothing was kept, and the change stays staged for a later retry.
+   */
+  | 'operation-cap'
   /**
    * Core refuses this device's writes in this channel (a mute or a lost permission). A staged
    * change is withdrawn only on Core's recorded refusal of it; otherwise it stays staged and is
@@ -188,6 +203,43 @@ const EMPTY: ConfidentialRoomSnapshot = Object.freeze({
   items: Object.freeze([]),
 })
 
+/**
+ * Stops found in this browser session, by device and room. A stop is latched here before it is
+ * kept or sealed anywhere, and announced to the other tabs of this browser: when neither the
+ * obligation nor the worker's seal could be written, every other controller of the room in
+ * this session (a sibling, or one created after a reload of the component) still stops before
+ * it publishes anything.
+ */
+const latched = new Map<string, ConfidentialRoomTerminal>()
+const HALT_CHANNEL = 'kodera.confidential.room-halt'
+const haltChannel: BroadcastChannel | null = (() => {
+  try {
+    if (typeof BroadcastChannel !== 'function') return null
+    const channel = new BroadcastChannel(HALT_CHANNEL)
+    channel.onmessage = (event: MessageEvent) => {
+      const data: unknown = event.data
+      if (data === null || typeof data !== 'object') return
+      const { deviceId, roomId, stop } = data as Record<string, unknown>
+      if (typeof deviceId !== 'string' || typeof roomId !== 'string') return
+      if (stop !== 'catch-up-required' && stop !== 're-admission-required') return
+      latched.set(`${deviceId}:${roomId}`, stop)
+    }
+    // Where the runtime offers it (Node), the channel does not keep the process alive.
+    ;(channel as { unref?: () => void }).unref?.()
+    return channel
+  } catch {
+    return null
+  }
+})()
+function latch(deviceId: string, roomId: string, stop: ConfidentialRoomTerminal): void {
+  latched.set(`${deviceId}:${roomId}`, stop)
+  try {
+    haltChannel?.postMessage({ deviceId, roomId, stop })
+  } catch {
+    /* This page's latch still holds it. */
+  }
+}
+
 class Stop extends Error {
   constructor(readonly failure: ConfidentialRoomFailure) {
     super(failure)
@@ -232,6 +284,9 @@ function relayFailure(error: unknown): ConfidentialRoomFailure {
   if (error instanceof ApiProblem) {
     if (error.status === 409) return 'conflict'
     if (error.status === 403) return 'forbidden'
+    // Core answered and kept nothing: not a network failure, and not a refusal either.
+    if (error.status === 429 && error.type === 'https://kodera.io/problems/operation-cap')
+      return 'operation-cap'
   }
   return 'network'
 }
@@ -344,6 +399,9 @@ export class ConfidentialRoomController {
    * the seal before it reads the room, whatever the page then shows.
    */
   async #halt(stop: ConfidentialRoomTerminal): Promise<never> {
+    // Latched first: every controller of this room in this browser session stops from here on,
+    // whatever the writes below manage to keep.
+    latch(this.deviceId, this.roomId, stop)
     this.#owed = stop
     const kept = this.#obligation.write(stop)
     let reply: RoomReply | null = null
@@ -366,6 +424,8 @@ export class ConfidentialRoomController {
     throw new Stop('storage')
   }
   #settleObligation(): void {
+    // The worker's seal now holds the stop, and every open of the room reads it there first.
+    latched.delete(`${this.deviceId}:${this.roomId}`)
     this.#owed = null
     this.#obligation.clear()
   }
@@ -376,7 +436,17 @@ export class ConfidentialRoomController {
    */
   async #honourObligation(): Promise<void> {
     if (this.#terminal !== null) throw new Stop(this.#terminal)
-    const owed = this.#owed ?? this.#obligation.read()
+    let owed: ConfidentialRoomTerminal | 'unreadable' | null =
+      this.#owed ?? latched.get(`${this.deviceId}:${this.roomId}`) ?? null
+    if (owed === null) {
+      try {
+        owed = this.#obligation.read()
+      } catch {
+        owed = 'unreadable'
+      }
+    }
+    // An obligation that cannot be read may hold a stop: nothing is opened or published.
+    if (owed === 'unreadable') throw new Stop('storage')
     if (owed !== null) await this.#halt(owed)
   }
   getSnapshot = (): ConfidentialRoomSnapshot => this.#snapshot
@@ -424,6 +494,8 @@ export class ConfidentialRoomController {
     return this.#serial(async () => {
       if (this.#channelMismatch || this.#refuseHalted()) return this.#snapshot
       try {
+        // A stop found anywhere in this browser is honoured before anything is read.
+        await this.#honourObligation()
         const bound = this.#channelBound
         await this.#catchUp()
         // Every poll re-reads discovery: a replaced bundle (new master key, same signing key)
@@ -823,6 +895,8 @@ export class ConfidentialRoomController {
     return this.#serial(async () => {
       const key = `local:${crypto.randomUUID()}`
       try {
+        // A kept stop comes before every other answer, `not-ready` included.
+        await this.#honourObligation()
         this.#ready()
         if (files.length > 0 && !this.#attachments) throw new Stop('ineligible')
         const attachments = []
@@ -833,6 +907,9 @@ export class ConfidentialRoomController {
             plaintext: file.bytes,
           })
           if (sealed.kind !== 'sealed-attachment') refusal(sealed)
+          // An upload is a transmission sealed under the room's keys: a stop found anywhere in
+          // this browser comes first.
+          await this.#honourObligation()
           const attachmentRef = await this.#relay.upload(sealed.ciphertext, sealed.ciphertextSha256)
           attachments.push({
             attachmentId: sealed.attachmentId,
@@ -852,7 +929,6 @@ export class ConfidentialRoomController {
           message: sent.message,
         } as const
         this.#push({ ...item, state: 'sending' })
-        await this.#honourObligation()
         const accepted = await this.#deliver(sent.sendRequestBody)
         // The relay holds the message either way; the history keeps this device's own readable
         // copy across reloads (MLS cannot open its own messages). A refused write is shown.
@@ -891,10 +967,13 @@ export class ConfidentialRoomController {
     const idempotencyKey = crypto.randomUUID()
     let last: unknown
     for (let attempt = 0; attempt < SEND_ATTEMPTS; attempt++) {
+      // Checked before every attempt: a stop found while the last one failed sends nothing.
+      await this.#honourObligation()
       try {
         return await this.#relay.send(body, idempotencyKey)
       } catch (error) {
         last = error
+        if (error instanceof Stop) throw error
         if (error instanceof ApiProblem && error.status < 500 && error.status !== 429) break
       }
     }
@@ -909,9 +988,15 @@ export class ConfidentialRoomController {
       try {
         let epoch: number
         let claim: ConfidentialKeyPackageClaim | 'gone'
-        /** The epoch whose claim Core accepted but whose package is gone (410). */
-        let spent: number | null = null
+        /**
+         * Epochs whose slot Core reported spent (its typed 410): this device's accepted claim
+         * whose package is gone, or another claimant's expired one. A second spent slot in one
+         * add ends it in `conflict`, wherever the head has moved since.
+         */
+        const spent = new Set<number>()
         let rotated = false
+        // Before the feed is read: a kept stop reads, claims and publishes nothing.
+        await this.#honourObligation()
         for (let attempt = 0; ; attempt++) {
           if (attempt > 3) throw new Stop('conflict')
           if (!(await this.#catchUp())) throw new Stop('not-ready')
@@ -921,7 +1006,7 @@ export class ConfidentialRoomController {
           if (head === null || head !== this.#headEpoch) throw new Stop('not-ready')
           if (this.#roster.some((entry) => entry.deviceId === targetDeviceId))
             throw new Stop('conflict')
-          if (spent === head) {
+          if (spent.has(head)) {
             // Core holds the spent claim's slot for this epoch under any key: move the room on
             // with a self-update (this roster, no add), then claim at the next epoch. An add
             // built from the spent package can no longer pass Core's epoch check. Once only.
@@ -933,8 +1018,9 @@ export class ConfidentialRoomController {
           epoch = head
           claim = await this.#claim(targetDeviceId, epoch)
           if (claim !== 'gone') break
-          // A claim Core accepted whose package is gone (410): its key is settled.
-          spent = epoch
+          // The slot at this epoch is spent (410): its key is settled.
+          spent.add(epoch)
+          if (spent.size > 1) throw new Stop('conflict')
         }
         claimed = epoch
         if (claim.deviceId !== targetDeviceId || claim.epoch !== epoch) throw new Stop('conflict')
@@ -992,12 +1078,20 @@ export class ConfidentialRoomController {
   ): Promise<ConfidentialKeyPackageClaim | 'gone'> {
     await this.#honourObligation()
     try {
-      return await this.#relay.claim(targetDeviceId, epoch)
+      // The adapter checks again once it holds the claim slot and signed the request, right
+      // before it sends: a stop found during either wait sends nothing.
+      return await this.#relay.claim(targetDeviceId, epoch, () => this.#honourObligation())
     } catch (error) {
-      if (storageRefusal(error)) throw error
-      // Accepted, but its package is gone (the room passed its epoch, or the bytes expired):
-      // never refused. The key is spent; the caller claims again under a new one.
-      if (error instanceof ApiProblem && error.status === 410) {
+      if (storageRefusal(error) || error instanceof Stop) throw error
+      // Core's typed answer that the slot at this epoch is spent: its own claim, accepted but
+      // whose package is gone (the room passed its epoch, or the bytes expired), or another
+      // claimant's expired one. Never refused. The key is settled; the caller moves the room
+      // on and claims again under a new one. Any other 410 (an edge's) decides nothing.
+      if (
+        error instanceof ApiProblem &&
+        error.status === 410 &&
+        error.type === 'https://kodera.io/problems/package-unavailable'
+      ) {
         await this.#relay.settleClaim?.(targetDeviceId, epoch)
         return 'gone'
       }

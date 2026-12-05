@@ -99,7 +99,12 @@ export interface ConfidentialEpochCommitted {
   readonly commitEnvelopeId: string
   readonly commitSequence: number
   readonly headSequence: number
-  readonly deviceIds: readonly string[]
+  /**
+   * The roster Core admitted with this commit. Absent when Core answers an accepted commit again
+   * without roster evidence for it: the client then relies on its own staged commit, which
+   * `commitSha256` binds. Never a roster Core did not admit.
+   */
+  readonly deviceIds?: readonly string[]
   /** SHA-256 of the commit ciphertext Core accepted: the client confirms only its own. */
   readonly commitSha256: string
 }
@@ -211,14 +216,11 @@ function deviceIds(value: unknown): readonly string[] {
   return Object.freeze(ids)
 }
 export function parseConfidentialEpochCommitted(value: unknown): ConfidentialEpochCommitted {
-  const r = record(value, [
-    'epoch',
-    'commitEnvelopeId',
-    'commitSequence',
-    'headSequence',
-    'deviceIds',
-    'commitSha256',
-  ])
+  const r = record(
+    value,
+    ['epoch', 'commitEnvelopeId', 'commitSequence', 'headSequence', 'commitSha256'],
+    ['deviceIds']
+  )
   need(typeof r.commitSha256 === 'string' && HEX.test(r.commitSha256))
   const commitSequence = integer(r.commitSequence, 1)
   const headSequence = integer(r.headSequence, 1)
@@ -228,7 +230,7 @@ export function parseConfidentialEpochCommitted(value: unknown): ConfidentialEpo
     commitEnvelopeId: uuid(r.commitEnvelopeId),
     commitSequence,
     headSequence,
-    deviceIds: deviceIds(r.deviceIds),
+    ...(r.deviceIds === undefined ? {} : { deviceIds: deviceIds(r.deviceIds) }),
     commitSha256: r.commitSha256,
   })
 }

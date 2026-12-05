@@ -273,6 +273,12 @@ describe('Core answers about a relay operation', () => {
       commitSha256: SHA,
     }
     expect(parseConfidentialEpochCommitted(committed).commitSha256).toBe(SHA)
+    // Without roster evidence Core names no roster: accepted, and none is made up.
+    const { deviceIds: _roster, ...rosterless } = committed
+    expect(parseConfidentialEpochCommitted(rosterless)).not.toHaveProperty('deviceIds')
+    expect(() => parseConfidentialEpochCommitted({ ...committed, deviceIds: null })).toThrow(
+      ConfidentialRelayResponseError
+    )
     const { commitSha256: _sha, ...without } = committed
     for (const value of [without, { ...committed, commitSha256: 'A'.repeat(64) }])
       expect(() => parseConfidentialEpochCommitted(value)).toThrow(ConfidentialRelayResponseError)

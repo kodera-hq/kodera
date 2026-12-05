@@ -195,7 +195,8 @@ function ChannelRoom(
   }, [organisationId, channelId, deviceId, attempt])
 
   // Not a member yet: look again so an owner's add opens the room here.
-  const waiting = resolution.kind === 'none' || resolution.kind === 'failed'
+  const waiting =
+    resolution.kind === 'none' || resolution.kind === 'failed' || resolution.kind === 'unavailable'
   useEffect(() => {
     if (!waiting) return
     const timer = setInterval(() => {
@@ -250,6 +251,18 @@ function ChannelRoom(
         roomId={resolution.roomId}
         onChannelMismatch={onChannelMismatch}
       />
+    )
+  }
+  if (resolution.kind === 'unavailable') {
+    // The relay is off or unavailable: an explicit state of this confidential channel, never
+    // a fallback to the plaintext timeline, and nothing to create or send.
+    return (
+      <Shell copy={copy} boundary="relay-unavailable">
+        {props.header('confidential-unavailable', null)}
+        <InlineAlert kind="warning" data-testid="confidential-relay-unavailable">
+          {copy.relayUnavailable}
+        </InlineAlert>
+      </Shell>
     )
   }
   return (

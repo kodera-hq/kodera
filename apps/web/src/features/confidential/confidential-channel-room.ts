@@ -81,6 +81,11 @@ export type ChannelRoomResolution =
   /** No relay for this channel, or this device is not (yet) one of its members. */
   | { readonly kind: 'none' }
   | { readonly kind: 'mismatch' }
+  /**
+   * Core answered that confidential transport is unavailable (503: switched off on this server,
+   * or briefly contended). The channel stays confidential: nothing is shown or sent elsewhere.
+   */
+  | { readonly kind: 'unavailable' }
 
 /** Core resolves the channel's relay room for a participating device (404 otherwise). */
 export async function resolveChannelRoom(options: {
@@ -101,6 +106,7 @@ export async function resolveChannelRoom(options: {
     return { kind: 'room', roomId: discovery.roomId }
   } catch (error) {
     if (error instanceof ApiProblem && error.status === 404) return { kind: 'none' }
+    if (error instanceof ApiProblem && error.status === 503) return { kind: 'unavailable' }
     throw error
   }
 }
@@ -129,19 +135,42 @@ function withSlot<T>(storageKey: string, step: () => T): Promise<T> {
     return Promise.reject(new ConfidentialDeviceUnavailableError('storage'))
   return locks.request(`${storageKey}.slot`, { mode: 'exclusive' }, () => step())
 }
+/** Keys settled in this page, kept even when storage refused to record their settlement. */
+const settledInPage = new Set<string>()
+const SETTLED_KEPT = 8
+/** The keys settled for this claim slot, by any tab of this browser (and by this page). */
+function settledKeys(storageKey: string): Set<string> {
+  const keys = new Set(settledInPage)
+  try {
+    const raw = globalThis.localStorage.getItem(`${storageKey}.settled`)
+    const parsed: unknown = raw === null ? [] : JSON.parse(raw)
+    if (Array.isArray(parsed))
+      for (const value of parsed) if (typeof value === 'string' && UUID.test(value)) keys.add(value)
+  } catch {
+    /* Unreadable: only this page's settlements are known. */
+  }
+  return keys
+}
+/** The live key in a claim slot: a UUID no tab has settled, or `null`. */
+function liveKey(storageKey: string): string | null {
+  const stored = globalThis.localStorage.getItem(storageKey)
+  return stored !== null && UUID.test(stored) && !settledKeys(storageKey).has(stored)
+    ? stored
+    : null
+}
 /**
  * One operation key per room, target and epoch, shared by every tab and kept in storage until
  * the claim is used or definitively refused, so a lost or in-flight response replays under the
  * same key. A key that cannot be kept durably is never used: the claim is refused before any
  * request (`storage`), because a reload would otherwise meet Core's existing claim under a new
- * key.
+ * key. A settled key is never returned: the slot then takes a fresh one.
  */
 function retainedClaimKey(storageKey: string): Promise<string> {
   return withSlot(storageKey, () => {
     try {
+      const live = liveKey(storageKey)
+      if (live !== null) return live
       const storage = globalThis.localStorage
-      const stored = storage.getItem(storageKey)
-      if (stored !== null && UUID.test(stored)) return stored
       const fresh = crypto.randomUUID()
       storage.setItem(storageKey, fresh)
       if (storage.getItem(storageKey) === fresh) return fresh
@@ -149,6 +178,37 @@ function retainedClaimKey(storageKey: string): Promise<string> {
       /* Storage refused or absent. */
     }
     throw new ConfidentialDeviceUnavailableError('storage')
+  })
+}
+/**
+ * Settle `key` for every tab: record it as settled, then take it out of the slot (or, when it
+ * cannot be removed, leave a tombstone in its place). A settlement nothing could record is an
+ * error, never swallowed: the key would otherwise stay live for the other tabs.
+ */
+function settle(storageKey: string, key: string): Promise<void> {
+  return withSlot(storageKey, () => {
+    settledInPage.add(key)
+    const storage = globalThis.localStorage
+    let recorded = false
+    try {
+      const kept = [...settledKeys(storageKey)].filter((value) => value !== key)
+      const next = [...kept.slice(-(SETTLED_KEPT - 1)), key]
+      storage.setItem(`${storageKey}.settled`, JSON.stringify(next))
+      recorded = settledKeys(storageKey).has(key)
+    } catch {
+      /* Tried below through the slot itself. */
+    }
+    try {
+      // Another tab may already have settled this key and started a new claim: keep its key.
+      if (storage.getItem(storageKey) !== key) return
+      storage.removeItem(storageKey)
+      if (storage.getItem(storageKey) !== key) return
+      storage.setItem(storageKey, `settled:${key}`)
+      if (storage.getItem(storageKey) !== key) return
+    } catch {
+      /* Neither removed nor replaced. */
+    }
+    if (!recorded) throw new ConfidentialDeviceUnavailableError('storage')
   })
 }
 
@@ -171,8 +231,21 @@ export function channelRoomRelay(options: {
     outcome: (operationId, signedBody) =>
       readConfidentialOperation(organisationId, roomId, operationId, 'commit-epoch', signedBody),
     async claimOutcome(targetDeviceId, epoch) {
-      const key = used.get(claimKey(organisationId, claimant, roomId, targetDeviceId, epoch))
+      const storageKey = claimKey(organisationId, claimant, roomId, targetDeviceId, epoch)
+      const key = used.get(storageKey)
       if (key === undefined) return null
+      // Read again: another tab may have settled this key since this page used it.
+      const live = await withSlot(storageKey, () => {
+        try {
+          return liveKey(storageKey) === key
+        } catch {
+          return false
+        }
+      })
+      if (!live) {
+        used.delete(storageKey)
+        return null
+      }
       // Ed25519 is deterministic: signing again presents the exact request Core received.
       const signed = await device.signClaimKeyPackage(roomId, targetDeviceId, epoch)
       if (!signed.ok) throw new ConfidentialDeviceUnavailableError(signed.code)
@@ -184,7 +257,7 @@ export function channelRoomRelay(options: {
         signed.body
       )
     },
-    async claim(targetDeviceId, epoch) {
+    async claim(targetDeviceId, epoch, ready) {
       // The key first: nothing is signed or sent unless it can be replayed after a reload.
       const storageKey = claimKey(organisationId, claimant, roomId, targetDeviceId, epoch)
       const key = await retainedClaimKey(storageKey)
@@ -192,6 +265,14 @@ export function channelRoomRelay(options: {
       // Ed25519 is deterministic: the same request signs to the same body, so Core replays it.
       const signed = await device.signClaimKeyPackage(roomId, targetDeviceId, epoch)
       if (!signed.ok) throw new ConfidentialDeviceUnavailableError(signed.code)
+      // Right before sending: the key is still live (no tab settled it while this one waited),
+      // and the caller's check (a stop found meanwhile) still passes.
+      const live = await withSlot(storageKey, () => liveKey(storageKey) === key)
+      if (!live) {
+        used.delete(storageKey)
+        throw new Error('The claim key was settled by another tab; claim again.')
+      }
+      await ready?.()
       return claimConfidentialRoomKeyPackage(organisationId, roomId, signed.body, key)
     },
     async settleClaim(targetDeviceId, epoch) {
@@ -199,11 +280,7 @@ export function channelRoomRelay(options: {
       const key = used.get(storageKey)
       used.delete(storageKey)
       if (key === undefined) return
-      // Another tab may already have settled this key and started a new claim: keep its key.
-      await withSlot(storageKey, () => {
-        if (globalThis.localStorage.getItem(storageKey) === key)
-          globalThis.localStorage.removeItem(storageKey)
-      }).catch(() => undefined)
+      await settle(storageKey, key)
     },
     upload: (ciphertext, sha256) =>
       uploadConfidentialCiphertext(organisationId, channelId, ciphertext, sha256),
@@ -266,10 +343,11 @@ export function channelHaltObligation(options: {
   return {
     read() {
       try {
-        const value = globalThis.localStorage?.getItem(key) ?? null
+        const value = globalThis.localStorage.getItem(key)
         return value !== null && stops.includes(value) ? (value as ConfidentialRoomTerminal) : null
       } catch {
-        return null
+        // It may hold a stop: never read as "none" (fail closed).
+        return 'unreadable'
       }
     },
     write(stop) {

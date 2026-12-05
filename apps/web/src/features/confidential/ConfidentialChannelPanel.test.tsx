@@ -27,6 +27,8 @@ const state = vi.hoisted(() => ({
   verified: 'signed' as 'signed' | 'missing',
   boundChannel: '00000000-0000-4000-8000-0000000000c1',
   member: true,
+  /** Core answers discovery 503: confidential transport is switched off on this server. */
+  unavailable: false,
   /** The facade shows `busy` for every room request, as the real one does per RPC. */
   flipBusy: false,
 }))
@@ -96,6 +98,8 @@ vi.mock('./confidential-room-http', async (original) => ({
 vi.mock('./confidential-discovery-http', () => ({
   discoverConfidentialRoom: vi.fn(async (_org: string, roomOrChannel: string) => {
     discovery.calls.push(roomOrChannel)
+    if (state.unavailable)
+      throw new ApiProblem({ type: null, status: 503, title: 'Service Unavailable' })
     if (!state.member) throw new ApiProblem({ type: null, status: 404, title: 'Not Found' })
     return {
       roomId: ROOM,
@@ -186,6 +190,7 @@ beforeEach(() => {
   state.verified = 'signed'
   state.boundChannel = CHANNEL
   state.member = true
+  state.unavailable = false
   state.flipBusy = false
   discovery.calls = []
   device.room.mockImplementation(async (request: RoomRequest) => {
@@ -582,6 +587,138 @@ describe('the confidential channel panel', () => {
     globalThis.localStorage.setItem(key, 'ready')
     expect(mine.read()).toBeNull()
     globalThis.localStorage.removeItem(key)
+    // Storage that cannot be read may hold a stop: it reads as unreadable, never as none.
+    const unreadable = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(() => {
+      throw new DOMException('denied', 'SecurityError')
+    })
+    try {
+      expect(mine.read()).toBe('unreadable')
+    } finally {
+      unreadable.mockRestore()
+    }
+  })
+
+  it('shows an explicit unavailable state when Core has confidential transport off, never a composer', async () => {
+    state.snapshot = admitted
+    state.unavailable = true
+    render(<ConfidentialChannelPanel {...props} />)
+    expect(await screen.findByTestId('confidential-relay-unavailable')).toBeTruthy()
+    expect(screen.queryByRole('textbox')).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Create encrypted room' })).toBeNull()
+    expect(screen.queryByRole('button', { name: 'Send encrypted' })).toBeNull()
+    expect(http.createConfidentialRelayRoom).not.toHaveBeenCalled()
+    expect(http.listConfidentialRoomEnvelopes).not.toHaveBeenCalled()
+    expect(http.sendConfidentialRoomEnvelope).not.toHaveBeenCalled()
+    expect(state.requests.map((request) => request.op)).not.toContain('create')
+  })
+
+  it('never reuses a claim key another page settled, and tombstones one storage cannot remove', async () => {
+    const first = await import('./confidential-channel-room')
+    // A second page of this origin: its own module, the same storage and locks.
+    vi.resetModules()
+    const second = await import('./confidential-channel-room')
+    device.signClaimKeyPackage.mockResolvedValue({ ok: true, body: new Uint8Array([123, 125]) })
+    http.claimConfidentialRoomKeyPackage.mockResolvedValue({})
+    const options = {
+      organisationId: ORG_ID,
+      channelId: CHANNEL,
+      roomId: ROOM,
+      deviceId: A,
+      membershipId: MEMBER_A,
+      device: device as unknown as DeviceWorkerClient.ConfidentialDeviceClient,
+    }
+    const one = first.channelRoomRelay(options)
+    const two = second.channelRoomRelay(options)
+    const slot = `kodera.confidential.claim.${ORG_ID}.${MEMBER_A}.${A}.${ROOM}.${B}.5`
+    const keys = () => http.claimConfidentialRoomKeyPackage.mock.calls.map((call) => call[3])
+    await one.claim(B, 5)
+    await two.claim(B, 5)
+    const used = keys()[0]!
+    expect(keys()[1]).toBe(used)
+    // Page one settles it. Page two reads it again before any outcome read: nothing is asked.
+    await one.settleClaim!(B, 5)
+    http.readConfidentialOperation.mockResolvedValue({ outcome: 'accepted' })
+    expect(await two.claimOutcome(B, 5)).toBeNull()
+    expect(http.readConfidentialOperation).not.toHaveBeenCalled()
+    // Even written back into the slot (a stale write), the settled key is never used again.
+    localStorage.setItem(slot, used)
+    await two.claim(B, 5)
+    const fresh = keys()[2]!
+    expect(fresh).not.toBe(used)
+    // Page two settles its key while storage refuses both the record and the removal: a
+    // tombstone takes the key's place, and page one, which knows nothing of it, takes another.
+    const set = Storage.prototype.setItem
+    const record = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(function (
+      this: Storage,
+      name: string,
+      value: string
+    ) {
+      if (name === `${slot}.settled`) throw new DOMException('quota', 'QuotaExceededError')
+      set.call(this, name, value)
+    })
+    const remove = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => undefined)
+    try {
+      await two.settleClaim!(B, 5)
+    } finally {
+      record.mockRestore()
+      remove.mockRestore()
+    }
+    expect(localStorage.getItem(slot)).toBe(`settled:${fresh}`)
+    await one.claim(B, 5)
+    const latest = keys()[3]!
+    expect([used, fresh]).not.toContain(latest)
+    // Storage keeps nothing at all: the settlement fails loudly, and this page still never
+    // returns the key on a retry.
+    const refuse = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('quota', 'QuotaExceededError')
+    })
+    const keep = vi.spyOn(Storage.prototype, 'removeItem').mockImplementation(() => undefined)
+    try {
+      await expect(one.settleClaim!(B, 5)).rejects.toMatchObject({ code: 'storage' })
+    } finally {
+      refuse.mockRestore()
+      keep.mockRestore()
+    }
+    expect(localStorage.getItem(slot)).toBe(latest)
+    await one.claim(B, 5)
+    expect([used, fresh, latest]).not.toContain(keys()[4])
+  })
+
+  it('sends no claim whose key another page settled while it signed, nor one its caller stopped', async () => {
+    const first = await import('./confidential-channel-room')
+    vi.resetModules()
+    const second = await import('./confidential-channel-room')
+    const signed = { ok: true, body: new Uint8Array([123, 125]) }
+    device.signClaimKeyPackage.mockResolvedValue(signed)
+    http.claimConfidentialRoomKeyPackage.mockResolvedValue({})
+    const options = {
+      organisationId: ORG_ID,
+      channelId: CHANNEL,
+      roomId: ROOM,
+      deviceId: A,
+      membershipId: MEMBER_A,
+      device: device as unknown as DeviceWorkerClient.ConfidentialDeviceClient,
+    }
+    const one = first.channelRoomRelay(options)
+    const two = second.channelRoomRelay(options)
+    const keys = () => http.claimConfidentialRoomKeyPackage.mock.calls.map((call) => call[3])
+    await two.claim(B, 5)
+    // Page one takes the same key, and page two settles it while page one signs.
+    device.signClaimKeyPackage.mockImplementationOnce(async () => {
+      await two.settleClaim!(B, 5)
+      return signed
+    })
+    await expect(one.claim(B, 5)).rejects.toThrow(/settled/)
+    expect(http.claimConfidentialRoomKeyPackage).toHaveBeenCalledTimes(1)
+    await one.claim(B, 5)
+    expect(keys()[1]).not.toBe(keys()[0])
+    // The caller's last check (a stop found meanwhile) refuses: nothing is sent.
+    await expect(
+      one.claim(B, 6, async () => {
+        throw new Error('stopped')
+      })
+    ).rejects.toThrow('stopped')
+    expect(http.claimConfidentialRoomKeyPackage).toHaveBeenCalledTimes(2)
   })
 
   it('asks for the device identity again once a busy facade is free', async () => {
@@ -731,6 +868,16 @@ describe('the confidential channel panel', () => {
       await userEvent.click(screen.getByRole('button', { name: 'Retry' }))
       await waitFor(() => expect(ops().filter((op) => op === 'halt').length).toBe(halts + 1))
       expect(ops()).not.toContain('ingest')
+      // Once the worker keeps the seal, Retry stops for good with the re-admission recovery.
+      device.room.mockImplementation(async (request: RoomRequest) => {
+        state.requests.push(request)
+        return { ok: true, reply: reply(request) }
+      })
+      await userEvent.click(screen.getByRole('button', { name: 'Retry' }))
+      expect(await screen.findByText(/added to the room again/)).toBeTruthy()
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+      expect(ops()).not.toContain('ingest')
+      expect(ops()).not.toContain('history')
     }
   )
 
