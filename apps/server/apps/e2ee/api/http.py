@@ -40,6 +40,7 @@ def problem(failure: services.RefusalError, request_id: str) -> HttpResponse:
         409: "conflict",
         410: "package-unavailable",
         422: "validation-error",
+        429: "operation-cap",
         503: "service-unavailable",
     }
     response = json_response(
@@ -54,7 +55,7 @@ def problem(failure: services.RefusalError, request_id: str) -> HttpResponse:
     response["Content-Type"] = "application/problem+json"
     if failure.status == 401:
         response["WWW-Authenticate"] = "Bearer"
-    if failure.status == 503:
+    if failure.status in (429, 503):
         response["Retry-After"] = "1"
     return response
 
@@ -160,13 +161,13 @@ def serve(
                 # A commit or claim refused at admission is refused for good: recorded, so the
                 # device's outcome read decides it instead of answering `unknown`.
                 if operation in RECORDED and room_id is not None:
-                    services.record_admission_refusal(
+                    raise services.record_admission_refusal(
                         **arguments,
                         operation=operation,
                         body=data,
                         operation_key=key,
                         failure=failure,
-                    )
+                    ) from None
                 raise
             # A recorded operation runs only under a key its outcome read can name.
             if operation in RECORDED and key is not None:
@@ -203,6 +204,6 @@ def serve(
         response = problem(services.RefusalError(400), request_id)
     except services.RefusalError as failure:
         response = problem(failure, request_id)
-    if response.status_code == 503:
+    if response.status_code in (429, 503):
         response["Retry-After"] = "1"
     return responses.finish(response, request_id)

@@ -27,11 +27,11 @@ const contactType = 'https://kodera.io/problems/owner-claim-contact-unverified'
 const serviceType = 'https://kodera.io/problems/service-unavailable'
 const expectedLock = {
   repository: 'kodera-hq/kodera',
-  ref: 'blob:b5b46faa6c8af59c3b8e1bb69b9cd15ebc35d77f',
-  blob: 'b5b46faa6c8af59c3b8e1bb69b9cd15ebc35d77f',
+  ref: 'blob:f106c290ee0f86100c60766261fc7db16a137be7',
+  blob: 'f106c290ee0f86100c60766261fc7db16a137be7',
   path: 'packages/api-contract/core-api.openapi.yaml',
   version: '0.73.0',
-  sha256: 'c4963b0185cb62d3ccd876946bd76987c0085542bbdb7d0bb2a40baa4e50a8c7',
+  sha256: '53a1181e12aa2f3b8dd4f1d7d2ab51da58abefa107f3165191d656b74b7b67de',
 }
 const blobOidPattern = /^[0-9a-f]{40}(?![\s\S])/
 const maxPinnedBlobBytes = 4 * 1024 * 1024
@@ -347,16 +347,16 @@ describe('the immutable contract consumer', () => {
     expect(new Set(ops.map((op) => op.operationId)).size).toBe(288)
     expect(ops.filter((op) => op.isList)).toHaveLength(35)
     expect(Object.keys(spec.components.schemas)).toHaveLength(453)
-    expect(problems(spec)).toHaveLength(45)
-    expect(PROBLEM_TYPES).toHaveLength(45)
+    expect(problems(spec)).toHaveLength(46)
+    expect(PROBLEM_TYPES).toHaveLength(46)
     const hashes = {
       'src/mocks/generated/problems.ts':
         '82377473578e293b1f7fcea3a987e250f4f58ef0a0e9d89bb959052a6266cc88',
       'src/mocks/generated/examples.ts':
-        '767197824aaf2dbaa0d686c3e1578798cca0db6d479698d6a4bf973cc2a16cde',
+        '1bfd9ae0232346c79bfecf589df286e5249ea7079f3bcfa1587905d00e21df2b',
       'src/mocks/generated/handlers.ts':
         '15023ae78329d08cd21ce000bb0b44d753709a03c341c0c09f547a57d9e448d4',
-      'src/api/schema.d.ts': '8a140771b9249ec58c220d91a27dce41535227d9d4a116fd3ea5b7bea46ef28d',
+      'src/api/schema.d.ts': '84d19b2b260a77060b1446025be86af8ef511263ee5ec5c206f2c0d38a408344',
     }
     for (const [path, expected] of Object.entries(hashes)) {
       expect(sha(readFileSync(join(root, path)))).toBe(expected)
