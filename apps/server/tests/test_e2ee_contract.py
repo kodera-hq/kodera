@@ -297,9 +297,12 @@ def guard_commit_marker(value):
         "commitEnvelopeId",
         "commitSequence",
         "headSequence",
-        "deviceIds",
         "commitSha256",
     }
+    # The roster is named only from Core's accepted evidence, so it may be absent; when it is
+    # there it is the bounded device list.
+    assert schema["properties"]["deviceIds"]["type"] == "array"
+    assert schema["properties"]["deviceIds"]["minItems"] == 1
     assert schema["properties"]["commitEnvelopeId"] == {
         "type": "string",
         "format": "uuid",
@@ -330,6 +333,14 @@ def test_exact_commit_marker_is_required(field):
     wire = committed()
     wire.pop(field)
     assert not validator("ConfidentialEpochCommitted").is_valid(wire)
+
+
+def test_a_commit_answer_may_name_no_roster_but_never_an_empty_one():
+    wire = committed()
+    assert validator("ConfidentialEpochCommitted").is_valid(wire)
+    wire.pop("deviceIds")
+    assert validator("ConfidentialEpochCommitted").is_valid(wire)
+    assert not validator("ConfidentialEpochCommitted").is_valid(committed() | {"deviceIds": []})
 
 
 @pytest.mark.parametrize(

@@ -20,11 +20,16 @@ recorded refusal (for a commit, of those signed bytes under any key; for a claim
 `superseded` when the room has passed the request's epoch without accepting it; or `unknown`.
 `commitConfidentialEpoch` and `claimConfidentialKeyPackage` take a canonical UUID key
 (`ConfidentialOperationKey`, 400 otherwise, before any effect), record a refusal at admission
-or from the effect while the room has not passed the request's epoch, answer an accepted commit
-again with the roster its signed request names and `commitSha256`, and answer an accepted claim
-whose package bytes are gone with 410 `package-unavailable` (a problem type the registry gains),
-never a refusal. Compared with
-`0.72.0` this narrows the commit and claim key to a UUID. This version follows `0.72.0` of the verification-bundle change.
+or from the effect while the room has not passed the request's epoch, refuse another request
+under a key Core has decided with 422 without effect, and answer an accepted request again under
+current admission (403 for a caller no longer allowed, nothing recorded). An accepted commit is
+answered with `commitSha256` and the roster Core recorded for it; without that evidence (a Megolm
+room, or an MLS epoch carried over from before Core recorded rosters) the answer names no roster,
+so `ConfidentialEpochCommitted.deviceIds` is optional. An accepted claim whose package bytes are
+gone is answered with 410 `package-unavailable` (a problem type the registry gains), never a
+refusal, and a final 404 once its target device is no longer active. The read takes no lock.
+Compared with `0.72.0` this narrows the commit and claim key to a UUID and makes the commit
+answer's `deviceIds` optional. This version follows `0.72.0` of the verification-bundle change.
 
 ## Next verification revision on a stale bundle 0.72.0
 

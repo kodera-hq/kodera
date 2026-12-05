@@ -4,7 +4,9 @@ import base64
 import binascii
 import hashlib
 import json
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
@@ -447,13 +449,17 @@ def prune_relay_operations(*, room_id: UUID) -> int:
 
 
 @dataclass(frozen=True)
-class RecordedRefusal:
-    """Core's recorded refusal of one signed relay request: its final answer."""
+class RelayRecord:
+    """The signed request one device's relay key names, and Core's refusal of it if it refused it.
+
+    `status` is `None` when Core accepted the request: the key is bound to those bytes and to no
+    others, and the acceptance itself is read from the commit envelope or the claim record.
+    """
 
     kind: str
     room_id: UUID
     request_sha256: str
-    status: int
+    status: int | None
     refusal_kind: str
 
 
@@ -466,21 +472,66 @@ class AcceptedEpoch:
     device_ids: list[str]
 
 
-def _refusal(row: RelayOperation | None) -> RecordedRefusal | None:
+@dataclass(frozen=True)
+class _Decision:
+    room_id: UUID
+    device_id: UUID
+    connection: int
+    depth: int
+
+
+# Set only while the relay decides one device's commit or claim in one room, inside the
+# transaction that locked the room and checked the device takes part in it.
+_RELAY_DECISION: ContextVar[_Decision | None] = ContextVar("relay_decision", default=None)
+
+
+@contextmanager
+def relay_decision(*, room_id: UUID, device_id: UUID) -> Iterator[None]:
+    """The relay's own decision about one device's operation in one room.
+
+    Records are written only inside it, in the transaction that entered it: an unrelated
+    transaction, another room or another device cannot write one.
+    """
+    current = transaction.get_connection()
+    if not current.in_atomic_block:
+        raise RuntimeError("a relay decision runs inside the relay transaction")
+    token = _RELAY_DECISION.set(
+        _Decision(room_id, device_id, id(current), len(current.savepoint_ids))
+    )
+    try:
+        yield
+    finally:
+        _RELAY_DECISION.reset(token)
+
+
+def _owned(room_id: UUID, device_id: UUID) -> None:
+    decision = _RELAY_DECISION.get()
+    current = transaction.get_connection()
+    if (
+        decision is None
+        or (decision.room_id, decision.device_id) != (room_id, device_id)
+        or decision.connection != id(current)
+        or not current.in_atomic_block
+        or len(current.savepoint_ids) < decision.depth
+    ):
+        raise RuntimeError("a relay record is written only by the relay decision it belongs to")
+
+
+def _record(row: RelayOperation | None) -> RelayRecord | None:
     if row is None:
         return None
-    return RecordedRefusal(
+    return RelayRecord(
         kind=row.kind,
         room_id=row.room_id,
         request_sha256=row.request_sha256,
-        status=int(row.refusal_status),
+        status=None if row.refusal_status is None else int(row.refusal_status),
         refusal_kind=row.refusal_kind,
     )
 
 
-def relay_refusal_by_key(*, device_id: UUID, operation_id: UUID) -> RecordedRefusal | None:
-    """The refusal recorded under this device's operation key, if any."""
-    return _refusal(
+def relay_record_by_key(*, device_id: UUID, operation_id: UUID) -> RelayRecord | None:
+    """What this device's operation key names, if Core decided a request under it."""
+    return _record(
         RelayOperation.objects.filter(device_id=device_id, operation_id=operation_id).first()
     )
 
@@ -491,24 +542,38 @@ def relay_refusal_of_request(
     room_id: UUID,
     kind: str,
     request_sha256: str,
-    operation_id: UUID | None = None,
-) -> RecordedRefusal | None:
-    """The refusal recorded for these signed bytes: a commit's under any key, a claim's only
-    under its own key."""
-    rows = RelayOperation.objects.filter(
-        device_id=device_id, room_id=room_id, kind=kind, request_sha256=request_sha256
+) -> RelayRecord | None:
+    """A commit refusal recorded for these signed bytes under any key."""
+    return _record(
+        RelayOperation.objects.filter(
+            device_id=device_id,
+            room_id=room_id,
+            kind=kind,
+            request_sha256=request_sha256,
+            refusal_status__isnull=False,
+        ).first()
     )
-    if kind == "claim":
-        rows = rows.filter(operation_id=operation_id)
-    return _refusal(rows.first())
 
 
 def count_relay_refusals(*, device_id: UUID, room_id: UUID) -> int:
     """How many refusals Core holds for this device in this room (the per-device bound)."""
-    return int(RelayOperation.objects.filter(device_id=device_id, room_id=room_id).count())
+    return int(
+        RelayOperation.objects.filter(
+            device_id=device_id, room_id=room_id, refusal_status__isnull=False
+        ).count()
+    )
 
 
-def record_relay_refusal(
+def count_relay_bindings(*, device_id: UUID, room_id: UUID) -> int:
+    """How many keys of this device in this room are bound to an accepted request."""
+    return int(
+        RelayOperation.objects.filter(
+            device_id=device_id, room_id=room_id, refusal_status__isnull=True
+        ).count()
+    )
+
+
+def record_relay_operation(
     *,
     organisation_id: UUID,
     room_id: UUID,
@@ -516,14 +581,15 @@ def record_relay_refusal(
     operation_id: UUID,
     kind: str,
     base_epoch: int,
-    status: int,
-    refusal_kind: str,
     request_sha256: str,
+    status: int | None,
+    refusal_kind: str = "",
 ) -> None:
-    """Called only by the relay transaction that refused the request, so the record commits or
-    rolls back with it."""
-    if not transaction.get_connection().in_atomic_block:
-        raise RuntimeError("a relay refusal is recorded only inside the relay transaction")
+    """Bind a key to the signed request Core decided under it: accepted (`status` None) or refused.
+
+    Written only inside the relay decision for this room and device, so the record commits or
+    rolls back with the decision that made it."""
+    _owned(room_id, device_id)
     RelayOperation.objects.create(
         organisation_id=organisation_id,
         room_id=room_id,
@@ -532,7 +598,7 @@ def record_relay_refusal(
         kind=kind,
         base_epoch=base_epoch,
         refusal_status=status,
-        refusal_kind=refusal_kind,
+        refusal_kind=refusal_kind if status is not None else "",
         request_sha256=request_sha256,
     )
 

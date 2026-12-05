@@ -10698,9 +10698,11 @@ paths:
         answers this claim by it. The key is checked before any admission, and admission, effect and any refusal record
         happen in one transaction. A device that takes no part in the room gets the same 404 as for an absent room, and
         nothing is recorded for it. A participant''s refusal is recorded for this key and answered again to it. A claim
-        Core accepted stays accepted and is never recorded as refused: once the room has passed its epoch, or the
-        package bytes have expired or been taken, the same signed request gets 410 package-unavailable; once the target
-        device is no longer active, a final 404. An expired claim keeps its slot at its epoch: the claimer moves the room
+        Core accepted stays accepted and is never recorded as refused. Asked again, it is answered under current
+        admission (a caller no longer allowed to claim gets 403, nothing recorded): once the target device is no longer
+        active, a final 404; otherwise, once the room has passed its epoch, or the package bytes have expired or been
+        taken, 410 package-unavailable. Another request under a key Core has decided is 422 without effect. An expired
+        claim keeps its slot at its epoch: the claimer moves the room
         on (a self-update commit) and claims again at the next epoch. Past the bound of 64 kept refusals per device and
         room, a refusal is not given: 429 operation-cap, without effect, record or any other write, retryable under the
         same key.'
@@ -10829,8 +10831,11 @@ paths:
         readConfidentialOperation answers this commit by its signed request. The key is checked before any admission,
         and admission, effect and any refusal record happen in one transaction; a retry is never answered from a
         stored response. Core recognises an accepted commit by its sender and its commit ciphertext at the next epoch,
-        under any key and any outer signature, and answers it again with the roster Core recorded for it in an MLS
-        room (in a Megolm room, whose rosters Core does not record, the roster the presented request names). A device
+        under any key and any outer signature, and answers it again under current admission (a signer no longer
+        allowed to write gets 403, nothing recorded) without any other change, with the roster Core recorded for it.
+        Without that evidence (a Megolm room, whose rosters Core does not record, or an MLS epoch carried over from
+        before Core recorded them) the answer carries no roster: Core never asserts one it did not admit. Another
+        request under a key Core has decided is 422 without effect. A device
         that takes no part in the room gets the same 404 as for an absent room, and nothing is recorded for it. A
         participant''s refusal is final for those signed bytes under any key while the room has not passed their epoch;
         afterwards the epoch check refuses them. Past the bound of 64 kept refusals per device and room, a refusal is
@@ -11256,7 +11261,9 @@ paths:
         This POST only reads; it takes no Idempotency-Key and is never replayed. accepted means Core accepted that
         request under any key (for a commit, the same commit ciphertext from this device at the next epoch, whatever
         the outer signature), with the resulting epoch, commit sequence and SHA-256 of the commit ciphertext, or the
-        claimed KeyPackage and target device. It holds after the KeyPackage bytes are gone. refused with reason refused
+        claimed KeyPackage and target device. It holds after the KeyPackage bytes are gone, and whatever the caller may
+        do now; the read is historical, the POST applies current admission. The key's own record answers first, as for
+        the POST, so a key Core bound to other signed bytes reads refused with status 422. refused with reason refused
         is a recorded refusal (for a commit, of those signed bytes under any key; for a claim, of this key). refused
         with reason superseded means the room has passed the request's epoch through a commit Core holds that is not
         these bytes, so they can never be accepted. Otherwise the answer is a uniform 404 not-found, the same for
@@ -11264,7 +11271,9 @@ paths:
         commit that passed it missing), for another device's request, and for a missing, bad or foreign device proof,
         which is checked before any lookup, and for a device that takes no part in the room, whether or not the room
         exists; publishing the same request again under the same key decides it. The read writes and locks nothing (no
-        replay entry, nonce, refusal, counter, rekey barrier or room timestamp) and the proof has no freshness window,
+        replay entry, nonce, refusal, counter, rekey barrier or room timestamp; no privacy fence, workspace,
+        organisation or room lock, so it never waits on a writer and never answers 503 for one) and the proof has no
+        freshness window,
         so the same body reads the same answer later. A discriminator or request of the wrong JSON type is 400. A
         refusal is kept while the room has not passed its request's epoch; one
         device keeps at most 64 refusals in one room, and past that bound Core refuses without effect or record with
@@ -15702,6 +15711,8 @@ components:
         per operation and kept across every retry of it. It is the Idempotency-Key, but Core keeps no replay entry for
         it: every attempt is answered from Core's ground truth for its signed request, and readConfidentialOperation
         answers the operation by it at any time. Any other key is refused with 400 before any admission or effect.
+        A key names one signed request: once Core has accepted or refused a request under it, another request under
+        the same key is refused with 422, without effect or record.
       schema:
         type: string
         format: uuid
@@ -27325,7 +27336,6 @@ components:
       - commitEnvelopeId
       - commitSequence
       - headSequence
-      - deviceIds
       - commitSha256
       properties:
         commitSha256:
@@ -27352,6 +27362,9 @@ components:
           maximum: 9007199254740991
         deviceIds:
           type: array
+          description: The roster Core admitted with this commit. Absent when an accepted commit is answered again and
+            Core holds no accepted roster evidence for it (a Megolm room, or an MLS epoch carried over from before Core
+            recorded rosters); the client then relies on the roster of its own staged commit, which commitSha256 binds.
           minItems: 1
           maxItems: 128
           items:

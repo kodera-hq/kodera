@@ -1247,7 +1247,8 @@ N4_VERSION = "0.73.0"
 # Rebound at 0.70.0: WorkspaceImportSource and CoexistenceBridgeSource add Google Drive and Microsoft Teams; N4 assurance guards unchanged.
 # Rebound at 0.72.0: publishDeviceVerificationBundle 409 names the next revision; N4 assurance guards unchanged.
 # Rebound at 0.73.0: the confidential relay operation read, its outcome schemas and the commit and claim answers; N4 assurance guards unchanged.
-N4_OLD_CONTRACT = "ff5b3c4cc39955693021f7db959ae67ce17f2ba169e1d7e77b804d27344ec159"
+# Rebound at 0.73.0: key binding (422), current admission on accepted retries, an optional commit roster and a lock-free read; N4 assurance guards unchanged.
+N4_OLD_CONTRACT = "5b791133c830278d7210c93d418f699ca176a5a91351c9d783d9d1e37af37fbe"
 # Rebound at 0.20.0 (2026-10-22): CONVENTIONS.md §6 gains the order-in-progress and invoice-issued rows and a changelog line.
 # Rebound at 0.24.0 (2026-10-22): CONVENTIONS.md §6's invoice-issued row narrowed, and a changelog line.
 # Rebound at 0.28.0: CONVENTIONS.md §6 gains the identity-unknown row and a changelog line.

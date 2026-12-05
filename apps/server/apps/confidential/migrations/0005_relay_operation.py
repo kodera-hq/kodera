@@ -1,13 +1,15 @@
-"""Durable refusals of commits and KeyPackage claims by operation ID, with privacy erasure.
+"""Durable key bindings and refusals of commits and KeyPackage claims, with privacy erasure.
 
 Core answers a relay operation's outcome after its idempotency replay window has passed:
 acceptance from the signed commit envelope or the KeyPackage claim record, a refusal from these
-rows. Rows hold identifiers and digests only. Organisation erasure deletes them first; the
+rows. Each row binds its key to the one signed request it named, accepted (no refusal status) or
+refused. Rows hold identifiers and digests only. Organisation erasure deletes them first; the
 organisation and person purge and inventory functions are replaced only over the exact bodies
 that `0003_key_backup_archive` installed, and the reverse restores those bodies byte for byte.
 Person erasure deletes the rows of the person's devices: the erased membership is refused before
-any late copy could be recorded. A row is pruned only once its room has passed the epoch its
-signed request names, when that request can no longer be accepted.
+any late copy could be recorded. A refusal is pruned only once its room has passed the epoch its
+signed request names, when that request can no longer be accepted; a binding of an accepted
+request is never pruned, only erased.
 """
 
 import django.db.models.deletion
@@ -29,11 +31,13 @@ SET search_path=pg_catalog,public,pg_temp AS $$
 BEGIN
  IF TG_OP='DELETE' THEN
   -- Erasure of the organisation, or of the person whose device sent the operation; otherwise
-  -- only a refusal whose room has passed the epoch its signed request names is pruned.
+  -- only a refusal whose room has passed the epoch its signed request names is pruned. A key's
+  -- binding to an accepted request is kept until erasure.
   IF NOT public.privacy_erasure_context(OLD.organisation_id)
    AND NOT EXISTS(SELECT 1 FROM public.e2ee_device d JOIN public.orgs_membership m ON m.id=d.membership_id
                   WHERE d.id=OLD.device_id AND public.privacy_account_context(m.user_id))
-   AND NOT EXISTS(SELECT 1 FROM public.e2ee_room r WHERE r.id=OLD.room_id AND r.epoch>OLD.base_epoch)
+   AND NOT (OLD.refusal_status IS NOT NULL
+            AND EXISTS(SELECT 1 FROM public.e2ee_room r WHERE r.id=OLD.room_id AND r.epoch>OLD.base_epoch))
   THEN RAISE EXCEPTION 'relay operation deletion requires privacy erasure worker context or a passed epoch' USING ERRCODE='23514'; END IF;
   RETURN OLD;
  END IF;
@@ -50,13 +54,13 @@ BEGIN
 END $$;
 
 -- The API role holds no DELETE on the table: it prunes through this function, which removes
--- only the rows the guard would also let go, those whose room has passed their request's epoch.
+-- only the rows the guard would also let go: refusals whose room has passed their request's epoch.
 CREATE FUNCTION public.confidential_prune_relay_operations(scope uuid) RETURNS bigint LANGUAGE plpgsql SECURITY DEFINER
 SET search_path=pg_catalog,public,pg_temp AS $$
 DECLARE n bigint;
 BEGIN
  DELETE FROM public.confidential_relayoperation o USING public.e2ee_room r
-  WHERE o.room_id=scope AND r.id=scope AND r.epoch>o.base_epoch;
+  WHERE o.room_id=scope AND r.id=scope AND r.epoch>o.base_epoch AND o.refusal_status IS NOT NULL;
  GET DIAGNOSTICS n=ROW_COUNT;
  RETURN n;
 END $$;
@@ -220,7 +224,7 @@ class Migration(migrations.Migration):
                 ('operation_id', models.UUIDField()),
                 ('kind', models.TextField()),
                 ('base_epoch', models.BigIntegerField()),
-                ('refusal_status', models.PositiveSmallIntegerField()),
+                ('refusal_status', models.PositiveSmallIntegerField(null=True)),
                 ('refusal_kind', models.TextField(default='')),
                 ('request_sha256', models.TextField()),
                 ('device', models.ForeignKey(on_delete=django.db.models.deletion.RESTRICT, related_name='relay_operations', to='e2ee.device')),
@@ -229,7 +233,7 @@ class Migration(migrations.Migration):
             ],
             options={
                 'indexes': [models.Index(fields=['device', 'room', 'request_sha256'], name='relay_operation_request')],
-                'constraints': [models.UniqueConstraint(fields=('device', 'operation_id'), name='relay_operation_unique'), models.CheckConstraint(condition=models.Q(('base_epoch__gte', 0), ('kind__in', ['commit', 'claim']), ('refusal_status__gte', 400), ('refusal_status__lte', 499), ('request_sha256__regex', '^[0-9a-f]{64}$')), name='relay_operation_refusal')],
+                'constraints': [models.UniqueConstraint(fields=('device', 'operation_id'), name='relay_operation_unique'), models.CheckConstraint(condition=models.Q(kind__in=['commit', 'claim'], base_epoch__gte=0, request_sha256__regex='^[0-9a-f]{64}$') & (models.Q(refusal_status__isnull=True, refusal_kind='') | models.Q(refusal_status__gte=400, refusal_status__lte=499)), name='relay_operation_refusal')],
             },
         ),
 

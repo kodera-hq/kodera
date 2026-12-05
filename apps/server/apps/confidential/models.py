@@ -81,14 +81,16 @@ class KeyBackupArchive(StoredModel):
 
 
 class RelayOperation(StoredModel):
-    """A refusal of one device's commit or KeyPackage claim, by its operation ID.
+    """What one device's commit or KeyPackage claim key names, and Core's refusal of it.
 
-    Written in the transaction that refused the operation and never updated, so Core can answer
-    "what happened to this operation" after its idempotency replay window has passed. Acceptance
-    is never stored here: Core reads it from the signed commit envelope or the KeyPackage's claim
-    record, which outlive any outcome row. A refusal is kept while its signed request could
-    still be accepted, that is until the room passes the epoch the request names. Identifiers
-    and digests only: no KeyPackage, roster, commit body or other ciphertext is kept here.
+    A key names one signed request. Core records that binding when it accepts the request
+    (`refusal_status` empty) or refuses it (the refusal, its final answer), in the relay
+    transaction that decided it, and never updates it. Acceptance itself is read from the signed
+    commit envelope or the KeyPackage's claim record, which outlive any row here; the binding only
+    stops the key from naming other bytes. A refusal is kept while its signed request could still
+    be accepted, that is until the room passes the epoch the request names; a binding of an
+    accepted request is kept until erasure. Identifiers and digests only: no KeyPackage, roster,
+    commit body or other ciphertext is kept here.
     """
 
     organisation = models.ForeignKey("orgs.Organisation", on_delete=models.RESTRICT)
@@ -100,7 +102,8 @@ class RelayOperation(StoredModel):
     kind = models.TextField()
     # The epoch the signed request names (the room's epoch when the request names none).
     base_epoch = models.BigIntegerField()
-    refusal_status = models.PositiveSmallIntegerField()
+    # Empty for an accepted request; otherwise the refusal Core gave it.
+    refusal_status = models.PositiveSmallIntegerField(null=True)
     refusal_kind = models.TextField(default="")
     # SHA-256 of the request's Ed25519 signature: the same signed bytes under any key.
     request_sha256 = models.TextField()
@@ -114,9 +117,11 @@ class RelayOperation(StoredModel):
                 condition=models.Q(
                     kind__in=["commit", "claim"],
                     base_epoch__gte=0,
-                    refusal_status__gte=400,
-                    refusal_status__lte=499,
                     request_sha256__regex=r"^[0-9a-f]{64}$",
+                )
+                & (
+                    models.Q(refusal_status__isnull=True, refusal_kind="")
+                    | models.Q(refusal_status__gte=400, refusal_status__lte=499)
                 ),
                 name="relay_operation_refusal",
             ),

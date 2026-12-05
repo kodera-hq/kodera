@@ -19,6 +19,7 @@ from test_e2ee_relay_privacy import account_cutoff
 from test_intake_writer_role import acting_as
 from workspace_safety.test_moderation import world as world
 
+from apps.confidential.models import RelayOperation
 from apps.e2ee import services
 from apps.e2ee.models import Device, Envelope, KeyPackage, Participant, Room
 from apps.orgs.account_erasure_services import purge_account_core
@@ -115,11 +116,17 @@ def test_captured_claim_proof_cannot_consume_a_new_package_after_epoch_advance(
         assert snapshot() == before
         # Under a new key the signed claim is still answered as accepted at its epoch, but
         # its package bytes are gone: it never consumes the newer package.
-        stale = raw_post(relay, http, suffix, signed, str(uuid4()))
+        fresh_key = str(uuid4())
+        stale = raw_post(relay, http, suffix, signed, fresh_key)
         assert stale.status_code == 410, stale.content
         assert stale.json()["type"].endswith("/package-unavailable")
-        # No replay record either: nothing about the request is kept, and nothing changes.
-        assert snapshot() == before
+        # No refusal is recorded and nothing changes: the new key is only bound to the accepted
+        # bytes it presented (no status), so it can name no other request.
+        bound = RelayOperation.objects.get(operation_id=fresh_key)
+        assert bound.refusal_status is None and bound.kind == "claim"
+        after = list(snapshot())
+        after[7] -= 1
+        assert tuple(after) == before
         first.refresh_from_db()
         second.refresh_from_db()
         assert first.package is None and first.discarded_at is not None

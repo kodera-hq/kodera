@@ -127,31 +127,51 @@ window (`confidential.RelayOperation`, `readConfidentialOperation`, contract 0.7
   permission), applies it and records a refusal in one transaction, so no admission write (the
   rekey barrier, a package discard) is kept unless that transaction commits. A refusal found at
   admission is recorded like a refusal by the effect.
-- Participation is checked before anything else about the room: a device that is not an active
-  participant gets the uniform 404 `not-found`, nothing is recorded, and the answer does not
-  differ between an existing room and an absent one, nor with the refusal cap.
+- Participation is checked before anything else about the room, and before any fence that
+  depends on the room's participants: a device that is not an active participant gets the
+  uniform 404 `not-found`, nothing is recorded, and the answer (status, body and headers) does
+  not differ between an existing room and an absent one, with the refusal cap, or while another
+  participant's privacy fence is held.
+- Each key names one signed request. The first request Core decides under a key, accepted or
+  refused, binds the key to that request's SHA-256 in `RelayOperation` (an acceptance is a row
+  without a refusal status: never pruned, erased with the device's rows). Another request under
+  a bound key is refused with 422 without any effect, and is not recorded over the binding; the
+  read answers it as refused with status 422. Rows of `RelayOperation` are written only inside
+  the relay's own decision context: any other transaction that tries is refused.
 - Acceptance is never stored as an outcome row. A commit is accepted exactly when the room holds
   a commit envelope for the next epoch from the same device with the same MLS ciphertext; the
   outer Ed25519 signature is not part of that identity, so the same MLS commit signed again (a
   roster listed in another order) reads as the same accepted commit. A claim is accepted exactly
   when the KeyPackage's claim record names this device, target and epoch. Both outlive any
-  refusal record and the package bytes. An accepted commit published again under any key is
-  answered again with the roster Core recorded for that epoch in an MLS room (a Megolm room's
-  rosters are not recorded, so there it is the roster the presented request names, which its
-  device signed) and the SHA-256 of its ciphertext (`commitSha256`). An accepted claim at the current epoch is answered again under any key with
-  the same package while its bytes are held; once they are gone (a later epoch or expiry) the
-  same request gets 410 `package-unavailable`, never a refusal. If the target is no longer an
-  active device, an accepted claim at the current epoch gets a final 404 `not-found`: the client
-  settles the claim and stops the add. An expired claim keeps its slot, so a new claim at the
-  same epoch also gets 410; the claimer publishes a self-update commit and claims at the next
-  epoch.
+  refusal record and the package bytes. An accepted request published again is answered under
+  current admission: a signer or claimant no longer allowed to write (a mute, a lost
+  permission) gets 403 and nothing is recorded; otherwise the answer runs no effect and no
+  package maintenance. An accepted commit is answered with the SHA-256 of its ciphertext
+  (`commitSha256`) and the roster Core recorded as accepted for that epoch in an MLS room;
+  without that evidence (a Megolm room, whose rosters Core does not record, or an MLS epoch the
+  `0004` migration carried over unaccepted) the answer names no roster, and never the one the
+  presented request names. An accepted claim is answered again under any key with the same
+  package while its bytes are held and the room is at its epoch. If the target is no longer an
+  active device, an accepted claim gets a final 404 `not-found` at any epoch: the client
+  settles the claim and stops the add. Otherwise, once the bytes are gone (a later epoch or
+  expiry) the same request gets 410 `package-unavailable`, never a refusal. An expired claim
+  keeps its slot: a new claim at the same epoch, by the same claimant or another, gets 410
+  `package-unavailable` (recorded for the new key), while a live claim of another claimant
+  gets 409. On the typed 410 the claimer publishes a self-update commit and claims at the next
+  epoch. Liveness is bounded per add, not across claimants: Core takes no lock between them, so
+  an authorised admin who keeps claiming a target ahead of another can delay that other admin's
+  adds for as long as it keeps doing so (each time spending one of the target's packages under
+  its own device); it cannot make an add accept anything wrong, and ending the delay is an
+  administrative act.
 - A refusal, by the effect or at admission (a mute or a lost permission, once the request's
   device proof verifies), is recorded with the epoch the signed request names and the SHA-256 of
   its signature. A commit refusal is final for those signed bytes under any key: the same bytes
   under another key are refused again and recorded for that key. A claim refusal is final for
   its key; a claim never changes the group, so a new key may claim once a package exists.
   Nothing is recorded for a request whose epoch the room has passed (the epoch check refuses it
-  for good) or for a request Core already accepted. Past 64 refusals for one device in one room a
+  for good) or for a request Core already accepted. When a recorded refusal is answered again,
+  any rekey barrier that attempt observed (an inactive participant) is kept, so the refusal's
+  replay never rolls back an observed barrier. Past 64 refusals for one device in one room a
   refusal cannot be kept, so it is not given: Core answers the retryable 429 `operation-cap`,
   and the transaction rolls back, so nothing that attempt observed or wrote is kept and the same
   request under the same key runs again later and may be accepted then.
@@ -163,8 +183,11 @@ window (`confidential.RelayOperation`, `readConfidentialOperation`, contract 0.7
   has no freshness window, so the same body reads the same answer later. It takes no
   `Idempotency-Key` (`x-kodera-read-only`), and its body shape is refused by the relay POSTs as
   theirs is by it; an `operation` or `request` of the wrong type is a 400, an unknown operation
-  name a 422. The read takes no lock and writes nothing, the rekey barrier included, so it can be
-  repeated at any time; it reads committed state only. The answers are:
+  name a 422. The read takes no lock and writes nothing, the rekey barrier included: no privacy
+  fence, no workspace, organisation or room row lock and nothing taken `NOWAIT`, so it never
+  waits on a writer and never answers 503 for one. It can be repeated at any time and reads
+  committed state only. It is historical: `accepted` holds whatever the caller may do now, while
+  the POST applies current admission. The answers are:
   - `accepted`: Core accepted those signed bytes (commit) or that claim, under any key;
   - `refused` (`reason: refused`): a recorded refusal of those bytes (commit) or of this key (claim);
   - `refused` (`reason: superseded`): nothing accepted and the room has passed the request's
