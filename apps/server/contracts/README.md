@@ -568,3 +568,4 @@ the error and label-refusal assertions. Every remaining override has a deletion 
   adds `markdown` for bounded Markdown ZIP archive preview and native document import.
 
 - `core-api.openapi.yaml` 0.70.0 → 0.71.0: permanent admin channel deletion, live category role overrides and child-channel synchronization. Deletion releases structure slots and clears profile references; delegated replacements enforce existing and proposed role/capability ceilings.
+- `core-api.openapi.yaml` 0.71.0 → 0.72.0, additive: a stale `revision` on `publishDeviceVerificationBundle` gets a 409 carrying `X-Kodera-Next-Verification-Revision` (with `Cache-Control`), the next revision Core accepts; the CORS edge exposes it to the Console.

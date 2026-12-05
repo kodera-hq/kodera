@@ -8,7 +8,10 @@ import { act, cleanup, renderHook } from '@testing-library/react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AuthAdapter, AuthSessionSnapshot } from '@/auth/AuthAdapter'
 import { AuthProvider, useAuth } from '@/auth/AuthProvider'
-import { useConfidentialDevice } from '@/features/confidential/device-worker-client'
+import {
+  useConfidentialDevice,
+  useConfidentialDeviceSnapshot,
+} from '@/features/confidential/device-worker-client'
 import type { ConfidentialDeviceClient } from '@/features/confidential/device-worker-client'
 import type {
   DeviceCommandFrame,
@@ -16,14 +19,14 @@ import type {
 } from '@/features/confidential/device-worker-protocol'
 import { parseDeviceCommand } from '@/features/confidential/device-worker-protocol'
 
-import type * as ApiClient from '@/api/client'
-type Binder = (typeof ApiClient)['bindConfidentialDeviceDispatch']
+import type * as DeviceDispatch from '@/api/confidential-device-dispatch'
+type Binder = (typeof DeviceDispatch)['bindConfidentialDeviceDispatch']
 const trace = vi.hoisted(() => ({
   bindings: [] as { args: Parameters<Binder>; close: () => void }[],
   beforeClose: undefined as (() => void) | undefined,
 }))
-vi.mock('@/api/client', async (importOriginal) => {
-  const actual = await importOriginal<typeof ApiClient>()
+vi.mock('@/api/confidential-device-dispatch', async (importOriginal) => {
+  const actual = await importOriginal<typeof DeviceDispatch>()
   return {
     ...actual,
     bindConfidentialDeviceDispatch(...args: Parameters<Binder>) {
@@ -111,6 +114,17 @@ class UnitWorker extends EventTarget implements Worker {
       code,
     })
   }
+  signed(body: Uint8Array): void {
+    const last = this.commands.at(-1)
+    if (!last) throw new Error('UNIT_COMMAND')
+    this.control?.postMessage({
+      version: 1,
+      nonce: this.nonce,
+      rpcId: last.rpcId,
+      kind: 'signed',
+      body,
+    })
+  }
   terminate(): void {
     this.terminations += 1
     this.beforeTerminate?.()
@@ -178,6 +192,23 @@ function authFixture() {
       token = undefined
     },
   }
+}
+/**
+ * Node's MessageChannel deserializes bytes into its own context, not the test realm. Browsers
+ * clone into the receiving realm, so signing tests run the strict byte checks under the
+ * constructors the channel actually produces.
+ */
+async function channelRealmBytes() {
+  const channel = new NativeChannel()
+  const received = new Promise<Uint8Array>((resolve) =>
+    channel.port2.once('message', (value: Uint8Array) => resolve(value))
+  )
+  channel.port1.postMessage(new Uint8Array(1))
+  const sample = await received
+  channel.port1.close()
+  channel.port2.close()
+  vi.stubGlobal('Uint8Array', Object.getPrototypeOf(sample).constructor)
+  vi.stubGlobal('ArrayBuffer', sample.buffer.constructor)
 }
 async function turns() {
   // Captured real function, unaffected by finite fake RPC fuses.
@@ -263,9 +294,50 @@ describe('fixed confidential-device facade', () => {
       'preparePublication',
       'prepareRegistration',
       'restore',
+      'signKeyBackup',
+      'signVerificationBundle',
+      'subscribe',
     ])
     expect(Object.isFrozen(result.current.device)).toBe(true)
     expect(result.current.device.getSnapshot()).toEqual({ phase: 'idle', status: null, code: null })
+  })
+  it('notifies subscribers of the mounted idle snapshot and of later command results', async () => {
+    const auth = authFixture()
+    const seen: string[] = []
+    const { result } = renderHook(
+      () => {
+        const device = useConfidentialDevice('spec-org')
+        const view = useConfidentialDeviceSnapshot(device)
+        seen.push(view.phase)
+        return { device, view }
+      },
+      {
+        wrapper: ({ children }: { children: ReactNode }) => (
+          <AuthProvider adapter={auth.adapter}>{children}</AuthProvider>
+        ),
+      }
+    )
+    // The first render reads `closed`; the mount effect's change must reach React.
+    expect(seen[0]).toBe('closed')
+    await act(turns)
+    expect(result.current.view).toEqual({ phase: 'idle', status: null, code: null })
+    const listener = vi.fn()
+    const unsubscribe = result.current.device.subscribe(listener)
+    const pending = result.current.device.create()
+    const worker = lastWorker()
+    worker.ready()
+    await sent(worker, 1)
+    worker.result(status())
+    await act(turns)
+    expect(await pending).toEqual({ ok: true, status: status() })
+    expect(listener).toHaveBeenCalled()
+    expect(result.current.view).toEqual({ phase: 'ready', status: status(), code: null })
+    unsubscribe()
+    listener.mockClear()
+    result.current.device.close()
+    await act(turns)
+    expect(listener).not.toHaveBeenCalled()
+    expect(result.current.view.phase).toBe('closed')
   })
   it('uses a fixed module URL and two genuinely transferred independent channels, binding transport only', async () => {
     const { result } = mount()
@@ -355,6 +427,67 @@ describe('fixed confidential-device facade', () => {
     await turns()
     expect(await later).toEqual({ ok: true, status: status('admitted') })
     expect(UnitWorker.instances).toHaveLength(1)
+  })
+  it('signs only for an admitted device, sending public input and keeping status unchanged', async () => {
+    await channelRealmBytes()
+    const { result } = mount()
+    const client = result.current.device
+    const worker = await created(client)
+    // Pre-admission: refused locally, nothing crosses the control port.
+    expect(await client.signVerificationBundle(1)).toEqual({ ok: false, code: 'ineligible' })
+    expect(worker.commands).toHaveLength(1)
+    const promote = client.attempt()
+    await sent(worker, 2)
+    worker.result(status('admitted'))
+    await turns()
+    await promote
+    expect(await client.signVerificationBundle(0)).toEqual({ ok: false, code: 'invalid-input' })
+    expect(await client.signKeyBackup(1, new Uint8Array(8))).toEqual({
+      ok: false,
+      code: 'invalid-input',
+    })
+    expect(worker.commands).toHaveLength(2)
+    const capsule = new Uint8Array(64).fill(7)
+    const pending = client.signKeyBackup(2, capsule)
+    await sent(worker, 3)
+    expect(worker.commands.at(-1)).toEqual({
+      version: 1,
+      nonce: worker.nonce,
+      rpcId: 3,
+      kind: 'command',
+      command: 'sign-key-backup',
+      input: { backupEpoch: 2, capsule },
+    })
+    const body = new TextEncoder().encode('{"deviceId":"d"}')
+    worker.signed(body)
+    await turns()
+    expect(await pending).toEqual({ ok: true, body })
+    expect(client.getSnapshot()).toEqual({ phase: 'ready', status: status('admitted'), code: null })
+    const bundle = client.signVerificationBundle(5)
+    await sent(worker, 4)
+    expect(worker.commands.at(-1)?.input).toEqual({ revision: 5 })
+    worker.signed(body)
+    await turns()
+    expect(await bundle).toEqual({ ok: true, body })
+    expect(worker.terminations).toBe(0)
+  })
+  it('treats a status reply to a signing command as a protocol failure', async () => {
+    await channelRealmBytes()
+    const { result } = mount()
+    const client = result.current.device
+    const worker = await created(client)
+    const promote = client.attempt()
+    await sent(worker, 2)
+    worker.result(status('admitted'))
+    await turns()
+    await promote
+    const pending = client.signVerificationBundle(1)
+    await sent(worker, 3)
+    worker.result(status('admitted'))
+    await turns()
+    const outcome = await pending
+    expect(outcome.ok).toBe(false)
+    expect(worker.terminations).toBe(1)
   })
   it.each([
     'storage',

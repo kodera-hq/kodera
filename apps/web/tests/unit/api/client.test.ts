@@ -475,11 +475,11 @@ const nativeWholeClientSource = readNativeSource(
   nativeJoin(import.meta.dirname, '..', '..', '..', 'src', 'api', 'client.ts'),
   'utf8'
 )
-// The bounded source-mutation loader owns the owner-claim module prefix. The
-// independently tested private device dispatcher starts at its own import seam;
-// do not relax the owner's size, syntax, import or mutation guards for it.
+// The bounded source-mutation loader owns the owner-claim module prefix, which ends where the
+// desktop transport begins (the private device dispatcher lives in its own module, tested
+// independently); do not relax the owner's size, syntax, import or mutation guards for it.
 const nativeOwnerSeam =
-  "import { parseDevicePrincipal } from '../features/confidential/device-principal'"
+  '// Keep native transfer and bridge control capacity available during request bursts.'
 if (nativeWholeClientSource.split(nativeOwnerSeam).length !== 2) throw Error('A_LOADER_SEAM')
 const nativeClientSource = nativeWholeClientSource.slice(
   0,

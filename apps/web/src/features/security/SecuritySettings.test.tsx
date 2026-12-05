@@ -4,6 +4,12 @@ import axe from 'axe-core'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import i18n, { ensureNamespaces } from '../../i18n'
 import { clearLocalSessionStorage } from '../../auth/localSession'
+import { ApiProblem } from '../../api/client'
+import {
+  ConfidentialVerificationConflictError,
+  crossSigningSecurityCode,
+  verificationStatement,
+} from '../confidential/confidential-discovery-http'
 import SecuritySettings from './SecuritySettings'
 
 const mocks = vi.hoisted(() => ({
@@ -21,8 +27,22 @@ const mocks = vi.hoisted(() => ({
   getRemote: vi.fn(),
   publishRemote: vi.fn(),
   discardRemote: vi.fn(),
+  publishBundle: vi.fn(),
+  discover: vi.fn(),
+  deviceRestore: vi.fn(),
+  signKeyBackup: vi.fn(),
+  /** Copies taken at call time: the component zeroes its capsule after publication. */
+  signedCapsules: [] as Uint8Array[],
+  signBundle: vi.fn(),
+  deviceSnapshot: { phase: 'idle', status: null, code: null } as {
+    phase: string
+    status: null | { version: 2; state: string; nativeGeneration: number; hostGeneration: number }
+    code: string | null
+  },
   stamp: {},
   listeners: new Set<() => void>(),
+  /** Subscribers of the mocked facade, notified after each action like the real one. */
+  deviceListeners: new Set<() => void>(),
 }))
 vi.mock('../../auth/AuthProvider', () => {
   const lifetime = {
@@ -57,9 +77,47 @@ vi.mock('../confidential/key-backup-http', async (importOriginal) => {
   return {
     ...actual,
     getConfidentialKeyBackup: (...args: unknown[]) => mocks.getRemote(...args),
-    publishConfidentialKeyBackup: (...args: unknown[]) => mocks.publishRemote(...args),
+    publishSignedConfidentialKeyBackup: (...args: unknown[]) => mocks.publishRemote(...args),
     discardConfidentialKeyBackup: (...args: unknown[]) => mocks.discardRemote(...args),
   }
+})
+vi.mock('../confidential/confidential-discovery-http', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>
+  return {
+    ...actual,
+    publishSignedVerificationBundle: (...args: unknown[]) => mocks.publishBundle(...args),
+    discoverConfidentialRoom: (...args: unknown[]) => mocks.discover(...args),
+  }
+})
+vi.mock('../confidential/device-worker-client', async (importOriginal) => {
+  const actual = (await importOriginal()) as Record<string, unknown>
+  const notified =
+    (action: (...args: unknown[]) => Promise<unknown>) =>
+    async (...args: unknown[]) => {
+      try {
+        return await action(...args)
+      } finally {
+        for (const listener of [...mocks.deviceListeners]) listener()
+      }
+    }
+  const facade = {
+    create: vi.fn(),
+    restore: notified((...args) => mocks.deviceRestore(...args)),
+    prepareRegistration: vi.fn(),
+    preparePublication: vi.fn(),
+    attempt: vi.fn(),
+    signKeyBackup: notified((...args) => mocks.signKeyBackup(...args)),
+    signVerificationBundle: notified((...args) => mocks.signBundle(...args)),
+    getSnapshot: () => mocks.deviceSnapshot,
+    subscribe: (listener: () => void) => {
+      mocks.deviceListeners.add(listener)
+      return () => {
+        mocks.deviceListeners.delete(listener)
+      }
+    },
+    close: vi.fn(),
+  }
+  return { ...actual, useConfidentialDevice: () => facade }
 })
 vi.mock('../confidential/key-backup-vault-client', () => ({
   createBackupVaultClient: () => ({
@@ -69,6 +127,63 @@ vi.mock('../confidential/key-backup-vault-client', () => ({
   }),
 }))
 const props = { organisationId: 'org-test', accountId: 'account-test', membershipId: 'member-test' }
+const ORG = '01950000-0000-7000-8000-0000000000a1'
+const OWN_DEVICE = '01950000-0000-7000-8000-000000000001'
+const PEER_DEVICE = '01950000-0000-7000-8000-000000000002'
+const ROGUE_DEVICE = '01950000-0000-7000-8000-000000000003'
+const SILENT_DEVICE = '01950000-0000-7000-8000-000000000004'
+const MEMBER = '01950000-0000-7000-8000-0000000000c1'
+const ROOM = '01950000-0000-7000-8000-0000000000a3'
+const ADMITTED = { version: 2 as const, state: 'published', nativeGeneration: 3, hostGeneration: 8 }
+const b64 = (bytes: Uint8Array) => btoa(String.fromCharCode(...bytes))
+async function unlockDevice(user: ReturnType<typeof userEvent.setup>) {
+  mocks.deviceRestore.mockImplementationOnce(async () => {
+    mocks.deviceSnapshot = { phase: 'ready', status: ADMITTED, code: null }
+    return { ok: true, status: ADMITTED }
+  })
+  await user.click(
+    screen.getByRole('button', { name: 'Unlock this browser’s confidential device' })
+  )
+  expect(
+    await screen.findByText('Unlocked: this browser’s admitted device can sign.')
+  ).toBeInTheDocument()
+}
+async function signedBundle(revision: number, valid = true, deviceId = PEER_DEVICE) {
+  const pair = async () =>
+    (await crypto.subtle.generateKey({ name: 'Ed25519' }, true, [
+      'sign',
+      'verify',
+    ])) as CryptoKeyPair
+  const master = await pair(),
+    selfSigning = await pair()
+  const raw = async (key: CryptoKey) => new Uint8Array(await crypto.subtle.exportKey('raw', key))
+  const bundle = {
+    deviceId,
+    revision,
+    masterKey: b64(await raw(master.publicKey)),
+    selfSigningKey: b64(await raw(selfSigning.publicKey)),
+    signingKey: b64(new Uint8Array(32).fill(9)),
+    membershipId: MEMBER,
+  }
+  const sign = async (key: CryptoKey, purpose: 'self-signing-key' | 'device-verification') =>
+    b64(
+      new Uint8Array(
+        await crypto.subtle.sign(
+          { name: 'Ed25519' },
+          key,
+          verificationStatement(ORG, bundle, purpose)
+        )
+      )
+    )
+  return {
+    ...bundle,
+    crossSigningSignature: valid
+      ? await sign(master.privateKey, 'self-signing-key')
+      : b64(new Uint8Array(64).fill(1)),
+    deviceSignature: await sign(selfSigning.privateKey, 'device-verification'),
+    signature: b64(new Uint8Array(64).fill(3)),
+  }
+}
 const decimal = ['0123', '1234', '2345', '3456', '4567', '5678', '6789', '7890']
 async function start() {
   const user = userEvent.setup()
@@ -105,6 +220,19 @@ beforeEach(async () => {
     publishedAt: '2026-11-24T12:00:00Z',
   })
   mocks.discardRemote.mockResolvedValue({ nextBackupEpoch: 2 })
+  mocks.deviceSnapshot = { phase: 'idle', status: null, code: null }
+  mocks.deviceListeners.clear()
+  mocks.deviceRestore.mockResolvedValue({ ok: false, code: 'restore-required' })
+  mocks.signedCapsules = []
+  mocks.signKeyBackup.mockImplementation(async (backupEpoch: number, capsule: Uint8Array) => {
+    mocks.signedCapsules.push(capsule.slice())
+    return {
+      ok: true,
+      body: new TextEncoder().encode(
+        JSON.stringify({ deviceId: OWN_DEVICE, backupEpoch, capsule: 'c2VhbGVk', signature: 'sig' })
+      ),
+    }
+  })
   vi.stubGlobal(
     'URL',
     class extends URL {
@@ -123,9 +251,7 @@ describe('local security settings', () => {
   it('explains local scope, server storage limitations and full comparison without auto-verification', async () => {
     const { container } = render(<SecuritySettings {...props} />)
     expect(
-      screen.getByText(
-        /Server key-backup storage and durable account cross-signing are not available/
-      )
+      screen.getByText(/Comparing security codes remains a human step over a trusted channel/)
     ).toBeInTheDocument()
     const user = await start()
     expect(mocks.endorse).not.toHaveBeenCalled()
@@ -229,21 +355,30 @@ describe('local security settings', () => {
     const remoteBytes = new Uint8Array(48)
     remoteBytes.set([0x4b, 0x56, 0x4b, 0x42, 0x31])
     mocks.getRemote.mockResolvedValueOnce({ status: 'absent', nextBackupEpoch: 1 })
-    const signer = vi.fn(
-      async ({ backupEpoch, capsule }: { backupEpoch: number; capsule: string }) => ({
-        deviceId: '01950000-0000-7000-8000-000000000001',
-        backupEpoch,
-        capsule,
-        signature: 'B'.repeat(88),
-      })
-    )
-    const { unmount } = render(<SecuritySettings {...props} deviceSigner={signer} />)
+    const { unmount } = render(<SecuritySettings {...props} />)
     const user = await start()
     await user.click(screen.getByRole('button', { name: 'Create encrypted archive' }))
     await user.click(screen.getByRole('checkbox', { name: 'I saved the recovery key separately' }))
+    // Locked device: no server publication, an explanation instead.
+    expect(screen.queryByRole('button', { name: 'Publish sealed backup to server' })).toBeNull()
+    expect(
+      screen.getByText(
+        'Unlock this browser’s confidential device to publish the backup to the server.'
+      )
+    ).toBeInTheDocument()
+    await unlockDevice(user)
     await user.click(screen.getByRole('button', { name: 'Publish sealed backup to server' }))
-    expect(signer).toHaveBeenCalledWith(expect.objectContaining({ backupEpoch: 1 }))
+    expect(mocks.signKeyBackup).toHaveBeenCalledWith(1, expect.any(Uint8Array))
+    expect(mocks.signedCapsules).toEqual([new Uint8Array(48).fill(7)])
     expect(mocks.publishRemote).toHaveBeenCalledTimes(1)
+    const [organisation, body, key] = mocks.publishRemote.mock.calls[0] as [
+      string,
+      Uint8Array,
+      string,
+    ]
+    expect(organisation).toBe('org-test')
+    expect(ArrayBuffer.isView(body)).toBe(true)
+    expect(key).toMatch(/^[0-9a-f-]{36}$/)
     expect(
       await screen.findByText(/Encrypted key backup archive published to server at epoch 1/)
     ).toBeInTheDocument()
@@ -361,16 +496,9 @@ describe('local security settings', () => {
     kvkbEpoch1.set(headerBytes, 9)
     kvkbEpoch1.fill(0xaa, 9 + headerBytes.length)
 
-    const signer = vi.fn(
-      async ({ backupEpoch, capsule }: { backupEpoch: number; capsule: string }) => ({
-        deviceId: '01950000-0000-7000-8000-000000000001',
-        backupEpoch,
-        capsule,
-        signature: 'B'.repeat(88),
-      })
-    )
-    render(<SecuritySettings {...props} deviceSigner={signer} />)
+    render(<SecuritySettings {...props} />)
     const user = await start()
+    await unlockDevice(user)
 
     const file = new File([kvkbEpoch1], 'epoch1.kvkb')
     Object.defineProperty(file, 'arrayBuffer', {
@@ -389,11 +517,154 @@ describe('local security settings', () => {
     await user.click(screen.getByRole('button', { name: 'Create encrypted archive' }))
     await user.click(screen.getByRole('checkbox', { name: 'I saved the recovery key separately' }))
     await user.click(screen.getByRole('button', { name: 'Publish sealed backup to server' }))
-    expect(signer).toHaveBeenCalledWith(expect.objectContaining({ backupEpoch: 1 }))
+    expect(mocks.signKeyBackup).toHaveBeenCalledWith(1, expect.any(Uint8Array))
     expect(mocks.publishRemote).toHaveBeenCalledTimes(1)
     expect(
       await screen.findByText(/Encrypted key backup archive published to server at epoch 1/)
     ).toBeInTheDocument()
     expect(mocks.advanceEpoch).toHaveBeenCalledWith(2)
+  })
+  it('keeps the sealed capsule and its idempotency key when the device refuses or Core conflicts', async () => {
+    mocks.getRemote.mockResolvedValueOnce({ status: 'absent', nextBackupEpoch: 1 })
+    render(<SecuritySettings {...props} />)
+    const user = await start()
+    await user.click(screen.getByRole('button', { name: 'Create encrypted archive' }))
+    await user.click(screen.getByRole('checkbox', { name: 'I saved the recovery key separately' }))
+    await unlockDevice(user)
+    mocks.signKeyBackup.mockResolvedValueOnce({ ok: false, code: 'ineligible' })
+    await user.click(screen.getByRole('button', { name: 'Publish sealed backup to server' }))
+    expect(await screen.findByText(/The operation was refused/)).toBeInTheDocument()
+    expect(mocks.publishRemote).not.toHaveBeenCalled()
+    // Core unreachable: the same capsule is re-signed and retried under the same key.
+    mocks.publishRemote.mockRejectedValueOnce(new Error('network'))
+    await user.click(screen.getByRole('button', { name: 'Publish sealed backup to server' }))
+    await user.click(screen.getByRole('button', { name: 'Publish sealed backup to server' }))
+    expect(await screen.findByText(/published to server at epoch 1/)).toBeInTheDocument()
+    const keys = mocks.publishRemote.mock.calls.map((call) => call[2])
+    expect(keys).toHaveLength(2)
+    expect(keys[0]).toMatch(/^[0-9a-f-]{36}$/)
+    expect(keys[1]).toBe(keys[0])
+    expect(mocks.signKeyBackup).toHaveBeenCalledTimes(3)
+    // The refused first call bypassed the recorder; both retries signed the same capsule.
+    expect(mocks.signedCapsules).toHaveLength(2)
+    expect(mocks.signedCapsules[1]).toEqual(mocks.signedCapsules[0])
+    expect(
+      screen.queryByRole('button', { name: 'Publish sealed backup to server' })
+    ).not.toBeInTheDocument()
+  })
+})
+
+describe('confidential device, cross-signing bundle and room check', () => {
+  it('reports a refused unlock without creating a device', async () => {
+    render(<SecuritySettings {...props} org="community" />)
+    const user = userEvent.setup()
+    expect(
+      screen.getByText('Locked. Unlock it to sign server backups and cross-signing bundles.')
+    ).toBeInTheDocument()
+    await user.click(
+      screen.getByRole('button', { name: 'Unlock this browser’s confidential device' })
+    )
+    expect(await screen.findByText(/The operation was refused/)).toBeInTheDocument()
+    expect(mocks.deviceRestore).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('button', { name: 'Publish cross-signing bundle' })).toBeNull()
+  })
+  it('does not offer signing for a device the server has not admitted', async () => {
+    render(<SecuritySettings {...props} />)
+    const user = userEvent.setup()
+    const pending = {
+      version: 2 as const,
+      state: 'registration-prepared',
+      nativeGeneration: 1,
+      hostGeneration: 2,
+    }
+    mocks.deviceRestore.mockImplementationOnce(async () => {
+      mocks.deviceSnapshot = { phase: 'ready', status: pending, code: null }
+      return { ok: true, status: pending }
+    })
+    await user.click(
+      screen.getByRole('button', { name: 'Unlock this browser’s confidential device' })
+    )
+    expect(
+      await screen.findByText(
+        'This browser’s device is not admitted by the server yet, so it cannot sign.'
+      )
+    ).toBeInTheDocument()
+    expect(screen.queryByRole('button', { name: 'Publish cross-signing bundle' })).toBeNull()
+  })
+  it('publishes a bundle at the revision Core names, shows the own code and verifies room devices', async () => {
+    const own = await signedBundle(3, true, OWN_DEVICE)
+    const encode = (revision: number) =>
+      new TextEncoder().encode(
+        JSON.stringify({
+          deviceId: OWN_DEVICE,
+          revision,
+          masterKey: own.masterKey,
+          selfSigningKey: own.selfSigningKey,
+          crossSigningSignature: own.crossSigningSignature,
+          deviceSignature: own.deviceSignature,
+          signature: own.signature,
+        })
+      )
+    mocks.signBundle.mockImplementation(async (revision: number) => ({
+      ok: true,
+      body: encode(revision),
+    }))
+    mocks.publishBundle
+      .mockRejectedValueOnce(
+        new ConfidentialVerificationConflictError(
+          new ApiProblem({ type: null, status: 409, title: 'Conflict' }),
+          3
+        )
+      )
+      .mockResolvedValueOnce({ deviceId: OWN_DEVICE, revision: 3 })
+    render(<SecuritySettings {...props} organisationId={ORG} />)
+    const user = userEvent.setup()
+    await unlockDevice(user)
+    await user.click(screen.getByRole('button', { name: 'Publish cross-signing bundle' }))
+    expect(
+      await screen.findByText('Cross-signing bundle published (revision 3).')
+    ).toBeInTheDocument()
+    expect(mocks.signBundle.mock.calls.map((call) => call[0])).toEqual([1, 3])
+    const ownCode = await crossSigningSecurityCode(ORG, OWN_DEVICE, own.masterKey)
+    expect(screen.getByLabelText('This device’s security code')).toHaveTextContent(
+      ownCode.join(' ')
+    )
+
+    const peer = await signedBundle(1)
+    const rogue = await signedBundle(2, false, ROGUE_DEVICE)
+    mocks.discover.mockResolvedValueOnce({
+      roomId: ROOM,
+      channelId: ROOM,
+      epoch: 4,
+      algorithm: 'io.kodera.mls.v1',
+      rekeyRequired: true,
+      deviceIds: [OWN_DEVICE, PEER_DEVICE, ROGUE_DEVICE, SILENT_DEVICE],
+      commitSequence: 17,
+      commitDigest: 'd'.repeat(64),
+      acceptedAt: '2026-11-24T12:00:00Z',
+      verificationBundles: [own, peer, rogue],
+    })
+    const check = screen.getByRole('button', { name: 'Check room devices' })
+    expect(check).toBeDisabled()
+    await user.type(screen.getByLabelText('Confidential room or channel ID'), ROOM)
+    await user.click(check)
+    expect(await screen.findByText('Epoch 4, accepted commit 17.')).toBeInTheDocument()
+    expect(mocks.discover).toHaveBeenCalledWith(ORG, ROOM, OWN_DEVICE)
+    expect(
+      screen.getByText('A participant left: the room must rotate its keys before the next message.')
+    ).toBeInTheDocument()
+    const items = screen.getAllByRole('listitem')
+    expect(items.map((item) => item.getAttribute('data-state'))).toEqual([
+      'signed',
+      'signed',
+      'invalid',
+      'missing',
+    ])
+    expect(items[0]).toHaveTextContent('This device')
+    expect(items[0]).toHaveTextContent(ownCode.join(' '))
+    const peerCode = await crossSigningSecurityCode(ORG, PEER_DEVICE, peer.masterKey)
+    expect(items[1]).toHaveTextContent(peerCode.join(' '))
+    expect(items[2]).toHaveTextContent('Bundle signatures invalid: do not trust this device')
+    expect(items[3]).toHaveTextContent('No cross-signing bundle published')
   })
 })
