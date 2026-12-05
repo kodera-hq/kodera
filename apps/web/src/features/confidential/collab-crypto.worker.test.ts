@@ -258,6 +258,62 @@ describe('worker confidential collaboration envelopes', () => {
     sender.close()
     receiver.close()
   })
+  it('rotates KDE1 send authority and retains only one receive epoch for at most 2000ms', async () => {
+    let now = 0
+    const sender = peer(),
+      receiver = createCollabCryptoSession({ ...context, senderClientId: 22 }, secret(), () => now)
+    const late = await sender.seal(body()),
+      expired = await sender.seal(body())
+    const nextSecret = new Uint8Array(32).fill(42)
+    receiver.rotateEpochKey(8, nextSecret, false)
+    sender.rotateEpochKey(8, nextSecret, false)
+    expect(readOuterMeta(await receiver.seal(body())).epoch).toBe(8)
+    now = 1999
+    expect(await receiver.open(late)).toEqual(body())
+    await expect(receiver.open(late)).rejects.toThrow()
+    now = 2000
+    await expect(receiver.open(expired)).rejects.toThrow()
+    const current = await sender.seal(body())
+    receiver.rotateEpochKey(9, new Uint8Array(32).fill(43), true)
+    await expect(receiver.open(current)).rejects.toThrow()
+    await expect(receiver.open(expired)).rejects.toThrow()
+    expect(() => receiver.rotateEpochKey(9, nextSecret, false)).toThrow()
+    sender.close()
+    receiver.close()
+  })
+  it('purges the older retained KDE1 epoch on a second rotation and refuses unknown future epochs', async () => {
+    const sender = peer(),
+      receiver = peer({ senderClientId: 22 })
+    const first = await sender.seal(body())
+    receiver.rotateEpochKey(8, secret(), false)
+    receiver.rotateEpochKey(9, secret(), false)
+    await expect(receiver.open(first)).rejects.toThrow()
+    const future = peer({ epoch: 10 })
+    await expect(receiver.open(await future.seal(body()))).rejects.toThrow()
+    sender.close()
+    receiver.close()
+    future.close()
+  })
+  it('discards KDE1 sends retired during encryption and late opens expiring during decryption', async () => {
+    let now = 0
+    const sender = peer(),
+      receiver = createCollabCryptoSession({ ...context, senderClientId: 22 }, secret(), () => now)
+    const late = await sender.seal(body())
+    receiver.rotateEpochKey(8, secret(), false)
+    const decrypt = crypto.subtle.decrypt.bind(crypto.subtle)
+    const spy = vi.spyOn(crypto.subtle, 'decrypt').mockImplementation(async (...args) => {
+      const output = await decrypt(...args)
+      now = 2000
+      return output
+    })
+    await expect(receiver.open(late)).rejects.toThrow()
+    spy.mockRestore()
+    const pending = sender.seal(body())
+    sender.rotateEpochKey(8, secret(), false)
+    await expect(pending).rejects.toThrow()
+    sender.close()
+    receiver.close()
+  })
   it('refuses importing the worker into a document context', async () => {
     vi.resetModules()
     vi.stubGlobal('window', {})

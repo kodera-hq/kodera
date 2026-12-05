@@ -1027,6 +1027,8 @@ function VoiceCallDockView({
   ) : null
 
   const hasVideo = attachVideo !== undefined && videos.length > 0
+  // An expanded screen or camera takes the participant cards' place on the stage.
+  const hideParticipants = hasVideo && presentation === 'expanded' && placement === 'stage'
   const dockLayout = placement === 'sidebar' ? (narrow ? 'banner' : 'compact') : 'studio'
   const useCompanionDrawer = narrow || placement === 'sidebar' || placement === 'floating'
   const showStageSplitPane =
@@ -1085,6 +1087,9 @@ function VoiceCallDockView({
             dockedClassName={cx(
               'focus-ground-inverse inverse-edge flex w-full flex-col bg-c-inverse text-c-on-inverse',
               dockLayout === 'compact' ? 'h-[56px] justify-center' : '',
+              // With the cards drawn, the dock gives way on a full stage down to their first row;
+              // an expanded video keeps its height instead, and the stage scrolls.
+              dockLayout === 'studio' && !hideParticipants ? 'min-h-0' : '',
               dockLayout === 'banner' ? 'rounded-lg' : ''
             )}
           >
@@ -1233,7 +1238,7 @@ function VoiceCallDockView({
                 asSection={false}
                 layout={dockLayout}
                 detachButtonRef={detachButtonRef}
-                hideParticipants={hasVideo && presentation === 'expanded' && placement === 'stage'}
+                hideParticipants={hideParticipants}
                 localParticipantId={viewerId}
                 previewCamera={call.mode === 'local-preview'}
                 quality={localQuality}
