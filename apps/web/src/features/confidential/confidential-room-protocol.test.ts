@@ -106,6 +106,17 @@ describe('the confidential room port protocol', () => {
     const roster = [{ deviceId: DEVICE, publicKey: new Uint8Array(32) }]
     expect(() => parseRoomRequest({ op: 'rejoin', roomId: ROOM, welcome, roster })).toThrow()
   })
+  it('carries a self-update request with its roster only', () => {
+    const roster = [{ deviceId: DEVICE, publicKey: new Uint8Array(32) }]
+    expect(parseRoomRequest({ op: 'rotate', roomId: ROOM, roster })).toEqual({
+      op: 'rotate',
+      roomId: ROOM,
+      roster,
+    })
+    expect(() => parseRoomRequest({ op: 'rotate', roomId: ROOM })).toThrow()
+    // A self-update adds nobody: a request naming peers is refused.
+    expect(() => parseRoomRequest({ op: 'rotate', roomId: ROOM, roster, peers: [] })).toThrow()
+  })
   it('refuses unknown operations, extra keys and inherited fields', () => {
     expect(() => parseRoomRequest({ op: 'export', roomId: ROOM })).toThrow()
     expect(() => parseRoomRequest({ op: 'create', roomId: ROOM, seed: 'x' })).toThrow()

@@ -56,6 +56,7 @@ export interface RoomHandle {
     roster: unknown
   ): Promise<unknown>
   addMembers(peers: unknown, roster: unknown): Promise<unknown>
+  rotateEpoch(roster: unknown): Promise<unknown>
   pendingCommit(): unknown
   confirmPendingCommit(id: unknown, sequence: unknown): Promise<unknown>
   abortPendingCommit(id: unknown, roster: unknown): Promise<unknown>
@@ -760,6 +761,8 @@ export class ConfidentialRoomEngine {
         return this.#restore(request.roomId, request.roster)
       case 'add':
         return this.#addMembers(request.roomId, request.peers, request.roster)
+      case 'rotate':
+        return this.#rotate(request.roomId, request.roster)
       case 'confirm': {
         const { handle } = await this.#live(request.roomId)
         // The watermark rides in the checkpoint write that finalizes the change: a restart never
@@ -963,6 +966,16 @@ export class ConfidentialRoomEngine {
       })),
       authorised
     )
+    this.#fence()
+    const pending = this.#pendingCommit(handle)
+    if (!pending) refuse('conflict')
+    return this.#state(handle.epoch(), pending)
+  }
+
+  /** Stage a self-update commit over the authorised roster (no proposals, no Welcome). */
+  async #rotate(roomId: string, roster: readonly RoomRosterEntry[]): Promise<RoomReply> {
+    const { handle } = await this.#live(roomId)
+    await handle.rotateEpoch(this.#roster(roster))
     this.#fence()
     const pending = this.#pendingCommit(handle)
     if (!pending) refuse('conflict')

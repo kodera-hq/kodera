@@ -376,6 +376,38 @@ describe('the confidential channel panel', () => {
     expect(http.claimConfidentialRoomKeyPackage.mock.calls[3]![3]).not.toBe(keys[0])
   })
 
+  it('never reads or uses a settled claim key again, even once Core would answer it accepted', async () => {
+    const { channelRoomRelay } = await import('./confidential-channel-room')
+    device.signClaimKeyPackage.mockResolvedValue({ ok: true, body: new Uint8Array([123, 125]) })
+    const relay = channelRoomRelay({
+      organisationId: ORG_ID,
+      channelId: CHANNEL,
+      roomId: ROOM,
+      deviceId: A,
+      membershipId: MEMBER_A,
+      device: device as unknown as DeviceWorkerClient.ConfidentialDeviceClient,
+    })
+    // Key A is refused and settled; key B then carries the same signed claim and is accepted.
+    http.claimConfidentialRoomKeyPackage.mockRejectedValueOnce(new Error('refused'))
+    await expect(relay.claim(B, 7)).rejects.toThrow('refused')
+    await relay.settleClaim!(B, 7)
+    // Once A's refusal is pruned, Core would read A as accepted (B's claim): A is never read.
+    http.readConfidentialOperation.mockResolvedValue({ outcome: 'accepted' })
+    const reads = http.readConfidentialOperation.mock.calls.length
+    expect(await relay.claimOutcome(B, 7)).toBeNull()
+    expect(http.readConfidentialOperation.mock.calls).toHaveLength(reads)
+    http.claimConfidentialRoomKeyPackage.mockResolvedValue({})
+    await relay.claim(B, 7)
+    const keys = http.claimConfidentialRoomKeyPackage.mock.calls.map((call) => call[3])
+    expect(keys[1]).not.toBe(keys[0])
+    // Only the live key B is ever read again; A stays settled.
+    await relay.claimOutcome(B, 7)
+    expect(http.readConfidentialOperation.mock.calls.at(-1)![2]).toBe(keys[1])
+    expect(
+      http.readConfidentialOperation.mock.calls.slice(reads).map((call) => call[2])
+    ).not.toContain(keys[0])
+  })
+
   it('refuses a claim whose operation key storage cannot keep, before signing or sending', async () => {
     const { channelRoomRelay, ConfidentialDeviceUnavailableError } =
       await import('./confidential-channel-room')
