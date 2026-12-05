@@ -736,6 +736,79 @@ describe('worker encoded media encryption', () => {
     bob.close()
   })
 
+  it('wipes a root derived after retirement and refuses material completed for a retired slot', async () => {
+    const sender = createSFrameMediaSession(context, secret())
+    const derive = crypto.subtle.deriveBits.bind(crypto.subtle)
+    const derived: ArrayBuffer[] = []
+    const spy = vi.spyOn(crypto.subtle, 'deriveBits').mockImplementation(async (...args) => {
+      const output = await derive(...args)
+      derived.push(output)
+      sender.close()
+      return output
+    })
+    try {
+      await expect(sender.seal(body(), 'audio')).rejects.toThrow()
+      expect(derived).toHaveLength(1)
+      expect(new Uint8Array(derived[0]!).every((byte) => byte === 0)).toBe(true)
+    } finally {
+      spy.mockRestore()
+      sender.close()
+    }
+
+    const other = createSFrameMediaSession(context, secret())
+    await other.seal(body(), 'audio')
+    const salts: Uint8Array[] = []
+    const slice = Uint8Array.prototype.slice
+    const sliceSpy = vi.spyOn(Uint8Array.prototype, 'slice').mockImplementation(function (
+      this: Uint8Array,
+      start?: number,
+      end?: number
+    ) {
+      const output = Reflect.apply(slice, this, [start, end]) as Uint8Array<ArrayBuffer>
+      if (start === 32 && end === 44) salts.push(output)
+      return output
+    })
+    const later = vi.spyOn(crypto.subtle, 'deriveBits').mockImplementation(async (...args) => {
+      const output = await derive(...args)
+      other.close()
+      return output
+    })
+    try {
+      await expect(other.seal(body(), 'video')).rejects.toThrow()
+      expect(salts).toHaveLength(1)
+      expect(salts[0]!.every((byte) => byte === 0)).toBe(true)
+    } finally {
+      later.mockRestore()
+      sliceSpy.mockRestore()
+      other.close()
+    }
+  })
+
+  it('refuses a retained SFrame epoch if its grace window expires while decrypting', async () => {
+    let now = 0
+    const sender = createSFrameMediaSession(context, secret())
+    const receiver = createSFrameMediaSession(
+      { ...context, participantIdentity: 'remote' },
+      secret(),
+      { now: () => now }
+    )
+    const late = await sender.seal(body(), 'audio')
+    await receiver.rotateEpochKey(8, new Uint8Array(32).fill(42))
+    const decrypt = crypto.subtle.decrypt.bind(crypto.subtle)
+    const spy = vi.spyOn(crypto.subtle, 'decrypt').mockImplementation(async (...args) => {
+      const output = await decrypt(...args)
+      now = 2000
+      return output
+    })
+    try {
+      await expect(receiver.open(late, 'audio', context.participantIdentity)).rejects.toThrow()
+    } finally {
+      spy.mockRestore()
+      sender.close()
+      receiver.close()
+    }
+  })
+
   it('derives distinct SFrame keys and ciphertexts across session restarts in the same epoch and rejects zero or duplicate sender generations', async () => {
     const sharedSecret = secret()
     expect(() =>

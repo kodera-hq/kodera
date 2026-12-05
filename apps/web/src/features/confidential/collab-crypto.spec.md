@@ -4,7 +4,7 @@ Status: Implemented client capability; server session discovery and encrypted re
 
 ## Contract
 
-A dedicated worker owns each confidential collaboration epoch. Main-thread consumers receive
+A dedicated worker owns each confidential collaboration session and its bounded epoch slots. Main-thread consumers receive
 only `ConfidentialCollabCipher`: public context, active state, seal/open operations and close.
 The worker receives its 32-byte epoch secret exclusively through a transferred `MessagePort`.
 The worker-side session and port factories support deterministic protocol verification and future
@@ -37,3 +37,15 @@ coverage lives with `collabSession`.
 This is a client cryptographic capability, not a Core MLS discovery endpoint or a claim of verified
 human cross-signing. Existing ordinary collaboration server endpoints do not understand `KDE1`;
 a confidential-capable relay and authenticated epoch source must explicitly provision the capability.
+
+## Room handoff and rollover
+
+The worker-only [room handoff contract](collab-crypto-handoff.spec.md) provisions native exports
+with `kodera-docs-collab-v1`. A current epoch sends; one preceding receive slot survives for at
+most 2000 ms, with immediate purge on installed member-removal rotation. Unknown epochs refuse
+without export or fallback. Unavailable epochs and operations invalidated by rotation return a
+typed non-fatal `CollabFrameDroppedError`; the worker and client remain available for subsequent
+frames. Integrity/replay/authority failures still close that consumer. Pages ignores typed drops
+while its granted authority matches; epoch mismatch still quarantines that Pages consumer.
+Public epoch notifications update the client getter; existing Pages
+relay grants still require a matching new session after epoch change.

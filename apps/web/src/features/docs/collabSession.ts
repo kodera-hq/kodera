@@ -1,4 +1,7 @@
-import type { ConfidentialCollabCipher } from '../confidential/collab-crypto-client'
+import {
+  CollabFrameDroppedError,
+  type ConfidentialCollabCipher,
+} from '../confidential/collab-crypto-client'
 import { permitsPlaintext, type RoomBoundary } from '../confidential/room-boundary'
 import * as decoding from 'lib0/decoding'
 import * as encoding from 'lib0/encoding'
@@ -854,7 +857,8 @@ export class CollabSessionController {
           throw new Error('invalid protected checkpoint envelope')
         }
         socket.send(sealed)
-      } catch {
+      } catch (error) {
+        if (error instanceof CollabFrameDroppedError && this.hasCipherAuthority()) return
         if (this.ws === socket) this.quarantine()
       } finally {
         checkpointPlain?.fill(0)
@@ -885,7 +889,8 @@ export class CollabSessionController {
           throw new Error('invalid protected envelope')
         }
         socket.send(sealed)
-      } catch {
+      } catch (error) {
+        if (error instanceof CollabFrameDroppedError && this.hasCipherAuthority()) return
         if (this.ws === socket) this.quarantine()
       } finally {
         owned.fill(0)
@@ -971,7 +976,8 @@ export class CollabSessionController {
         if (this.role === 'editor' && this.uncompactedUpdates >= CONFIDENTIAL_COMPACT_THRESHOLD) {
           this.compactConfidentialCheckpoint()
         }
-      } catch {
+      } catch (error) {
+        if (error instanceof CollabFrameDroppedError && this.hasCipherAuthority()) return
         if (this.ws === socket) this.quarantine()
       } finally {
         plaintext?.fill(0)

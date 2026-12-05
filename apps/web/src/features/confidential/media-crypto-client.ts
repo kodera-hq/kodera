@@ -102,21 +102,37 @@ export async function createConfidentialMediaSession(
     resolveReady = resolve
     rejectReady = reject
   })
+  let retirementTimer: ReturnType<typeof setTimeout> | undefined
+  const finishRetirement = () => {
+    clearTimeout(retirementTimer)
+    channel.port1.close()
+    worker.terminate()
+  }
   const close = () => {
     if (!active) return
     active = false
     clearTimeout(startupTimer)
     rejectReady(new Error('Confidential media closed.'))
     rejectEnabled?.(new Error('Confidential media closed.'))
-    channel.port1.postMessage({ kind: 'close' })
-    channel.port1.close()
-    worker.terminate()
+    // The host acknowledges only after notifying its key producer.
+    retirementTimer = setTimeout(finishRetirement, 1000)
+    try {
+      channel.port1.postMessage({ kind: 'close' })
+    } catch {
+      finishRetirement()
+    }
     for (const listener of [...listeners]) listener()
     listeners.clear()
   }
   const startupTimer = setTimeout(close, 10000)
   channel.port1.onmessage = (event: MessageEvent<unknown>) => {
     const reply = event.data as { kind?: unknown; epoch?: unknown }
+    if (reply?.kind === 'closed') {
+      close()
+      finishRetirement()
+      return
+    }
+    if (!active) return
     if (reply?.kind === 'ready' && !ready && active) {
       ready = true
       clearTimeout(startupTimer)
