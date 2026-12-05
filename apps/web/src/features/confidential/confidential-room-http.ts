@@ -120,6 +120,8 @@ export type ConfidentialOperationOutcome = {
 } & (
   | {
       readonly outcome: 'accepted'
+      /** The room's epoch when Core answered. */
+      readonly roomEpoch: number
       readonly operation: 'commit'
       readonly epoch: number
       readonly commitSequence: number
@@ -127,14 +129,20 @@ export type ConfidentialOperationOutcome = {
     }
   | {
       readonly outcome: 'accepted'
+      readonly roomEpoch: number
       readonly operation: 'claim'
       readonly epoch: number
       readonly targetDeviceId: string
     }
   | {
       readonly outcome: 'refused'
+      /**
+       * The room's epoch when Core answered: a derived `superseded` decides only when it is
+       * past the request's epoch.
+       */
+      readonly roomEpoch: number
       readonly reason: 'refused' | 'superseded'
-      /** The recorded refusal's HTTP status (`null` for `superseded`). */
+      /** The recorded refusal's HTTP status (`null` for `superseded`); never 429. */
       readonly status: number | null
     }
   | { readonly outcome: 'unknown' }
@@ -381,9 +389,12 @@ export function parseConfidentialOperationOutcome(
     ]
   )
   need(uuid(r.idempotencyKey) === operationId)
-  integer(r.roomEpoch)
   need(r.operation === 'commit' || r.operation === 'claim')
-  const about = { operation: r.operation, requestEpoch: integer(r.requestEpoch) } as const
+  const about = {
+    operation: r.operation,
+    requestEpoch: integer(r.requestEpoch),
+    roomEpoch: integer(r.roomEpoch),
+  } as const
   if (r.outcome === 'accepted' && r.operation === 'commit') {
     need(typeof r.commitSha256 === 'string' && HEX.test(r.commitSha256))
     return Object.freeze({
@@ -407,11 +418,15 @@ export function parseConfidentialOperationOutcome(
   }
   if (r.outcome === 'refused' && r.reason === 'refused') {
     const status = integer(r.status, 400)
-    need(status <= 499)
+    // Core never records a 429: a refusal it cannot keep is not given. Such an answer is not
+    // a recorded refusal and decides nothing.
+    need(status <= 499 && status !== 429)
     return Object.freeze({ ...about, outcome: 'refused', reason: 'refused', status })
   }
   if (r.outcome === 'refused') {
+    // Only through a commit Core holds for the next epoch: the room is past the request's.
     need(r.reason === 'superseded' && r.status === undefined)
+    need(about.roomEpoch > about.requestEpoch)
     return Object.freeze({ ...about, outcome: 'refused', reason: 'superseded', status: null })
   }
   // Core says it knows nothing with a 404, never with a body.

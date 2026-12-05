@@ -130,7 +130,7 @@ describe('Core answers about a relay operation', () => {
   const KEY = '00000000-0000-4000-8000-0000000000aa'
   const base = { idempotencyKey: KEY, roomEpoch: 4, requestEpoch: 3 }
   const SHA = 'a'.repeat(64)
-  it('parses accepted and refused, bound to the operation and request epoch', () => {
+  it('parses accepted and refused, bound to the operation and request epoch, with the room epoch', () => {
     expect(
       parseConfidentialOperationOutcome(
         {
@@ -147,6 +147,7 @@ describe('Core answers about a relay operation', () => {
       outcome: 'accepted',
       operation: 'commit',
       requestEpoch: 3,
+      roomEpoch: 4,
       epoch: 4,
       commitSequence: 9,
       commitSha256: SHA,
@@ -167,6 +168,7 @@ describe('Core answers about a relay operation', () => {
       outcome: 'accepted',
       operation: 'claim',
       requestEpoch: 3,
+      roomEpoch: 4,
       epoch: 3,
       targetDeviceId: B,
     })
@@ -179,6 +181,7 @@ describe('Core answers about a relay operation', () => {
       outcome: 'refused',
       operation: 'commit',
       requestEpoch: 3,
+      roomEpoch: 4,
       reason: 'refused',
       status: 403,
     })
@@ -191,20 +194,49 @@ describe('Core answers about a relay operation', () => {
       outcome: 'refused',
       operation: 'claim',
       requestEpoch: 3,
+      roomEpoch: 4,
       reason: 'superseded',
       status: null,
     })
-    // Another operation's answer, no operation or request epoch, a malformed digest, an unknown
-    // reason, a refusal without its status or outside 4xx, an extra field, or a body saying
-    // `unknown` (Core says it knows nothing with a 404, never with a body).
+    // Another operation's answer, no operation, request or room epoch, a malformed digest, an
+    // unknown reason, a refusal without its status, outside 4xx or a 429 (Core never records
+    // one), a superseded answer whose room is not past the request's epoch, an extra field, or
+    // a body saying `unknown` (Core says it knows nothing with a 404, never with a body).
     const superseded = { ...base, outcome: 'refused', operation: 'commit', reason: 'superseded' }
     const { requestEpoch: _epoch, ...noEpoch } = superseded
+    const { roomEpoch: _room, ...noRoom } = superseded
     for (const [value, key] of [
       [superseded, '00000000-0000-4000-8000-0000000000ab'],
       [{ ...superseded, operation: null }, KEY],
       [{ ...superseded, operation: 'send' }, KEY],
       [noEpoch, KEY],
+      [noRoom, KEY],
       [{ ...superseded, requestEpoch: -1 }, KEY],
+      [{ ...superseded, roomEpoch: 3 }, KEY],
+      [{ ...superseded, roomEpoch: 2 }, KEY],
+      [
+        {
+          ...base,
+          outcome: 'refused',
+          operation: 'commit',
+          reason: 'refused',
+          status: 403,
+          roomEpoch: '4',
+        },
+        KEY,
+      ],
+      [
+        {
+          ...base,
+          outcome: 'refused',
+          operation: 'commit',
+          reason: 'refused',
+          status: 403,
+          roomEpoch: -1,
+        },
+        KEY,
+      ],
+      [{ ...base, outcome: 'refused', operation: 'commit', reason: 'refused', status: 429 }, KEY],
       [{ ...superseded, extra: 1 }, KEY],
       [{ ...base, outcome: 'unknown', operation: 'commit' }, KEY],
       [{ ...base, outcome: 'refused', operation: 'commit', reason: 'maybe' }, KEY],
@@ -311,6 +343,7 @@ describe('Core answers about a relay operation', () => {
       outcome: 'refused',
       operation: 'claim',
       requestEpoch: 3,
+      roomEpoch: 4,
       reason: 'superseded',
       status: null,
     })

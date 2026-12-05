@@ -114,6 +114,11 @@ export type RoomRequest =
       peers: readonly RoomPeerPackage[]
       roster: readonly RoomRosterEntry[]
     }>
+  /**
+   * Stage a self-update commit: the current roster, no proposals and no Welcome. It moves the
+   * room to the next epoch, so a claim spent at this epoch can be made again at the next one.
+   */
+  | Readonly<{ op: 'rotate'; roomId: string; roster: readonly RoomRosterEntry[] }>
   | Readonly<{ op: 'confirm'; roomId: string; pendingCommitId: string; sequence: number }>
   | Readonly<{
       op: 'abort'
@@ -204,6 +209,7 @@ const OPS: readonly string[] = [
   'join',
   'restore',
   'add',
+  'rotate',
   'confirm',
   'abort',
   'ingest',
@@ -403,6 +409,11 @@ export function parseRoomRequest(value: unknown): RoomRequest {
         peers: parsePeers(r.peers),
         roster: parseRoomRoster(r.roster),
       })
+    }
+    case 'rotate': {
+      const r = object(value, ['op', 'roomId', 'roster'])
+      id(r.roomId)
+      return Object.freeze({ op, roomId: r.roomId, roster: parseRoomRoster(r.roster) })
     }
     case 'confirm': {
       const r = object(value, ['op', 'roomId', 'pendingCommitId', 'sequence'])
