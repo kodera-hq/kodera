@@ -1121,7 +1121,7 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     expect(core.sent.length).toBe(sentBefore)
   })
 
-  it('aborts a stored change Core refused, republishes one whose response was lost, and aborts on 409', async () => {
+  it('keeps a change parked while Core no longer admits its target, publishes it once admitted or after a lost response, and aborts on 409', async () => {
     const alice = await provision(1, 'alice')
     const bob = await provision(2, 'bob')
     const carol = await provision(3, 'carol')
@@ -1135,25 +1135,30 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     const room = controllerFor(alice, engine, core, { ops })
     await room.sync()
 
-    // The commit POST fails before Core accepts it, and bob's device is revoked meanwhile.
-    // Retry restores and republishes under the same operation ID; Core refuses it (404) with
-    // its head still at epoch 0: positive evidence, so the change is aborted by its ID.
+    // The commit POST fails before Core records anything, and bob's device is revoked
+    // meanwhile. The engine withholds the staged add on restore (Core's roster no longer
+    // authorises bob), Core knows nothing about it, and Core no longer admits bob: nothing is
+    // widened or published, and the change stays staged (retryable). Before main's engine,
+    // the add was published again and aborted on Core's 404; it now never reaches Core.
     core.failNextCommit = 'network'
     expect(await room.addDevice(bob.deviceId)).toBe(false)
     expect(core.epoch).toBe(0)
     core.revoked.add(bob.deviceId)
     ops.length = 0
-    expect((await room.sync()).failure).toBe('conflict')
+    const commits = core.commitCalls
+    expect((await room.sync()).failure).toBe('network')
     expect(ops[0]).toBe('restore')
-    expect(ops).toContain('abort')
+    expect(ops).not.toContain('abort')
     expect(ops).not.toContain('confirm')
+    expect(core.commitCalls).toBe(commits)
     expect(core.envelopes.filter((e) => e.kind === 'commit')).toHaveLength(0)
-    // The room is usable again (no lingering staged change refusing sends).
-    expect((await room.sync()).phase).toBe('ready')
-    expect(await room.send('after retry')).toBe(true)
+    expect(await room.send('while parked')).toBe(false)
+    // Once Core admits bob again, the same staged change is restored with bob, published under
+    // its own operation ID and confirmed; the room is usable again.
     core.revoked.delete(bob.deviceId)
-    expect(await room.addDevice(bob.deviceId)).toBe(true)
+    expect((await room.sync()).phase).toBe('ready')
     expect(core.epoch).toBe(1)
+    expect(await room.send('after retry')).toBe(true)
 
     // Core accepts the next change but its response is lost, and so is the outcome read. A
     // fresh worker restores, republishes under the same operation ID, and Core answers it
@@ -1536,19 +1541,174 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     // Meanwhile bob commits first (he adds dave): epoch 2.
     expect(await bobRoom.addDevice(dave.deviceId)).toBe(true)
     expect(core.epoch).toBe(2)
-    // Alice publishes again and gets no answer; Core recorded nothing for her ID and the room
-    // passed her epoch: superseded, so the change is aborted and the room moves on.
-    core.failNextCommit = 'network'
+    // Core recorded nothing for her ID and the room passed her epoch: superseded, so the change
+    // is aborted and the room moves on. Main's engine withholds the change under Core's roster
+    // (carol is not in it), so it is decided from Core's answer without being published again.
     ops.length = 0
+    const commits = core.commitCalls
     expect(await restarted.sync()).toMatchObject({ phase: 'error', failure: 'conflict' })
     expect(ops).toContain('abort')
     expect(ops).not.toContain('confirm')
+    expect(core.commitCalls).toBe(commits)
     expect(await restarted.sync()).toMatchObject({ phase: 'ready', epoch: 2, failure: null })
     // Carol is added from the new epoch.
     expect(await restarted.addDevice(carol.deviceId)).toBe(true)
     expect(core.epoch).toBe(3)
     expect(await restarted.send('after the superseded change')).toBe(true)
     expect((await bobRoom.sync()).items.at(-1)?.message?.text).toBe('after the superseded change')
+  })
+
+  describe('a staged add the engine withholds on restore', () => {
+    /** A port that records every restore roster, by device ID. */
+    const recorded = (engine: ConfidentialRoomEngine) => {
+      const restores: string[][] = []
+      const ops: RoomRequest['op'][] = []
+      const inner = portFor(engine, ops)
+      const port = async (request: RoomRequest): Promise<RoomReply> => {
+        if (request.op === 'restore') restores.push(request.roster.map((e) => e.deviceId))
+        return inner(request)
+      }
+      return { ops, restores, port }
+    }
+
+    it('discards a parked add whose target was revoked once Core decides it, and the room is usable', async () => {
+      const alice = await provision(1, 'alice')
+      const bob = await provision(2, 'bob')
+      const carol = await provision(3, 'carol')
+      const dave = await provision(4, 'dave')
+      for (const p of [alice, bob, carol, dave]) peers.set(p.deviceId, p)
+      const core = new FakeCore()
+      core.roster.set(alice.deviceId, alice)
+      const engine = engineFor(alice)
+      await engine.handle({ op: 'create', roomId: ROOM })
+      const { ops, restores, port } = recorded(engine)
+      const room = controllerFor(alice, engine, core, { port })
+      await room.sync()
+      expect(await room.addDevice(carol.deviceId)).toBe(true)
+      const carolRoom = controllerFor(carol, engineFor(carol), core)
+      expect((await carolRoom.sync()).phase).toBe('ready')
+      // Alice's add of bob never reaches Core; bob is revoked; carol moves the room on.
+      core.failNextCommit = 'network'
+      expect(await room.addDevice(bob.deviceId)).toBe(false)
+      core.revoked.add(bob.deviceId)
+      expect(await carolRoom.addDevice(dave.deviceId)).toBe(true)
+      expect(core.epoch).toBe(2)
+      // Withheld under Core's roster, decided superseded by Core's answer: aborted, unpublished.
+      ops.length = 0
+      restores.length = 0
+      const commits = core.commitCalls
+      expect(await room.sync()).toMatchObject({ phase: 'error', failure: 'conflict' })
+      expect(ops).toContain('abort')
+      expect(ops).not.toContain('confirm')
+      expect(core.commitCalls).toBe(commits)
+      expect(restores.flat()).not.toContain(bob.deviceId)
+      // The room is usable again at Core's head.
+      expect(await room.sync()).toMatchObject({ phase: 'ready', epoch: 2, failure: null })
+      expect(await room.send('after the discarded add')).toBe(true)
+      expect((await carolRoom.sync()).items.at(-1)?.message?.text).toBe('after the discarded add')
+    })
+
+    it('keeps a parked add whose target was revoked stopped while Core cannot decide it, and widens nothing', async () => {
+      const alice = await provision(1, 'alice')
+      const bob = await provision(2, 'bob')
+      for (const p of [alice, bob]) peers.set(p.deviceId, p)
+      const core = new FakeCore()
+      core.roster.set(alice.deviceId, alice)
+      const engine = engineFor(alice)
+      await engine.handle({ op: 'create', roomId: ROOM })
+      const { ops, restores, port } = recorded(engine)
+      const room = controllerFor(alice, engine, core, { port })
+      await room.sync()
+      core.failNextCommit = 'network'
+      expect(await room.addDevice(bob.deviceId)).toBe(false)
+      core.revoked.add(bob.deviceId)
+      const commits = core.commitCalls
+      const published = core.published.length
+      for (let attempt = 0; attempt < 2; attempt++) {
+        ops.length = 0
+        restores.length = 0
+        expect((await room.sync()).failure).toBe('network')
+        expect(ops).not.toContain('abort')
+        expect(ops).not.toContain('confirm')
+        // Every restore names only Core's roster: bob is never authorised again.
+        expect(restores.length).toBeGreaterThan(0)
+        expect(restores.flat()).not.toContain(bob.deviceId)
+        expect(await room.send('while parked')).toBe(false)
+      }
+      expect(core.commitCalls).toBe(commits)
+      expect(core.published).toHaveLength(published)
+      expect(core.sent).toHaveLength(0)
+      expect(core.epoch).toBe(0)
+    })
+
+    it('never takes a package to decide a withheld change this device holds no claim for', async () => {
+      const alice = await provision(1, 'alice')
+      const carol = await provision(3, 'carol')
+      for (const p of [alice, carol]) peers.set(p.deviceId, p)
+      const core = new FakeCore()
+      core.roster.set(alice.deviceId, alice)
+      const engine = engineFor(alice)
+      await engine.handle({ op: 'create', roomId: ROOM })
+      const { restores, port } = recorded(engine)
+      const room = controllerFor(alice, engine, core, { port })
+      await room.sync()
+      // A change staged in the worker with no claim of carol by this device at this epoch.
+      const staged = await engine.handle({
+        op: 'add',
+        roomId: ROOM,
+        peers: [
+          { deviceId: carol.deviceId, publicKey: carol.publicKey, keyPackage: carol.keyPackage },
+        ],
+        roster: [alice, carol].map((p) => ({ deviceId: p.deviceId, publicKey: p.publicKey })),
+      })
+      expect(staged.kind).toBe('state')
+      engine.close()
+      const again = recorded(engineFor(alice))
+      const reopened = controllerFor(alice, engineFor(alice), core, { port: again.port })
+      const claims = core.claimCalls
+      expect((await reopened.sync()).failure).toBe('network')
+      expect(core.claimCalls).toBe(claims)
+      expect(core.claimExecutions).toBe(0)
+      expect(again.restores.flat()).not.toContain(carol.deviceId)
+      expect(restores.flat()).not.toContain(carol.deviceId)
+      expect(core.published).toHaveLength(0)
+    })
+
+    it('restores an accepted add under the roster Core recorded for the epoch it produced', async () => {
+      const alice = await provision(1, 'alice')
+      const bob = await provision(2, 'bob')
+      for (const p of [alice, bob]) peers.set(p.deviceId, p)
+      const core = new FakeCore()
+      core.roster.set(alice.deviceId, alice)
+      const engine = engineFor(alice)
+      await engine.handle({ op: 'create', roomId: ROOM })
+      const room = controllerFor(alice, engine, core)
+      await room.sync()
+      // Core accepts the add; the answer and the first outcome read are lost; bob then leaves
+      // Core's head roster, so the engine withholds the change under it.
+      core.failNextCommit = 'lost'
+      core.outcomeFailures = 1
+      expect(await room.addDevice(bob.deviceId)).toBe(false)
+      expect(core.epoch).toBe(1)
+      core.roster.delete(bob.deviceId)
+      engine.close()
+      const { ops, restores, port } = recorded(engineFor(alice))
+      const restarted = controllerFor(alice, engineFor(alice), core, { port })
+      const commits = core.commitCalls
+      expect(await restarted.sync()).toMatchObject({ phase: 'ready', epoch: 1, failure: null })
+      // First under Core's head roster (withheld), then under the roster Core recorded with the
+      // commit of epoch 1, which names bob: confirmed at Core's sequence, never published again.
+      const feed = await core.relay(alice).list(0)
+      const recordedRoster = feed.envelopes.find((e) => e.kind === 'commit' && e.epoch === 1)
+      expect(recordedRoster?.roster?.map((e) => e.deviceId).sort()).toEqual(
+        [alice.deviceId, bob.deviceId].sort()
+      )
+      expect(restores[0]).toEqual([alice.deviceId])
+      expect([...restores[1]!].sort()).toEqual([alice.deviceId, bob.deviceId].sort())
+      expect(ops).toContain('confirm')
+      expect(ops).not.toContain('abort')
+      expect(core.commitCalls).toBe(commits)
+    })
   })
 
   it('keeps a change staged on an in-flight or unregistered 409 and publishes it again', async () => {
@@ -1620,7 +1780,9 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     expect(await aliceRoom.sync()).toMatchObject({ phase: 'ready', epoch: 1, failure: null })
     expect(ops.slice(0, 3)).toEqual(['ingest', 'restore', 'ingest'])
     expect(aliceRoom.getSnapshot().items.map((item) => item.message?.text)).toContain('first')
-    // A change staged in alice's worker outside this controller (another tab of this browser).
+    // A change staged in alice's worker outside this controller (another tab of this browser),
+    // from alice's claim of carol at this epoch, as every add is.
+    const claimed = await core.relay(alice).claim(carol.deviceId, 1)
     const roster = [alice, bob, carol].map((p) => ({
       deviceId: p.deviceId,
       publicKey: p.publicKey,
@@ -1629,7 +1791,7 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
       op: 'add',
       roomId: ROOM,
       peers: [
-        { deviceId: carol.deviceId, publicKey: carol.publicKey, keyPackage: carol.keyPackage },
+        { deviceId: carol.deviceId, publicKey: carol.publicKey, keyPackage: claimed.keyPackage },
       ],
       roster,
     })
@@ -1639,9 +1801,20 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     ops.length = 0
     const published = core.published.length
     // The staged change is published and confirmed first; the room then reopens over a fresh
-    // page with Core's current roster and reads the parked message.
+    // page with Core's current roster and reads the parked message. Main's engine withholds the
+    // change under that roster (carol is not in it yet): Core knows nothing about it, still holds
+    // alice's claim of carol at this epoch and admits carol, so it is restored again with carol
+    // (the second `restore`) and published.
     expect(await aliceRoom.sync()).toMatchObject({ phase: 'ready', epoch: 2, failure: null })
-    expect(ops.slice(0, 6)).toEqual(['ingest', 'restore', 'confirm', 'restore', 'marks', 'history'])
+    expect(ops.slice(0, 7)).toEqual([
+      'ingest',
+      'restore',
+      'restore',
+      'confirm',
+      'restore',
+      'marks',
+      'history',
+    ])
     expect(core.published).toHaveLength(published + 1)
     expect(core.epoch).toBe(2)
     expect(aliceRoom.getSnapshot().items.map((item) => item.message?.text)).toEqual([

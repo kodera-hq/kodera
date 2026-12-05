@@ -11,6 +11,7 @@ import {
   type RoomCode,
   type RoomEnvelope,
   type RoomMessage,
+  type RoomParkedCommit,
   type RoomPendingCommit,
   type RoomPeerPackage,
   type RoomReply,
@@ -213,6 +214,13 @@ function base64(value: Uint8Array): string {
   for (const byte of value) binary += String.fromCharCode(byte)
   return btoa(binary)
 }
+function unbase64(value: unknown): Uint8Array<ArrayBuffer> {
+  need(typeof value === 'string')
+  const binary = atob(value)
+  const out = new Uint8Array(binary.length)
+  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
+  return out
+}
 /** A local-state room scope UUID derived from the room UUID under a purpose label. */
 async function derivedScopeRoomId(label: string, roomId: string): Promise<string> {
   id(roomId)
@@ -233,27 +241,64 @@ export function marksScopeRoomId(roomId: string): Promise<string> {
 
 /**
  * Per-room facts the page must not lose across a restart, sealed with the history key. The
- * record is written only in the transaction that writes the room checkpoint, and its AAD names
- * that checkpoint's generation: each generation has exactly one marks record, so a record kept
- * from another generation (replayed, or left behind) cannot be opened and fails `storage`.
+ * record is written in the transaction that writes the room checkpoint (and rewritten for the
+ * same checkpoint only to name the change just staged in it), and its AAD names that
+ * checkpoint's generation: a record kept from another generation (replayed, or left behind)
+ * cannot be opened and fails `storage`.
  * - `room`: the local-state generation of the room checkpoint these marks belong to.
  * - `confirmed`: the relay sequence of the last epoch change this device confirmed. A drain is
  *   complete only once its cursor covers it (a stale terminal page cannot authorise an add).
  * - `stop`: this stored room stopped for good; the checkpoint beside it is a `KRS1` record.
+ * - `parked`: the change staged in this checkpoint (its ID, signed request and added devices),
+ *   kept until it is confirmed or aborted. A restore under a roster that no longer authorises
+ *   its recipients withholds it; this record is then the only way to have Core decide it.
  */
 interface RoomMarks {
   readonly room: number
   readonly confirmed: number
   readonly stop: RoomStop | null
+  readonly parked: RoomParkedCommit | null
+}
+function parseParked(value: unknown): RoomParkedCommit | null {
+  if (value === null) return null
+  need(typeof value === 'object' && !Array.isArray(value))
+  const r = value as Record<string, unknown>
+  need(Object.keys(r).join(',') === 'id,body,targets' && Array.isArray(r.targets))
+  id(r.id)
+  return Object.freeze({
+    id: r.id,
+    commitRequestBody: unbase64(r.body),
+    targets: Object.freeze(
+      (r.targets as unknown[]).map((item) => {
+        need(item !== null && typeof item === 'object')
+        const t = item as Record<string, unknown>
+        need(Object.keys(t).join(',') === 'deviceId,publicKey')
+        id(t.deviceId)
+        const publicKey = unbase64(t.publicKey)
+        need(publicKey.byteLength === 32)
+        return Object.freeze({ deviceId: t.deviceId, publicKey })
+      })
+    ),
+  })
 }
 function parseMarks(value: unknown): RoomMarks {
   need(value !== null && typeof value === 'object' && !Array.isArray(value))
   const r = value as Record<string, unknown>
-  need(Object.keys(r).join(',') === 'v,room,confirmed,stop' && r.v === 3)
+  const keys = Object.keys(r).join(',')
+  // Version 3 predates the parked record: it names no staged change.
+  need(
+    (keys === 'v,room,confirmed,stop' && r.v === 3) ||
+      (keys === 'v,room,confirmed,stop,parked' && r.v === 4)
+  )
   integer(r.room)
   integer(r.confirmed, false)
   need(r.stop === null || STOP_CODES.includes(r.stop as RoomStop))
-  return { room: r.room, confirmed: r.confirmed, stop: r.stop as RoomStop | null }
+  return {
+    room: r.room,
+    confirmed: r.confirmed,
+    stop: r.stop as RoomStop | null,
+    parked: r.v === 4 ? parseParked(r.parked) : null,
+  }
 }
 function json(text: unknown, cap = 4096): Record<string, unknown> {
   need(typeof text === 'string' && text.length > 0 && text.length <= cap)
@@ -379,6 +424,8 @@ export class ConfidentialRoomEngine {
   readonly #historyKeys = new Map<string, CryptoKey>()
   /** The sequence a confirm in progress carries into the checkpoint write that finalizes it. */
   readonly #confirming = new Map<string, number>()
+  /** Rooms whose staged change is being confirmed or aborted: its parked record goes with it. */
+  readonly #finishing = new Set<string>()
   readonly #historyMaxItems: number
   #closed = false
 
@@ -508,7 +555,12 @@ export class ConfidentialRoomEngine {
           const record = rebindDeviceHttpRecord(vault.record, meta.deviceGeneration, deviceSha)
           // A new room starts with fresh marks bound to its first checkpoint (generation 1).
           const marks = await this.#marksSlot(roomId)
-          const sealedMarks = await this.#sealMarks(roomId, { room: 1, confirmed: 0, stop: null })
+          const sealedMarks = await this.#sealMarks(roomId, {
+            room: 1,
+            confirmed: 0,
+            stop: null,
+            parked: null,
+          })
           this.#fence()
           const [deviceGeneration] = await store.compareAndSwap(
             [
@@ -582,6 +634,8 @@ export class ConfidentialRoomEngine {
           room: meta.roomGeneration as number,
           confirmed: Math.max(marks.marks.confirmed, confirming),
           stop: null,
+          // A confirmed or aborted change is no longer parked; any other write keeps the record.
+          parked: this.#finishing.has(roomId) ? null : marks.marks.parked,
         })
         this.#fence()
         const [roomGeneration] = await store.compareAndSwap(
@@ -671,7 +725,12 @@ export class ConfidentialRoomEngine {
       confirmed = current.marks.confirmed
     }
     const marks = await this.#marksSlot(roomId)
-    const sealedMarks = await this.#sealMarks(roomId, { room: generation + 1, confirmed, stop })
+    const sealedMarks = await this.#sealMarks(roomId, {
+      room: generation + 1,
+      confirmed,
+      stop,
+      parked: null,
+    })
     const record = new Uint8Array(5)
     record.set(KRS1)
     record[4] = STOP_CODES.indexOf(stop) + 1
@@ -735,6 +794,50 @@ export class ConfidentialRoomEngine {
       welcome: welcome === null || welcome === undefined ? null : bytes(welcome, 16, 262_144),
     })
   }
+  /**
+   * Record the change just staged beside its checkpoint, so a restore that withholds it can
+   * still have Core decide it. A change that cannot be recorded is aborted at once: no staged
+   * change ever outlives a record of it.
+   */
+  async #park(
+    roomId: string,
+    handle: RoomHandle,
+    pending: RoomPendingCommit,
+    targets: readonly RoomRosterEntry[],
+    roster: readonly RoomRosterEntry[]
+  ): Promise<void> {
+    const parked: RoomParkedCommit = Object.freeze({
+      id: pending.id,
+      commitRequestBody: pending.commitRequestBody.slice(),
+      targets: Object.freeze(
+        targets.map((t) => Object.freeze({ deviceId: t.deviceId, publicKey: t.publicKey.slice() }))
+      ),
+    })
+    try {
+      const current = await this.#currentMarks(roomId)
+      if (current.marks.stop !== null) refuse(current.marks.stop)
+      const sealed = await this.#sealMarks(roomId, { ...current.marks, parked })
+      this.#fence()
+      await this.#deps.store.compareAndSwap([
+        {
+          scope: this.#roomScope(await marksScopeRoomId(roomId)),
+          expectedGeneration: current.generation,
+          state: { checkpoint: sealed, pendingSends: [] },
+        },
+      ])
+    } catch (error) {
+      this.#finishing.add(roomId)
+      try {
+        await handle.abortPendingCommit(pending.id, roster)
+      } catch {
+        // The room cannot write either: its next restore fails closed on the missing record.
+      } finally {
+        this.#finishing.delete(roomId)
+      }
+      if (error instanceof RoomRefusal && error.code !== 'invalid-input') throw error
+      refuse('storage')
+    }
+  }
   #state(epoch: number, pendingCommit: RoomPendingCommit | null, aborted = false): RoomReply {
     return Object.freeze({ kind: 'state', epoch, pendingCommit, aborted })
   }
@@ -768,10 +871,12 @@ export class ConfidentialRoomEngine {
         // The watermark rides in the checkpoint write that finalizes the change: a restart never
         // forgets that the feed must be read through this sequence before the next change.
         this.#confirming.set(request.roomId, request.sequence)
+        this.#finishing.add(request.roomId)
         try {
           await handle.confirmPendingCommit(request.pendingCommitId, request.sequence)
         } finally {
           this.#confirming.delete(request.roomId)
+          this.#finishing.delete(request.roomId)
         }
         const { marks } = await this.#currentMarks(request.roomId)
         if (marks.confirmed < request.sequence) refuse('storage')
@@ -779,7 +884,12 @@ export class ConfidentialRoomEngine {
       }
       case 'abort': {
         const { handle } = await this.#live(request.roomId)
-        await handle.abortPendingCommit(request.pendingCommitId, this.#roster(request.roster))
+        this.#finishing.add(request.roomId)
+        try {
+          await handle.abortPendingCommit(request.pendingCommitId, this.#roster(request.roster))
+        } finally {
+          this.#finishing.delete(request.roomId)
+        }
         return this.#state(handle.epoch(), null, true)
       }
       case 'marks': {
@@ -941,7 +1051,17 @@ export class ConfidentialRoomEngine {
     const entry = this.#install(roomId, handle)
     await this.#historyKey(roomId)
     if (field(restored, 'hasPendingCommit') !== true) return this.#state(handle.epoch(), null)
-    return this.#state(handle.epoch(), this.#pendingCommit(entry.handle))
+    let pending: RoomPendingCommit | null
+    try {
+      pending = this.#pendingCommit(entry.handle)
+    } catch (error) {
+      if (roomCode(error) !== 'unauthorised') throw error
+      // The roster no longer authorises every recipient of the staged epoch: the engine
+      // withholds the change. The room stays restored; the page decides the change from Core's
+      // answer about the parked record, and publishes nothing meanwhile.
+      return Object.freeze({ kind: 'withheld', epoch: handle.epoch(), parked: marks.parked })
+    }
+    return this.#state(handle.epoch(), pending)
   }
 
   async #addMembers(
@@ -969,16 +1089,19 @@ export class ConfidentialRoomEngine {
     this.#fence()
     const pending = this.#pendingCommit(handle)
     if (!pending) refuse('conflict')
+    await this.#park(roomId, handle, pending, peers, authorised)
     return this.#state(handle.epoch(), pending)
   }
 
   /** Stage a self-update commit over the authorised roster (no proposals, no Welcome). */
   async #rotate(roomId: string, roster: readonly RoomRosterEntry[]): Promise<RoomReply> {
     const { handle } = await this.#live(roomId)
-    await handle.rotateEpoch(this.#roster(roster))
+    const authorised = this.#roster(roster)
+    await handle.rotateEpoch(authorised)
     this.#fence()
     const pending = this.#pendingCommit(handle)
     if (!pending) refuse('conflict')
+    await this.#park(roomId, handle, pending, [], authorised)
     return this.#state(handle.epoch(), pending)
   }
 
@@ -1169,8 +1292,25 @@ export class ConfidentialRoomEngine {
     return { scope, generation: snapshot.generation }
   }
   async #sealMarks(roomId: string, marks: RoomMarks): Promise<Uint8Array<ArrayBuffer>> {
+    const parked =
+      marks.parked === null
+        ? null
+        : {
+            id: marks.parked.id,
+            body: base64(marks.parked.commitRequestBody),
+            targets: marks.parked.targets.map((t) => ({
+              deviceId: t.deviceId,
+              publicKey: base64(t.publicKey),
+            })),
+          }
     const plain = encoder.encode(
-      JSON.stringify({ v: 3, room: marks.room, confirmed: marks.confirmed, stop: marks.stop })
+      JSON.stringify({
+        v: 4,
+        room: marks.room,
+        confirmed: marks.confirmed,
+        stop: marks.stop,
+        parked,
+      })
     )
     try {
       const iv = crypto.getRandomValues(new Uint8Array(12))

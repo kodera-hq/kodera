@@ -98,6 +98,16 @@ export interface RoomPendingCommit {
   readonly commitRequestBody: Uint8Array<ArrayBuffer>
   readonly welcome: Uint8Array<ArrayBuffer> | null
 }
+/**
+ * The worker's own record of the change it staged: its ID, the signed request it publishes, and
+ * the devices it adds (none for a self-update). Kept beside the room's checkpoint so that a
+ * change the engine withholds on restore can still be decided from Core's answer about it.
+ */
+export interface RoomParkedCommit {
+  readonly id: string
+  readonly commitRequestBody: Uint8Array<ArrayBuffer>
+  readonly targets: readonly RoomRosterEntry[]
+}
 
 export type RoomRequest =
   | Readonly<{ op: 'create'; roomId: string }>
@@ -177,6 +187,13 @@ export type RoomReply =
       aborted: boolean
     }>
   | Readonly<{ kind: 'marks'; confirmed: number; stop: RoomStop | null }>
+  /**
+   * The room was restored, but the engine withholds its staged change: the roster given no
+   * longer authorises every recipient of the staged epoch, so the change is neither published
+   * nor shown. `parked` is the worker's record of that change (`null`: none was kept). The
+   * room stays restored, so the change can still be aborted, or restored again and published.
+   */
+  | Readonly<{ kind: 'withheld'; epoch: number; parked: RoomParkedCommit | null }>
   | Readonly<{ kind: 'ingested'; sequence: number; result: RoomIngested }>
   | Readonly<{
       kind: 'sealed-attachment'
@@ -500,6 +517,17 @@ function pendingCommit(value: unknown): RoomPendingCommit | null {
     welcome: p.welcome === null ? null : bytes(p.welcome, 16, ROOM_WIRE_MAX_BYTES),
   })
 }
+function parked(value: unknown): RoomParkedCommit | null {
+  if (value === null) return null
+  const p = object(value, ['id', 'commitRequestBody', 'targets'])
+  id(p.id)
+  need(Array.isArray(p.targets))
+  return Object.freeze({
+    id: p.id,
+    commitRequestBody: bytes(p.commitRequestBody, 2, ROOM_COMMIT_BODY_MAX_BYTES),
+    targets: p.targets.length === 0 ? Object.freeze([]) : parseRoomRoster(p.targets),
+  })
+}
 function ingested(value: unknown): RoomIngested {
   need(value !== null && typeof value === 'object')
   const type = Object.getOwnPropertyDescriptor(value, 'type')
@@ -549,6 +577,11 @@ export function parseRoomReply(value: unknown): RoomReply {
         confirmed: r.confirmed,
         stop: r.stop as RoomStop | null,
       })
+    }
+    case 'withheld': {
+      const r = object(value, ['kind', 'epoch', 'parked'])
+      integer(r.epoch, false)
+      return Object.freeze({ kind: 'withheld', epoch: r.epoch, parked: parked(r.parked) })
     }
     case 'ingested': {
       const r = object(value, ['kind', 'sequence', 'result'])

@@ -26,6 +26,7 @@ import type {
   RoomCode,
   RoomHistoryItem,
   RoomMessage,
+  RoomParkedCommit,
   RoomPendingCommit,
   RoomReply,
   RoomRequest,
@@ -613,6 +614,13 @@ export class ConfidentialRoomController {
       roomId: this.roomId,
       roster: this.#rosterRequest(),
     })
+    if (restored.kind === 'withheld') {
+      // Restore only read: the feed is checked before the withheld change is decided.
+      await this.#stopOnReadmission(page, restored.epoch, this.#cursor)
+      await this.#settleWithheld(restored.parked)
+      this.#opened = false
+      return 'reread'
+    }
     if (restored.kind === 'state') {
       // Restore only reads, and a stopped room never restores. The feed is checked before a
       // staged change is published or the history shown.
@@ -751,6 +759,132 @@ export class ConfidentialRoomController {
     throw failure
   }
   /**
+   * A staged change the engine withheld on restore: the roster in hand no longer authorises
+   * every recipient of its epoch (a device it adds was revoked, or has not been admitted yet).
+   * Core's answer about the parked record decides it before anything is published:
+   * - accepted: restored again under the roster Core recorded for the epoch it produced, and
+   *   confirmed at Core's sequence;
+   * - refused (recorded) or superseded (the room passed its epoch): aborted under Core's roster;
+   * - unknown: restored again with its own added devices only while Core still admits each of
+   *   them for this room (it answers this device's claim of that device at the staged epoch),
+   *   then published as any staged change. Otherwise nothing is widened or published, the change
+   *   stays staged, and the attempt fails as retryable (`network`).
+   * Without a parked record nothing can be decided: the room stays closed (`unauthorised`).
+   */
+  async #settleWithheld(parked: RoomParkedCommit | null): Promise<void> {
+    await this.#honourObligation()
+    if (parked === null) throw new Stop('unauthorised')
+    const staged = commitIdentity(parked.commitRequestBody)
+    if (staged === null) throw new Stop('unauthorised')
+    this.#reverify = true
+    this.#set({ verification: Object.freeze([]) })
+    const pending: RoomPendingCommit = {
+      id: parked.id,
+      commitRequestBody: parked.commitRequestBody,
+      welcome: null,
+    }
+    const decision = await this.#decide(pending)
+    if (typeof decision === 'number') {
+      const roster = await this.#recordedRoster(decision, staged.epoch + 1)
+      if (roster === null) throw new Stop('not-ready')
+      const restored = await this.#call({
+        op: 'restore',
+        roomId: this.roomId,
+        roster: this.#rosterRequest(roster),
+      })
+      if (restored.kind !== 'state') throw new Stop('not-ready')
+      if (restored.pendingCommit?.id !== parked.id) throw new Stop('conflict')
+      await this.#confirm(restored.pendingCommit, decision)
+      await this.#settleTargets(parked, staged.epoch)
+      return
+    }
+    if (decision !== null) {
+      const aborted = await this.#call({
+        op: 'abort',
+        roomId: this.roomId,
+        pendingCommitId: parked.id,
+        roster: this.#rosterRequest(),
+      })
+      if (aborted.kind !== 'state') refusal(aborted)
+      this.#set({ epoch: aborted.epoch })
+      await this.#settleTargets(parked, staged.epoch)
+      throw new Stop(decision.status === 403 ? 'forbidden' : 'conflict')
+    }
+    const admitted = await this.#admittedTargets(parked, staged.epoch)
+    if (admitted === null) throw new Stop('network')
+    const restored = await this.#call({
+      op: 'restore',
+      roomId: this.roomId,
+      roster: [...this.#rosterRequest(), ...admitted],
+    })
+    if (restored.kind !== 'state') throw new Stop('network')
+    if (restored.pendingCommit?.id !== parked.id) throw new Stop('conflict')
+    await this.#publish(restored.pendingCommit)
+    await this.#settleTargets(parked, staged.epoch)
+  }
+  /** The claims a decided change used are retired, as an add retires its own. */
+  async #settleTargets(parked: RoomParkedCommit, epoch: number): Promise<void> {
+    for (const target of parked.targets)
+      await this.#relay.settleClaim?.(target.deviceId, epoch)?.catch(() => undefined)
+  }
+  /** The roster Core recorded with the commit at `sequence` (of epoch `epoch`), or `null`. */
+  async #recordedRoster(
+    sequence: number,
+    epoch: number
+  ): Promise<readonly RelayRosterEntry[] | null> {
+    try {
+      const page = await this.#relay.list(sequence - 1)
+      const envelope = page.envelopes.find((e) => e.sequence === sequence)
+      if (envelope?.kind !== 'commit' || envelope.epoch !== epoch || !envelope.roster) return null
+      return envelope.roster
+    } catch {
+      return null
+    }
+  }
+  /**
+   * The parked change's added devices not in the roster in hand, each only while Core still
+   * admits it for this room. The room must still be at the staged epoch, and Core must hold
+   * this device's accepted claim of that device at that epoch (read first, without effect);
+   * only then is that claim sent again, which Core answers from the claim it holds, under
+   * current admission: a device no longer admitted is refused, and no other package can be
+   * taken. `null` when any device is not admitted or Core gives no such answer.
+   */
+  async #admittedTargets(
+    parked: RoomParkedCommit,
+    epoch: number
+  ): Promise<readonly RoomRosterEntry[] | null> {
+    const missing = parked.targets.filter(
+      (t) => !this.#roster.some((entry) => entry.deviceId === t.deviceId)
+    )
+    if (missing.length === 0 || this.#headEpoch !== epoch) return null
+    const admitted: RoomRosterEntry[] = []
+    for (const target of missing) {
+      const held = await this.#relay.claimOutcome(target.deviceId, epoch).catch(() => null)
+      if (
+        held?.outcome !== 'accepted' ||
+        held.operation !== 'claim' ||
+        held.epoch !== epoch ||
+        held.targetDeviceId !== target.deviceId
+      )
+        return null
+      let claim: ConfidentialKeyPackageClaim
+      try {
+        claim = await this.#relay.claim(target.deviceId, epoch, () => this.#honourObligation())
+      } catch (error) {
+        if (storageRefusal(error) || error instanceof Stop) throw error
+        return null
+      }
+      if (
+        claim.deviceId !== target.deviceId ||
+        claim.epoch !== epoch ||
+        base64(claim.publicKey) !== base64(target.publicKey)
+      )
+        return null
+      admitted.push({ deviceId: target.deviceId, publicKey: target.publicKey })
+    }
+    return admitted
+  }
+  /**
    * Core's answer about a staged change's signed request: its sequence (accepted with the
    * staged bytes and epoch), a refusal (recorded, or the epoch passed) of a commit at the
    * staged epoch, or `null` (undecided, unreadable, or about anything else).
@@ -811,6 +945,11 @@ export class ConfidentialRoomController {
         roomId: this.roomId,
         roster: this.#rosterRequest(),
       })
+      if (restored.kind === 'withheld') {
+        await this.#settleWithheld(restored.parked)
+        this.#opened = false
+        return 'reread'
+      }
       if (restored.kind !== 'state') refusal(restored)
       if (restored.pendingCommit) {
         // Published (confirmed or aborted): the roster in hand predates it, so the room is

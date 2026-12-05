@@ -91,7 +91,35 @@ history. Restore only reads: a stored change is republished under its own
 operation ID and Core, the admission authority, accepts, replays or refuses
 it. A recipient missing from the roster is not a reason to roll it back: an add
 Core has not accepted yet never lists its recipient, and an accepted add's
-recipient may have left since. Creating or joining a room rebinds the device's KDH1
+recipient may have left since.
+
+The engine, though, withholds a staged change on restore when the roster given
+no longer authorises every recipient of its epoch (`pendingCommit()` answers
+`UnauthorisedDevice`): it is neither published nor shown. The worker therefore
+keeps its own record of every change it stages (ID, signed request, added
+devices) in the room's sealed marks, written right after staging; a change it
+cannot record is aborted at once, and the record goes with the confirm or
+abort. A withheld restore answers `withheld` with that record, and the page has
+Core decide the change from its signed outcome read before anything is
+published:
+
+- accepted: restored again under the roster Core recorded with the commit of
+  the epoch it produced (from the feed), then confirmed at Core's sequence; no
+  recorded roster, no confirmation (`not-ready`);
+- refused (recorded) or superseded (the room passed its epoch): aborted under
+  Core's roster, and the room is usable again;
+- unknown: the restore roster is widened only by the change's own added devices,
+  and only while Core still admits each of them. The room must still be at the
+  staged epoch, Core must hold this device's accepted claim of that device at
+  that epoch (read first, without effect), and that claim, sent again, must be
+  answered for the same device and key: Core answers it from the claim it
+  holds under current admission, so a revoked device is refused and no other
+  package is taken. Otherwise nothing is widened, published or aborted; the
+  change stays staged and the attempt fails as retryable (`network`), until
+  Core decides it (for example once the room moves on: superseded).
+
+Without a record nothing can be decided, and the room stays closed
+(`unauthorised`). Creating or joining a room rebinds the device's KDH1
 record atomically with the first room write, and refuses while a device HTTP
 operation is pending.
 
@@ -189,7 +217,8 @@ sealed in the room's marks before native confirms the change, so a restart
 restores the watermark instead of starting from zero. The marks are bound to
 the room checkpoint: they name its local-state generation, and the worker
 rewrites them in the same transaction as every checkpoint write, refusing a
-write whose marks do not name the checkpoint it replaces. A missing record, or
+write whose marks do not name the checkpoint it replaces (the record of a
+change just staged is the one rewrite for the same checkpoint). A missing record, or
 an older authentic one put back beside a newer checkpoint, is refused with
 `storage` before the room opens, so a replayed or lost watermark never
 authorises an add. A terminal page that reports a head epoch older than one
@@ -347,8 +376,9 @@ ciphertext digest and descriptor tamper separately.
 `confidential-room.worker-core.test.ts` runs the engine and controller over the
 compiled WASM, a real IndexedDB-backed store and an in-memory relay: create,
 add, Welcome join, text and sealed attachments both ways, restart restoring the
-encrypted history without re-delivery, a stored change Core never accepted
-refused on Retry and aborted, one whose response was lost republished and confirmed, abort
+encrypted history without re-delivery, a stored add whose target Core no longer
+admits kept staged (withheld, nothing widened or published) and published once
+the target is admitted again, one whose response was lost republished and confirmed, abort
 on a relay conflict, a refused envelope read again, an ingest answered
 `Conflict` finishing the staged change before reading again, the page budget refusing an
 add, the post-add badge reset, a member and a joiner catching up across two adds with
@@ -400,6 +430,11 @@ before its next claim, commit or send and publishing nothing, a stop whose oblig
 terminal with nothing more read or published, a mute walked end to end (recorded refusal, `forbidden` and
 aborted, fresh bytes accepted after the unmute, the old bytes refused again), a
 change kept staged on `429 operation-cap` (shown as `operation-cap`) and the same bytes accepted on Retry,
+a withheld add whose revoked target Core decided (superseded) aborted without a
+POST and the room usable again, one Core cannot decide kept staged with every
+restore naming only Core's roster, no package claimed to decide a change this
+device holds no claim for, an accepted add restored under the roster Core
+recorded for its epoch and confirmed,
 a failed halt that opens nothing over a later page
 without the newer Welcome and is sealed by a reload, an older incoming message kept in a full history, binding
 before any read, an interrupted creation finished, files refused while off,
