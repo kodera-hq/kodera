@@ -5,7 +5,6 @@ import initializeNative, {
   BrowserMlsHttpDevice,
 } from './native/kodera_rs.js'
 import nativeWasmUrl from './native/kodera_rs_bg.wasm?url'
-import type { BrowserConfidentialRoom } from './native/kodera_rs.js'
 import { createRoomEpochHandoff } from './collab-crypto-handoff.worker'
 import {
   ConfidentialStateError,
