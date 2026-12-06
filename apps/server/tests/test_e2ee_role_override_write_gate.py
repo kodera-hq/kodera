@@ -10,6 +10,7 @@ from test_e2ee_relay import admit_peer, b64, operation, relay as relay
 from test_e2ee_relay_http import adapter as adapter, http as http, post, send
 from workspace_safety.test_moderation import world as world
 
+from apps.confidential.models import RelayOperation
 from apps.e2ee import services
 from apps.e2ee.models import Envelope, KeyPackage, Participant, Room
 from apps.workspaces.channel_access import may_perform, permits_channel_post, resolve
@@ -109,6 +110,16 @@ def test_removing_denying_role_restores_each_write(
     assert not Participant.objects.filter(left_epoch__isnull=False).exists()
     assert Room.objects.count() == 1
     role.delete()
+    if action in {"claim-key-package", "commit-epoch"}:
+        # A refusal is final for its signed request: the same key stays refused, and the
+        # client retries under a new key (and, for a commit, new signed bytes).
+        assert RelayOperation.objects.filter(
+            device_id=devices[index], room_id=room_id, refusal_status=403
+        ).exists()
+        assert request().status_code == 403
+        key = str(uuid4())
+        if action == "commit-epoch":
+            body["ciphertext"] = b64(bytes(31) + b"\x01")
     response = request()
     assert response.status_code == success, response.content
 

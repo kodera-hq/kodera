@@ -9,6 +9,9 @@ import { expect, test, type Page } from '@playwright/test'
 import { signIn } from './support/signIn'
 import { useScenario } from './support/useScenario'
 
+// Accessibility checks read the settled palette rather than its opacity animation.
+test.use({ reducedMotion: 'reduce' })
+
 const ORG = 'acme-sa'
 const SHELL = 'shell.single-organisation'
 const PROXIMITY_CHANNEL_ID = '019a6004-bedc-7911-8911-000000000911'
@@ -189,6 +192,9 @@ test('workspace/proximity: opens #proximity from the quick-switcher search dialo
   await page.keyboard.press((await pageIsMac(page)) ? 'Meta+k' : 'Control+k')
   const dialog = page.getByRole('dialog', { name: 'Commandes et navigation rapide' })
   await expect(dialog).toBeVisible()
+  await expect(
+    dialog.getByRole('combobox', { name: 'Rechercher espaces, salons, documents et commandes' })
+  ).toBeFocused()
   await page.keyboard.type('prox')
   await expect(dialog.getByRole('option')).toHaveText([/proximité/])
   await expectAxeClean(page)

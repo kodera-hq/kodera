@@ -141,6 +141,7 @@ DEV_HOMESERVER="http://127.0.0.1:65530"
 DEV_SERVER_NAME="dev-only-server-name.invalid"
 
 if [ "$scanOnly" = 0 ]; then
+  # This check owns its scratch outDir, separate from concurrent builds of the same project.
   echo "check-production-bundle: building $profile (VITE_AUTH_MODE=$mode VITE_ENABLE_MSW=$enableMsw VITE_FIRST_OWNER_JOURNEY=$journey) -> $outDir" >&2
   telemetryKey=""
   [ "$telemetry" = 1 ] && telemetryKey="phc_build_verification_placeholder"
@@ -155,7 +156,7 @@ if [ "$scanOnly" = 0 ]; then
   VITE_MATRIX_DOMAIN="kodera.invalid" \
   VITE_ESPACE_DEV_HOMESERVER="$DEV_HOMESERVER" \
   VITE_ESPACE_DEV_SERVER_NAME="$DEV_SERVER_NAME" \
-    npx --prefix "$root" --yes vite build "$root" --config "$root/vite.config.ts" --outDir "$outDir" --emptyOutDir >&2
+    npx --prefix "$root" --yes vite build "$root" --config "$root/vite.config.ts" --outDir "$outDir" --emptyOutDir --bypass-lock >&2
 fi
 
 # The exact literals the review at 75deb37 grepped for. Each one is either

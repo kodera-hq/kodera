@@ -364,7 +364,11 @@ def test_erasure_cutoff_blocks_iam_mutations_and_purge_scrubs_iam_state(world):
     from apps.identity.models import Identity, StaffRole, User
     from apps.orgs.erasure_services import advance_erasure, begin_erasure, database_now
     from apps.workspaces import governance, iam, moderation
-    from apps.workspaces.models import WorkspaceChannelRoleOverride
+    from apps.workspaces.models import (
+        Category,
+        WorkspaceCategoryRoleOverride,
+        WorkspaceChannelRoleOverride,
+    )
 
     org, workspace, members, tokens = world
     owner = {"verified": tokens[0], "organisation_id": org.id, "request_id": str(uuid4())}
@@ -396,6 +400,11 @@ def test_erasure_cutoff_blocks_iam_mutations_and_purge_scrubs_iam_state(world):
         channel_id=None,
         role="org_member",
         auto_role_ids=[role["id"]],
+    )
+
+    category = Category.objects.create(workspace=workspace, name="Projects", position=0)
+    category_override = WorkspaceCategoryRoleOverride.objects.create(
+        workspace=workspace, category=category, role_id=role["id"], allow=["channel.view"]
     )
 
     staff_user = User.objects.create(email=f"{uuid4()}@staff.test")
@@ -435,6 +444,10 @@ def test_erasure_cutoff_blocks_iam_mutations_and_purge_scrubs_iam_state(world):
             allow=["channel.view"],
         ),
         lambda: WorkspaceChannelRoleOverride.objects.filter(pk=stored_override.pk).delete(),
+        lambda: WorkspaceCategoryRoleOverride.objects.filter(pk=category_override.pk).delete(),
+        lambda: WorkspaceCategoryRoleOverride.objects.filter(pk=category_override.pk).update(
+            deny=["message.post"]
+        ),
         lambda: WorkspaceRole.objects.filter(pk=stored_role.pk).delete(),
     ]:
         with (
@@ -448,6 +461,7 @@ def test_erasure_cutoff_blocks_iam_mutations_and_purge_scrubs_iam_state(world):
     assert not WorkspaceRole.objects.filter(workspace=workspace).exists()
     assert not WorkspaceMemberRole.objects.filter(workspace=workspace).exists()
     assert not WorkspaceChannelRoleOverride.objects.filter(workspace=workspace).exists()
+    assert not WorkspaceCategoryRoleOverride.objects.filter(workspace=workspace).exists()
     link.refresh_from_db()
     assert link.auto_role_ids == []
     workspace.refresh_from_db()

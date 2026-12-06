@@ -123,6 +123,7 @@ Every non-2xx response is `application/problem+json` (RFC 9457). The `type` regi
 | `payload-too-large` | 413 | Body over the endpoint's limit | `limit_bytes` |
 | `unsupported-media-type` | 415 | Not `application/json` | `supported[]` |
 | `rate-limited` | 429 | Bucket exhausted (§11) | `scope`, `limit`, `reset_at` |
+| `operation-cap` | 429 | A confidential commit or KeyPackage claim would be refused, but the device already holds the most refusals Core keeps in that room (64), so the refusal is neither recorded nor given; nothing ran ([`../specs/CONFIDENTIAL_ENVELOPE_RELAY.md`](../specs/CONFIDENTIAL_ENVELOPE_RELAY.md)) | `Retry-After` |
 | `invalid-state-transition` | 409 | The transition is not in the state machine's allowed table | `from`, `to`, `allowed[]` |
 | `tenant-locked` | 409 | A job holds the tenant's advisory lock | `job_id`, `retry_after_s` |
 | `quota-exceeded` | 409 | Plan, capacity tier, or Scaleway quota would be exceeded | `quota`, `limit`, `current` |
@@ -133,6 +134,7 @@ Every non-2xx response is `application/problem+json` (RFC 9457). The `type` regi
 | `owner-claim-revoked` | 410 | An owner claim presented after its revocation | `organisation_id` |
 | `invitation-expired` | 410 | An invitation accepted or resent after its `expires_at` ([`../specs/INVITATIONS.md`](../specs/INVITATIONS.md) §3) | — |
 | `invitation-revoked` | 410 | An invitation accepted or resent after an administrator revoked it | — |
+| `package-unavailable` | 410 | A confidential KeyPackage claim Core accepted at an epoch the room has passed, or whose package bytes were since discarded (expiry, the target's revocation); the signed claim stays accepted and is never answered as a refusal ([`../specs/CONFIDENTIAL_ENVELOPE_RELAY.md`](../specs/CONFIDENTIAL_ENVELOPE_RELAY.md)) | — |
 | `owner-claim-consumed` | 409 | An owner claim presented after its consumption, other than as a replay of the consuming request (§8) | `organisation_id` |
 | `owner-claim-identity-mismatch` | 403 | An owner claim of the caller's organisation bound to another identity of the same realm; the declared `403`-over-`404` case of `AUTHZ.md` §6 | `organisation_id` |
 | `owner-claim-contact-unverified` | 403 | The claimant's contact in the realm is not verified | `organisation_id` |

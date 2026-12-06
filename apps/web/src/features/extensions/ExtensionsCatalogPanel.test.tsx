@@ -16,10 +16,10 @@ import {
 const repoRoot = resolve(import.meta.dirname, '../../../../..')
 
 describe('ExtensionsCatalogPanel & catalog', () => {
-  it('defines all twenty-two slash-command kodera.extension.v1 reference connectors in parity with extensions/catalog.json', () => {
+  it('defines all twenty-four slash-command kodera.extension.v1 reference connectors in parity with extensions/catalog.json', () => {
     expect(EXTENSION_SCHEMA_VERSION).toBe('kodera.extension.v1')
     expect(OFFICIAL_EXTENSIONS).toBe(OFFICIAL_EXTENSIONS_CATALOG)
-    expect(OFFICIAL_EXTENSIONS_CATALOG).toHaveLength(23)
+    expect(OFFICIAL_EXTENSIONS_CATALOG).toHaveLength(24)
 
     expect(
       OFFICIAL_EXTENSIONS_CATALOG.map((ext) => ({
@@ -111,6 +111,11 @@ describe('ExtensionsCatalogPanel & catalog', () => {
         category: 'productivity',
       },
       {
+        id: 'io.kodera.ext.ipfs-public-drive',
+        slashCommand: '/ipfs-cid',
+        category: 'productivity',
+      },
+      {
         id: 'io.kodera.ext.social-pulse-bridge',
         slashCommand: '/social-post',
         category: 'social',
@@ -129,7 +134,7 @@ describe('ExtensionsCatalogPanel & catalog', () => {
       }[]
     }
     const slashCommandManifests = rawCatalog.extensions.filter((entry) => entry.commands.length > 0)
-    expect(slashCommandManifests).toHaveLength(23)
+    expect(slashCommandManifests).toHaveLength(24)
 
     const byId = new Map(slashCommandManifests.map((entry) => [entry.id, entry]))
     for (const ext of OFFICIAL_EXTENSIONS_CATALOG) {
@@ -188,7 +193,7 @@ describe('ExtensionsCatalogPanel & catalog', () => {
     expect(
       screen.getByRole('heading', { name: "Catalogue d'extensions Kodera v1" })
     ).toBeInTheDocument()
-    expect(screen.getByText('23 implémentations de référence')).toBeInTheDocument()
+    expect(screen.getByText('24 implémentations de référence')).toBeInTheDocument()
     expect(
       screen.getByText('Exemples de départ à adapter : aucun compte externe n’est connecté.')
     ).toBeInTheDocument()
@@ -335,7 +340,7 @@ describe('ExtensionsCatalogPanel & catalog', () => {
       expect(
         screen.getByRole('heading', { name: 'Kodera v1 extension catalogue' })
       ).toBeInTheDocument()
-      expect(screen.getByText('23 reference implementations')).toBeInTheDocument()
+      expect(screen.getByText('24 reference implementations')).toBeInTheDocument()
       const filterGroup = screen.getByRole('group', { name: 'Filter by extension category' })
       expect(within(filterGroup).getByRole('button', { name: 'Finance & Billing' })).toBeVisible()
       expect(screen.getByTestId('extension-verified-renderfarm')).toHaveTextContent(

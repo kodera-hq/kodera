@@ -227,8 +227,9 @@ def test_forward_upgrade_from_recorded_legacy_constraint_and_0024_roundtrip(gove
     from django.db import DatabaseError, connection
     from django.db.migrations.executor import MigrationExecutor
 
-    latest = ("workspaces", "0024_matrix_v12_room_id_guards")
+    target_0024 = ("workspaces", "0024_matrix_v12_room_id_guards")
     previous = ("workspaces", "0023_channel_matrix_room_binding")
+    leaf_targets = list(MigrationExecutor(connection).loader.graph.leaf_nodes())
     channel = governed[2][0]
     try:
         MigrationExecutor(connection).migrate([previous])
@@ -243,15 +244,16 @@ def test_forward_upgrade_from_recorded_legacy_constraint_and_0024_roundtrip(gove
             )
         with pytest.raises(DatabaseError), transaction.atomic():
             Channel.objects.filter(pk=channel.id).update(matrix_room_id=V12_ROOM)
-        MigrationExecutor(connection).migrate([latest])
+        MigrationExecutor(connection).migrate([target_0024])
+        MigrationExecutor(connection).migrate(leaf_targets)
         test_domainless_guest_grant_reaches_emitter_and_agent(governed, tmp_path)
         MigrationExecutor(connection).migrate(
             [("workspaces", "0022_custom_emojis_scheduled_messages_and_labs")]
         )
-        MigrationExecutor(connection).migrate([latest])
+        MigrationExecutor(connection).migrate([target_0024])
         Channel.objects.filter(pk=channel.id).update(matrix_room_id=V12_ROOM)
     finally:
-        MigrationExecutor(connection).migrate([latest])
+        MigrationExecutor(connection).migrate(leaf_targets)
 
 
 @pytest.mark.parametrize("identical", [False, True])

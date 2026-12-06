@@ -27,7 +27,8 @@ test.beforeAll(async ({ playwright }, info) => {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !key.startsWith('VITE_'))
   )
-  await run(process.execPath, [viteBin, 'build', '--outDir', join(root, 'dist')], {
+  // Each worker builds into its own temporary directory, outside the shared preview outputs.
+  await run(process.execPath, [viteBin, 'build', '--bypass-lock', '--outDir', join(root, 'dist')], {
     env: {
       ...env,
       VITE_AUTH_MODE: 'oidc',

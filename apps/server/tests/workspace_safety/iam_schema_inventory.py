@@ -74,6 +74,7 @@ UX_OBJECTS = frozenset(
 
 
 def without_iam(objects):
+    objects = without_category_overrides(objects)
     if ("column", "workspaces_workspace", "display_name") in objects:
         assert UX_OBJECTS <= objects.keys(), "workspace identity and UX inventory is incomplete"
         objects = {key: value for key, value in objects.items() if key not in UX_OBJECTS}
@@ -139,3 +140,48 @@ def without_governance(objects):
         for key, value in objects.items()
         if key[1] not in GOVERNANCE_TABLES and key not in GOVERNANCE_OBJECTS
     }
+
+
+CATEGORY_OVERRIDE_TABLE = "workspaces_workspacecategoryroleoverride"
+CATEGORY_OVERRIDE_VIEW = "workspaces_effectivechannelroleoverride"
+CATEGORY_OVERRIDE_SHARED = frozenset(
+    {
+        ("column", "workspaces_channel", "position_tombstone"),
+        ("function", "workspace_category_override_scope", ""),
+        ("function", "workspace_category_override_erasure", ""),
+        ("trigger", "orgs_privacyerasure", "aa_02_workspace_category_erasure"),
+    }
+)
+CATEGORY_OVERRIDE_REQUIRED = CATEGORY_OVERRIDE_SHARED | frozenset(
+    {
+        ("relation", CATEGORY_OVERRIDE_TABLE, CATEGORY_OVERRIDE_TABLE),
+        ("relation", CATEGORY_OVERRIDE_VIEW, CATEGORY_OVERRIDE_VIEW),
+        ("trigger", CATEGORY_OVERRIDE_TABLE, "workspace_category_override_scope"),
+        ("trigger", CATEGORY_OVERRIDE_TABLE, "aa_privacy_cutoff"),
+    }
+)
+
+
+def without_category_overrides(objects):
+    # Historical lifecycle targets deliberately predate this optional, complete delta.
+    if not any(
+        key[1] in {CATEGORY_OVERRIDE_TABLE, CATEGORY_OVERRIDE_VIEW}
+        or key in CATEGORY_OVERRIDE_SHARED
+        for key in objects
+    ):
+        return objects
+    assert CATEGORY_OVERRIDE_REQUIRED <= objects.keys(), "category override inventory is incomplete"
+    result = {}
+    for key, value in objects.items():
+        if (
+            key[1] in {CATEGORY_OVERRIDE_TABLE, CATEGORY_OVERRIDE_VIEW}
+            or key in CATEGORY_OVERRIDE_SHARED
+        ):
+            continue
+        if key[1:] == ("workspaces_channel", "channel_position_unique"):
+            value = tuple(
+                item.replace(", position_tombstone", "") if isinstance(item, str) else item
+                for item in value
+            )
+        result[key] = value
+    return result

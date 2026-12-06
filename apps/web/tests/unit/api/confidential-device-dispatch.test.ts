@@ -5,6 +5,7 @@ import { readFile } from 'node:fs/promises'
 import { fileURLToPath } from 'node:url'
 import ts from 'typescript'
 import type * as ApiClient from '@/api/client'
+import type * as DeviceDispatch from '@/api/confidential-device-dispatch'
 import type { AuthLifetime } from '@/auth/AuthProvider'
 import type { AuthSessionSnapshot } from '@/auth/AuthAdapter'
 import fixtures from './fixtures/confidential-device-http.responses.json'
@@ -45,6 +46,7 @@ type Call = {
   init: RequestInit
 }
 let api: typeof ApiClient
+let device: typeof DeviceDispatch
 let clock: number
 let token: string | undefined
 let session: AuthSessionSnapshot
@@ -126,6 +128,7 @@ beforeEach(async () => {
   vi.stubEnv('VITE_CORE_API_URL', BASE)
   vi.resetModules()
   api = await import('@/api/client')
+  device = await import('@/api/confidential-device-dispatch')
   api.setTokenProvider(() => token)
   vi.stubGlobal('fetch', async (input: string | URL | Request, init: RequestInit = {}) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
@@ -162,7 +165,7 @@ function harness() {
   const channel = new MessageChannel()
   channels.push(channel)
   const worker = new UnitWorker()
-  const binding: { close(): void } = api.bindConfidentialDeviceDispatch(
+  const binding: { close(): void } = device.bindConfidentialDeviceDispatch(
     lifetime,
     context.organisationSlug,
     worker,
@@ -254,11 +257,11 @@ describe('fixed private confidential-device dispatch', () => {
     // An isolated source-helper oracle, not a replacement for the real client
     // transport cases below or native/Core provenance. No network is performed.
     const source = await readFile(
-      fileURLToPath(new URL('../../../src/api/client.ts', import.meta.url)),
+      fileURLToPath(new URL('../../../src/api/confidential-device-dispatch.ts', import.meta.url)),
       'utf8'
     )
     const tree = ts.createSourceFile(
-      'client.ts',
+      'confidential-device-dispatch.ts',
       source,
       ts.ScriptTarget.Latest,
       true,
@@ -308,7 +311,7 @@ describe('fixed private confidential-device dispatch', () => {
         'deviceNativeCells',
         'deviceCurrent',
         'deviceClock',
-        'tokenProvider',
+        'readAccessTokenForDeviceDispatch',
         'NetworkError',
         'fetch',
         transformed.outputText + '\nreturn invokeConfidentialDeviceNative'

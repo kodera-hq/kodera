@@ -612,3 +612,52 @@ export async function createInvite(
   if (!isObject(data) || typeof data['code'] !== 'string') malformed('invite link')
   return { code: data['code'] }
 }
+
+export async function getCategoryOverrides(
+  organisationId: string,
+  categoryId: string
+): Promise<ChannelOverride[]> {
+  const { data } = await governed(
+    coreApi().GET('/organisations/{organisation_id}/workspace/categories/{category_id}/overrides', {
+      params: { path: { ...org(organisationId), category_id: categoryId } },
+    })
+  )
+  return parseOverrides(data)
+}
+
+export async function putCategoryOverrides(
+  organisationId: string,
+  categoryId: string,
+  overrides: readonly ChannelOverride[]
+): Promise<ChannelOverride[]> {
+  const { data } = await governed(
+    coreApi().PUT('/organisations/{organisation_id}/workspace/categories/{category_id}/overrides', {
+      params: { path: { ...org(organisationId), category_id: categoryId } },
+      body: {
+        overrides: overrides.map((row) => ({ ...row })),
+      } as Schemas['WorkspaceCategoryOverridesRequest'],
+    })
+  )
+  return parseOverrides(data)
+}
+
+export async function syncCategoryOverridesToChannels(
+  organisationId: string,
+  categoryId: string,
+  key: string = crypto.randomUUID()
+): Promise<{ synced_channels: number; data: ChannelOverride[] }> {
+  const { data } = await governed(
+    coreApi().POST(
+      '/organisations/{organisation_id}/workspace/categories/{category_id}/actions/sync-channels',
+      {
+        params: {
+          path: { ...org(organisationId), category_id: categoryId },
+          header: { 'Idempotency-Key': key },
+        },
+      }
+    )
+  )
+  if (!isObject(data) || typeof data['synced_channels'] !== 'number')
+    malformed('category synchronization')
+  return { synced_channels: data['synced_channels'], data: parseOverrides(data) }
+}

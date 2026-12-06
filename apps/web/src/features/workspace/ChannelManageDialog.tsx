@@ -6,6 +6,7 @@ import { Dialog } from '../../ui/Dialog/Dialog'
 import { isIamUnsupported, isStale } from './iamApi'
 import {
   archiveWorkspaceChannel,
+  deleteWorkspaceChannel,
   getChannelAccess,
   getWorkspaceAdministration,
   patchChannelAccess,
@@ -220,6 +221,7 @@ export function ChannelEditor({
   const [categoryId, setCategoryId] = useState(channel.category_id ?? '')
   const [position, setPosition] = useState(channel.position)
   const [confirm, setConfirm] = useState(false)
+  const [confirmDelete, setConfirmDelete] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<unknown>(null)
   const [saved, setSaved] = useState(false)
@@ -355,6 +357,35 @@ export function ChannelEditor({
           )}
         </div>
       ) : null}
+      <div className="flex flex-col gap-2">
+        {confirmDelete ? (
+          <>
+            <p>{copy.deleteHint}</p>
+            <div className="flex gap-2">
+              <Button
+                variant="destructive"
+                loading={busy}
+                disabled={isStale(error)}
+                onClick={() =>
+                  void run(
+                    () => deleteWorkspaceChannel(organisationId, channel.id, channel.etag),
+                    true
+                  )
+                }
+              >
+                {copy.confirmDelete}
+              </Button>
+              <Button variant="secondary" disabled={busy} onClick={() => setConfirmDelete(false)}>
+                {copy.cancel}
+              </Button>
+            </div>
+          </>
+        ) : (
+          <Button variant="destructive" disabled={busy} onClick={() => setConfirmDelete(true)}>
+            {copy.deleteChannel}
+          </Button>
+        )}
+      </div>
       {saved ? <p role="status">{copy.saved}</p> : null}
       {error ? <p role="alert">{isStale(error) ? copy.stale : copy.error}</p> : null}
       {isStale(error) ? (
@@ -406,7 +437,11 @@ export function ChannelManageDialog({
           administration={administration.data}
           onSaved={onClose}
           onArchived={async (id) => {
-            await onArchived?.(id)
+            if (onArchived) await onArchived(id)
+            else
+              window.dispatchEvent(
+                new CustomEvent('kodera:workspace-channel-archived', { detail: { channelId: id } })
+              )
             onClose()
           }}
         />

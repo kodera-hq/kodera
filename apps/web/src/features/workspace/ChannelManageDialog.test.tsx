@@ -134,3 +134,53 @@ describe('live channel management', () => {
     expect(await screen.findByRole('alert')).toHaveTextContent('ne sont pas disponibles')
   })
 })
+
+it('requires permanent deletion confirmation, sends the tag, and reports removal', async () => {
+  const user = userEvent.setup()
+  const remove = vi.spyOn(api, 'deleteWorkspaceChannel').mockResolvedValue(undefined)
+  const removed = vi.fn()
+  const close = vi.fn()
+  const { container } = renderPanel(
+    <ChannelManageDialog
+      organisationId={ORG}
+      channelId="c-general"
+      onClose={close}
+      onArchived={removed}
+    />
+  )
+  await user.click(await screen.findByRole('button', { name: 'Supprimer définitivement le salon' }))
+  expect(remove).not.toHaveBeenCalled()
+  await user.click(screen.getAllByRole('button', { name: 'Annuler' }).at(-1)!)
+  expect(remove).not.toHaveBeenCalled()
+  await user.click(screen.getByRole('button', { name: 'Supprimer définitivement le salon' }))
+  await user.click(screen.getByRole('button', { name: 'Confirmer la suppression définitive' }))
+  await waitFor(() => expect(removed).toHaveBeenCalledWith('c-general'))
+  expect(remove).toHaveBeenCalledWith(ORG, 'c-general', '"c1"')
+  expect(close).toHaveBeenCalled()
+  expect(container.querySelector('[style]')).toBeNull()
+})
+
+it('keeps stale deletion visible and does not navigate away', async () => {
+  const user = userEvent.setup()
+  vi.spyOn(api, 'deleteWorkspaceChannel').mockRejectedValue(
+    new ApiProblem({
+      status: 412,
+      type: 'https://kodera.io/problems/precondition-failed',
+      title: 'stale',
+    })
+  )
+  const removed = vi.fn()
+  renderPanel(
+    <ChannelManageDialog
+      organisationId={ORG}
+      channelId="c-general"
+      onClose={vi.fn()}
+      onArchived={removed}
+    />
+  )
+  await user.click(await screen.findByRole('button', { name: 'Supprimer définitivement le salon' }))
+  await user.click(screen.getByRole('button', { name: 'Confirmer la suppression définitive' }))
+  await screen.findByRole('alert')
+  expect(removed).not.toHaveBeenCalled()
+  expect(screen.getByRole('button', { name: 'Confirmer la suppression définitive' })).toBeDisabled()
+})

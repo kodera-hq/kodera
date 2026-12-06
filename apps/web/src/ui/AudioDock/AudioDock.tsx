@@ -1,9 +1,9 @@
-import { useMemo, useState } from 'react'
+import { useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { studioMessages } from '../../features/workspace/studioMessages'
 import { Avatar } from '../Avatar/Avatar'
 import { StudioGlyph } from '../icons/StudioGlyph'
-import type { ReactNode, Ref } from 'react'
+import type { ReactNode, Ref, RefObject } from 'react'
 import { cx } from '../cx'
 import { initialCssProperty } from '../cssom'
 import { EspaceGlyph } from '../icons/EspaceGlyph'
@@ -321,6 +321,44 @@ function Control({ layout, label, glyph, tone, pressed, busy, buttonRef, onClick
   )
 }
 
+/**
+ * Publishes the height of the participants' first row, its tallest card, as `--call-card-row` on
+ * their region: the floor `.call-stage-participants` holds them to on a full stage. Measured, not
+ * summed, since a role pill wraps in a narrow column and the card grows with it. Set through the
+ * CSSOM, never as a `style` attribute (src/ui/cssom.ts); until it is, the stylesheet's own sum
+ * stands in.
+ */
+function useFirstRowFloor(
+  region: RefObject<HTMLDivElement | null>,
+  active: boolean,
+  people: string | undefined
+): void {
+  useLayoutEffect(() => {
+    const element = region.current
+    const list = element?.firstElementChild
+    if (!active || element == null || list == null || typeof ResizeObserver === 'undefined') {
+      return
+    }
+    const publish = () => {
+      const cards = [...list.children].map((card) => card.getBoundingClientRect())
+      const top = cards[0]?.top
+      if (top === undefined) return
+      const row = Math.max(
+        ...cards.filter((card) => Math.abs(card.top - top) < 1).map((card) => card.height)
+      )
+      element.style.setProperty('--call-card-row', `${Math.ceil(row)}px`)
+    }
+    publish()
+    // The list resizes whenever a card of its first row does, or its columns change.
+    const observer = new ResizeObserver(publish)
+    observer.observe(list)
+    return () => {
+      observer.disconnect()
+      element.style.removeProperty('--call-card-row')
+    }
+  }, [region, active, people])
+}
+
 export function AudioDock({
   label,
   room,
@@ -371,6 +409,13 @@ export function AudioDock({
     throw new Error('AudioDock onOpenCall needs labels.openCall, the button’s accessible name')
   }
   const isCompact = layout === 'compact'
+  const showsParticipants =
+    layout === 'studio' &&
+    !hideParticipants &&
+    participants !== undefined &&
+    participants.length > 0
+  const participantsRegion = useRef<HTMLDivElement>(null)
+  useFirstRowFloor(participantsRegion, showsParticipants, participants?.map(({ id }) => id).join())
   const Root = asSection ? 'section' : 'div'
   return (
     <Root
@@ -379,13 +424,20 @@ export function AudioDock({
         asSection
           ? 'focus-ground-inverse inverse-edge bg-c-inverse text-c-on-inverse'
           : 'text-c-on-inverse',
-        DOCK[layout]
+        DOCK[layout],
+        // With its cards drawn, the dock gives way on a full stage down to their first row
+        // (`.call-stage-participants`). Without them (an expanded screen keeps its own height) it
+        // keeps its content's height, and the stage scrolls.
+        showsParticipants ? 'min-h-0' : ''
       )}
     >
       <div
         className={cx(
           'flex min-w-0 items-center gap-2',
-          isCompact ? 'flex-1' : 'flex-1',
+          // The studio dock is a column whose height is its content's: a growing header there
+          // shared that height with the participants (both `flex-1`, so half each) and cut the
+          // first card's name off. It keeps its own height; the participants take the rest.
+          layout === 'studio' ? 'shrink-0' : 'flex-1',
           layout === 'studio' || layout === 'banner' ? 'w-full' : ''
         )}
       >
@@ -549,15 +601,16 @@ export function AudioDock({
           </>
         )}
       </div>
-      {layout === 'studio' && !hideParticipants && participants && participants.length > 0 ? (
+      {showsParticipants ? (
         <div
+          ref={participantsRegion}
           role="region"
           aria-label={participantsLabel ?? copy.participants}
           tabIndex={0}
-          className="max-h-shell-dock-width min-h-0 min-w-0 flex-1 overflow-y-auto rounded-md focus-visible:ring focus-visible:outline-hidden"
+          className="call-stage-participants max-h-shell-dock-width min-w-0 flex-1 overflow-y-auto rounded-md text-xs focus-visible:ring focus-visible:outline-hidden"
         >
           <ul aria-label={participantsLabel} className="grid grid-cols-4 gap-2 narrow:grid-cols-2">
-            {participants.map((person) => (
+            {participants!.map((person) => (
               <li
                 key={person.id}
                 data-speaking={person.speaking || undefined}

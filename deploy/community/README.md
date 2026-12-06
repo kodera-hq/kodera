@@ -167,16 +167,18 @@ It answers `404` on `/agent/*`, `/staff/*` and on every other `/_matrix/*` and `
 ### Mobile app association
 
 The server receives `KODERA_IOS_APP_IDS` and `KODERA_ANDROID_ASSETLINKS_SHA256`
-from Compose in both topologies. Set these to identifiers and signing fingerprints
-from your own signed mobile builds; the template leaves both empty.
+from Compose in both topologies (`apps/server/core/well_known.py` binds both
+endpoints to the `io.kodera.app` bundle and Android `package_name`). Set these
+to the Apple Team ID prefix and signing certificate fingerprints of your signed
+`io.kodera.app` builds; the template leaves both empty.
 
-`/.well-known/apple-app-site-association` and `/.well-known/assetlinks.json` leave their runtime defaults empty in version control so an unconfigured stack answers `503` (`well_known_unconfigured`) instead of advertising placeholder mobile signing identifiers. To enable iOS Universal Links and Android App Links for official Kodera native builds in operator-owned configuration (comments/examples only — keep uncommitted runtime defaults empty on isolated deployments):
+`/.well-known/apple-app-site-association` and `/.well-known/assetlinks.json` leave their runtime defaults empty in version control so an unconfigured stack answers `503` (`well_known_unconfigured`) instead of advertising placeholder mobile signing identifiers. When Google Play App Signing is active, set `KODERA_ANDROID_ASSETLINKS_SHA256` to **both** comma-separated uppercase colon-delimited SHA-256 certificate fingerprints (Google's App Signing certificate first, followed by the upload certificate) so Play-delivered and upload-signed builds both pass Android App Links verification. Illustrative operator-owned `.env` comment example (keep uncommitted runtime defaults empty on isolated deployments):
 
 ```sh
-# Official Kodera production mobile association example:
-# KODERA_IOS_APP_IDS=UF5852SF57.io.kodera.app
-# KODERA_ANDROID_PACKAGE_NAME=io.kodera.app
-# KODERA_ANDROID_ASSETLINKS_SHA256=66:F3:3A:25:47:F5:4B:3E:DF:0F:BF:9A:E7:D9:C3:E7:F6:66:DB:92:FC:ED:82:F4:15:AE:CB:E1:56:4D:9E:F5
+# Mobile association example (placeholder Team ID and illustrative Play App Signing + upload SHA-256 fingerprints;
+# official Kodera iOS builds use Team ID UF5852SF57):
+# KODERA_IOS_APP_IDS=ABCDE12345.io.kodera.app
+# KODERA_ANDROID_ASSETLINKS_SHA256=AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:01:23:45:67:89:AB:CD:EF:FE:DC:BA:98:76:54:32:10,10:32:54:76:98:BA:DC:FE:EF:CD:AB:89:67:45:23:01:99:88:77:66:55:44:33:22:11:00:FF:EE:DD:CC:BB:AA
 ```
 
 ## Synapse database

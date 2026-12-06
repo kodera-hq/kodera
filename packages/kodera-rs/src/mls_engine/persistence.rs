@@ -249,6 +249,39 @@ impl OpenMlsSession {
             return Err(NativeCryptoError::UnauthorisedDevice);
         }
         self.check_members(&self.group)?;
+        self.seal_checkpoint_inner(generation, key)
+    }
+
+    /// Seal a checkpoint that may still contain a revoked peer leaf solely so
+    /// the host can persist a rollback/aborted state until an eviction Commit
+    /// removes that leaf. Outbound sealing and secret export remain blocked.
+    #[cfg(any(
+        test,
+        all(
+            feature = "browser-bindings",
+            target_arch = "wasm32",
+            target_os = "unknown"
+        )
+    ))]
+    pub(crate) fn seal_eviction_pending_checkpoint(
+        &self,
+        generation: u64,
+        key: &[u8; 32],
+    ) -> Result<SealedMlsState, NativeCryptoError> {
+        if generation == 0 {
+            return Err(NativeCryptoError::InvalidInput);
+        }
+        if !self.authorised.contains(&self.device_key()) {
+            return Err(NativeCryptoError::UnauthorisedDevice);
+        }
+        self.seal_checkpoint_inner(generation, key)
+    }
+
+    fn seal_checkpoint_inner(
+        &self,
+        generation: u64,
+        key: &[u8; 32],
+    ) -> Result<SealedMlsState, NativeCryptoError> {
         let mut plaintext = encode_store(self)?;
         let nonce = self
             .provider
@@ -835,6 +868,7 @@ mod tests {
         assert!(restored.seal(b"blocked until both removals").is_err());
         assert!(restored.export_media_key().is_err());
         assert!(restored.seal_checkpoint(2, &key).is_err());
+        assert!(restored.seal_eviction_pending_checkpoint(2, &key).is_ok());
         let removal = restored.remove_members(&[b, c]).unwrap();
         assert_eq!(removal.epoch, before_epoch + 1);
         assert_ne!(restored.export_media_key().unwrap(), before_media);

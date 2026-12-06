@@ -176,3 +176,13 @@ describe('workspace structure transport', () => {
     await expect(api.getWorkspaceAdministration(ORG_ID)).rejects.toBeInstanceOf(ApiProblem)
   })
 })
+
+it('deletes a channel conditionally and accepts an empty 204 response', async () => {
+  server.use(
+    http.delete(`${BASE}/channels/:id`, ({ request }) => {
+      expect(request.headers.get('If-Match')).toBe('"channel-tag"')
+      return new HttpResponse(null, { status: 204 })
+    })
+  )
+  await expect(api.deleteWorkspaceChannel(ORG_ID, 'room', '"channel-tag"')).resolves.toBeUndefined()
+})

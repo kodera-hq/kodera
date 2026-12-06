@@ -1,6 +1,6 @@
 # Local zero-knowledge key backup
 
-Status: Implemented for user-held encrypted `.kvkb` archives through dedicated workers. Server key-backup storage, server freshness and automatic cross-device admission are deferred.
+Status: Implemented for user-held encrypted `.kvkb` archives through dedicated workers, and for opaque server storage through Core `/confidential/key-backup`. Server freshness and automatic cross-device admission are deferred.
 
 Only a transferred `vaultPort` carries unsealed vault/epoch bytes between the vault and backup workers. Control RPC accepts recovery input and sealed capsules only; it cannot accept or return plaintext vaults or AES keys. A dedicated vault worker reads the existing account/organisation/membership device checkpoint and pending record, including its native wrapping seed, directly from the local encrypted store. Import refuses any existing device, stale owner tombstone or wrong context. Import restores local storage only; current Core authority and native validation remain necessary before device use.
 
@@ -9,3 +9,7 @@ Only a transferred `vaultPort` carries unsealed vault/epoch bytes between the va
 All owned temporary secret/recovery/plaintext byte buffers are cleared in finally paths. CryptoKey handles are non-extractable and dropped after use; JavaScript strings, browser internals and copies outside worker ownership cannot be universally erased. Human recovery strings intentionally reach the dedicated UI and are cleared on dismissal, navigation, sign-out and accepted erasure. Archives already exported remain user-held. No backup metadata is persisted in browser storage; live workers, pending operations, file URLs and recovery display are retired through local-session cleanup. A restored local checkpoint is not a server freshness receipt or proof of admission.
 
 Acceptance tests cover both real WebCrypto roundtrips, checksum-before-KDF refusal, bounds, randomization, principal/epoch/AAD tampering, wrong credentials, non-extractable derived keys, transfer-only plaintext routing, cleanup/error/close races, document-context/import fences, archive export/import and honest UI status. Real IndexedDB/browser qualification remains hosted; no local browser or native build is required.
+
+## Server storage
+
+`SecuritySettings` publishes a sealed capsule only after the admitted device in the fixed device worker signs `publish-key-backup` for it (`sign-key-backup`, see `device-worker.spec.md`). `publishSignedConfidentialKeyBackup` sends those exact bytes without reserialization, under one Idempotency-Key kept with the sealed capsule, so a retried publication replays instead of duplicating. A 409 carries `X-Kodera-Next-Backup-Epoch`; the sealed capsule is then discarded and the session advances to that epoch before sealing again. The 201 body is parsed strictly (exact fields, digest, KDF bounds). Fresh-device retrieval (`GET`) and discard (`DELETE`) need no device signature, only current membership. The server never receives a recovery secret or plaintext and cannot open the archive.

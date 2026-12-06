@@ -52,10 +52,10 @@ from .models import (
     ResourcePolicy,
     ResourcePolicyRule,
     Workspace,
-    WorkspaceChannelRoleOverride,
     WorkspaceMemberRole,
     WorkspaceModerator,
 )
+from .role_overrides import effective_channel_overrides
 from .structure import WorkspaceNotFoundError, WorkspaceUnavailableError
 
 VIEW = "channel.view"
@@ -166,12 +166,17 @@ def resolve(channel_id: UUID, *, inherit: bool = False) -> Access:
         else:
             raise WorkspaceUnavailableError()
     channel_overrides = tuple(
-        (str(role_id), tuple(allow_caps), tuple(deny_caps))
-        for role_id, allow_caps, deny_caps in WorkspaceChannelRoleOverride.objects.filter(
-            channel_id=channel.id
-        )
-        .order_by("role_id")
-        .values_list("role_id", "allow", "deny")
+        effective_channel_overrides(
+            channel.workspace_id,
+            [
+                (
+                    channel.id,
+                    channel.category_id,
+                    channel.kind,
+                    INHERIT if inherit else channel.policy_mode,
+                )
+            ],
+        ).get(channel.id, [])
     )
     override_member_roles: tuple[tuple[UUID, tuple[str, ...]], ...] = ()
     if channel_overrides:
@@ -226,8 +231,10 @@ def _rules(policy_ids: set[UUID]) -> dict[UUID, _Rules]:
 
 
 def resolve_all(workspace_id: UUID) -> dict[UUID, tuple[Access, str, str]]:
-    """Every non-deleted channel's access, with its name and topic, in four queries: what
-    `resolve` returns channel by channel, for the channel set's input (ESPACE_STRUCTURE.md §13)."""
+    """Batch every non-deleted channel's access, name and topic in a constant number of queries.
+
+    This is what `resolve` returns channel by channel, for channel-set input (§13).
+    """
     default = Workspace.objects.values_list("default_policy_id", flat=True).get(id=workspace_id)
     category_defaults = dict(
         Category.objects.filter(workspace_id=workspace_id).values_list("id", "default_policy_id")
@@ -260,21 +267,13 @@ def resolve_all(workspace_id: UUID) -> dict[UUID, tuple[Access, str, str]]:
         ).values_list("id", "revision", "visibility")
     }
     rules = _rules(set(policies))
-    channel_ids = [pk for pk, *_ in channels]
-    overrides_by_channel: dict[UUID, list[tuple[str, tuple[str, ...], tuple[str, ...]]]] = {}
-    referenced_role_ids: set[UUID] = set()
-    if channel_ids:
-        for ch_id, role_id, allow_caps, deny_caps in (
-            WorkspaceChannelRoleOverride.objects.filter(
-                workspace_id=workspace_id, channel_id__in=channel_ids
-            )
-            .order_by("channel_id", "role_id")
-            .values_list("channel_id", "role_id", "allow", "deny")
-        ):
-            overrides_by_channel.setdefault(ch_id, []).append(
-                (str(role_id), tuple(allow_caps), tuple(deny_caps))
-            )
-            referenced_role_ids.add(role_id)
+    overrides_by_channel = effective_channel_overrides(
+        workspace_id,
+        [(pk, category_id, kind, mode) for pk, kind, _, mode, _, category_id, _, _ in channels],
+    )
+    referenced_role_ids = {
+        UUID(role_id) for rows in overrides_by_channel.values() for role_id, _, _ in rows
+    }
     roles_by_member: dict[UUID, set[str]] = {}
     if referenced_role_ids:
         for membership_id, role_id in WorkspaceMemberRole.objects.filter(
@@ -398,20 +397,17 @@ def resolve_channels(workspace_id: UUID, channel_ids: Iterable[UUID]) -> dict[UU
     ]
     if not valid_channels:
         return {}
-    valid_ids = [pk for pk, *_ in valid_channels]
-    overrides_by_channel: dict[UUID, list[tuple[str, tuple[str, ...], tuple[str, ...]]]] = {}
-    referenced_role_ids: set[UUID] = set()
-    for ch_id, role_id, allow_caps, deny_caps in (
-        WorkspaceChannelRoleOverride.objects.filter(
-            workspace_id=workspace_id, channel_id__in=valid_ids
-        )
-        .order_by("channel_id", "role_id")
-        .values_list("channel_id", "role_id", "allow", "deny")
-    ):
-        overrides_by_channel.setdefault(ch_id, []).append(
-            (str(role_id), tuple(allow_caps), tuple(deny_caps))
-        )
-        referenced_role_ids.add(role_id)
+    overrides_by_channel = effective_channel_overrides(
+        workspace_id,
+        [
+            (pk, category_id, kind, mode)
+            for pk, kind, _, mode, _, category_id in channels
+            if pk in chosen
+        ],
+    )
+    referenced_role_ids = {
+        UUID(role_id) for rows in overrides_by_channel.values() for role_id, _, _ in rows
+    }
     roles_by_member: dict[UUID, set[str]] = {}
     if referenced_role_ids:
         for membership_id, role_id in WorkspaceMemberRole.objects.filter(
@@ -474,14 +470,11 @@ def _channel_role_context(
         role_perms = member_role_permissions
 
     if channel_overrides is None:
-        raw_overrides = [
-            (str(role_id), tuple(allow), tuple(deny))
-            for role_id, allow, deny in WorkspaceChannelRoleOverride.objects.filter(
-                channel_id=channel_id
-            )
-            .order_by("role_id")
-            .values_list("role_id", "allow", "deny")
-        ]
+        channel = Channel.objects.get(id=channel_id)
+        raw_overrides = effective_channel_overrides(
+            channel.workspace_id,
+            [(channel.id, channel.category_id, channel.kind, channel.policy_mode)],
+        ).get(channel_id, [])
     else:
         raw_overrides = channel_overrides
 

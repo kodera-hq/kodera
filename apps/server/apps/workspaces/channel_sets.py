@@ -52,7 +52,6 @@ from .models import (
     ResourcePolicy,
     SingleChannelGuestGrant,
     Workspace,
-    WorkspaceChannelRoleOverride,
     WorkspaceMemberRole,
     WorkspaceModerator,
 )
@@ -150,13 +149,6 @@ def channel_set_input(workspace_id: UUID) -> tuple[list[str], list[dict[str, Any
             "membership_id", flat=True
         )
     )
-    overrides_by_channel: dict[UUID, list[tuple[str, tuple[str, ...], tuple[str, ...]]]] = {}
-    for c_id, role_id, allow, deny in (
-        WorkspaceChannelRoleOverride.objects.filter(workspace_id=workspace_id)
-        .order_by("role_id")
-        .values_list("channel_id", "role_id", "allow", "deny")
-    ):
-        overrides_by_channel.setdefault(c_id, []).append((str(role_id), tuple(allow), tuple(deny)))
 
     # Who views an un-overridden channel depends on its policy alone (the lifecycle is read as
     # active, §5), so un-overridden channels share cached viewer sets per (policy_id, revision, kind).
@@ -218,7 +210,8 @@ def channel_set_input(workspace_id: UUID) -> tuple[list[str], list[dict[str, Any
         resolve_all(workspace_id).items(),
         key=lambda item: (not is_arrivals(item[1][1]), str(item[0])),
     ):
-        c_overrides = overrides_by_channel.get(channel_id, [])
+        # resolve_all loads the shared live category/channel override resolution once.
+        c_overrides = list(access.channel_overrides)
         viewers = viewers_of(access, c_overrides)
         if (
             access.kind == Channel.Kind.AUDIO

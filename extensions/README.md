@@ -43,6 +43,7 @@ the only place its name, description, scopes, events and commands are written.
 | [`github-repo-tracker`](./github-repo-tracker) | GitHub Repository Activity Tracker | *Reference implementation* | `/github-track` | [`manifest.json`](./github-repo-tracker/manifest.json) |
 | [`gitlab`](./gitlab) | GitLab & Self-Hosted GitLab CE/EE Bridge | *Reference implementation* | `/gitlab` | [`manifest.json`](./gitlab/manifest.json) |
 | [`hello-webhook`](./hello-webhook) | Hello Webhook Starter | *Reference implementation* | `/hello` | [`kodera-extension.json`](./hello-webhook/kodera-extension.json) |
+| [`ipfs-public-drive`](./ipfs-public-drive) | IPFS Public Drive Artifacts (Experimental) | *Reference implementation* | `/ipfs-cid` | [`manifest.json`](./ipfs-public-drive/manifest.json) |
 | [`linear`](./linear) | Linear Issue, Cycle & Project Bridge | *Reference implementation* | `/linear` | [`manifest.json`](./linear/manifest.json) |
 | [`microsoft-teams-bridge`](./microsoft-teams-bridge) | Microsoft Teams Channel & Meeting Bridge | *Reference implementation* | `/teams-bridge` | [`manifest.json`](./microsoft-teams-bridge/manifest.json) |
 | [`notion-workspace-bridge`](./notion-workspace-bridge) | Notion Workspace & Database Bridge | *Reference implementation* | `/notion-page` | [`manifest.json`](./notion-workspace-bridge/manifest.json) |

@@ -63,6 +63,10 @@ export interface StateMutation {
   expectedGeneration: number
   state: OpaqueLocalState
 }
+export interface CompareAndSwapOptions {
+  /** Caller fence: once aborted, the batch is refused or its transaction aborted before commit. */
+  signal?: AbortSignal | undefined
+}
 export interface StateSnapshot extends OpaqueLocalState {
   generation: number
 }
@@ -473,7 +477,8 @@ async function transaction<T>(
   mode: IDBTransactionMode,
   operation: (tx: IDBTransaction) => Promise<T>,
   alive: () => void = () => {},
-  tracked?: Set<IDBTransaction>
+  tracked?: Set<IDBTransaction>,
+  signal?: AbortSignal | undefined
 ): Promise<T> {
   const checkAlive = () => {
     databaseAlive(db)
@@ -510,9 +515,25 @@ async function transaction<T>(
     let result: T,
       done = false,
       failure: unknown
-    tx.oncomplete = () => {
+    // A caller fence raised while the transaction is still pending aborts it; once the
+    // browser has started committing, abort() throws and the commit cannot be undone.
+    const fenced = () => {
+      try {
+        tx.abort()
+      } catch {
+        /* Already committing or finished. */
+      }
+    }
+    signal?.addEventListener('abort', fenced, { once: true })
+    const settled = () => {
       transactions.delete(tx)
       tracked?.delete(tx)
+      signal?.removeEventListener('abort', fenced)
+    }
+    const failureOf = (error: unknown) =>
+      signal?.aborted ? new ConfidentialStateError('conflict') : safeError(error)
+    tx.oncomplete = () => {
+      settled()
       try {
         checkAlive()
         if (!done) fail('storage')
@@ -522,9 +543,8 @@ async function transaction<T>(
       }
     }
     tx.onabort = () => {
-      transactions.delete(tx)
-      tracked?.delete(tx)
-      reject(safeError(failure))
+      settled()
+      reject(failureOf(failure))
     }
     tx.onerror = () => {
       /* Request errors abort the complete transaction. */
@@ -539,7 +559,7 @@ async function transaction<T>(
         try {
           tx.abort()
         } catch {
-          reject(safeError(error))
+          reject(failureOf(error))
         }
       })
   })
@@ -805,8 +825,17 @@ export class ConfidentialStateStore {
       plaintext?.fill(0)
     }
   }
-  async compareAndSwap(changes: readonly StateMutation[]): Promise<readonly number[]> {
-    this.#alive()
+  async compareAndSwap(
+    changes: readonly StateMutation[],
+    options?: CompareAndSwapOptions
+  ): Promise<readonly number[]> {
+    const signal = options?.signal
+    if (signal !== undefined && !(signal instanceof AbortSignal)) fail('invalid-input')
+    const alive = () => {
+      this.#alive()
+      if (signal?.aborted) fail('conflict')
+    }
+    alive()
     if (
       !Array.isArray(changes) ||
       changes.length === 0 ||
@@ -840,7 +869,7 @@ export class ConfidentialStateStore {
           this.#owner.key,
           item.plaintext
         )
-        this.#alive()
+        alive()
         prepared.push({
           id: item.id,
           expected: item.expected,
@@ -892,8 +921,9 @@ export class ConfidentialStateStore {
         await request(tx.objectStore('metadata').put({ id: 'capacity', bytes: allBytes }))
         return prepared.map((item) => item.record.generation)
       },
-      this.#alive,
-      this.#transactions
+      alive,
+      this.#transactions,
+      signal
     )
   }
   close(): void {

@@ -17,6 +17,7 @@ DELETE_CATEGORY = Operation(
 )
 CREATE_CHANNEL = Operation(method="POST", operation_id="createChannel", scope="workspace:create")
 PATCH_CHANNEL = Operation(method="PATCH", operation_id="patchChannel", scope="workspace:update")
+DELETE_CHANNEL = Operation(method="DELETE", operation_id="deleteChannel", scope="workspace:delete")
 ARCHIVE_CHANNEL = Operation(method="POST", operation_id="archiveChannel", scope="workspace:act")
 UNARCHIVE_CHANNEL = Operation(method="POST", operation_id="unarchiveChannel", scope="workspace:act")
 GET_CHANNEL_ACCESS = Operation(

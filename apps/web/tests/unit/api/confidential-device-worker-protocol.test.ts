@@ -103,6 +103,56 @@ describe('fixed device worker structural protocol', () => {
     ])
       expect(() => parseDeviceControlReply(bad, nonce)).toThrow()
   })
+  it('requires the exact public input for signing commands and none for the others', () => {
+    const base = { version: 1, nonce, rpcId: 3, kind: 'command' }
+    const capsule = new Uint8Array(64)
+    const backup = parseDeviceCommand(
+      { ...base, command: 'sign-key-backup', input: { backupEpoch: 2, capsule } },
+      nonce
+    )
+    expect(backup.input).toEqual({ backupEpoch: 2, capsule })
+    expect(
+      parseDeviceCommand(
+        { ...base, command: 'sign-verification-bundle', input: { revision: 4 } },
+        nonce
+      ).input
+    ).toEqual({ revision: 4 })
+    for (const bad of [
+      { ...base, command: 'sign-key-backup' },
+      { ...base, command: 'sign-verification-bundle', input: { revision: 0 } },
+      { ...base, command: 'sign-verification-bundle', input: { revision: 1, seed: 'x' } },
+      { ...base, command: 'sign-key-backup', input: { revision: 1 } },
+      {
+        ...base,
+        command: 'sign-key-backup',
+        input: { backupEpoch: 1, capsule: new Uint8Array(41) },
+      },
+      {
+        ...base,
+        command: 'sign-key-backup',
+        input: { backupEpoch: 1, capsule: new Uint8Array(262_145) },
+      },
+      { ...base, command: 'sign-key-backup', input: { backupEpoch: 1, capsule: [1, 2, 3] } },
+      { ...base, command: 'create', input: { revision: 1 } },
+    ]) {
+      expect(() => parseDeviceCommand(bad, nonce)).toThrow()
+    }
+  })
+  it('carries only bounded exact signed bytes in a signed reply', () => {
+    const body = new TextEncoder().encode('{"deviceId":"x"}')
+    const reply = parseDeviceControlReply(
+      { version: 1, nonce, rpcId: 4, kind: 'signed', body },
+      nonce
+    )
+    expect(reply.kind === 'signed' && reply.body).toEqual(body)
+    for (const bad of [
+      { version: 1, nonce, rpcId: 4, kind: 'signed', body: new Uint8Array(1) },
+      { version: 1, nonce, rpcId: 4, kind: 'signed', body: new Uint8Array(400_001) },
+      { version: 1, nonce, rpcId: 4, kind: 'signed', body: '{"deviceId":"x"}' },
+      { version: 1, nonce, rpcId: 4, kind: 'signed', body, result: status },
+    ])
+      expect(() => parseDeviceControlReply(bad, nonce)).toThrow()
+  })
   it('defines extracted object properties without invoking Object.prototype setters', () => {
     let intercepted = false
     Object.defineProperty(Object.prototype, 'command', {

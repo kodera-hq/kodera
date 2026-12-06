@@ -1,4 +1,4 @@
-import { getWorkspaceAdministration } from '../structureApi'
+import { getWorkspaceAdministration, isFinalStructureFailure } from '../structureApi'
 import { administrationKey, adminChannels, ChannelBaseAccess } from '../ChannelManageDialog'
 import { ChannelStructurePanel } from './ChannelStructurePanel'
 import type { ChannelChoice } from './useIam'
@@ -13,6 +13,9 @@ import { cx } from '../../../ui/cx'
 import { Select } from '../../../ui/Select/Select'
 import {
   getChannelOverrides,
+  getCategoryOverrides,
+  putCategoryOverrides,
+  syncCategoryOverridesToChannels,
   isIamUnsupported,
   overrideState,
   setChannelOverrides,
@@ -22,7 +25,13 @@ import {
   type WorkspaceCapability,
 } from '../iamApi'
 import { CAPABILITY_GROUPS, mayGrant, mayManage, type RoleAuthority } from './WorkspaceRolesPanel'
-import { iamKeys, retryUnlessUnsupported, useWorkspaceChannels, useWorkspaceRoles } from './useIam'
+import {
+  iamKeys,
+  retryUnlessUnsupported,
+  useWorkspaceChannels,
+  useWorkspaceCategories,
+  useWorkspaceRoles,
+} from './useIam'
 import {
   Loading,
   Notice,
@@ -133,6 +142,9 @@ export function ChannelOverridesPanel({
   initialChannelId?: string | undefined
 }) {
   const fallback = useWorkspaceChannels(organisationId)
+  const fallbackCategories = useWorkspaceCategories(organisationId)
+  const [scope, setScope] = useState('channel')
+  const [categoryId, setCategoryId] = useState<string>()
   const copy = useAdminCopy()
   const administration = useQuery({
     queryKey: administrationKey(organisationId),
@@ -145,6 +157,8 @@ export function ChannelOverridesPanel({
     (authority.owner || authority.admin) && administration.data
       ? adminChannels(administration.data).filter((channel) => channel.lifecycle === 'active')
       : fallback
+  const categories = administration.data?.categories ?? fallbackCategories
+  const selectedCategory = categories.find((item) => item.id === categoryId) ?? categories[0]
   const accessChannel = channels.find((item) => item.id === accessChannelId) ?? channels[0]
   return (
     <>
@@ -157,7 +171,26 @@ export function ChannelOverridesPanel({
       {administration.isError && !isIamUnsupported(administration.error) ? (
         <Notice tone="bad" text={problemText(administration.error, copy)} />
       ) : null}
-      {accessChannel ? (
+      <Panel title={copy.overrideScope}>
+        <Select
+          label={copy.overrideScope}
+          value={scope}
+          options={[
+            { value: 'channel', label: copy.channel },
+            { value: 'category', label: copy.categoryScope },
+          ]}
+          onValueChange={setScope}
+        />
+        {scope === 'category' && selectedCategory ? (
+          <Select
+            label={copy.categoryPermissions}
+            value={selectedCategory.id}
+            options={categories.map((item) => ({ value: item.id, label: item.name }))}
+            onValueChange={setCategoryId}
+          />
+        ) : null}
+      </Panel>
+      {scope === 'channel' && accessChannel ? (
         <Panel title={copy.channel}>
           <Select
             label={copy.channel}
@@ -175,6 +208,11 @@ export function ChannelOverridesPanel({
         </Panel>
       ) : null}
       <ChannelRoleOverrides
+        key={
+          scope === 'category' ? `category:${selectedCategory?.id}` : `channel:${accessChannel?.id}`
+        }
+        categoryId={scope === 'category' ? selectedCategory?.id : undefined}
+        categoryScope={scope === 'category'}
         organisationId={organisationId}
         authority={authority}
         channels={channels}
@@ -188,21 +226,32 @@ function ChannelRoleOverrides({
   authority,
   channels,
   selectedChannelId,
+  categoryId,
+  categoryScope,
 }: {
   organisationId: string
   authority: RoleAuthority
   channels: readonly ChannelChoice[]
   selectedChannelId: string | undefined
+  categoryId: string | undefined
+  categoryScope: boolean
 }) {
   const copy = useAdminCopy()
   const client = useQueryClient()
   const roles = useWorkspaceRoles(organisationId)
   const [roleId, setRoleId] = useState<string | undefined>(undefined)
-  const channel = selectedChannelId
+  const channel = categoryScope ? categoryId : selectedChannelId
+  const queryKey = categoryScope
+    ? iamKeys.categoryOverrides(organisationId, channel ?? '')
+    : iamKeys.overrides(organisationId, channel ?? '')
+  const syncKey = useRef<string | undefined>(undefined)
   const role = roleId ?? roles.data?.roles[0]?.id
   const overrides = useQuery({
-    queryKey: iamKeys.overrides(organisationId, channel ?? ''),
-    queryFn: () => getChannelOverrides(organisationId, channel ?? ''),
+    queryKey,
+    queryFn: () =>
+      categoryScope
+        ? getCategoryOverrides(organisationId, channel ?? '')
+        : getChannelOverrides(organisationId, channel ?? ''),
     enabled: channel !== undefined,
     retry: retryUnlessUnsupported,
   })
@@ -221,7 +270,7 @@ function ChannelRoleOverrides({
     [roles.data, role]
   )
   const applicableGroups = useMemo(() => {
-    const kind = selectedChannel?.kind ?? 'text'
+    const kind = categoryScope ? 'audio' : (selectedChannel?.kind ?? 'text')
     const enforced: ReadonlySet<WorkspaceCapability> =
       kind === 'audio'
         ? new Set<WorkspaceCapability>([
@@ -235,7 +284,7 @@ function ChannelRoleOverrides({
       const items = group.items.filter((item) => enforced.has(item))
       return items.length > 0 ? [{ key: group.key, items }] : []
     })
-  }, [selectedChannel?.kind])
+  }, [categoryScope, selectedChannel?.kind])
 
   if (roles.isError)
     return isIamUnsupported(roles.error) ? (
@@ -245,7 +294,7 @@ function ChannelRoleOverrides({
     )
   if (overrides.isError && isIamUnsupported(overrides.error)) return <Unsupported />
   if (roles.data === undefined) return <Loading />
-  if (channels.length === 0)
+  if (channel === undefined)
     return (
       <Panel title={copy.sections.channels} hint={copy.channelsHint}>
         <p className="text-sm text-c-ink-2">{copy.channelsEmpty}</p>
@@ -271,18 +320,46 @@ function ChannelRoleOverrides({
   })
 
   function save() {
-    if (draft === undefined || channel === undefined) return
+    if (busy || rowsBlocked || draft === undefined || channel === undefined) return
     setBusy(true)
     setNotice({ text: copy.saving, tone: 'neutral' })
-    void setChannelOverrides(organisationId, channel, draft)
+    void (categoryScope ? putCategoryOverrides : setChannelOverrides)(
+      organisationId,
+      channel,
+      draft
+    )
       .then(
         (saved) => {
-          client.setQueryData(iamKeys.overrides(organisationId, channel), saved)
+          client.setQueryData(queryKey, saved)
           void client.invalidateQueries({ queryKey: ['workspace', organisationId] })
+          void client.invalidateQueries({
+            queryKey: ['workspace-iam', organisationId, 'overrides'],
+          })
           setNotice({ text: copy.saved, tone: 'neutral' })
         },
         (error: unknown) => setNotice({ text: problemText(error, copy), tone: 'bad' })
       )
+      .finally(() => setBusy(false))
+  }
+
+  function sync() {
+    if (busy || dirty || rowsBlocked || channel === undefined) return
+    setBusy(true)
+    setNotice({ text: copy.saving, tone: 'neutral' })
+    syncKey.current ??= crypto.randomUUID()
+    void syncCategoryOverridesToChannels(organisationId, channel, syncKey.current)
+      .then(async () => {
+        syncKey.current = undefined
+        await Promise.all([
+          client.invalidateQueries({ queryKey: ['workspace', organisationId] }),
+          client.invalidateQueries({ queryKey: ['workspace-iam', organisationId] }),
+        ])
+        setNotice({ text: copy.syncedChannels, tone: 'neutral' })
+      })
+      .catch((error: unknown) => {
+        if (isFinalStructureFailure(error)) syncKey.current = undefined
+        setNotice({ text: problemText(error, copy), tone: 'bad' })
+      })
       .finally(() => setBusy(false))
   }
 
@@ -337,7 +414,12 @@ function ChannelRoleOverrides({
             </fieldset>
           ))}
           <div className="flex gap-2">
-            <Button variant="primary" disabled={!dirty} loading={busy} onClick={save}>
+            <Button
+              variant="primary"
+              disabled={!dirty || rowsBlocked}
+              loading={busy}
+              onClick={save}
+            >
               {copy.save}
             </Button>
             {dirty ? (
@@ -348,6 +430,16 @@ function ChannelRoleOverrides({
           </div>
         </div>
       )}
+      {categoryScope ? (
+        <Button
+          variant="secondary"
+          disabled={dirty || rowsBlocked || overrides.data === undefined}
+          loading={busy}
+          onClick={sync}
+        >
+          {copy.syncChannels}
+        </Button>
+      ) : null}
       <Notice text={notice.text} tone={notice.tone} />
     </Panel>
   )

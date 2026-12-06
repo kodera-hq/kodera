@@ -179,6 +179,91 @@ def test_single_use_package_claim_admission_and_recipient_welcome_isolation(rela
         read(relay, 3)
 
 
+def test_membership_envelopes_carry_the_roster_of_their_own_epoch(relay):
+    keys, devices = relay[4], relay[5]
+
+    def entry(index):
+        return {
+            "deviceId": str(devices[index]),
+            "signingKey": b64(keys[index].public_key().public_bytes_raw()),
+        }
+
+    def ordered(*indices):
+        return sorted((entry(index) for index in indices), key=lambda item: item["deviceId"])
+
+    admit_peer(relay)
+    admit_peer(
+        relay,
+        index=1,
+        epoch=1,
+        roster=[str(devices[0]), str(devices[2]), str(devices[1])],
+    )
+    operation(
+        relay,
+        "send_application",
+        0,
+        {"epoch": 2, "ciphertext": b64(os.urandom(32))},
+    )
+    owner = read(relay, 0)["envelopes"]
+    assert [(row["kind"], row["epoch"]) for row in owner] == [
+        ("commit", 1),
+        ("commit", 2),
+        ("application", 2),
+    ]
+    # Each change names the members of its own epoch; the head roster is a separate field.
+    assert owner[0]["roster"] == ordered(0, 2)
+    assert owner[1]["roster"] == ordered(0, 1, 2)
+    assert "roster" not in owner[2]
+    peer = read(relay, 2)
+    assert peer["envelopes"][0]["kind"] == "welcome"
+    assert peer["envelopes"][0]["roster"] == ordered(0, 2)
+    assert peer["envelopes"][1]["roster"] == ordered(0, 1, 2)
+    assert peer["devices"] == ordered(0, 1, 2)
+
+
+def test_rosters_are_served_only_from_accepted_commit_evidence(relay):
+    from apps.confidential.models import MlsRoomEpoch
+
+    devices = relay[5]
+    admit_peer(relay)
+    admit_peer(
+        relay,
+        index=1,
+        epoch=1,
+        roster=[str(devices[0]), str(devices[2]), str(devices[1])],
+    )
+    assert MlsRoomEpoch.objects.filter(room_id=relay[6], accepted=True).count() == 3
+    # A row backfilled from participant history (as migration 0002 wrote it) is a
+    # reconstruction, not the roster Core accepted with the signed commit: never served.
+    with connection.cursor() as cursor:
+        cursor.execute("ALTER TABLE confidential_mlsroomepoch DISABLE TRIGGER USER")
+        MlsRoomEpoch.objects.filter(room_id=relay[6], epoch=1).update(
+            accepted=False, device_ids=[str(devices[0])]
+        )
+        cursor.execute("ALTER TABLE confidential_mlsroomepoch ENABLE TRIGGER USER")
+    owner = read(relay, 0)["envelopes"]
+    assert [(row["kind"], row["epoch"]) for row in owner] == [("commit", 1), ("commit", 2)]
+    assert "roster" not in owner[0]
+    assert {item["deviceId"] for item in owner[1]["roster"]} == {str(d) for d in devices[:3]}
+    peer = read(relay, 2)["envelopes"]
+    assert peer[0]["kind"] == "welcome" and "roster" not in peer[0]
+    # An accepted row that no longer matches the stored commit (digest or sequence) is
+    # not evidence of that commit: its roster is withheld too.
+    for change in ({"commit_digest": "0" * 64}, {"commit_sequence": 1}):
+        with connection.cursor() as cursor:
+            cursor.execute("ALTER TABLE confidential_mlsroomepoch DISABLE TRIGGER USER")
+            row = MlsRoomEpoch.objects.get(room_id=relay[6], epoch=2)
+            original = {key: getattr(row, key) for key in change}
+            MlsRoomEpoch.objects.filter(pk=row.pk).update(**change)
+            cursor.execute("ALTER TABLE confidential_mlsroomepoch ENABLE TRIGGER USER")
+        assert "roster" not in read(relay, 0)["envelopes"][1]
+        with connection.cursor() as cursor:
+            cursor.execute("ALTER TABLE confidential_mlsroomepoch DISABLE TRIGGER USER")
+            MlsRoomEpoch.objects.filter(pk=row.pk).update(**original)
+            cursor.execute("ALTER TABLE confidential_mlsroomepoch ENABLE TRIGGER USER")
+    assert "roster" in read(relay, 0)["envelopes"][1]
+
+
 def test_actual_encrypted_sentinel_persists_and_relays_without_plaintext_or_search_fields(relay):
     admit_peer(relay)
     plaintext = b"private-sentinel-never-persisted-93f7bd"

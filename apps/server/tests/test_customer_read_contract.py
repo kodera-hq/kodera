@@ -1173,7 +1173,10 @@ N4_PATH = "/organisations/{organisation_id}/bootstrap"
 # Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; N4 assurance guards unchanged.# Rebound at 0.69.0 for scoped agent principals and declarative automation; assurance is unchanged.
 # Rebound at 0.69.0 for scoped agent principals and declarative automation; assurance is unchanged.
 # Rebound at 0.70.0: WorkspaceImportSource and CoexistenceBridgeSource add Google Drive and Microsoft Teams; assurance is unchanged.
-N4_VERSION = "0.70.0"
+# Rebound at 0.71.0: channel deletion and category overrides; assurance guards unchanged.
+# Rebound at 0.72.0: publishDeviceVerificationBundle 409 names the next revision; assurance guards unchanged.
+# Rebound at 0.73.0: the confidential relay operation read and its commit and claim answers; assurance guards unchanged.
+N4_VERSION = "0.73.0"
 # Rebound at 0.19.0 (2026-10-21, on top of 0.18.1): the notice-contacts delta and the Plan example's EU hosting.
 # Rebound at 0.22.0: the ten structure operations, their schemas and Problem.reason's first value;
 # then room_state on WorkspaceChannel, the starter's lounge (template version 2) and AppCode messaging;
@@ -1242,7 +1245,10 @@ N4_VERSION = "0.70.0"
 # Rebound at 0.67.0: WorkspaceTemplateId adds hackathon, higher-education, and nonprofit-foundation; N4 assurance guards unchanged.
 # Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; N4 assurance guards unchanged.
 # Rebound at 0.70.0: WorkspaceImportSource and CoexistenceBridgeSource add Google Drive and Microsoft Teams; N4 assurance guards unchanged.
-N4_OLD_CONTRACT = "ed0e383c248cb1a598f6cdccb91f1c3b18fc99154a626762daeb2d18efcf2280"
+# Rebound at 0.72.0: publishDeviceVerificationBundle 409 names the next revision; N4 assurance guards unchanged.
+# Rebound at 0.73.0: the confidential relay operation read, its outcome schemas and the commit and claim answers; N4 assurance guards unchanged.
+# Rebound at 0.73.0: key binding (422), current admission on accepted retries, an optional commit roster and a lock-free read; N4 assurance guards unchanged.
+N4_OLD_CONTRACT = "5b791133c830278d7210c93d418f699ca176a5a91351c9d783d9d1e37af37fbe"
 # Rebound at 0.20.0 (2026-10-22): CONVENTIONS.md §6 gains the order-in-progress and invoice-issued rows and a changelog line.
 # Rebound at 0.24.0 (2026-10-22): CONVENTIONS.md §6's invoice-issued row narrowed, and a changelog line.
 # Rebound at 0.28.0: CONVENTIONS.md §6 gains the identity-unknown row and a changelog line.
@@ -1268,7 +1274,9 @@ N4_OLD_CONTRACT = "ed0e383c248cb1a598f6cdccb91f1c3b18fc99154a626762daeb2d18efcf2
 # Rebound at 0.47.0: Confidential stream conventions; assurance clauses remain checked.
 # Rebound at 0.56.0: Sovereign smart calendar and public booking conventions; assurance clauses remain checked.
 # Rebound at 0.58.0: Ephemeral AI translation and live call caption conventions; assurance clauses remain checked.
-N4_OLD_CONVENTIONS = "a5928fffce74358fdb215edcf40e6c598102d9b0186e607c39dfc0a2c5fd1415"
+# Rebound at 0.73.0: the problem registry gains package-unavailable (410); assurance clauses remain checked.
+# Rebound at 0.73.0: CONVENTIONS.md §6 gains the operation-cap row.
+N4_OLD_CONVENTIONS = "56a95a8109b67b9b38a79c7c151f69b57410cd0c7dd0422fce2b5f6dd6f6b739"
 # Rebound: FIRST_OWNER_BOOTSTRAP.md §8.2 check 4 and its decision paragraph name the recent
 # `auth_time` requirement and the Console's `max_age`; no N4 clause changed. Rebound again for
 # the 2 s future tolerance, the commit-time bound, `max_age=0` and "narrows"; no N4 clause changed.

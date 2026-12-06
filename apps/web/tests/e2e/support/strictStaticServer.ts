@@ -40,7 +40,8 @@ export async function startStrictStaticServer(): Promise<StrictStaticServer> {
   const env = Object.fromEntries(
     Object.entries(process.env).filter(([key]) => !key.startsWith('VITE_'))
   )
-  await run(process.execPath, [VITE, 'build', '--outDir', join(root, 'dist')], {
+  // Parallel workers own separate temporary outputs; Vite's CLI lock ignores outDir.
+  await run(process.execPath, [VITE, 'build', '--bypass-lock', '--outDir', join(root, 'dist')], {
     cwd: WEB,
     env: {
       ...env,

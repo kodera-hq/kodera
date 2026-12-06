@@ -252,6 +252,7 @@ actor identity; a `system` event records its authenticated reconciliation or job
 | `workspace.category_deleted` | tenant | `category` | standard |
 | `workspace.channel_created` | tenant | `channel` | standard |
 | `workspace.channel_updated` | tenant | `channel` | standard |
+| `workspace.channel_deleted` | tenant | `channel` | standard |
 | `workspace.channel_archived` | tenant | `channel` | standard |
 | `workspace.channel_unarchived` | tenant | `channel` | standard |
 | `workspace.channel_access_changed` | tenant | `channel` | standard |
@@ -502,3 +503,8 @@ it never copies event bodies, receiver URLs, signing keys or recipient contacts.
 records an explicit owner/admin attestation, not an independently observed provider receipt.
 The current worker/CLI operations add no public HTTP endpoint. The Proposed central registry and
 future contract audit declarations must include these actions before that cutover is released.
+
+Category override changes (`workspace.category.overrides_updated`) and child synchronization
+(`workspace.category.overrides_synced`) are tenant events targeting the workspace governance
+record. Synchronization records only the category identifier and child count. Permanent channel
+deletion records `workspace_id`, `channel_id`, `kind`, former `category_id` and `position`.

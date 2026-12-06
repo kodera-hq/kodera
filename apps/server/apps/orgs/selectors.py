@@ -130,6 +130,34 @@ def organisation_slug(*, organisation_id: UUID) -> str:
     return Organisation.objects.values_list("slug", flat=True).get(id=organisation_id)
 
 
+def active_organisation_by_slug(*, slug: str) -> OrganisationSnapshot | None:
+    """Return an `OrganisationSnapshot` for an active, undeleted organisation matching `slug`."""
+    row = (
+        Organisation.objects.filter(slug=slug, deleted_at__isnull=True, state="active")
+        .values_list(
+            "id",
+            "slug",
+            "name",
+            "realm",
+            "shared_realm",
+            "plan_tier",
+            "is_default_community",
+        )
+        .first()
+    )
+    if row is None:
+        return None
+    return OrganisationSnapshot(
+        id=row[0],
+        slug=str(row[1]),
+        name=str(row[2]),
+        realm=str(row[3]),
+        shared_realm=bool(row[4]),
+        plan_tier=str(row[5]),
+        is_default_community=bool(row[6]),
+    )
+
+
 def visible_organisation_ids(*, organisation_ids: tuple[UUID, ...]) -> frozenset[UUID]:
     return frozenset(
         Organisation.objects.filter(

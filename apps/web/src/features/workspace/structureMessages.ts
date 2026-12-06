@@ -21,6 +21,9 @@ export const structureMessages = {
     cancel: 'Cancel',
     archive: 'Archive channel',
     confirmArchive: 'Confirm archive',
+    deleteChannel: 'Delete channel permanently',
+    confirmDelete: 'Confirm permanent deletion',
+    deleteHint: 'Permanently delete this channel? This action cannot be undone.',
     archiveHint:
       'Archive this channel? Its messages will be kept. You can restore it in administration.',
     access: 'Channel base access',
@@ -60,6 +63,9 @@ export const structureMessages = {
     cancel: 'Annuler',
     archive: 'Archiver le salon',
     confirmArchive: 'Confirmer l’archivage',
+    deleteChannel: 'Supprimer définitivement le salon',
+    confirmDelete: 'Confirmer la suppression définitive',
+    deleteHint: 'Supprimer définitivement ce salon ? Cette action est irréversible.',
     archiveHint:
       'Archiver ce salon ? Ses messages seront conservés. Vous pourrez le restaurer dans l’administration.',
     access: 'Accès de base au salon',

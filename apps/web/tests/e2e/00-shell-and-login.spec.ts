@@ -11,6 +11,9 @@ import { expect, test } from '@playwright/test'
 import { signIn } from './support/signIn'
 import { useScenario } from './support/useScenario'
 
+// Accessibility checks read the settled session dialog rather than its opacity animation.
+test.use({ reducedMotion: 'reduce' })
+
 test('login/realm: sends a known email domain straight to its organisation', async ({ page }) => {
   await useScenario(page, ['shell.single-organisation', 'login.single-organisation'])
   await page.goto('/login')
