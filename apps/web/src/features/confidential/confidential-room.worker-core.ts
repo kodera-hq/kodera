@@ -893,7 +893,13 @@ export class ConfidentialRoomEngine {
         return this.#state(handle.epoch(), null, true)
       }
       case 'marks': {
-        this.#entry(request.roomId)
+        if (!this.#rooms.has(request.roomId)) {
+          const room = await this.#deps.store.read(this.#roomScope(request.roomId))
+          this.#fence()
+          if (room === null) refuse('absent')
+          room.checkpoint.fill(0)
+          for (const item of room.pendingSends) item.ciphertext.fill(0)
+        }
         const { marks } = await this.#currentMarks(request.roomId)
         return Object.freeze({ kind: 'marks', confirmed: marks.confirmed, stop: marks.stop })
       }

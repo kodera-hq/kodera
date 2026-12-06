@@ -25,6 +25,7 @@ import {
   uploadConfidentialCiphertext,
 } from './confidential-room-http'
 import { discoverConfidentialRoom, verifyDiscoveredDevices } from './confidential-discovery-http'
+import { confidentialRetryAfterS } from './retryAfter'
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
 const MASTER_KEY = /^[A-Za-z0-9+/]{43}=$/
@@ -85,7 +86,7 @@ export type ChannelRoomResolution =
    * Core answered that confidential transport is unavailable (503: switched off on this server,
    * or briefly contended). The channel stays confidential: nothing is shown or sent elsewhere.
    */
-  | { readonly kind: 'unavailable' }
+  | { readonly kind: 'unavailable'; readonly retryAfterS?: number | undefined }
 
 /** Core resolves the channel's relay room for a participating device (404 otherwise). */
 export async function resolveChannelRoom(options: {
@@ -106,7 +107,12 @@ export async function resolveChannelRoom(options: {
     return { kind: 'room', roomId: discovery.roomId }
   } catch (error) {
     if (error instanceof ApiProblem && error.status === 404) return { kind: 'none' }
-    if (error instanceof ApiProblem && error.status === 503) return { kind: 'unavailable' }
+    if (error instanceof ApiProblem && error.status === 503) {
+      const retryAfterS = confidentialRetryAfterS(error)
+      return retryAfterS === undefined
+        ? { kind: 'unavailable' }
+        : { kind: 'unavailable', retryAfterS }
+    }
     throw error
   }
 }

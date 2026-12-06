@@ -51,6 +51,9 @@ jobs:
           cargo check --locked --workspace --all-targets --all-features
           cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
           cargo test --locked -p kodera-desktop --no-default-features
+          cargo check --locked -p kodera-rs --no-default-features
+          cargo test --locked -p kodera-rs --no-default-features
+          cargo test --locked -p kodera-rs --no-default-features --features megolm-engine
           cargo test --locked --workspace --all-targets --all-features
           cargo run --locked -p kodera-desktop --features desktop-app --bin kodera-desktop -- --self-check
           cargo run --locked -p kodera-desktop --features desktop-app --bin kodera-desktop -- --health

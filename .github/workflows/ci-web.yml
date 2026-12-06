@@ -112,6 +112,9 @@ jobs:
       - name: Run full Playwright E2E suite
         working-directory: apps/web
         run: KODERA_SKIP_PRECOMPRESS=1 npm run test:e2e
+      - name: Run call-stage layout Playwright suite
+        working-directory: apps/web
+        run: npm run test:layout
 
   espace-audio:
     name: Espace Real-Service Two-Person Audio

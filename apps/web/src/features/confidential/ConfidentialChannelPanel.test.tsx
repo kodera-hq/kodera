@@ -1,9 +1,11 @@
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { StrictMode } from 'react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { ApiProblem } from '../../api/client'
 import { confidentialMessages } from '../espace/confidentialMessages'
+import type { ConfidentialRoomRelay, RoomPort } from './confidential-room-controller'
+import { ConfidentialRoomController } from './confidential-room-controller'
 import type { RoomReply, RoomRequest } from './confidential-room-protocol'
 import type * as RoomHttp from './confidential-room-http'
 import type * as DeviceWorkerClient from './device-worker-client'
@@ -29,6 +31,7 @@ const state = vi.hoisted(() => ({
   member: true,
   /** Core answers discovery 503: confidential transport is switched off on this server. */
   unavailable: false,
+  retryAfterS: undefined as number | undefined,
   /** The facade shows `busy` for every room request, as the real one does per RPC. */
   flipBusy: false,
 }))
@@ -99,7 +102,12 @@ vi.mock('./confidential-discovery-http', () => ({
   discoverConfidentialRoom: vi.fn(async (_org: string, roomOrChannel: string) => {
     discovery.calls.push(roomOrChannel)
     if (state.unavailable)
-      throw new ApiProblem({ type: null, status: 503, title: 'Service Unavailable' })
+      throw new ApiProblem({
+        type: null,
+        status: 503,
+        title: 'Service Unavailable',
+        ...(state.retryAfterS === undefined ? {} : { retryAfterS: state.retryAfterS }),
+      })
     if (!state.member) throw new ApiProblem({ type: null, status: 404, title: 'Not Found' })
     return {
       roomId: ROOM,
@@ -191,6 +199,7 @@ beforeEach(() => {
   state.boundChannel = CHANNEL
   state.member = true
   state.unavailable = false
+  state.retryAfterS = undefined
   state.flipBusy = false
   discovery.calls = []
   device.room.mockImplementation(async (request: RoomRequest) => {
@@ -928,5 +937,2363 @@ describe('the confidential channel panel', () => {
     expect(http.listConfidentialRoomEnvelopes).not.toHaveBeenCalled()
     expect(screen.queryByRole('button', { name: 'Send encrypted' })).toBeNull()
     expect(http.sendConfidentialRoomEnvelope).not.toHaveBeenCalled()
+  })
+
+  it('stops 5s discovery polling on 503 without Retry-After', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval'] })
+    try {
+      state.snapshot = admitted
+      state.unavailable = true
+      render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.getByTestId('confidential-relay-unavailable')).toBeTruthy()
+      expect(discovery.calls).toEqual([CHANNEL])
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(discovery.calls).toEqual([CHANNEL])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('honours Retry-After and backs off on 503 before halting automatic discovery retries', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    try {
+      state.snapshot = admitted
+      state.unavailable = true
+      state.retryAfterS = 45
+      render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.getByTestId('confidential-relay-unavailable')).toBeTruthy()
+      expect(discovery.calls).toHaveLength(1)
+
+      // Before 45s Retry-After expires: zero extra discovery calls (no 5s polling).
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(44_000)
+      })
+      expect(discovery.calls).toHaveLength(1)
+
+      // At 45s: retry #1 fires, then backs off to 60s, then 120s, then stops after 3 retries.
+      state.retryAfterS = 1
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000)
+      })
+      expect(discovery.calls).toHaveLength(2)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(59_000)
+      })
+      expect(discovery.calls).toHaveLength(2)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000)
+      })
+      expect(discovery.calls).toHaveLength(3)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120_000)
+      })
+      expect(discovery.calls).toHaveLength(4)
+
+      // After 3 automatic retries, polling halts completely.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600_000)
+      })
+      expect(discovery.calls).toHaveLength(4)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops 5s room sync polling and respects Retry-After when an active room receives 503', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    try {
+      state.snapshot = admitted
+      http.listConfidentialRoomEnvelopes.mockRejectedValue(
+        new ApiProblem({
+          type: 'https://kodera.io/problems/service-unavailable',
+          status: 503,
+          title: 'Unavailable',
+          retryAfterS: 45,
+        })
+      )
+      render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(1)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(44_000)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(1)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('bounds discovery 503 retries even when responses are slow or Retry-After is oversized', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    const { discoverConfidentialRoom } = await import('./confidential-discovery-http')
+    const baseImpl = vi.mocked(discoverConfidentialRoom).getMockImplementation()!
+    try {
+      state.snapshot = admitted
+      state.unavailable = true
+      state.retryAfterS = 1
+
+      // Slow 40s discovery responses must not overlap or exceed 3 automatic retries.
+      const resolvers: Array<() => void> = []
+      vi.mocked(discoverConfidentialRoom).mockImplementation(async (org, ch, dev, sig) => {
+        await new Promise<void>((resolve) => {
+          resolvers.push(resolve)
+        })
+        return baseImpl(org, ch, dev, sig)
+      })
+
+      const view = render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(resolvers).toHaveLength(1)
+      expect(discovery.calls).toHaveLength(0)
+      // Resolve initial slow 503 after 40s.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(40_000)
+        resolvers.shift()?.()
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(discovery.calls).toHaveLength(1)
+
+      // Retry 1 (30s), Retry 2 (60s), Retry 3 (120s), then permanent halt.
+      for (const wait of [30_000, 60_000, 120_000]) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(wait)
+        })
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(40_000)
+          resolvers.shift()?.()
+          await vi.advanceTimersByTimeAsync(0)
+        })
+      }
+      expect(discovery.calls).toHaveLength(4)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600_000)
+      })
+      expect(discovery.calls).toHaveLength(4)
+      view.unmount()
+
+      // Oversized Retry-After (> 1 hour) halts immediately without overflowing 32-bit setTimeout.
+      vi.mocked(discoverConfidentialRoom).mockImplementation(baseImpl)
+      discovery.calls = []
+      state.retryAfterS = 2_592_000
+      render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(discovery.calls).toHaveLength(1)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600_000)
+      })
+      expect(discovery.calls).toHaveLength(1)
+    } finally {
+      vi.mocked(discoverConfidentialRoom).mockImplementation(baseImpl)
+      vi.useRealTimers()
+    }
+  })
+
+  it('prevents duplicate sync chains on visibilitychange and resumes 5s polling after manual Retry', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    const origVisibility = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+    let visibility: DocumentVisibilityState = 'visible'
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => visibility,
+    })
+    try {
+      state.snapshot = admitted
+      let releaseFirstList!: () => void
+      http.listConfidentialRoomEnvelopes
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              releaseFirstList = () =>
+                resolve(
+                  Promise.reject(
+                    new ApiProblem({
+                      type: 'https://kodera.io/problems/service-unavailable',
+                      status: 503,
+                      title: 'Unavailable',
+                      retryAfterS: 1,
+                    })
+                  )
+                )
+            })
+        )
+        .mockRejectedValue(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 1,
+          })
+        )
+
+      render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(1)
+
+      // Toggling hidden -> visible while sync is in flight must NOT start a second sync chain.
+      visibility = 'hidden'
+      document.dispatchEvent(new Event('visibilitychange'))
+      visibility = 'visible'
+      document.dispatchEvent(new Event('visibilitychange'))
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(1)
+
+      // Settle first 503 -> 30s -> 60s -> 120s -> auto-halt (4 calls total).
+      await act(async () => {
+        releaseFirstList()
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      for (const wait of [30_000, 60_000, 120_000]) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(wait)
+        })
+      }
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(4)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300_000)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(4)
+
+      // Recover Core and click manual Retry: syncs immediately AND resumes 5s polling.
+      http.listConfidentialRoomEnvelopes.mockResolvedValue(page)
+      await act(async () => {
+        screen.getByRole('button', { name: 'Retry' }).click()
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(5)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(6)
+    } finally {
+      if (origVisibility) Object.defineProperty(document, 'visibilityState', origVisibility)
+      else delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState
+      vi.useRealTimers()
+    }
+  })
+
+  it('clears intermediate 503 after successful withheld recovery, preserves claim 503 Retry-After, and throttles bound verification 503s', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    const { discoverConfidentialRoom } = await import('./confidential-discovery-http')
+    const baseImpl = vi.mocked(discoverConfidentialRoom).getMockImplementation()!
+    try {
+      const ciphertextBytes = new Uint8Array(16)
+      const ciphertextB64 = btoa(String.fromCharCode(...ciphertextBytes))
+      const commitSha256 = Array.from(
+        new Uint8Array(await crypto.subtle.digest('SHA-256', ciphertextBytes)),
+        (b) => b.toString(16).padStart(2, '0')
+      ).join('')
+      const parked = {
+        id: '00000000-0000-4000-8000-0000000000f8',
+        commitRequestBody: new TextEncoder().encode(
+          JSON.stringify({ epoch: 1, ciphertext: ciphertextB64 })
+        ),
+        targets: [{ deviceId: B, publicKey: new Uint8Array(32) }],
+      }
+      let restoreCalls = 0
+      const port: RoomPort = async (request) => {
+        if (request.op === 'restore') {
+          restoreCalls += 1
+          if (restoreCalls === 1) return { kind: 'withheld', epoch: 1, parked }
+          if (restoreCalls === 2)
+            return {
+              kind: 'state',
+              epoch: 1,
+              pendingCommit: {
+                id: parked.id,
+                commitRequestBody: parked.commitRequestBody,
+                welcome: null,
+              },
+              aborted: false,
+            }
+          return { kind: 'state', epoch: 2, pendingCommit: null, aborted: false }
+        }
+        if (request.op === 'confirm')
+          return { kind: 'state', epoch: 2, pendingCommit: null, aborted: false }
+        return reply(request)
+      }
+      const TEST_ROOM = '00000000-0000-4000-8000-0000000000e9'
+      const typedPage = {
+        ...(page as unknown as RoomHttp.ConfidentialEnvelopePage),
+        roomId: TEST_ROOM,
+      }
+      const makeController = (overrides: Partial<ConfidentialRoomRelay>) => {
+        let listCalls = 0
+        return new ConfidentialRoomController({
+          roomId: TEST_ROOM,
+          deviceId: A,
+          signingKey: KEY_A,
+          channelId: CHANNEL,
+          port,
+          relay: {
+            list: async () => {
+              listCalls += 1
+              return listCalls === 1
+                ? { ...typedPage, devices: [typedPage.devices[0]!] }
+                : { ...typedPage, epoch: 2, nextAfter: 3, envelopes: typedPage.envelopes }
+            },
+            send: async () => {
+              throw new Error('unused')
+            },
+            commit: async () => ({
+              epoch: 2,
+              commitEnvelopeId: '00000000-0000-4000-8000-0000000000f9',
+              commitSequence: 3,
+              headSequence: 3,
+              commitSha256,
+            }),
+            outcome: async () => {
+              throw new ApiProblem({ type: null, status: 503, title: 'Unavailable' })
+            },
+            claimOutcome: async () => ({
+              outcome: 'accepted',
+              operation: 'claim',
+              requestEpoch: 1,
+              roomEpoch: 1,
+              epoch: 1,
+              targetDeviceId: B,
+            }),
+            claim: async () => ({
+              deviceId: B,
+              publicKey: new Uint8Array(32),
+              keyPackage: new Uint8Array(32),
+              epoch: 1,
+            }),
+            upload: async () => {
+              throw new Error('unused')
+            },
+            download: async () => {
+              throw new Error('unused')
+            },
+            verify: async () => ({
+              roomId: TEST_ROOM,
+              channelId: CHANNEL,
+              devices: [
+                {
+                  deviceId: A,
+                  state: 'signed',
+                  signingKey: KEY_A,
+                  masterKey: null,
+                  revision: 1,
+                  code: ['1111', '1111'],
+                },
+              ],
+            }),
+            ...overrides,
+          },
+        })
+      }
+
+      // 1) Headerless 503 on #decide followed by successful claim + publish clears unavailableRetry.
+      const recovered = makeController({})
+      const snapshot = await recovered.sync()
+      expect(snapshot.phase).toBe('ready')
+      expect(snapshot.failure).toBeNull()
+      expect(recovered.unavailableRetry).toBeNull()
+
+      // 2) 503 with Retry-After: 3600 on claimOutcome preserves unavailableRetry.
+      restoreCalls = 0
+      const claimOutcomeBlocked = makeController({
+        outcome: async () => ({ operation: 'commit', requestEpoch: 1, outcome: 'unknown' }),
+        claimOutcome: async () => {
+          throw new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 3600,
+          })
+        },
+      })
+      const blockedSnap = await claimOutcomeBlocked.sync()
+      expect(blockedSnap.phase).toBe('error')
+      expect(claimOutcomeBlocked.unavailableRetry).toEqual({ retryAfterS: 3600 })
+
+      // 3) Panel keeps 5s envelope polling on bound verification 503, and bound verify backs off.
+      state.snapshot = admitted
+      http.listConfidentialRoomEnvelopes.mockResolvedValue(page)
+      vi.mocked(discoverConfidentialRoom)
+        .mockImplementationOnce(baseImpl)
+        .mockImplementationOnce(baseImpl)
+        .mockRejectedValue(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 3600,
+          })
+        )
+
+      render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(1)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(2)
+
+      const verifySpy = vi.fn().mockRejectedValue(
+        new ApiProblem({
+          type: 'https://kodera.io/problems/service-unavailable',
+          status: 503,
+          title: 'Unavailable',
+          retryAfterS: 3600,
+        })
+      )
+      const TEST_ROOM_2 = '00000000-0000-4000-8000-0000000000ea'
+      const boundRoom = new ConfidentialRoomController({
+        roomId: TEST_ROOM_2,
+        deviceId: A,
+        signingKey: KEY_A,
+        channelId: CHANNEL,
+        port: async (req) => reply(req),
+        relay: {
+          list: async () => ({ ...typedPage, roomId: TEST_ROOM_2 }),
+          send: async () => ({
+            envelopeId: '00000000-0000-4000-8000-0000000000ac',
+            epoch: 1,
+            sequence: 3,
+          }),
+          commit: async () => {
+            throw new Error('unused')
+          },
+          outcome: async () => {
+            throw new Error('unused')
+          },
+          claimOutcome: async () => null,
+          claim: async () => {
+            throw new Error('unused')
+          },
+          upload: async () => {
+            throw new Error('unused')
+          },
+          download: async () => {
+            throw new Error('unused')
+          },
+          verify: vi
+            .fn()
+            .mockResolvedValueOnce({
+              roomId: TEST_ROOM_2,
+              channelId: CHANNEL,
+              devices: [
+                {
+                  deviceId: A,
+                  state: 'signed',
+                  signingKey: KEY_A,
+                  masterKey: null,
+                  revision: 1,
+                  code: ['1111', '1111'],
+                },
+              ],
+            })
+            .mockImplementation(verifySpy),
+        },
+      })
+      await boundRoom.sync()
+      await boundRoom.sync()
+      await boundRoom.sync()
+      expect(verifySpy).toHaveBeenCalledTimes(1)
+
+      // 4) Preserves stricter unavailable delay when commit POST (30s) and outcome (3600s) both 503.
+      restoreCalls = 0
+      const commitAndOutcome503 = makeController({
+        commit: async () => {
+          throw new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 30,
+          })
+        },
+        outcome: async () => {
+          throw new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 3600,
+          })
+        },
+      })
+      await commitAndOutcome503.sync()
+      expect(commitAndOutcome503.unavailableRetry).toEqual({ retryAfterS: 3600 })
+
+      // 5) Manual refreshVerification runs even after automatic verify halted, keeps auto-poll halted on 503, and clears on recovery.
+      const manualVerify = vi
+        .fn()
+        .mockResolvedValueOnce({
+          roomId: TEST_ROOM_2,
+          channelId: CHANNEL,
+          devices: [
+            {
+              deviceId: A,
+              state: 'signed',
+              signingKey: KEY_A,
+              masterKey: null,
+              revision: 1,
+              code: ['1111', '1111'],
+            },
+          ],
+        })
+        .mockRejectedValueOnce(new ApiProblem({ type: null, status: 503, title: 'Unavailable' }))
+        .mockRejectedValueOnce(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 30,
+          })
+        )
+        .mockResolvedValueOnce({
+          roomId: TEST_ROOM_2,
+          channelId: CHANNEL,
+          devices: [
+            {
+              deviceId: A,
+              state: 'signed',
+              signingKey: KEY_A,
+              masterKey: null,
+              revision: 2,
+              code: ['2222', '2222'],
+            },
+          ],
+        })
+      const manualRoom = new ConfidentialRoomController({
+        roomId: TEST_ROOM_2,
+        deviceId: A,
+        signingKey: KEY_A,
+        channelId: CHANNEL,
+        port: async (req) => reply(req),
+        relay: {
+          list: async () => ({ ...typedPage, roomId: TEST_ROOM_2 }),
+          send: async () => ({
+            envelopeId: '00000000-0000-4000-8000-0000000000ac',
+            epoch: 1,
+            sequence: 3,
+          }),
+          commit: async () => {
+            throw new Error('unused')
+          },
+          outcome: async () => {
+            throw new Error('unused')
+          },
+          claimOutcome: async () => null,
+          claim: async () => {
+            throw new Error('unused')
+          },
+          upload: async () => {
+            throw new Error('unused')
+          },
+          download: async () => {
+            throw new Error('unused')
+          },
+          verify: manualVerify,
+        },
+      })
+      await manualRoom.sync()
+      await manualRoom.sync() // automatic verify hits headerless 503 -> halted
+      await manualRoom.sync() // skipped because halted
+      expect(manualVerify).toHaveBeenCalledTimes(2)
+      await manualRoom.refreshVerification() // manual retry runs even when halted, gets 503 (Retry-After: 30)
+      expect(manualVerify).toHaveBeenCalledTimes(3)
+      await manualRoom.sync() // automatic polling remains halted
+      expect(manualVerify).toHaveBeenCalledTimes(3)
+      await manualRoom.refreshVerification() // manual retry succeeds -> restores verification
+      expect(manualVerify).toHaveBeenCalledTimes(4)
+      expect(manualRoom.getSnapshot().verification).toHaveLength(1)
+
+      // 6) Failed manual verification retry with 30s does not shorten an active 3600s auto verify backoff.
+      vi.setSystemTime(Date.UTC(2026, 11, 6, 12, 0, 0))
+      const boundVerifyBackoff = vi
+        .fn()
+        .mockResolvedValueOnce({
+          roomId: TEST_ROOM_2,
+          channelId: CHANNEL,
+          devices: [
+            {
+              deviceId: A,
+              state: 'signed',
+              signingKey: KEY_A,
+              masterKey: null,
+              revision: 1,
+              code: ['1111', '1111'],
+            },
+          ],
+        })
+        .mockRejectedValueOnce(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 3600,
+          })
+        )
+        .mockRejectedValueOnce(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 30,
+          })
+        )
+      const backoffRoom = new ConfidentialRoomController({
+        roomId: TEST_ROOM_2,
+        deviceId: A,
+        signingKey: KEY_A,
+        channelId: CHANNEL,
+        port: async (req) => reply(req),
+        relay: {
+          list: async () => ({ ...typedPage, roomId: TEST_ROOM_2 }),
+          send: async () => ({
+            envelopeId: '00000000-0000-4000-8000-0000000000ac',
+            epoch: 1,
+            sequence: 3,
+          }),
+          commit: async () => {
+            throw new Error('unused')
+          },
+          outcome: async () => {
+            throw new Error('unused')
+          },
+          claimOutcome: async () => null,
+          claim: async () => {
+            throw new Error('unused')
+          },
+          upload: async () => {
+            throw new Error('unused')
+          },
+          download: async () => {
+            throw new Error('unused')
+          },
+          verify: boundVerifyBackoff,
+        },
+      })
+      await backoffRoom.sync()
+      await backoffRoom.sync() // automatic verify hits 3600s 503
+      expect(boundVerifyBackoff).toHaveBeenCalledTimes(2)
+      await backoffRoom.refreshVerification() // manual verify hits 30s 503
+      expect(boundVerifyBackoff).toHaveBeenCalledTimes(3)
+      vi.advanceTimersByTime(60_000)
+      await backoffRoom.sync() // 3600s deadline remains active
+      expect(boundVerifyBackoff).toHaveBeenCalledTimes(3)
+
+      // 7) addDevice commit 503 (3600s) + outcome 503 (30s) preserves 3600s and pauses auto sync until manual retry.
+      let stagedAdd = false
+      const addCommitSpy = vi.fn().mockRejectedValue(
+        new ApiProblem({
+          type: 'https://kodera.io/problems/service-unavailable',
+          status: 503,
+          title: 'Unavailable',
+          retryAfterS: 3600,
+        })
+      )
+      const addOutcomeSpy = vi.fn().mockRejectedValue(
+        new ApiProblem({
+          type: 'https://kodera.io/problems/service-unavailable',
+          status: 503,
+          title: 'Unavailable',
+          retryAfterS: 30,
+        })
+      )
+      const addPort: RoomPort = async (req) => {
+        if (req.op === 'add') {
+          stagedAdd = true
+          return {
+            kind: 'state',
+            epoch: 1,
+            pendingCommit: {
+              id: parked.id,
+              commitRequestBody: parked.commitRequestBody,
+              welcome: null,
+            },
+            aborted: false,
+          }
+        }
+        if (req.op === 'restore' && stagedAdd) {
+          return {
+            kind: 'state',
+            epoch: 1,
+            pendingCommit: {
+              id: parked.id,
+              commitRequestBody: parked.commitRequestBody,
+              welcome: null,
+            },
+            aborted: false,
+          }
+        }
+        return reply(req)
+      }
+      const addRoom = new ConfidentialRoomController({
+        roomId: TEST_ROOM_2,
+        deviceId: A,
+        signingKey: KEY_A,
+        channelId: CHANNEL,
+        port: addPort,
+        relay: {
+          list: async () => ({
+            ...typedPage,
+            roomId: TEST_ROOM_2,
+            devices: [typedPage.devices[0]!],
+          }),
+          send: async () => {
+            throw new Error('unused')
+          },
+          commit: addCommitSpy,
+          outcome: addOutcomeSpy,
+          claimOutcome: async () => null,
+          claim: async () => ({
+            deviceId: B,
+            publicKey: new Uint8Array(32),
+            keyPackage: new Uint8Array(32),
+            epoch: 1,
+          }),
+          upload: async () => {
+            throw new Error('unused')
+          },
+          download: async () => {
+            throw new Error('unused')
+          },
+          verify: async () => ({
+            roomId: TEST_ROOM_2,
+            channelId: CHANNEL,
+            devices: [
+              {
+                deviceId: A,
+                state: 'signed',
+                signingKey: KEY_A,
+                masterKey: null,
+                revision: 1,
+                code: ['1111', '1111'],
+              },
+            ],
+          }),
+        },
+      })
+      await addRoom.sync()
+      expect(await addRoom.addDevice(B)).toBe(false)
+      expect(addRoom.unavailableRetry).toEqual({ retryAfterS: 3600 })
+      expect(addRoom.syncRetryDelayMs).toBe(3_600_000)
+      expect(addCommitSpy).toHaveBeenCalledTimes(1)
+      expect(addOutcomeSpy).toHaveBeenCalledTimes(1)
+      vi.advanceTimersByTime(5_000)
+      await addRoom.sync()
+      expect(addCommitSpy).toHaveBeenCalledTimes(1)
+      expect(addOutcomeSpy).toHaveBeenCalledTimes(1)
+      expect(addRoom.unavailableRetry).toEqual({ retryAfterS: 3600 })
+      expect(addRoom.syncRetryDelayMs).toBe(3_595_000)
+      // Failed manual Retry preserves the remaining deadline for subsequent automatic polls.
+      addCommitSpy.mockRejectedValueOnce(new Error('offline'))
+      await addRoom.sync({ manual: true })
+      expect(addCommitSpy).toHaveBeenCalledTimes(2)
+      expect(addRoom.unavailableRetry).toEqual({ retryAfterS: 3600 })
+      vi.advanceTimersByTime(10_000)
+      await addRoom.sync()
+      expect(addCommitSpy).toHaveBeenCalledTimes(2)
+      // Short Retry-After: 1 on addDevice still enforces the 30s minimum backoff.
+      const shortCommitSpy = vi.fn().mockRejectedValue(
+        new ApiProblem({
+          type: 'https://kodera.io/problems/service-unavailable',
+          status: 503,
+          title: 'Unavailable',
+          retryAfterS: 1,
+        })
+      )
+      const shortRoom = new ConfidentialRoomController({
+        roomId: TEST_ROOM_2,
+        deviceId: A,
+        signingKey: KEY_A,
+        channelId: CHANNEL,
+        port: addPort,
+        relay: {
+          list: async () => ({
+            ...typedPage,
+            roomId: TEST_ROOM_2,
+            devices: [typedPage.devices[0]!],
+          }),
+          send: async () => {
+            throw new Error('unused')
+          },
+          commit: shortCommitSpy,
+          outcome: async () => ({ operation: 'commit', requestEpoch: 1, outcome: 'unknown' }),
+          claimOutcome: async () => null,
+          claim: async () => ({
+            deviceId: B,
+            publicKey: new Uint8Array(32),
+            keyPackage: new Uint8Array(32),
+            epoch: 1,
+          }),
+          upload: async () => {
+            throw new Error('unused')
+          },
+          download: async () => {
+            throw new Error('unused')
+          },
+          verify: async () => ({
+            roomId: TEST_ROOM_2,
+            channelId: CHANNEL,
+            devices: [
+              {
+                deviceId: A,
+                state: 'signed',
+                signingKey: KEY_A,
+                masterKey: null,
+                revision: 1,
+                code: ['1111', '1111'],
+              },
+            ],
+          }),
+        },
+      })
+      stagedAdd = false
+      await shortRoom.sync()
+      expect(await shortRoom.addDevice(B)).toBe(false)
+      expect(shortRoom.syncRetryDelayMs).toBe(30_000)
+      vi.advanceTimersByTime(5_000)
+      await shortRoom.sync()
+      expect(shortCommitSpy).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.mocked(discoverConfidentialRoom).mockImplementation(baseImpl)
+      vi.useRealTimers()
+    }
+  })
+
+  it('preserves remaining wait across visibility wakes instead of restarting the full interval', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    const origVis = Object.getOwnPropertyDescriptor(document, 'visibilityState')
+    let visState: DocumentVisibilityState = 'visible'
+    Object.defineProperty(document, 'visibilityState', {
+      configurable: true,
+      get: () => visState,
+    })
+    try {
+      state.snapshot = admitted
+      http.listConfidentialRoomEnvelopes
+        .mockReset()
+        .mockRejectedValueOnce(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 3600,
+          })
+        )
+        .mockResolvedValue(page)
+      render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(1)
+      visState = 'hidden'
+      document.dispatchEvent(new Event('visibilitychange'))
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(3_599_000)
+      })
+      visState = 'visible'
+      document.dispatchEvent(new Event('visibilitychange'))
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(1)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(2)
+    } finally {
+      if (origVis) Object.defineProperty(document, 'visibilityState', origVis)
+      else delete (document as { visibilityState?: DocumentVisibilityState }).visibilityState
+      vi.useRealTimers()
+    }
+  })
+
+  it('resumes 5s polling when AddDevice recovers a stopped room', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    try {
+      const ciphertextBytes = new Uint8Array(16)
+      const ciphertextB64 = btoa(String.fromCharCode(...ciphertextBytes))
+      const commitSha256 = Array.from(
+        new Uint8Array(await crypto.subtle.digest('SHA-256', ciphertextBytes)),
+        (b) => b.toString(16).padStart(2, '0')
+      ).join('')
+      const pendingCommit = {
+        id: '00000000-0000-4000-8000-0000000000f7',
+        commitRequestBody: new TextEncoder().encode(
+          JSON.stringify({ epoch: 1, ciphertext: ciphertextB64 })
+        ),
+        welcome: null,
+      }
+      state.snapshot = admitted
+      http.listConfidentialRoomEnvelopes.mockResolvedValue({
+        ...page,
+        devices: [page.devices[0]!],
+      })
+      let committed = false
+      let resolveCommitted: (() => void) | null = null
+      const committedPromise = new Promise<void>((resolve) => {
+        resolveCommitted = resolve
+      })
+      device.room.mockImplementation(async (request: RoomRequest) => {
+        state.requests.push(request)
+        if (request.op === 'add')
+          return { ok: true, reply: { kind: 'state', epoch: 1, pendingCommit, aborted: false } }
+        if (request.op === 'confirm') {
+          committed = true
+          resolveCommitted?.()
+          return {
+            ok: true,
+            reply: { kind: 'state', epoch: 2, pendingCommit: null, aborted: false },
+          }
+        }
+        return { ok: true, reply: reply(request) }
+      })
+      device.signClaimKeyPackage.mockResolvedValue({ ok: true, body: new Uint8Array([1, 2]) })
+      http.claimConfidentialRoomKeyPackage
+        .mockRejectedValueOnce(new ApiProblem({ type: null, status: 503, title: 'Unavailable' }))
+        .mockResolvedValue({
+          deviceId: B,
+          publicKey: new Uint8Array(32),
+          keyPackage: new Uint8Array(32),
+          epoch: 1,
+        })
+      http.readConfidentialOperation.mockResolvedValue({ outcome: 'unknown' })
+      http.commitConfidentialRoomEpoch.mockResolvedValue({
+        epoch: 2,
+        commitEnvelopeId: '00000000-0000-4000-8000-0000000000f6',
+        commitSequence: 3,
+        headSequence: 3,
+        commitSha256,
+      })
+
+      render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      const baseCalls = http.listConfidentialRoomEnvelopes.mock.calls.length
+
+      // First AddDevice hits headerless 503 on claim -> next 5s poll hits halted cooldown and stops scheduler.
+      fireEvent.click(screen.getByText('Devices in this room'))
+      const input = screen.getByLabelText('Device ID to add')
+      const addButton = screen.getByRole('button', { name: 'Add device' })
+      await act(async () => {
+        fireEvent.change(input, { target: { value: B } })
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      await act(async () => {
+        fireEvent.click(addButton)
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(15_000)
+      })
+      // 1 initial sync + 1 #catchUp() inside first AddDevice; 0 polls while stopped.
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(baseCalls + 1)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(baseCalls + 1)
+
+      // Second AddDevice succeeds -> resumes 5s polling automatically.
+      http.listConfidentialRoomEnvelopes.mockImplementation(async () =>
+        committed ? { ...page, epoch: 2, nextAfter: 3 } : { ...page, devices: [page.devices[0]!] }
+      )
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Add device' }))
+        await committedPromise
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(committed).toBe(true)
+      const afterAddCalls = http.listConfidentialRoomEnvelopes.mock.calls.length
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(afterAddCalls + 1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps automatic retry budget intact across failed manual syncs and commits unbound manual verification 503s', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    try {
+      vi.setSystemTime(Date.UTC(2026, 11, 6, 12, 0, 0))
+      const typedPage = {
+        ...(page as unknown as RoomHttp.ConfidentialEnvelopePage),
+        roomId: ROOM,
+      }
+      let verifyCalls = 0
+      const listSpy = vi
+        .fn()
+        .mockRejectedValueOnce(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 1,
+          })
+        )
+        .mockRejectedValueOnce(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 1,
+          })
+        )
+        .mockRejectedValueOnce(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 1,
+          })
+        )
+        .mockRejectedValueOnce(new Error('offline'))
+        .mockRejectedValueOnce(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 1,
+          })
+        )
+        .mockResolvedValue(typedPage)
+
+      const ctrl = new ConfidentialRoomController({
+        roomId: ROOM,
+        deviceId: A,
+        signingKey: KEY_A,
+        channelId: CHANNEL,
+        port: async (req) => reply(req),
+        relay: {
+          list: listSpy,
+          send: async () => ({
+            envelopeId: '00000000-0000-4000-8000-0000000000aa',
+            epoch: 1,
+            sequence: 3,
+          }),
+          commit: async () => {
+            throw new Error('unused')
+          },
+          outcome: async () => {
+            throw new Error('unused')
+          },
+          claimOutcome: async () => null,
+          claim: async () => {
+            throw new Error('unused')
+          },
+          upload: async () => {
+            throw new Error('unused')
+          },
+          download: async () => {
+            throw new Error('unused')
+          },
+          verify: async () => {
+            verifyCalls += 1
+            if (verifyCalls === 1) {
+              throw new ApiProblem({
+                type: 'https://kodera.io/problems/service-unavailable',
+                status: 503,
+                title: 'Unavailable',
+                retryAfterS: 1,
+              })
+            }
+            if (verifyCalls === 2) {
+              throw new ApiProblem({
+                type: 'https://kodera.io/problems/service-unavailable',
+                status: 503,
+                title: 'Unavailable',
+                retryAfterS: 3600,
+              })
+            }
+            return {
+              roomId: ROOM,
+              channelId: CHANNEL,
+              devices: [
+                {
+                  deviceId: A,
+                  state: 'signed',
+                  signingKey: KEY_A,
+                  masterKey: null,
+                  revision: 1,
+                  code: ['1111', '1111'],
+                },
+              ],
+            }
+          },
+        },
+      })
+
+      // Unbound auto sync hits verify 503 (1s -> 30s streak 1), then manual refreshVerification hits 503 (3600s).
+      await ctrl.sync()
+      expect(ctrl.syncRetryDelayMs).toBe(30_000)
+      await ctrl.refreshVerification()
+      expect(ctrl.syncRetryDelayMs).toBe(3_600_000)
+      vi.advanceTimersByTime(30_000)
+      await ctrl.sync()
+      expect(verifyCalls).toBe(2)
+
+      // Advance past 3600s -> auto sync (streak 2 -> 60s), then 3 manual failures preserve streak 2 (60s) -> next auto advances to 3 (120s).
+      vi.advanceTimersByTime(3_570_000)
+      await ctrl.sync() // verifyCalls = 3 succeeds; list #1 gets 503 -> automatic streak = 2 (60s)
+      expect(ctrl.syncRetryDelayMs).toBe(60_000)
+      vi.advanceTimersByTime(60_000)
+      await ctrl.sync({ manual: true }) // list #2 503
+      await ctrl.sync({ manual: true }) // list #3 503
+      await ctrl.sync({ manual: true }) // list #4 offline -> expired 60s, preserves automatic streak=2
+      expect(ctrl.syncRetryDelayMs).toBe(60_000)
+      vi.advanceTimersByTime(60_000)
+      await ctrl.sync() // list #5 auto 503 -> automatic streak = 3 (120s), still not halted
+      expect(ctrl.syncRetryDelayMs).toBe(120_000)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('allows manual Retry after discovery halts on headerless 503', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    try {
+      state.snapshot = admitted
+      state.unavailable = true
+      render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.getByTestId('confidential-relay-unavailable')).toBeTruthy()
+      expect(discovery.calls).toEqual([CHANNEL])
+
+      // Recover relay and click Retry on the unavailable panel.
+      state.unavailable = false
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(discovery.calls).toEqual([CHANNEL, CHANNEL, ROOM])
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('preserves channel-mismatch on addDevice and prevents manual sync or discovery Retry from weakening limits', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    try {
+      vi.setSystemTime(Date.UTC(2026, 11, 6, 12, 0, 0))
+      const typedPage = {
+        ...(page as unknown as RoomHttp.ConfidentialEnvelopePage),
+        roomId: ROOM,
+      }
+      // 1) addDevice preserves channel-mismatch and returns false when post-add verify reports another channel.
+      let verifyCount = 0
+      const mismatchRoom = new ConfidentialRoomController({
+        roomId: ROOM,
+        deviceId: A,
+        signingKey: KEY_A,
+        channelId: CHANNEL,
+        port: async (req) => {
+          if (req.op === 'confirm')
+            return { kind: 'state', epoch: 2, pendingCommit: null, aborted: false }
+          if (req.op === 'add') {
+            return {
+              kind: 'state',
+              epoch: 1,
+              pendingCommit: {
+                id: '00000000-0000-4000-8000-0000000000f5',
+                commitRequestBody: new TextEncoder().encode(
+                  JSON.stringify({
+                    epoch: 1,
+                    ciphertext: btoa(String.fromCharCode(...new Uint8Array(16))),
+                  })
+                ),
+                welcome: null,
+              },
+              aborted: false,
+            }
+          }
+          return reply(req)
+        },
+        relay: {
+          list: async () => ({ ...typedPage, devices: [typedPage.devices[0]!] }),
+          send: async () => ({
+            envelopeId: '00000000-0000-4000-8000-0000000000aa',
+            epoch: 1,
+            sequence: 3,
+          }),
+          commit: async () => ({
+            epoch: 2,
+            commitEnvelopeId: '00000000-0000-4000-8000-0000000000f4',
+            commitSequence: 3,
+            headSequence: 3,
+            commitSha256: Array.from(
+              new Uint8Array(await crypto.subtle.digest('SHA-256', new Uint8Array(16))),
+              (b) => b.toString(16).padStart(2, '0')
+            ).join(''),
+          }),
+          outcome: async () => ({ operation: 'commit', requestEpoch: 1, outcome: 'unknown' }),
+          claimOutcome: async () => null,
+          claim: async () => ({
+            deviceId: B,
+            publicKey: new Uint8Array(32),
+            keyPackage: new Uint8Array(32),
+            epoch: 1,
+          }),
+          upload: async () => {
+            throw new Error('unused')
+          },
+          download: async () => {
+            throw new Error('unused')
+          },
+          verify: async () => {
+            verifyCount += 1
+            return {
+              roomId: ROOM,
+              channelId: verifyCount === 1 ? CHANNEL : '00000000-0000-4000-8000-0000000000c9',
+              devices: [
+                {
+                  deviceId: A,
+                  state: 'signed',
+                  signingKey: KEY_A,
+                  masterKey: null,
+                  revision: 1,
+                  code: ['1111', '1111'],
+                },
+              ],
+            }
+          },
+        },
+      })
+      await mismatchRoom.sync()
+      expect(await mismatchRoom.addDevice(B)).toBe(false)
+      expect(mismatchRoom.getSnapshot().phase).toBe('error')
+      expect(mismatchRoom.getSnapshot().failure).toBe('channel-mismatch')
+
+      // 2) Manual sync({ manual: true }) calling nested #verify does not exhaust automatic verification retries.
+      const boundVerifySpy = vi
+        .fn()
+        .mockResolvedValueOnce({
+          roomId: ROOM,
+          channelId: CHANNEL,
+          devices: [
+            {
+              deviceId: A,
+              state: 'signed',
+              signingKey: KEY_A,
+              masterKey: null,
+              revision: 1,
+              code: ['1111', '1111'],
+            },
+          ],
+        })
+        .mockRejectedValueOnce(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 1,
+          })
+        )
+        .mockRejectedValueOnce(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 1,
+          })
+        )
+        .mockRejectedValueOnce(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 1,
+          })
+        )
+        .mockRejectedValueOnce(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: 1,
+          })
+        )
+        .mockResolvedValueOnce({
+          roomId: ROOM,
+          channelId: CHANNEL,
+          devices: [
+            {
+              deviceId: A,
+              state: 'signed',
+              signingKey: KEY_A,
+              masterKey: null,
+              revision: 2,
+              code: ['2222', '2222'],
+            },
+          ],
+        })
+      const manualVerifyRoom = new ConfidentialRoomController({
+        roomId: ROOM,
+        deviceId: A,
+        signingKey: KEY_A,
+        channelId: CHANNEL,
+        port: async (req) => reply(req),
+        relay: {
+          list: async () => typedPage,
+          send: async () => ({
+            envelopeId: '00000000-0000-4000-8000-0000000000aa',
+            epoch: 1,
+            sequence: 3,
+          }),
+          commit: async () => {
+            throw new Error('unused')
+          },
+          outcome: async () => {
+            throw new Error('unused')
+          },
+          claimOutcome: async () => null,
+          claim: async () => {
+            throw new Error('unused')
+          },
+          upload: async () => {
+            throw new Error('unused')
+          },
+          download: async () => {
+            throw new Error('unused')
+          },
+          verify: boundVerifySpy,
+        },
+      })
+      await manualVerifyRoom.sync()
+      for (let i = 0; i < 4; i++) {
+        vi.advanceTimersByTime(60_000)
+        await manualVerifyRoom.sync({ manual: true })
+      }
+      expect(boundVerifySpy).toHaveBeenCalledTimes(5)
+      vi.advanceTimersByTime(60_000)
+      await manualVerifyRoom.sync()
+      expect(boundVerifySpy).toHaveBeenCalledTimes(6)
+      expect(manualVerifyRoom.getSnapshot().verification).toHaveLength(1)
+
+      // 3) Failed discovery Retry preserves an active 3600s deadline instead of restarting at 30s.
+      const { discoverConfidentialRoom } = await import('./confidential-discovery-http')
+      const baseImpl = vi.mocked(discoverConfidentialRoom).getMockImplementation()!
+      try {
+        let attempt = 0
+        vi.mocked(discoverConfidentialRoom).mockImplementation(async (_orgId, target) => {
+          attempt += 1
+          discovery.calls.push(target)
+          throw new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterS: attempt === 1 ? 3600 : 1,
+          })
+        })
+        discovery.calls = []
+        state.snapshot = admitted
+        render(<ConfidentialChannelPanel {...props} />)
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(0)
+        })
+        expect(discovery.calls).toEqual([CHANNEL])
+        await act(async () => {
+          fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+          await vi.advanceTimersByTimeAsync(0)
+        })
+        expect(discovery.calls).toEqual([CHANNEL, CHANNEL])
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(300_000)
+        })
+        expect(discovery.calls).toEqual([CHANNEL, CHANNEL])
+      } finally {
+        vi.mocked(discoverConfidentialRoom).mockImplementation(baseImpl)
+      }
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps Retry available on offline discovery failure after halt and discards queued retries on mismatch', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    const { discoverConfidentialRoom } = await import('./confidential-discovery-http')
+    const baseImpl = vi.mocked(discoverConfidentialRoom).getMockImplementation()!
+    try {
+      // 1) Headerless 503 -> manual Retry fails offline -> Retry remains visible, Create stays hidden, zero timers; Retry recovers.
+      let phaseAttempt = 0
+      vi.mocked(discoverConfidentialRoom).mockImplementation(async (org, target, dev, sig) => {
+        phaseAttempt += 1
+        if (phaseAttempt <= 2) {
+          discovery.calls.push(target)
+          if (phaseAttempt === 1)
+            throw new ApiProblem({ type: null, status: 503, title: 'Unavailable' })
+          throw new Error('offline')
+        }
+        return baseImpl(org, target, dev, sig)
+      })
+      discovery.calls = []
+      state.snapshot = admitted
+      const firstView = render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.queryByRole('button', { name: 'Create encrypted room' })).toBeNull()
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(86_400_000)
+      })
+      expect(discovery.calls).toEqual([CHANNEL, CHANNEL])
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(1)
+      firstView.unmount()
+
+      // 2) Two quick Retry clicks while request resolves to mismatch discard the queued retry.
+      let releaseSecond!: () => void
+      let queuedAttempt = 0
+      vi.mocked(discoverConfidentialRoom).mockImplementation(async (org, target, dev, sig) => {
+        queuedAttempt += 1
+        if (queuedAttempt === 1) {
+          discovery.calls.push(target)
+          throw new ApiProblem({ type: null, status: 503, title: 'Unavailable' })
+        }
+        if (queuedAttempt === 2) {
+          await new Promise<void>((resolve) => {
+            releaseSecond = resolve
+          })
+          state.boundChannel = '00000000-0000-4000-8000-0000000000c9'
+          return baseImpl(org, target, dev, sig)
+        }
+        discovery.calls.push(target)
+        throw new Error('offline')
+      })
+      discovery.calls = []
+      render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      const retryBtn = screen.getByRole('button', { name: 'Retry' })
+      fireEvent.click(retryBtn)
+      fireEvent.click(retryBtn)
+      await act(async () => {
+        releaseSecond()
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(discovery.calls).toEqual([CHANNEL, CHANNEL])
+      expect(screen.getByText(/another channel/)).toBeTruthy()
+      expect(screen.queryByRole('button', { name: 'Create encrypted room' })).toBeNull()
+    } finally {
+      vi.mocked(discoverConfidentialRoom).mockImplementation(baseImpl)
+      vi.useRealTimers()
+    }
+  })
+
+  it('aborts a stalled pre-create discovery lookup and opens the room right after create', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    const { discoverConfidentialRoom } = await import('./confidential-discovery-http')
+    const baseImpl = vi.mocked(discoverConfidentialRoom).getMockImplementation()!
+    try {
+      state.snapshot = admitted
+      state.member = false
+      let stalledSignal: AbortSignal | undefined
+      let calls = 0
+      vi.mocked(discoverConfidentialRoom).mockImplementation(async (org, target, dev, sig) => {
+        calls += 1
+        if (calls === 2) {
+          stalledSignal = sig
+          return await new Promise<never>(() => {})
+        }
+        return baseImpl(org, target, dev, sig)
+      })
+      http.createConfidentialRelayRoom.mockImplementation(async () => {
+        state.member = true
+        return { roomId: ROOM }
+      })
+      render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      // Advance 5s so the second discovery poll starts and hangs.
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000)
+      })
+      expect(calls).toBe(2)
+      expect(stalledSignal?.aborted).toBe(false)
+
+      // Completing Create aborts the hung lookup and opens the room immediately.
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Create encrypted room' }))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(stalledSignal?.aborted).toBe(true)
+      expect(calls).toBe(4)
+      expect(screen.queryByRole('button', { name: 'Create encrypted room' })).toBeNull()
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.mocked(discoverConfidentialRoom).mockImplementation(baseImpl)
+      vi.useRealTimers()
+    }
+  })
+
+  it('offers Retry if post-create discovery stalls and prevents manual addDevice 503s from exhausting auto sync', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    const { discoverConfidentialRoom } = await import('./confidential-discovery-http')
+    const baseImpl = vi.mocked(discoverConfidentialRoom).getMockImplementation()!
+    try {
+      vi.setSystemTime(Date.UTC(2026, 11, 6, 12, 0, 0))
+      state.snapshot = admitted
+      state.member = false
+      let postCreateSignal: AbortSignal | undefined
+      let calls = 0
+      vi.mocked(discoverConfidentialRoom).mockImplementation(async (org, target, dev, sig) => {
+        calls += 1
+        if (calls === 2) {
+          postCreateSignal = sig
+          return await new Promise<never>(() => {})
+        }
+        return baseImpl(org, target, dev, sig)
+      })
+      http.createConfidentialRelayRoom.mockImplementation(async () => {
+        state.member = true
+        return { roomId: ROOM }
+      })
+      const createView = render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Create encrypted room' }))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      // Replacement lookup is stalled: Create stays disabled while Retry supersedes it cleanly.
+      expect(
+        (screen.getByRole('button', { name: 'Create encrypted room' }) as HTMLButtonElement)
+          .disabled
+      ).toBe(true)
+      const retryButton = screen.getByRole('button', { name: 'Retry' })
+      await act(async () => {
+        fireEvent.click(retryButton)
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(postCreateSignal?.aborted).toBe(true)
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(1)
+      createView.unmount()
+
+      // 4 user-initiated addDevice calls hitting 503 (Retry-After: 1) do not halt automatic room sync.
+      const typedPage = {
+        ...(page as unknown as RoomHttp.ConfidentialEnvelopePage),
+        roomId: ROOM,
+      }
+      const listSpy = vi.fn().mockResolvedValue({ ...typedPage, devices: [typedPage.devices[0]!] })
+      const addCtrl = new ConfidentialRoomController({
+        roomId: ROOM,
+        deviceId: A,
+        signingKey: KEY_A,
+        channelId: CHANNEL,
+        port: async (req) => reply(req),
+        relay: {
+          list: listSpy,
+          send: async () => ({
+            envelopeId: '00000000-0000-4000-8000-0000000000aa',
+            epoch: 1,
+            sequence: 3,
+          }),
+          commit: async () => {
+            throw new Error('unused')
+          },
+          outcome: async () => {
+            throw new Error('unused')
+          },
+          claimOutcome: async () => null,
+          claim: async () => {
+            throw new ApiProblem({
+              type: 'https://kodera.io/problems/service-unavailable',
+              status: 503,
+              title: 'Unavailable',
+              retryAfterS: 1,
+            })
+          },
+          upload: async () => {
+            throw new Error('unused')
+          },
+          download: async () => {
+            throw new Error('unused')
+          },
+          verify: async () => ({
+            roomId: ROOM,
+            channelId: CHANNEL,
+            devices: [
+              {
+                deviceId: A,
+                state: 'signed',
+                signingKey: KEY_A,
+                masterKey: null,
+                revision: 1,
+                code: ['1111', '1111'],
+              },
+            ],
+          }),
+        },
+      })
+      await addCtrl.sync()
+      const baseline = listSpy.mock.calls.length
+      for (let i = 0; i < 4; i++) {
+        expect(await addCtrl.addDevice(B)).toBe(false)
+        expect(addCtrl.syncRetryDelayMs).toBe(30_000)
+      }
+      vi.advanceTimersByTime(86_400_000)
+      await addCtrl.sync()
+      expect(listSpy.mock.calls.length).toBeGreaterThan(baseline + 4)
+
+      // Retry supersedes a hung replacement lookup even from unavailable, and exists recovers within 2 minutes.
+      state.snapshot = admitted
+      state.member = false
+      let hungSignal: AbortSignal | undefined
+      let unavailCalls = 0
+      vi.mocked(discoverConfidentialRoom).mockImplementation(async (org, target, dev, sig) => {
+        unavailCalls += 1
+        if (unavailCalls === 2) {
+          throw new ApiProblem({ type: null, status: 503, title: 'Unavailable' })
+        }
+        if (unavailCalls === 3) {
+          hungSignal = sig
+          return await new Promise<never>(() => {})
+        }
+        return baseImpl(org, target, dev, sig)
+      })
+      let releaseCreate!: () => void
+      http.createConfidentialRelayRoom.mockImplementationOnce(
+        () =>
+          new Promise<{ roomId: string }>((resolve) => {
+            releaseCreate = () => {
+              state.member = true
+              resolve({ roomId: ROOM })
+            }
+          })
+      )
+      http.listConfidentialRoomEnvelopes.mockClear()
+      const unavailView = render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      fireEvent.click(screen.getByRole('button', { name: 'Create encrypted room' }))
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000)
+      })
+      expect(screen.getByTestId('confidential-relay-unavailable')).toBeTruthy()
+      await act(async () => {
+        releaseCreate()
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(hungSignal?.aborted).toBe(true)
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(1)
+      unavailView.unmount()
+
+      // Existing-room view recovers after replacement lookup stalls via bounded timeout.
+      let existsCalls = 0
+      let existsHungSignal: AbortSignal | undefined
+      state.member = false
+      vi.mocked(discoverConfidentialRoom).mockImplementation(async (org, target, dev, sig) => {
+        existsCalls += 1
+        if (existsCalls === 2) {
+          existsHungSignal = sig
+          return await new Promise<never>(() => {})
+        }
+        return baseImpl(org, target, dev, sig)
+      })
+      http.createConfidentialRelayRoom.mockRejectedValueOnce(
+        new ApiProblem({ type: null, status: 409, title: 'Conflict' })
+      )
+      http.listConfidentialRoomEnvelopes.mockClear()
+      render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Create encrypted room' }))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()
+      state.member = true
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120_000)
+      })
+      expect(existsHungSignal?.aborted).toBe(true)
+      expect(http.listConfidentialRoomEnvelopes).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.mocked(discoverConfidentialRoom).mockImplementation(baseImpl)
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops send() replay on 503, honours Retry-After, and halts automatic polling on headerless 503', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    try {
+      vi.setSystemTime(Date.UTC(2026, 11, 6, 12, 0, 0))
+      const typedPage = {
+        ...(page as unknown as RoomHttp.ConfidentialEnvelopePage),
+        roomId: ROOM,
+      }
+      const listSpy = vi.fn().mockResolvedValue(typedPage)
+      let sendCalls = 0
+      const sendSpy = vi.fn(async () => {
+        sendCalls += 1
+        if (sendCalls === 1) {
+          throw new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+            retryAfterHeader: '120',
+          })
+        }
+        if (sendCalls === 2) {
+          throw new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+          })
+        }
+        if (sendCalls === 3) {
+          throw new ApiProblem({
+            type: 'https://kodera.io/problems/rate-limited',
+            status: 429,
+            title: 'Rate limited',
+            retryAfterHeader: '120',
+          })
+        }
+        return {
+          envelopeId: '00000000-0000-4000-8000-0000000000aa',
+          epoch: 1,
+          sequence: 4,
+        }
+      })
+      const ctrl = new ConfidentialRoomController({
+        roomId: ROOM,
+        deviceId: A,
+        signingKey: KEY_A,
+        channelId: CHANNEL,
+        port: async (req) => reply(req),
+        relay: {
+          list: listSpy,
+          send: sendSpy,
+          commit: async () => {
+            throw new Error('unused')
+          },
+          outcome: async () => {
+            throw new Error('unused')
+          },
+          claimOutcome: async () => null,
+          claim: async () => {
+            throw new Error('unused')
+          },
+          upload: async () => {
+            throw new Error('unused')
+          },
+          download: async () => {
+            throw new Error('unused')
+          },
+          verify: async () => ({
+            roomId: ROOM,
+            channelId: CHANNEL,
+            devices: [
+              {
+                deviceId: A,
+                state: 'signed',
+                signingKey: KEY_A,
+                masterKey: null,
+                revision: 1,
+                code: ['1111', '1111'],
+              },
+            ],
+          }),
+        },
+      })
+
+      await ctrl.sync()
+      expect(ctrl.getSnapshot().phase).toBe('ready')
+      listSpy.mockClear()
+
+      expect(await ctrl.send('hello')).toBe(false)
+      expect(sendCalls).toBe(1)
+      expect(ctrl.syncRetryDelayMs).toBe(120_000)
+
+      await ctrl.sync()
+      expect(listSpy).not.toHaveBeenCalled()
+
+      expect(await ctrl.send('hello-2')).toBe(false)
+      expect(sendCalls).toBe(2)
+      expect(ctrl.syncRetryDelayMs).toBeNull()
+
+      expect(await ctrl.send('hello-3')).toBe(false)
+      expect(sendCalls).toBe(3)
+
+      expect(await ctrl.send('hello-4')).toBe(true)
+      expect(sendCalls).toBe(4)
+      expect(ctrl.syncRetryDelayMs).toBeUndefined()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('honours 503 Retry-After and headerless halt from room creation in discovery polling', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    try {
+      state.snapshot = admitted
+      state.member = false
+      state.unavailable = false
+      http.createConfidentialRelayRoom.mockRejectedValueOnce(
+        new ApiProblem({
+          type: 'https://kodera.io/problems/service-unavailable',
+          status: 503,
+          title: 'Unavailable',
+          retryAfterHeader: '120',
+        })
+      )
+      const view = render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(discovery.calls).toHaveLength(1)
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Create encrypted room' }))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.getByTestId('confidential-relay-unavailable')).toBeTruthy()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(119_000)
+      })
+      expect(discovery.calls).toHaveLength(1)
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(1_000)
+      })
+      expect(discovery.calls).toHaveLength(2)
+      view.unmount()
+
+      // Headerless 503 on create halts automatic discovery until manual Retry.
+      discovery.calls.length = 0
+      http.createConfidentialRelayRoom.mockRejectedValueOnce(
+        new ApiProblem({
+          type: 'https://kodera.io/problems/service-unavailable',
+          status: 503,
+          title: 'Unavailable',
+        })
+      )
+      render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(discovery.calls).toHaveLength(1)
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Create encrypted room' }))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.getByTestId('confidential-relay-unavailable')).toBeTruthy()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(300_000)
+      })
+      expect(discovery.calls).toHaveLength(1)
+
+      state.member = true
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(discovery.calls).toEqual([CHANNEL, CHANNEL, ROOM])
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('honours a local stop written during relay halt with zero relay requests and drops cached verification on send 503', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    try {
+      vi.setSystemTime(Date.UTC(2026, 11, 6, 12, 0, 0))
+      state.snapshot = admitted
+      state.member = true
+      state.unavailable = false
+      http.sendConfidentialRoomEnvelope.mockRejectedValueOnce(
+        new ApiProblem({
+          type: 'https://kodera.io/problems/service-unavailable',
+          status: 503,
+          title: 'Unavailable',
+        })
+      )
+      const view = render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.getByRole('button', { name: 'Send encrypted' })).toBeTruthy()
+
+      await act(async () => {
+        fireEvent.change(screen.getByLabelText('Confidential message to #board'), {
+          target: { value: 'hello during outage' },
+        })
+        fireEvent.click(screen.getByRole('button', { name: 'Send encrypted' }))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+
+      localStorage.setItem(
+        `kodera.confidential.halt.${ORG_ID}.${MEMBER_A}.${A}.${ROOM}`,
+        're-admission-required'
+      )
+      http.listConfidentialRoomEnvelopes.mockClear()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000)
+      })
+      expect(http.listConfidentialRoomEnvelopes).not.toHaveBeenCalled()
+      expect(screen.queryByRole('button', { name: 'Send encrypted' })).toBeNull()
+      view.unmount()
+      localStorage.clear()
+
+      // Send 503 drops cached verification so a stale "all devices verified" boundary never sticks.
+      const typedPage = {
+        ...(page as unknown as RoomHttp.ConfidentialEnvelopePage),
+        roomId: ROOM,
+      }
+      const listSpy = vi.fn().mockResolvedValue(typedPage)
+      let sendCalls = 0
+      let masterKey = `M${'m'.repeat(42)}=`
+      const ctrl = new ConfidentialRoomController({
+        roomId: ROOM,
+        deviceId: A,
+        signingKey: KEY_A,
+        channelId: CHANNEL,
+        port: async (req) => reply(req),
+        relay: {
+          list: listSpy,
+          send: async () => {
+            sendCalls += 1
+            if (sendCalls === 1) {
+              throw new ApiProblem({
+                type: 'https://kodera.io/problems/service-unavailable',
+                status: 503,
+                title: 'Unavailable',
+              })
+            }
+            return {
+              envelopeId: '00000000-0000-4000-8000-0000000000aa',
+              epoch: 1,
+              sequence: 4,
+            }
+          },
+          commit: async () => {
+            throw new Error('unused')
+          },
+          outcome: async () => {
+            throw new Error('unused')
+          },
+          claimOutcome: async () => null,
+          claim: async () => {
+            throw new Error('unused')
+          },
+          upload: async () => {
+            throw new Error('unused')
+          },
+          download: async () => {
+            throw new Error('unused')
+          },
+          verify: async () => ({
+            roomId: ROOM,
+            channelId: CHANNEL,
+            devices: [
+              {
+                deviceId: A,
+                state: 'signed',
+                signingKey: KEY_A,
+                masterKey: null,
+                revision: 1,
+                code: ['1111', '1111'],
+              },
+              {
+                deviceId: B,
+                state: 'signed',
+                signingKey: KEY_B,
+                masterKey,
+                revision: 1,
+                code: ['4242', '1717'],
+              },
+            ],
+          }),
+        },
+      })
+      await ctrl.sync()
+      expect(ctrl.trustDevice(B)).toBe(true)
+      expect(ctrl.getSnapshot().boundary).toBe('confidential-verified')
+
+      masterKey = `N${'n'.repeat(42)}=`
+      expect(await ctrl.send('hi')).toBe(false)
+      expect(ctrl.getSnapshot().verification).toEqual([])
+      expect(ctrl.getSnapshot().boundary).toBe('confidential-unverified')
+
+      expect(await ctrl.send('retry')).toBe(true)
+      expect(ctrl.getSnapshot().boundary).toBe('confidential-unverified')
+
+      await ctrl.sync()
+      expect(ctrl.getSnapshot().boundary).toBe('confidential-unverified')
+
+      // Manual refreshVerification while polling is halted does not re-enable confidential-verified;
+      // manual sync() clears the halt and restores verified status when keys still match.
+      masterKey = `M${'m'.repeat(42)}=`
+      await ctrl.sync({ manual: true })
+      expect(ctrl.getSnapshot().boundary).toBe('confidential-verified')
+      sendCalls = 0
+      expect(await ctrl.send('halt-again')).toBe(false)
+      expect(ctrl.syncRetryDelayMs).toBeNull()
+      expect(ctrl.getSnapshot().boundary).toBe('confidential-unverified')
+
+      await ctrl.refreshVerification()
+      expect(ctrl.getSnapshot().verification).toEqual([])
+      expect(ctrl.getSnapshot().boundary).toBe('confidential-unverified')
+
+      await ctrl.sync()
+      expect(ctrl.getSnapshot().boundary).toBe('confidential-unverified')
+
+      await ctrl.sync({ manual: true })
+      expect(ctrl.getSnapshot().boundary).toBe('confidential-verified')
+
+      // A 503 from claimOutcome inside addDevice's claim catch clears verification even though #claim rethrows the network error.
+      const ctrl2 = new ConfidentialRoomController({
+        roomId: ROOM,
+        deviceId: A,
+        signingKey: KEY_A,
+        channelId: CHANNEL,
+        port: async (req) => reply(req),
+        relay: {
+          list: listSpy,
+          send: async () => {
+            throw new Error('unused')
+          },
+          commit: async () => {
+            throw new Error('unused')
+          },
+          outcome: async () => {
+            throw new Error('unused')
+          },
+          claimOutcome: async () => {
+            throw new ApiProblem({
+              type: 'https://kodera.io/problems/service-unavailable',
+              status: 503,
+              title: 'Unavailable',
+            })
+          },
+          claim: async () => {
+            throw new Error('network')
+          },
+          upload: async () => {
+            throw new Error('unused')
+          },
+          download: async () => {
+            throw new Error('unused')
+          },
+          verify: async () => ({
+            roomId: ROOM,
+            channelId: CHANNEL,
+            devices: [
+              {
+                deviceId: A,
+                state: 'signed',
+                signingKey: KEY_A,
+                masterKey: null,
+                revision: 1,
+                code: ['1111', '1111'],
+              },
+              {
+                deviceId: B,
+                state: 'signed',
+                signingKey: KEY_B,
+                masterKey: `M${'m'.repeat(42)}=`,
+                revision: 1,
+                code: ['4242', '1717'],
+              },
+            ],
+          }),
+        },
+      })
+      await ctrl2.sync()
+      expect(ctrl2.trustDevice(B)).toBe(true)
+      expect(ctrl2.getSnapshot().boundary).toBe('confidential-verified')
+      expect(await ctrl2.addDevice('00000000-0000-4000-8000-00000000000c')).toBe(false)
+      expect(ctrl2.syncRetryDelayMs).toBeNull()
+      expect(ctrl2.getSnapshot().verification).toEqual([])
+      expect(ctrl2.getSnapshot().boundary).toBe('confidential-unverified')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('caps automatic retries to three after manual Retry and detects sealed worker stops during relay halt', async () => {
+    vi.useFakeTimers({
+      toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'],
+    })
+    const { discoverConfidentialRoom } = await import('./confidential-discovery-http')
+    const baseDiscImpl = vi.mocked(discoverConfidentialRoom).getMockImplementation()!
+    const baseRoomImpl = device.room.getMockImplementation()
+    try {
+      vi.setSystemTime(Date.UTC(2026, 11, 6, 12, 0, 0))
+      discovery.calls.length = 0
+      state.snapshot = admitted
+      state.member = false
+      state.unavailable = true
+      state.retryAfterS = 1
+
+      // Discovery: initial failure -> manual Retry hits 503 (1s -> 30s) -> only 3 auto retries (30s, 60s, 120s).
+      let discStep = 0
+      vi.mocked(discoverConfidentialRoom).mockImplementation(async (org, target, dev, sig) => {
+        discStep += 1
+        if (discStep === 1) {
+          discovery.calls.push(target)
+          throw new Error('offline')
+        }
+        return baseDiscImpl(org, target, dev, sig)
+      })
+      const discView = render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(discovery.calls).toHaveLength(1)
+
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: 'Retry' }))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(discovery.calls).toHaveLength(2)
+
+      for (const wait of [30_000, 60_000, 120_000]) {
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(wait)
+        })
+      }
+      expect(discovery.calls).toHaveLength(5)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(600_000)
+      })
+      expect(discovery.calls).toHaveLength(5)
+      discView.unmount()
+      vi.mocked(discoverConfidentialRoom).mockImplementation(baseDiscImpl)
+
+      // Controller sync({ manual: true }) 503 with Retry-After: 1 allows only 3 automatic retries before halting.
+      let listCall = 0
+      const list503 = vi.fn(async () => {
+        listCall += 1
+        if (listCall === 1) throw new Error('offline')
+        throw new ApiProblem({
+          type: 'https://kodera.io/problems/service-unavailable',
+          status: 503,
+          title: 'Unavailable',
+          retryAfterS: 1,
+        })
+      })
+      const ctrl = new ConfidentialRoomController({
+        roomId: ROOM,
+        deviceId: A,
+        signingKey: KEY_A,
+        channelId: CHANNEL,
+        port: async (req) => reply(req),
+        relay: {
+          list: list503,
+          send: async () => {
+            throw new Error('unused')
+          },
+          commit: async () => {
+            throw new Error('unused')
+          },
+          outcome: async () => {
+            throw new Error('unused')
+          },
+          claimOutcome: async () => null,
+          claim: async () => {
+            throw new Error('unused')
+          },
+          upload: async () => {
+            throw new Error('unused')
+          },
+          download: async () => {
+            throw new Error('unused')
+          },
+          verify: async () => ({
+            roomId: ROOM,
+            channelId: CHANNEL,
+            devices: [
+              {
+                deviceId: A,
+                state: 'signed',
+                signingKey: KEY_A,
+                masterKey: null,
+                revision: 1,
+                code: ['1111', '1111'],
+              },
+            ],
+          }),
+        },
+      })
+      await ctrl.sync()
+      expect(ctrl.syncRetryDelayMs).toBeUndefined()
+      await ctrl.sync({ manual: true })
+      expect(ctrl.syncRetryDelayMs).toBe(30_000)
+      vi.advanceTimersByTime(30_000)
+      await ctrl.sync()
+      expect(ctrl.syncRetryDelayMs).toBe(60_000)
+      vi.advanceTimersByTime(60_000)
+      await ctrl.sync()
+      expect(ctrl.syncRetryDelayMs).toBe(120_000)
+      vi.advanceTimersByTime(120_000)
+      await ctrl.sync()
+      expect(ctrl.syncRetryDelayMs).toBeNull()
+      expect(list503).toHaveBeenCalledTimes(5)
+
+      // Durable stop sealed in worker marks (empty localStorage) halts a relay-halted tab with 0 relay calls.
+      state.member = true
+      state.unavailable = false
+      state.retryAfterS = undefined
+      http.sendConfidentialRoomEnvelope.mockRejectedValueOnce(
+        new ApiProblem({
+          type: 'https://kodera.io/problems/service-unavailable',
+          status: 503,
+          title: 'Unavailable',
+        })
+      )
+      const sendView = render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.getByRole('button', { name: 'Send encrypted' })).toBeTruthy()
+      await act(async () => {
+        fireEvent.change(screen.getByLabelText('Confidential message to #board'), {
+          target: { value: 'sealed stop test' },
+        })
+        fireEvent.click(screen.getByRole('button', { name: 'Send encrypted' }))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+
+      localStorage.clear()
+      device.room.mockImplementation(async (request: RoomRequest) => {
+        if (request.op === 'marks') {
+          return { ok: true, reply: { kind: 'marks', confirmed: 0, stop: 're-admission-required' } }
+        }
+        return { ok: true, reply: reply(request) }
+      })
+      http.listConfidentialRoomEnvelopes.mockClear()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000)
+      })
+      expect(http.listConfidentialRoomEnvelopes).not.toHaveBeenCalled()
+      expect(screen.queryByRole('button', { name: 'Send encrypted' })).toBeNull()
+      sendView.unmount()
+
+      // Feed 503 sets #opened=false, yet stopTimer still reads worker op 'marks' and seals the stop with 0 relay calls.
+      if (baseRoomImpl) device.room.mockImplementation(baseRoomImpl)
+      http.listConfidentialRoomEnvelopes
+        .mockResolvedValueOnce(page as unknown as RoomHttp.ConfidentialEnvelopePage)
+        .mockRejectedValueOnce(
+          new ApiProblem({
+            type: 'https://kodera.io/problems/service-unavailable',
+            status: 503,
+            title: 'Unavailable',
+          })
+        )
+      render(<ConfidentialChannelPanel {...props} />)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.getByRole('button', { name: 'Send encrypted' })).toBeTruthy()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000)
+      })
+      expect(screen.getByRole('button', { name: 'Retry' })).toBeTruthy()
+
+      localStorage.clear()
+      device.room.mockImplementation(async (request: RoomRequest) => {
+        if (request.op === 'marks') {
+          return { ok: true, reply: { kind: 'marks', confirmed: 0, stop: 're-admission-required' } }
+        }
+        return { ok: true, reply: reply(request) }
+      })
+      http.listConfidentialRoomEnvelopes.mockClear()
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(5_000)
+      })
+      expect(http.listConfidentialRoomEnvelopes).not.toHaveBeenCalled()
+      expect(screen.queryByRole('button', { name: 'Retry' })).toBeNull()
+      expect(
+        screen.getByText(
+          /This device was added to the room again, but this browser still holds its older copy/
+        )
+      ).toBeTruthy()
+    } finally {
+      vi.mocked(discoverConfidentialRoom).mockImplementation(baseDiscImpl)
+      if (baseRoomImpl) device.room.mockImplementation(baseRoomImpl)
+      vi.useRealTimers()
+    }
   })
 })

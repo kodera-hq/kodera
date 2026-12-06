@@ -16,6 +16,7 @@ import {
   setTokenProvider,
   withAttachmentDispatchGuard,
 } from '@/api/client'
+import { confidentialRetryAfterS } from '@/features/confidential/retryAfter'
 import { concurrencyToken, mutate } from '@/api/mutations'
 import { desktopOidcClearSession } from '@/auth/desktopOidc'
 import { captureSessionGeneration } from '@/auth/sessionGeneration'
@@ -174,6 +175,229 @@ describe('failures', () => {
     expect(raised.status).toBe(403)
     expect(raised.requestId).toBe(lastRequestId())
     expect(raised.detail).toBe('Staff-facing prose no customer reads.')
+  })
+
+  it('preserves raw body retryAfterS on ApiProblem while isolating HTTP Retry-After parsing to confidential helpers', async () => {
+    server.use(
+      http.get(
+        `*/api/v1/organisations/:organisation_id`,
+        () =>
+          new Response(
+            JSON.stringify({
+              type: 'https://kodera.io/problems/service-unavailable',
+              title: 'Retry policy fixture',
+              status: 503,
+            }),
+            {
+              status: 503,
+              headers: {
+                'Content-Type': 'application/problem+json',
+                'Retry-After': '1',
+              },
+            }
+          )
+      )
+    )
+    const absentBody = (await coreApi()
+      .GET('/organisations/{organisation_id}', {
+        params: { path: { organisation_id: 'fixture-id' } },
+      })
+      .catch((error: unknown) => error)) as ApiProblem
+    expect(absentBody).toBeInstanceOf(ApiProblem)
+    expect(absentBody.retryAfterS).toBeUndefined()
+    expect(absentBody.retryAfterHeader).toBe('1')
+    expect(confidentialRetryAfterS(absentBody)).toBe(1)
+
+    server.use(
+      http.get(
+        `*/api/v1/organisations/:organisation_id`,
+        () =>
+          new Response(
+            '{"type":"https://kodera.io/problems/service-unavailable","status":503,"retry_after_s":-1}',
+            {
+              status: 503,
+              headers: {
+                'Content-Type': 'application/problem+json',
+                'Retry-After': '12',
+              },
+            }
+          )
+      )
+    )
+    const negativeBody = (await coreApi()
+      .GET('/organisations/{organisation_id}', {
+        params: { path: { organisation_id: 'fixture-id' } },
+      })
+      .catch((error: unknown) => error)) as ApiProblem
+    expect(negativeBody.retryAfterS).toBe(-1)
+    expect(confidentialRetryAfterS(negativeBody)).toBe(12)
+
+    server.use(
+      http.get(
+        `*/api/v1/organisations/:organisation_id`,
+        () =>
+          new Response(
+            '{"type":"https://kodera.io/problems/service-unavailable","status":503,"retry_after_s":1e999}',
+            {
+              status: 503,
+              headers: {
+                'Content-Type': 'application/problem+json',
+              },
+            }
+          )
+      )
+    )
+    const infiniteBody = (await coreApi()
+      .GET('/organisations/{organisation_id}', {
+        params: { path: { organisation_id: 'fixture-id' } },
+      })
+      .catch((error: unknown) => error)) as ApiProblem
+    expect(infiniteBody.retryAfterS).toBe(Infinity)
+    expect(confidentialRetryAfterS(infiniteBody)).toBeUndefined()
+
+    server.use(
+      http.get(
+        `*/api/v1/organisations/:organisation_id`,
+        () =>
+          new Response(
+            JSON.stringify({
+              type: 'https://kodera.io/problems/service-unavailable',
+              status: 503,
+              retry_after_s: 30,
+            }),
+            {
+              status: 503,
+              headers: {
+                'Content-Type': 'application/problem+json',
+                'Retry-After': '60',
+              },
+            }
+          )
+      )
+    )
+    const bodyWins = (await coreApi()
+      .GET('/organisations/{organisation_id}', {
+        params: { path: { organisation_id: 'fixture-id' } },
+      })
+      .catch((error: unknown) => error)) as ApiProblem
+    expect(bodyWins.retryAfterS).toBe(30)
+    expect(confidentialRetryAfterS(bodyWins)).toBe(30)
+  })
+
+  it.each([
+    { header: '42', expected: 42 },
+    { header: 'Wed, 21 Oct 2015 07:28:00 GMT', expected: 0 },
+    { header: 'Sunday, 06-Nov-94 08:49:37 GMT', expected: 0 },
+    { header: 'Sun Nov  6 08:49:37 1994', expected: 0 },
+    { header: 'Foo, 06 Nov 1994 08:49:37 GMT', expected: undefined },
+    { header: 'Mon, 06 Nov 1994 08:49:37 GMT', expected: undefined },
+    { header: 'Sun, 06 Dec 2026 12:00:99 GMT', expected: undefined },
+    { header: 'Thu, 31 Apr 2025 00:00:00 GMT', expected: undefined },
+    { header: '-1', expected: undefined },
+    { header: 'not-a-retry-after', expected: undefined },
+  ])(
+    'parses HTTP Retry-After header ($header) strictly in confidentialRetryAfterS when retry_after_s is absent',
+    async ({ header, expected }) => {
+      server.use(
+        http.get(
+          `*/api/v1/organisations/:organisation_id`,
+          () =>
+            new Response(
+              JSON.stringify({
+                type: 'https://kodera.io/problems/service-unavailable',
+                title: 'Confidential transport request refused',
+                status: 503,
+              }),
+              {
+                status: 503,
+                headers: {
+                  'Content-Type': 'application/problem+json',
+                  'Retry-After': header,
+                },
+              }
+            )
+        )
+      )
+      const failure = await coreApi()
+        .GET('/organisations/{organisation_id}', {
+          params: { path: { organisation_id: 'fixture-id' } },
+        })
+        .catch((error: unknown) => error)
+
+      expect(failure).toBeInstanceOf(ApiProblem)
+      expect((failure as ApiProblem).status).toBe(503)
+      expect((failure as ApiProblem).retryAfterS).toBeUndefined()
+      expect((failure as ApiProblem).retryAfterHeader).toBe(header)
+      expect(confidentialRetryAfterS(failure as ApiProblem)).toBe(expected)
+    }
+  )
+
+  it('interprets RFC 850 two-digit Retry-After years using the RFC 9110 50-year window in confidentialRetryAfterS', async () => {
+    vi.useFakeTimers({ toFake: ['Date'] })
+    vi.setSystemTime(Date.UTC(2026, 11, 6, 12, 0, 0))
+    try {
+      server.use(
+        http.get(
+          `*/api/v1/organisations/:organisation_id`,
+          () =>
+            new Response(
+              JSON.stringify({
+                type: 'https://kodera.io/problems/service-unavailable',
+                title: 'Confidential transport request refused',
+                status: 503,
+              }),
+              {
+                status: 503,
+                headers: {
+                  'Content-Type': 'application/problem+json',
+                  'Retry-After': 'Sunday, 06-Nov-50 08:49:37 GMT',
+                },
+              }
+            )
+        )
+      )
+      const failure = await coreApi()
+        .GET('/organisations/{organisation_id}', {
+          params: { path: { organisation_id: 'fixture-id' } },
+        })
+        .catch((error: unknown) => error)
+
+      expect(failure).toBeInstanceOf(ApiProblem)
+      expect((failure as ApiProblem).retryAfterS).toBeUndefined()
+      expect(confidentialRetryAfterS(failure as ApiProblem)).toBeGreaterThan(700_000_000)
+
+      server.use(
+        http.get(
+          `*/api/v1/organisations/:organisation_id`,
+          () =>
+            new Response(
+              JSON.stringify({
+                type: 'https://kodera.io/problems/service-unavailable',
+                title: 'Confidential transport request refused',
+                status: 503,
+              }),
+              {
+                status: 503,
+                headers: {
+                  'Content-Type': 'application/problem+json',
+                  'Retry-After': 'Tuesday, 07-Dec-76 12:00:00 GMT',
+                },
+              }
+            )
+        )
+      )
+      const pastBoundary = await coreApi()
+        .GET('/organisations/{organisation_id}', {
+          params: { path: { organisation_id: 'fixture-id' } },
+        })
+        .catch((error: unknown) => error)
+
+      expect(pastBoundary).toBeInstanceOf(ApiProblem)
+      expect((pastBoundary as ApiProblem).retryAfterS).toBeUndefined()
+      expect(confidentialRetryAfterS(pastBoundary as ApiProblem)).toBe(0)
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('carries the field errors a validation failure reports', async () => {
