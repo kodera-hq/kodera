@@ -16,7 +16,7 @@
     },
     {
       "path": "packages/kodera-rs/Cargo.toml",
-      "sha256": "189d1b0e8fb609fb1d5a93c202ad95589f40ad209c349fb5b90eb6c2e7b15103"
+      "sha256": "ef344a2da24725160fcbef2752cebd9984e01b229a038b6853ebd4f5d382d1aa"
     },
     {
       "path": "packages/kodera-rs/src/browser_bindings.rs",

@@ -8,4 +8,4 @@
 pip-audit==2.10.1
 certifi==2026.10.23
 # The auditor's cache dependency must include the patched lock implementation.
-filelock==4.2.4
+filelock==4.3.0

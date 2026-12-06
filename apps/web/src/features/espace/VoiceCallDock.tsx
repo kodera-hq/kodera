@@ -1089,7 +1089,7 @@ function VoiceCallDockView({
               dockLayout === 'compact' ? 'h-[56px] justify-center' : '',
               // With the cards drawn, the dock gives way on a full stage down to their first row;
               // an expanded video keeps its height instead, and the stage scrolls.
-              dockLayout === 'studio' && !hideParticipants ? 'min-h-0' : '',
+              dockLayout === 'studio' && !hideParticipants && people.length > 0 ? 'min-h-0' : '',
               dockLayout === 'banner' ? 'rounded-lg' : ''
             )}
           >

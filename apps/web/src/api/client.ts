@@ -54,6 +54,7 @@ export class ApiProblem extends Error {
   readonly errors: readonly ProblemFieldError[]
   readonly allowedStates: readonly string[]
   readonly retryAfterS: number | undefined
+  readonly retryAfterHeader: string | undefined
   /**
    * The tag to re-read against, on `precondition-failed` (412): the `If-Match` sent did
    * not match the resource's current `ETag`, and this is what it is now. `undefined` on
@@ -84,6 +85,7 @@ export class ApiProblem extends Error {
     errors?: readonly ProblemFieldError[] | undefined
     allowedStates?: readonly string[] | undefined
     retryAfterS?: number | undefined
+    retryAfterHeader?: string | undefined
     currentEtag?: string | undefined
     suggestions?: readonly string[] | undefined
     replayed?: boolean | undefined
@@ -100,6 +102,7 @@ export class ApiProblem extends Error {
     this.errors = fields.errors ?? []
     this.allowedStates = fields.allowedStates ?? []
     this.retryAfterS = fields.retryAfterS
+    this.retryAfterHeader = fields.retryAfterHeader
     this.currentEtag = fields.currentEtag
     this.suggestions = fields.suggestions ?? []
     this.replayed = fields.replayed ?? false
@@ -146,6 +149,7 @@ async function problemFrom(response: Response): Promise<ApiProblem> {
       ? (body['allowed_states'] as string[])
       : undefined,
     retryAfterS: typeof body['retry_after_s'] === 'number' ? body['retry_after_s'] : undefined,
+    retryAfterHeader: response.headers.get('Retry-After') ?? undefined,
     currentEtag: typeof body['current_etag'] === 'string' ? body['current_etag'] : undefined,
     suggestions: Array.isArray(body['suggestions'])
       ? body['suggestions'].filter((value): value is string => typeof value === 'string')

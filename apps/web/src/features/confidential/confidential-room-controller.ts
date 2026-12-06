@@ -49,6 +49,7 @@ import {
   type ConfidentialBoundary,
   type ConfidentialSessionEvidence,
 } from './room-boundary'
+import { confidentialRetryAfterS } from './retryAfter'
 
 /** One worker round trip. Throws only when the worker itself failed (not a room refusal). */
 export type RoomPort = (request: RoomRequest) => Promise<RoomReply>
@@ -308,6 +309,23 @@ async function stagedDigest(staged: { ciphertext: string }): Promise<string> {
   return sha256Hex(base64Bytes(staged.ciphertext, 16, 262_144))
 }
 
+const isRetryableDelay = (s: number | undefined): s is number =>
+  s !== undefined && Number.isFinite(s) && s >= 0 && s <= 3_600
+
+const UNAVAILABLE_BASE_BACKOFF_MS = 30_000
+const MAX_UNAVAILABLE_BACKOFF_MS = 300_000
+const MAX_UNAVAILABLE_RETRIES = 3
+
+function mergeUnavailable(
+  prev: { readonly retryAfterS: number | undefined } | null,
+  retryAfterS: number | undefined
+): { readonly retryAfterS: number | undefined } {
+  if (prev === null) return { retryAfterS }
+  if (!isRetryableDelay(prev.retryAfterS)) return prev
+  if (!isRetryableDelay(retryAfterS)) return { retryAfterS }
+  return { retryAfterS: Math.max(prev.retryAfterS, retryAfterS) }
+}
+
 export class ConfidentialRoomController {
   readonly roomId: string
   readonly deviceId: string
@@ -341,6 +359,15 @@ export class ConfidentialRoomController {
   #terminal: ConfidentialRoomTerminal | null = null
   /** The highest head epoch Core reported (a page reporting an older one is stale). */
   #maxHead = 0
+  /** Most recent 503 unavailability signal from Core, cleared at the start and success of sync. */
+  #lastUnavailable: { readonly retryAfterS: number | undefined } | null = null
+  #syncRetryNotBefore = 0
+  #syncRetryHalted = false
+  #unavailableStreak = 0
+  #opUnavailable: { readonly retryAfterS: number | undefined } | null = null
+  #verifyBackoffUntil = 0
+  #verifyUnavailableStreak = 0
+  #verifyHalted = false
   readonly #pageBudget: number
 
   constructor(options: {
@@ -374,6 +401,59 @@ export class ConfidentialRoomController {
 
   get attachmentsEnabled(): boolean {
     return this.#attachments
+  }
+  get unavailableRetry(): { readonly retryAfterS: number | undefined } | null {
+    return this.#lastUnavailable
+  }
+  get syncRetryDelayMs(): number | null | undefined {
+    if (this.#syncRetryHalted) return null
+    if (this.#syncRetryNotBefore > 0) {
+      const remaining = this.#syncRetryNotBefore - Date.now()
+      if (remaining > 0) return remaining
+    }
+    return undefined
+  }
+  #syncPollingSuspended(): boolean {
+    return this.#syncRetryHalted || Date.now() < this.#syncRetryNotBefore
+  }
+  #clearUnavailable(): void {
+    this.#lastUnavailable = null
+    this.#syncRetryNotBefore = 0
+    this.#syncRetryHalted = false
+    this.#unavailableStreak = 0
+    this.#opUnavailable = null
+  }
+  #recordUnavailable(retryAfterS: number | undefined): void {
+    this.#opUnavailable = mergeUnavailable(this.#opUnavailable, retryAfterS)
+  }
+  #commitUnavailable(countAutomatic = true): void {
+    if (this.#opUnavailable === null) return
+    const op = this.#opUnavailable
+    this.#opUnavailable = null
+    this.#lastUnavailable = mergeUnavailable(this.#lastUnavailable, op.retryAfterS)
+    if (!isRetryableDelay(op.retryAfterS)) {
+      this.#syncRetryHalted = true
+    } else if (!this.#syncRetryHalted) {
+      if (countAutomatic) {
+        this.#unavailableStreak += 1
+        if (this.#unavailableStreak > MAX_UNAVAILABLE_RETRIES) {
+          this.#syncRetryHalted = true
+        }
+      } else {
+        this.#unavailableStreak = Math.max(1, this.#unavailableStreak)
+      }
+      if (!this.#syncRetryHalted) {
+        const backoff = Math.min(
+          MAX_UNAVAILABLE_BACKOFF_MS,
+          UNAVAILABLE_BASE_BACKOFF_MS * 2 ** (this.#unavailableStreak - 1)
+        )
+        const delayMs = Math.max(op.retryAfterS * 1_000, backoff)
+        this.#syncRetryNotBefore = Math.max(this.#syncRetryNotBefore, Date.now() + delayMs)
+      }
+    }
+    if (this.#snapshot.verification.length > 0) {
+      this.#set({ verification: Object.freeze([]) })
+    }
   }
   /** This browser's copy of the room stopped for good: polling it again is pointless. */
   get halted(): boolean {
@@ -462,7 +542,7 @@ export class ConfidentialRoomController {
       sessionReady: next.phase === 'ready',
       rekeyRequired: next.rekeyRequired,
       roster: next.roster,
-      devices: next.verification,
+      devices: this.#syncPollingSuspended() ? [] : next.verification,
       trusted: next.trusted,
       own: { deviceId: this.deviceId, signingKey: this.#signingKey },
     })
@@ -490,32 +570,92 @@ export class ConfidentialRoomController {
     return roster.map((entry) => ({ deviceId: entry.deviceId, publicKey: entry.publicKey }))
   }
 
+  async #honourLocalStop(): Promise<void> {
+    await this.#honourObligation()
+    const reply = await this.#call({ op: 'marks', roomId: this.roomId })
+    if (reply.kind === 'marks' && reply.stop !== null) this.#stop(reply.stop)
+    if (reply.kind === 'refused' && reply.code === 'storage') throw new Stop('storage')
+  }
+
+  /** Check browser-local stop obligations and sealed worker marks without contacting the relay. */
+  checkLocalStop(): Promise<void> {
+    return this.#serial(async () => {
+      if (this.#channelMismatch || this.#refuseHalted()) return
+      try {
+        await this.#honourLocalStop()
+      } catch (error) {
+        this.#opened = false
+        this.#set({ phase: 'error', failure: relayFailure(error) })
+      }
+    })
+  }
+
   /** Bind the relay to this channel, then drain the ordered feed, opening or joining first. */
-  sync(): Promise<ConfidentialRoomSnapshot> {
+  sync(options?: { manual?: boolean }): Promise<ConfidentialRoomSnapshot> {
     return this.#serial(async () => {
       if (this.#channelMismatch || this.#refuseHalted()) return this.#snapshot
+      const manual = Boolean(options?.manual)
+      const blocked = this.#syncRetryHalted || Date.now() < this.#syncRetryNotBefore
+      if (!manual && blocked) {
+        try {
+          await this.#honourLocalStop()
+        } catch (error) {
+          this.#opened = false
+          this.#set({ phase: 'error', failure: relayFailure(error) })
+        }
+        return this.#snapshot
+      }
+      if (!manual && !blocked) {
+        this.#lastUnavailable = null
+        this.#syncRetryNotBefore = 0
+      }
+      this.#opUnavailable = null
       try {
         // A stop found anywhere in this browser is honoured before anything is read.
         await this.#honourObligation()
         const bound = this.#channelBound
-        await this.#catchUp()
+        await this.#catchUp(manual)
+        this.#clearUnavailable()
         // Every poll re-reads discovery: a replaced bundle (new master key, same signing key)
         // or a roster change invalidates the verified label without waiting for a reopen.
-        if (bound || this.#reverify) await this.#verify()
+        if (bound || this.#reverify) await this.#verify(manual)
       } catch (error) {
+        const relayUnavailable = error instanceof ApiProblem && error.status === 503
+        if (relayUnavailable) {
+          this.#recordUnavailable(confidentialRetryAfterS(error))
+          try {
+            await this.#honourLocalStop()
+          } catch (stopError) {
+            this.#opened = false
+            this.#set({
+              phase: 'error',
+              failure: relayFailure(stopError),
+              verification: Object.freeze([]),
+            })
+            this.#commitUnavailable(!manual)
+            return this.#snapshot
+          }
+        } else if (!manual && !blocked && this.#opUnavailable === null) {
+          this.#unavailableStreak = 0
+        }
         // The next sync restores from IndexedDB: a staged change is published or aborted first.
         this.#opened = false
-        this.#set({ phase: 'error', failure: relayFailure(error) })
+        this.#set({
+          phase: 'error',
+          failure: relayFailure(error),
+          ...(relayUnavailable ? { verification: Object.freeze([]) } : {}),
+        })
       }
+      this.#commitUnavailable(!manual)
       return this.#snapshot
     })
   }
 
   /** `true` only when the drain consumed the feed through the relay's head. */
-  async #catchUp(): Promise<boolean> {
+  async #catchUp(manual = false): Promise<boolean> {
     if (this.#channelMismatch) throw new Stop('channel-mismatch')
     // Nothing from the relay is read, opened or shown before Core binds it to this channel.
-    if (!this.#channelBound && !(await this.#verify()))
+    if (!this.#channelBound && !(await this.#verify(manual)))
       throw new Stop(this.#channelMismatch ? 'channel-mismatch' : 'network')
     return this.#drain()
   }
@@ -837,7 +977,9 @@ export class ConfidentialRoomController {
       const envelope = page.envelopes.find((e) => e.sequence === sequence)
       if (envelope?.kind !== 'commit' || envelope.epoch !== epoch || !envelope.roster) return null
       return envelope.roster
-    } catch {
+    } catch (error) {
+      if (error instanceof ApiProblem && error.status === 503)
+        this.#recordUnavailable(confidentialRetryAfterS(error))
       return null
     }
   }
@@ -859,7 +1001,14 @@ export class ConfidentialRoomController {
     if (missing.length === 0 || this.#headEpoch !== epoch) return null
     const admitted: RoomRosterEntry[] = []
     for (const target of missing) {
-      const held = await this.#relay.claimOutcome(target.deviceId, epoch).catch(() => null)
+      let held: ConfidentialOperationOutcome | null
+      try {
+        held = await this.#relay.claimOutcome(target.deviceId, epoch)
+      } catch (error) {
+        if (error instanceof ApiProblem && error.status === 503)
+          this.#recordUnavailable(confidentialRetryAfterS(error))
+        return null
+      }
       if (
         held?.outcome !== 'accepted' ||
         held.operation !== 'claim' ||
@@ -872,6 +1021,8 @@ export class ConfidentialRoomController {
         claim = await this.#relay.claim(target.deviceId, epoch, () => this.#honourObligation())
       } catch (error) {
         if (storageRefusal(error) || error instanceof Stop) throw error
+        if (error instanceof ApiProblem && error.status === 503)
+          this.#recordUnavailable(confidentialRetryAfterS(error))
         return null
       }
       if (
@@ -897,7 +1048,9 @@ export class ConfidentialRoomController {
     let outcome: ConfidentialOperationOutcome
     try {
       outcome = await this.#relay.outcome(pending.id, pending.commitRequestBody)
-    } catch {
+    } catch (error) {
+      if (error instanceof ApiProblem && error.status === 503)
+        this.#recordUnavailable(confidentialRetryAfterS(error))
       return null
     }
     if (outcome.operation !== 'commit' || outcome.requestEpoch !== staged.epoch) return null
@@ -1033,6 +1186,7 @@ export class ConfidentialRoomController {
   send(text: string, files: readonly OutgoingFile[] = []): Promise<boolean> {
     return this.#serial(async () => {
       const key = `local:${crypto.randomUUID()}`
+      this.#opUnavailable = null
       try {
         // A kept stop comes before every other answer, `not-ready` included.
         await this.#honourObligation()
@@ -1078,6 +1232,7 @@ export class ConfidentialRoomController {
           sequence: accepted.sequence,
         }).catch(() => null)
         const unsaved = recorded?.kind !== 'done'
+        this.#clearUnavailable()
         this.#push({
           ...item,
           sequence: accepted.sequence,
@@ -1087,9 +1242,17 @@ export class ConfidentialRoomController {
         this.#set({ failure: null })
         return true
       } catch (error) {
+        const relayUnavailable = error instanceof ApiProblem && error.status === 503
+        if (relayUnavailable) {
+          this.#recordUnavailable(confidentialRetryAfterS(error))
+        }
         const current = this.#snapshot.items.find((entry) => entry.key === key)
         if (current) this.#push({ ...current, state: 'failed' })
-        this.#set({ failure: relayFailure(error) })
+        this.#commitUnavailable(false)
+        this.#set({
+          failure: relayFailure(error),
+          ...(relayUnavailable ? { verification: Object.freeze([]) } : {}),
+        })
         return false
       }
     })
@@ -1113,7 +1276,7 @@ export class ConfidentialRoomController {
       } catch (error) {
         last = error
         if (error instanceof Stop) throw error
-        if (error instanceof ApiProblem && error.status < 500 && error.status !== 429) break
+        if (error instanceof ApiProblem && (error.status === 503 || error.status < 500)) break
       }
     }
     throw last
@@ -1124,6 +1287,7 @@ export class ConfidentialRoomController {
     return this.#serial(async () => {
       let claimed: number | null = null
       if (this.#refuseHalted()) return false
+      this.#opUnavailable = null
       try {
         let epoch: number
         let claim: ConfidentialKeyPackageClaim | 'gone'
@@ -1184,9 +1348,16 @@ export class ConfidentialRoomController {
           verification: Object.freeze([]),
         })
         await this.#drain()
+        this.#clearUnavailable()
         await this.#verify()
+        if (this.#channelMismatch || this.#terminal !== null) return false
+        this.#set({ failure: null })
         return true
       } catch (error) {
+        const relayUnavailable =
+          this.#opUnavailable !== null || (error instanceof ApiProblem && error.status === 503)
+        if (error instanceof ApiProblem && error.status === 503)
+          this.#recordUnavailable(confidentialRetryAfterS(error))
         const failure = relayFailure(error)
         // Only a decided refusal (a mismatched claim, or a change aborted on Core's record)
         // retires the claim key; an uncertain commit answer leaves the change staged and keeps it.
@@ -1198,8 +1369,13 @@ export class ConfidentialRoomController {
           await this.#relay.settleClaim?.(targetDeviceId, claimed)?.catch(() => undefined)
         // A lost commit response stays staged: the next sync restores and publishes or aborts.
         this.#opened = false
-        this.#set({ failure })
+        this.#set({
+          failure,
+          ...(relayUnavailable ? { verification: Object.freeze([]) } : {}),
+        })
         return false
+      } finally {
+        this.#commitUnavailable(false)
       }
     })
   }
@@ -1246,7 +1422,11 @@ export class ConfidentialRoomController {
         await this.#relay.settleClaim?.(targetDeviceId, epoch)
         throw new Stop('device-unavailable')
       }
-      const outcome = await this.#relay.claimOutcome(targetDeviceId, epoch).catch(() => null)
+      const outcome = await this.#relay.claimOutcome(targetDeviceId, epoch).catch((err) => {
+        if (err instanceof ApiProblem && err.status === 503)
+          this.#recordUnavailable(confidentialRetryAfterS(err))
+        return null
+      })
       if (
         outcome?.outcome === 'refused' &&
         outcome.operation === 'claim' &&
@@ -1293,7 +1473,12 @@ export class ConfidentialRoomController {
   refreshVerification(): Promise<void> {
     return this.#serial(async () => {
       if (this.#refuseHalted()) return
-      await this.#verify()
+      this.#opUnavailable = null
+      try {
+        await this.#verify(true)
+      } finally {
+        this.#commitUnavailable(false)
+      }
     })
   }
   /**
@@ -1315,15 +1500,52 @@ export class ConfidentialRoomController {
     this.#set({ trusted: this.#trust.read() })
     return true
   }
-  async #verify(): Promise<boolean> {
+  async #verify(manual = false): Promise<boolean> {
     if (this.#channelMismatch) return false
+    if (
+      !manual &&
+      this.#channelBound &&
+      (this.#verifyHalted || Date.now() < this.#verifyBackoffUntil)
+    )
+      return false
     let verified: Awaited<ReturnType<ConfidentialRoomRelay['verify']>>
     try {
       verified = await this.#relay.verify()
-    } catch {
+    } catch (error) {
+      if (error instanceof ApiProblem && error.status === 503) {
+        if (this.#channelBound) {
+          if (!this.#verifyHalted) {
+            if (!manual) this.#verifyUnavailableStreak += 1
+            else this.#verifyUnavailableStreak = Math.max(1, this.#verifyUnavailableStreak)
+            const streak = this.#verifyUnavailableStreak
+            const retryAfterS = confidentialRetryAfterS(error)
+            const retryAfterMs = retryAfterS === undefined ? undefined : retryAfterS * 1_000
+            if (
+              retryAfterMs === undefined ||
+              (!manual && this.#verifyUnavailableStreak > 3) ||
+              !Number.isFinite(retryAfterMs) ||
+              retryAfterMs < 0 ||
+              retryAfterMs > 3_600_000
+            ) {
+              this.#verifyHalted = true
+            } else {
+              const backoff = Math.min(300_000, 30_000 * 2 ** (streak - 1))
+              this.#verifyBackoffUntil = Math.max(
+                this.#verifyBackoffUntil,
+                Date.now() + Math.max(retryAfterMs, backoff)
+              )
+            }
+          }
+        } else {
+          this.#recordUnavailable(confidentialRetryAfterS(error))
+        }
+      }
       this.#set({ verification: Object.freeze([]) })
       return false
     }
+    this.#verifyBackoffUntil = 0
+    this.#verifyUnavailableStreak = 0
+    this.#verifyHalted = false
     if (verified.channelId !== this.channelId || verified.roomId !== this.roomId) {
       // Core binds this relay to another channel: never read, show or send there.
       this.#channelMismatch = true
@@ -1339,7 +1561,12 @@ export class ConfidentialRoomController {
     }
     this.#channelBound = true
     this.#reverify = false
-    this.#set({ verification: Object.freeze([...verified.devices]), trusted: this.#trust.read() })
+    this.#set({
+      verification: this.#syncPollingSuspended()
+        ? Object.freeze([])
+        : Object.freeze([...verified.devices]),
+      trusted: this.#trust.read(),
+    })
     return true
   }
 

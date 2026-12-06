@@ -1219,8 +1219,11 @@ describe('H3.2 consent-gated live call captions bar', () => {
         expect(within(bobHost).getByTestId('live-captions-line')).toHaveTextContent(
           'Alice: Prêt à livrer'
         )
+        expect(within(aliceHost).getAllByTestId('live-captions-line')).toHaveLength(1)
+        expect(publishedPackets).toHaveLength(1)
       })
-      // Alice does not duplicate her own echoed segmentId, and segmentId is a random UUID!
+      // Alice does not duplicate her own echoed segmentId after effects settle, and segmentId is a random UUID!
+      await act(async () => {})
       expect(within(aliceHost).getAllByTestId('live-captions-line')).toHaveLength(1)
       expect(publishedPackets).toHaveLength(1)
       expect(publishedPackets[0]!.segmentId).toMatch(
@@ -1255,10 +1258,12 @@ describe('H3.2 consent-gated live call captions bar', () => {
           })
         }
       })
-      const bobLines = within(bobHost).getAllByTestId('live-captions-line')
-      expect(bobLines).toHaveLength(2)
-      expect(bobLines[1]).toHaveTextContent('Mallory: Tentative usurpation')
-      expect(bobLines[1]).not.toHaveTextContent('Alice:')
+      await waitFor(() => {
+        const bobLines = within(bobHost).getAllByTestId('live-captions-line')
+        expect(bobLines).toHaveLength(2)
+        expect(bobLines[1]).toHaveTextContent('Mallory: Tentative usurpation')
+        expect(bobLines[1]).not.toHaveTextContent('Alice:')
+      })
 
       aliceView.unmount()
       bobView.unmount()

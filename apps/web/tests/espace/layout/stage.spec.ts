@@ -74,11 +74,12 @@ async function join(page: Page, { theme, people, captions, crowdedBy, ...options
     await page.getByTestId('live-captions-toggle').click()
     await expect(page.getByTestId('live-captions-consent-banner')).toBeVisible()
   }
-  // The stage's height settles once the lazily loaded captions bar is in, and the cards' floor
-  // once their first row is measured.
-  await page.evaluate(
-    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
-  )
+  // The stage's height settles once fonts and the lazily loaded captions bar are in, and the
+  // cards' floor once their first row is measured.
+  await page.evaluate(async () => {
+    await document.fonts.ready
+    await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve)))
+  })
 }
 
 /** The stage and its bound, the participants' region, its first row of cards, the controls. */
@@ -205,7 +206,9 @@ for (const viewport of VIEWPORTS) {
 }
 
 test.describe('layout/stage mobile, long role labels', () => {
-  test.use({ viewport: { width: 390, height: 844 } })
+  // 360px guarantees « Design Partner · Écoute » wraps in the half-width card across both
+  // Linux FreeType and macOS CoreText font metrics.
+  test.use({ viewport: { width: 360, height: 844 } })
 
   test('a pill that wraps makes the first row taller, and the floor follows it', async ({
     page,

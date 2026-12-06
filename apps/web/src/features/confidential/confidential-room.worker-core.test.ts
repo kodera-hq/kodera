@@ -3193,4 +3193,57 @@ describe('confidential room engine and controller over the compiled 9A WASM', ()
     })
     expect(await alice.store.read({ ...scope, kind: 'room', roomId: ROOM })).toBeNull()
   })
+
+  it('reads persisted marks after a worker restart so a 503 on the first feed request still surfaces a sealed room stop', async () => {
+    const alice = await provision(1, 'alice')
+    peers.set(alice.deviceId, alice)
+    const core = new FakeCore()
+    core.roster.set(alice.deviceId, alice)
+    const engine = engineFor(alice)
+    const room = controllerFor(alice, engine, core)
+    expect((await room.sync()).phase).toBe('ready')
+
+    expect(
+      await engine.handle({ op: 'halt', roomId: ROOM, stop: 're-admission-required' })
+    ).toEqual({
+      kind: 'done',
+    })
+
+    // Fresh restarted worker core (empty in-memory #rooms) still refuses an unstored room as absent,
+    // while reading the persisted stop for the stored room when sync hits a headerless 503.
+    const restartedEngine = engineFor(alice)
+    expect(await restartedEngine.handle({ op: 'marks', roomId: uuid(0xee) })).toEqual({
+      kind: 'refused',
+      code: 'absent',
+    })
+    expect(await restartedEngine.handle({ op: 'marks', roomId: ROOM })).toEqual({
+      kind: 'marks',
+      confirmed: 0,
+      stop: 're-admission-required',
+    })
+
+    const baseRelay = core.relay(alice)
+    const relay503: ConfidentialRoomRelay = {
+      ...baseRelay,
+      list: async () => {
+        throw new ApiProblem({
+          type: 'https://kodera.io/problems/service-unavailable',
+          status: 503,
+          title: 'Unavailable',
+        })
+      },
+    }
+    const restartedCtrl = new ConfidentialRoomController({
+      roomId: ROOM,
+      deviceId: alice.deviceId,
+      signingKey: alice.signingKey,
+      channelId: CHANNEL,
+      port: portFor(restartedEngine),
+      relay: relay503,
+    })
+    const restartedSnapshot = await restartedCtrl.sync()
+    expect(restartedCtrl.halted).toBe(true)
+    expect(restartedSnapshot.phase).toBe('error')
+    expect(restartedSnapshot.failure).toBe('re-admission-required')
+  })
 })
