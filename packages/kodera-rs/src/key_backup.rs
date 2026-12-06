@@ -422,7 +422,6 @@ pub fn seal_kvkb1_capsule_with_secret(
     plaintext: &[u8],
 ) -> Result<Vec<u8>, KeyBackupError> {
     use aes_gcm::{aead::AeadInOut, Aes256Gcm, KeyInit, Nonce};
-    use tls_codec::SecretVLBytes;
 
     if !is_canonical_uuid(organisation_id) || !is_canonical_uuid(account_id) {
         return Err(KeyBackupError::InvalidPrincipal);
@@ -487,26 +486,15 @@ pub fn seal_kvkb1_capsule_with_secret(
     if header.len() > MAX_KVKB1_HEADER_BYTES {
         return Err(KeyBackupError::InvalidHeader);
     }
-    let mut derived = crate::hkdf_sha256::<32>(&salt, secret_material, aad.as_bytes())
-        .map_err(|_| KeyBackupError::InvalidKdfParameters)?;
-    let cipher_res = Aes256Gcm::new_from_slice(&derived);
-    for byte in &mut derived {
-        *byte = std::hint::black_box(0);
-    }
-    std::hint::black_box(&derived);
-    let cipher = cipher_res.map_err(|_| KeyBackupError::InvalidHeader)?;
-    let mut body = plaintext.to_vec();
-    let tag = match cipher.encrypt_inout_detached(
-        &Nonce::from(iv),
-        aad.as_bytes(),
-        body.as_mut_slice().into(),
-    ) {
-        Ok(tag) => tag,
-        Err(_) => {
-            drop(SecretVLBytes::new(body));
-            return Err(KeyBackupError::InvalidHeader);
-        }
-    };
+    let derived = zeroize::Zeroizing::new(
+        crate::hkdf_sha256::<32>(&salt, secret_material, aad.as_bytes())
+            .map_err(|_| KeyBackupError::InvalidKdfParameters)?,
+    );
+    let cipher = Aes256Gcm::new_from_slice(&*derived).map_err(|_| KeyBackupError::InvalidHeader)?;
+    let mut body = zeroize::Zeroizing::new(plaintext.to_vec());
+    let tag = cipher
+        .encrypt_inout_detached(&Nonce::from(iv), aad.as_bytes(), body.as_mut_slice().into())
+        .map_err(|_| KeyBackupError::InvalidHeader)?;
     let total = 9 + header.len() + body.len() + 16;
     if total > MAX_RELAY_KEY_BACKUP_CAPSULE_BYTES {
         return Err(KeyBackupError::CapsuleBounds);
@@ -530,9 +518,9 @@ pub fn open_kvkb1_capsule_with_secret(
     expected_account_id: &str,
     expected_epoch: u64,
     secret_material: &[u8; 32],
-) -> Result<Vec<u8>, KeyBackupError> {
+) -> Result<zeroize::Zeroizing<Vec<u8>>, KeyBackupError> {
     use aes_gcm::{aead::AeadInOut, Aes256Gcm, KeyInit, Nonce, Tag};
-    use tls_codec::SecretVLBytes;
+    use zeroize::Zeroizing;
 
     let parsed = validate_relay_kvkb1_capsule(
         capsule,
@@ -540,32 +528,25 @@ pub fn open_kvkb1_capsule_with_secret(
         expected_account_id,
         expected_epoch,
     )?;
-    let mut derived = crate::hkdf_sha256::<32>(&parsed.salt, secret_material, &parsed.aad_bytes)
-        .map_err(|_| KeyBackupError::InvalidKdfParameters)?;
-    let cipher_res = Aes256Gcm::new_from_slice(&derived);
-    for byte in &mut derived {
-        *byte = std::hint::black_box(0);
-    }
-    std::hint::black_box(&derived);
-    let cipher = cipher_res.map_err(|_| KeyBackupError::InvalidHeader)?;
+    let derived = Zeroizing::new(
+        crate::hkdf_sha256::<32>(&parsed.salt, secret_material, &parsed.aad_bytes)
+            .map_err(|_| KeyBackupError::InvalidKdfParameters)?,
+    );
+    let cipher = Aes256Gcm::new_from_slice(&*derived).map_err(|_| KeyBackupError::InvalidHeader)?;
     let tag_start = capsule.len() - 16;
-    let mut plain = capsule[parsed.ciphertext_offset..tag_start].to_vec();
+    let mut plain = Zeroizing::new(capsule[parsed.ciphertext_offset..tag_start].to_vec());
     let tag = Tag::from(
         <[u8; 16]>::try_from(&capsule[tag_start..])
             .map_err(|_| KeyBackupError::CiphertextTooShort)?,
     );
-    if cipher
+    cipher
         .decrypt_inout_detached(
             &Nonce::from(parsed.iv),
             &parsed.aad_bytes,
             plain.as_mut_slice().into(),
             &tag,
         )
-        .is_err()
-    {
-        drop(SecretVLBytes::new(plain));
-        return Err(KeyBackupError::InvalidHeader);
-    }
+        .map_err(|_| KeyBackupError::InvalidHeader)?;
     Ok(plain)
 }
 
@@ -766,7 +747,7 @@ mod tests {
         )
         .unwrap();
         let opened = open_kvkb1_capsule_with_secret(&capsule, ORG_ID, USER_ID, 3, &secret).unwrap();
-        assert_eq!(opened, payload);
+        assert_eq!(opened.as_slice(), payload);
 
         // Passphrase mode MUST receive the exact 16-byte PBKDF2 salt.
         assert_eq!(
@@ -798,7 +779,9 @@ mod tests {
             parse_kvkb1_capsule(&pass_capsule, MAX_RELAY_KEY_BACKUP_CAPSULE_BYTES).unwrap();
         assert_eq!(pass_header.salt, pbkdf2_salt);
         assert_eq!(
-            open_kvkb1_capsule_with_secret(&pass_capsule, ORG_ID, USER_ID, 4, &secret).unwrap(),
+            open_kvkb1_capsule_with_secret(&pass_capsule, ORG_ID, USER_ID, 4, &secret)
+                .unwrap()
+                .as_slice(),
             payload
         );
 

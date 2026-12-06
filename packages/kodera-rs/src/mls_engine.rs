@@ -366,7 +366,7 @@ impl OpenMlsSession {
     pub fn export_epoch_secret(
         &self,
         domain: MlsExporterDomain,
-    ) -> Result<Vec<u8>, NativeCryptoError> {
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>, NativeCryptoError> {
         if !self.authorised.contains(&self.device_key()) {
             return Err(NativeCryptoError::UnauthorisedDevice);
         }
@@ -375,6 +375,7 @@ impl OpenMlsSession {
         context.extend_from_slice(&self.epoch().to_be_bytes());
         self.group
             .export_secret(self.provider.crypto(), domain.label(), &context, 32)
+            .map(zeroize::Zeroizing::new)
             .map_err(failed)
     }
 
@@ -384,7 +385,7 @@ impl OpenMlsSession {
     /// key material, and use a frame-encryption provider with authenticated sender
     /// identity and unique nonces. This exporter alone does not encrypt media.
     /// No key may be exported while an admitted group leaf has been revoked.
-    pub fn export_media_key(&self) -> Result<Vec<u8>, NativeCryptoError> {
+    pub fn export_media_key(&self) -> Result<zeroize::Zeroizing<Vec<u8>>, NativeCryptoError> {
         self.export_epoch_secret(MlsExporterDomain::LiveKitMediaV1)
     }
 

@@ -82,9 +82,8 @@ impl fmt::Debug for ProximityBeaconV2Sender {
 
 impl Drop for ProximityBeaconV2Sender {
     fn drop(&mut self) {
-        // Logical teardown only; no physical zeroisation of copies/allocations is promised.
-        self.discovery_key.fill(0);
-        self.device_seed.fill(0);
+        crate::wipe_bytes(&mut self.discovery_key);
+        crate::wipe_bytes(&mut self.device_seed);
     }
 }
 
@@ -125,6 +124,7 @@ impl ProximityBeaconV2Sender {
         let mut context = transcript(&self.organisation, &current.to_be_bytes());
         context.extend_from_slice(&self.discovery_key);
         let pseudonym = hmac_sha256(&self.device_seed, &context);
+        crate::wipe_bytes(&mut context);
         let mut raw = [0; PROXIMITY_BEACON_V2_BYTES];
         raw[..3].copy_from_slice(b"KP\x02");
         raw[3..7].copy_from_slice(&current.to_be_bytes());
@@ -158,7 +158,7 @@ impl fmt::Debug for ProximityBeaconV2Receiver {
 
 impl Drop for ProximityBeaconV2Receiver {
     fn drop(&mut self) {
-        self.discovery_key.fill(0);
+        crate::wipe_bytes(&mut self.discovery_key);
     }
 }
 

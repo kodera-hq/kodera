@@ -595,7 +595,7 @@ impl DurableMlsRoom {
         &self,
         domain: MlsExporterDomain,
         access: &DurableMlsAccess<'_, S>,
-    ) -> Result<Vec<u8>> {
+    ) -> Result<zeroize::Zeroizing<Vec<u8>>> {
         self.check(access, DurableMlsCapability::Read)?;
         if !matches!(self.mode, Mode::Live) || self.pending.is_some() {
             return Err(DurableMlsError::PendingRequest);

@@ -400,8 +400,8 @@ impl fmt::Debug for SFrameSenderKeyMaterial {
 
 impl Drop for SFrameSenderKeyMaterial {
     fn drop(&mut self) {
-        self.aead_key.fill(0);
-        self.base_salt.fill(0);
+        crate::wipe_bytes(&mut self.aead_key);
+        crate::wipe_bytes(&mut self.base_salt);
     }
 }
 
@@ -471,15 +471,12 @@ pub fn derive_sframe_sender_key(
 
     let mut okm = hkdf_sha256::<44>(SFRAME_MEDIA_DOMAIN.as_bytes(), epoch_root_key, &info)
         .map_err(|_| SFrameMediaError::InvalidKeyMaterial)?;
-    let mut aead_key = [0u8; SFRAME_KEY_BYTES];
-    let mut base_salt = [0u8; SFRAME_NONCE_BYTES];
-    aead_key.copy_from_slice(&okm[..32]);
-    base_salt.copy_from_slice(&okm[32..44]);
-    okm.fill(0);
-    Ok(SFrameSenderKeyMaterial {
-        aead_key,
-        base_salt,
-    })
+    let material = SFrameSenderKeyMaterial {
+        aead_key: std::array::from_fn(|i| okm[i]),
+        base_salt: std::array::from_fn(|i| okm[SFRAME_KEY_BYTES + i]),
+    };
+    crate::wipe_bytes(&mut okm);
+    Ok(material)
 }
 
 /// Builds the canonical AES-256-GCM Additional Authenticated Data (AAD) authenticating room,
@@ -684,7 +681,7 @@ pub fn seal_sframe_media_frame(
     let nonce = sender_key.nonce_for_counter(counter);
     let cipher = Aes256Gcm::new_from_slice(sender_key.aead_key())
         .map_err(|_| SFrameMediaError::InvalidKeyMaterial)?;
-    let mut encrypted = body.to_vec();
+    let mut encrypted = zeroize::Zeroizing::new(body.to_vec());
     let tag = cipher
         .encrypt_inout_detached(&Nonce::from(nonce), &aad, encrypted.as_mut_slice().into())
         .map_err(|_| SFrameMediaError::AuthenticationFailed)?;
@@ -753,7 +750,7 @@ pub fn open_sframe_media_frame(
     }
     let ciphertext_and_tag = &remainder[header_len + SFRAME_SENDER_GENERATION_BYTES..];
     let tag_offset = ciphertext_and_tag.len() - SFRAME_GCM_TAG_BYTES;
-    let mut body = ciphertext_and_tag[..tag_offset].to_vec();
+    let mut body = zeroize::Zeroizing::new(ciphertext_and_tag[..tag_offset].to_vec());
     let tag_bytes: [u8; SFRAME_GCM_TAG_BYTES] = ciphertext_and_tag[tag_offset..]
         .try_into()
         .map_err(|_| SFrameMediaError::MalformedHeader)?;
@@ -788,14 +785,12 @@ pub fn open_sframe_media_frame(
         )
         .is_err()
     {
-        body.fill(0);
         return Err(SFrameMediaError::AuthenticationFailed);
     }
 
     let mut output = Vec::with_capacity(prefix.len() + body.len());
     output.extend_from_slice(prefix);
     output.extend_from_slice(&body);
-    body.fill(0);
     Ok((header, sender_generation, output))
 }
 
@@ -811,7 +806,7 @@ struct EpochReceiveSlot {
 #[cfg(feature = "sframe-media")]
 impl Drop for EpochReceiveSlot {
     fn drop(&mut self) {
-        self.epoch_root_key.fill(0);
+        crate::wipe_bytes(&mut self.epoch_root_key);
         self.replay.clear();
         self.generation_owners.clear();
     }
@@ -849,7 +844,7 @@ impl fmt::Debug for SFrameMediaSession {
 #[cfg(feature = "sframe-media")]
 impl Drop for SFrameMediaSession {
     fn drop(&mut self) {
-        self.send_epoch_root_key.fill(0);
+        crate::wipe_bytes(&mut self.send_epoch_root_key);
         self.grace_receive = None;
     }
 }
@@ -883,8 +878,8 @@ impl SFrameMediaSession {
         if sender_generation == 0 {
             return Err(SFrameMediaError::InvalidScope);
         }
-        let root_key = derive_sframe_epoch_root_key(mls_epoch_secret, room_id, epoch)?;
-        Ok(Self {
+        let mut root_key = derive_sframe_epoch_root_key(mls_epoch_secret, room_id, epoch)?;
+        let out = Self {
             room_id: room_id.to_owned(),
             local_device_id: local_device_id.to_owned(),
             send_epoch: epoch,
@@ -901,7 +896,9 @@ impl SFrameMediaSession {
                 generation_owners: BTreeMap::new(),
             },
             grace_receive: None,
-        })
+        };
+        crate::wipe_bytes(&mut root_key);
+        Ok(out)
     }
 
     pub fn epoch(&self) -> u64 {
@@ -943,9 +940,9 @@ impl SFrameMediaSession {
             return Err(SFrameMediaError::EpochMismatch);
         }
         let next_generation = random_sender_generation()?;
-        let next_root =
+        let mut next_root =
             derive_sframe_epoch_root_key(next_mls_epoch_secret, &self.room_id, next_epoch)?;
-        self.send_epoch_root_key.fill(0);
+        crate::wipe_bytes(&mut self.send_epoch_root_key);
         self.send_epoch_root_key = next_root;
         self.send_epoch = next_epoch;
         self.send_generation = next_generation;
@@ -960,6 +957,7 @@ impl SFrameMediaSession {
             replay: BTreeMap::new(),
             generation_owners: BTreeMap::new(),
         };
+        crate::wipe_bytes(&mut next_root);
         let mut previous = std::mem::replace(&mut self.current_receive, next_slot);
         if member_removed {
             self.grace_receive = None;

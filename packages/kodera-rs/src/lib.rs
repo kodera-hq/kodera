@@ -1711,6 +1711,56 @@ pub fn compute_proximity_beacon(org_beacon_salt: &[u8; 32], unix_secs: u64) -> [
 // 4. Self-Contained FIPS 180-4 SHA-256 & RFC 2104 HMAC-SHA256
 // ---------------------------------------------------------------------------
 
+#[inline]
+pub(crate) fn wipe_bytes(buf: &mut [u8]) {
+    #[cfg(any(
+        feature = "sframe-media",
+        feature = "openmls-engine",
+        feature = "megolm-engine",
+        feature = "passkey-bindings"
+    ))]
+    {
+        zeroize::Zeroize::zeroize(buf);
+    }
+    #[cfg(not(any(
+        feature = "sframe-media",
+        feature = "openmls-engine",
+        feature = "megolm-engine",
+        feature = "passkey-bindings"
+    )))]
+    {
+        for byte in buf.iter_mut() {
+            *byte = std::hint::black_box(0);
+        }
+        std::hint::black_box(&*buf);
+    }
+}
+
+#[inline]
+pub(crate) fn wipe_u32s(buf: &mut [u32]) {
+    #[cfg(any(
+        feature = "sframe-media",
+        feature = "openmls-engine",
+        feature = "megolm-engine",
+        feature = "passkey-bindings"
+    ))]
+    {
+        zeroize::Zeroize::zeroize(buf);
+    }
+    #[cfg(not(any(
+        feature = "sframe-media",
+        feature = "openmls-engine",
+        feature = "megolm-engine",
+        feature = "passkey-bindings"
+    )))]
+    {
+        for word in buf.iter_mut() {
+            *word = std::hint::black_box(0);
+        }
+        std::hint::black_box(&*buf);
+    }
+}
+
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     const K: [u32; 64] = [
         0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
@@ -1792,24 +1842,15 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
         h[6] = h[6].wrapping_add(g);
         h[7] = h[7].wrapping_add(hh);
 
-        for word in &mut w {
-            *word = std::hint::black_box(0);
-        }
-        std::hint::black_box(&w);
+        wipe_u32s(&mut w);
     }
 
     let mut out = [0u8; 32];
     for (i, word) in h.iter().enumerate() {
         out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
     }
-    for word in &mut h {
-        *word = std::hint::black_box(0);
-    }
-    std::hint::black_box(&h);
-    for byte in &mut padded {
-        *byte = std::hint::black_box(0);
-    }
-    std::hint::black_box(padded.as_slice());
+    wipe_u32s(&mut h);
+    wipe_bytes(&mut padded);
     out
 }
 
@@ -1818,10 +1859,7 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
     if key.len() > 64 {
         let mut hashed = sha256(key);
         key_block[0..32].copy_from_slice(&hashed);
-        for byte in &mut hashed {
-            *byte = std::hint::black_box(0);
-        }
-        std::hint::black_box(&hashed);
+        wipe_bytes(&mut hashed);
     } else {
         key_block[0..key.len()].copy_from_slice(key);
     }
@@ -1832,40 +1870,22 @@ pub fn hmac_sha256(key: &[u8], message: &[u8]) -> [u8; 32] {
         ipad[i] ^= key_block[i];
         opad[i] ^= key_block[i];
     }
-    for byte in &mut key_block {
-        *byte = std::hint::black_box(0);
-    }
-    std::hint::black_box(&key_block);
+    wipe_bytes(&mut key_block);
 
     let mut inner = Vec::with_capacity(64 + message.len());
     inner.extend_from_slice(&ipad);
     inner.extend_from_slice(message);
-    for byte in &mut ipad {
-        *byte = std::hint::black_box(0);
-    }
-    std::hint::black_box(&ipad);
+    wipe_bytes(&mut ipad);
     let mut inner_hash = sha256(&inner);
-    for byte in &mut inner {
-        *byte = std::hint::black_box(0);
-    }
-    std::hint::black_box(inner.as_slice());
+    wipe_bytes(&mut inner);
 
     let mut outer = [0u8; 96];
     outer[0..64].copy_from_slice(&opad);
     outer[64..96].copy_from_slice(&inner_hash);
-    for byte in &mut opad {
-        *byte = std::hint::black_box(0);
-    }
-    std::hint::black_box(&opad);
-    for byte in &mut inner_hash {
-        *byte = std::hint::black_box(0);
-    }
-    std::hint::black_box(&inner_hash);
+    wipe_bytes(&mut opad);
+    wipe_bytes(&mut inner_hash);
     let mac = sha256(&outer);
-    for byte in &mut outer {
-        *byte = std::hint::black_box(0);
-    }
-    std::hint::black_box(&outer);
+    wipe_bytes(&mut outer);
     mac
 }
 

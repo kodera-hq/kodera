@@ -193,14 +193,8 @@ pub fn hkdf_expand_sha256(
         prev_len = 32;
     }
 
-    for byte in &mut prev {
-        *byte = std::hint::black_box(0);
-    }
-    std::hint::black_box(&prev);
-    for byte in &mut input {
-        *byte = std::hint::black_box(0);
-    }
-    std::hint::black_box(input.as_slice());
+    crate::wipe_bytes(&mut prev);
+    crate::wipe_bytes(&mut input);
     Ok(())
 }
 
@@ -213,10 +207,7 @@ pub fn hkdf_sha256<const N: usize>(
     let mut prk = hkdf_extract_sha256(salt, ikm);
     let mut okm = [0u8; N];
     let result = hkdf_expand_sha256(&prk, info, &mut okm);
-    for byte in &mut prk {
-        *byte = std::hint::black_box(0);
-    }
-    std::hint::black_box(&prk);
+    crate::wipe_bytes(&mut prk);
     result?;
     Ok(okm)
 }
@@ -408,7 +399,7 @@ impl fmt::Debug for EpochProximityMaterial {
 
 impl Drop for EpochProximityMaterial {
     fn drop(&mut self) {
-        self.epoch_mac_key.fill(0);
+        crate::wipe_bytes(&mut self.epoch_mac_key);
     }
 }
 
@@ -432,7 +423,7 @@ impl EpochProximityMaterial {
         let valid_time = expires_at == (u64::from(epoch) + 1) * PROXIMITY_EPOCH_ROTATION_SECS
             && now_unix_secs / PROXIMITY_EPOCH_ROTATION_SECS == u64::from(epoch);
         if valid_scope.is_err() || !has_nontrivial_entropy(&epoch_mac_key) || !valid_time {
-            epoch_mac_key.fill(0);
+            crate::wipe_bytes(&mut epoch_mac_key);
             valid_scope?;
             return Err(if valid_time {
                 ProximityRadioError::InvalidKeyMaterial
@@ -451,7 +442,7 @@ impl EpochProximityMaterial {
 
     fn validate_time(&mut self, now: u64) -> Result<(), ProximityRadioError> {
         if now / PROXIMITY_EPOCH_ROTATION_SECS != u64::from(self.epoch) || now >= self.expires_at {
-            self.epoch_mac_key.fill(0);
+            crate::wipe_bytes(&mut self.epoch_mac_key);
             return Err(ProximityRadioError::EpochOutOfWindow);
         }
         if !has_nontrivial_entropy(&self.epoch_mac_key) {
@@ -541,8 +532,8 @@ impl fmt::Debug for EphemeralTokenRotator {
 
 impl Drop for EphemeralTokenRotator {
     fn drop(&mut self) {
-        self.workspace_master_key.fill(0);
-        self.device_ephemeral_seed.fill(0);
+        crate::wipe_bytes(&mut self.workspace_master_key);
+        crate::wipe_bytes(&mut self.device_ephemeral_seed);
     }
 }
 
@@ -616,7 +607,7 @@ impl EphemeralTokenRotator {
             &self.scope_tag,
             &header_and_body,
         );
-        epoch_mac_key.fill(0);
+        crate::wipe_bytes(&mut epoch_mac_key);
 
         let mut raw = [0u8; PROXIMITY_EPHEMERAL_TOKEN_BYTES];
         raw[0..20].copy_from_slice(&header_and_body);
@@ -647,7 +638,7 @@ impl fmt::Debug for EphemeralTokenVerifier {
 
 impl Drop for EphemeralTokenVerifier {
     fn drop(&mut self) {
-        self.workspace_master_key.fill(0);
+        crate::wipe_bytes(&mut self.workspace_master_key);
     }
 }
 
@@ -698,7 +689,7 @@ impl EphemeralTokenVerifier {
             &self.scope_tag,
             &header_and_body,
         );
-        epoch_mac_key.fill(0);
+        crate::wipe_bytes(&mut epoch_mac_key);
 
         if !ct_eq(&expected_mac, &token.mac_tag()) {
             return Err(ProximityRadioError::AuthenticationFailed);
@@ -1249,7 +1240,7 @@ impl fmt::Debug for ProximityMdnsQuicVerifier {
 
 impl Drop for ProximityMdnsQuicVerifier {
     fn drop(&mut self) {
-        self.handshake_subkey.fill(0);
+        crate::wipe_bytes(&mut self.handshake_subkey);
     }
 }
 
