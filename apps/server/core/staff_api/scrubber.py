@@ -9,10 +9,8 @@ from .errors import StaffApiError
 
 MAX_SCRUB_LENGTH = 4000
 
-PEM_PRIVATE_KEY_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-)
 PEM_PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+PEM_PRIVATE_KEY_FOOTER_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 BEARER_RE = re.compile(r"\bBearer\s+[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
 BASIC_AUTH_RE = re.compile(r"\bBasic\s+[A-Za-z0-9+/=]{8,}", re.IGNORECASE)
 KODERA_TRANSFORM_RE = re.compile(r"\bKoderaTransform\s+[A-Za-z0-9._~+/=:-]{8,}", re.IGNORECASE)
@@ -79,10 +77,29 @@ def _scrub_ipv6_literals(text: str) -> tuple[str, bool]:
     return _IPV6_CANDIDATE_RE.sub(_replace, text), matched_any
 
 
+def _scrub_pem_private_key_blocks(text: str) -> str:
+    """Redact matched BEGIN..END private-key blocks in a single linear pass."""
+    out: list[str] = []
+    pos = 0
+    while True:
+        begin = PEM_PRIVATE_KEY_HEADER_RE.search(text, pos)
+        if begin is None:
+            out.append(text[pos:])
+            break
+        end = PEM_PRIVATE_KEY_FOOTER_RE.search(text, begin.end())
+        if end is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : begin.start()])
+        out.append("[REDACTED_PRIVATE_KEY]")
+        pos = end.end()
+    return "".join(out)
+
+
 def scrub_c1_text(raw: str) -> str:
     """Scrub tokens, credentials, private keys, emails, UUIDs, IPs, and phones from C1 text."""
     text = raw[:MAX_SCRUB_LENGTH]
-    text = PEM_PRIVATE_KEY_BLOCK_RE.sub("[REDACTED_PRIVATE_KEY]", text)
+    text = _scrub_pem_private_key_blocks(text)
     text = PEM_PRIVATE_KEY_HEADER_RE.sub("[REDACTED_PRIVATE_KEY]", text)
     text = BEARER_RE.sub("Bearer [REDACTED_TOKEN]", text)
     text = BASIC_AUTH_RE.sub("Basic [REDACTED_TOKEN]", text)

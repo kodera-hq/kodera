@@ -68,6 +68,8 @@ RECIPIENT = re.compile(
     r"[A-Za-z0-9_%+-]+(?:\.[A-Za-z0-9_%+-]+)*@[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)+"
 )
+_LOCAL_ATOM_RE = re.compile(r"\A[A-Za-z0-9_%+-]+\Z")
+_DOMAIN_LABEL_RE = re.compile(r"\A[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\Z")
 
 
 class MessageRefusedError(ValueError):
@@ -103,11 +105,17 @@ def _plain(value: str) -> bool:
 
 
 def check_recipient(recipient: str) -> bool:
-    local_part = recipient.partition("@")[0]
+    if len(recipient) > 254:
+        return False
+    local_part, sep, domain = recipient.partition("@")
+    if sep != "@" or not 1 <= len(local_part) <= 64 or not domain:
+        return False
+    local_atoms = local_part.split(".")
+    domain_labels = domain.split(".")
     return (
-        len(recipient) <= 254
-        and len(local_part) <= 64
-        and RECIPIENT.fullmatch(recipient) is not None
+        len(domain_labels) >= 2
+        and all(_LOCAL_ATOM_RE.fullmatch(atom) is not None for atom in local_atoms)
+        and all(_DOMAIN_LABEL_RE.fullmatch(label) is not None for label in domain_labels)
     )
 
 

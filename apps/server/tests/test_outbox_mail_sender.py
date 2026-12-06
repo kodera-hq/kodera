@@ -1422,8 +1422,8 @@ MUTANTS: tuple[Mutant, ...] = (
     Mutant(
         "recipient-any-atext",
         sender,
-        "RECIPIENT",
-        re.compile(r"[^@\s]+@[A-Za-z0-9.-]+\.[A-Za-z]+"),
+        "_LOCAL_ATOM_RE",
+        re.compile(r"\A[^@\s.]+\Z"),
         "enqueue_is_checked",
         "an address outside the conservative set was enqueued",
     ),

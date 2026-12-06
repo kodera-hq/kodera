@@ -200,6 +200,32 @@ for marker in '$process_person_profile' '$geoip_disable' '/i/v0/e/'; do
   rm "$tmp/oidc/assets/telemetry-mutation.js"
 done
 
+mkdir -p "$tmp/oidc/docs"
+printf '<script>/*! @license DOMPurify 3.4.17 */</script>\n' > "$tmp/oidc/docs/index.html"
+if "$check" --scan-only "$tmp/oidc" > "$tmp/redoc-html-mutation.log" 2>&1; then
+  fail "inline DOMPurify marker in emitted HTML was not rejected"
+fi
+grep -Fq "found '@license DOMPurify'" "$tmp/redoc-html-mutation.log" ||
+  fail "inline DOMPurify HTML rejection did not name its marker"
+rm -rf "$tmp/oidc/docs"
+mkdir -p "$tmp/oidc/docs"
+printf '<script src="./redoc.standalone.js"></script>\n' > "$tmp/oidc/docs/index.html"
+if "$check" --scan-only "$tmp/oidc" > "$tmp/redoc-literal-mutation.log" 2>&1; then
+  fail "redoc.standalone.js literal in emitted HTML was not rejected"
+fi
+grep -Fq "found 'redoc.standalone.js'" "$tmp/redoc-literal-mutation.log" ||
+  fail "redoc.standalone.js HTML rejection did not name its marker"
+rm -rf "$tmp/oidc/docs"
+printf '/* redoc */\n' > "$tmp/oidc/redoc.standalone.js"
+if "$check" --scan-only "$tmp/oidc" > "$tmp/redoc-standalone-mutation.log" 2>&1; then
+  fail "emitted redoc.standalone.js was not rejected"
+fi
+grep -Fq "redoc.standalone" "$tmp/redoc-standalone-mutation.log" ||
+  fail "standalone redoc rejection did not name redoc.standalone"
+rm "$tmp/oidc/redoc.standalone.js"
+"$check" --scan-only "$tmp/oidc" > "$tmp/clean-after-redoc.log" 2>&1 ||
+  fail "removing the redoc mutations did not restore the clean control"
+
 # The staging profile (the release playbook's build, VITE_FIRST_OWNER_JOURNEY=1) must pass and
 # carry the claim route; the production assets, scanned as staging, must fail for lacking it.
 "$check" --profile staging "$tmp/staging" > "$tmp/staging.log" 2>&1 || {

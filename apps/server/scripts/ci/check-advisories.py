@@ -92,6 +92,10 @@ BOUND = {
     "npm": ("package", "severity", "range"),
     "pypi": ("package", "version", "fix_versions"),
 }
+OPTIONAL_BOUND = {
+    "npm": ("where",),
+    "pypi": (),
+}
 
 GHSA = re.compile(r"/advisories/(GHSA-[0-9a-z]{4}-[0-9a-z]{4}-[0-9a-z]{4})", re.IGNORECASE)
 # One line of `uv export --no-hashes --no-annotate --no-header`: a pinned
@@ -542,6 +546,10 @@ UNLISTED = {
         re.compile(r"@license DOMPurify (\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?![0-9A-Za-z.+-])"),
         re.compile(r"DOMPurify"),
     ),
+    "react-router": (
+        re.compile(r"\*\s*react-router v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)(?![0-9A-Za-z.+-])"),
+        re.compile(r"react-router"),
+    ),
 }
 
 LINTER = "@redocly/cli"
@@ -778,12 +786,21 @@ def load_allowlist(root):
                 "to a finding.",
                 json.dumps(entry, indent=2),
             )
-        unknown = sorted(set(entry) - {"ecosystem", "advisory", "reason", *BOUND[ecosystem]})
+        optional = OPTIONAL_BOUND[ecosystem]
+        unknown = sorted(
+            set(entry) - {"ecosystem", "advisory", "reason", *BOUND[ecosystem], *optional}
+        )
         if unknown:
             refuse(
                 f"{FILE} entry {advisory} carries {', '.join(unknown)}, which a {ecosystem} "
                 "report cannot bind. A field nothing checks reads as a decision nobody took."
             )
+        for field in optional:
+            if field in entry and (not isinstance(entry[field], str) or not entry[field].strip()):
+                refuse(
+                    f"{FILE} entry {advisory} carries invalid `{field}` — it must be a "
+                    "non-empty string."
+                )
         # Keyed by advisory alone, as in the console. One GHSA reported against
         # two packages can therefore be excused for only one of them: the other
         # meets an entry bound to a different package and fails. That is a known
@@ -803,11 +820,15 @@ def binding_problem(excuse, finding):
     reason = excuse.get("reason")
     if not isinstance(reason, str) or not reason.strip():
         return f"{FILE} entry carries no reason — an exception without a written reason is a silent one"
-    for field in BOUND[finding["ecosystem"]]:
-        if excuse.get(field) != finding[field]:
+    fields = (
+        *BOUND[finding["ecosystem"]],
+        *(f for f in OPTIONAL_BOUND[finding["ecosystem"]] if f in excuse),
+    )
+    for field in fields:
+        if excuse.get(field) != finding.get(field):
             return (
                 f"{FILE} entry was written for {field} `{json.dumps(excuse.get(field))}`, the "
-                f"audit now reports `{json.dumps(finding[field])}` — the advisory moved under "
+                f"audit now reports `{json.dumps(finding.get(field))}` — the advisory moved under "
                 "the excuse; decide it again, do not inherit the old reason"
             )
     return None
