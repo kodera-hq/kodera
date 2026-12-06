@@ -20,7 +20,7 @@ No test tier mocks the database. SQLite is never used: the model depends on Post
 
 ## 2. Integration tests use a real Postgres
 
-- The database is the same major version as production: locally the disposable `test-db` compose service (`make test-db test`: its own `test` profile and port, data on a tmpfs), in CI the job's service container. Both run with `fsync=off`, because with fsync on a test's teardown `TRUNCATE` waits on disk syncs under the 2 s `statement_timeout`. The development database `db` keeps default durability; do not point the suite at it. `tests/test_runtime.py` fails on a server that fsyncs.
+- The database is the same major version as production: locally the disposable `test-db` compose service (`make test-db test`: its own `test` profile and port, data on a `4 GiB` tmpfs with `nr_inodes=0` so repeated test `TRUNCATE` relfilenode churn never exhausts tmpfs inodes), in CI the job's service container. Both run with `fsync=off`, because with fsync on a test's teardown `TRUNCATE` stalls on disk syncs under the 60 s fixture-teardown `statement_timeout` configured in `tests/conftest.py` (before restoring the 2 s application budget). The development database `db` keeps default durability; do not point the suite at it. `tests/test_runtime.py` fails on a server that fsyncs.
 - Tests run inside a transaction that is rolled back, except tests of triggers, advisory locks and `ON CONFLICT` behaviour, which need real commits and use a truncating fixture.
 - Test ordering is randomised. A test that depends on another test's rows fails on the first randomised run rather than in a month.
 - Time is controlled by a time-travel fixture, never by sleeping. A test that sleeps is rejected.

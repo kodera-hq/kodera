@@ -46,11 +46,12 @@ services:
 
   # --- Test database ----------------------------------------------------------
   # The disposable server `make test` points at, never the development database
-  # above. Every transactional test ends with a TRUNCATE flush under a 2 s
-  # statement_timeout; with fsync on, that flush waits on disk syncs and the
-  # suite fails on disk latency, so this server runs without fsync. That is safe
-  # only because nothing here outlives the container: the data directory is a
-  # tmpfs and there is no volume, so stopping the service discards its data.
+  # above. Application queries default to a 2 s statement_timeout, while
+  # fixture teardown wraps its TRUNCATE flush in a 60 s statement_timeout in
+  # `tests/conftest.py`; with fsync on, that flush still stalls on disk syncs
+  # and the suite fails on disk latency, so this server runs without fsync. That
+  # is safe only because nothing here outlives the container: the data directory
+  # is a tmpfs and there is no volume, so stopping the service discards its data.
   # tests/test_runtime.py fails on a test server that fsyncs.
   test-db:
     image: postgres:16.16@sha256:dd2bf3ce2dc83a81674cf7f217fcfd8a5009a4b325dda5b843bfee82a06cff6f
@@ -63,7 +64,7 @@ services:
       # Deterministic collation, as for db above.
       POSTGRES_INITDB_ARGS: "--locale=C --encoding=UTF8"
     tmpfs:
-      - /var/lib/postgresql/data:rw,size=1g
+      - /var/lib/postgresql/data:rw,size=4g,nr_inodes=0
     ports:
       # Its own port so it runs next to db: not 5432 (db), and not 55432 (the
       # FS-BOOT acceptance database, which removes itself when its run ends).

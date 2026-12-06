@@ -14,10 +14,11 @@ import math
 import re
 import sys
 import tempfile
+from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from copy import deepcopy
 from fractions import Fraction
-from functools import partial
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import Any, NotRequired, TypedDict, TypeGuard, cast
 
@@ -33,7 +34,28 @@ _load_yaml = partial(yaml.load, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoa
 _compose_yaml = partial(yaml.compose, Loader=getattr(yaml, "CSafeLoader", yaml.SafeLoader))
 
 
+# Only exact serialized strings emitted by `_dump_openapi_mutant` take the
+# `json.loads` fast path in `load_yaml`. All external or arbitrary YAML inputs
+# go straight through LibYAML/PyYAML for 100% YAML 1.1 parity.
+_YAML_DISALLOWED_JSON_STR_RE = re.compile(
+    r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\ud800-\udfff\u2028\u2029\ufffe\uffff]"
+)
+_TRUSTED_JSON_YAML_SOURCES: OrderedDict[str, None] = OrderedDict()
+
+
+def _record_trusted_json_yaml_source(source: str) -> str:
+    if source in _TRUSTED_JSON_YAML_SOURCES:
+        _TRUSTED_JSON_YAML_SOURCES.move_to_end(source)
+    else:
+        _TRUSTED_JSON_YAML_SOURCES[source] = None
+        if len(_TRUSTED_JSON_YAML_SOURCES) > 64:
+            _TRUSTED_JSON_YAML_SOURCES.popitem(last=False)
+    return source
+
+
 def load_yaml(source: str) -> Any:
+    if source in _TRUSTED_JSON_YAML_SOURCES:
+        return json.loads(source)
     try:
         return _load_yaml(source)
     except yaml.YAMLError:
@@ -49,9 +71,217 @@ def compose_yaml(source: str) -> yaml.Node | None:
 
 
 def dump_yaml(value: object, *, sort_keys: bool = True) -> str:
-    return yaml.dump(
-        value, Dumper=getattr(yaml, "CSafeDumper", yaml.SafeDumper), sort_keys=sort_keys
+    dumper = getattr(yaml, "CSafeDumper", yaml.SafeDumper)
+    try:
+        return yaml.dump(value, Dumper=dumper, sort_keys=sort_keys)
+    except UnicodeEncodeError:
+        return yaml.safe_dump(value, sort_keys=sort_keys)
+
+
+def _is_strict_json_value(
+    value: object,
+    *,
+    allow_shared: bool = True,
+    allow_exponent_float: bool = False,
+    require_yaml_safe_strings: bool = False,
+) -> bool:
+    tracked_ids: set[int] = set()
+    stack: list[tuple[object, bool]] = [(value, True)]
+    while stack:
+        current, entering = stack.pop()
+        if not entering:
+            tracked_ids.remove(id(current))
+            continue
+        current_type = type(current)
+        if current is None or current_type is int or current_type is bool:
+            continue
+        if current_type is str:
+            s = cast(str, current)
+            if require_yaml_safe_strings:
+                if (
+                    not (s.isascii() and s.isprintable())
+                    and _YAML_DISALLOWED_JSON_STR_RE.search(s) is not None
+                ):
+                    return False
+            elif not s.isascii():
+                try:
+                    s.encode("utf-8")
+                except UnicodeEncodeError:
+                    return False
+            continue
+        if current_type is float:
+            if not math.isfinite(cast(float, current)):
+                return False
+            if not allow_exponent_float and ("e" in repr(current) or "E" in repr(current)):
+                return False
+            continue
+        if current_type is dict:
+            node_id = id(current)
+            if node_id in tracked_ids:
+                return False
+            tracked_ids.add(node_id)
+            if allow_shared:
+                stack.append((current, False))
+            for key, child in cast(dict[object, object], current).items():
+                if type(key) is not str:
+                    return False
+                if require_yaml_safe_strings:
+                    if len(key) > 250 or (
+                        not (key.isascii() and key.isprintable())
+                        and _YAML_DISALLOWED_JSON_STR_RE.search(key) is not None
+                    ):
+                        return False
+                elif not key.isascii():
+                    try:
+                        key.encode("utf-8")
+                    except UnicodeEncodeError:
+                        return False
+                child_type = type(child)
+                if child is None or child_type is int or child_type is bool:
+                    continue
+                if (
+                    child_type is str
+                    and cast(str, child).isascii()
+                    and cast(str, child).isprintable()
+                ):
+                    continue
+                stack.append((child, True))
+            continue
+        if current_type is list:
+            node_id = id(current)
+            if node_id in tracked_ids:
+                return False
+            tracked_ids.add(node_id)
+            if allow_shared:
+                stack.append((current, False))
+            for child in cast(list[object], current):
+                child_type = type(child)
+                if child is None or child_type is int or child_type is bool:
+                    continue
+                if (
+                    child_type is str
+                    and cast(str, child).isascii()
+                    and cast(str, child).isprintable()
+                ):
+                    continue
+                stack.append((child, True))
+            continue
+        return False
+    return True
+
+
+def _freeze_policy_value(value: object) -> Any:
+    if value is None or isinstance(value, (bool, int, float, str, bytes)):
+        return (type(value).__qualname__, value)
+    if isinstance(value, (frozenset, set)):
+        return (
+            "set",
+            tuple(sorted((_freeze_policy_value(item) for item in value), key=repr)),
+        )
+    if isinstance(value, (tuple, list)):
+        return (type(value).__qualname__, tuple(_freeze_policy_value(item) for item in value))
+    if isinstance(value, Mapping):
+        return (
+            "mapping",
+            tuple(
+                sorted(
+                    ((_freeze_policy_value(k), _freeze_policy_value(v)) for k, v in value.items()),
+                    key=lambda pair: repr(pair[0]),
+                )
+            ),
+        )
+    return ("repr", repr(value))
+
+
+def _migration_policy_fingerprint() -> tuple[Any, ...]:
+    return (
+        _freeze_policy_value(NON_PERSISTED_MODEL_PROJECTIONS),
+        _freeze_policy_value(STORED_WHILE_NO_HELPDESK),
     )
+
+
+def _openapi_policy_fingerprint() -> tuple[Any, ...]:
+    return (
+        _freeze_policy_value(FORBIDDEN_CUSTOMER_BACKUP_FIELDS),
+        _freeze_policy_value(PROVENANCE_REQUIRED_OPENAPI_FIELDS),
+        _freeze_policy_value(OPENAPI_PROJECTION_POLICIES),
+    )
+
+
+_MODEL_AUDIT_POLICY_NAMES = (
+    "AUDIT_SCOPE_RUNTIME_GAP",
+    "GLOBAL_CATALOGUE_CLAUSE",
+    "GLOBAL_CATALOGUE_ROWS",
+    "GLOBAL_CONTROL_ACCESS_CLAUSE",
+    "GLOBAL_CONTROL_FALSE_LIFETIME_ER_EDGE",
+    "GLOBAL_CONTROL_OPTIONAL_ER_PROVENANCE",
+    "IDENTITY_MIXED_SCOPE_FIELD",
+    "IDENTITY_SCOPE_ENFORCEMENT_CLAUSE",
+    "INCIDENT_SCOPE_CHECK_CLAUSE",
+    "MAINTENANCE_MIXED_SCOPE_FIELDS",
+    "MAINTENANCE_SCOPE_CLAUSE",
+    "MIXED_SCOPE_CLAUSE",
+    "MIXED_SCOPE_MODEL_ROWS",
+    "MODEL_REFLECTION_CLAUSE",
+    "MODEL_ROOT_CLAUSE",
+    "MODEL_ROOT_ROWS",
+    "NON_PERSISTED_MODEL_PROJECTIONS",
+    "NON_PERSISTED_MODEL_PROJECTION_CLAUSE",
+    "OPENAPI_PROJECTION_POLICY_CLAUSE",
+    "ORGANISATION_SCOPED_MODEL_ROWS",
+    "ORGANISATION_SCOPE_ANCHORS",
+    "ORGANISATION_SCOPING_CONVENTION",
+    "SECRET_FLEET_SCOPE_FIELD",
+    "STAFF_ROLE_IDENTITY_FIELD",
+    "STAFF_ROLE_REALM_FIELD",
+    "SYSTEM_GLOBAL_STAFF_CONTROL_CLAUSE",
+    "SYSTEM_GLOBAL_STAFF_CONTROL_ROWS",
+    "SYSTEM_ONLY_GLOBAL_CONTROL_EVIDENCE_ROWS",
+    "HEADING_MARKERS",
+    "FK",
+)
+
+
+def _model_audit_policy_fingerprint() -> tuple[tuple[str, Any], ...]:
+    namespace = globals()
+    return tuple(
+        (name, _freeze_policy_value(namespace[name])) for name in _MODEL_AUDIT_POLICY_NAMES
+    )
+
+
+_MIGRATION_FILE_SCAN_CACHE: dict[tuple[bytes, bool, bool, tuple[Any, ...]], frozenset[str]] = {}
+_OPENAPI_PATH_RECORDS_CACHE: dict[
+    tuple[str, str, str, tuple[Any, ...]],
+    tuple[tuple[tuple[str, str], ...], frozenset[tuple[frozenset[str], frozenset[str]]]],
+] = {}
+
+
+@lru_cache(maxsize=2)
+def _parsed_openapi_contract(source: str) -> dict[str, Any]:
+    parsed = load_yaml(source)
+    assert isinstance(parsed, dict)
+    return parsed
+
+
+def _base_openapi_document() -> dict[str, Any]:
+    return deepcopy(_parsed_openapi_contract(OPENAPI.read_text(encoding="utf-8")))
+
+
+def _dump_openapi_mutant(document: Mapping[str, Any]) -> str:
+    # Fast JSON dumping is safe only for strictly JSON-typed acyclic/unshared
+    # mappings with YAML-safe UTF-8 string keys and non-exponent floats;
+    # PyYAML preserves YAML aliases, int/bool keys, and YAML-1.1 scalar types.
+    candidate = dict(document) if type(document) is not dict else document
+    if _is_strict_json_value(
+        candidate,
+        allow_shared=False,
+        allow_exponent_float=False,
+        require_yaml_safe_strings=True,
+    ):
+        return _record_trusted_json_yaml_source(
+            json.dumps(document, sort_keys=False, allow_nan=False, ensure_ascii=False)
+        )
+    return dump_yaml(document, sort_keys=False)
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -153,7 +383,419 @@ def test_retention_yaml_actor_syntax_keeps_duplicate_keys_and_changed_source_vis
     assert openapi_audit_actor_contract(source) == expected
     duplicate = source.replace("human: identity", "human: identity\n                human: system")
     assert openapi_audit_actor_contract(duplicate) == (["human"], {}, False)
+    later_empty_actor = source + "\n        actor: {}"
+    assert openapi_audit_actor_contract(later_empty_actor) == ([], {}, True)
     assert openapi_audit_actor_contract(source) == expected
+
+
+def test_retention_openapi_path_cache_invalidates_on_transitive_and_cyclic_refs() -> None:
+    padding = "z" * 1100
+    template = (
+        "openapi: '3.1.0'\n"
+        f"info:\n  title: Test\n  description: {padding}\n"
+        "paths:\n"
+        "  /first:\n"
+        "    get:\n"
+        "      responses:\n"
+        "        '200':\n"
+        "          content:\n"
+        "            application/json:\n"
+        "              schema: &shared\n"
+        "                type: object\n"
+        "                properties:\n"
+        "                  example:\n"
+        "                    not:\n"
+        "                      $ref: '#/components/schemas/Target'\n"
+        "                  manifest_ref:\n"
+        "                    not:\n"
+        "                      $ref: '#/components/schemas/Target'\n"
+        "  /second:\n"
+        "    get:\n"
+        "      responses:\n"
+        "        '200':\n"
+        "          content:\n"
+        "            application/json:\n"
+        "              schema: *shared\n"
+        "components:\n"
+        "  schemas:\n"
+        "    Target: STATE\n"
+    )
+    first_source = template.replace("Target: STATE", "Target: false")
+    second_source = template.replace("Target: STATE", "Target: true")
+    assert reachable_openapi_property_sets(first_source) == [frozenset({"example", "manifest_ref"})]
+    assert reachable_openapi_property_sets(second_source) == []
+    second_only = (
+        "openapi: '3.1.0'\n"
+        f"info:\n  title: Test\n  description: {padding}\n"
+        "paths:\n"
+        "  /second:\n"
+        "    get:\n"
+        "      responses:\n"
+        "        '200':\n"
+        "          content:\n"
+        "            application/json:\n"
+        "              schema:\n"
+        "                type: object\n"
+        "                properties:\n"
+        "                  manifest_ref:\n"
+        "                    not:\n"
+        "                      $ref: '#/components/schemas/Target'\n"
+        "components:\n"
+        "  schemas:\n"
+        "    Target: true\n"
+    )
+    assert reachable_openapi_property_sets(second_only) == []
+    cyclic = (
+        "openapi: '3.1.0'\n"
+        f"info:\n  title: Test\n  description: {padding}\n"
+        "paths:\n"
+        "  /sample:\n"
+        "    get:\n"
+        "      responses:\n"
+        "        '200':\n"
+        "          content:\n"
+        "            application/json:\n"
+        "              schema:\n"
+        "                $ref: '#/components/schemas/Cyclic'\n"
+        "components:\n"
+        "  schemas:\n"
+        "    Cyclic:\n"
+        "      type: object\n"
+        "      default: &loop\n"
+        "        self: *loop\n"
+        "      properties:\n"
+        "        a: {}\n"
+    )
+    assert reachable_openapi_property_sets(cyclic) == [frozenset({"a"})]
+
+
+def test_retention_yaml_and_dumper_preserve_scalar_and_key_semantics() -> None:
+    json_like = (
+        '{"info":{"description":"'
+        + ("p" * 1100)
+        + '"},"paths":{"/s":{"get":{"responses":{"200":{"content":{"application/json":'
+        '{"schema":{"type":"object","properties":{"manifest_ref":'
+        '{"type":"number","minimum":1e3,"maximum":500,'
+        '"x-a":1.0e5,"x-b":1.0e+5,"x-c":1e999,"x-d":1.0e999}}}}}}}}}}}'
+    )
+    loaded = load_yaml(json_like)
+    assert loaded == yaml.safe_load(json_like)
+    props = loaded["paths"]["/s"]["get"]["responses"]["200"]["content"]["application/json"][
+        "schema"
+    ]["properties"]["manifest_ref"]
+    assert isinstance(props["minimum"], str)
+    assert props["x-a"] == "1.0e5"
+    assert props["x-b"] == 100000.0
+    assert props["x-c"] == "1e999"
+    assert props["x-d"] == "1.0e999"
+    mixed_keys = {
+        "paths": {
+            "/s": {
+                "get": {
+                    "responses": {
+                        200: {"description": "int"},
+                        "200": {"description": "str"},
+                    }
+                }
+            }
+        }
+    }
+    reloaded = load_yaml(_dump_openapi_mutant(mixed_keys))
+    assert set(reloaded["paths"]["/s"]["get"]["responses"]) == {200, "200"}
+    exp_doc = {
+        "paths": {
+            "/s": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "a": {"type": "number", "const": 1e-7},
+                                            "b": {"type": "number", "const": 1e16},
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    exp_reloaded = load_yaml(_dump_openapi_mutant(exp_doc))
+    exp_props = exp_reloaded["paths"]["/s"]["get"]["responses"]["200"]["content"][
+        "application/json"
+    ]["schema"]["properties"]
+    assert isinstance(exp_props["a"]["const"], float) and exp_props["a"]["const"] == 1e-7
+    assert isinstance(exp_props["b"]["const"], float) and exp_props["b"]["const"] == 1e16
+    nel_source = '{"info":{"description":"' + ("p" * 1100) + '"},"paths":{"x":"a\x85b"}}'
+    assert load_yaml(nel_source) == yaml.safe_load(nel_source)
+    nel_mutant_doc = {
+        "openapi": "3.1.0",
+        "info": {"title": "T", "description": "p" * 1100},
+        "paths": {
+            "/s": {
+                "get": {
+                    "responses": {
+                        "200": {
+                            "content": {
+                                "application/json": {
+                                    "schema": {
+                                        "type": "object",
+                                        "properties": {
+                                            "manifest_ref": {
+                                                "type": "string",
+                                                "pattern": "^a[^ ]b$",
+                                                "const": "a\x85b",
+                                            }
+                                        },
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+    }
+    assert reachable_openapi_property_sets(_dump_openapi_mutant(nel_mutant_doc)) == [
+        frozenset({"manifest_ref"})
+    ]
+    for bad_char in ("\ufffe", "\uffff"):
+        bad_json = '{"info":{"description":"' + ("p" * 1100) + bad_char + '"},"paths":{}}'
+        with pytest.raises(yaml.YAMLError):
+            yaml.safe_load(bad_json)
+        with pytest.raises(yaml.YAMLError):
+            load_yaml(bad_json)
+    leaf: dict[str, Any] = {"type": "string"}
+    for _ in range(12):
+        leaf = {"left": leaf, "right": leaf}
+    dag_dumped = _dump_openapi_mutant({"paths": {"/s": {"example": leaf}}})
+    assert len(dag_dumped) < 3000
+    surrogate_doc = {"paths": {"/s": {"x": "\ud83d\ude00"}}}
+    surrogate_dumped = _dump_openapi_mutant(surrogate_doc)
+    assert surrogate_dumped.encode("utf-8")
+    assert load_yaml(surrogate_dumped) == yaml.safe_load(yaml.safe_dump(surrogate_doc))
+
+
+def test_retention_yaml_ref_property_surrogate_and_actor_binary_edge_cases(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    padding = "z" * 1100
+    long_key = "x-" + ("k" * 1023)
+    external_long_key_json = json.dumps({"paths": {}, long_key: {"description": "x"}})
+    with pytest.raises(yaml.YAMLError):
+        yaml.safe_load(external_long_key_json)
+    with pytest.raises(yaml.YAMLError):
+        load_yaml(external_long_key_json)
+    long_key_dumped = _dump_openapi_mutant({"paths": {}, long_key: {"description": "x"}})
+    assert long_key_dumped not in _TRUSTED_JSON_YAML_SOURCES
+    with pytest.raises(yaml.YAMLError):
+        load_yaml(external_long_key_json)
+
+    for prop_name in ("$ref", "$dynamicRef"):
+        with monkeypatch.context() as mp:
+            isolated_path_cache: dict[Any, Any] = {}
+            mp.setattr(sys.modules[__name__], "_OPENAPI_PATH_RECORDS_CACHE", isolated_path_cache)
+            _cached_reachable_openapi_schema_records.cache_clear()
+            warm_template = (
+                "openapi: '3.1.0'\n"
+                f"info:\n  title: Test ({prop_name})\n  description: {padding}\n"
+                "paths:\n"
+                "  /first:\n"
+                "    get:\n"
+                "      responses:\n"
+                "        '200':\n"
+                "          content:\n"
+                "            application/json:\n"
+                "              schema: &shared\n"
+                "                type: object\n"
+                "                properties:\n"
+                f"                  {prop_name}:\n"
+                "                    type: object\n"
+                "                    not:\n"
+                "                      $ref: '#/components/schemas/Target'\n"
+                "                    properties:\n"
+                "                      manifest_ref:\n"
+                "                        type: string\n"
+                "  /second:\n"
+                "    get:\n"
+                "      responses:\n"
+                "        '200':\n"
+                "          content:\n"
+                "            application/json:\n"
+                "              schema: *shared\n"
+                "components:\n"
+                "  schemas:\n"
+                "    Target: STATE\n"
+            )
+            assert not any(
+                "manifest_ref" in fields
+                for fields in reachable_openapi_property_sets(
+                    warm_template.replace("Target: STATE", "Target: true")
+                )
+            )
+            assert len(isolated_path_cache) == 2
+            warm_second_flipped = (
+                "openapi: '3.1.0'\n"
+                f"info:\n  title: Test ({prop_name})\n  description: {padding}\n"
+                "paths:\n"
+                "  /second:\n"
+                "    get:\n"
+                "      responses:\n"
+                "        '200':\n"
+                "          content:\n"
+                "            application/json:\n"
+                "              schema:\n"
+                "                type: object\n"
+                "                properties:\n"
+                f"                  {prop_name}:\n"
+                "                    type: object\n"
+                "                    not:\n"
+                "                      $ref: '#/components/schemas/Target'\n"
+                "                    properties:\n"
+                "                      manifest_ref:\n"
+                "                        type: string\n"
+                "components:\n"
+                "  schemas:\n"
+                "    Target: false\n"
+            )
+            assert any(
+                "manifest_ref" in fields
+                for fields in reachable_openapi_property_sets(warm_second_flipped)
+            )
+
+    sample_openapi = dump_yaml(
+        {
+            "openapi": "3.1.0",
+            "info": {"title": "T", "description": padding},
+            "paths": {
+                "/s": {
+                    "get": {
+                        "responses": {
+                            "200": {
+                                "content": {
+                                    "application/json": {
+                                        "schema": {
+                                            "type": "object",
+                                            "properties": {
+                                                "wrapper": {
+                                                    "not": {
+                                                        "type": "object",
+                                                        "properties": {
+                                                            "custom_secret": {"type": "string"}
+                                                        },
+                                                    }
+                                                }
+                                            },
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+        },
+        sort_keys=False,
+    )
+    baseline_records = reachable_openapi_schema_records(sample_openapi)
+    assert not any("dynamic-sensitive:custom_secret" in ctx for _fields, ctx in baseline_records)
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            sys.modules[__name__],
+            "FORBIDDEN_CUSTOMER_BACKUP_FIELDS",
+            FORBIDDEN_CUSTOMER_BACKUP_FIELDS | {"custom_secret"},
+        )
+        updated_records = reachable_openapi_schema_records(sample_openapi)
+        assert any("dynamic-sensitive:custom_secret" in ctx for _fields, ctx in updated_records)
+
+    binary_actor = (
+        "components:\n"
+        "  schemas:\n"
+        "    AuditEvent:\n"
+        "      properties:\n"
+        "        actor:\n"
+        "          properties:\n"
+        "            !!binary dHlwZQ==:\n"
+        "              enum: [human]\n"
+        "              x-canonical-audit-actor-map:\n"
+        "                human: identity\n"
+    )
+    assert openapi_audit_actor_contract(binary_actor) == ([], {}, False)
+
+    mig_dir = tmp_path / "apps" / "sample" / "migrations"
+    mig_dir.mkdir(parents=True)
+    mig_file = mig_dir / "0001_initial.py"
+    mig_file.write_text(
+        "from django.db import migrations\n"
+        "class Migration(migrations.Migration):\n"
+        '    operations = [migrations.RunSQL("CREATE TABLE app_syntheticprojection (id int);")]\n',
+        encoding="utf-8",
+    )
+    with monkeypatch.context() as mp:
+        isolated_mig_cache: dict[Any, Any] = {}
+        mp.setattr(sys.modules[__name__], "_MIGRATION_FILE_SCAN_CACHE", isolated_mig_cache)
+        assert migration_create_model_names(tmp_path) == set()
+        assert len(isolated_mig_cache) == 1
+        mp.setattr(
+            sys.modules[__name__],
+            "NON_PERSISTED_MODEL_PROJECTIONS",
+            NON_PERSISTED_MODEL_PROJECTIONS + ("SyntheticProjection",),
+        )
+        assert "SyntheticProjection" in migration_create_model_names(tmp_path)
+
+    sql_dir = tmp_path / "apps" / "support" / "migrations"
+    sql_dir.mkdir(parents=True)
+    (sql_dir / "0001_initial.py").write_text(
+        "from django.db import migrations\n"
+        "class Migration(migrations.Migration):\n"
+        "    operations = [migrations.RunSQL(\n"
+        "        'CREATE FUNCTION \"semi;col\"() RETURNS void AS '\n"
+        "        \"'CREATE '\\n'TABLE support_supportticket (id int);'\"\n"
+        "    )]\n",
+        encoding="utf-8",
+    )
+    assert "SupportTicket" in migration_create_model_names(tmp_path)
+
+
+def test_retention_migration_cache_and_sql_masking_edge_cases(tmp_path: Path) -> None:
+    mig_dir = tmp_path / "apps" / "support" / "migrations"
+    mig_dir.mkdir(parents=True)
+    mig_file = mig_dir / "0001_initial.py"
+    mig_file.write_text(
+        "from django.db import migrations\n"
+        "class Migration(migrations.Migration):\n"
+        "    operations = [migrations.RunSQL(\n"
+        "        'CREATE FUNCTION \"semi;col\"() RETURNS void AS E\\'CREATE TABLE support_supportticket (id int);\\''\n"
+        "    )]\n",
+        encoding="utf-8",
+    )
+    assert "SupportTicket" in migration_create_model_names(tmp_path)
+    mig_file.write_text(
+        "from django.db import migrations\n"
+        "class Migration(migrations.Migration):\n"
+        "    operations = []\n",
+        encoding="utf-8",
+    )
+    assert "SupportTicket" not in migration_create_model_names(tmp_path)
+
+
+def test_retention_policy_monkeypatch_invalidates_model_audit_cache(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model_source = MODEL.read_text(encoding="utf-8")
+    audit_source = AUDIT_TAXONOMY.read_text(encoding="utf-8")
+    openapi_source = OPENAPI.read_text(encoding="utf-8")
+    assert global_control_evidence_refusals(model_source, openapi_source, audit_source) == []
+    patched = dict(ORGANISATION_SCOPE_ANCHORS)
+    patched.pop(next(iter(patched)))
+    monkeypatch.setattr(sys.modules[__name__], "ORGANISATION_SCOPE_ANCHORS", patched)
+    assert global_control_evidence_refusals(model_source, openapi_source, audit_source) != []
 
 
 def test_retention_table_parsing_rechecks_mutated_global_heading_policy(
@@ -2070,15 +2712,27 @@ def stripe_defaults_are_inspectable(root: Path) -> bool:
         return False
 
 
+_DOLLAR_TAG_RE = re.compile(r"\$[A-Za-z_0-9]*\$")
+_DO_PROCEDURAL_RE = re.compile(
+    r"\bDO(?:\s+LANGUAGE\s+[A-Za-z_][\w$]*)?\s*$",
+    re.IGNORECASE,
+)
+_CREATE_PROCEDURAL_RE = re.compile(
+    r"\bCREATE(?:\s+OR\s+REPLACE)?\s+(?:FUNCTION|PROCEDURE)\b[\s\S]*\bAS\s*$",
+    re.IGNORECASE,
+)
+
+
 def migration_create_model_names(
     root: Path = ROOT, *, within: str | None = None, outside: str | None = None
 ) -> set[str]:
     """Read model/table creation from Django migration source without importing it, from every
     migration, or only those `within` one directory, or all but those of one (`outside`)."""
-    names = set()
+    all_names: set[str] = set()
     projections = set(NON_PERSISTED_MODEL_PROJECTIONS)
     verified_expiry_default = delivery_expiry_default_is_inspectable(root)
     verified_stripe_defaults = stripe_defaults_are_inspectable(root)
+    migration_policy = _migration_policy_fingerprint()
     for path in sorted(root.glob("apps/**/migrations/*.py")):
         relative = path.relative_to(root).as_posix()
 
@@ -2089,7 +2743,19 @@ def migration_create_model_names(
             continue
         if outside is not None and under(outside):
             continue
-        tree = ast.parse(path.read_bytes(), filename=str(path))
+        source_bytes = path.read_bytes()
+        cache_key = (
+            source_bytes,
+            verified_expiry_default,
+            verified_stripe_defaults,
+            migration_policy,
+        )
+        cached_file_names = _MIGRATION_FILE_SCAN_CACHE.get(cache_key)
+        if cached_file_names is not None:
+            all_names.update(cached_file_names)
+            continue
+        names = set()
+        tree = ast.parse(source_bytes, filename=str(path))
         create_model_aliases = set()
         run_sql_aliases = set()
         run_python_aliases = set()
@@ -2730,6 +3396,8 @@ def migration_create_model_names(
 
         def strip_sql_comments(sql: str) -> str:
             """Remove PostgreSQL comments without touching quoted data or identifiers."""
+            if "--" not in sql and "/*" not in sql:
+                return sql
             output = []
             index = 0
             while index < len(sql):
@@ -2779,19 +3447,20 @@ def migration_create_model_names(
                         break
                     output.append(sql[start:index])
                     continue
-                dollar = re.match(r"\$[A-Za-z_0-9]*\$", sql[index:])
-                if dollar:
-                    tag = dollar.group(0)
-                    end = sql.find(tag, index + len(tag))
-                    if end == -1:
-                        output.append(sql[index:])
-                        break
-                    body_start = index + len(tag)
-                    output.append(tag)
-                    output.append(strip_sql_comments(sql[body_start:end]))
-                    output.append(tag)
-                    index = end + len(tag)
-                    continue
+                if sql[index] == "$":
+                    dollar = _DOLLAR_TAG_RE.match(sql, index)
+                    if dollar:
+                        tag = dollar.group(0)
+                        end = sql.find(tag, index + len(tag))
+                        if end == -1:
+                            output.append(sql[index:])
+                            break
+                        body_start = index + len(tag)
+                        output.append(tag)
+                        output.append(strip_sql_comments(sql[body_start:end]))
+                        output.append(tag)
+                        index = end + len(tag)
+                        continue
                 output.append(sql[index])
                 index += 1
             return "".join(output)
@@ -2818,74 +3487,84 @@ def migration_create_model_names(
             return 0
 
         def sql_prefix_opens_procedural_body(prefix: str) -> bool:
-            statement_start = 0
-            index = 0
-            while index < len(prefix):
-                if prefix[index] in {"'", '"'}:
-                    quote = prefix[index]
-                    prefix_length = sql_string_prefix_length(prefix, index) if quote == "'" else 0
-                    escape_string = prefix_length == 1 and prefix[index - 1] in {"e", "E"}
-                    index += 1
-                    while index < len(prefix):
-                        if escape_string and prefix[index] == "\\":
-                            index += 2
-                            continue
-                        if prefix[index] != quote:
-                            index += 1
-                            continue
-                        if index + 1 < len(prefix) and prefix[index + 1] == quote:
-                            index += 2
-                            continue
+            if "$" in prefix or "'" in prefix or '"' in prefix:
+                statement_start = 0
+                index = 0
+                prefix_len = len(prefix)
+                while index < prefix_len:
+                    ch = prefix[index]
+                    if ch == "'" or ch == '"':
+                        prefix_length = sql_string_prefix_length(prefix, index) if ch == "'" else 0
+                        escape_string = prefix_length == 1 and prefix[index - 1] in {"e", "E"}
                         index += 1
-                        break
-                    continue
-                dollar = re.match(r"\$[A-Za-z_0-9]*\$", prefix[index:])
-                if dollar is not None:
-                    tag = dollar.group(0)
-                    end = prefix.find(tag, index + len(tag))
-                    index = len(prefix) if end == -1 else end + len(tag)
-                    continue
-                if prefix[index] == ";":
-                    statement_start = index + 1
-                index += 1
-            statement_prefix = prefix[statement_start:]
+                        while index < prefix_len:
+                            cur = prefix[index]
+                            if escape_string and cur == "\\":
+                                index += 2
+                                continue
+                            if cur != ch:
+                                index += 1
+                                continue
+                            if index + 1 < prefix_len and prefix[index + 1] == ch:
+                                index += 2
+                                continue
+                            index += 1
+                            break
+                        continue
+                    if ch == "$":
+                        dollar = _DOLLAR_TAG_RE.match(prefix, index)
+                        if dollar is not None:
+                            tag = dollar.group(0)
+                            end = prefix.find(tag, index + len(tag))
+                            index = prefix_len if end == -1 else end + len(tag)
+                            continue
+                    elif ch == ";":
+                        statement_start = index + 1
+                    index += 1
+                statement_prefix = prefix[statement_start:]
+            else:
+                semi = prefix.rfind(";")
+                statement_prefix = prefix[semi + 1 :] if semi != -1 else prefix
             return bool(
-                re.search(
-                    r"\bDO(?:\s+LANGUAGE\s+[A-Za-z_][\w$]*)?\s*$",
-                    statement_prefix,
-                    re.IGNORECASE,
-                )
-                or re.search(
-                    r"\bCREATE(?:\s+OR\s+REPLACE)?\s+"
-                    r"(?:FUNCTION|PROCEDURE)\b[\s\S]*\bAS\s*$",
-                    statement_prefix,
-                    re.IGNORECASE,
-                )
+                _DO_PROCEDURAL_RE.search(statement_prefix)
+                or _CREATE_PROCEDURAL_RE.search(statement_prefix)
             )
 
         def mask_sql_string_literals(sql: str, *, preserve_procedural_bodies: bool = True) -> str:
             """Hide quoted data while retaining executable procedure bodies."""
-            output = []
+            if "'" not in sql:
+                return sql
+            can_be_procedural = preserve_procedural_bodies and bool(
+                re.search(r"\b(?:do|function|procedure)\b", sql, re.IGNORECASE)
+            )
+            can_be_execute = bool(re.search(r"\bexecute\b", sql, re.IGNORECASE))
+            output: list[str] = []
             index = 0
             procedural_statement_active = False
+            min_trim_len = 0
             while index < len(sql):
-                if sql[index] != "'":
-                    output.append(sql[index])
-                    if sql[index] == ";":
+                next_quote = sql.find("'", index)
+                if next_quote == -1:
+                    output.extend(sql[index:])
+                    break
+                if next_quote > index:
+                    segment = sql[index:next_quote]
+                    output.extend(segment)
+                    if ";" in segment:
                         procedural_statement_active = False
-                    index += 1
-                    continue
-                prefix = "".join(output)
+                        min_trim_len = 0
+                    index = next_quote
+                prefix = "".join(output) if (can_be_procedural or can_be_execute) else ""
                 prefix_length = sql_string_prefix_length(sql, index)
                 escape_string = prefix_length == 1 and sql[index - 1] in {"e", "E"}
-                procedural_body = preserve_procedural_bodies and (
+                procedural_body = can_be_procedural and (
                     procedural_statement_active
                     or sql_prefix_opens_procedural_body(
                         prefix[:-prefix_length] if prefix_length else prefix
                     )
                 )
                 if procedural_statement_active:
-                    while output and output[-1].isspace():
+                    while len(output) > min_trim_len and output[-1].isspace():
                         output.pop()
                 index += 1
                 body_start = index
@@ -2908,14 +3587,16 @@ def migration_create_model_names(
                     if prefix_length == 2:
                         # PostgreSQL U& bodies can spell structural keywords through
                         # a caller-selected escape character; reject them wholesale.
-                        output.append(" EXECUTE ")
+                        output.extend(" EXECUTE ")
+                        min_trim_len = len(output)
                         continue
                     body = sql[body_start : index - 1].replace("''", "'")
-                    output.append(
+                    output.extend(
                         mask_sql_string_literals(
                             strip_sql_comments(body), preserve_procedural_bodies=False
                         )
                     )
+                    min_trim_len = len(output)
                 else:
                     execute = re.search(r"\bEXECUTE\s*$", prefix, re.IGNORECASE)
                     body = sql[body_start : index - 1].replace("''", "'")
@@ -2931,7 +3612,8 @@ def migration_create_model_names(
                         re.IGNORECASE,
                     )
                     fixed_read = (
-                        execute is not None
+                        can_be_execute
+                        and (execute is not None)
                         and not prefix_length
                         and "\\" not in body
                         and ";" not in body
@@ -2939,8 +3621,8 @@ def migration_create_model_names(
                         and result_binding is not None
                     )
                     if fixed_read and execute is not None and result_binding is not None:
-                        output = [prefix[: execute.start()]]
-                        output.append(
+                        output = list(prefix[: execute.start()])
+                        output.extend(
                             mask_sql_string_literals(
                                 strip_sql_comments(body), preserve_procedural_bodies=False
                             )
@@ -2955,13 +3637,22 @@ def migration_create_model_names(
 
         def mask_nonprocedural_dollar_literals(sql: str) -> str:
             """Hide dollar-quoted data while retaining executable procedure bodies."""
+            if "$" not in sql:
+                return sql
             output = []
             index = 0
             while index < len(sql):
-                dollar = re.match(r"\$[A-Za-z_0-9]*\$", sql[index:])
+                if sql[index] == "$":
+                    dollar = _DOLLAR_TAG_RE.match(sql, index)
+                else:
+                    dollar = None
                 if dollar is None:
-                    output.append(sql[index])
-                    index += 1
+                    next_dollar = sql.find("$", index + 1)
+                    if next_dollar == -1:
+                        output.append(sql[index:])
+                        break
+                    output.append(sql[index:next_dollar])
+                    index = next_dollar
                     continue
                 tag = dollar.group(0)
                 end = sql.find(tag, index + len(tag))
@@ -2979,13 +3670,22 @@ def migration_create_model_names(
 
         def mask_dollar_literals_except_language_names(sql: str) -> str:
             """Hide dollar-quoted bodies but retain a procedural language token."""
+            if "$" not in sql:
+                return sql
             output = []
             index = 0
             while index < len(sql):
-                dollar = re.match(r"\$[A-Za-z_0-9]*\$", sql[index:])
+                if sql[index] == "$":
+                    dollar = _DOLLAR_TAG_RE.match(sql, index)
+                else:
+                    dollar = None
                 if dollar is None:
-                    output.append(sql[index])
-                    index += 1
+                    next_dollar = sql.find("$", index + 1)
+                    if next_dollar == -1:
+                        output.append(sql[index:])
+                        break
+                    output.append(sql[index:next_dollar])
+                    index = next_dollar
                     continue
                 tag = dollar.group(0)
                 end = sql.find(tag, index + len(tag))
@@ -6624,7 +7324,10 @@ def migration_create_model_names(
                 names.update(projections)
             for sql in sql_literals:
                 names.update(projection_names_from_sql(sql))
-    return names
+        if len(_MIGRATION_FILE_SCAN_CACHE) < 512:
+            _MIGRATION_FILE_SCAN_CACHE[cache_key] = frozenset(names)
+        all_names.update(names)
+    return all_names
 
 
 def stored_while_no_helpdesk(model: object, model_source: str) -> bool:
@@ -6779,22 +7482,65 @@ def normalized(value: str) -> str:
     return " ".join(value.split())
 
 
-def reachable_openapi_schema_records(
+@lru_cache(maxsize=16384)
+def _schema_record_sort_key(
+    item: tuple[frozenset[str], frozenset[str]],
+) -> tuple[int, tuple[str, ...], tuple[str, ...]]:
+    return (len(item[0]), tuple(sorted(item[0])), tuple(sorted(item[1])))
+
+
+def _compute_reachable_openapi_schema_records(
     openapi_source: str,
-) -> list[tuple[frozenset[str], frozenset[str]]]:
-    """Return effective fields and provenance for schemas reachable from OpenAPI paths."""
+) -> tuple[tuple[frozenset[str], frozenset[str]], ...]:
+    """Compute schema provenance records per OpenAPI source with per-call memoization."""
     document = load_yaml(openapi_source)
     if not isinstance(document, dict) or not isinstance(document.get("paths"), dict):
         raise ValueError("OpenAPI root must contain a paths mapping")
     records: set[tuple[frozenset[str], frozenset[str]]] = set()
+    active_records: set[tuple[frozenset[str], frozenset[str]]] = records
     collected_schemas: set[tuple[int, frozenset[str], tuple[str, ...], int]] = set()
+    collected_aggregate_keepalive: list[set[str]] = []
     walked_objects: set[tuple[int, frozenset[str], tuple[str, ...]]] = set()
+    resolved_references: dict[str, object] = {}
+    accessed_refs: set[str] | None = None
+    location_cache: dict[tuple[str, ...], str] = {}
+    sensitive_fields = frozenset(
+        FORBIDDEN_CUSTOMER_BACKUP_FIELDS | PROVENANCE_REQUIRED_OPENAPI_FIELDS
+    )
+    projection_contracts_cache: dict[
+        tuple[int, frozenset[str]], tuple[dict[str, object], tuple[tuple[str, bool], ...]]
+    ] = {}
+    alt_composition_cache: dict[tuple[int, frozenset[str]], tuple[dict[str, object], bool]] = {}
+    type_domains_cache: dict[
+        tuple[int, frozenset[str]], tuple[dict[str, object], frozenset[str]]
+    ] = {}
+    equivalence_signature_cache: dict[
+        tuple[int, frozenset[str]], tuple[dict[str, object], str]
+    ] = {}
+    statically_true_cache: dict[tuple[int, frozenset[str]], tuple[dict[str, object], bool]] = {}
+    statically_false_cache: dict[tuple[int, frozenset[str]], tuple[dict[str, object], bool]] = {}
+    sensitive_fields_cache: dict[
+        tuple[int, frozenset[str], frozenset[str], bool],
+        tuple[dict[str, object], frozenset[str]],
+    ] = {}
+    effective_cache: dict[
+        tuple[int, frozenset[str]], tuple[dict[str, object], tuple[frozenset[str], ...]]
+    ] = {}
 
     def schema_location(parts: tuple[str, ...]) -> str:
+        cached = location_cache.get(parts)
+        if cached is not None:
+            return cached
         encoded = "/".join(part.replace("~", "~0").replace("/", "~1") for part in parts)
-        return f"schema-location:#/{encoded}"
+        result = f"schema-location:#/{encoded}"
+        location_cache[parts] = result
+        return result
 
     def resolve_reference(reference: str) -> object:
+        if accessed_refs is not None:
+            accessed_refs.add(reference)
+        if reference in resolved_references:
+            return resolved_references[reference]
         if not reference.startswith("#/"):
             raise ValueError(f"external OpenAPI reference is not inspectable: {reference}")
         target: object = document
@@ -6803,6 +7549,7 @@ def reachable_openapi_schema_records(
             if not isinstance(target, dict) or segment not in target:
                 raise ValueError(f"unresolved local OpenAPI reference: {reference}")
             target = target[segment]
+        resolved_references[reference] = target
         return target
 
     def combine(left: list[frozenset[str]], right: list[frozenset[str]]) -> list[frozenset[str]]:
@@ -6816,6 +7563,10 @@ def reachable_openapi_schema_records(
     ) -> dict[str, bool]:
         if not isinstance(node, dict):
             return {}
+        cache_key = (id(node), reference_stack)
+        cached = projection_contracts_cache.get(cache_key)
+        if cached is not None and cached[0] is node:
+            return dict(cached[1])
         contracts: dict[str, bool] = {}
         projection = node.get("x-kodera-projection")
         if projection is not None and not isinstance(projection, str):
@@ -6848,6 +7599,7 @@ def reachable_openapi_schema_records(
                 for child in children:
                     for marker, closed in projection_contracts(child, reference_stack).items():
                         contracts[marker] = contracts.get(marker, True) and closed
+        projection_contracts_cache[cache_key] = (node, tuple(contracts.items()))
         return contracts
 
     def projection_markers(
@@ -6860,20 +7612,30 @@ def reachable_openapi_schema_records(
     ) -> bool:
         if not isinstance(node, dict):
             return False
+        cache_key = (id(node), reference_stack)
+        cached = alt_composition_cache.get(cache_key)
+        if cached is not None and cached[0] is node:
+            return cached[1]
+        result = False
         if isinstance(node.get("oneOf"), list) or isinstance(node.get("anyOf"), list):
-            return True
-        for reference_keyword in ("$ref", "$dynamicRef"):
-            reference = node.get(reference_keyword)
-            if not isinstance(reference, str) or reference in reference_stack:
-                continue
-            if contains_alternative_composition(
-                resolve_reference(reference), reference_stack | {reference}
-            ):
-                return True
-        all_of = node.get("allOf")
-        return isinstance(all_of, list) and any(
-            contains_alternative_composition(child, reference_stack) for child in all_of
-        )
+            result = True
+        else:
+            for reference_keyword in ("$ref", "$dynamicRef"):
+                reference = node.get(reference_keyword)
+                if not isinstance(reference, str) or reference in reference_stack:
+                    continue
+                if contains_alternative_composition(
+                    resolve_reference(reference), reference_stack | {reference}
+                ):
+                    result = True
+                    break
+            else:
+                all_of = node.get("allOf")
+                result = isinstance(all_of, list) and any(
+                    contains_alternative_composition(child, reference_stack) for child in all_of
+                )
+        alt_composition_cache[cache_key] = (node, result)
+        return result
 
     def closed_object_shape(
         node: object, reference_stack: frozenset[str] = frozenset()
@@ -7222,6 +7984,10 @@ def reachable_openapi_schema_records(
             return frozenset()
         if schema is True or not isinstance(schema, dict):
             return json_type_domains
+        cache_key = (id(schema), reference_stack)
+        cached = type_domains_cache.get(cache_key)
+        if cached is not None and cached[0] is schema:
+            return cached[1]
         possible = set(json_type_domains)
         for reference_keyword in ("$ref", "$dynamicRef"):
             reference = schema.get(reference_keyword)
@@ -7272,7 +8038,9 @@ def reachable_openapi_schema_records(
                     )
                 )
                 possible.intersection_update(alternative_types)
-        return frozenset(possible)
+        domains_result = frozenset(possible)
+        type_domains_cache[cache_key] = (schema, domains_result)
+        return domains_result
 
     def schema_is_vacuous_for_domains(
         schema: object,
@@ -7672,6 +8440,10 @@ def reachable_openapi_schema_records(
             )
         if not isinstance(schema, dict):
             return json.dumps(schema, sort_keys=True, separators=(",", ":"))
+        cache_key = (id(schema), reference_stack)
+        cached = equivalence_signature_cache.get(cache_key)
+        if cached is not None and cached[0] is schema:
+            return cached[1]
         annotation_keywords = {
             "title",
             "description",
@@ -7690,9 +8462,11 @@ def reachable_openapi_schema_records(
                 and reference not in reference_stack
                 and set(normalized) == {reference_keyword}
             ):
-                return normalized_schema_equivalence_signature(
+                sig = normalized_schema_equivalence_signature(
                     resolve_reference(reference), reference_stack | {reference}
                 )
+                equivalence_signature_cache[cache_key] = (schema, sig)
+                return sig
         for keyword in ("minLength", "minItems", "minProperties"):
             if normalized.get(keyword) == 0:
                 normalized.pop(keyword)
@@ -7706,7 +8480,9 @@ def reachable_openapi_schema_records(
             and isinstance(double_negation, dict)
             and set(double_negation) - annotation_keywords == {"not"}
         ):
-            return normalized_schema_equivalence_signature(double_negation["not"], reference_stack)
+            sig = normalized_schema_equivalence_signature(double_negation["not"], reference_stack)
+            equivalence_signature_cache[cache_key] = (schema, sig)
+            return sig
         any_of = normalized.get("anyOf")
         if isinstance(any_of, list) and any(
             child is True or isinstance(child, dict) and not (set(child) - annotation_keywords)
@@ -7728,7 +8504,9 @@ def reachable_openapi_schema_records(
         for keyword in ("allOf", "anyOf", "oneOf"):
             children = normalized.get(keyword)
             if len(normalized) == 1 and isinstance(children, list) and len(children) == 1:
-                return normalized_schema_equivalence_signature(children[0], reference_stack)
+                sig = normalized_schema_equivalence_signature(children[0], reference_stack)
+                equivalence_signature_cache[cache_key] = (schema, sig)
+                return sig
         declared_type = normalized.get("type")
         if isinstance(declared_type, str):
             normalized["type"] = [declared_type]
@@ -7807,7 +8585,7 @@ def reachable_openapi_schema_records(
                 normalized["enum"],
                 key=lambda value: json.dumps(value, sort_keys=True, separators=(",", ":")),
             )
-        return json.dumps(
+        sig = json.dumps(
             {
                 key: normalized_schema_equivalence_signature(value, reference_stack)
                 for key, value in sorted(normalized.items())
@@ -7815,6 +8593,8 @@ def reachable_openapi_schema_records(
             sort_keys=True,
             separators=(",", ":"),
         )
+        equivalence_signature_cache[cache_key] = (schema, sig)
+        return sig
 
     def schema_is_statically_true(
         schema: object,
@@ -7824,6 +8604,10 @@ def reachable_openapi_schema_records(
             return True
         if not isinstance(schema, dict):
             return False
+        cache_key = (id(schema), reference_stack)
+        cached = statically_true_cache.get(cache_key)
+        if cached is not None and cached[0] is schema:
+            return cached[1]
         annotation_keywords = {
             "title",
             "description",
@@ -7832,6 +8616,7 @@ def reachable_openapi_schema_records(
             "writeOnly",
             "$comment",
         }
+        result = False
         for reference_keyword in ("$ref", "$dynamicRef"):
             reference = schema.get(reference_keyword)
             structural_siblings = set(schema) - annotation_keywords - {reference_keyword}
@@ -7843,25 +8628,33 @@ def reachable_openapi_schema_records(
                     resolve_reference(reference), reference_stack | {reference}
                 )
             ):
-                return True
-        structural_keywords = set(schema) - annotation_keywords
-        if structural_keywords == {"not"} and schema_is_statically_false(
-            schema["not"], reference_stack
-        ):
-            return True
-        all_of = schema.get("allOf")
-        if (
-            structural_keywords == {"allOf"}
-            and isinstance(all_of, list)
-            and all(schema_is_statically_true(child, reference_stack) for child in all_of)
-        ):
-            return True
-        any_of = schema.get("anyOf")
-        return (
-            structural_keywords == {"anyOf"}
-            and isinstance(any_of, list)
-            and any(schema_is_statically_true(child, reference_stack) for child in any_of)
-        )
+                result = True
+                break
+        if not result:
+            structural_keywords = set(schema) - annotation_keywords
+            if structural_keywords == {"not"} and schema_is_statically_false(
+                schema["not"], reference_stack
+            ):
+                result = True
+            else:
+                all_of = schema.get("allOf")
+                if (
+                    structural_keywords == {"allOf"}
+                    and isinstance(all_of, list)
+                    and all(schema_is_statically_true(child, reference_stack) for child in all_of)
+                ):
+                    result = True
+                else:
+                    any_of = schema.get("anyOf")
+                    result = (
+                        structural_keywords == {"anyOf"}
+                        and isinstance(any_of, list)
+                        and any(
+                            schema_is_statically_true(child, reference_stack) for child in any_of
+                        )
+                    )
+        statically_true_cache[cache_key] = (schema, result)
+        return result
 
     def schema_is_statically_false(
         schema: object,
@@ -7871,144 +8664,159 @@ def reachable_openapi_schema_records(
             return True
         if not isinstance(schema, dict):
             return False
-        possible_type_domains = schema_possible_type_domains(schema, reference_stack)
-        if not possible_type_domains:
-            return True
-        if "const" in schema:
-            try:
-                if not jsonschema_rs.is_valid(schema, schema["const"]):
-                    return True
-            except (TypeError, ValueError):
-                pass
-        enum = schema.get("enum")
-        if isinstance(enum, list) and enum:
-            try:
-                if not any(jsonschema_rs.is_valid(schema, value) for value in enum):
-                    return True
-            except (TypeError, ValueError):
-                pass
-        lower_bounds = []
-        if isinstance(schema.get("minimum"), (int, float)) and not isinstance(
-            schema["minimum"], bool
-        ):
-            lower_bounds.append((schema["minimum"], False))
-        if isinstance(schema.get("exclusiveMinimum"), (int, float)) and not isinstance(
-            schema["exclusiveMinimum"], bool
-        ):
-            lower_bounds.append((schema["exclusiveMinimum"], True))
-        upper_bounds = []
-        if isinstance(schema.get("maximum"), (int, float)) and not isinstance(
-            schema["maximum"], bool
-        ):
-            upper_bounds.append((schema["maximum"], False))
-        if isinstance(schema.get("exclusiveMaximum"), (int, float)) and not isinstance(
-            schema["exclusiveMaximum"], bool
-        ):
-            upper_bounds.append((schema["exclusiveMaximum"], True))
-        if (
-            possible_type_domains <= {"integer", "noninteger-number"}
-            and lower_bounds
-            and upper_bounds
-        ):
-            lower_value = max(value for value, _exclusive in lower_bounds)
-            upper_value = min(value for value, _exclusive in upper_bounds)
-            lower_exclusive = any(
-                exclusive for value, exclusive in lower_bounds if value == lower_value
-            )
-            upper_exclusive = any(
-                exclusive for value, exclusive in upper_bounds if value == upper_value
-            )
-            if lower_value > upper_value or (
-                lower_value == upper_value and (lower_exclusive or upper_exclusive)
-            ):
+        cache_key = (id(schema), reference_stack)
+        cached = statically_false_cache.get(cache_key)
+        if cached is not None and cached[0] is schema:
+            return cached[1]
+
+        def _compute_statically_false() -> bool:
+            possible_type_domains = schema_possible_type_domains(schema, reference_stack)
+            if not possible_type_domains:
                 return True
-        for minimum_keyword, maximum_keyword, applicable_domains in (
-            ("minLength", "maxLength", {"string"}),
-            ("minItems", "maxItems", {"array"}),
-            ("minProperties", "maxProperties", {"object"}),
-            ("minContains", "maxContains", {"array"}),
-        ):
-            minimum = schema.get(minimum_keyword)
-            maximum = schema.get(maximum_keyword)
-            if (
-                isinstance(minimum, int)
-                and not isinstance(minimum, bool)
-                and isinstance(maximum, int)
-                and not isinstance(maximum, bool)
-                and minimum > maximum
-                and possible_type_domains <= applicable_domains
-                and (minimum_keyword != "minContains" or "contains" in schema)
+            if "const" in schema:
+                try:
+                    if not jsonschema_rs.is_valid(schema, schema["const"]):
+                        return True
+                except (TypeError, ValueError):
+                    pass
+            enum = schema.get("enum")
+            if isinstance(enum, list) and enum:
+                try:
+                    if not any(jsonschema_rs.is_valid(schema, value) for value in enum):
+                        return True
+                except (TypeError, ValueError):
+                    pass
+            lower_bounds = []
+            if isinstance(schema.get("minimum"), (int, float)) and not isinstance(
+                schema["minimum"], bool
             ):
-                return True
-        for reference_keyword in ("$ref", "$dynamicRef"):
-            reference = schema.get(reference_keyword)
+                lower_bounds.append((schema["minimum"], False))
+            if isinstance(schema.get("exclusiveMinimum"), (int, float)) and not isinstance(
+                schema["exclusiveMinimum"], bool
+            ):
+                lower_bounds.append((schema["exclusiveMinimum"], True))
+            upper_bounds = []
+            if isinstance(schema.get("maximum"), (int, float)) and not isinstance(
+                schema["maximum"], bool
+            ):
+                upper_bounds.append((schema["maximum"], False))
+            if isinstance(schema.get("exclusiveMaximum"), (int, float)) and not isinstance(
+                schema["exclusiveMaximum"], bool
+            ):
+                upper_bounds.append((schema["exclusiveMaximum"], True))
             if (
-                isinstance(reference, str)
-                and reference not in reference_stack
-                and schema_is_statically_false(
-                    resolve_reference(reference), reference_stack | {reference}
+                possible_type_domains <= {"integer", "noninteger-number"}
+                and lower_bounds
+                and upper_bounds
+            ):
+                lower_value = max(value for value, _exclusive in lower_bounds)
+                upper_value = min(value for value, _exclusive in upper_bounds)
+                lower_exclusive = any(
+                    exclusive for value, exclusive in lower_bounds if value == lower_value
                 )
+                upper_exclusive = any(
+                    exclusive for value, exclusive in upper_bounds if value == upper_value
+                )
+                if lower_value > upper_value or (
+                    lower_value == upper_value and (lower_exclusive or upper_exclusive)
+                ):
+                    return True
+            for minimum_keyword, maximum_keyword, applicable_domains in (
+                ("minLength", "maxLength", {"string"}),
+                ("minItems", "maxItems", {"array"}),
+                ("minProperties", "maxProperties", {"object"}),
+                ("minContains", "maxContains", {"array"}),
+            ):
+                minimum = schema.get(minimum_keyword)
+                maximum = schema.get(maximum_keyword)
+                if (
+                    isinstance(minimum, int)
+                    and not isinstance(minimum, bool)
+                    and isinstance(maximum, int)
+                    and not isinstance(maximum, bool)
+                    and minimum > maximum
+                    and possible_type_domains <= applicable_domains
+                    and (minimum_keyword != "minContains" or "contains" in schema)
+                ):
+                    return True
+            for reference_keyword in ("$ref", "$dynamicRef"):
+                reference = schema.get(reference_keyword)
+                if (
+                    isinstance(reference, str)
+                    and reference not in reference_stack
+                    and schema_is_statically_false(
+                        resolve_reference(reference), reference_stack | {reference}
+                    )
+                ):
+                    return True
+            negated = schema.get("not")
+            if negated in ({}, True) or (
+                "not" in schema and schema_is_statically_true(negated, reference_stack)
             ):
                 return True
-        negated = schema.get("not")
-        if negated in ({}, True) or (
-            "not" in schema and schema_is_statically_true(negated, reference_stack)
-        ):
-            return True
-        if (
-            "const" in schema
-            and isinstance(negated, dict)
-            and "const" in negated
-            and jsonschema_rs.is_valid({"const": negated["const"]}, schema["const"])
-        ):
-            return True
-        if schema.get("enum") == []:
-            return True
-        any_of = schema.get("anyOf")
-        if isinstance(any_of, list) and (
-            not any_of
-            or all(schema_is_statically_false(child, reference_stack) for child in any_of)
-        ):
-            return True
-        one_of = schema.get("oneOf")
-        live_one_of = (
-            [child for child in one_of if not schema_is_statically_false(child, reference_stack)]
-            if isinstance(one_of, list)
-            else []
-        )
-        if isinstance(one_of, list) and (
-            not one_of
-            or all(schema_is_statically_false(child, reference_stack) for child in one_of)
-            or sum(schema_is_statically_true(child, reference_stack) for child in one_of) > 1
-            or len(live_one_of) > 1
-            and len({normalized_schema_equivalence_signature(child) for child in live_one_of}) == 1
-        ):
-            return True
-        all_of = schema.get("allOf")
-        if not isinstance(all_of, list):
-            return False
-        if any(schema_is_statically_false(child, reference_stack) for child in all_of):
-            return True
-        declared_types = [
-            {value} if isinstance(value, str) else set(value)
-            for child in all_of
-            if isinstance(child, dict)
-            for value in [child.get("type")]
-            if isinstance(value, str)
-            or isinstance(value, list)
-            and all(isinstance(item, str) for item in value)
-        ]
-        if len(declared_types) < 2:
-            return False
-        compatible_types = declared_types[0]
-        for candidate_types in declared_types[1:]:
-            intersection = compatible_types & candidate_types
-            if "integer" in compatible_types and "number" in candidate_types:
-                intersection.add("integer")
-            if "number" in compatible_types and "integer" in candidate_types:
-                intersection.add("integer")
-            compatible_types = intersection
-        return not compatible_types
+            if (
+                "const" in schema
+                and isinstance(negated, dict)
+                and "const" in negated
+                and jsonschema_rs.is_valid({"const": negated["const"]}, schema["const"])
+            ):
+                return True
+            if schema.get("enum") == []:
+                return True
+            any_of = schema.get("anyOf")
+            if isinstance(any_of, list) and (
+                not any_of
+                or all(schema_is_statically_false(child, reference_stack) for child in any_of)
+            ):
+                return True
+            one_of = schema.get("oneOf")
+            live_one_of = (
+                [
+                    child
+                    for child in one_of
+                    if not schema_is_statically_false(child, reference_stack)
+                ]
+                if isinstance(one_of, list)
+                else []
+            )
+            if isinstance(one_of, list) and (
+                not one_of
+                or all(schema_is_statically_false(child, reference_stack) for child in one_of)
+                or sum(schema_is_statically_true(child, reference_stack) for child in one_of) > 1
+                or len(live_one_of) > 1
+                and len({normalized_schema_equivalence_signature(child) for child in live_one_of})
+                == 1
+            ):
+                return True
+            all_of = schema.get("allOf")
+            if not isinstance(all_of, list):
+                return False
+            if any(schema_is_statically_false(child, reference_stack) for child in all_of):
+                return True
+            declared_types = [
+                {value} if isinstance(value, str) else set(value)
+                for child in all_of
+                if isinstance(child, dict)
+                for value in [child.get("type")]
+                if isinstance(value, str)
+                or isinstance(value, list)
+                and all(isinstance(item, str) for item in value)
+            ]
+            if len(declared_types) < 2:
+                return False
+            compatible_types = declared_types[0]
+            for candidate_types in declared_types[1:]:
+                intersection = compatible_types & candidate_types
+                if "integer" in compatible_types and "number" in candidate_types:
+                    intersection.add("integer")
+                if "number" in compatible_types and "integer" in candidate_types:
+                    intersection.add("integer")
+                compatible_types = intersection
+            return not compatible_types
+
+        result = _compute_statically_false()
+        statically_false_cache[cache_key] = (schema, result)
+        return result
 
     def explicitly_named_sensitive_fields(
         schema: object,
@@ -8019,6 +8827,15 @@ def reachable_openapi_schema_records(
     ) -> set[str]:
         if not isinstance(schema, dict):
             return set()
+        fs_sensitive = (
+            sensitive_fields
+            if isinstance(sensitive_fields, frozenset)
+            else frozenset(sensitive_fields)
+        )
+        cache_key = (id(schema), fs_sensitive, reference_stack, negated)
+        cached = sensitive_fields_cache.get(cache_key)
+        if cached is not None and cached[0] is schema:
+            return set(cached[1])
         found = set()
         for reference_keyword in ("$ref", "$dynamicRef"):
             reference = schema.get(reference_keyword)
@@ -8170,11 +8987,17 @@ def reachable_openapi_schema_records(
                     negated=not negated,
                 )
             )
-        return found & set(sensitive_fields)
+        masked = found & fs_sensitive
+        sensitive_fields_cache[cache_key] = (schema, frozenset(masked))
+        return masked
 
     def effective(node: object, reference_stack: frozenset[str]) -> list[frozenset[str]]:
         if not isinstance(node, dict):
             return []
+        cache_key = (id(node), reference_stack)
+        cached = effective_cache.get(cache_key)
+        if cached is not None and cached[0] is node:
+            return list(cached[1])
         properties = node.get("properties")
         own_fields = (
             frozenset(
@@ -8210,7 +9033,9 @@ def reachable_openapi_schema_records(
             if choices:
                 choices.append(frozenset().union(*choices))
             variants = combine(variants, choices)
-        return list(dict.fromkeys(variants))
+        deduped = tuple(dict.fromkeys(variants))
+        effective_cache[cache_key] = (node, deduped)
+        return list(deduped)
 
     def collect_schema(
         node: object,
@@ -8242,7 +9067,6 @@ def reachable_openapi_schema_records(
             }
         )
         dynamic_sensitive_fields = set()
-        sensitive_fields = FORBIDDEN_CUSTOMER_BACKUP_FIELDS | PROVENANCE_REQUIRED_OPENAPI_FIELDS
         properties = node.get("properties")
         explicit_fields = set().union(*effective(node, reference_stack))
         dynamic_names = explicitly_named_sensitive_fields(node, sensitive_fields)
@@ -8255,8 +9079,9 @@ def reachable_openapi_schema_records(
         if identity in collected_schemas:
             return
         collected_schemas.add(identity)
+        collected_aggregate_keepalive.append(aggregate_fields)
         if dynamic_sensitive_fields:
-            records.add((frozenset(), context))
+            active_records.add((frozenset(), context))
         if isinstance(properties, dict):
             aggregate_fields.update(
                 str(name)
@@ -8264,7 +9089,7 @@ def reachable_openapi_schema_records(
                 if not schema_is_statically_false(child)
             )
         if not contains_alternative_composition(node, reference_stack):
-            records.update(
+            active_records.update(
                 (fields, context) for fields in effective(node, reference_stack) if fields
             )
 
@@ -8320,7 +9145,9 @@ def reachable_openapi_schema_records(
                     branch_fields,
                 )
                 if branch_fields:
-                    records.add((frozenset(branch_fields), context | {f"aggregate:{keyword}"}))
+                    active_records.add(
+                        (frozenset(branch_fields), context | {f"aggregate:{keyword}"})
+                    )
         for keyword in ("prefixItems", "allOf"):
             children = node.get(keyword)
             if isinstance(children, list):
@@ -8369,7 +9196,7 @@ def reachable_openapi_schema_records(
                 )
                 combined_fields.update(branch_fields)
                 if branch_fields:
-                    records.add(
+                    active_records.add(
                         (frozenset(branch_fields), branch_context | {"aggregate:anyOf-branch"})
                     )
             if combined_fields and not any_of_is_statically_exclusive(any_of):
@@ -8378,7 +9205,7 @@ def reachable_openapi_schema_records(
                     | {"aggregate:anyOf"}
                     | {f"projection:{projection}" for projection in combined_markers}
                 )
-                records.add((frozenset(combined_fields), combined_context))
+                active_records.add((frozenset(combined_fields), combined_context))
         one_of = node.get("oneOf")
         if isinstance(one_of, list):
             has_registered_projection = any(
@@ -8411,7 +9238,9 @@ def reachable_openapi_schema_records(
                     branch_fields,
                 )
                 if branch_fields:
-                    records.add((frozenset(branch_fields), branch_context | {"aggregate:oneOf"}))
+                    active_records.add(
+                        (frozenset(branch_fields), branch_context | {"aggregate:oneOf"})
+                    )
 
     def walk_openapi(node: object, context: frozenset[str], location: tuple[str, ...]) -> None:
         if isinstance(node, list):
@@ -8458,22 +9287,159 @@ def reachable_openapi_schema_records(
                     aggregate_fields=aggregate_fields,
                 )
                 if aggregate_fields:
-                    records.add((frozenset(aggregate_fields), schema_context | {"aggregate:root"}))
+                    active_records.add(
+                        (frozenset(aggregate_fields), schema_context | {"aggregate:root"})
+                    )
             else:
                 walk_openapi(value, context, location + (str(key),))
 
+    use_path_cache = len(openapi_source) >= 1024
+    openapi_policy = _openapi_policy_fingerprint() if use_path_cache else ()
+    ref_fp_cache: dict[str, str | None] = {}
+
+    def _canonical_json(value: object) -> str | None:
+        if not _is_strict_json_value(value, allow_shared=False, allow_exponent_float=True):
+            return None
+        return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+    def _ref_fp(reference: str) -> str | None:
+        if reference in ref_fp_cache:
+            return ref_fp_cache[reference]
+        try:
+            target = resolve_reference(reference)
+        except ValueError:
+            ref_fp_cache[reference] = None
+            return None
+        fp = _canonical_json(target)
+        ref_fp_cache[reference] = fp
+        return fp
+
+    def _collect_nested_local_refs(
+        value: object,
+        found: set[str],
+        pending: list[str],
+        visited_ids: set[int],
+    ) -> None:
+        stack = [value]
+        while stack:
+            current = stack.pop()
+            if not isinstance(current, (dict, list)):
+                continue
+            current_id = id(current)
+            if current_id in visited_ids:
+                continue
+            visited_ids.add(current_id)
+            if isinstance(current, dict):
+                for keyword in ("$ref", "$dynamicRef"):
+                    ref = current.get(keyword)
+                    if isinstance(ref, str) and ref.startswith("#/") and ref not in found:
+                        found.add(ref)
+                        pending.append(ref)
+                for _key, child in current.items():
+                    if isinstance(child, (dict, list)):
+                        stack.append(child)
+            else:
+                for item in current:
+                    if isinstance(item, (dict, list)):
+                        stack.append(item)
+
+    def _expand_transitive_refs(
+        root_item: object, initial_refs: set[str]
+    ) -> tuple[tuple[str, str], ...] | None:
+        visited_ids: set[int] = set()
+        expanded = set(initial_refs)
+        pending = list(initial_refs)
+        _collect_nested_local_refs(root_item, expanded, pending, visited_ids)
+        while pending:
+            ref = pending.pop()
+            try:
+                target = resolve_reference(ref)
+            except ValueError:
+                return None
+            _collect_nested_local_refs(target, expanded, pending, visited_ids)
+        pairs: list[tuple[str, str]] = []
+        for ref in sorted(expanded):
+            fp = _ref_fp(ref)
+            if fp is None:
+                return None
+            pairs.append((ref, fp))
+        return tuple(pairs)
+
+    def _walk_top_entry(
+        kind: str,
+        name: str,
+        item: object,
+        initial_context: frozenset[str],
+        location: tuple[str, ...],
+    ) -> None:
+        nonlocal active_records, accessed_refs
+        if not use_path_cache:
+            active_records = records
+            accessed_refs = None
+            walk_openapi(item, initial_context, location)
+            return
+        item_fp = _canonical_json(item)
+        cache_key = (kind, name, item_fp, openapi_policy) if item_fp is not None else None
+        if cache_key is not None:
+            cached = _OPENAPI_PATH_RECORDS_CACHE.get(cache_key)
+            if cached is not None:
+                dep_pairs, cached_entry_records = cached
+                accessed_refs = None
+                if all(_ref_fp(ref) == expected_fp for ref, expected_fp in dep_pairs):
+                    records.update(cached_entry_records)
+                    return
+        entry_records: set[tuple[frozenset[str], frozenset[str]]] = set()
+        entry_refs: set[str] = set()
+        active_records = entry_records
+        accessed_refs = entry_refs
+        walk_openapi(item, initial_context, location)
+        accessed_refs = None
+        active_records = records
+        records.update(entry_records)
+        if cache_key is not None and len(_OPENAPI_PATH_RECORDS_CACHE) < 512:
+            expanded_dep_pairs = _expand_transitive_refs(item, entry_refs)
+            if expanded_dep_pairs is not None:
+                _OPENAPI_PATH_RECORDS_CACHE[cache_key] = (
+                    expanded_dep_pairs,
+                    frozenset(entry_records),
+                )
+
     for path, path_item in document["paths"].items():
-        walk_openapi(path_item, frozenset({f"path:{path}"}), ("paths", str(path)))
+        _walk_top_entry(
+            "path", str(path), path_item, frozenset({f"path:{path}"}), ("paths", str(path))
+        )
     webhooks = document.get("webhooks")
     if webhooks is not None and not isinstance(webhooks, dict):
         raise ValueError("OpenAPI webhooks must be a mapping")
     for webhook, path_item in (webhooks or {}).items():
-        walk_openapi(
+        _walk_top_entry(
+            "webhook",
+            str(webhook),
             path_item,
             frozenset({f"webhook:{webhook}"}),
             ("webhooks", str(webhook)),
         )
-    return sorted(records, key=lambda item: (len(item[0]), sorted(item[0]), sorted(item[1])))
+    return tuple(sorted(records, key=_schema_record_sort_key))
+
+
+@lru_cache(maxsize=8)
+def _cached_reachable_openapi_schema_records(
+    openapi_source: str,
+    policy_fingerprint: tuple[Any, ...],
+) -> tuple[tuple[frozenset[str], frozenset[str]], ...]:
+    del policy_fingerprint
+    return _compute_reachable_openapi_schema_records(openapi_source)
+
+
+def reachable_openapi_schema_records(
+    openapi_source: str,
+) -> list[tuple[frozenset[str], frozenset[str]]]:
+    """Return effective fields and provenance for schemas reachable from OpenAPI paths."""
+    if len(openapi_source) < 1024:
+        return list(_compute_reachable_openapi_schema_records(openapi_source))
+    return list(
+        _cached_reachable_openapi_schema_records(openapi_source, _openapi_policy_fingerprint())
+    )
 
 
 def reachable_openapi_property_sets(openapi_source: str) -> list[frozenset[str]]:
@@ -8930,13 +9896,14 @@ def taxonomy_audit_actions(source: str) -> list[str]:
     return actions
 
 
-def openapi_audit_registry(source: str) -> tuple[list[str], bool]:
+@lru_cache(maxsize=8)
+def _cached_openapi_audit_registry(source: str) -> tuple[tuple[str, ...], bool]:
     try:
         document = load_yaml(source)
     except yaml.YAMLError:
-        return [], False
+        return (), False
     if not isinstance(document, dict):
-        return [], False
+        return (), False
 
     registry_key = "x-audit-action-registry"
     locations: list[tuple[str, ...]] = []
@@ -8958,8 +9925,13 @@ def openapi_audit_registry(source: str) -> tuple[list[str], bool]:
     actions = registry.get("actions") if isinstance(registry, dict) else None
     valid_location = locations == [("components", registry_key)]
     if not isinstance(actions, list) or not all(isinstance(action, str) for action in actions):
-        return [], False
-    return actions, valid_location
+        return (), False
+    return tuple(actions), valid_location
+
+
+def openapi_audit_registry(source: str) -> tuple[list[str], bool]:
+    actions, valid_location = _cached_openapi_audit_registry(source)
+    return list(actions), valid_location
 
 
 def openapi_audit_actions(source: str) -> list[str]:
@@ -8980,14 +9952,16 @@ def runtime_audit_actor_types(source: str) -> list[str]:
     return list(values)
 
 
-def openapi_audit_actor_contract(source: str) -> tuple[list[str], dict[str, str], bool]:
+@lru_cache(maxsize=8)
+def _cached_openapi_audit_actor_contract(
+    source: str,
+) -> tuple[tuple[str, ...], tuple[tuple[str, str], ...], bool]:
     try:
-        document = load_yaml(source)
         syntax = compose_yaml(source)
     except yaml.YAMLError:
-        return [], {}, False
-    if not isinstance(document, dict) or syntax is None:
-        return [], {}, False
+        return (), (), False
+    if not isinstance(syntax, yaml.MappingNode):
+        return (), (), False
 
     extension = "x-canonical-audit-actor-map"
     exact_path = (
@@ -9007,13 +9981,18 @@ def openapi_audit_actor_contract(source: str) -> tuple[list[str], dict[str, str]
         nonlocal mapping_has_duplicate_key
         if isinstance(node, yaml.MappingNode):
             for key_node, child in node.value:
-                key = key_node.value if isinstance(key_node, yaml.ScalarNode) else ""
+                key = (
+                    key_node.value
+                    if isinstance(key_node, yaml.ScalarNode)
+                    and key_node.tag == "tag:yaml.org,2002:str"
+                    else ""
+                )
                 child_path = (*path, key)
                 if key == extension:
                     locations.append(child_path)
                     if child_path == exact_path and isinstance(child, yaml.MappingNode):
                         mapping_keys = [
-                            item.value
+                            (item.tag, item.value)
                             for item, _value in child.value
                             if isinstance(item, yaml.ScalarNode)
                         ]
@@ -9025,25 +10004,72 @@ def openapi_audit_actor_contract(source: str) -> tuple[list[str], dict[str, str]
 
     visit(syntax)
     valid_location = locations == [exact_path] and not mapping_has_duplicate_key
+
+    key_loader = yaml.SafeLoader("")
+
+    def _resolve_effective_mapping_node(
+        root_node: yaml.MappingNode, path: tuple[str, ...]
+    ) -> yaml.Node | None:
+        current: yaml.Node | None = root_node
+        for target_key in path:
+            if not isinstance(current, yaml.MappingNode):
+                return None
+            next_node: yaml.Node | None = None
+            for key_node, child in current.value:
+                if isinstance(key_node, yaml.ScalarNode) and (
+                    key_node.tag == "tag:yaml.org,2002:merge" or key_node.value == "<<"
+                ):
+                    raise ValueError("merge key requires full YAML construction")
+                if (
+                    isinstance(key_node, yaml.ScalarNode)
+                    and key_node.tag == "tag:yaml.org,2002:str"
+                ):
+                    if key_node.value == target_key:
+                        next_node = child
+                    continue
+                constructed_key = key_loader.construct_object(key_node, deep=True)
+                if type(constructed_key) is str and constructed_key == target_key:
+                    next_node = child
+            if next_node is None:
+                return None
+            current = next_node
+        return current
+
+    actor_type: object = None
     try:
-        actor_type = document["components"]["schemas"]["AuditEvent"]["properties"]["actor"][
-            "properties"
-        ]["type"]
-    except (KeyError, TypeError):
-        return [], {}, valid_location
+        actor_type_node = _resolve_effective_mapping_node(syntax, exact_path[:-1])
+        if actor_type_node is not None:
+            actor_type = yaml.SafeLoader("").construct_object(actor_type_node, deep=True)
+    except (ValueError, yaml.YAMLError):
+        try:
+            document = load_yaml(source)
+        except yaml.YAMLError:
+            return (), (), valid_location
+        actor_type = document
+        for key in exact_path[:-1]:
+            if not isinstance(actor_type, dict):
+                actor_type = None
+                break
+            actor_type = actor_type.get(key)
+
     if not isinstance(actor_type, dict):
-        return [], {}, valid_location
+        return (), (), valid_location
     wire = actor_type.get("enum")
     mapping_node = actor_type.get(extension)
     if not isinstance(wire, list) or not all(isinstance(item, str) for item in wire):
-        return [], {}, valid_location
+        return (), (), valid_location
     if not isinstance(mapping_node, dict) or not all(
         isinstance(key, str) and isinstance(value, str) for key, value in mapping_node.items()
     ):
-        return wire, {}, valid_location
+        return tuple(wire), (), valid_location
     if mapping_has_duplicate_key:
-        return wire, {}, valid_location
-    return wire, dict(mapping_node), valid_location
+        return tuple(wire), (), valid_location
+    return tuple(wire), tuple(mapping_node.items()), valid_location
+
+
+def openapi_audit_actor_contract(source: str) -> tuple[list[str], dict[str, str], bool]:
+    wire, mapping_items, valid_location = _cached_openapi_audit_actor_contract(source)
+    return list(wire), dict(mapping_items), valid_location
 
 
 def audit_workflow_refusals(
@@ -9256,11 +10282,13 @@ def organisation_scope_anchor_refusals(
     return refusals
 
 
-def global_control_evidence_refusals(
+@lru_cache(maxsize=8)
+def _global_control_model_audit_refusals(
     source: str,
-    openapi: str | None = None,
-    audit: str | None = None,
-) -> list[str]:
+    audit_source: str,
+    policy_fingerprint: tuple[tuple[str, Any], ...],
+) -> tuple[str, ...]:
+    del policy_fingerprint
     compact = normalized(source)
     refusals = []
     if ORGANISATION_SCOPING_CONVENTION not in compact:
@@ -9338,7 +10366,6 @@ def global_control_evidence_refusals(
     if "organisation_id" in secret_fields:
         refusals.append("Secret: undocumented organisation scope is forbidden")
 
-    audit_source = AUDIT_TAXONOMY.read_text(encoding="utf-8") if audit is None else audit
     audit_compact = normalized(audit_source)
     audit_scope_row = (
         "| `organisation_id` | UUIDv7 NULL | The organisation the event concerns; null only for "
@@ -9364,65 +10391,70 @@ def global_control_evidence_refusals(
         )
     if OPENAPI_PROJECTION_POLICY_CLAUSE not in compact:
         refusals.append("customer OpenAPI projection provenance policy is missing")
+    return tuple(refusals)
+
+
+def global_control_evidence_refusals(
+    source: str,
+    openapi: str | None = None,
+    audit: str | None = None,
+) -> list[str]:
+    audit_source = AUDIT_TAXONOMY.read_text(encoding="utf-8") if audit is None else audit
+    refusals = list(
+        _global_control_model_audit_refusals(
+            source,
+            audit_source,
+            _model_audit_policy_fingerprint(),
+        )
+    )
     openapi_source = OPENAPI.read_text(encoding="utf-8") if openapi is None else openapi
     try:
         reachable_schemas = reachable_openapi_schema_records(openapi_source)
     except (ValueError, yaml.YAMLError) as error:
         refusals.append(f"customer OpenAPI cannot be inspected: {error}")
     else:
-        for label, signature in FORBIDDEN_CUSTOMER_BACKUP_SCHEMA_SIGNATURES.items():
-            minimum_raw_fields = max(2, len(signature) - 1)
-            if any(
-                len(signature & properties) >= minimum_raw_fields
-                for properties, _context in reachable_schemas
-            ):
-                refusals.append(
-                    f"customer OpenAPI exposes a complete or near-complete raw identity-backup "
-                    f"{label} row"
-                )
-        exposed_fields = sorted(
-            set().union(*(properties for properties, _context in reachable_schemas))
-            & FORBIDDEN_CUSTOMER_BACKUP_FIELDS
+        sig_thresholds = tuple(
+            (label, signature, max(2, len(signature) - 1))
+            for label, signature in FORBIDDEN_CUSTOMER_BACKUP_SCHEMA_SIGNATURES.items()
         )
-        if exposed_fields:
-            refusals.append(
-                "customer OpenAPI exposes raw identity-backup fields: " + ", ".join(exposed_fields)
-            )
-        dynamic_sensitive_fields = sorted(
-            {
-                value.removeprefix("dynamic-sensitive:")
-                for _properties, context in reachable_schemas
-                for value in context
-                if value.startswith("dynamic-sensitive:")
-            }
-        )
-        if dynamic_sensitive_fields:
-            refusals.append(
-                "customer OpenAPI dynamically exposes sensitive identity-backup fields: "
-                + ", ".join(dynamic_sensitive_fields)
-            )
+        matched_signatures: set[str] = set()
+        exposed_set: set[str] = set()
+        dynamic_sensitive_set: set[str] = set()
+        projection_refusals: list[str] = []
         for properties, context in reachable_schemas:
-            projection_markers = {
-                value.removeprefix("projection:")
-                for value in context
-                if value.startswith("projection:")
-            }
+            if properties:
+                for label, signature, minimum_raw_fields in sig_thresholds:
+                    if label not in matched_signatures and (
+                        len(signature & properties) >= minimum_raw_fields
+                    ):
+                        matched_signatures.add(label)
+                exposed_hit = properties & FORBIDDEN_CUSTOMER_BACKUP_FIELDS
+                if exposed_hit:
+                    exposed_set.update(exposed_hit)
+            projection_markers: set[str] = set()
+            for value in context:
+                if value.startswith("dynamic-sensitive:"):
+                    dynamic_sensitive_set.add(value.removeprefix("dynamic-sensitive:"))
+                elif value.startswith("projection:"):
+                    projection_markers.add(value.removeprefix("projection:"))
             if len(projection_markers) > 1:
-                refusals.append("customer OpenAPI schema has conflicting projection provenance")
+                projection_refusals.append(
+                    "customer OpenAPI schema has conflicting projection provenance"
+                )
                 continue
             projection = next(iter(projection_markers), None)
             if projection is not None:
                 policy = OPENAPI_PROJECTION_POLICIES.get(projection)
                 if policy is None:
-                    refusals.append(
+                    projection_refusals.append(
                         f"customer OpenAPI schema uses unknown projection provenance: {projection}"
                     )
                 elif not properties <= policy["fields"]:
-                    refusals.append(
+                    projection_refusals.append(
                         f"customer OpenAPI projection {projection} exceeds its field allowlist"
                     )
                 elif policy["exact"] and properties != policy["fields"]:
-                    refusals.append(
+                    projection_refusals.append(
                         f"customer OpenAPI projection {projection} does not match its exact field "
                         "set"
                     )
@@ -9439,32 +10471,49 @@ def global_control_evidence_refusals(
                         (operation, surface) for operation in operations for surface in surfaces
                     }
                     if not bindings or not bindings <= policy["bindings"]:
-                        refusals.append(
+                        projection_refusals.append(
                             f"customer OpenAPI projection {projection} is outside its exact "
                             "operation/surface binding"
                         )
                     locations = {value for value in context if value.startswith("schema-location:")}
                     if len(locations) != 1 or not locations <= policy["locations"]:
-                        refusals.append(
+                        projection_refusals.append(
                             f"customer OpenAPI projection {projection} is outside its structural "
                             "location"
                         )
                     elif "projection-alternatives-unsafe" in context:
-                        refusals.append(
+                        projection_refusals.append(
                             f"customer OpenAPI projection {projection} has an unsafe alternative "
                             "sibling"
                         )
                     elif f"projection-closed:{projection}" not in context:
-                        refusals.append(
+                        projection_refusals.append(
                             f"customer OpenAPI projection {projection} is not a closed required "
                             "object"
                         )
             elif properties & PROVENANCE_REQUIRED_OPENAPI_FIELDS:
-                refusals.append(
+                projection_refusals.append(
                     "customer OpenAPI schema uses provenance-required fields without a registered "
                     "projection: "
                     + ", ".join(sorted(properties & PROVENANCE_REQUIRED_OPENAPI_FIELDS))
                 )
+        for label in FORBIDDEN_CUSTOMER_BACKUP_SCHEMA_SIGNATURES:
+            if label in matched_signatures:
+                refusals.append(
+                    f"customer OpenAPI exposes a complete or near-complete raw identity-backup "
+                    f"{label} row"
+                )
+        if exposed_set:
+            refusals.append(
+                "customer OpenAPI exposes raw identity-backup fields: "
+                + ", ".join(sorted(exposed_set))
+            )
+        if dynamic_sensitive_set:
+            refusals.append(
+                "customer OpenAPI dynamically exposes sensitive identity-backup fields: "
+                + ", ".join(sorted(dynamic_sensitive_set))
+            )
+        refusals.extend(projection_refusals)
     return refusals
 
 
@@ -10232,7 +11281,7 @@ def test_global_control_evidence_rows_cannot_gain_customer_exposure() -> None:
     refusals = global_control_evidence_refusals(mutant)
     assert "global control/evidence access classification is wrong" in refusals
 
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     generation_fields = sorted(FORBIDDEN_CUSTOMER_BACKUP_SCHEMA_SIGNATURES["generation"])
     split = len(generation_fields) // 2
     openapi["components"]["schemas"]["SharedBackupEpochIdentity"] = {
@@ -10266,7 +11315,7 @@ def test_global_control_evidence_rows_cannot_gain_customer_exposure() -> None:
             "responses": {"200": {"$ref": "#/components/responses/SharedBackupEpochList"}},
         }
     }
-    exposed_openapi = dump_yaml(openapi, sort_keys=False)
+    exposed_openapi = _dump_openapi_mutant(openapi)
     assert (
         "customer OpenAPI exposes a complete or near-complete raw identity-backup generation row"
     ) in (global_control_evidence_refusals(source, exposed_openapi))
@@ -10274,7 +11323,7 @@ def test_global_control_evidence_rows_cannot_gain_customer_exposure() -> None:
 
 def test_customer_openapi_rejects_partial_raw_identity_backup_capture() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     exposed_fields = {"accepted_object_ref", "accepted_object_version", "realm_slugs"}
     openapi["paths"]["/identity-backup-capture-debug"] = {
         "get": {
@@ -10297,7 +11346,7 @@ def test_customer_openapi_rejects_partial_raw_identity_backup_capture() -> None:
             },
         }
     }
-    refusals = global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+    refusals = global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     assert (
         "customer OpenAPI exposes raw identity-backup fields: "
         "accepted_object_ref, accepted_object_version, realm_slugs"
@@ -10306,7 +11355,7 @@ def test_customer_openapi_rejects_partial_raw_identity_backup_capture() -> None:
 
 def test_customer_openapi_fails_closed_on_external_reference() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/external-schema"] = {
         "get": {
             "operationId": "getExternalSchema",
@@ -10322,7 +11371,7 @@ def test_customer_openapi_fails_closed_on_external_reference() -> None:
             },
         }
     }
-    refusals = global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+    refusals = global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     assert (
         "customer OpenAPI cannot be inspected: external OpenAPI reference is not inspectable: "
         "https://example.invalid/raw-backup.yaml"
@@ -10331,7 +11380,7 @@ def test_customer_openapi_fails_closed_on_external_reference() -> None:
 
 def test_customer_openapi_rejects_raw_identity_backup_closure_fields() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     exposed_fields = {
         "cutoff_generation",
         "manifest_ref",
@@ -10359,7 +11408,7 @@ def test_customer_openapi_rejects_raw_identity_backup_closure_fields() -> None:
             },
         }
     }
-    refusals = global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+    refusals = global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     assert (
         "customer OpenAPI exposes raw identity-backup fields: cutoff_generation, manifest_ref, "
         "realm_absence_evidence_ref, realm_deletion_evidence_ref"
@@ -10368,7 +11417,7 @@ def test_customer_openapi_rejects_raw_identity_backup_closure_fields() -> None:
 
 def test_customer_openapi_requires_registered_provenance_for_generation() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["components"]["schemas"]["OpaqueEpoch"] = {
         "type": "object",
         "properties": {"generation": {"type": "integer"}, "label": {"type": "string"}},
@@ -10388,8 +11437,7 @@ def test_customer_openapi_requires_registered_provenance_for_generation() -> Non
     }
     assert (
         "customer OpenAPI schema uses provenance-required fields without a registered projection: "
-        "generation"
-        in global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+        "generation" in global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     )
     documentation_mutant = replace_clause(
         source,
@@ -10403,7 +11451,7 @@ def test_customer_openapi_requires_registered_provenance_for_generation() -> Non
 
 def test_customer_openapi_allows_ambiguous_non_generation_field() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/initialization-status"] = {
         "get": {
             "operationId": "getInitializationStatus",
@@ -10422,12 +11470,12 @@ def test_customer_openapi_allows_ambiguous_non_generation_field() -> None:
             },
         }
     }
-    assert global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False)) == []
+    assert global_control_evidence_refusals(source, _dump_openapi_mutant(openapi)) == []
 
 
 def test_customer_openapi_rejects_dynamic_sensitive_property_names() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/dynamic-properties"] = {
         "get": {
             "operationId": "getDynamicProperties",
@@ -10448,7 +11496,7 @@ def test_customer_openapi_rejects_dynamic_sensitive_property_names() -> None:
     }
     assert (
         "customer OpenAPI dynamically exposes sensitive identity-backup fields: generation"
-        in global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+        in global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     )
 
 
@@ -10708,7 +11756,7 @@ def test_customer_openapi_rejects_schema_named_dynamic_sensitive_fields(
     schema: dict[str, object],
 ) -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/named-dynamic-properties"] = {
         "get": {
             "operationId": "getNamedDynamicProperties",
@@ -10720,7 +11768,7 @@ def test_customer_openapi_rejects_schema_named_dynamic_sensitive_fields(
             },
         }
     }
-    refusals = global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+    refusals = global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     assert any(
         refusal.startswith("customer OpenAPI dynamically exposes sensitive identity-backup fields:")
         and "generation" in refusal
@@ -10730,7 +11778,7 @@ def test_customer_openapi_rejects_schema_named_dynamic_sensitive_fields(
 
 def test_customer_openapi_resolves_dynamic_sensitive_name_schema_references() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["components"]["schemas"]["SensitivePropertyName"] = {"enum": ["generation"]}
     openapi["paths"]["/referenced-dynamic-properties"] = {
         "get": {
@@ -10753,7 +11801,7 @@ def test_customer_openapi_resolves_dynamic_sensitive_name_schema_references() ->
             },
         }
     }
-    refusals = global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+    refusals = global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     assert any(
         refusal.startswith("customer OpenAPI dynamically exposes sensitive identity-backup fields:")
         and "generation" in refusal
@@ -10858,7 +11906,7 @@ def test_customer_openapi_allows_generic_free_form_metadata_maps(
     metadata_schema: dict[str, object],
 ) -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/generic-metadata"] = {
         "get": {
             "operationId": "getGenericMetadata",
@@ -10877,12 +11925,12 @@ def test_customer_openapi_allows_generic_free_form_metadata_maps(
             },
         }
     }
-    assert global_control_evidence_refusals(source, dump_yaml(openapi)) == []
+    assert global_control_evidence_refusals(source, _dump_openapi_mutant(openapi)) == []
 
 
 def test_customer_openapi_inspects_encoded_content_schema() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/encoded-backup-state"] = {
         "get": {
             "operationId": "getEncodedBackupState",
@@ -10910,14 +11958,13 @@ def test_customer_openapi_inspects_encoded_content_schema() -> None:
     }
     assert (
         "customer OpenAPI schema uses provenance-required fields without a registered projection: "
-        "generation"
-        in global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+        "generation" in global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     )
 
 
 def test_customer_openapi_inspects_unevaluated_array_items() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/extended-backup-state"] = {
         "get": {
             "operationId": "getExtendedBackupState",
@@ -10945,8 +11992,7 @@ def test_customer_openapi_inspects_unevaluated_array_items() -> None:
     }
     assert (
         "customer OpenAPI schema uses provenance-required fields without a registered projection: "
-        "generation"
-        in global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+        "generation" in global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     )
 
 
@@ -10954,7 +12000,7 @@ def test_customer_openapi_projection_registry_fails_closed() -> None:
     source = MODEL.read_text(encoding="utf-8")
 
     def document(schema: Mapping[str, object]) -> str:
-        openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+        openapi = _base_openapi_document()
         openapi["paths"]["/projection-probe"] = {
             "get": {
                 "operationId": "getProjectionProbe",
@@ -10966,7 +12012,7 @@ def test_customer_openapi_projection_registry_fails_closed() -> None:
                 },
             }
         }
-        return dump_yaml(openapi, sort_keys=False)
+        return _dump_openapi_mutant(openapi)
 
     unknown = {
         "type": "object",
@@ -11010,7 +12056,7 @@ def test_customer_openapi_projection_registry_fails_closed() -> None:
 
 def test_customer_openapi_projection_marker_cannot_spoof_an_authorised_surface() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/identity-backup/generation"] = {
         "get": {
             "operationId": "getReleaseGeneration",
@@ -11033,7 +12079,7 @@ def test_customer_openapi_projection_marker_cannot_spoof_an_authorised_surface()
             },
         }
     }
-    refusals = global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+    refusals = global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     assert (
         "customer OpenAPI projection release-generation-v1 is outside its exact "
         "operation/surface binding" in refusals
@@ -11042,7 +12088,7 @@ def test_customer_openapi_projection_marker_cannot_spoof_an_authorised_surface()
     closure_fields = OPENAPI_PROJECTION_POLICIES["deletion-certificate-identity-backup-closure-v1"][
         "fields"
     ]
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/deletion-certificate-safe-backup-projection"] = {
         "get": {
             "operationId": "getDeletionCertificateSafeBackupProjection",
@@ -11067,7 +12113,7 @@ def test_customer_openapi_projection_marker_cannot_spoof_an_authorised_surface()
             },
         }
     }
-    refusals = global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+    refusals = global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     assert (
         "customer OpenAPI projection deletion-certificate-identity-backup-closure-v1 is outside "
         "its structural location" in refusals
@@ -11079,7 +12125,7 @@ def test_customer_openapi_projection_requires_its_exact_schema_location(
     misplacement: str,
 ) -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     closure_fields = OPENAPI_PROJECTION_POLICIES["deletion-certificate-identity-backup-closure-v1"][
         "fields"
     ]
@@ -11133,7 +12179,7 @@ def test_customer_openapi_projection_requires_its_exact_schema_location(
     assert (
         "customer OpenAPI projection deletion-certificate-identity-backup-closure-v1 is outside "
         "its structural location"
-        in global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+        in global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     )
 
 
@@ -11145,7 +12191,7 @@ def test_customer_openapi_rejects_generation_projection_missing_one_field(
     missing_field: str,
 ) -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     fields = FORBIDDEN_CUSTOMER_BACKUP_SCHEMA_SIGNATURES["generation"] - {missing_field}
     openapi["components"]["schemas"]["EpochSlice"] = {
         "type": "object",
@@ -11166,13 +12212,13 @@ def test_customer_openapi_rejects_generation_projection_missing_one_field(
     }
     assert (
         "customer OpenAPI exposes a complete or near-complete raw identity-backup generation row"
-        in global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+        in global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     )
 
 
 def test_customer_openapi_rejects_generation_fields_split_across_nested_objects() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/nested-epoch"] = {
         "get": {
             "operationId": "getNestedEpoch",
@@ -11206,13 +12252,13 @@ def test_customer_openapi_rejects_generation_fields_split_across_nested_objects(
     }
     assert (
         "customer OpenAPI exposes a complete or near-complete raw identity-backup generation row"
-        in global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+        in global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     )
 
 
 def test_customer_openapi_rejects_opaque_generation_pair() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/shared-epoch"] = {
         "get": {
             "operationId": "getSharedEpoch",
@@ -11236,14 +12282,13 @@ def test_customer_openapi_rejects_opaque_generation_pair() -> None:
     }
     assert (
         "customer OpenAPI schema uses provenance-required fields without a registered projection: "
-        "generation"
-        in global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+        "generation" in global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     )
 
 
 def test_customer_openapi_allows_unrelated_same_name_fields_and_literal_examples() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["components"]["schemas"]["ReleaseGeneration"] = {
         "type": "object",
         "x-kodera-projection": "release-generation-v1",
@@ -11306,7 +12351,7 @@ def test_customer_openapi_allows_unrelated_same_name_fields_and_literal_examples
             }
         }
     }
-    assert global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False)) == []
+    assert global_control_evidence_refusals(source, _dump_openapi_mutant(openapi)) == []
 
 
 @pytest.mark.parametrize(
@@ -11321,7 +12366,7 @@ def test_customer_openapi_allows_exhaustive_integer_bound_partitions(
     condition: dict[str, object], complement: dict[str, object]
 ) -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/integer-partition-forbidden"] = {
         "get": {
             "operationId": "getIntegerPartitionForbidden",
@@ -11353,7 +12398,7 @@ def test_customer_openapi_allows_exhaustive_integer_bound_partitions(
             },
         }
     }
-    assert global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False)) == []
+    assert global_control_evidence_refusals(source, _dump_openapi_mutant(openapi)) == []
 
 
 @pytest.mark.parametrize(
@@ -11953,7 +12998,7 @@ def test_customer_openapi_allows_schemas_that_forbid_sensitive_fields(
     schema: dict[str, object],
 ) -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["components"]["schemas"]["RetentionTestString"] = {"type": "string"}
     openapi["components"]["schemas"]["RetentionTestMinFive"] = {"minLength": 5}
     openapi["paths"]["/sensitive-field-forbidden"] = {
@@ -11967,7 +13012,7 @@ def test_customer_openapi_allows_schemas_that_forbid_sensitive_fields(
             },
         }
     }
-    assert global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False)) == []
+    assert global_control_evidence_refusals(source, _dump_openapi_mutant(openapi)) == []
 
 
 @pytest.mark.parametrize(
@@ -12114,7 +13159,7 @@ def test_customer_openapi_requires_provenance_when_property_schema_is_reachable(
     property_schema: dict[str, object],
 ) -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/provenance-sibling-probe"] = {
         "get": {
             "operationId": "getProvenanceSiblingProbe",
@@ -12136,14 +13181,13 @@ def test_customer_openapi_requires_provenance_when_property_schema_is_reachable(
     }
     assert (
         "customer OpenAPI schema uses provenance-required fields without a registered projection: "
-        "generation"
-        in global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+        "generation" in global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     )
 
 
 def test_customer_openapi_allows_referenced_false_sensitive_property() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["components"]["schemas"]["Never"] = False
     openapi["paths"]["/referenced-sensitive-field-forbidden"] = {
         "get": {
@@ -12166,12 +13210,12 @@ def test_customer_openapi_allows_referenced_false_sensitive_property() -> None:
             },
         }
     }
-    assert global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False)) == []
+    assert global_control_evidence_refusals(source, _dump_openapi_mutant(openapi)) == []
 
 
 def test_customer_openapi_resolves_multihop_name_schema_that_forbids_sensitive_field() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["components"]["schemas"]["NoGenerationName"] = {"not": {"const": "generation"}}
     openapi["components"]["schemas"]["MetadataName"] = {
         "$ref": "#/components/schemas/NoGenerationName"
@@ -12195,12 +13239,12 @@ def test_customer_openapi_resolves_multihop_name_schema_that_forbids_sensitive_f
             },
         }
     }
-    assert global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False)) == []
+    assert global_control_evidence_refusals(source, _dump_openapi_mutant(openapi)) == []
 
 
 def test_customer_openapi_keeps_registered_provenance_per_composition_branch() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["components"]["schemas"]["ReleaseGeneration"] = {
         "type": "object",
         "x-kodera-projection": "release-generation-v1",
@@ -12238,7 +13282,7 @@ def test_customer_openapi_keeps_registered_provenance_per_composition_branch() -
             },
         }
     }
-    assert global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False)) == []
+    assert global_control_evidence_refusals(source, _dump_openapi_mutant(openapi)) == []
 
 
 @pytest.mark.parametrize(
@@ -12249,7 +13293,7 @@ def test_customer_openapi_keeps_branch_provenance_through_a_referenced_compositi
     reference_keyword: str, composition_keyword: str
 ) -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["components"]["schemas"]["ReleaseGeneration"] = {
         "type": "object",
         "x-kodera-projection": "release-generation-v1",
@@ -12288,12 +13332,12 @@ def test_customer_openapi_keeps_branch_provenance_through_a_referenced_compositi
             },
         }
     }
-    assert global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False)) == []
+    assert global_control_evidence_refusals(source, _dump_openapi_mutant(openapi)) == []
 
 
 def test_customer_openapi_allows_a_statically_exclusive_any_of_projection() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/release-generation"] = {
         "get": {
             "operationId": "getReleaseGeneration",
@@ -12330,12 +13374,12 @@ def test_customer_openapi_allows_a_statically_exclusive_any_of_projection() -> N
             },
         }
     }
-    assert global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False)) == []
+    assert global_control_evidence_refusals(source, _dump_openapi_mutant(openapi)) == []
 
 
 def test_customer_openapi_resolves_referenced_closed_shapes_for_exclusive_any_of() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["components"]["schemas"]["ClosedReleaseGeneration"] = {
         "type": "object",
         "x-kodera-projection": "release-generation-v1",
@@ -12382,12 +13426,12 @@ def test_customer_openapi_resolves_referenced_closed_shapes_for_exclusive_any_of
             },
         }
     }
-    assert global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False)) == []
+    assert global_control_evidence_refusals(source, _dump_openapi_mutant(openapi)) == []
 
 
 def test_customer_openapi_any_of_cannot_launder_a_sibling_projection() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["paths"]["/release-generation"] = {
         "get": {
             "operationId": "getReleaseGeneration",
@@ -12423,8 +13467,7 @@ def test_customer_openapi_any_of_cannot_launder_a_sibling_projection() -> None:
     }
     assert (
         "customer OpenAPI schema uses provenance-required fields without a registered projection: "
-        "generation"
-        in global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+        "generation" in global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     )
 
 
@@ -12433,7 +13476,7 @@ def test_customer_openapi_projection_rejects_an_open_alternative_sibling(
     composition_keyword: str,
 ) -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     fallback: dict[str, object] = {
         "type": "object",
         "properties": {"unavailable": {"type": "boolean"}},
@@ -12479,13 +13522,13 @@ def test_customer_openapi_projection_rejects_an_open_alternative_sibling(
     }
     assert (
         "customer OpenAPI projection release-generation-v1 has an unsafe alternative sibling"
-        in global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+        in global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     )
 
 
 def test_customer_openapi_inspects_top_level_webhook_schemas() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     signature = FORBIDDEN_CUSTOMER_BACKUP_SCHEMA_SIGNATURES["generation"]
     openapi["webhooks"] = {
         "backupStatus": {
@@ -12512,13 +13555,13 @@ def test_customer_openapi_inspects_top_level_webhook_schemas() -> None:
     }
     assert (
         "customer OpenAPI exposes a complete or near-complete raw identity-backup generation row"
-        in global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+        in global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     )
 
 
 def test_customer_openapi_allows_exact_safe_final_organisation_projection() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     closure_fields = {
         "id",
         "organisation_id",
@@ -12580,7 +13623,7 @@ def test_customer_openapi_allows_exact_safe_final_organisation_projection() -> N
             },
         }
     }
-    assert global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False)) == []
+    assert global_control_evidence_refusals(source, _dump_openapi_mutant(openapi)) == []
 
     for field, value in (
         ("type", "string"),
@@ -12590,7 +13633,7 @@ def test_customer_openapi_allows_exact_safe_final_organisation_projection() -> N
         ("unevaluatedProperties", True),
         ("required", sorted(closure_fields)[:-1]),
     ):
-        open_projection_mutant = load_yaml(dump_yaml(openapi, sort_keys=False))
+        open_projection_mutant = deepcopy(openapi)
         open_projection_mutant["paths"]["/deletion-certificate-safe-backup-projection"]["get"][
             "responses"
         ]["200"]["content"]["application/json"]["schema"]["properties"]["closure"][field] = value
@@ -12598,24 +13641,24 @@ def test_customer_openapi_allows_exact_safe_final_organisation_projection() -> N
             "customer OpenAPI projection deletion-certificate-identity-backup-closure-v1 is not "
             "a closed required object"
             in global_control_evidence_refusals(
-                source, dump_yaml(open_projection_mutant, sort_keys=False)
+                source, _dump_openapi_mutant(open_projection_mutant)
             )
         )
 
-    missing_type_mutant = load_yaml(dump_yaml(openapi, sort_keys=False))
+    missing_type_mutant = deepcopy(openapi)
     missing_type_mutant["paths"]["/deletion-certificate-safe-backup-projection"]["get"][
         "responses"
     ]["200"]["content"]["application/json"]["schema"]["properties"]["closure"].pop("type")
     assert (
         "customer OpenAPI projection deletion-certificate-identity-backup-closure-v1 is not "
         "a closed required object"
-        in global_control_evidence_refusals(source, dump_yaml(missing_type_mutant, sort_keys=False))
+        in global_control_evidence_refusals(source, _dump_openapi_mutant(missing_type_mutant))
     )
 
     response_schema = openapi["paths"]["/deletion-certificate-safe-backup-projection"]["get"][
         "responses"
     ]["200"]["content"]["application/json"]["schema"]
-    closure_mutant = load_yaml(dump_yaml(openapi, sort_keys=False))
+    closure_mutant = deepcopy(openapi)
     closure_mutant["paths"]["/deletion-certificate-safe-backup-projection"]["get"]["responses"][
         "200"
     ]["content"]["application/json"]["schema"]["properties"]["closure"]["properties"].pop(
@@ -12624,10 +13667,10 @@ def test_customer_openapi_allows_exact_safe_final_organisation_projection() -> N
     assert (
         "customer OpenAPI projection deletion-certificate-identity-backup-closure-v1 does not "
         "match its exact field set"
-        in global_control_evidence_refusals(source, dump_yaml(closure_mutant, sort_keys=False))
+        in global_control_evidence_refusals(source, _dump_openapi_mutant(closure_mutant))
     )
 
-    capture_mutant = load_yaml(dump_yaml(openapi, sort_keys=False))
+    capture_mutant = deepcopy(openapi)
     capture_mutant["paths"]["/deletion-certificate-safe-backup-projection"]["get"]["responses"][
         "200"
     ]["content"]["application/json"]["schema"]["properties"]["captures"]["items"]["properties"].pop(
@@ -12636,13 +13679,13 @@ def test_customer_openapi_allows_exact_safe_final_organisation_projection() -> N
     assert (
         "customer OpenAPI projection deletion-certificate-identity-backup-capture-v1 does not "
         "match its exact field set"
-        in global_control_evidence_refusals(source, dump_yaml(capture_mutant, sort_keys=False))
+        in global_control_evidence_refusals(source, _dump_openapi_mutant(capture_mutant))
     )
 
 
 def test_customer_openapi_dynamic_reference_is_resolved_or_failed_closed() -> None:
     source = MODEL.read_text(encoding="utf-8")
-    openapi = load_yaml(OPENAPI.read_text(encoding="utf-8"))
+    openapi = _base_openapi_document()
     openapi["components"]["schemas"]["IdentityBackupGenerationDebug"] = {
         "type": "object",
         "properties": {
@@ -12670,7 +13713,7 @@ def test_customer_openapi_dynamic_reference_is_resolved_or_failed_closed() -> No
             },
         }
     }
-    local_refusals = global_control_evidence_refusals(source, dump_yaml(openapi, sort_keys=False))
+    local_refusals = global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     assert (
         "customer OpenAPI exposes a complete or near-complete raw identity-backup generation row"
         in local_refusals
@@ -12679,9 +13722,7 @@ def test_customer_openapi_dynamic_reference_is_resolved_or_failed_closed() -> No
     openapi["paths"]["/dynamic-generation"]["get"]["responses"]["200"]["content"][
         "application/json"
     ]["schema"] = {"$dynamicRef": "https://example.invalid/raw-backup.yaml"}
-    external_refusals = global_control_evidence_refusals(
-        source, dump_yaml(openapi, sort_keys=False)
-    )
+    external_refusals = global_control_evidence_refusals(source, _dump_openapi_mutant(openapi))
     assert (
         "customer OpenAPI cannot be inspected: external OpenAPI reference is not inspectable: "
         "https://example.invalid/raw-backup.yaml"
