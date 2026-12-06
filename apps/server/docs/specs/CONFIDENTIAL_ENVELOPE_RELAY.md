@@ -12,8 +12,13 @@ verifying admitted device identities.
 The `/api/v1/organisations/{organisation_id}/confidential/...` routes require a verified customer
 token, an enabled persisted identity, an active accepted membership in the exact organisation,
 and current workspace/channel authority. Staff and cross-organisation requests fail closed.
-The customer route graph mounts the adapter. The operator gate defaults to disabled, and every
-operation returns a service-unavailable response before authentication or effects while disabled.
+The customer route graph mounts the adapter. The operator gate defaults to disabled. While it is
+disabled, every route under `/api/v1/organisations/{organisation_id}/confidential/` returns the
+same `503 service-unavailable`, from `ConfidentialGateMiddleware` at the edge
+(`apps/e2ee/api/gate.py`). That covers every relay operation, the signed outcome read, discovery,
+verification bundles and key backups. The answer comes before bearer verification, the mutation bucket's charge, the
+guest-scope middleware and any view, so nothing is authenticated, charged, read or kept. Each
+view also refuses on its own.
 No token-supplied role or caller-supplied membership identifier grants authority.
 
 Self-retirement requires current room visibility and a valid device proof. It remains available

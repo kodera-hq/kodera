@@ -11,14 +11,18 @@ client address and how it keeps a caller's request id apart from its own. The co
 
 ## 1. Order
 
-`config/settings/base.py` installs three middlewares first, in this order, for every profile that
+`config/settings/base.py` installs four middlewares first, in this order, for every profile that
 serves HTTP:
 
 1. `CallerRequestIdMiddleware` ([`TRUSTED_EDGE.md`](TRUSTED_EDGE.md) §3): every later answer carries
    a safe request id.
 2. `ConsoleCorsMiddleware` (§3): outside everything else that can answer, so that an answer made
    before any view, a `429` included, is one the Console can read.
-3. `MutationRateLimitMiddleware` (§2): before any view, so that a refused write reaches no handler.
+3. `ConfidentialGateMiddleware` (`apps/e2ee/api/gate.py`): while the confidential relay is off,
+   every route under `/api/v1/organisations/{id}/confidential/` answers `503` here, so no bearer is
+   verified and no principal is charged for it
+   ([`CONFIDENTIAL_ENVELOPE_RELAY.md`](CONFIDENTIAL_ENVELOPE_RELAY.md)).
+4. `MutationRateLimitMiddleware` (§2): before any view, so that a refused write reaches no handler.
 
 The two profiles that serve no HTTP (`deploy_operator`, `deploy_worker`) install no middleware; no
 other settings module names `MIDDLEWARE`.

@@ -450,6 +450,7 @@ def assert_image_boundary(ignore):
         "!apps/e2ee/selectors.py",
         "!apps/e2ee/services.py",
         "!apps/e2ee/api/__init__.py",
+        "!apps/e2ee/api/gate.py",
         "!apps/e2ee/api/http.py",
         "!apps/e2ee/api/responses.py",
         "!apps/e2ee/api/urls.py",
