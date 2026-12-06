@@ -425,6 +425,7 @@ def test_http_package_claim_commit_retirement_and_rekey_under_real_writer_role(r
             "commitSequence",
             "headSequence",
             "deviceIds",
+            "commitSha256",
         }
         marker = Envelope.objects.get(pk=result["commitEnvelopeId"])
         assert str(marker.room_id) == str(relay[6]) and str(marker.sender_id) == owner
@@ -444,9 +445,11 @@ def test_http_package_claim_commit_retirement_and_rekey_under_real_writer_role(r
             key=commit_key,
             room=True,
         )
+        # A commit or claim is answered again from Core's ground truth, never from a stored
+        # response: the accepted commit is the same answer, with no replay marker.
         assert replayed_commit.status_code == 201
-        assert replayed_commit["Idempotency-Replayed"] == "true"
-        assert replayed_commit.content == committed.content
+        assert "Idempotency-Replayed" not in replayed_commit
+        assert replayed_commit.json() == committed.json()
         assert Envelope.objects.count() == envelope_count
         same_claim = post(
             relay,
@@ -457,8 +460,11 @@ def test_http_package_claim_commit_retirement_and_rekey_under_real_writer_role(r
             key=claim_key,
             room=True,
         )
-        assert same_claim.status_code == 200 and same_claim.content == claimed.content
-        assert same_claim["Idempotency-Replayed"] == "true"
+        # The commit took the claimed package's bytes: the same claim is still accepted, and
+        # its package is gone (410), never the old bytes.
+        assert same_claim.status_code == 410
+        assert same_claim.json()["type"].endswith("/package-unavailable")
+        assert "Idempotency-Replayed" not in same_claim
         welcome = http[0].get(
             path(relay, room + "envelopes"),
             {"deviceId": peer},

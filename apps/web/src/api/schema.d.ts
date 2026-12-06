@@ -4401,7 +4401,7 @@ export interface paths {
         put?: never;
         /**
          * ClaimConfidentialKeyPackage
-         * @description Claim one eligible target device package once, bound to this room, current epoch and claimant. At most one claim is admitted for a target device in the same room and epoch; a duplicate claim under a new idempotency key returns 409. Only an admitted owner/admin can claim; concurrent claimants never receive the same package. A successful same-key retry may return its original public package only while current caller and target authority hold. Current accepted membership and enabled identity are checked before any effect or replay metadata. Room-scoped operations additionally require explicit device admission and current channel visibility. Staff has no override. Device proof is possession, not human identity verification. Application publication observes mute/read-only policy and blocks until revoked leaves have been removed by an accepted next-epoch Commit. Busy privacy or authority fences fail closed with a transient 503. This operator-gated foundation does not qualify browser/native encryption or media transforms. A verified customer JWT and Ed25519 proof from the registration key or existing registered device are both required. The proof signs UTF-8 bytes: kodera-e2ee-relay-v1, then one NUL byte, then compact JSON [operation,organisation UUID,current membership UUID,room UUID or null,unsigned body]. Object keys are lexicographically sorted; comma and colon separators contain no whitespace. Strings use ASCII JSON escapes and forward slashes are not escaped. Integer fields use plain decimal notation, arrays retain their supplied order, and signature is omitted from unsigned body. All binary fields use canonical padded standard base64. Duplicate JSON keys, unknown fields, non-finite numbers and bodies over 786432 bytes are refused. Signing operation is claim-key-package. Resource coordinate is the path room UUID. The required signed epoch must equal the current room epoch; stale epochs return 409.
+         * @description Claim one eligible target device package once, bound to this room, current epoch and claimant. At most one claim is admitted for a target device in the same room and epoch; the same claimant device asking again, under any key, gets the same package, and another claimant gets 409. Only an admitted owner/admin can claim; concurrent claimants never receive the same package. A retry is never answered from a stored response: it is resolved again, under its key or any other, from Core's ground truth for the signed request. Current accepted membership and enabled identity are checked before any effect or replay metadata. Room-scoped operations additionally require explicit device admission and current channel visibility. Staff has no override. Device proof is possession, not human identity verification. Application publication observes mute/read-only policy and blocks until revoked leaves have been removed by an accepted next-epoch Commit. Busy privacy or authority fences fail closed with a transient 503. This operator-gated foundation does not qualify browser/native encryption or media transforms. A verified customer JWT and Ed25519 proof from the registration key or existing registered device are both required. The proof signs UTF-8 bytes: kodera-e2ee-relay-v1, then one NUL byte, then compact JSON [operation,organisation UUID,current membership UUID,room UUID or null,unsigned body]. Object keys are lexicographically sorted; comma and colon separators contain no whitespace. Strings use ASCII JSON escapes and forward slashes are not escaped. Integer fields use plain decimal notation, arrays retain their supplied order, and signature is omitted from unsigned body. All binary fields use canonical padded standard base64. Duplicate JSON keys, unknown fields, non-finite numbers and bodies over 786432 bytes are refused. Signing operation is claim-key-package. Resource coordinate is the path room UUID. The required signed epoch must equal the current room epoch; stale epochs return 409. Idempotency-Key must be a canonical lower-case UUID (400 otherwise, before any effect): readConfidentialOperation answers this claim by it. The key is checked before any admission, and admission, effect and any refusal record happen in one transaction. A device that takes no part in the room gets the same 404 as for an absent room, and nothing is recorded for it. A participant's refusal is recorded for this key and answered again to it. A claim Core accepted stays accepted and is never recorded as refused. Asked again, it is answered under current admission (a caller no longer allowed to claim gets 403, nothing recorded): once the target device is no longer active, a final 404; otherwise, once the room has passed its epoch, or the package bytes have expired or been taken, 410 package-unavailable. Another request under a key Core has decided is 422 without effect. An expired claim keeps its slot at its epoch: the claimer moves the room on (a self-update commit) and claims again at the next epoch. Past the bound of 64 kept refusals per device and room, a refusal is not given: 429 operation-cap, without effect, record or any other write, retryable under the same key.
          */
         post: operations["claimConfidentialKeyPackage"];
         delete?: never;
@@ -4421,7 +4421,7 @@ export interface paths {
         put?: never;
         /**
          * CommitConfidentialEpoch
-         * @description Atomically advance the expected epoch and admitted device roster. Only owner/admin may add a device or remove an otherwise eligible peer; any current admitted device may rotate or remove revoked leaves. Clients must cryptographically validate the opaque Commit and resulting roster before using keys. Current accepted membership and enabled identity are checked before any effect or replay metadata. Room-scoped operations additionally require explicit device admission and current channel visibility. Staff has no override. Device proof is possession, not human identity verification. Application publication observes mute/read-only policy and blocks until revoked leaves have been removed by an accepted next-epoch Commit. Busy privacy or authority fences fail closed with a transient 503. This operator-gated foundation does not qualify browser/native encryption or media transforms. A verified customer JWT and Ed25519 proof from the registration key or existing registered device are both required. The proof signs UTF-8 bytes: kodera-e2ee-relay-v1, then one NUL byte, then compact JSON [operation,organisation UUID,current membership UUID,room UUID or null,unsigned body]. Object keys are lexicographically sorted; comma and colon separators contain no whitespace. Strings use ASCII JSON escapes and forward slashes are not escaped. Integer fields use plain decimal notation, arrays retain their supplied order, and signature is omitted from unsigned body. All binary fields use canonical padded standard base64. Duplicate JSON keys, unknown fields, non-finite numbers and bodies over 786432 bytes are refused. Signing operation is commit-epoch. Resource coordinate is the path room UUID.
+         * @description Atomically advance the expected epoch and admitted device roster. Only owner/admin may add a device or remove an otherwise eligible peer; any current admitted device may rotate or remove revoked leaves. Clients must cryptographically validate the opaque Commit and resulting roster before using keys. Current accepted membership and enabled identity are checked before any effect or replay metadata. Room-scoped operations additionally require explicit device admission and current channel visibility. Staff has no override. Device proof is possession, not human identity verification. Application publication observes mute/read-only policy and blocks until revoked leaves have been removed by an accepted next-epoch Commit. Busy privacy or authority fences fail closed with a transient 503. This operator-gated foundation does not qualify browser/native encryption or media transforms. A verified customer JWT and Ed25519 proof from the registration key or existing registered device are both required. The proof signs UTF-8 bytes: kodera-e2ee-relay-v1, then one NUL byte, then compact JSON [operation,organisation UUID,current membership UUID,room UUID or null,unsigned body]. Object keys are lexicographically sorted; comma and colon separators contain no whitespace. Strings use ASCII JSON escapes and forward slashes are not escaped. Integer fields use plain decimal notation, arrays retain their supplied order, and signature is omitted from unsigned body. All binary fields use canonical padded standard base64. Duplicate JSON keys, unknown fields, non-finite numbers and bodies over 786432 bytes are refused. Signing operation is commit-epoch. Resource coordinate is the path room UUID. Idempotency-Key must be a canonical lower-case UUID (400 otherwise, before any effect): readConfidentialOperation answers this commit by its signed request. The key is checked before any admission, and admission, effect and any refusal record happen in one transaction; a retry is never answered from a stored response. Core recognises an accepted commit by its sender and its commit ciphertext at the next epoch, under any key and any outer signature, and answers it again under current admission (a signer no longer allowed to write gets 403, nothing recorded) without any other change, with the roster Core recorded for it. Without that evidence (a Megolm room, whose rosters Core does not record, or an MLS epoch carried over from before Core recorded them) the answer carries no roster: Core never asserts one it did not admit. Another request under a key Core has decided is 422 without effect. A device that takes no part in the room gets the same 404 as for an absent room, and nothing is recorded for it. A participant's refusal is final for those signed bytes under any key while the room has not passed their epoch; afterwards the epoch check refuses them. Past the bound of 64 kept refusals per device and room, a refusal is not given: 429 operation-cap, without effect, record or any other write, retryable under the same key. commitSha256 is the SHA-256 of the accepted commit ciphertext.
          */
         post: operations["commitConfidentialEpoch"];
         delete?: never;
@@ -4468,6 +4468,26 @@ export interface paths {
          * @description Append an opaque protocol Application at the exact current epoch. Never store plaintext, search content or media keys. A captured signature cannot append a second logical envelope under a new replay key. Current accepted membership and enabled identity are checked before any effect or replay metadata. Room-scoped operations additionally require explicit device admission and current channel visibility. Staff has no override. Device proof is possession, not human identity verification. Application publication observes mute/read-only policy and blocks until revoked leaves have been removed by an accepted next-epoch Commit. Busy privacy or authority fences fail closed with a transient 503. This operator-gated foundation does not qualify browser/native encryption or media transforms. A verified customer JWT and Ed25519 proof from the registration key or existing registered device are both required. The proof signs UTF-8 bytes: kodera-e2ee-relay-v1, then one NUL byte, then compact JSON [operation,organisation UUID,current membership UUID,room UUID or null,unsigned body]. Object keys are lexicographically sorted; comma and colon separators contain no whitespace. Strings use ASCII JSON escapes and forward slashes are not escaped. Integer fields use plain decimal notation, arrays retain their supplied order, and signature is omitted from unsigned body. All binary fields use canonical padded standard base64. Duplicate JSON keys, unknown fields, non-finite numbers and bodies over 786432 bytes are refused. Signing operation is send-application. Resource coordinate is the path room UUID.
          */
         post: operations["sendConfidentialEnvelope"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/organisations/{organisation_id}/confidential/rooms/{room_id}/operations/{operation_id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * ReadConfidentialOperation
+         * @description Read Core's outcome of this device's own epoch Commit or KeyPackage claim, at any time. The body carries the exact signed request the device sent under operation_id as its Idempotency-Key, and Core checks that request's device proof as it would for the relay POST, so only the device holding it can ask. This POST only reads; it takes no Idempotency-Key and is never replayed. accepted means Core accepted that request under any key (for a commit, the same commit ciphertext from this device at the next epoch, whatever the outer signature), with the resulting epoch, commit sequence and SHA-256 of the commit ciphertext, or the claimed KeyPackage and target device. It holds after the KeyPackage bytes are gone, and whatever the caller may do now; the read is historical, the POST applies current admission. The key's own record answers first, as for the POST, so a key Core bound to other signed bytes reads refused with status 422. refused with reason refused is a recorded refusal (for a commit, of those signed bytes under any key; for a claim, of this key). refused with reason superseded means the room has passed the request's epoch through a commit Core holds that is not these bytes, so they can never be accepted. Otherwise the answer is a uniform 404 not-found, the same for bytes Core knows nothing about (nothing recorded, the room still at or before the request's epoch, or the commit that passed it missing), for another device's request, and for a missing, bad or foreign device proof, which is checked before any lookup, and for a device that takes no part in the room, whether or not the room exists; publishing the same request again under the same key decides it. The read writes and locks nothing (no replay entry, nonce, refusal, counter, rekey barrier or room timestamp; no privacy fence, workspace, organisation or room lock, so it never waits on a writer and never answers 503 for one) and the proof has no freshness window, so the same body reads the same answer later. A discriminator or request of the wrong JSON type is 400. A refusal is kept while the room has not passed its request's epoch; one device keeps at most 64 refusals in one room, and past that bound Core refuses without effect or record with the retryable 429 operation-cap instead of a refusal it cannot keep. Current accepted membership and enabled identity are checked before any answer. Room-scoped operations additionally require explicit device admission and current channel visibility. Staff has no override.
+         */
+        post: operations["readConfidentialOperation"];
         delete?: never;
         options?: never;
         head?: never;
@@ -7491,6 +7511,7 @@ export interface components {
          *     | `payload-too-large` | 413 | body over the endpoint's limit | show the limit from `limit_bytes` |
          *     | `unsupported-media-type` | 415 | not `application/json` | a client bug |
          *     | `rate-limited` | 429 | bucket exhausted | back off for `Retry-After` seconds |
+         *     | `operation-cap` | 429 | a confidential commit or KeyPackage claim would be refused, but the device already holds the most refusals Core keeps in this room, so the refusal is neither recorded nor given | keep the request and retry it under the same key after `Retry-After`; never treat it as a refusal |
          *     | `invalid-state-transition` | 409 | the transition is not in the state machine's allowed table | show the current status and the ones in `allowed_states` |
          *     | `tenant-locked` | 409 | a job holds the tenant's advisory lock | wait for the job in `job_id` and poll it |
          *     | `quota-exceeded` | 409 | plan, capacity tier or provider quota would be exceeded | show the upgrade prompt |
@@ -7501,6 +7522,7 @@ export interface components {
          *     | `owner-claim-revoked` | 410 | the owner claim was revoked | same as expired |
          *     | `invitation-expired` | 410 | the invitation's `expires_at` has passed | tell the person to ask for a new invitation; do not retry |
          *     | `invitation-revoked` | 410 | an administrator revoked the invitation | same as expired |
+         *     | `package-unavailable` | 410 | a confidential KeyPackage claim Core accepted at an epoch the room has passed, or whose package bytes were since discarded: still accepted, never refused | claim again at the room's current epoch under a new key |
          *     | `owner-claim-consumed` | 409 | the owner claim was already consumed, and this is not a replay of the consuming request | the organisation has its owner; send the person to sign in normally |
          *     | `owner-claim-identity-mismatch` | 403 | the claim of this organisation is bound to another identity of the same realm | tell the person to sign in as the intended owner; do not retry |
          *     | `owner-claim-contact-unverified` | 403 | the caller's contact in the realm is not verified | send the person through verification, then retry with a new logical key |
@@ -7515,7 +7537,7 @@ export interface components {
          * @example https://kodera.io/problems/invalid-state-transition
          * @enum {string}
          */
-        ProblemType: "https://kodera.io/problems/validation-error" | "https://kodera.io/problems/malformed-request" | "https://kodera.io/problems/unauthenticated" | "https://kodera.io/problems/mfa-required" | "https://kodera.io/problems/forbidden" | "https://kodera.io/problems/identity-unknown" | "https://kodera.io/problems/not-found" | "https://kodera.io/problems/method-not-allowed" | "https://kodera.io/problems/conflict" | "https://kodera.io/problems/slug-taken" | "https://kodera.io/problems/order-in-progress" | "https://kodera.io/problems/invoice-issued" | "https://kodera.io/problems/billing-disabled" | "https://kodera.io/problems/billing-enabled" | "https://kodera.io/problems/tenant-exists" | "https://kodera.io/problems/idempotency-key-missing" | "https://kodera.io/problems/idempotency-key-reuse" | "https://kodera.io/problems/idempotency-key-in-flight" | "https://kodera.io/problems/precondition-failed" | "https://kodera.io/problems/precondition-required" | "https://kodera.io/problems/payload-too-large" | "https://kodera.io/problems/unsupported-media-type" | "https://kodera.io/problems/rate-limited" | "https://kodera.io/problems/invalid-state-transition" | "https://kodera.io/problems/tenant-locked" | "https://kodera.io/problems/quota-exceeded" | "https://kodera.io/problems/domain-verification-failed" | "https://kodera.io/problems/domain-state-conflict" | "https://kodera.io/problems/last-owner-protected" | "https://kodera.io/problems/owner-claim-expired" | "https://kodera.io/problems/owner-claim-revoked" | "https://kodera.io/problems/owner-claim-consumed" | "https://kodera.io/problems/invitation-expired" | "https://kodera.io/problems/invitation-revoked" | "https://kodera.io/problems/owner-claim-identity-mismatch" | "https://kodera.io/problems/owner-claim-contact-unverified" | "https://kodera.io/problems/payment-required" | "https://kodera.io/problems/subscription-required" | "https://kodera.io/problems/dpa-not-accepted" | "https://kodera.io/problems/not-implemented" | "https://kodera.io/problems/upstream-unavailable" | "https://kodera.io/problems/service-unavailable" | "https://kodera.io/problems/intake-closed" | "https://kodera.io/problems/internal-error";
+        ProblemType: "https://kodera.io/problems/validation-error" | "https://kodera.io/problems/malformed-request" | "https://kodera.io/problems/unauthenticated" | "https://kodera.io/problems/mfa-required" | "https://kodera.io/problems/forbidden" | "https://kodera.io/problems/identity-unknown" | "https://kodera.io/problems/not-found" | "https://kodera.io/problems/method-not-allowed" | "https://kodera.io/problems/conflict" | "https://kodera.io/problems/slug-taken" | "https://kodera.io/problems/order-in-progress" | "https://kodera.io/problems/invoice-issued" | "https://kodera.io/problems/billing-disabled" | "https://kodera.io/problems/billing-enabled" | "https://kodera.io/problems/tenant-exists" | "https://kodera.io/problems/idempotency-key-missing" | "https://kodera.io/problems/idempotency-key-reuse" | "https://kodera.io/problems/idempotency-key-in-flight" | "https://kodera.io/problems/precondition-failed" | "https://kodera.io/problems/precondition-required" | "https://kodera.io/problems/payload-too-large" | "https://kodera.io/problems/unsupported-media-type" | "https://kodera.io/problems/rate-limited" | "https://kodera.io/problems/operation-cap" | "https://kodera.io/problems/invalid-state-transition" | "https://kodera.io/problems/tenant-locked" | "https://kodera.io/problems/quota-exceeded" | "https://kodera.io/problems/domain-verification-failed" | "https://kodera.io/problems/domain-state-conflict" | "https://kodera.io/problems/last-owner-protected" | "https://kodera.io/problems/owner-claim-expired" | "https://kodera.io/problems/owner-claim-revoked" | "https://kodera.io/problems/owner-claim-consumed" | "https://kodera.io/problems/invitation-expired" | "https://kodera.io/problems/invitation-revoked" | "https://kodera.io/problems/package-unavailable" | "https://kodera.io/problems/owner-claim-identity-mismatch" | "https://kodera.io/problems/owner-claim-contact-unverified" | "https://kodera.io/problems/payment-required" | "https://kodera.io/problems/subscription-required" | "https://kodera.io/problems/dpa-not-accepted" | "https://kodera.io/problems/not-implemented" | "https://kodera.io/problems/upstream-unavailable" | "https://kodera.io/problems/service-unavailable" | "https://kodera.io/problems/intake-closed" | "https://kodera.io/problems/internal-error";
         /**
          * Problem
          * @description RFC 9457 problem document, served as `application/problem+json`. `title` and `detail` are
@@ -14558,16 +14580,20 @@ export interface components {
          *       "headSequence": 1,
          *       "deviceIds": [
          *         "01950000-0000-7000-8000-0000000000a2"
-         *       ]
+         *       ],
+         *       "commitSha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
          *     }
          */
         ConfidentialEpochCommitted: {
+            /** @description SHA-256 of the accepted commit ciphertext, so the client confirms only its own commit. */
+            commitSha256: string;
             epoch: number;
             /** Format: uuid */
             commitEnvelopeId: string;
             commitSequence: number;
             headSequence: number;
-            deviceIds: string[];
+            /** @description The roster Core admitted with this commit. Absent when an accepted commit is answered again and Core holds no accepted roster evidence for it (a Megolm room, or an MLS epoch carried over from before Core recorded rosters); the client then relies on the roster of its own staged commit, which commitSha256 binds. */
+            deviceIds?: string[];
         };
         /**
          * @description Examples use public zero-byte wire placeholders, not valid protocol ciphertext, private keys or cryptographic evidence.
@@ -14644,6 +14670,91 @@ export interface components {
              * @description Canonical padded standard base64; decoded size 16 through 262144 bytes.
              */
             ciphertext: string;
+            /** @description Commit and Welcome envelopes of an MLS room carry the devices accepted at the envelope's own epoch, so a member that was offline applies each membership change against that epoch's members rather than the head roster. Absent on application envelopes. */
+            roster?: components["schemas"]["ConfidentialDevice"][];
+        };
+        /**
+         * @description Examples use public zero-byte wire placeholders, not valid protocol ciphertext, private keys or cryptographic evidence.
+         * @example {
+         *       "operation": "claim-key-package",
+         *       "request": {
+         *         "epoch": 0,
+         *         "deviceId": "01950000-0000-7000-8000-0000000000a2",
+         *         "targetDeviceId": "01950000-0000-7000-8000-0000000000a3",
+         *         "signature": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="
+         *       }
+         *     }
+         */
+        ConfidentialOperationQuery: {
+            /**
+             * @description The signing operation of request.
+             * @enum {string}
+             */
+            operation: "commit-epoch" | "claim-key-package";
+            /** @description The exact signed request body the device sent under the operation's Idempotency-Key. */
+            request: components["schemas"]["ConfidentialEpochCommit"] | components["schemas"]["ConfidentialEpochTargetDevice"];
+        };
+        /**
+         * @description accepted is read from the signed commit envelope or the KeyPackage claim record, which outlive any refusal record. refused with reason refused comes from the refusal Core recorded. superseded is derived from the room epoch, the request's epoch and the commit Core holds for the next epoch. When Core knows nothing about the signed bytes there is no outcome body: the read answers 404. Examples use zero placeholders, not real digests.
+         * @example {
+         *       "idempotencyKey": "01950000-0000-7000-8000-0000000000e1",
+         *       "roomEpoch": 2,
+         *       "outcome": "accepted",
+         *       "operation": "commit",
+         *       "requestEpoch": 1,
+         *       "epoch": 2,
+         *       "commitSequence": 4,
+         *       "commitSha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+         *     }
+         * @example {
+         *       "idempotencyKey": "01950000-0000-7000-8000-0000000000e2",
+         *       "roomEpoch": 1,
+         *       "outcome": "accepted",
+         *       "operation": "claim",
+         *       "requestEpoch": 1,
+         *       "epoch": 1,
+         *       "targetDeviceId": "01950000-0000-7000-8000-0000000000a2",
+         *       "keyPackageId": "01950000-0000-7000-8000-0000000000b1"
+         *     }
+         * @example {
+         *       "idempotencyKey": "01950000-0000-7000-8000-0000000000e3",
+         *       "roomEpoch": 1,
+         *       "outcome": "refused",
+         *       "operation": "commit",
+         *       "requestEpoch": 1,
+         *       "reason": "refused",
+         *       "status": 403
+         *     }
+         * @example {
+         *       "idempotencyKey": "01950000-0000-7000-8000-0000000000e4",
+         *       "roomEpoch": 3,
+         *       "outcome": "refused",
+         *       "operation": "commit",
+         *       "requestEpoch": 1,
+         *       "reason": "superseded"
+         *     }
+         */
+        ConfidentialOperationOutcome: {
+            /** Format: uuid */
+            idempotencyKey: string;
+            roomEpoch: number;
+            /** @enum {string} */
+            outcome: "accepted" | "refused";
+            /** @enum {string} */
+            operation: "commit" | "claim";
+            /** @description The epoch the signed request names. */
+            requestEpoch: number;
+            /** @description For accepted, the epoch the commit produced or the epoch of the claim. */
+            epoch?: number;
+            commitSequence?: number;
+            commitSha256?: string;
+            /** Format: uuid */
+            targetDeviceId?: string;
+            /** Format: uuid */
+            keyPackageId?: string;
+            /** @enum {string} */
+            reason?: "refused" | "superseded";
+            status?: number;
         };
         /**
          * @description A protocol stream continuation, not a generic CursorPage. At most 100 envelopes and 512 KiB of raw ciphertext are returned. Continue with after=nextAfter while hasMore is true. Sequence gaps may belong to another device Welcome and do not grant access to it. New or rejoining devices receive no pre-admission history. Examples use public zero-byte wire placeholders, not valid protocol ciphertext, private keys or cryptographic evidence.
@@ -17048,6 +17159,15 @@ export interface components {
         BridgeId: string;
         /** @description Required compatibility header only for discoverRealm. Validate then discard. Every request is a fresh charged current lookup, including identical, different-body and concurrent reuse. This operation is explicitly exempt from generic 24-hour response replay, fingerprint, key-reuse and in-flight rules. No key or response is stored; no Idempotency-Replayed header or idempotency 409 is emitted. Other POST operations retain the generic IdempotencyKey parameter and rules. */
         DiscoveryCompatibilityKey: string;
+        /**
+         * @description The operation ID of a confidential commit or KeyPackage claim: a canonical lower-case UUID, generated once
+         *     per operation and kept across every retry of it. It is the Idempotency-Key, but Core keeps no replay entry for
+         *     it: every attempt is answered from Core's ground truth for its signed request, and readConfidentialOperation
+         *     answers the operation by it at any time. Any other key is refused with 400 before any admission or effect.
+         *     A key names one signed request: once Core has accepted or refused a request under it, another request under
+         *     the same key is refused with 422, without effect or record.
+         */
+        ConfidentialOperationKey: string;
         /**
          * @description Client-generated key that makes this `POST` safe to retry. Use a UUID v4 per user
          *     intention, not per HTTP attempt: the console generates it when the button is rendered and
@@ -27771,30 +27891,14 @@ export interface operations {
             query?: never;
             header: {
                 /**
-                 * @description Client-generated key that makes this `POST` safe to retry. Use a UUID v4 per user
-                 *     intention, not per HTTP attempt: the console generates it when the button is rendered and
-                 *     keeps it across retries. Retry with the **same** key only after a `5xx` or a network
-                 *     failure, when the outcome is unknown; after any `4xx` the answer is final for that key and
-                 *     is replayed as it was, so a new attempt, after the cause is fixed, takes a **new** key.
-                 *
-                 *     The API stores the key with a fingerprint of the request body for 24 hours. A replay with
-                 *     the same key and the same body returns the first response verbatim, including its status,
-                 *     with `Idempotency-Replayed: true`. A replay with the same key and a different body is
-                 *     refused with `idempotency-key-reuse`, carrying `first_seen_at`.
-                 *
-                 *     The key is 16 to 255 visible ASCII characters (`0x21`–`0x7E`: no space, no control
-                 *     character, nothing outside ASCII). A missing or empty header is
-                 *     `400 idempotency-key-missing`; any other value outside that rule is
-                 *     `400 malformed-request`, without `errors[]`, whose pointers address the body.
-                 *
-                 *     `x-kodera-client-generated` marks it as a value the **client** produces, not one the
-                 *     caller of a generated method has to pass in. A code generator that honours the extension
-                 *     emits a key per request instead of adding a mandatory argument to every `POST` method
-                 *     that takes it; one that ignores it still gets a required header, which is what the wire
-                 *     needs. The extension changes no wire behaviour and is documented in
-                 *     `docs/api/CONVENTIONS.md` §8.
+                 * @description The operation ID of a confidential commit or KeyPackage claim: a canonical lower-case UUID, generated once
+                 *     per operation and kept across every retry of it. It is the Idempotency-Key, but Core keeps no replay entry for
+                 *     it: every attempt is answered from Core's ground truth for its signed request, and readConfidentialOperation
+                 *     answers the operation by it at any time. Any other key is refused with 400 before any admission or effect.
+                 *     A key names one signed request: once Core has accepted or refused a request under it, another request under
+                 *     the same key is refused with 422, without effect or record.
                  */
-                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                "Idempotency-Key": components["parameters"]["ConfidentialOperationKey"];
             };
             path: {
                 organisation_id: components["parameters"]["OrganisationId"];
@@ -27853,6 +27957,26 @@ export interface operations {
                 };
             };
             409: components["responses"]["Conflict"];
+            /** @description The claim was accepted, but its KeyPackage bytes are no longer available. */
+            410: {
+                headers: {
+                    /**
+                     * @description `true` on a response replayed from the `Idempotency-Key` store (`docs/api/CONVENTIONS.md`
+                     *     §8), whatever its status, and sent on nothing else: never on a first answer, never on an
+                     *     operation that does not take `Idempotency-Key`. A shared response such as `Conflict`
+                     *     declares it because keyed `POST` operations use that response too; on a `GET`, `PATCH`,
+                     *     `DELETE`, `discoverRealm` or `previewInvitation` it is never present. Its value is never
+                     *     `false`.
+                     */
+                    "Idempotency-Replayed"?: "true";
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             422: components["responses"]["ValidationError"];
             429: components["responses"]["RateLimited"];
             /** @description Authentication, authority, validation, conflict, capacity or temporary contention refusal. */
@@ -27874,30 +27998,14 @@ export interface operations {
             query?: never;
             header: {
                 /**
-                 * @description Client-generated key that makes this `POST` safe to retry. Use a UUID v4 per user
-                 *     intention, not per HTTP attempt: the console generates it when the button is rendered and
-                 *     keeps it across retries. Retry with the **same** key only after a `5xx` or a network
-                 *     failure, when the outcome is unknown; after any `4xx` the answer is final for that key and
-                 *     is replayed as it was, so a new attempt, after the cause is fixed, takes a **new** key.
-                 *
-                 *     The API stores the key with a fingerprint of the request body for 24 hours. A replay with
-                 *     the same key and the same body returns the first response verbatim, including its status,
-                 *     with `Idempotency-Replayed: true`. A replay with the same key and a different body is
-                 *     refused with `idempotency-key-reuse`, carrying `first_seen_at`.
-                 *
-                 *     The key is 16 to 255 visible ASCII characters (`0x21`–`0x7E`: no space, no control
-                 *     character, nothing outside ASCII). A missing or empty header is
-                 *     `400 idempotency-key-missing`; any other value outside that rule is
-                 *     `400 malformed-request`, without `errors[]`, whose pointers address the body.
-                 *
-                 *     `x-kodera-client-generated` marks it as a value the **client** produces, not one the
-                 *     caller of a generated method has to pass in. A code generator that honours the extension
-                 *     emits a key per request instead of adding a mandatory argument to every `POST` method
-                 *     that takes it; one that ignores it still gets a required header, which is what the wire
-                 *     needs. The extension changes no wire behaviour and is documented in
-                 *     `docs/api/CONVENTIONS.md` §8.
+                 * @description The operation ID of a confidential commit or KeyPackage claim: a canonical lower-case UUID, generated once
+                 *     per operation and kept across every retry of it. It is the Idempotency-Key, but Core keeps no replay entry for
+                 *     it: every attempt is answered from Core's ground truth for its signed request, and readConfidentialOperation
+                 *     answers the operation by it at any time. Any other key is refused with 400 before any admission or effect.
+                 *     A key names one signed request: once Core has accepted or refused a request under it, another request under
+                 *     the same key is refused with 422, without effect or record.
                  */
-                "Idempotency-Key": components["parameters"]["IdempotencyKey"];
+                "Idempotency-Key": components["parameters"]["ConfidentialOperationKey"];
             };
             path: {
                 organisation_id: components["parameters"]["OrganisationId"];
@@ -28211,6 +28319,66 @@ export interface operations {
                      *     `false`.
                      */
                     "Idempotency-Replayed"?: "true";
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+            409: components["responses"]["Conflict"];
+            422: components["responses"]["ValidationError"];
+            429: components["responses"]["RateLimited"];
+            /** @description Authentication, authority, validation, conflict, capacity or temporary contention refusal. */
+            503: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    "Cache-Control"?: "no-store";
+                    "Retry-After"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    readConfidentialOperation: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                organisation_id: components["parameters"]["OrganisationId"];
+                room_id: string;
+                operation_id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ConfidentialOperationQuery"];
+            };
+        };
+        responses: {
+            /** @description The operation's recorded or derived outcome; no ciphertext or KeyPackage is returned. */
+            200: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    "Cache-Control"?: "no-store";
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ConfidentialOperationOutcome"];
+                };
+            };
+            400: components["responses"]["MalformedRequest"];
+            401: components["responses"]["Unauthenticated"];
+            403: components["responses"]["Forbidden"];
+            404: components["responses"]["NotFound"];
+            /** @description Authentication, authority, validation, conflict, capacity or temporary contention refusal. */
+            405: {
+                headers: {
                     "X-Request-Id": components["headers"]["XRequestId"];
                     "Cache-Control"?: "no-store";
                     [name: string]: unknown;
@@ -29746,7 +29914,28 @@ export interface operations {
                     "application/problem+json": components["schemas"]["Problem"];
                 };
             };
-            409: components["responses"]["Conflict"];
+            /** @description Supplied revision disagrees with the next consecutive bundle revision of the proving device. */
+            409: {
+                headers: {
+                    "X-Request-Id": components["headers"]["XRequestId"];
+                    /**
+                     * @description `true` on a response replayed from the `Idempotency-Key` store (`docs/api/CONVENTIONS.md`
+                     *     §8), whatever its status, and sent on nothing else: never on a first answer, never on an
+                     *     operation that does not take `Idempotency-Key`. A shared response such as `Conflict`
+                     *     declares it because keyed `POST` operations use that response too; on a `GET`, `PATCH`,
+                     *     `DELETE`, `discoverRealm` or `previewInvitation` it is never present. Its value is never
+                     *     `false`.
+                     */
+                    "Idempotency-Replayed"?: "true";
+                    "Cache-Control"?: "no-store";
+                    /** @description Next consecutive revision the server accepts for this device; absent when the revision space is exhausted. */
+                    "X-Kodera-Next-Verification-Revision"?: number;
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/problem+json": components["schemas"]["Problem"];
+                };
+            };
             422: components["responses"]["ValidationError"];
             429: components["responses"]["RateLimited"];
             /** @description Authentication, authority, validation, conflict, capacity or temporary contention refusal. */

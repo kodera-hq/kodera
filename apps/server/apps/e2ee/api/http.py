@@ -11,7 +11,17 @@ from django.core.exceptions import RequestDataTooBig
 from django.http import HttpRequest, HttpResponse
 
 from core.api import lanes
-from core.api.idempotency import StoredResponse, respond_once
+from core.api.idempotency import (
+    KEY_HEADER,
+    MALFORMED,
+    MISSING,
+    StoredResponse,
+    is_malformed,
+    is_missing,
+    problem as key_problem,
+    render,
+    respond_once,
+)
 from services.identity.access_tokens import TokenVerificationError
 from services.identity.trusted_issuers import verify_configured_token
 
@@ -38,7 +48,9 @@ def problem(failure: services.RefusalError, request_id: str) -> HttpResponse:
         404: "not-found",
         405: "method-not-allowed",
         409: "conflict",
+        410: "package-unavailable",
         422: "validation-error",
+        429: "operation-cap",
         503: "service-unavailable",
     }
     response = json_response(
@@ -53,7 +65,7 @@ def problem(failure: services.RefusalError, request_id: str) -> HttpResponse:
     response["Content-Type"] = "application/problem+json"
     if failure.status == 401:
         response["WWW-Authenticate"] = "Bearer"
-    if failure.status == 503:
+    if failure.status in (429, 503):
         response["Retry-After"] = "1"
     return response
 
@@ -70,7 +82,9 @@ def body(request: HttpRequest, operation: str) -> dict[str, Any]:
     def invalid_constant(_: str) -> None:
         raise services.RefusalError(400)
 
-    if request.content_type != "application/json" or len(request.body) > MAX_BODY:
+    # A signed read wraps the largest signed request it presents in a few bytes of JSON.
+    limit = MAX_BODY + 1024 if operation in SIGNED_READS else MAX_BODY
+    if request.content_type != "application/json" or len(request.body) > limit:
         raise services.RefusalError(400)
     try:
         value = json.loads(request.body, object_pairs_hook=unique, parse_constant=invalid_constant)
@@ -86,13 +100,20 @@ def body(request: HttpRequest, operation: str) -> dict[str, Any]:
     return value
 
 
-def query(request: HttpRequest) -> tuple[str, int]:
-    if set(request.GET) - {"deviceId", "after"} or any(
+READS = {"read-envelopes": "after"}
+# A POST that only reads: it carries a signed request as proof and is never replayed.
+SIGNED_READS = frozenset({"read-operation"})
+# Only these operations are decided under their Idempotency-Key, which must be a UUID.
+RECORDED = frozenset({"commit-epoch", "claim-key-package"})
+
+
+def query(request: HttpRequest, counter: str = "after") -> tuple[str, int]:
+    if set(request.GET) - {"deviceId", counter} or any(
         len(request.GET.getlist(key)) != 1 for key in request.GET
     ):
         raise services.RefusalError(422)
     device = request.GET.get("deviceId", "")
-    value = request.GET.get("after", "0")
+    value = request.GET.get(counter, "0")
     if not COUNTER.fullmatch(value) or int(value) > services.MAX_EPOCH:
         raise services.RefusalError(422)
     return device, int(value)
@@ -106,12 +127,13 @@ def serve(
     effect: Callable[..., dict[str, Any]],
     room_id: UUID | None = None,
     status: int = 200,
+    path: dict[str, Any] | None = None,
 ) -> HttpResponse:
     request_id = responses.request_id(request)
     try:
         if getattr(settings, "KODERA_E2EE_RELAY_ENABLED", False) is not True:
             raise services.RefusalError(503)
-        expected = "GET" if operation == "read-envelopes" else "POST"
+        expected = "GET" if operation in READS else "POST"
         if request.method != expected:
             response = problem(services.RefusalError(405), request_id)
             response["Allow"] = expected
@@ -126,8 +148,31 @@ def serve(
         if room_id is not None:
             arguments["room_id"] = room_id
         if expected == "GET":
-            device, after = query(request)
-            response = json_response(effect(**arguments, device_id=device, after=after))
+            counter = READS[operation]
+            device, value = query(request, counter)
+            response = json_response(
+                effect(**arguments, **(path or {}), device_id=device, **{counter: value})
+            )
+        elif operation in SIGNED_READS:
+            data = body(request, operation)
+            response = json_response(effect(**arguments, **(path or {}), body=data))
+        elif operation in RECORDED:
+            # A commit or claim is never answered from a stored response. Its key is checked
+            # first, before any admission; then every attempt, first or retried under any key,
+            # runs the service, whose one transaction admits, applies and records together and
+            # answers from Core's ground truth for the signed request.
+            supplied = request.headers.get(KEY_HEADER, "")
+            if is_missing(supplied):
+                response = render(key_problem(MISSING, request_id))
+            elif is_malformed(supplied):
+                response = render(key_problem(MALFORMED, request_id))
+            else:
+                services.operation_identifier(supplied)
+                data = body(request, operation)
+                response = json_response(
+                    effect(**arguments, body=data, request_id=request_id, operation_key=supplied),
+                    status,
+                )
         else:
             data = body(request, operation)
 
@@ -168,6 +213,6 @@ def serve(
         response = problem(services.RefusalError(400), request_id)
     except services.RefusalError as failure:
         response = problem(failure, request_id)
-    if response.status_code == 503:
+    if response.status_code in (429, 503):
         response["Retry-After"] = "1"
     return responses.finish(response, request_id)

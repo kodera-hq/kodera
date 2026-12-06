@@ -53,6 +53,66 @@ Required compiled-worker acceptance before integration includes:
   recovery budget. Registration/publication and post-commit lost HTTP ACKs
   additionally require the separately isolated real Core/PG acceptance.
 
+## Admitted-device signing commands
+
+Status: Implemented; unit-tested against the compiled WASM device (`device-signer.worker-core.test.ts`) and the worker protocol codec. Real IndexedDB/browser acceptance stays in the hosted browser gates.
+
+Two additional control commands, `sign-key-backup` and `sign-verification-bundle`, carry one
+bounded `input` object: a backup epoch plus a sealed `KVKB1` capsule (public ciphertext,
+42..262,144 bytes), or a bundle revision. They are the only commands with input; every other
+command frame keeps its exact five fields. They require a restored device whose installed
+KDH1 record carries an admission receipt (states `admitted`, `publication-*`, `published` or
+`outcome-unknown`); the facade refuses other states before dispatch.
+
+The worker rereads the unique device vault and requires the same host generation, device key,
+KWE1 header and KDH1 frame digest as its installed tuple. It then opens a transient 9A
+`BrowserConfidentialDevice` over that KWE1 checkpoint with native generation N (never G) and
+the admitted device ID. Its host refuses every compare-and-swap, so signing never writes; its
+`checkCurrent` requires the RPC, operation, installed tuple and accepted principal to be
+unchanged. The handle is closed and freed after one signature.
+
+`sign-key-backup` calls `signPublishKeyBackup`, which validates the capsule header against the
+accepted organisation, the owner (`Me.id`) and the epoch. `sign-verification-bundle` derives
+the master and self-signing seeds inside the worker with HKDF-SHA-256 over the KWE1 wrapping
+seed (salt `kodera-cross-signing-seed-salt-v1`, info
+`kodera-cross-signing-seeds-v1\0{organisation}\0{membership}\0{device}`), then calls
+`prepareVerificationBundle`. The seeds are stable across restarts and `KVKB1` restores of the
+same vault, independent of the wrapping key, zeroed after use and never cross a port.
+
+The reply is a new `signed` control frame holding only the exact signed request body
+(2..400,000 bytes) after the worker checks its fields against the input. The device status is
+unchanged. The main thread sends those bytes verbatim to Core under its own bearer; a refusal
+closes the worker like any accepted-command failure, so an explicit restore precedes the next
+signature.
+
+`sign-create-room` (`{channelId, algorithm: io.kodera.mls.v1}`) and
+`sign-claim-key-package` (`{roomId, targetDeviceId, epoch}`) follow the same rules and reply
+with the exact `create-room` or `claim-key-package` body.
+
+## Confidential room command
+
+Status: Implemented; the engine and page controller are tested over the compiled WASM with a
+real IndexedDB store (`confidential-room.worker-core.test.ts`). Browser and live Core
+acceptance stay in the hosted gates.
+
+The `room` command carries one plain-object `input` that the worker parses again with
+`parseRoomRequest` (create, join, restore, add, confirm, abort, ingest, acknowledge,
+seal-attachment, send, open-attachment, close, identity, history, record-sent). The
+`identity` reply carries the device ID and its canonical base64 signing key (public). Sealed
+files are refused (`ineligible`): the worker injects no attachment primitive into the engine
+until it reads `File` bytes itself and applies the active-file preflight. A delivered message is
+written to the room's encrypted history before the reply returns it; `history` returns that
+record decrypted, and `record-sent` adds this device's message once the relay accepted it. The
+history key is derived in the worker from the vault seed (HKDF-SHA-256, non-extractable AES-GCM)
+and never leaves it. It requires the same admitted states
+as signing and holds the native operation lock with a 30-second deadline. The worker keeps one
+`ConfidentialRoomEngine` per accepted context and admitted device; its compare-and-swap fence
+requires the worker alive, the context accepted, the installed tuple key and the owned store
+unchanged. The reply is a `room` control frame whose `result` is a `RoomReply`: room refusals
+(`{kind: refused, code}`) are ordinary replies and leave the worker running; the device status
+is unchanged. After a create or join the worker rereads the vault and reinstalls the tuple,
+because the first room write rebinds the KDH1 record to the native device generation.
+
 No production flag, native API, dependency, workflow or operator configuration
 is changed by this slice. Generated assets currently remain a source-bound
 local bootstrap; production bundle/CSP/Docker and WebView acceptance are separate.

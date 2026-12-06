@@ -584,7 +584,7 @@ def test_the_deployed_profile_installs_the_controls_in_order_and_reads_their_set
 import json
 from django.conf import settings
 print(json.dumps({
-    'middleware': settings.MIDDLEWARE[:3],
+    'middleware': settings.MIDDLEWARE[:4],
     'rate': settings.KODERA_MUTATION_RATE_PER_MINUTE,
     'origins': settings.KODERA_CONSOLE_ORIGINS,
     'edge': [str(n) for n in settings.KODERA_TRUSTED_EDGE],
@@ -621,6 +621,7 @@ print(json.dumps({
         "middleware": [
             "core.api.edge.CallerRequestIdMiddleware",
             "core.api.edge.ConsoleCorsMiddleware",
+            "apps.e2ee.api.gate.ConfidentialGateMiddleware",
             "core.api.edge.MutationRateLimitMiddleware",
         ],
         "rate": 120,

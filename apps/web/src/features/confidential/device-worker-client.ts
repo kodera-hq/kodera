@@ -1,12 +1,63 @@
-import { useLayoutEffect, useMemo } from 'react'
+import { useLayoutEffect, useMemo, useSyncExternalStore } from 'react'
 import { useAuth, useAuthLifetime } from '@/auth/AuthProvider'
 import type { AuthLifetime } from '@/auth/AuthProvider'
-import { bindConfidentialDeviceDispatch } from '@/api/client'
-import { parseDeviceControlReply } from './device-worker-protocol'
-import type { DeviceCommand, DeviceStatus, DeviceWorkerCode } from './device-worker-protocol'
+import { bindConfidentialDeviceDispatch } from '@/api/confidential-device-dispatch'
+import {
+  DEVICE_ROOM_COMMAND,
+  isDeviceSigningCommand,
+  parseDeviceControlReply,
+  parseDeviceSigningInput,
+} from './device-worker-protocol'
+import {
+  parseRoomReply,
+  parseRoomRequest,
+  type RoomReply,
+  type RoomRequest,
+} from './confidential-room-protocol'
+import type {
+  DeviceCommand,
+  DeviceSigningCommand,
+  DeviceSigningInput,
+  DeviceStatus,
+  DeviceWorkerCode,
+} from './device-worker-protocol'
 
 export type ConfidentialDeviceResult =
   Readonly<{ ok: true; status: DeviceStatus }> | Readonly<{ ok: false; code: DeviceWorkerCode }>
+/** Exact signed Core request body bytes; public data, never key material. */
+export type ConfidentialDeviceSignedResult =
+  | Readonly<{ ok: true; body: Uint8Array<ArrayBuffer> }>
+  | Readonly<{ ok: false; code: DeviceWorkerCode }>
+export type ConfidentialDeviceRoomResult =
+  Readonly<{ ok: true; reply: RoomReply }> | Readonly<{ ok: false; code: DeviceWorkerCode }>
+type AnyResult =
+  ConfidentialDeviceResult | ConfidentialDeviceSignedResult | ConfidentialDeviceRoomResult
+/** True when the facade holds a restored, server-admitted device that may sign requests. */
+export function deviceCanSign(snapshot: ConfidentialDeviceSnapshot): boolean {
+  return (
+    snapshot.phase === 'ready' &&
+    snapshot.status !== null &&
+    SIGNING_STATES.includes(snapshot.status.state)
+  )
+}
+/**
+ * `deviceCanSign`, or the same signing device while the facade shows `busy` for one request.
+ * A surface that issues device requests stays mounted through its own RPCs with this.
+ */
+export function deviceMayAct(snapshot: ConfidentialDeviceSnapshot): boolean {
+  return (
+    (snapshot.phase === 'ready' || snapshot.phase === 'busy') &&
+    snapshot.status !== null &&
+    SIGNING_STATES.includes(snapshot.status.state)
+  )
+}
+const SIGNING_STATES: readonly string[] = [
+  'admitted',
+  'publication-prepared',
+  'publication-attempted',
+  'published',
+  'outcome-unknown',
+]
 export interface ConfidentialDeviceSnapshot {
   readonly phase: 'idle' | 'starting' | 'busy' | 'ready' | 'restore-required' | 'closed'
   readonly status: DeviceStatus | null
@@ -18,7 +69,26 @@ export interface ConfidentialDeviceClient {
   prepareRegistration(): Promise<ConfidentialDeviceResult>
   preparePublication(): Promise<ConfidentialDeviceResult>
   attempt(): Promise<ConfidentialDeviceResult>
+  /** Signs `publish-key-backup` for a sealed KVKB1 capsule with the admitted device. */
+  signKeyBackup(backupEpoch: number, capsule: Uint8Array): Promise<ConfidentialDeviceSignedResult>
+  /** Prepares and signs `publish-verification-bundle` at `revision` with the admitted device. */
+  signVerificationBundle(revision: number): Promise<ConfidentialDeviceSignedResult>
+  /** Signs `create-room` for an MLS relay bound to `channelId`. */
+  signCreateRoom(channelId: string): Promise<ConfidentialDeviceSignedResult>
+  /** Signs `claim-key-package` for `targetDeviceId` at the room's current `epoch`. */
+  signClaimKeyPackage(
+    roomId: string,
+    targetDeviceId: string,
+    epoch: number
+  ): Promise<ConfidentialDeviceSignedResult>
+  /**
+   * One confidential room operation in the device worker. Room refusals are ordinary replies
+   * (`{ kind: 'refused' }`); only a worker failure resolves `{ ok: false }`.
+   */
+  room(request: RoomRequest): Promise<ConfidentialDeviceRoomResult>
   getSnapshot(): ConfidentialDeviceSnapshot
+  /** Notifies after every snapshot change (asynchronously, never during a render). */
+  subscribe(listener: () => void): () => void
   close(): void
 }
 
@@ -48,9 +118,10 @@ interface RpcIdentity {
 }
 interface Pending {
   readonly identity: RpcIdentity
+  readonly input: DeviceSigningInput | RoomRequest | undefined
   readonly started: number
   readonly duration: number
-  readonly resolve: (result: ConfidentialDeviceResult) => void
+  readonly resolve: (result: AnyResult) => void
   sent: boolean
   timer: ReturnType<typeof setTimeout> | undefined
 }
@@ -79,7 +150,7 @@ interface Controller {
 }
 const now = performance.now.bind(performance)
 const random = crypto.getRandomValues.bind(crypto)
-const refused = (code: DeviceWorkerCode): ConfidentialDeviceResult =>
+const refused = (code: DeviceWorkerCode): Readonly<{ ok: false; code: DeviceWorkerCode }> =>
   Object.freeze({ ok: false, code })
 const contain = (action: () => void) => {
   try {
@@ -99,12 +170,25 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
     status: null,
     code: 'closed',
   })
+  // The snapshot changes inside worker callbacks, auth notifications and the mount effect, none
+  // of which React observes: subscribers hear about every change. Notification is deferred to a
+  // microtask because `getSnapshot` may itself retire a stale root while React renders.
+  const listeners = new Set<() => void>()
+  let notifying = false
+  const notify = () => {
+    notifying = false
+    for (const listener of [...listeners]) contain(listener)
+  }
   const show = (
     phase: ConfidentialDeviceSnapshot['phase'],
     status: DeviceStatus | null,
     code: DeviceWorkerCode | null
   ) => {
     snapshot = Object.freeze({ phase, status, code })
+    if (!notifying && listeners.size > 0) {
+      notifying = true
+      queueMicrotask(notify)
+    }
   }
   function authMatches(scope: Root): boolean {
     if (permanent || !scope.active || root !== scope) return false
@@ -260,6 +344,7 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
         rpcId: pending.identity.id,
         kind: 'command',
         command: pending.identity.command,
+        ...(pending.input ? { input: pending.input } : {}),
       })
     } catch {
       retireController(controller, 'restore-required')
@@ -290,6 +375,27 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
       if (reply.kind === 'refused') {
         // The worker closes accepted-command failures. Busy is unexpected with our one-RPC gate.
         retireController(controller, reply.code)
+        return
+      }
+      const signing = isDeviceSigningCommand(pending.identity.command)
+      const roomCommand = pending.identity.command === DEVICE_ROOM_COMMAND
+      if (signing !== (reply.kind === 'signed')) throw new Error('DEVICE_RPC')
+      if (roomCommand !== (reply.kind === 'room')) throw new Error('DEVICE_RPC')
+      if (reply.kind === 'room') {
+        // A room reply carries public data only; the device status is unchanged.
+        const parsed = parseRoomReply(reply.result)
+        controller.pending = undefined
+        if (pending.timer !== undefined) clearTimeout(pending.timer)
+        show('ready', controller.status, null)
+        pending.resolve(Object.freeze({ ok: true, reply: parsed }))
+        return
+      }
+      if (reply.kind === 'signed') {
+        // Signing writes nothing: the installed status stays exactly as it was.
+        controller.pending = undefined
+        if (pending.timer !== undefined) clearTimeout(pending.timer)
+        show('ready', controller.status, null)
+        pending.resolve(Object.freeze({ ok: true, body: reply.body }))
         return
       }
       const status = Object.freeze({ ...reply.result })
@@ -433,10 +539,45 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
       return undefined
     }
   }
-  function run(command: DeviceCommand): Promise<ConfidentialDeviceResult> {
+  function sign(
+    command: DeviceSigningCommand,
+    raw: Record<string, unknown>
+  ): Promise<ConfidentialDeviceSignedResult> {
+    let input: DeviceSigningInput
+    try {
+      input = parseDeviceSigningInput(command, raw)
+    } catch {
+      return Promise.resolve(refused('invalid-input'))
+    }
+    const status = root?.controller?.status
+    if (status && !SIGNING_STATES.includes(status.state))
+      return Promise.resolve(refused('ineligible'))
+    return run(command, input) as Promise<ConfidentialDeviceSignedResult>
+  }
+  function room(raw: RoomRequest): Promise<ConfidentialDeviceRoomResult> {
+    let input: RoomRequest
+    try {
+      input = parseRoomRequest(raw)
+    } catch {
+      return Promise.resolve(refused('invalid-input'))
+    }
+    const status = root?.controller?.status
+    if (!status || !SIGNING_STATES.includes(status.state))
+      return Promise.resolve(refused('ineligible'))
+    return run(DEVICE_ROOM_COMMAND, input) as Promise<ConfidentialDeviceRoomResult>
+  }
+  function run(
+    command: DeviceCommand,
+    input?: DeviceSigningInput | RoomRequest
+  ): Promise<AnyResult> {
     const scope = root
     if (!scope || !currentRoot(scope)) return Promise.resolve(refused('closed'))
     if (scope.controller?.pending) return Promise.resolve(refused('busy'))
+    if (
+      (isDeviceSigningCommand(command) || command === DEVICE_ROOM_COMMAND) !==
+      (input !== undefined)
+    )
+      return Promise.resolve(refused('invalid-input'))
     const initialize = command === 'create' || command === 'restore'
     if (command === 'create' && restoreRequired) return Promise.resolve(refused('restore-required'))
     if (command === 'create' && scope.controller?.status)
@@ -447,7 +588,7 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
       return Promise.resolve(refused(restoreRequired ? 'restore-required' : 'ineligible'))
     }
     if (!current(controller)) return Promise.resolve(refused('closed'))
-    return new Promise<ConfidentialDeviceResult>((resolve) => {
+    return new Promise<AnyResult>((resolve) => {
       try {
         const id = controller.nextId + 1
         if (!Number.isSafeInteger(id) || id <= 0) throw new Error('DEVICE_CAPACITY')
@@ -464,6 +605,7 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
             nonce: controller.nonce,
             organisationSlug: slug,
           }),
+          input,
           started: clock(controller),
           duration,
           resolve,
@@ -503,15 +645,31 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
       }
     })
   }
+  const status = (command: DeviceCommand) => run(command) as Promise<ConfidentialDeviceResult>
   const facade: ConfidentialDeviceClient = Object.freeze({
-    create: () => run('create'),
-    restore: () => run('restore'),
-    prepareRegistration: () => run('prepare-registration'),
-    preparePublication: () => run('prepare-publication'),
-    attempt: () => run('attempt'),
+    create: () => status('create'),
+    restore: () => status('restore'),
+    prepareRegistration: () => status('prepare-registration'),
+    preparePublication: () => status('prepare-publication'),
+    attempt: () => status('attempt'),
+    signKeyBackup: (backupEpoch: number, capsule: Uint8Array) =>
+      sign('sign-key-backup', { backupEpoch, capsule }),
+    signVerificationBundle: (revision: number) => sign('sign-verification-bundle', { revision }),
+    signCreateRoom: (channelId: string) =>
+      sign('sign-create-room', { channelId, algorithm: 'io.kodera.mls.v1' }),
+    signClaimKeyPackage: (roomId: string, targetDeviceId: string, epoch: number) =>
+      sign('sign-claim-key-package', { roomId, targetDeviceId, epoch }),
+    room,
     getSnapshot: () => {
       if (root) currentRoot(root)
       return snapshot
+    },
+    subscribe: (listener: () => void) => {
+      if (typeof listener !== 'function') return () => {}
+      listeners.add(listener)
+      return () => {
+        listeners.delete(listener)
+      }
     },
     close: () => {
       permanent = true
@@ -585,4 +743,14 @@ export function useConfidentialDevice(organisationSlug: string): ConfidentialDev
   )
   useLayoutEffect(() => client.mount(), [client])
   return client.facade
+}
+
+/**
+ * The facade's live snapshot for rendering. The facade starts `closed` and becomes `idle` only
+ * once its mount effect runs, so a render-time read alone would keep the stale `closed` view.
+ */
+export function useConfidentialDeviceSnapshot(
+  device: ConfidentialDeviceClient
+): ConfidentialDeviceSnapshot {
+  return useSyncExternalStore(device.subscribe, device.getSnapshot, device.getSnapshot)
 }

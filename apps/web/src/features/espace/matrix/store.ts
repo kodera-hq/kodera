@@ -95,6 +95,7 @@ import { passportOf, PASSPORT_KEY, type Passport } from '../../profile/passport'
 import {
   RoomBoundaryTracker,
   ConfidentialRoomUnavailable,
+  isConfidentialBoundary,
   permitsPlaintext,
   type RoomBoundary,
 } from '../../confidential/room-boundary'
@@ -1552,7 +1553,7 @@ export class EspaceStore {
         this.#cached.delete(roomId)
         this.#cachedBoundaries.delete(roomId)
         this.#cache?.forget(roomId)
-        if (isConfidential || boundary === 'confidential-unavailable' || boundary === 'invalid') {
+        if (isConfidential || isConfidentialBoundary(boundary) || boundary === 'invalid') {
           this.#quarantined.add(roomId)
           this.#boundaries.markProtected(roomId)
           this.#refuseOutboxForRoom(roomId, 'quarantined', 'boundary-or-epoch-changed', true)

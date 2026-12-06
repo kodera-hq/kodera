@@ -20,25 +20,51 @@ import {
   discardConfidentialKeyBackup,
   encodeCapsuleBase64,
   getConfidentialKeyBackup,
-  publishConfidentialKeyBackup,
+  publishSignedConfidentialKeyBackup,
   tryParseKvkb1ArchiveEpoch,
-  type ConfidentialKeyBackupPublishBody,
   type ConfidentialKeyBackupPublished,
   type ConfidentialKeyBackupRemote,
 } from '../confidential/key-backup-http'
 import { createBackupVaultClient } from '../confidential/key-backup-vault-client'
-
-export type KeyBackupDeviceSigner = (unsignedBody: {
-  readonly backupEpoch: number
-  readonly capsule: string
-}) => Promise<ConfidentialKeyBackupPublishBody>
+import {
+  deviceCanSign,
+  useConfidentialDevice,
+  useConfidentialDeviceSnapshot,
+  type ConfidentialDeviceSnapshot,
+} from '../confidential/device-worker-client'
+import {
+  ConfidentialVerificationConflictError,
+  crossSigningSecurityCode,
+  discoverConfidentialRoom,
+  publishSignedVerificationBundle,
+  readSignedVerificationBundle,
+  verifyDiscoveredDevices,
+  type ConfidentialRoomDiscovery,
+  type DiscoveredDevice,
+} from '../confidential/confidential-discovery-http'
 
 export interface SecuritySettingsProps {
   org?: string | undefined
   organisationId: string
   accountId: string
   membershipId: string
-  deviceSigner?: KeyBackupDeviceSigner | undefined
+}
+interface RoomCheck {
+  readonly discovery: ConfidentialRoomDiscovery
+  readonly devices: readonly DiscoveredDevice[]
+}
+const ROOM_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+function deviceMessage(view: ConfidentialDeviceSnapshot, busy: boolean) {
+  if (busy || view.phase === 'starting' || view.phase === 'busy')
+    return 'console.security.settings.device-busy' as const
+  if (view.phase === 'ready')
+    return deviceCanSign(view)
+      ? ('console.security.settings.device-ready' as const)
+      : ('console.security.settings.device-not-admitted' as const)
+  if (view.phase === 'restore-required')
+    return 'console.security.settings.device-restore-required' as const
+  if (view.phase === 'idle') return 'console.security.settings.device-locked' as const
+  return 'console.security.settings.device-unavailable' as const
 }
 interface Session {
   cross: ReturnType<typeof createCrossSigningClient>
@@ -81,7 +107,23 @@ export default function SecuritySettings(props: SecuritySettingsProps) {
   const [remoteBackup, setRemoteBackup] = useState<ConfidentialKeyBackupRemote | null>(null),
     [publishedMeta, setPublishedMeta] = useState<ConfidentialKeyBackupPublished | null>(null),
     [discardedNextEpoch, setDiscardedNextEpoch] = useState<number | null>(null)
-  const sealedCapsuleRef = useRef<{ bytes: Uint8Array; epoch: number } | null>(null)
+  const sealedCapsuleRef = useRef<{
+    bytes: Uint8Array
+    epoch: number
+    idempotencyKey: string
+  } | null>(null)
+  const device = useConfidentialDevice(props.org ?? '')
+  const deviceGeneration = useRef(0)
+  // Subscribed, not cached: the facade becomes `idle` only after its mount effect runs.
+  const deviceView = useConfidentialDeviceSnapshot(device)
+  const [deviceBusy, setDeviceBusy] = useState(false),
+    [deviceError, setDeviceError] = useState(false)
+  const [ownDeviceId, setOwnDeviceId] = useState<string | null>(null),
+    [bundleRevision, setBundleRevision] = useState<number | null>(null),
+    [ownCode, setOwnCode] = useState<readonly string[] | null>(null)
+  const [roomId, setRoomId] = useState(''),
+    [room, setRoom] = useState<RoomCheck | null>(null)
+  const signer = deviceCanSign(deviceView)
   const fileInput = useRef<HTMLInputElement>(null)
   function clearSealedCapsule() {
     if (sealedCapsuleRef.current) {
@@ -128,6 +170,14 @@ export default function SecuritySettings(props: SecuritySettingsProps) {
       setSaved(false)
       setBusy(false)
       setSuccess(false)
+      deviceGeneration.current++
+      setDeviceBusy(false)
+      setDeviceError(false)
+      setOwnDeviceId(null)
+      setBundleRevision(null)
+      setOwnCode(null)
+      setRoomId('')
+      setRoom(null)
     }
     const unregister = registerSecuritySessionCleanup(retire)
     const unsubscribe = lifetime.subscribe(() => {
@@ -160,6 +210,76 @@ export default function SecuritySettings(props: SecuritySettingsProps) {
     } finally {
       if (live(session)) setBusy(false)
     }
+  }
+  async function runDevice(action: (fresh: () => boolean) => Promise<void>) {
+    if (deviceBusy || !lifetime.hasUsableCredential()) return
+    const generation = deviceGeneration.current,
+      stamp = lifetime.getRetirementStamp()
+    const fresh = () =>
+      deviceGeneration.current === generation &&
+      lifetime.hasUsableCredential() &&
+      lifetime.getRetirementStamp() === stamp
+    setDeviceBusy(true)
+    setDeviceError(false)
+    try {
+      await action(fresh)
+    } catch {
+      if (fresh()) setDeviceError(true)
+    } finally {
+      if (fresh()) setDeviceBusy(false)
+    }
+  }
+  async function unlockDevice() {
+    const result = await device.restore()
+    if (!result.ok) throw new Error(result.code)
+  }
+  async function publishBundle(fresh: () => boolean) {
+    let revision = (bundleRevision ?? 0) + 1
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const signed = await device.signVerificationBundle(revision)
+      if (!signed.ok) throw new Error(signed.code)
+      try {
+        const { masterKey } = readSignedVerificationBundle(signed.body)
+        const published = await publishSignedVerificationBundle(
+          props.organisationId,
+          signed.body,
+          crypto.randomUUID()
+        )
+        const code = await crossSigningSecurityCode(
+          props.organisationId,
+          published.deviceId,
+          masterKey
+        )
+        if (!fresh()) return
+        setOwnDeviceId(published.deviceId)
+        setBundleRevision(published.revision)
+        setOwnCode(code)
+        return
+      } catch (error) {
+        // One re-sign at the revision Core names (lost acknowledgement or another session).
+        if (
+          attempt === 0 &&
+          error instanceof ConfidentialVerificationConflictError &&
+          error.nextRevision !== null &&
+          error.nextRevision !== revision &&
+          fresh()
+        ) {
+          revision = error.nextRevision
+          continue
+        }
+        throw error
+      } finally {
+        signed.body.fill(0)
+      }
+    }
+  }
+  async function checkRoom(fresh: () => boolean) {
+    const target = roomId.trim()
+    if (!ownDeviceId || !ROOM_ID.test(target)) return
+    setRoom(null)
+    const discovery = await discoverConfidentialRoom(props.organisationId, target, ownDeviceId)
+    const devices = await verifyDiscoveredDevices(props.organisationId, discovery)
+    if (fresh()) setRoom({ discovery, devices })
   }
   async function start() {
     if (busy || current.current || !lifetime.hasUsableCredential()) return
@@ -284,7 +404,12 @@ export default function SecuritySettings(props: SecuritySettingsProps) {
     const sealEpoch = session.backupEpoch
     const result = await session.backup.seal(options)
     if (!live(session)) return
-    sealedCapsuleRef.current = { bytes: result.capsule.slice(), epoch: sealEpoch }
+    sealedCapsuleRef.current = {
+      bytes: result.capsule.slice(),
+      epoch: sealEpoch,
+      // One key per sealed capsule: a retried publication replays rather than duplicates.
+      idempotencyKey: crypto.randomUUID(),
+    }
     const url = URL.createObjectURL(
       new Blob([result.capsule], { type: 'application/octet-stream' })
     )
@@ -295,15 +420,18 @@ export default function SecuritySettings(props: SecuritySettingsProps) {
   }
   async function publishToServer(session: Session) {
     const pending = sealedCapsuleRef.current
-    if (!pending || !props.deviceSigner || !saved) return
+    if (!pending || !saved || !deviceCanSign(device.getSnapshot())) return
     const capsuleB64 = encodeCapsuleBase64(pending.bytes)
-    const signed = await props.deviceSigner({
-      backupEpoch: pending.epoch,
-      capsule: capsuleB64,
-    })
+    // The admitted device signs inside its worker; only the exact public request bytes return.
+    const signed = await device.signKeyBackup(pending.epoch, pending.bytes)
+    if (!signed.ok) throw new Error(signed.code)
     let published: ConfidentialKeyBackupPublished
     try {
-      published = await publishConfidentialKeyBackup(props.organisationId, signed)
+      published = await publishSignedConfidentialKeyBackup(
+        props.organisationId,
+        signed.body,
+        pending.idempotencyKey
+      )
     } catch (err) {
       if (
         err instanceof ConfidentialKeyBackupConflictError &&
@@ -319,8 +447,11 @@ export default function SecuritySettings(props: SecuritySettingsProps) {
         setDiscardedNextEpoch(err.nextBackupEpoch)
       }
       throw err
+    } finally {
+      signed.body.fill(0)
     }
     if (!live(session)) return
+    setOwnDeviceId(published.sourceDeviceId)
     const nextEpoch = published.backupEpoch + 1
     await session.backup.advanceEpoch?.(nextEpoch)
     session.backupEpoch = nextEpoch
@@ -430,6 +561,133 @@ export default function SecuritySettings(props: SecuritySettingsProps) {
             ? 'Configure two-factor authentication'
             : 'Configurer la double authentification'}
         </LinkButton>
+      </section>
+      <section className={section} aria-labelledby="device-title" aria-busy={deviceBusy}>
+        <h2 id="device-title" className="text-xl font-semibold text-c-ink">
+          {t('console.security.settings.device')}
+        </h2>
+        <p className="text-sm text-c-ink-2">{t('console.security.settings.device-help')}</p>
+        <p role="status" data-testid="confidential-device-status">
+          {t(deviceMessage(deviceView, deviceBusy))}
+        </p>
+        {deviceError && (
+          <InlineAlert kind="warning">{t('console.security.settings.error')}</InlineAlert>
+        )}
+        <div className="flex flex-wrap gap-3">
+          {(deviceView.phase === 'idle' || deviceView.phase === 'restore-required') && (
+            <Button disabled={deviceBusy} onClick={() => void runDevice(unlockDevice)}>
+              {t('console.security.settings.device-unlock')}
+            </Button>
+          )}
+          {signer && (
+            <Button
+              variant="secondary"
+              disabled={deviceBusy || busy}
+              onClick={() => void runDevice(publishBundle)}
+            >
+              {t('console.security.settings.bundle-publish')}
+            </Button>
+          )}
+        </div>
+        {bundleRevision !== null && (
+          <p role="status">
+            {t('console.security.settings.bundle-published', { revision: bundleRevision })}
+          </p>
+        )}
+        {ownCode && (
+          <div className="flex flex-col gap-2">
+            <output
+              className="font-mono text-lg break-words text-c-ink"
+              aria-label={t('console.security.settings.own-code')}
+            >
+              {ownCode.join(' ')}
+            </output>
+            <p className="text-sm text-c-ink-2">{t('console.security.settings.own-code-help')}</p>
+          </div>
+        )}
+        {ownDeviceId && signer && (
+          <div className="flex flex-col gap-3 rounded-md border border-c-border p-4">
+            <h3 className="text-base font-semibold text-c-ink">
+              {t('console.security.settings.room')}
+            </h3>
+            <p className="text-sm text-c-ink-2">{t('console.security.settings.room-help')}</p>
+            <TextField
+              label={t('console.security.settings.room-id')}
+              value={roomId}
+              disabled={deviceBusy}
+              autoComplete="off"
+              spellCheck={false}
+              onChange={(e) => {
+                setRoomId(e.target.value)
+                setRoom(null)
+              }}
+            />
+            <Button
+              className="w-fit self-start"
+              variant="secondary"
+              disabled={deviceBusy || !ROOM_ID.test(roomId.trim())}
+              onClick={() => void runDevice(checkRoom)}
+            >
+              {t('console.security.settings.room-check')}
+            </Button>
+            {room && (
+              <div className="flex flex-col gap-2">
+                <p role="status">
+                  {t('console.security.settings.room-epoch', {
+                    epoch: room.discovery.epoch,
+                    sequence: room.discovery.commitSequence,
+                  })}
+                </p>
+                {room.discovery.rekeyRequired && (
+                  <InlineAlert kind="warning">
+                    {t('console.security.settings.room-rekey')}
+                  </InlineAlert>
+                )}
+                <ul
+                  className="flex flex-col gap-2"
+                  aria-label={t('console.security.settings.room')}
+                >
+                  {room.devices.map((item) => (
+                    <li
+                      key={item.deviceId}
+                      className="flex flex-col gap-1 rounded-md border border-c-border p-3"
+                      data-state={item.state}
+                    >
+                      <span className="font-mono text-sm text-c-ink">
+                        {item.deviceId === ownDeviceId
+                          ? t('console.security.settings.room-this-device')
+                          : t('console.security.settings.room-device', { device: item.deviceId })}
+                      </span>
+                      <span
+                        className={
+                          item.state === 'invalid'
+                            ? 'text-c-bad-ink'
+                            : item.state === 'signed'
+                              ? 'text-c-ok-ink'
+                              : 'text-c-ink-2'
+                        }
+                      >
+                        {item.state === 'signed'
+                          ? t('console.security.settings.room-signed', { revision: item.revision })
+                          : item.state === 'missing'
+                            ? t('console.security.settings.room-missing')
+                            : t('console.security.settings.room-invalid')}
+                      </span>
+                      {item.code && (
+                        <output
+                          className="font-mono text-base break-words text-c-ink"
+                          aria-label={t('console.security.settings.codes')}
+                        >
+                          {item.code.join(' ')}
+                        </output>
+                      )}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+          </div>
+        )}
       </section>
       <section className={section} aria-labelledby="verification-title">
         <h2 id="verification-title" className="text-xl font-semibold text-c-ink">
@@ -607,16 +865,21 @@ export default function SecuritySettings(props: SecuritySettingsProps) {
                 >
                   {t('console.security.settings.download')}
                 </a>
-                {props.deviceSigner && !publishedMeta && (
+                {signer && !publishedMeta && (
                   <Button
                     variant="secondary"
-                    disabled={busy}
+                    disabled={busy || deviceBusy}
                     onClick={() => void run(publishToServer)}
                   >
                     {t('console.security.settings.server-backup-publish')}
                   </Button>
                 )}
               </div>
+            )}
+            {archive && saved && !signer && !publishedMeta && (
+              <p className="text-sm text-c-ink-2">
+                {t('console.security.settings.device-required')}
+              </p>
             )}
             {publishedMeta && (
               <p role="status">

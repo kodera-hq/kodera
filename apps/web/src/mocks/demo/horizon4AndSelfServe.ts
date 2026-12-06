@@ -1,5 +1,6 @@
-// The demo's answers to Horizon 4 workspace extensions/experience/key-backup surfaces and
-// cardless PME self-serve creation (Core API 0.61.0), aligned strictly with the OpenAPI contract.
+// The demo's answers to Horizon 4 workspace extensions/experience/key-backup surfaces, confidential
+// room discovery and cross-signing bundle publication, and cardless PME self-serve creation, aligned
+// strictly with the OpenAPI contract.
 
 import { http, HttpResponse, type HttpHandler } from 'msw/http'
 import type { components, operations } from '@/api/schema'
@@ -10,6 +11,8 @@ export const HORIZON4_DEMO_ROUTES: readonly string[] = [
   'GET /organisations/:organisation_id/confidential/key-backup',
   'POST /organisations/:organisation_id/confidential/key-backup',
   'DELETE /organisations/:organisation_id/confidential/key-backup',
+  'GET /organisations/:organisation_id/confidential/rooms/:room_id/discovery',
+  'POST /organisations/:organisation_id/confidential/verification-bundles',
   'GET /organisations/:organisation_id/workspace/emojis',
   'POST /organisations/:organisation_id/workspace/emojis',
   'DELETE /organisations/:organisation_id/workspace/emojis/:emoji_id',
@@ -36,6 +39,10 @@ type KeyBackupEnvelope =
   operations['getConfidentialKeyBackup']['responses'][200]['content']['application/json']
 type KeyBackupPublished =
   operations['publishConfidentialKeyBackup']['responses'][201]['content']['application/json']
+type RoomDiscovery =
+  operations['discoverConfidentialRoom']['responses'][200]['content']['application/json']
+type BundlePublished =
+  operations['publishDeviceVerificationBundle']['responses'][201]['content']['application/json']
 type WorkspacePreferences =
   operations['getMyWorkspacePreferences']['responses'][200]['content']['application/json']
 
@@ -44,6 +51,8 @@ export function horizon4DemoHandlers(
   headers: () => Record<string, string>
 ): HttpHandler[] {
   let backupEpoch = 1
+  // Core keeps one cross-signing bundle per device; its revisions are strictly consecutive.
+  const bundleRevisions = new Map<string, number>()
   let storedBackup: KeyBackupEnvelope | null = null
   let preferences: WorkspacePreferences = structuredClone(
     EXAMPLES.getMyWorkspacePreferences.body as WorkspacePreferences
@@ -119,6 +128,48 @@ export function horizon4DemoHandlers(
         },
       })
     }),
+    http.get(
+      `${base}/organisations/:organisation_id/confidential/rooms/:room_id/discovery`,
+      ({ params, request }) => {
+        const roomId = String(params['room_id'])
+        const deviceId = new URL(request.url).searchParams.get('deviceId')
+        const discovery: RoomDiscovery = {
+          ...structuredClone(EXAMPLES.discoverConfidentialRoom.body as RoomDiscovery),
+          roomId,
+          channelId: roomId,
+          ...(deviceId ? { deviceIds: [deviceId] } : {}),
+        }
+        return HttpResponse.json(discovery, {
+          headers: { ...headers(), 'Cache-Control': 'no-store' },
+        })
+      }
+    ),
+    http.post(
+      `${base}/organisations/:organisation_id/confidential/verification-bundles`,
+      async ({ request }) => {
+        const body = (await request.json().catch(() => ({}))) as Record<string, unknown>
+        const deviceId = typeof body['deviceId'] === 'string' ? body['deviceId'] : ''
+        const expected = (bundleRevisions.get(deviceId) ?? 0) + 1
+        if (body['revision'] !== expected) {
+          const res = problem('https://kodera.io/problems/conflict')
+          return HttpResponse.json((await res.json()) as Record<string, unknown>, {
+            status: 409,
+            headers: {
+              ...headers(),
+              'Content-Type': 'application/problem+json',
+              'Cache-Control': 'no-store',
+              'X-Kodera-Next-Verification-Revision': String(expected),
+            },
+          })
+        }
+        bundleRevisions.set(deviceId, expected)
+        const published: BundlePublished = { deviceId, revision: expected }
+        return HttpResponse.json(published, {
+          status: 201,
+          headers: { ...headers(), 'Idempotency-Replayed': 'false', 'Cache-Control': 'no-store' },
+        })
+      }
+    ),
     http.get(`${base}/organisations/:organisation_id/workspace/emojis`, () =>
       HttpResponse.json(structuredClone(EXAMPLES.listWorkspaceCustomEmojis.body), {
         headers: headers(),

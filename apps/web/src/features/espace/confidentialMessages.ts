@@ -5,6 +5,8 @@ export const confidentialMessages = {
     ordinary: 'Workspace · not end-to-end encrypted',
     community: 'Community · public room · not end-to-end encrypted',
     'confidential-unavailable': 'Confidential · keys unavailable',
+    'confidential-unverified': 'Confidential · end-to-end encrypted · devices not all verified',
+    'confidential-verified': 'Confidential · end-to-end encrypted · all devices verified',
     invalid: 'Confidential protection could not be verified',
     unavailable:
       'This device cannot open a verified encryption session for this room. Messages and files cannot be sent. No plaintext fallback is allowed.',
@@ -20,6 +22,9 @@ export const confidentialMessages = {
     ordinary: 'Espace de travail · sans chiffrement de bout en bout',
     community: 'Communauté · salon public · sans chiffrement de bout en bout',
     'confidential-unavailable': 'Confidentiel · clés indisponibles',
+    'confidential-unverified':
+      'Confidentiel · chiffré de bout en bout · appareils pas tous vérifiés',
+    'confidential-verified': 'Confidentiel · chiffré de bout en bout · tous les appareils vérifiés',
     invalid: 'La protection confidentielle n’a pas pu être vérifiée',
     unavailable:
       'Cet appareil ne peut pas ouvrir de session chiffrée vérifiée pour ce salon. L’envoi de messages et de fichiers est bloqué. Aucun envoi en clair n’est autorisé.',

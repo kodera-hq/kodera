@@ -525,3 +525,33 @@ export function verifyDeviceHttpAck(value: Uint8Array, expected: DeviceHttpAck):
     throw new DeviceHttpRecordError()
   }
 }
+
+/**
+ * Re-encode a decoded KDH1 record after another native device write (for example a room
+ * create or join), mirroring the native rebind: only the native generation and the sealed
+ * device digest change. Refuses while a registration or publication is pending, because
+ * that native HTTP operation is bound to the previous sealed state.
+ */
+export function rebindDeviceHttpRecord(
+  value: DeviceHttpRecord,
+  nativeGeneration: number,
+  sealedSha256: string
+): Uint8Array<ArrayBuffer> {
+  try {
+    const r = record(value)
+    positive(nativeGeneration)
+    hex32(sealedSha256)
+    require(r.pending === null && r.admission !== null)
+    require(nativeGeneration === r.nativeGeneration || nativeGeneration === r.nativeGeneration + 1)
+    const json = JSON.stringify({ ...r, nativeGeneration, sealedSha256 })
+    const body = encoder.encode(json)
+    require(body.length <= DEVICE_HTTP_RECORD_BYTES - 8)
+    const out = new Uint8Array(8 + body.length)
+    out.set([75, 68, 72, 49])
+    new DataView(out.buffer).setUint32(4, body.length)
+    out.set(body, 8)
+    return out
+  } catch {
+    throw new DeviceHttpRecordError()
+  }
+}
