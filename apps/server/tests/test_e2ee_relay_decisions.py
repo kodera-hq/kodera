@@ -1,11 +1,12 @@
 """How Core decides one device's commit or claim: what a key names, what a retry may change, and
 what an outcome read or an outsider may wait on."""
 
+import contextvars
 import json
 import os
 import threading
 from datetime import timedelta
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import pytest
 import time_machine
@@ -33,7 +34,7 @@ from workspace_safety.test_moderation import world as world
 from apps.confidential.models import MlsRoomEpoch, RelayOperation
 from apps.confidential.services import record_relay_operation, relay_decision
 from apps.e2ee import services
-from apps.e2ee.models import Envelope, KeyPackage, Room
+from apps.e2ee.models import Device, Envelope, KeyPackage, Room
 from apps.workspaces.models import WorkspaceMemberRestriction
 
 pytestmark = pytest.mark.django_db(transaction=True)
@@ -385,12 +386,14 @@ def test_replaying_a_recorded_refusal_keeps_the_rekey_barrier_it_observed(relay)
 # P1-12: only the relay's own decision writes a record.
 
 
-def test_a_relay_record_is_written_only_inside_its_own_relay_decision(relay):
+def test_a_relay_record_is_written_only_inside_its_own_relay_decision(relay, monkeypatch):
+    assert not hasattr(services, "_DECISION_PROOF")
     room = Room.objects.get(pk=relay[6])
+    device_row = Device.objects.get(pk=relay[5][0])
     arguments = {
         "organisation_id": relay[0].id,
         "room_id": room.id,
-        "device_id": relay[5][0],
+        "device_id": device_row.id,
         "operation_id": uuid4(),
         "kind": "commit",
         "base_epoch": 0,
@@ -402,20 +405,68 @@ def test_a_relay_record_is_written_only_inside_its_own_relay_decision(relay):
     # An unrelated transaction is not the relay's decision.
     with pytest.raises(RuntimeError), transaction.atomic():
         record_relay_operation(**arguments)
-    # A decision about another device, or another room, writes nothing for this one.
+    # Even with matching org/room/device, calling relay_decision outside an admitted,
+    # room-locked decision fails closed with RuntimeError.
     with pytest.raises(RuntimeError), transaction.atomic():
-        with relay_decision(room_id=room.id, device_id=relay[5][1]):
+        with relay_decision(organisation_id=relay[0].id, room_id=room.id, device_id=device_row.id):
             record_relay_operation(**arguments)
     with pytest.raises(RuntimeError), transaction.atomic():
-        with relay_decision(room_id=uuid4(), device_id=relay[5][0]):
+        with relay_decision(
+            organisation_id=relay[0].id,
+            room_id=room.id,
+            device_id=device_row.id,
+            _proof=object(),
+        ):
             record_relay_operation(**arguments)
-    # Entered outside a transaction, there is no decision at all.
-    with pytest.raises(RuntimeError):
-        with relay_decision(room_id=room.id, device_id=relay[5][0]):
-            pass
+    captured_proofs = []
+    real_relay_decision = relay_decision
+
+    def recording_relay_decision(*args, **kwargs):
+        captured_proofs.append(kwargs.get("_proof"))
+        return real_relay_decision(*args, **kwargs)
+
+    copied_inside_decision = None
+    with monkeypatch.context() as patch:
+        patch.setattr("apps.confidential.services.relay_decision", recording_relay_decision)
+        with transaction.atomic():
+            workspace, principal = services._context(
+                relay[3][0], relay[0].id, body={"deviceId": str(device_row.id)}, room_id=room.id
+            )
+            # Another device that is not participating in the room is refused before any decision.
+            non_member = Device.objects.get(pk=relay[5][1])
+            with pytest.raises(services.RefusalError) as denied:
+                with services._admitted_relay_decision(room.id, principal, workspace, non_member):
+                    pass
+            assert denied.value.status == 404
+            # Inside the admitted locked decision, retrying with the actual issued proof fails,
+            # mismatched org/room/device writes fail, and copied contexts expire on exit.
+            with services._admitted_relay_decision(room.id, principal, workspace, device_row):
+                assert len(captured_proofs) == 1 and captured_proofs[0] is not None
+                with pytest.raises(RuntimeError):
+                    with real_relay_decision(
+                        organisation_id=relay[0].id,
+                        room_id=room.id,
+                        device_id=device_row.id,
+                        _proof=captured_proofs[0],
+                    ):
+                        pass
+                copied_inside_decision = contextvars.copy_context()
+                with pytest.raises(RuntimeError):
+                    record_relay_operation(**(arguments | {"device_id": relay[5][1]}))
+                with pytest.raises(RuntimeError):
+                    record_relay_operation(**(arguments | {"room_id": uuid4()}))
+                with pytest.raises(RuntimeError):
+                    record_relay_operation(**(arguments | {"organisation_id": uuid4()}))
+    assert copied_inside_decision is not None
+    with pytest.raises(RuntimeError), transaction.atomic():
+        copied_inside_decision.run(record_relay_operation, **arguments)
     assert not RelayOperation.objects.exists()
-    with transaction.atomic(), relay_decision(room_id=room.id, device_id=relay[5][0]):
-        record_relay_operation(**arguments)
+    with transaction.atomic():
+        workspace, principal = services._context(
+            relay[3][0], relay[0].id, body={"deviceId": str(device_row.id)}, room_id=room.id
+        )
+        with services._admitted_relay_decision(room.id, principal, workspace, device_row):
+            record_relay_operation(**arguments)
     assert RelayOperation.objects.count() == 1
 
 
@@ -447,3 +498,183 @@ def test_another_claimants_expired_slot_is_spent_for_the_next_admin_who_moves_th
         again = claim(relay, 2, index=1, epoch=2)
         assert again["epoch"] == 2
         assert commit(relay, [0, 1, 2], index=1, epoch=2)["epoch"] == 3
+
+
+# P1-2 & P1-17: revoked callers do not contend on peer fences, and active directory reads do.
+
+
+def test_revoked_participant_receives_own_404_instead_of_peer_privacy_fence_503(relay):
+    publish(relay, 1)
+    claim(relay, 1)
+    commit(relay, [0, 1])
+    revoke(relay, 1)
+    peer_user = relay[2][0].user_id
+    claim_naming_peer = claim_request(relay, 0, index=1, epoch=1)
+    commit_naming_peer = commit_request(relay, [1, 0], index=1, epoch=1, welcome=False)
+    held = Held(
+        (
+            "SELECT pg_advisory_xact_lock(hashtextextended('privacy_account_cutoff:'||%s::text,0))",
+            [peer_user],
+        )
+    )
+    lock_timeout(2000)
+    try:
+        with held:
+            assert refusal(
+                send, relay, "claim-key-package", 1, claim_naming_peer, str(uuid4())
+            ) == (
+                404,
+                None,
+            )
+            assert refusal(send, relay, "commit-epoch", 1, commit_naming_peer, str(uuid4())) == (
+                404,
+                None,
+            )
+    finally:
+        lock_timeout(0)
+
+
+def test_directory_context_takes_peer_privacy_fences_only_for_active_participants(relay):
+    publish(relay, 1)
+    claim(relay, 1)
+    commit(relay, [0, 1])
+    peer_user = relay[2][1].user_id
+    held = Held(
+        (
+            "SELECT pg_advisory_xact_lock(hashtextextended('privacy_account_cutoff:'||%s::text,0))",
+            [peer_user],
+        )
+    )
+    lock_timeout(2000)
+    try:
+        with held:
+            # Active participant acquires all peer fences and is refused with 503 on peer cutoff.
+            assert refusal(
+                services.directory_context,
+                verified=relay[3][0],
+                organisation_id=relay[0].id,
+                room_id=relay[6],
+                device_id=str(relay[5][0]),
+            ) == (503, None)
+            # Non-participating device still gets 404 without taking peer cutoff fences.
+            assert refusal(
+                services.directory_context,
+                verified=relay[3][2],
+                organisation_id=relay[0].id,
+                room_id=relay[6],
+                device_id=str(relay[5][2]),
+            ) == (404, None)
+            # Supplying another user's active deviceId also returns 404 without taking their fence.
+            assert refusal(
+                services.directory_context,
+                verified=relay[3][2],
+                organisation_id=relay[0].id,
+                room_id=relay[6],
+                device_id=str(relay[5][1]),
+            ) == (404, None)
+    finally:
+        lock_timeout(0)
+    revoke(relay, 0)
+    held_after_revoke = Held(
+        (
+            "SELECT pg_advisory_xact_lock(hashtextextended('privacy_account_cutoff:'||%s::text,0))",
+            [peer_user],
+        )
+    )
+    lock_timeout(2000)
+    try:
+        with held_after_revoke:
+            assert refusal(
+                services.directory_context,
+                verified=relay[3][0],
+                organisation_id=relay[0].id,
+                room_id=relay[6],
+                device_id=str(relay[5][0]),
+            ) == (404, None)
+    finally:
+        lock_timeout(0)
+
+
+# P1-9: alias binding past per-device cap fails closed with retryable 429 operation-cap.
+
+
+def test_alias_binding_cap_fails_closed_with_429_operation_cap(relay, monkeypatch):
+    publish(relay, 1)
+    claim_body = claim_request(relay, 1)
+    send(relay, "claim-key-package", 0, claim_body, str(uuid4()))
+    commit_body = commit_request(relay, [0, 1], epoch=0)
+    send(relay, "commit-epoch", 0, commit_body, str(uuid4()))
+    monkeypatch.setattr(services, "MAX_RELAY_BINDINGS", 2)
+    fresh_claim_key = str(uuid4())
+    assert refusal(send, relay, "claim-key-package", 0, claim_body, fresh_claim_key) == (
+        429,
+        "operation-cap",
+    )
+    assert not RelayOperation.objects.filter(operation_id=fresh_claim_key).exists()
+    fresh_commit_key = str(uuid4())
+    assert refusal(send, relay, "commit-epoch", 0, commit_body, fresh_commit_key) == (
+        429,
+        "operation-cap",
+    )
+    assert not RelayOperation.objects.filter(operation_id=fresh_commit_key).exists()
+
+
+# P1-10: refused claims and refused commits never discard another expired package in the room.
+
+
+def test_historical_and_unauthorized_claims_do_not_discard_room_packages(relay):
+    start = timezone.now()
+    publish(relay, 1)
+    claim(relay, 1)
+    commit(relay, [0, 1])
+    publish(relay, 2)
+    other_claim = claim(relay, 2, epoch=1)
+    other_package = UUID(other_claim["keyPackageId"])
+    epoch0_claim_body = claim_request(relay, 1, index=0, epoch=0)
+    with time_machine.travel(start + timedelta(days=8), tick=False):
+        # Historical claim (device 0 claimed device 1 at epoch 0, now room is at epoch 1)
+        # returns 410 without discarding epoch-1 expired bytes belonging to device 2's package.
+        assert refusal(send, relay, "claim-key-package", 0, epoch0_claim_body, str(uuid4())) == (
+            410,
+            "package-unavailable",
+        )
+        assert KeyPackage.objects.get(pk=other_package).package is not None
+
+        # Muted admin claim at the current epoch is refused 403 without discarding room bytes.
+        mute(relay, 1)
+        unauthorized = claim_request(relay, 2, index=1, epoch=1)
+        assert refusal(send, relay, "claim-key-package", 1, unauthorized, str(uuid4())) == (
+            403,
+            None,
+        )
+        assert KeyPackage.objects.get(pk=other_package).package is not None
+        unmute(relay, 1)
+
+        # Stale-epoch (409), invalid-roster (422), and muted (403) commits keep room bytes intact.
+        stale_commit = commit_request(relay, [0, 1], index=1, epoch=0, welcome=False)
+        assert refusal(send, relay, "commit-epoch", 1, stale_commit, str(uuid4())) == (409, None)
+        assert KeyPackage.objects.get(pk=other_package).package is not None
+
+        bad_roster_commit = commit_request(relay, [], index=1, epoch=1, welcome=False)
+        assert refusal(send, relay, "commit-epoch", 1, bad_roster_commit, str(uuid4())) == (
+            422,
+            None,
+        )
+        assert KeyPackage.objects.get(pk=other_package).package is not None
+
+        mute(relay, 1)
+        muted_commit = commit_request(relay, [0, 1], index=1, epoch=1, welcome=False)
+        assert refusal(send, relay, "commit-epoch", 1, muted_commit, str(uuid4())) == (403, None)
+        assert KeyPackage.objects.get(pk=other_package).package is not None
+        unmute(relay, 1)
+
+        # An authorized current-epoch admin claim does clean up the room's expired bytes.
+        assert refusal(
+            send,
+            relay,
+            "claim-key-package",
+            1,
+            claim_request(relay, 2, index=1, epoch=1),
+            str(uuid4()),
+        ) == (410, "package-unavailable")
+        assert KeyPackage.objects.get(pk=other_package).package is None

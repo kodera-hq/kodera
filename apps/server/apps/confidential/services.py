@@ -472,12 +472,16 @@ class AcceptedEpoch:
     device_ids: list[str]
 
 
-@dataclass(frozen=True)
+@dataclass
 class _Decision:
+    organisation_id: UUID
     room_id: UUID
     device_id: UUID
     connection: int
-    depth: int
+    atomic_block: object
+    atomic_depth: int
+    savepoints: tuple[str, ...]
+    active: bool = True
 
 
 # Set only while the relay decides one device's commit or claim in one room, inside the
@@ -486,33 +490,63 @@ _RELAY_DECISION: ContextVar[_Decision | None] = ContextVar("relay_decision", def
 
 
 @contextmanager
-def relay_decision(*, room_id: UUID, device_id: UUID) -> Iterator[None]:
+def relay_decision(
+    *, organisation_id: UUID, room_id: UUID, device_id: UUID, _proof: object = None
+) -> Iterator[None]:
     """The relay's own decision about one device's operation in one room.
 
-    Records are written only inside it, in the transaction that entered it: an unrelated
-    transaction, another room or another device cannot write one.
+    Records are written only inside it, in the transaction that entered it and checked room
+    admission under lock: an unrelated transaction, another organisation/room, or another device
+    cannot write one.
     """
     current = transaction.get_connection()
-    if not current.in_atomic_block:
+    blocks = tuple(getattr(current, "atomic_blocks", ()))
+    if not current.in_atomic_block or not blocks:
         raise RuntimeError("a relay decision runs inside the relay transaction")
-    token = _RELAY_DECISION.set(
-        _Decision(room_id, device_id, id(current), len(current.savepoint_ids))
+    savepoints = tuple(current.savepoint_ids)
+    from apps.e2ee.services import _consume_decision_proof
+
+    if not _consume_decision_proof(
+        _proof,
+        organisation_id,
+        room_id,
+        device_id,
+        id(current),
+        blocks[-1],
+        savepoints,
+    ):
+        raise RuntimeError("a relay decision requires an admitted, locked room decision")
+    decision_obj = _Decision(
+        organisation_id,
+        room_id,
+        device_id,
+        id(current),
+        blocks[-1],
+        len(blocks),
+        savepoints,
     )
+    token = _RELAY_DECISION.set(decision_obj)
     try:
         yield
     finally:
+        decision_obj.active = False
         _RELAY_DECISION.reset(token)
 
 
-def _owned(room_id: UUID, device_id: UUID) -> None:
+def _owned(organisation_id: UUID, room_id: UUID, device_id: UUID) -> None:
     decision = _RELAY_DECISION.get()
     current = transaction.get_connection()
+    blocks = tuple(getattr(current, "atomic_blocks", ()))
     if (
         decision is None
-        or (decision.room_id, decision.device_id) != (room_id, device_id)
+        or not decision.active
+        or (decision.organisation_id, decision.room_id, decision.device_id)
+        != (organisation_id, room_id, device_id)
         or decision.connection != id(current)
         or not current.in_atomic_block
-        or len(current.savepoint_ids) < decision.depth
+        or len(blocks) < decision.atomic_depth
+        or blocks[decision.atomic_depth - 1] is not decision.atomic_block
+        or tuple(current.savepoint_ids[: len(decision.savepoints)]) != decision.savepoints
     ):
         raise RuntimeError("a relay record is written only by the relay decision it belongs to")
 
@@ -589,7 +623,7 @@ def record_relay_operation(
 
     Written only inside the relay decision for this room and device, so the record commits or
     rolls back with the decision that made it."""
-    _owned(room_id, device_id)
+    _owned(organisation_id, room_id, device_id)
     RelayOperation.objects.create(
         organisation_id=organisation_id,
         room_id=room_id,

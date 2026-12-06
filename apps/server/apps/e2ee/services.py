@@ -4,8 +4,10 @@ import base64
 import binascii
 import hashlib
 import json
-from collections.abc import Generator
-from contextlib import closing
+from collections.abc import Generator, Iterator
+from contextlib import closing, contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, cast
 from uuid import UUID
@@ -387,18 +389,37 @@ def _context(
                 room_id=room_id,
                 left_epoch__isnull=True,
                 device_id=caller,
+                device__revoked_at__isnull=True,
                 device__organisation_id=organisation,
                 device__membership__user_id=identity[0].id,
             ).exists()
         )
 
-    def users() -> set[UUID]:
-        rows = Device.objects.filter(organisation_id=organisation).filter(
-            Q(id__in=identifiers)
-            | Q(participant__room_id=room_id, participant__left_epoch__isnull=True)
-            if participates()
-            else Q(id__in=identifiers)
+    def caller_active() -> bool:
+        return (
+            caller is not None
+            and Device.objects.filter(
+                id=caller,
+                organisation_id=organisation,
+                membership__user_id=identity[0].id,
+                revoked_at__isnull=True,
+            ).exists()
         )
+
+    def users() -> set[UUID]:
+        if room_id is not None:
+            if not participates():
+                return {identity[0].id}
+            predicate = Q(id__in=identifiers) | Q(
+                participant__room_id=room_id, participant__left_epoch__isnull=True
+            )
+        else:
+            if caller is not None and not caller_active():
+                return {identity[0].id}
+            if not identifiers:
+                return {identity[0].id}
+            predicate = Q(id__in=identifiers)
+        rows = Device.objects.filter(organisation_id=organisation).filter(predicate)
         people = list(
             rows.values_list("membership__user_id", flat=True).distinct()[: MAX_FENCED_ACCOUNTS + 1]
         )
@@ -589,6 +610,98 @@ def _write_allowed(principal: TenantCaller, workspace: UUID, access: Access) -> 
         authority_revision=principal.authority_revision,
     ):
         raise RefusalError(403)
+
+
+@dataclass
+class _DecisionTicket:
+    token: object
+    organisation_id: UUID
+    room_id: UUID
+    device_id: UUID
+    connection: int
+    atomic_block: object
+    savepoints: tuple[str, ...]
+    active: bool = True
+
+
+# Single-use per-transaction admission ticket minted immediately after `_room(..., observe=True)`.
+_ACTIVE_DECISION_TICKET: ContextVar[_DecisionTicket | None] = ContextVar(
+    "active_decision_ticket", default=None
+)
+
+
+def _current_atomic_block(current: Any) -> object | None:
+    blocks = getattr(current, "atomic_blocks", ())
+    return blocks[-1] if blocks else None
+
+
+def _consume_decision_proof(
+    proof: object,
+    organisation_id: UUID,
+    room_id: UUID,
+    device_id: UUID,
+    conn_id: int,
+    atomic_block: object,
+    savepoints: tuple[str, ...],
+) -> bool:
+    ticket = _ACTIVE_DECISION_TICKET.get()
+    if (
+        ticket is None
+        or not ticket.active
+        or proof is not ticket.token
+        or atomic_block is None
+        or atomic_block is not ticket.atomic_block
+        or (
+            ticket.organisation_id,
+            ticket.room_id,
+            ticket.device_id,
+            ticket.connection,
+            ticket.savepoints,
+        )
+        != (organisation_id, room_id, device_id, conn_id, savepoints)
+    ):
+        return False
+    ticket.active = False
+    _ACTIVE_DECISION_TICKET.set(None)
+    return True
+
+
+@contextmanager
+def _admitted_relay_decision(
+    room_id: UUID,
+    principal: TenantCaller,
+    workspace: UUID,
+    device: Device,
+) -> Iterator[tuple[Room, Access, dict[UUID, Device]]]:
+    current = transaction.get_connection()
+    atomic_block = _current_atomic_block(current)
+    if not current.in_atomic_block or atomic_block is None:
+        raise RuntimeError("relay decisions require an enclosing atomic block")
+    from apps.confidential.services import relay_decision
+
+    room, access, active = _room(room_id, principal, workspace, device, observe=True)
+    proof = object()
+    ticket_obj = _DecisionTicket(
+        proof,
+        room.organisation_id,
+        room.id,
+        device.id,
+        id(current),
+        atomic_block,
+        tuple(current.savepoint_ids),
+    )
+    ticket = _ACTIVE_DECISION_TICKET.set(ticket_obj)
+    try:
+        with relay_decision(
+            organisation_id=room.organisation_id,
+            room_id=room.id,
+            device_id=device.id,
+            _proof=proof,
+        ):
+            yield room, access, active
+    finally:
+        ticket_obj.active = False
+        _ACTIVE_DECISION_TICKET.reset(ticket)
 
 
 def _discard_room_packages(room: Room) -> None:
@@ -888,7 +1001,7 @@ def _claimed(room: Room, device: Device, body: dict[str, Any]) -> KeyPackage | N
 
 # Keys bound to an accepted request that one device may add in one room by presenting accepted
 # bytes again under a new key. A key bound by the effect that accepted its request is always
-# recorded; past this bound an alias is answered without binding its key.
+# recorded; past this bound an alias fails closed with 429 `operation-cap`.
 MAX_RELAY_BINDINGS = 4096
 
 
@@ -928,8 +1041,8 @@ def _bind(
     """Bind an unbound key to the accepted request it was presented with, so it names no other.
 
     The effect that accepted the request always binds its key. A key that only presents accepted
-    bytes again is bound up to the per-device bound; past it the answer is still the acceptance,
-    and only that key's reuse for other bytes goes unrefused.
+    bytes again is bound up to the per-device bound; past it the attempt fails closed with
+    retryable 429 `operation-cap`, rolling back so the unbound key never returns acceptance.
     """
     if operation is None:
         return
@@ -946,7 +1059,7 @@ def _bind(
     if not effect and count_relay_bindings(device_id=device.id, room_id=room.id) >= (
         MAX_RELAY_BINDINGS
     ):
-        return
+        raise RefusalError(429, "operation-cap")
     record_relay_operation(
         organisation_id=room.organisation_id,
         room_id=room.id,
@@ -1031,14 +1144,16 @@ def claim_package(
     operation_key: str | None = None,
 ) -> dict[str, Any]:
     operation = operation_identifier(operation_key)
-    from apps.confidential.services import relay_decision
 
     with transaction.atomic():
         workspace, principal = _context(verified, organisation_id, body=body, room_id=room_id)
         device = _device(body.get("deviceId"), principal, workspace)
         signature = _proof(bytes(device.signing_key), "claim-key-package", principal, room_id, body)
-        room, access, _ = _room(room_id, principal, workspace, device)
-        with relay_decision(room_id=room.id, device_id=device.id):
+        with _admitted_relay_decision(room_id, principal, workspace, device) as (
+            room,
+            access,
+            _,
+        ):
             refused = _decide_claim(
                 principal, workspace, device, room, access, body, request_id, operation, signature
             )
@@ -1070,22 +1185,38 @@ def _decide_claim(
     record = _key_record(room, device, operation, "claim", signature)
     if record is not None and record.status is not None:
         return RefusalError(record.status, record.refusal_kind or None)
-    # Expired or superseded bytes go whatever this claim's answer; the discard commits with
-    # this transaction, never before it, and a 429 keeps nothing.
-    _discard_room_packages(room)
     claimed = _claimed(room, device, body)
     if claimed is not None and claimed.claimed_epoch != room.epoch:
         # Accepted at an epoch the room has passed: still accepted, never refused. Its POST is
         # answered under current admission: a caller no longer allowed to claim is refused, a
         # target no longer active gets the final 404, and otherwise the bytes are gone with
-        # that epoch (410). Nothing is recorded; the read stays historical.
+        # that epoch (410). Nothing is recorded; the read stays historical and performs no
+        # room-wide package discard.
         try:
             _historical_claim(principal, workspace, access, body)
             answer = RefusalError(410, "package-unavailable")
         except RefusalError as failure:
             answer = failure
-        _bind(room, device, operation, "claim", body, signature, effect=False)
+        try:
+            _bind(room, device, operation, "claim", body, signature, effect=False)
+        except RefusalError as cap_failure:
+            return cap_failure
         return answer
+    try:
+        _write_allowed(principal, workspace, access)
+        _epoch(body.get("epoch"), room.epoch)
+        if principal.role not in ADMINS:
+            raise RefusalError(403)
+    except RefusalError as failure:
+        room.refresh_from_db(fields=["epoch", "head_sequence", "rekey_required"])
+        try:
+            _bind(room, device, operation, "claim", body, signature, effect=False)
+        except RefusalError as cap_failure:
+            return cap_failure
+        return _record_refusal(room, device, operation, "claim", body, signature, failure)
+    # Expired or superseded bytes go only once current write admission succeeds; the discard
+    # commits with this transaction, never before it, and a 429 keeps nothing.
+    _discard_room_packages(room)
     try:
         with transaction.atomic():
             result = _claim(principal, workspace, device, room, access, body, request_id)
@@ -1094,9 +1225,14 @@ def _decide_claim(
     except RefusalError as failure:
         # A claim accepted before is never refused (nothing is recorded for it): its bytes
         # gone at this epoch are 410, its target no longer active a final 404.
+        if failure.status in ROLLED_BACK:
+            return failure
         refused = failure
     room.refresh_from_db(fields=["epoch", "head_sequence", "rekey_required"])
-    _bind(room, device, operation, "claim", body, signature, effect=False)
+    try:
+        _bind(room, device, operation, "claim", body, signature, effect=False)
+    except RefusalError as cap_failure:
+        return cap_failure
     # The effect rolled back; its refusal is this operation's first and final answer.
     return _record_refusal(room, device, operation, "claim", body, signature, refused)
 
@@ -1281,14 +1417,16 @@ def commit_epoch(
     operation_key: str | None = None,
 ) -> dict[str, Any]:
     operation = operation_identifier(operation_key)
-    from apps.confidential.services import relay_decision
 
     with transaction.atomic():
         workspace, principal = _context(verified, organisation_id, body=body, room_id=room_id)
         device = _device(body.get("deviceId"), principal, workspace)
         signature = _proof(bytes(device.signing_key), "commit-epoch", principal, room_id, body)
-        room, access, active = _room(room_id, principal, workspace, device)
-        with relay_decision(room_id=room.id, device_id=device.id):
+        with _admitted_relay_decision(room_id, principal, workspace, device) as (
+            room,
+            access,
+            active,
+        ):
             refused = _decide_commit(
                 organisation_id=organisation_id,
                 principal=principal,
@@ -1337,13 +1475,10 @@ def _decide_commit(
         # operation stays historical and says accepted.
         try:
             _write_allowed(principal, workspace, access)
+            _bind(room, device, operation, "commit", body, signature, effect=False)
         except RefusalError as failure:
             return failure
-        _bind(room, device, operation, "commit", body, signature, effect=False)
         return _commit_answer(room, envelope)
-    # A new decision discards expired or superseded bytes whatever its answer; the discard
-    # commits with this transaction, never before it, and a 429 keeps nothing.
-    _discard_room_packages(room)
     # The same signed bytes refused under another key are refused again: a refusal is final
     # for the request, not only for the key it came with.
     from apps.confidential.services import relay_refusal_of_request
@@ -1368,22 +1503,39 @@ def _decide_commit(
             RefusalError(alias.status, alias.refusal_kind or None),
         )
     try:
+        ids, desired, added = _admit_commit(
+            organisation_id=organisation_id,
+            principal=principal,
+            workspace=workspace,
+            device=device,
+            room=room,
+            access=access,
+            active=active,
+            body=body,
+        )
+    except RefusalError as failure:
+        return _record_refusal(room, device, operation, "commit", body, signature, failure)
+    # Expired or superseded bytes go only once commit admission, epoch, roster, and admin checks pass.
+    _discard_room_packages(room)
+    try:
         with transaction.atomic():
             result = _commit(
                 organisation_id=organisation_id,
                 principal=principal,
-                workspace=workspace,
                 device=device,
                 signature=signature,
                 room=room,
-                access=access,
-                active=active,
+                ids=ids,
+                desired=desired,
+                added=added,
                 body=body,
                 request_id=request_id,
             )
             _bind(room, device, operation, "commit", body, signature, effect=True)
             return result
     except RefusalError as failure:
+        if failure.status in ROLLED_BACK:
+            return failure
         refused = failure
     # The effect rolled back; so does what it changed on the room in memory.
     room.refresh_from_db(fields=["epoch", "head_sequence", "rekey_required"])
@@ -1391,19 +1543,17 @@ def _decide_commit(
     return _record_refusal(room, device, operation, "commit", body, signature, refused)
 
 
-def _commit(
+def _admit_commit(
     *,
     organisation_id: UUID,
     principal: TenantCaller,
     workspace: UUID,
     device: Device,
-    signature: bytes,
     room: Room,
     access: Access,
     active: dict[UUID, Device],
     body: dict[str, Any],
-    request_id: str,
-) -> dict[str, Any]:
+) -> tuple[set[UUID], dict[UUID, Device], set[UUID]]:
     _write_allowed(principal, workspace, access)
     _epoch(body.get("epoch"), room.epoch)
     if room.epoch >= MAX_EPOCH:
@@ -1428,7 +1578,22 @@ def _commit(
         raise RefusalError(404)
     if ids != set(active) and principal.role not in ADMINS:
         raise RefusalError(403)
-    added = ids - set(active)
+    return ids, desired, ids - set(active)
+
+
+def _commit(
+    *,
+    organisation_id: UUID,
+    principal: TenantCaller,
+    device: Device,
+    signature: bytes,
+    room: Room,
+    ids: set[UUID],
+    desired: dict[UUID, Device],
+    added: set[UUID],
+    body: dict[str, Any],
+    request_id: str,
+) -> dict[str, Any]:
     for identifier in added:
         if not KeyPackage.objects.filter(
             device_id=identifier,
@@ -1756,7 +1921,9 @@ def directory_context(
         .values_list("id", flat=True)
         .first()
     ) or room_id
-    workspace, principal = _context(verified, organisation_id, room_id=room_id)
+    workspace, principal = _context(
+        verified, organisation_id, body={"deviceId": device_id}, room_id=room_id
+    )
     device = _device(device_id, principal, workspace)
     room, _, active = _room(room_id, principal, workspace, device)
     return {
