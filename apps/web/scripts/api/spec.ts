@@ -159,6 +159,16 @@ export const EXAMPLE_CHOICES: Readonly<Record<string, ExampleChoice>> = {
       return value !== undefined && !('enrollment_window' in value)
     },
   },
+  // Core answers 404, with no body, for a relay operation it knows nothing about. The base
+  // mock answers the accepted commit example instead: its placeholder digest matches no staged
+  // commit, so a client checking the staged bytes decides nothing from it.
+  ConfidentialOperationOutcome: {
+    name: 'accepted-commit',
+    matches: (example) => {
+      const value = asObject(example)
+      return value?.['outcome'] === 'accepted' && value['operation'] === 'commit'
+    },
+  },
 }
 
 function chosenExample(

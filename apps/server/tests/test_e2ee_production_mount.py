@@ -13,7 +13,8 @@ from test_intake_writer_role import acting_as
 from workspace_safety.test_moderation import world as world
 
 from apps.audit.models import AuditEvent
-from apps.e2ee.api import http as relay_http
+from apps.confidential.models import MlsRoomEpoch, RelayOperation
+from apps.e2ee.api import http as relay_http, urls as relay_urls
 from apps.e2ee.models import Device, Envelope, KeyPackage, Participant, Room
 from core.idempotency.models import IdempotencyRecord
 
@@ -31,6 +32,8 @@ def snapshot():
             Envelope,
             AuditEvent,
             IdempotencyRecord,
+            RelayOperation,
+            MlsRoomEpoch,
         )
     )
 
@@ -54,13 +57,14 @@ def production_route(settings):
         ("post", "rooms/{room}/participants/retire", "retire"),
         ("get", "rooms/{room}/envelopes", "envelopes"),
         ("post", "rooms/{room}/envelopes", "envelopes"),
+        ("post", "rooms/{room}/operations/{key}", "operations"),
     ],
 )
 def test_production_gate_refuses_every_operation_before_authentication_or_effects(
     relay, http, settings, monkeypatch, production_route, writer, method, suffix, view
 ):
     settings.KODERA_E2EE_RELAY_ENABLED = False
-    url = path(relay, suffix.format(room=relay[6]))
+    url = path(relay, suffix.format(room=relay[6], key=uuid4()))
     resolved = resolve(url, urlconf=settings.ROOT_URLCONF)
     assert resolved.func.__module__ == "apps.e2ee.api.views"
     assert resolved.func.__name__ == view
@@ -144,3 +148,62 @@ def test_production_mount_refuses_another_members_device_without_replay_or_write
         )
     assert response.status_code == 404, response.content
     assert snapshot() == before
+
+
+def test_the_gate_covers_every_relay_route():
+    """Every route the relay mounts is among those the disabled gate is proven to refuse."""
+    gated = {
+        "devices",
+        "devices/revoke",
+        "key-packages",
+        "rooms",
+        "rooms/{room}/key-packages/claims",
+        "rooms/{room}/commits",
+        "rooms/{room}/participants/retire",
+        "rooms/{room}/envelopes",
+        "rooms/{room}/operations/{key}",
+    }
+    mounted = {
+        str(pattern.pattern)
+        .removeprefix(relay_urls.ROOT)
+        .replace("rooms/<uuid:room_id>/", "rooms/{room}/")
+        .replace("<uuid:operation_id>", "{key}")
+        for pattern in relay_urls.urlpatterns
+    }
+    assert mounted == gated
+
+
+def test_a_well_formed_commit_claim_or_read_is_refused_before_any_effect_when_disabled(
+    relay, http, settings, production_route, writer
+):
+    """Signed, keyed requests that would each take effect with the relay on: 503, nothing kept."""
+    settings.KODERA_E2EE_RELAY_ENABLED = True
+    from test_e2ee_relay_operations import claim_request, commit_request, publish
+
+    publish(relay, 2)
+    claimed = claim_request(relay, 2, epoch=0)
+    committed = commit_request(relay, [0], welcome=False)
+    settings.KODERA_E2EE_RELAY_ENABLED = False
+    key = str(uuid4())
+    before = snapshot()
+    with acting_as(writer):
+        import json
+
+        for suffix, payload, headers in (
+            ("key-packages/claims", claimed, {"HTTP_IDEMPOTENCY_KEY": key}),
+            ("commits", committed, {"HTTP_IDEMPOTENCY_KEY": key}),
+            (f"operations/{key}", {"operation": "commit-epoch", "request": committed}, {}),
+            (f"operations/{key}", {"operation": "claim-key-package", "request": claimed}, {}),
+        ):
+            response = http[0].post(
+                path(relay, f"rooms/{relay[6]}/" + suffix),
+                data=json.dumps(payload),
+                content_type="application/json",
+                HTTP_AUTHORIZATION="Bearer " + http[1][0],
+                **headers,
+            )
+            assert response.status_code == 503, (suffix, response.content)
+            assert response.json()["type"].endswith("/service-unavailable")
+    assert snapshot() == before
+    assert not KeyPackage.objects.filter(claimed_at__isnull=False).exists()
+    assert Room.objects.get(pk=relay[6]).epoch == 0

@@ -1,10 +1,10 @@
 // Fixed dedicated-worker composition. Never import this entry from application code.
 import initializeNative, {
   BrowserConfidentialDevice,
+  BrowserConfidentialRoom,
   BrowserMlsHttpDevice,
 } from './native/kodera_rs.js'
 import nativeWasmUrl from './native/kodera_rs_bg.wasm?url'
-import type { BrowserConfidentialRoom } from './native/kodera_rs.js'
 import { createRoomEpochHandoff } from './collab-crypto-handoff.worker'
 import {
   ConfidentialStateError,
@@ -16,6 +16,8 @@ import {
 } from './local-state'
 import { createDeviceCasHost, DeviceCasHostError } from './device-cas-host'
 import { signWithAdmittedDevice } from './device-signer.worker-core'
+import { ConfidentialRoomEngine } from './confidential-room.worker-core'
+import { parseRoomRequest, type RoomReply } from './confidential-room-protocol'
 import {
   decodeDeviceHttpRecord,
   validateDeviceHttpBinding,
@@ -34,9 +36,11 @@ import {
   deviceWorkerId as id,
   deviceWorkerBytes as bytes,
   DeviceWorkerProtocolError,
+  DEVICE_ROOM_COMMAND,
   isDeviceSigningCommand,
   type DeviceCommandFrame,
   type DeviceCommand,
+  type DeviceSigningInput,
   type DeviceStatus,
   type DeviceWorkerCode,
 } from './device-worker-protocol'
@@ -154,6 +158,7 @@ const attempts = new WeakMap<object, Attempt>(),
   retainedAttempts = new Set<Attempt>()
 const temporaries = new Set<Uint8Array<ArrayBuffer>>()
 let startupTimer: ReturnType<typeof setTimeout> | undefined
+let roomEngine: ConfidentialRoomEngine | undefined, roomEngineKey: string | undefined
 
 // Additive room-host seam: only worker-local native actors may provision these ports.
 // A future room host must close on roster revocation and publish after each accepted commit.
@@ -245,6 +250,13 @@ function shutdown(code: DeviceWorkerCode = 'closed', publish = true): void {
   } catch {
     /* No raw error crosses the port. */
   }
+  try {
+    roomEngine?.close()
+  } catch {
+    /* Native room handles are already closed. */
+  }
+  roomEngine = undefined
+  roomEngineKey = undefined
   try {
     durableHost?.close()
     store?.close()
@@ -1059,7 +1071,8 @@ async function sign(current: Rpc, request: DeviceCommandFrame): Promise<Uint8Arr
         },
         kwe1,
         request.command,
-        request.input,
+        // `parseDeviceCommand` already parsed the exact signing input for this command.
+        request.input as DeviceSigningInput,
         () => {
           nativeFence(captured)
           need(tuple === installed && context === accepted)
@@ -1070,6 +1083,62 @@ async function sign(current: Rpc, request: DeviceCommandFrame): Promise<Uint8Arr
     }
   } finally {
     clearVault(value)
+  }
+}
+// Additive room path: the admitted device hosts 9A rooms over the same store. Room refusals
+// are ordinary replies; only a fence failure or a broken reinstall closes the worker.
+async function room(current: Rpc, request: DeviceCommandFrame): Promise<RoomReply> {
+  need(request.command === DEVICE_ROOM_COMMAND && request.input)
+  const input = parseRoomRequest(request.input)
+  need(store && context && tuple.key && tuple.frameSha && tuple.record?.admission && header)
+  need(nativeOperation === undefined && nativeCounter < Number.MAX_SAFE_INTEGER)
+  const accepted = context,
+    key = tuple.key,
+    deviceId = tuple.record.admission.deviceId,
+    owned = store
+  const engineKey = [
+    accepted.ownerId,
+    accepted.organisationId,
+    accepted.membershipId,
+    deviceId,
+    key,
+  ]
+  if (!roomEngine || roomEngineKey !== engineKey.join(':')) {
+    roomEngine?.close()
+    roomEngine = new ConfidentialRoomEngine({
+      Room: BrowserConfidentialRoom,
+      store: owned,
+      scope: {
+        ownerId: accepted.ownerId,
+        organisationId: accepted.organisationId,
+        membershipId: accepted.membershipId,
+        deviceId,
+        devicePublicKey: key,
+      },
+      fence: () => need(alive && context === accepted && tuple.key === key && store === owned),
+      // Sealed attachments stay disabled in production until the worker reads `File` bytes
+      // itself and applies the active-file preflight on send and before release (no injection).
+    })
+    roomEngineKey = engineKey.join(':')
+  }
+  const captured = Object.freeze({ rpc: current, actorOperation: ++nativeCounter })
+  nativeOperation = captured
+  try {
+    const reply = await roomEngine.handle(input)
+    nativeFence(captured)
+    if (input.op === 'create' || input.op === 'join') {
+      // A room batch may have rebound the device vault (new N, G and KDH1 digest).
+      const value = await read(current)
+      try {
+        need(value)
+        await install(value, current)
+      } finally {
+        clearVault(value)
+      }
+    }
+    return reply
+  } finally {
+    if (nativeOperation === captured) nativeOperation = undefined
   }
 }
 async function onControl(event: MessageEvent<unknown>): Promise<void> {
@@ -1092,13 +1161,22 @@ async function onControl(event: MessageEvent<unknown>): Promise<void> {
     need(request.rpcId > lastRpc && (lastRpc !== 0 || request.rpcId === 1))
     lastRpc = request.rpcId
     const signing = isDeviceSigningCommand(request.command)
+    const roomCommand = request.command === DEVICE_ROOM_COMMAND
     const start = time(),
-      deadline = start + (request.command.startsWith('prepare-') || signing ? 30000 : 60000)
+      deadline =
+        start + (request.command.startsWith('prepare-') || signing || roomCommand ? 30000 : 60000)
     need(Number.isSafeInteger(Math.ceil(deadline)))
     const token = Object.freeze({ id: request.rpcId, deadline })
     const timer = setTimeout(() => shutdown('closed'), deadline - start)
     current = { token, frames: 1, active: true, retiredWire: false, timer }
     rpc = current
+    if (roomCommand) {
+      const result = await room(current, request)
+      fence(current)
+      retireWire(current)
+      sendControl(current, { kind: 'room', result })
+      return
+    }
     if (signing) {
       const body = await sign(current, request)
       try {

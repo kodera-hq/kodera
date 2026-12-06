@@ -2,12 +2,34 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.72.0` and `agent-api.openapi.yaml` at `0.13.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.73.0` and `agent-api.openapi.yaml` at `0.13.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
 
 Licensed under `Apache-2.0`.
+
+## Confidential relay operation outcomes 0.73.0
+
+`readConfidentialOperation` answers Core's outcome of a device's own epoch Commit or KeyPackage
+claim: the device posts the exact signed request it sent under that operation's UUID
+`Idempotency-Key`, and Core checks its device proof as for the relay POST. The answer is
+`accepted` (with the epoch and the commit sequence and SHA-256, or the claimed KeyPackage), read
+from the signed commit envelope or the KeyPackage claim record under any key; `refused` with a
+recorded refusal (for a commit, of those signed bytes under any key; for a claim, of that key);
+`superseded` when the room has passed the request's epoch without accepting it; or `unknown`.
+`commitConfidentialEpoch` and `claimConfidentialKeyPackage` take a canonical UUID key
+(`ConfidentialOperationKey`, 400 otherwise, before any effect), record a refusal at admission
+or from the effect while the room has not passed the request's epoch, refuse another request
+under a key Core has decided with 422 without effect, and answer an accepted request again under
+current admission (403 for a caller no longer allowed, nothing recorded). An accepted commit is
+answered with `commitSha256` and the roster Core recorded for it; without that evidence (a Megolm
+room, or an MLS epoch carried over from before Core recorded rosters) the answer names no roster,
+so `ConfidentialEpochCommitted.deviceIds` is optional. An accepted claim whose package bytes are
+gone is answered with 410 `package-unavailable` (a problem type the registry gains), never a
+refusal, and a final 404 once its target device is no longer active. The read takes no lock.
+Compared with `0.72.0` this narrows the commit and claim key to a UUID and makes the commit
+answer's `deviceIds` optional. This version follows `0.72.0` of the verification-bundle change.
 
 ## Next verification revision on a stale bundle 0.72.0
 

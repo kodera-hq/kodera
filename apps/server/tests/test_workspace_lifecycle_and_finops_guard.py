@@ -895,6 +895,7 @@ def test_cutoff_inherits_encryption_proximity_and_export_inventory_and_scrubs_re
         "packages",
         "participants",
         "envelopes",
+        "relay_operations",
     }
     assert "private_export_expiries" in journal.inventory
     assert "matrix_channels" in journal.inventory

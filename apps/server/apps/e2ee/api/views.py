@@ -101,3 +101,17 @@ def envelopes(request: HttpRequest, organisation_id: UUID, room_id: UUID) -> Htt
         effect=services.read_envelopes if reading else services.send_application,
         status=200 if reading else 201,
     )
+
+
+@declares(Operation("POST", "readConfidentialOperation", "confidential_room:read"))
+def operations(
+    request: HttpRequest, organisation_id: UUID, room_id: UUID, operation_id: UUID
+) -> HttpResponse:
+    return http.serve(
+        request,
+        organisation_id=organisation_id,
+        room_id=room_id,
+        operation="read-operation",
+        effect=services.read_operation,
+        path={"operation_id": operation_id},
+    )

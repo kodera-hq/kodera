@@ -3,10 +3,17 @@ import { useAuth, useAuthLifetime } from '@/auth/AuthProvider'
 import type { AuthLifetime } from '@/auth/AuthProvider'
 import { bindConfidentialDeviceDispatch } from '@/api/confidential-device-dispatch'
 import {
+  DEVICE_ROOM_COMMAND,
   isDeviceSigningCommand,
   parseDeviceControlReply,
   parseDeviceSigningInput,
 } from './device-worker-protocol'
+import {
+  parseRoomReply,
+  parseRoomRequest,
+  type RoomReply,
+  type RoomRequest,
+} from './confidential-room-protocol'
 import type {
   DeviceCommand,
   DeviceSigningCommand,
@@ -21,11 +28,25 @@ export type ConfidentialDeviceResult =
 export type ConfidentialDeviceSignedResult =
   | Readonly<{ ok: true; body: Uint8Array<ArrayBuffer> }>
   | Readonly<{ ok: false; code: DeviceWorkerCode }>
-type AnyResult = ConfidentialDeviceResult | ConfidentialDeviceSignedResult
+export type ConfidentialDeviceRoomResult =
+  Readonly<{ ok: true; reply: RoomReply }> | Readonly<{ ok: false; code: DeviceWorkerCode }>
+type AnyResult =
+  ConfidentialDeviceResult | ConfidentialDeviceSignedResult | ConfidentialDeviceRoomResult
 /** True when the facade holds a restored, server-admitted device that may sign requests. */
 export function deviceCanSign(snapshot: ConfidentialDeviceSnapshot): boolean {
   return (
     snapshot.phase === 'ready' &&
+    snapshot.status !== null &&
+    SIGNING_STATES.includes(snapshot.status.state)
+  )
+}
+/**
+ * `deviceCanSign`, or the same signing device while the facade shows `busy` for one request.
+ * A surface that issues device requests stays mounted through its own RPCs with this.
+ */
+export function deviceMayAct(snapshot: ConfidentialDeviceSnapshot): boolean {
+  return (
+    (snapshot.phase === 'ready' || snapshot.phase === 'busy') &&
     snapshot.status !== null &&
     SIGNING_STATES.includes(snapshot.status.state)
   )
@@ -52,6 +73,19 @@ export interface ConfidentialDeviceClient {
   signKeyBackup(backupEpoch: number, capsule: Uint8Array): Promise<ConfidentialDeviceSignedResult>
   /** Prepares and signs `publish-verification-bundle` at `revision` with the admitted device. */
   signVerificationBundle(revision: number): Promise<ConfidentialDeviceSignedResult>
+  /** Signs `create-room` for an MLS relay bound to `channelId`. */
+  signCreateRoom(channelId: string): Promise<ConfidentialDeviceSignedResult>
+  /** Signs `claim-key-package` for `targetDeviceId` at the room's current `epoch`. */
+  signClaimKeyPackage(
+    roomId: string,
+    targetDeviceId: string,
+    epoch: number
+  ): Promise<ConfidentialDeviceSignedResult>
+  /**
+   * One confidential room operation in the device worker. Room refusals are ordinary replies
+   * (`{ kind: 'refused' }`); only a worker failure resolves `{ ok: false }`.
+   */
+  room(request: RoomRequest): Promise<ConfidentialDeviceRoomResult>
   getSnapshot(): ConfidentialDeviceSnapshot
   /** Notifies after every snapshot change (asynchronously, never during a render). */
   subscribe(listener: () => void): () => void
@@ -84,7 +118,7 @@ interface RpcIdentity {
 }
 interface Pending {
   readonly identity: RpcIdentity
-  readonly input: DeviceSigningInput | undefined
+  readonly input: DeviceSigningInput | RoomRequest | undefined
   readonly started: number
   readonly duration: number
   readonly resolve: (result: AnyResult) => void
@@ -344,7 +378,18 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
         return
       }
       const signing = isDeviceSigningCommand(pending.identity.command)
+      const roomCommand = pending.identity.command === DEVICE_ROOM_COMMAND
       if (signing !== (reply.kind === 'signed')) throw new Error('DEVICE_RPC')
+      if (roomCommand !== (reply.kind === 'room')) throw new Error('DEVICE_RPC')
+      if (reply.kind === 'room') {
+        // A room reply carries public data only; the device status is unchanged.
+        const parsed = parseRoomReply(reply.result)
+        controller.pending = undefined
+        if (pending.timer !== undefined) clearTimeout(pending.timer)
+        show('ready', controller.status, null)
+        pending.resolve(Object.freeze({ ok: true, reply: parsed }))
+        return
+      }
       if (reply.kind === 'signed') {
         // Signing writes nothing: the installed status stays exactly as it was.
         controller.pending = undefined
@@ -509,11 +554,29 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
       return Promise.resolve(refused('ineligible'))
     return run(command, input) as Promise<ConfidentialDeviceSignedResult>
   }
-  function run(command: DeviceCommand, input?: DeviceSigningInput): Promise<AnyResult> {
+  function room(raw: RoomRequest): Promise<ConfidentialDeviceRoomResult> {
+    let input: RoomRequest
+    try {
+      input = parseRoomRequest(raw)
+    } catch {
+      return Promise.resolve(refused('invalid-input'))
+    }
+    const status = root?.controller?.status
+    if (!status || !SIGNING_STATES.includes(status.state))
+      return Promise.resolve(refused('ineligible'))
+    return run(DEVICE_ROOM_COMMAND, input) as Promise<ConfidentialDeviceRoomResult>
+  }
+  function run(
+    command: DeviceCommand,
+    input?: DeviceSigningInput | RoomRequest
+  ): Promise<AnyResult> {
     const scope = root
     if (!scope || !currentRoot(scope)) return Promise.resolve(refused('closed'))
     if (scope.controller?.pending) return Promise.resolve(refused('busy'))
-    if (isDeviceSigningCommand(command) !== (input !== undefined))
+    if (
+      (isDeviceSigningCommand(command) || command === DEVICE_ROOM_COMMAND) !==
+      (input !== undefined)
+    )
       return Promise.resolve(refused('invalid-input'))
     const initialize = command === 'create' || command === 'restore'
     if (command === 'create' && restoreRequired) return Promise.resolve(refused('restore-required'))
@@ -592,6 +655,11 @@ function fixedClient(lifetime: AuthLifetime, slug: string, auth: AuthCapture) {
     signKeyBackup: (backupEpoch: number, capsule: Uint8Array) =>
       sign('sign-key-backup', { backupEpoch, capsule }),
     signVerificationBundle: (revision: number) => sign('sign-verification-bundle', { revision }),
+    signCreateRoom: (channelId: string) =>
+      sign('sign-create-room', { channelId, algorithm: 'io.kodera.mls.v1' }),
+    signClaimKeyPackage: (roomId: string, targetDeviceId: string, epoch: number) =>
+      sign('sign-claim-key-package', { roomId, targetDeviceId, epoch }),
+    room,
     getSnapshot: () => {
       if (root) currentRoot(root)
       return snapshot

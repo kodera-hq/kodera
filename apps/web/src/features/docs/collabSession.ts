@@ -2,7 +2,11 @@ import {
   CollabFrameDroppedError,
   type ConfidentialCollabCipher,
 } from '../confidential/collab-crypto-client'
-import { permitsPlaintext, type RoomBoundary } from '../confidential/room-boundary'
+import {
+  isConfidentialBoundary,
+  permitsPlaintext,
+  type RoomBoundary,
+} from '../confidential/room-boundary'
 import * as decoding from 'lib0/decoding'
 import * as encoding from 'lib0/encoding'
 import { IndexeddbPersistence } from 'y-indexeddb'
@@ -468,7 +472,7 @@ export class CollabSessionController {
     this.roomBoundary = options.roomBoundary
     this.stickyProtected =
       options.confidential?.required === true ||
-      options.roomBoundary === 'confidential-unavailable' ||
+      isConfidentialBoundary(options.roomBoundary) ||
       options.roomBoundary === 'invalid'
     this.enableOfflineBuffer = options.enableOfflineBuffer !== false
     this.scopeKey = options.scopeKey
@@ -567,11 +571,11 @@ export class CollabSessionController {
    */
   setRoomBoundary(nextBoundary: RoomBoundary | undefined): void {
     if (this.destroyed) return
-    if (nextBoundary === 'confidential-unavailable' || nextBoundary === 'invalid') {
+    if (isConfidentialBoundary(nextBoundary) || nextBoundary === 'invalid') {
       this.stickyProtected = true
     }
     const effectiveBoundary: RoomBoundary | undefined = this.stickyProtected
-      ? nextBoundary === 'confidential-unavailable' || nextBoundary === 'invalid'
+      ? isConfidentialBoundary(nextBoundary) || nextBoundary === 'invalid'
         ? nextBoundary
         : 'invalid'
       : nextBoundary

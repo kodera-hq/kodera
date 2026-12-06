@@ -32,6 +32,8 @@ export interface AdmittedDeviceHandle {
   publicKey(): Uint8Array
   signPublishKeyBackup(backupEpoch: unknown, capsule: unknown, accountId: unknown): Uint8Array
   prepareVerificationBundle(revision: unknown, master: unknown, selfSigning: unknown): unknown
+  signCreateRoom(channelId: unknown, algorithm: unknown): Uint8Array
+  signClaimKeyPackage(roomId: unknown, targetDeviceId: unknown, epoch: unknown): Uint8Array
   close(): void
   free(): void
 }
@@ -62,6 +64,14 @@ const BUNDLE_KEYS = [
   'deviceSignature',
   'signature',
 ]
+const CREATE_ROOM_KEYS = ['deviceId', 'channelId', 'algorithm', 'signature']
+const CLAIM_KEYS = ['deviceId', 'targetDeviceId', 'epoch', 'signature']
+const BODY_KEYS: Readonly<Record<DeviceSigningCommand, readonly string[]>> = {
+  'sign-key-backup': BACKUP_KEYS,
+  'sign-verification-bundle': BUNDLE_KEYS,
+  'sign-create-room': CREATE_ROOM_KEYS,
+  'sign-claim-key-package': CLAIM_KEYS,
+}
 const HEX = /^[0-9a-f]{64}$/
 const encoder = new TextEncoder()
 const decoder = new TextDecoder('utf-8', { fatal: true })
@@ -124,17 +134,19 @@ function checkBody(
   input: DeviceSigningInput
 ): void {
   const text = decoder.decode(body)
-  const parsed = deviceWorkerJson(
-    text,
-    DEVICE_SIGNED_BODY_MAX_BYTES,
-    command === 'sign-key-backup' ? BACKUP_KEYS : BUNDLE_KEYS
-  )
+  const parsed = deviceWorkerJson(text, DEVICE_SIGNED_BODY_MAX_BYTES, BODY_KEYS[command])
   need(parsed.deviceId === scope.deviceId && typeof parsed.signature === 'string')
   if (command === 'sign-key-backup') {
     need('backupEpoch' in input && 'capsule' in input)
     need(parsed.backupEpoch === input.backupEpoch && parsed.capsule === base64(input.capsule))
-  } else {
+  } else if (command === 'sign-verification-bundle') {
     need('revision' in input && parsed.revision === input.revision)
+  } else if (command === 'sign-create-room') {
+    need('channelId' in input)
+    need(parsed.channelId === input.channelId && parsed.algorithm === input.algorithm)
+  } else {
+    need('targetDeviceId' in input)
+    need(parsed.targetDeviceId === input.targetDeviceId && parsed.epoch === input.epoch)
   }
 }
 
@@ -194,6 +206,12 @@ export async function signWithAdmittedDevice(
     if (command === 'sign-key-backup') {
       need('capsule' in input)
       raw = device.signPublishKeyBackup(input.backupEpoch, input.capsule, scope.ownerId)
+    } else if (command === 'sign-create-room') {
+      need('channelId' in input)
+      raw = device.signCreateRoom(input.channelId, input.algorithm)
+    } else if (command === 'sign-claim-key-package') {
+      need('targetDeviceId' in input)
+      raw = device.signClaimKeyPackage(input.roomId, input.targetDeviceId, input.epoch)
     } else {
       need('revision' in input)
       const wrappingSeed = kwe1.slice(20, 52)

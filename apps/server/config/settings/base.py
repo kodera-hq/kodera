@@ -14,6 +14,10 @@ MIDDLEWARE = [
     # Next, and outside everything that can answer: which origin may read the answer
     # (docs/specs/ABUSE_AND_ORIGIN_CONTROLS.md §3).
     "core.api.edge.ConsoleCorsMiddleware",
+    # While the confidential relay is off, its routes answer 503 here: before the bucket below
+    # verifies a bearer or charges a principal, and before any other middleware or view
+    # (apps/e2ee/api/gate.py).
+    "apps.e2ee.api.gate.ConfidentialGateMiddleware",
     # Before any view: one principal's writes per minute (§2).
     "core.api.edge.MutationRateLimitMiddleware",
     # Zero-trust C1 staff plane (/staff/v1/*): JSON-only 404s, workspace wall, and listed CORS.

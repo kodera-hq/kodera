@@ -32,6 +32,7 @@ from apps.workspaces.selectors import (
     is_confidential_text_channel,
     is_designated_confidential_channel,
     restricted_workspace_membership_ids,
+    workspace_id_for,
 )
 from core.api.pagination import MAX_PAGE_UTF8_BYTES, utf8_json_size
 from services.identity.access_tokens import PROFILE, VerifiedAccessToken
@@ -224,6 +225,8 @@ REQUEST_FIELDS = {
     "commit-epoch": ({"deviceId", "epoch", "deviceIds", "ciphertext", "signature"}, {"welcome"}),
     "retire-room-device": ({"deviceId", "targetDeviceId", "epoch", "signature"}, set()),
     "revoke-device": ({"deviceId", "targetDeviceId", "signature"}, set()),
+    # A device's outcome read: the exact signed commit or claim request it sent.
+    "read-operation": ({"operation", "request"}, set()),
 }
 
 
@@ -323,7 +326,15 @@ def _context(
     *,
     body: dict[str, Any] | None = None,
     room_id: UUID | None = None,
+    read_only: bool = False,
 ) -> tuple[UUID, TenantCaller]:
+    """Current admission of the caller, fenced for a write.
+
+    `read_only` admits a pure read: the same identity and workspace checks, but no privacy fence,
+    no workspace or organisation lock and no NOWAIT that could turn contention into a 503. It sees
+    committed state only, so an erasure or authority change running beside it is either seen
+    whole or not at all.
+    """
     if not connection.in_atomic_block:
         raise RuntimeError("confidential transport requires an operation transaction")
     with connection.cursor() as cursor:
@@ -352,12 +363,40 @@ def _context(
         if not isinstance(values, list) or len(values) > MAX_PARTICIPANTS:
             raise RefusalError(422)
         identifiers.update(_uuid(value) for value in values)
+    if read_only:
+        workspace = workspace_id_for(organisation_id=organisation)
+        if workspace is None:
+            raise RefusalError(404)
+        try:
+            principal = authorise_workspace(
+                verified=verified, organisation_id=organisation, lock=False
+            )
+        except WorkspaceRefusal as failure:
+            raise RefusalError(failure.status, failure.kind) from None
+        return workspace, principal
+    caller = _uuid(body["deviceId"]) if body is not None and "deviceId" in body else None
+
+    def participates() -> bool:
+        """Whether the caller's own device takes part in the room. Only then does the fence set
+        include the room's other participants: what an outsider contends on never depends on
+        the room existing."""
+        return (
+            room_id is not None
+            and caller is not None
+            and Participant.objects.filter(
+                room_id=room_id,
+                left_epoch__isnull=True,
+                device_id=caller,
+                device__organisation_id=organisation,
+                device__membership__user_id=identity[0].id,
+            ).exists()
+        )
 
     def users() -> set[UUID]:
         rows = Device.objects.filter(organisation_id=organisation).filter(
             Q(id__in=identifiers)
             | Q(participant__room_id=room_id, participant__left_epoch__isnull=True)
-            if room_id is not None
+            if participates()
             else Q(id__in=identifiers)
         )
         people = list(
@@ -488,25 +527,25 @@ def _room(
     device: Device,
     *,
     allow_self_retire: bool = False,
+    observe: bool = True,
 ) -> tuple[Room, Access, dict[UUID, Device]]:
-    row = (
-        Room.objects.select_for_update()
-        .filter(
-            id=identifier,
-            organisation_id=principal.organisation_id,
-            channel__workspace_id=workspace,
-        )
-        .first()
+    """The room, its access and its active participants, for a device that takes part in it.
+
+    A device that does not take part gets the same 404 as for an absent room, before anything
+    else about the room is checked, so nothing it is told depends on the room existing.
+    `observe=False` is a pure read: no row lock and no write, not even the rekey barrier.
+    """
+    rooms = Room.objects.filter(
+        id=identifier,
+        organisation_id=principal.organisation_id,
+        channel__workspace_id=workspace,
     )
+    row = (rooms.select_for_update() if observe else rooms).first()
     if row is None:
         raise RefusalError(404)
     access = resolve(row.channel_id)
     if access.lifecycle not in {"active", "archived"}:
         raise RefusalError(404)
-    if not allow_self_retire and not is_designated_confidential_channel(
-        workspace_id=workspace, channel_id=row.channel_id
-    ):
-        raise RefusalError(409)
     stored = list(
         Participant.objects.filter(room=row, left_epoch__isnull=True)
         .select_related("device__membership__user", "device__identity")
@@ -522,10 +561,16 @@ def _room(
     }
     if device.id not in active:
         raise RefusalError(404)
-    # A successful observation records the barrier durably. A later reactivation
-    # cannot resume this epoch without a Commit. HTTP admission owns a separate
-    # transaction before publication, so its barrier survives a refused effect.
-    if len(active) != len(stored) and not row.rekey_required:
+    # Only a participant learns that the channel is no longer designated confidential.
+    if not allow_self_retire and not is_designated_confidential_channel(
+        workspace_id=workspace, channel_id=row.channel_id
+    ):
+        raise RefusalError(409)
+    # A successful observation records the barrier durably. A later reactivation cannot resume
+    # this epoch without a Commit. It commits with the operation that observed it: a commit or
+    # claim refused for good keeps it with its recorded refusal, and an operation that leaves
+    # no record (a 400, or a 429 past the refusal bound) leaves no barrier either.
+    if observe and len(active) != len(stored) and not row.rekey_required:
         row.rekey_required = True
         row.save(update_fields=["rekey_required", "updated_at"])
     return row, access, active
@@ -614,18 +659,8 @@ def authorize_request(
         # Leaving with the current device does not publish content.
         if not self_retire:
             _write_allowed(principal, workspace, access)
-        if operation == "claim-key-package":
-            if principal.role not in ADMINS:
-                raise RefusalError(403)
-            target = (
-                Device.objects.select_related("membership__user", "identity")
-                .filter(id=_uuid(body.get("targetDeviceId")), organisation_id=organisation_id)
-                .first()
-            )
-            if target is None or not _active_device(
-                target, workspace, access, principal.authority_revision
-            ):
-                raise RefusalError(404)
+        # Commits and claims do not come here: their service admits, applies and records them
+        # in one transaction (see `apps.e2ee.api.http.serve`).
         _discard_room_packages(room)
 
 
@@ -770,7 +805,222 @@ def create_room(
     }
 
 
-@transaction.atomic
+# Refusals one device may keep in one room at once. Refusals are pruned once the room passes the
+# epoch their request names; past this bound a refusal is answered but not recorded, so only a
+# device that keeps sending refused requests at one epoch reads `unknown` for its own operation.
+MAX_RELAY_REFUSALS = 64
+RECORDED_KINDS = {"commit-epoch": "commit", "claim-key-package": "claim"}
+
+
+def operation_identifier(key: str | None) -> UUID | None:
+    """A commit or claim is recorded under its `Idempotency-Key`, which must be a canonical UUID.
+
+    `None` is an internal call without a key (nothing is recorded); any other key is refused
+    before an effect, so no operation runs that its outcome read could not decide.
+    """
+    if key is None:
+        return None
+    try:
+        value = UUID(key)
+    except (ValueError, TypeError, AttributeError):
+        raise RefusalError(400) from None
+    if str(value) != key:
+        raise RefusalError(400)
+    return value
+
+
+def _request_epoch(body: dict[str, Any], room: Room) -> int:
+    """The epoch a signed request names; the room's epoch when it names no valid one."""
+    value = body.get("epoch")
+    return value if type(value) is int and 0 <= value <= MAX_EPOCH else room.epoch
+
+
+def _digest(signature: bytes) -> str:
+    return hashlib.sha256(signature).hexdigest()
+
+
+def _accepted_commit(room: Room, device: Device, body: dict[str, Any]) -> Envelope | None:
+    """The commit Core accepted from this device with this request's MLS commit, under any key.
+
+    A commit is identified by its sender and its ciphertext at the epoch after the one its
+    request names, not by the outer signature: the same MLS commit can travel in two verified
+    requests whose signatures differ (the roster listed in another order, for one), and both
+    were accepted when either was.
+    """
+    epoch = body.get("epoch")
+    if type(epoch) is not int or not 0 <= epoch < MAX_EPOCH:
+        return None
+    try:
+        ciphertext = _bytes(body.get("ciphertext"), 16, 262144)
+    except RefusalError:
+        return None
+    row = Envelope.objects.filter(
+        room=room, sender=device, kind="commit", epoch=epoch + 1, recipient__isnull=True
+    ).first()
+    if row is None or bytes(row.ciphertext) != ciphertext:
+        return None
+    return row
+
+
+def _claimed(room: Room, device: Device, body: dict[str, Any]) -> KeyPackage | None:
+    """The KeyPackage this device claimed with exactly this signed request (device, target and
+    epoch), under any key. The claim record outlives the package bytes, and holds its target's
+    slot at that epoch for good: one claim per target, room and epoch (the database index)."""
+    epoch = body.get("epoch")
+    try:
+        target = _uuid(body.get("targetDeviceId"))
+    except RefusalError:
+        return None
+    if type(epoch) is not int:
+        return None
+    return (
+        KeyPackage.objects.select_related("device")
+        .filter(
+            claimed_for=room,
+            claimed_by=device,
+            device_id=target,
+            claimed_epoch=epoch,
+            claimed_at__isnull=False,
+        )
+        .first()
+    )
+
+
+# Keys bound to an accepted request that one device may add in one room by presenting accepted
+# bytes again under a new key. A key bound by the effect that accepted its request is always
+# recorded; past this bound an alias is answered without binding its key.
+MAX_RELAY_BINDINGS = 4096
+
+
+def _key_record(
+    room: Room, device: Device, operation: UUID | None, kind: str, signature: bytes
+) -> Any:
+    """What this key already names. A key names one signed request: other bytes, another kind or
+    another room under it are a 422, refused before anything else runs (and nothing is kept)."""
+    if operation is None:
+        return None
+    from apps.confidential.services import relay_record_by_key
+
+    row = relay_record_by_key(device_id=device.id, operation_id=operation)
+    if row is not None and (
+        row.kind != kind or row.room_id != room.id or row.request_sha256 != _digest(signature)
+    ):
+        raise RefusalError(422)
+    return row
+
+
+def _accepted(room: Room, device: Device, kind: str, body: dict[str, Any]) -> Any:
+    return (
+        _accepted_commit(room, device, body) if kind == "commit" else _claimed(room, device, body)
+    )
+
+
+def _bind(
+    room: Room,
+    device: Device,
+    operation: UUID | None,
+    kind: str,
+    body: dict[str, Any],
+    signature: bytes,
+    *,
+    effect: bool,
+) -> None:
+    """Bind an unbound key to the accepted request it was presented with, so it names no other.
+
+    The effect that accepted the request always binds its key. A key that only presents accepted
+    bytes again is bound up to the per-device bound; past it the answer is still the acceptance,
+    and only that key's reuse for other bytes goes unrefused.
+    """
+    if operation is None:
+        return
+    from apps.confidential.services import (
+        count_relay_bindings,
+        record_relay_operation,
+        relay_record_by_key,
+    )
+
+    if relay_record_by_key(device_id=device.id, operation_id=operation) is not None:
+        return
+    if _accepted(room, device, kind, body) is None:
+        return
+    if not effect and count_relay_bindings(device_id=device.id, room_id=room.id) >= (
+        MAX_RELAY_BINDINGS
+    ):
+        return
+    record_relay_operation(
+        organisation_id=room.organisation_id,
+        room_id=room.id,
+        device_id=device.id,
+        operation_id=operation,
+        kind=kind,
+        base_epoch=_request_epoch(body, room),
+        request_sha256=_digest(signature),
+        status=None,
+    )
+
+
+def _record_refusal(
+    room: Room,
+    device: Device,
+    operation: UUID | None,
+    kind: str,
+    body: dict[str, Any],
+    signature: bytes,
+    failure: RefusalError,
+) -> RefusalError:
+    """Record a refusal as the operation's final answer while its request could still succeed,
+    and return the answer the caller gives.
+
+    Nothing is recorded for a request whose epoch the room has passed (it can never be accepted,
+    and Core answers it as superseded), for a key that already has a record, or for a request
+    Core accepted under another key; those keep their refusal. Past the per-device bound the
+    refusal cannot be recorded, so it is not given either: the caller answers the retryable
+    429 `operation-cap`, which the replay store never keeps, and the client keeps its change.
+    """
+    if operation is None or not 400 <= failure.status <= 499:
+        return failure
+    from apps.confidential.services import (
+        count_relay_refusals,
+        record_relay_operation,
+        relay_record_by_key,
+    )
+
+    epoch = _request_epoch(body, room)
+    if epoch < room.epoch:
+        return failure
+    if relay_record_by_key(device_id=device.id, operation_id=operation) is not None:
+        return failure
+    if _accepted(room, device, kind, body) is not None:
+        return failure
+    if count_relay_refusals(device_id=device.id, room_id=room.id) >= MAX_RELAY_REFUSALS:
+        return RefusalError(429, "operation-cap")
+    record_relay_operation(
+        organisation_id=room.organisation_id,
+        room_id=room.id,
+        device_id=device.id,
+        operation_id=operation,
+        kind=kind,
+        base_epoch=epoch,
+        request_sha256=_digest(signature),
+        status=failure.status,
+        refusal_kind=failure.kind or "",
+    )
+    return failure
+
+
+def _claim_answer(row: KeyPackage, target: Device) -> dict[str, Any]:
+    # Accepted, but the bytes were discarded (a later epoch, expiry, or the target's revocation).
+    if row.package is None or row.claimed_epoch is None:
+        raise RefusalError(410, "package-unavailable")
+    return {
+        "keyPackageId": str(row.id),
+        "deviceId": str(target.id),
+        "signingKey": base64.b64encode(bytes(target.signing_key)).decode(),
+        "keyPackage": base64.b64encode(bytes(row.package)).decode(),
+        "epoch": int(row.claimed_epoch),
+    }
+
+
 def claim_package(
     *,
     verified: VerifiedAccessToken,
@@ -778,32 +1028,138 @@ def claim_package(
     room_id: UUID,
     body: dict[str, Any],
     request_id: str,
+    operation_key: str | None = None,
 ) -> dict[str, Any]:
-    workspace, principal = _context(verified, organisation_id, body=body, room_id=room_id)
-    device = _device(body.get("deviceId"), principal, workspace)
-    _proof(bytes(device.signing_key), "claim-key-package", principal, room_id, body)
-    room, access, _ = _room(room_id, principal, workspace, device)
+    operation = operation_identifier(operation_key)
+    from apps.confidential.services import relay_decision
+
+    with transaction.atomic():
+        workspace, principal = _context(verified, organisation_id, body=body, room_id=room_id)
+        device = _device(body.get("deviceId"), principal, workspace)
+        signature = _proof(bytes(device.signing_key), "claim-key-package", principal, room_id, body)
+        room, access, _ = _room(room_id, principal, workspace, device)
+        with relay_decision(room_id=room.id, device_id=device.id):
+            refused = _decide_claim(
+                principal, workspace, device, room, access, body, request_id, operation, signature
+            )
+            if isinstance(refused, dict):
+                return refused
+            if refused.status in ROLLED_BACK:
+                # Not recorded, so not given: nothing this attempt observed or wrote is kept.
+                raise refused
+    # A final answer keeps what this attempt observed (the rekey barrier) and discarded.
+    raise refused
+
+
+# Answers that keep nothing of the attempt, not even the rekey barrier it observed: a body the
+# key does not name (422 before any decision) and a refusal Core could not record (429).
+ROLLED_BACK = frozenset({429})
+
+
+def _decide_claim(
+    principal: TenantCaller,
+    workspace: UUID,
+    device: Device,
+    room: Room,
+    access: Access,
+    body: dict[str, Any],
+    request_id: str,
+    operation: UUID | None,
+    signature: bytes,
+) -> dict[str, Any] | RefusalError:
+    record = _key_record(room, device, operation, "claim", signature)
+    if record is not None and record.status is not None:
+        return RefusalError(record.status, record.refusal_kind or None)
+    # Expired or superseded bytes go whatever this claim's answer; the discard commits with
+    # this transaction, never before it, and a 429 keeps nothing.
+    _discard_room_packages(room)
+    claimed = _claimed(room, device, body)
+    if claimed is not None and claimed.claimed_epoch != room.epoch:
+        # Accepted at an epoch the room has passed: still accepted, never refused. Its POST is
+        # answered under current admission: a caller no longer allowed to claim is refused, a
+        # target no longer active gets the final 404, and otherwise the bytes are gone with
+        # that epoch (410). Nothing is recorded; the read stays historical.
+        try:
+            _historical_claim(principal, workspace, access, body)
+            answer = RefusalError(410, "package-unavailable")
+        except RefusalError as failure:
+            answer = failure
+        _bind(room, device, operation, "claim", body, signature, effect=False)
+        return answer
+    try:
+        with transaction.atomic():
+            result = _claim(principal, workspace, device, room, access, body, request_id)
+            _bind(room, device, operation, "claim", body, signature, effect=claimed is None)
+            return result
+    except RefusalError as failure:
+        # A claim accepted before is never refused (nothing is recorded for it): its bytes
+        # gone at this epoch are 410, its target no longer active a final 404.
+        refused = failure
+    room.refresh_from_db(fields=["epoch", "head_sequence", "rekey_required"])
+    _bind(room, device, operation, "claim", body, signature, effect=False)
+    # The effect rolled back; its refusal is this operation's first and final answer.
+    return _record_refusal(room, device, operation, "claim", body, signature, refused)
+
+
+def _historical_claim(
+    principal: TenantCaller, workspace: UUID, access: Access, body: dict[str, Any]
+) -> None:
     _write_allowed(principal, workspace, access)
-    _epoch(body.get("epoch"), room.epoch)
     if principal.role not in ADMINS:
         raise RefusalError(403)
     target = (
         Device.objects.select_related("membership__user", "identity")
-        .filter(id=_uuid(body.get("targetDeviceId")), organisation_id=organisation_id)
+        .filter(id=_uuid(body.get("targetDeviceId")), organisation_id=principal.organisation_id)
         .first()
     )
     if target is None or not _active_device(
         target, workspace, access, principal.authority_revision
     ):
         raise RefusalError(404)
-    if KeyPackage.objects.filter(
-        device=target, claimed_for=room, claimed_epoch=room.epoch, claimed_at__isnull=False
-    ).exists():
-        raise RefusalError(409)
+
+
+def _claim(
+    principal: TenantCaller,
+    workspace: UUID,
+    device: Device,
+    room: Room,
+    access: Access,
+    body: dict[str, Any],
+    request_id: str,
+) -> dict[str, Any]:
+    _write_allowed(principal, workspace, access)
+    _epoch(body.get("epoch"), room.epoch)
+    if principal.role not in ADMINS:
+        raise RefusalError(403)
+    target = (
+        Device.objects.select_related("membership__user", "identity")
+        .filter(id=_uuid(body.get("targetDeviceId")), organisation_id=principal.organisation_id)
+        .first()
+    )
+    if target is None or not _active_device(
+        target, workspace, access, principal.authority_revision
+    ):
+        raise RefusalError(404)
     now = timezone.now()
+    # The target's expired bytes go with a claim that takes a package. A claim whose package
+    # expired was answered 410 already (the caller discarded the room's expired claimed bytes
+    # first); its claim still holds the slot, and the claimer moves the room on to claim again.
     KeyPackage.objects.filter(device=target, expires_at__lte=now, package__isnull=False).update(
         package=None, discarded_at=now, updated_at=now
     )
+    existing = KeyPackage.objects.filter(
+        device=target, claimed_for=room, claimed_epoch=room.epoch, claimed_at__isnull=False
+    ).first()
+    if existing is not None:
+        # This device's own claim at this epoch is answered again, under any of its keys:
+        # a claim whose key was lost is not stranded. Another device's live claim is a conflict;
+        # one whose package expired holds a slot nobody can use at this epoch, so it is spent
+        # for this caller too (410), who moves the room on and claims at the next epoch.
+        if existing.claimed_by_id != device.id:
+            if existing.package is None:
+                raise RefusalError(410, "package-unavailable")
+            raise RefusalError(409)
+        return _claim_answer(existing, target)
     row = (
         KeyPackage.objects.select_for_update()
         .filter(
@@ -815,10 +1171,7 @@ def claim_package(
         .order_by("created_at", "id")
         .first()
     )
-    if row is None:
-        raise RefusalError(404)
-    package = row.package
-    if package is None:
+    if row is None or row.package is None:
         raise RefusalError(404)
     row.claimed_at, row.claimed_for, row.claimed_by, row.claimed_epoch = (
         timezone.now(),
@@ -830,13 +1183,7 @@ def claim_package(
         update_fields=["claimed_at", "claimed_for", "claimed_by", "claimed_epoch", "updated_at"]
     )
     _audit(principal, "package_claimed", row.id, request_id)
-    return {
-        "keyPackageId": str(row.id),
-        "deviceId": str(target.id),
-        "signingKey": base64.b64encode(bytes(target.signing_key)).decode(),
-        "keyPackage": base64.b64encode(bytes(package)).decode(),
-        "epoch": room.epoch,
-    }
+    return _claim_answer(row, target)
 
 
 def _epoch(value: Any, expected: int) -> None:
@@ -898,7 +1245,32 @@ def send_application(
     return {"envelopeId": str(row.id), "sequence": row.sequence, "epoch": room.epoch}
 
 
-@transaction.atomic
+def _commit_answer(room: Room, envelope: Envelope) -> dict[str, Any]:
+    """A commit Core already accepted, answered again under any key with the roster Core
+    recorded for it. Without that evidence (a Megolm room, whose rosters Core does not record,
+    or an MLS epoch carried over from before Core recorded them) the answer has no roster:
+    Core never asserts one it did not admit."""
+    from apps.confidential.services import accepted_epoch_roster
+
+    digest = hashlib.sha256(bytes(envelope.ciphertext)).hexdigest()
+    recorded = accepted_epoch_roster(
+        room_id=room.id,
+        epoch=envelope.epoch,
+        commit_sequence=envelope.sequence,
+        commit_digest=digest,
+    )
+    answer: dict[str, Any] = {
+        "epoch": envelope.epoch,
+        "commitEnvelopeId": str(envelope.id),
+        "commitSequence": envelope.sequence,
+        "headSequence": room.head_sequence,
+        "commitSha256": digest,
+    }
+    if recorded is not None:
+        answer["deviceIds"] = sorted(str(_uuid(value)) for value in recorded)
+    return answer
+
+
 def commit_epoch(
     *,
     verified: VerifiedAccessToken,
@@ -906,11 +1278,132 @@ def commit_epoch(
     room_id: UUID,
     body: dict[str, Any],
     request_id: str,
+    operation_key: str | None = None,
 ) -> dict[str, Any]:
-    workspace, principal = _context(verified, organisation_id, body=body, room_id=room_id)
-    device = _device(body.get("deviceId"), principal, workspace)
-    signature = _proof(bytes(device.signing_key), "commit-epoch", principal, room_id, body)
-    room, access, active = _room(room_id, principal, workspace, device)
+    operation = operation_identifier(operation_key)
+    from apps.confidential.services import relay_decision
+
+    with transaction.atomic():
+        workspace, principal = _context(verified, organisation_id, body=body, room_id=room_id)
+        device = _device(body.get("deviceId"), principal, workspace)
+        signature = _proof(bytes(device.signing_key), "commit-epoch", principal, room_id, body)
+        room, access, active = _room(room_id, principal, workspace, device)
+        with relay_decision(room_id=room.id, device_id=device.id):
+            refused = _decide_commit(
+                organisation_id=organisation_id,
+                principal=principal,
+                workspace=workspace,
+                device=device,
+                signature=signature,
+                room=room,
+                access=access,
+                active=active,
+                body=body,
+                request_id=request_id,
+                operation=operation,
+            )
+            if isinstance(refused, dict):
+                return refused
+            if refused.status in ROLLED_BACK:
+                # Not recorded, so not given: nothing this attempt observed or wrote is kept.
+                raise refused
+    # A final answer keeps what this attempt observed: the rekey barrier stays raised.
+    raise refused
+
+
+def _decide_commit(
+    *,
+    organisation_id: UUID,
+    principal: TenantCaller,
+    workspace: UUID,
+    device: Device,
+    signature: bytes,
+    room: Room,
+    access: Access,
+    active: dict[UUID, Device],
+    body: dict[str, Any],
+    request_id: str,
+    operation: UUID | None,
+) -> dict[str, Any] | RefusalError:
+    record = _key_record(room, device, operation, "commit", signature)
+    if record is not None and record.status is not None:
+        return RefusalError(record.status, record.refusal_kind or None)
+    # Only a keyed operation is recognised by its signed envelope; an unkeyed internal
+    # duplicate is still an epoch conflict.
+    envelope = _accepted_commit(room, device, body) if operation is not None else None
+    if envelope is not None:
+        # Accepted before: answered under current admission and with no package maintenance. A
+        # signer no longer allowed to write is refused here (nothing recorded); the read of the
+        # operation stays historical and says accepted.
+        try:
+            _write_allowed(principal, workspace, access)
+        except RefusalError as failure:
+            return failure
+        _bind(room, device, operation, "commit", body, signature, effect=False)
+        return _commit_answer(room, envelope)
+    # A new decision discards expired or superseded bytes whatever its answer; the discard
+    # commits with this transaction, never before it, and a 429 keeps nothing.
+    _discard_room_packages(room)
+    # The same signed bytes refused under another key are refused again: a refusal is final
+    # for the request, not only for the key it came with.
+    from apps.confidential.services import relay_refusal_of_request
+
+    alias = (
+        relay_refusal_of_request(
+            device_id=device.id, room_id=room.id, kind="commit", request_sha256=_digest(signature)
+        )
+        if operation is not None
+        else None
+    )
+    # The query keeps refusals only, so a found record always carries its status.
+    if alias is not None and alias.status is not None:
+        # Refused again, and recorded for this key too: the key names these bytes from now on.
+        return _record_refusal(
+            room,
+            device,
+            operation,
+            "commit",
+            body,
+            signature,
+            RefusalError(alias.status, alias.refusal_kind or None),
+        )
+    try:
+        with transaction.atomic():
+            result = _commit(
+                organisation_id=organisation_id,
+                principal=principal,
+                workspace=workspace,
+                device=device,
+                signature=signature,
+                room=room,
+                access=access,
+                active=active,
+                body=body,
+                request_id=request_id,
+            )
+            _bind(room, device, operation, "commit", body, signature, effect=True)
+            return result
+    except RefusalError as failure:
+        refused = failure
+    # The effect rolled back; so does what it changed on the room in memory.
+    room.refresh_from_db(fields=["epoch", "head_sequence", "rekey_required"])
+    # Its refusal is this operation's first and final answer.
+    return _record_refusal(room, device, operation, "commit", body, signature, refused)
+
+
+def _commit(
+    *,
+    organisation_id: UUID,
+    principal: TenantCaller,
+    workspace: UUID,
+    device: Device,
+    signature: bytes,
+    room: Room,
+    access: Access,
+    active: dict[UUID, Device],
+    body: dict[str, Any],
+    request_id: str,
+) -> dict[str, Any]:
     _write_allowed(principal, workspace, access)
     _epoch(body.get("epoch"), room.epoch)
     if room.epoch >= MAX_EPOCH:
@@ -986,6 +1479,11 @@ def commit_epoch(
             commit=commit,
             device_ids=sorted(str(value) for value in ids),
         )
+    # Refusals of requests for an epoch the room has now passed can never be accepted: Core
+    # answers them as superseded from here on.
+    from apps.confidential.services import prune_relay_operations
+
+    prune_relay_operations(room_id=room.id)
     _audit(principal, "epoch_committed", row.id, request_id)
     return {
         "epoch": room.epoch,
@@ -993,6 +1491,7 @@ def commit_epoch(
         "commitSequence": row.sequence,
         "headSequence": room.head_sequence,
         "deviceIds": sorted(str(value) for value in ids),
+        "commitSha256": hashlib.sha256(commit).hexdigest(),
     }
 
 
@@ -1029,6 +1528,111 @@ def retire_device(
 
 
 @transaction.atomic
+def read_operation(
+    *,
+    verified: VerifiedAccessToken,
+    organisation_id: UUID,
+    room_id: UUID,
+    operation_id: UUID,
+    body: dict[str, Any],
+) -> dict[str, Any]:
+    """Core's answer to "what happened to my commit or claim", for the operation's own request.
+
+    The caller presents the exact signed request it sent under `operation_id`. Core checks its
+    device signature as it would for the relay POST, so only the device holding that request
+    can ask. The key's own record answers first, as it does for the POST: a key bound to other
+    bytes is a refusal with status 422, and a refusal recorded under the key is its answer.
+    Otherwise the answer is about those signed bytes under any key: `accepted` once a commit
+    envelope or KeyPackage claim records them, `refused` once a refusal of the commit's bytes is
+    recorded, `superseded` once the room has passed their epoch through a commit Core still holds
+    without accepting them. Otherwise the answer is the uniform 404: nothing is known about these
+    bytes, and a missing, bad or foreign device proof gets the same answer before any lookup.
+    The read writes and locks nothing: no replay entry, no nonce, no refusal, no counter, no
+    rekey barrier and no room timestamp, and no privacy fence, workspace, organisation or room
+    lock, so it never waits on a writer nor answers 503 for one. It sees committed state only,
+    so a commit or claim still running reads as unknown until it commits. The proof has no
+    freshness window, so the same body reads the same answer at any later time. Accepted
+    history stays accepted whatever the caller may do now; the POST applies current admission.
+    """
+    statement = body.get("operation")
+    request = body.get("request")
+    # A discriminator or request of the wrong JSON type is a malformed body; a well-formed name
+    # of no recorded operation is a validation error.
+    if not isinstance(statement, str) or not isinstance(request, dict):
+        raise RefusalError(400)
+    if statement not in RECORDED_KINDS:
+        raise RefusalError(422)
+    kind = RECORDED_KINDS[statement]
+    workspace, principal = _context(
+        verified, organisation_id, body=request, room_id=room_id, read_only=True
+    )
+    try:
+        device = _device(request.get("deviceId"), principal, workspace)
+        signature = _proof(bytes(device.signing_key), statement, principal, room_id, request)
+    except RefusalError:
+        raise RefusalError(404) from None
+    room, _, _ = _room(room_id, principal, workspace, device, observe=False)
+    epoch = request.get("epoch")
+    if type(epoch) is not int or not 0 <= epoch <= MAX_EPOCH:
+        raise RefusalError(422)
+    answer: dict[str, Any] = {
+        "idempotencyKey": str(operation_id),
+        "roomEpoch": room.epoch,
+        "operation": kind,
+        "requestEpoch": epoch,
+    }
+    from apps.confidential.services import relay_record_by_key, relay_refusal_of_request
+
+    # The key's own record first, as the POST reads it: a key that names other bytes refuses
+    # these for good (422), and a refusal recorded under it is its final answer.
+    record = relay_record_by_key(device_id=device.id, operation_id=operation_id)
+    if record is not None and (
+        record.kind != kind
+        or record.room_id != room.id
+        or record.request_sha256 != _digest(signature)
+    ):
+        return answer | {"outcome": "refused", "reason": "refused", "status": 422}
+    if record is not None and record.status is not None:
+        return answer | {"outcome": "refused", "reason": "refused", "status": record.status}
+    if kind == "commit":
+        envelope = _accepted_commit(room, device, request)
+        if envelope is not None:
+            return answer | {
+                "outcome": "accepted",
+                "epoch": envelope.epoch,
+                "commitSequence": envelope.sequence,
+                "commitSha256": hashlib.sha256(bytes(envelope.ciphertext)).hexdigest(),
+            }
+        # A commit refusal holds for its signed bytes under any key.
+        row = relay_refusal_of_request(
+            device_id=device.id, room_id=room.id, kind=kind, request_sha256=_digest(signature)
+        )
+        if row is not None:
+            return answer | {"outcome": "refused", "reason": "refused", "status": row.status}
+    else:
+        claimed = _claimed(room, device, request)
+        if claimed is not None:
+            return answer | {
+                "outcome": "accepted",
+                "epoch": int(claimed.claimed_epoch or 0),
+                "targetDeviceId": str(claimed.device_id),
+                "keyPackageId": str(claimed.id),
+            }
+    if (
+        room.epoch > epoch
+        and Envelope.objects.filter(
+            room=room, kind="commit", epoch=epoch + 1, recipient__isnull=True
+        ).exists()
+    ):
+        # Core checks the request's epoch under this lock in the transaction that would accept
+        # it, so a request for an epoch the room has passed can no longer be accepted; the commit
+        # that passed it is present and is not these bytes (checked above). Without that commit
+        # Core cannot tell, and says nothing.
+        return answer | {"outcome": "refused", "reason": "superseded"}
+    raise RefusalError(404)
+
+
+@transaction.atomic
 def read_envelopes(
     *,
     verified: VerifiedAccessToken,
@@ -1047,15 +1651,16 @@ def read_envelopes(
     if "channel.history" in access.denied:
         raise RefusalError(403)
     joined = Participant.objects.get(room=room, device=device).joined_epoch
-    pending = (
+    visible = (
         Envelope.objects.filter(room=room, epoch__gte=joined, sequence__gt=after)
         .filter(
             Q(kind="application")
             | Q(kind="commit", epoch__gt=joined)
             | Q(kind="welcome", recipient=device)
         )
-        .order_by("sequence")[:101]
+        .order_by("sequence")
     )
+    pending = visible[:101]
     devices = [
         {
             "deviceId": str(identifier),
@@ -1064,6 +1669,45 @@ def read_envelopes(
         for identifier, value in sorted(active.items())
     ]
     envelope_budget = max(1, MAX_PAGE_BYTES - utf8_json_size(devices))
+    # A member that was offline applies each membership change against the members of that
+    # change's own epoch, not the head roster: commits and Welcomes carry the roster Core accepted
+    # with the signed commit of that epoch. Only that evidence is served, never a roster
+    # reconstructed from participant history, and only while it is bound to the epoch's commit.
+    membership_epochs = {
+        epoch
+        for kind, epoch in visible.values_list("kind", "epoch")[:101]
+        if kind in ("commit", "welcome")
+    }
+    from apps.confidential.services import accepted_epochs
+
+    evidence = accepted_epochs(room_id=room.id, epochs=membership_epochs)
+    commits = {
+        row.epoch: row
+        for row in Envelope.objects.filter(room=room, kind="commit", epoch__in=list(evidence)).only(
+            "epoch", "sequence", "ciphertext"
+        )
+    }
+    listed = {str(item) for row in evidence.values() for item in row.device_ids}
+    keys = {
+        str(row.id): base64.b64encode(bytes(row.signing_key)).decode()
+        for row in Device.objects.filter(id__in=listed, organisation_id=room.organisation_id)
+    }
+    rosters: dict[int, list[dict[str, str]]] = {}
+    for epoch, accepted in evidence.items():
+        commit_row = commits.get(epoch)
+        identifiers = sorted(str(item) for item in accepted.device_ids)
+        if (
+            commit_row is None
+            or commit_row.sequence != accepted.commit_sequence
+            or hashlib.sha256(bytes(commit_row.ciphertext)).hexdigest() != accepted.commit_digest
+            or not identifiers
+            or not set(identifiers) <= set(keys)
+        ):
+            # Unbound or partial evidence is omitted: the client stops with its explicit
+            # catch-up state instead of checking a change against a guessed membership.
+            continue
+        rosters[epoch] = [{"deviceId": item, "signingKey": keys[item]} for item in identifiers]
+
     rows: list[Envelope] = []
     envelopes: list[dict[str, Any]] = []
     total = 0
@@ -1080,6 +1724,8 @@ def read_envelopes(
                 "senderDeviceId": str(row.sender_id),
                 "ciphertext": base64.b64encode(bytes(row.ciphertext)).decode(),
             }
+            if row.kind in ("commit", "welcome") and row.epoch in rosters:
+                item["roster"] = rosters[row.epoch]
             item_bytes = utf8_json_size(item) + (2 if envelopes else 0)
             if len(rows) >= 100 or (rows and total + item_bytes > envelope_budget):
                 more = True

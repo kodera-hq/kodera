@@ -1,3 +1,4 @@
+import { Skeleton } from '../../ui/Skeleton/Skeleton'
 import type { OrganisationRole } from '../../app/Sidebar'
 import { roleMentionCandidates, type WorkspaceRoleProjection } from '../workspace/roleProjection'
 import { isUnifiedInboxShortcut } from '../notifications/unifiedInboxShortcut'
@@ -43,7 +44,11 @@ import type {
   ConfidentialChannelFlags,
   OmniboxCollectionDescriptor,
 } from '../command-palette/omniboxIndex'
-import { permitsPlaintext, type RoomBoundary } from '../confidential/room-boundary'
+import {
+  isConfidentialBoundary,
+  permitsPlaintext,
+  type RoomBoundary,
+} from '../confidential/room-boundary'
 import type { ChannelDoc } from '../docs/ChannelDocsEditor'
 import { MessagingOrganisation } from '../messaging/organisationContext'
 import type { Notification } from '../notifications/notificationFeed'
@@ -57,6 +62,8 @@ const LazyKoderaPassportModal = lazy(() =>
   }))
 )
 const LazyUnifiedInboxModal = lazy(() => import('../notifications/UnifiedInboxModal'))
+// The MLS channel surface and its worker wiring stay out of the entry chunk.
+const LazyConfidentialChannelPanel = lazy(() => import('../confidential/ConfidentialChannelPanel'))
 import { soundEngine } from '../sounds/SoundEngine'
 import { isMac, withdrawn, type ChannelSearchEntry } from '../workspace/ChannelSearch'
 import { OrganisationHeader } from '../workspace/OrganisationHeader'
@@ -1315,10 +1322,14 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
 
   const activeChannelFlags = activeChannel as
     (WorkspaceChannel & ConfidentialChannelFlags) | null | undefined
+  // A confidential channel's messages travel only through the MLS relay (never Matrix).
+  const activeChannelIsMls =
+    directRoomId === null &&
+    (activeChannelFlags?.isConfidential === true || activeChannelFlags?.is_confidential === true)
   const activeDocsIsConfidential =
     activeChannelFlags?.isConfidential === true ||
     activeChannelFlags?.is_confidential === true ||
-    roomBoundary === 'confidential-unavailable' ||
+    isConfidentialBoundary(roomBoundary) ||
     roomBoundary === 'invalid'
   const activeDocsBoundary: RoomBoundary | undefined = activeDocsIsConfidential
     ? roomBoundary !== undefined && !permitsPlaintext(roomBoundary)
@@ -2240,44 +2251,57 @@ const MountedEspaceLiveView = memo(function MountedEspaceLiveView({
                       </div>
                     </div>
                   ) : null}
-                  <MessageTimeline
-                    store={activeStore}
-                    roomId={activeRoomId}
-                    channelId={activeChannel.id}
-                    channelName={activeChannelName}
-                    direct={
-                      directRoomId === null
-                        ? undefined
-                        : {
-                            userId: activeDirect?.userIds[0] ?? directRoomId,
-                            avatarMxc: activeDirect?.avatarMxc,
-                          }
-                    }
-                    resolveMember={resolveMember}
-                    viewerId={viewerId}
-                    archived={isArchivedChannel}
-                    canWrite={canWrite}
-                    canReact={canReact}
-                    simulation={simulation}
-                    expandedEventId={openThreadRootId}
-                    unreadFrom={unreadFrom}
-                    menuContext={`${draftContext.generation}:${viewerId}:${activeRoomId}`}
-                    documents={documents}
-                    onOpenDocument={openStudioDocument}
-                    inserts={shownInserts}
-                    onMention={!canWrite || navigationUnsettled ? undefined : mentionMember}
-                    actions={rowActions}
-                    handleRef={timelineHandle}
-                    logRef={logRef}
-                    onScroll={onLogScroll}
-                    onLoadOlder={showOlder}
-                    onStartConversation={
-                      canWrite && !navigationUnsettled ? startConversation : undefined
-                    }
-                    attachmentStaged={attachmentStaged}
-                  />
+                  {activeChannelIsMls ? (
+                    <Suspense fallback={<Skeleton shape="block" />}>
+                      <LazyConfidentialChannelPanel
+                        boundaryLabels={protectionCopy}
+                        org={org}
+                        organisationId={workspace.organisation_id}
+                        channelId={activeChannel.id}
+                        channelName={activeChannelName}
+                        language={i18n.resolvedLanguage === 'en' ? 'en' : 'fr'}
+                      />
+                    </Suspense>
+                  ) : (
+                    <MessageTimeline
+                      store={activeStore}
+                      roomId={activeRoomId}
+                      channelId={activeChannel.id}
+                      channelName={activeChannelName}
+                      direct={
+                        directRoomId === null
+                          ? undefined
+                          : {
+                              userId: activeDirect?.userIds[0] ?? directRoomId,
+                              avatarMxc: activeDirect?.avatarMxc,
+                            }
+                      }
+                      resolveMember={resolveMember}
+                      viewerId={viewerId}
+                      archived={isArchivedChannel}
+                      canWrite={canWrite}
+                      canReact={canReact}
+                      simulation={simulation}
+                      expandedEventId={openThreadRootId}
+                      unreadFrom={unreadFrom}
+                      menuContext={`${draftContext.generation}:${viewerId}:${activeRoomId}`}
+                      documents={documents}
+                      onOpenDocument={openStudioDocument}
+                      inserts={shownInserts}
+                      onMention={!canWrite || navigationUnsettled ? undefined : mentionMember}
+                      actions={rowActions}
+                      handleRef={timelineHandle}
+                      logRef={logRef}
+                      onScroll={onLogScroll}
+                      onLoadOlder={showOlder}
+                      onStartConversation={
+                        canWrite && !navigationUnsettled ? startConversation : undefined
+                      }
+                      attachmentStaged={attachmentStaged}
+                    />
+                  )}
 
-                  {!canWrite ? (
+                  {activeChannelIsMls ? null : !canWrite ? (
                     paneNotice === undefined ? null : (
                       <p className="border-t border-c-border-soft pt-3 text-sm text-c-ink-3">
                         {paneNotice}

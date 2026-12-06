@@ -11,6 +11,9 @@ class MlsRoomEpoch(StoredModel):
     commit_sequence = models.BigIntegerField()
     commit_digest = models.TextField()
     device_ids = models.JSONField(default=list)
+    # True only for rows written by `accept_epoch` from the signed commit in the relay transaction.
+    # Rows backfilled from participant history are False and are never served as a roster.
+    accepted = models.BooleanField(default=True)
 
     class Meta:
         constraints = [
@@ -73,5 +76,58 @@ class KeyBackupArchive(StoredModel):
                     | models.Q(capsule__isnull=True, discarded_at__isnull=False)
                 ),
                 name="key_backup_discard_state",
+            ),
+        ]
+
+
+class RelayOperation(StoredModel):
+    """What one device's commit or KeyPackage claim key names, and Core's refusal of it.
+
+    A key names one signed request. Core records that binding when it accepts the request
+    (`refusal_status` empty) or refuses it (the refusal, its final answer), in the relay
+    transaction that decided it, and never updates it. Acceptance itself is read from the signed
+    commit envelope or the KeyPackage's claim record, which outlive any row here; the binding only
+    stops the key from naming other bytes. A refusal is kept while its signed request could still
+    be accepted, that is until the room passes the epoch the request names; a binding of an
+    accepted request is kept until erasure. Identifiers and digests only: no KeyPackage, roster,
+    commit body or other ciphertext is kept here.
+    """
+
+    organisation = models.ForeignKey("orgs.Organisation", on_delete=models.RESTRICT)
+    room = models.ForeignKey("e2ee.Room", on_delete=models.RESTRICT)
+    device = models.ForeignKey(
+        "e2ee.Device", on_delete=models.RESTRICT, related_name="relay_operations"
+    )
+    operation_id = models.UUIDField()
+    kind = models.TextField()
+    # The epoch the signed request names (the room's epoch when the request names none).
+    base_epoch = models.BigIntegerField()
+    # Empty for an accepted request; otherwise the refusal Core gave it.
+    refusal_status = models.PositiveSmallIntegerField(null=True)
+    refusal_kind = models.TextField(default="")
+    # SHA-256 of the request's Ed25519 signature: the same signed bytes under any key.
+    request_sha256 = models.TextField()
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["device", "operation_id"], name="relay_operation_unique"
+            ),
+            models.CheckConstraint(
+                condition=models.Q(
+                    kind__in=["commit", "claim"],
+                    base_epoch__gte=0,
+                    request_sha256__regex=r"^[0-9a-f]{64}$",
+                )
+                & (
+                    models.Q(refusal_status__isnull=True, refusal_kind="")
+                    | models.Q(refusal_status__gte=400, refusal_status__lte=499)
+                ),
+                name="relay_operation_refusal",
+            ),
+        ]
+        indexes = [
+            models.Index(
+                fields=["device", "room", "request_sha256"], name="relay_operation_request"
             ),
         ]

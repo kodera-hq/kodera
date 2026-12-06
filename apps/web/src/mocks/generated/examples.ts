@@ -6598,7 +6598,8 @@ export const EXAMPLES = {
       "headSequence": 1,
       "deviceIds": [
         "01950000-0000-7000-8000-0000000000a2"
-      ]
+      ],
+      "commitSha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
     },
     isList: false,
     idempotent: true,
@@ -6671,6 +6672,28 @@ export const EXAMPLES = {
     },
     isList: false,
     idempotent: true,
+    requiresIfMatch: false,
+  },
+  "readConfidentialOperation": {
+    operationId: "readConfidentialOperation",
+    method: "post",
+    path: "/organisations/{organisation_id}/confidential/rooms/{room_id}/operations/{operation_id}",
+    status: 200,
+    headers: {
+      "X-Request-Id": "019467a3-0f9b-7cc3-98c2-1fa48f28f562"
+    },
+    body: {
+      "idempotencyKey": "01950000-0000-7000-8000-0000000000e1",
+      "roomEpoch": 2,
+      "outcome": "accepted",
+      "operation": "commit",
+      "requestEpoch": 1,
+      "epoch": 2,
+      "commitSequence": 4,
+      "commitSha256": "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08"
+    },
+    isList: false,
+    idempotent: false,
     requiresIfMatch: false,
   },
   "getWorkspaceAiPolicy": {

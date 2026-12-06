@@ -66,6 +66,12 @@ export class ApiProblem extends Error {
    * free when it refused. Empty on every other type.
    */
   readonly suggestions: readonly string[]
+  /**
+   * Core answered with `Idempotency-Replayed: true`: this is the stored answer of the one
+   * execution its idempotency store allows per key. A refusal that is not a replay may come from
+   * authentication or authorisation, which run before that store.
+   */
+  readonly replayed: boolean
 
   constructor(fields: {
     type: ProblemType | null
@@ -80,6 +86,7 @@ export class ApiProblem extends Error {
     retryAfterS?: number | undefined
     currentEtag?: string | undefined
     suggestions?: readonly string[] | undefined
+    replayed?: boolean | undefined
   }) {
     super(`${fields.status} ${fields.type ?? 'unregistered problem'}`)
     this.name = 'ApiProblem'
@@ -95,6 +102,7 @@ export class ApiProblem extends Error {
     this.retryAfterS = fields.retryAfterS
     this.currentEtag = fields.currentEtag
     this.suggestions = fields.suggestions ?? []
+    this.replayed = fields.replayed ?? false
   }
 }
 
@@ -126,6 +134,7 @@ async function problemFrom(response: Response): Promise<ApiProblem> {
   const type = isProblemType(body['type']) ? body['type'] : null
   return new ApiProblem({
     type,
+    replayed: response.headers.get('Idempotency-Replayed') === 'true',
     status: response.status,
     contentType: response.headers.get('Content-Type')?.split(';', 1)[0]?.trim().toLowerCase(),
     code: typeof body['code'] === 'string' ? body['code'] : undefined,
@@ -240,6 +249,16 @@ export async function withAttachmentDispatchGuard<T>(
   }
 }
 
+// POSTs the contract marks `x-kodera-read-only`: they only read, are never replayed, and take
+// no Idempotency-Key.
+const READ_ONLY_POSTS: readonly RegExp[] = [
+  /\/confidential\/rooms\/[0-9a-f-]{36}\/operations\/[0-9a-f-]{36}$/,
+]
+function readOnlyPost(request: Request): boolean {
+  const path = new URL(request.url).pathname
+  return READ_ONLY_POSTS.some((pattern) => pattern.test(path))
+}
+
 const middleware: Middleware = {
   onRequest({ request }) {
     const session = captureSessionGeneration()
@@ -248,7 +267,11 @@ const middleware: Middleware = {
     // The contract requires a key on every POST, and a retried order that creates a
     // second one is exactly what it prevents. A caller that supplies its own — a
     // deliberate retry of the same intent — keeps it.
-    if (request.method === 'POST' && !request.headers.has('Idempotency-Key')) {
+    if (
+      request.method === 'POST' &&
+      !request.headers.has('Idempotency-Key') &&
+      !readOnlyPost(request)
+    ) {
       request.headers.set('Idempotency-Key', crypto.randomUUID())
     }
     const key = request.headers.get('Idempotency-Key')

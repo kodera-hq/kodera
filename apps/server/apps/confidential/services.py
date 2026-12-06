@@ -4,6 +4,10 @@ import base64
 import binascii
 import hashlib
 import json
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any
 from uuid import UUID
 
@@ -24,7 +28,7 @@ from apps.e2ee.services import (
 )
 from services.identity.access_tokens import VerifiedAccessToken
 
-from .models import DeviceVerificationBundle, KeyBackupArchive, MlsRoomEpoch
+from .models import DeviceVerificationBundle, KeyBackupArchive, MlsRoomEpoch, RelayOperation
 
 KVKB1_MAGIC = b"KVKB1"
 KVKB1_DOMAIN = "kodera-zk-key-backup"
@@ -59,6 +63,7 @@ def accept_epoch(
         commit_sequence=sequence,
         commit_digest=hashlib.sha256(commit).hexdigest(),
         device_ids=sorted(device_ids),
+        accepted=True,
     )
 
 
@@ -435,17 +440,211 @@ def discard_key_backup(
     return int(row.backup_epoch + 1)
 
 
+def prune_relay_operations(*, room_id: UUID) -> int:
+    """Delete this room's refusals whose signed request names an epoch the room has passed, through
+    the database function the API role may execute (it holds no DELETE on the table)."""
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT public.confidential_prune_relay_operations(%s)", [room_id])
+        return int(cursor.fetchone()[0])
+
+
+@dataclass(frozen=True)
+class RelayRecord:
+    """The signed request one device's relay key names, and Core's refusal of it if it refused it.
+
+    `status` is `None` when Core accepted the request: the key is bound to those bytes and to no
+    others, and the acceptance itself is read from the commit envelope or the claim record.
+    """
+
+    kind: str
+    room_id: UUID
+    request_sha256: str
+    status: int | None
+    refusal_kind: str
+
+
+@dataclass(frozen=True)
+class AcceptedEpoch:
+    """The commit Core accepted into an MLS epoch and the roster it recorded for it."""
+
+    commit_sequence: int
+    commit_digest: str
+    device_ids: list[str]
+
+
+@dataclass(frozen=True)
+class _Decision:
+    room_id: UUID
+    device_id: UUID
+    connection: int
+    depth: int
+
+
+# Set only while the relay decides one device's commit or claim in one room, inside the
+# transaction that locked the room and checked the device takes part in it.
+_RELAY_DECISION: ContextVar[_Decision | None] = ContextVar("relay_decision", default=None)
+
+
+@contextmanager
+def relay_decision(*, room_id: UUID, device_id: UUID) -> Iterator[None]:
+    """The relay's own decision about one device's operation in one room.
+
+    Records are written only inside it, in the transaction that entered it: an unrelated
+    transaction, another room or another device cannot write one.
+    """
+    current = transaction.get_connection()
+    if not current.in_atomic_block:
+        raise RuntimeError("a relay decision runs inside the relay transaction")
+    token = _RELAY_DECISION.set(
+        _Decision(room_id, device_id, id(current), len(current.savepoint_ids))
+    )
+    try:
+        yield
+    finally:
+        _RELAY_DECISION.reset(token)
+
+
+def _owned(room_id: UUID, device_id: UUID) -> None:
+    decision = _RELAY_DECISION.get()
+    current = transaction.get_connection()
+    if (
+        decision is None
+        or (decision.room_id, decision.device_id) != (room_id, device_id)
+        or decision.connection != id(current)
+        or not current.in_atomic_block
+        or len(current.savepoint_ids) < decision.depth
+    ):
+        raise RuntimeError("a relay record is written only by the relay decision it belongs to")
+
+
+def _record(row: RelayOperation | None) -> RelayRecord | None:
+    if row is None:
+        return None
+    return RelayRecord(
+        kind=row.kind,
+        room_id=row.room_id,
+        request_sha256=row.request_sha256,
+        status=None if row.refusal_status is None else int(row.refusal_status),
+        refusal_kind=row.refusal_kind,
+    )
+
+
+def relay_record_by_key(*, device_id: UUID, operation_id: UUID) -> RelayRecord | None:
+    """What this device's operation key names, if Core decided a request under it."""
+    return _record(
+        RelayOperation.objects.filter(device_id=device_id, operation_id=operation_id).first()
+    )
+
+
+def relay_refusal_of_request(
+    *,
+    device_id: UUID,
+    room_id: UUID,
+    kind: str,
+    request_sha256: str,
+) -> RelayRecord | None:
+    """A commit refusal recorded for these signed bytes under any key."""
+    return _record(
+        RelayOperation.objects.filter(
+            device_id=device_id,
+            room_id=room_id,
+            kind=kind,
+            request_sha256=request_sha256,
+            refusal_status__isnull=False,
+        ).first()
+    )
+
+
+def count_relay_refusals(*, device_id: UUID, room_id: UUID) -> int:
+    """How many refusals Core holds for this device in this room (the per-device bound)."""
+    return int(
+        RelayOperation.objects.filter(
+            device_id=device_id, room_id=room_id, refusal_status__isnull=False
+        ).count()
+    )
+
+
+def count_relay_bindings(*, device_id: UUID, room_id: UUID) -> int:
+    """How many keys of this device in this room are bound to an accepted request."""
+    return int(
+        RelayOperation.objects.filter(
+            device_id=device_id, room_id=room_id, refusal_status__isnull=True
+        ).count()
+    )
+
+
+def record_relay_operation(
+    *,
+    organisation_id: UUID,
+    room_id: UUID,
+    device_id: UUID,
+    operation_id: UUID,
+    kind: str,
+    base_epoch: int,
+    request_sha256: str,
+    status: int | None,
+    refusal_kind: str = "",
+) -> None:
+    """Bind a key to the signed request Core decided under it: accepted (`status` None) or refused.
+
+    Written only inside the relay decision for this room and device, so the record commits or
+    rolls back with the decision that made it."""
+    _owned(room_id, device_id)
+    RelayOperation.objects.create(
+        organisation_id=organisation_id,
+        room_id=room_id,
+        device_id=device_id,
+        operation_id=operation_id,
+        kind=kind,
+        base_epoch=base_epoch,
+        refusal_status=status,
+        refusal_kind=refusal_kind if status is not None else "",
+        request_sha256=request_sha256,
+    )
+
+
+def accepted_epoch_roster(
+    *, room_id: UUID, epoch: int, commit_sequence: int, commit_digest: str
+) -> list[str] | None:
+    """The roster Core recorded for exactly this accepted commit, or `None` (a Megolm room, or
+    another commit)."""
+    row = MlsRoomEpoch.objects.filter(
+        room_id=room_id,
+        epoch=epoch,
+        accepted=True,
+        commit_sequence=commit_sequence,
+        commit_digest=commit_digest,
+    ).first()
+    return None if row is None else list(row.device_ids)
+
+
+def accepted_epochs(*, room_id: UUID, epochs: Iterable[int]) -> dict[int, AcceptedEpoch]:
+    """The accepted commits and recorded rosters of these MLS epochs past the first, by epoch."""
+    return {
+        row.epoch: AcceptedEpoch(
+            commit_sequence=row.commit_sequence,
+            commit_digest=row.commit_digest,
+            device_ids=list(row.device_ids),
+        )
+        for row in MlsRoomEpoch.objects.filter(
+            room_id=room_id, epoch__in=list(epochs), epoch__gt=0, accepted=True
+        )
+    }
+
+
 def count_residual_confidential_for_organisation(*, organisation_id: UUID) -> int:
-    """Count remaining confidential key backups, verification bundles, and MLS epochs for an erased organisation."""
+    """Count remaining confidential key backups, verification bundles, MLS epochs, and relay
+    operation outcomes for an erased organisation."""
     total = 0
     with connection.cursor() as cursor:
         cursor.execute(
             """SELECT
                  to_regclass('public.confidential_keybackuparchive') IS NOT NULL,
                  to_regclass('public.confidential_deviceverificationbundle') IS NOT NULL,
-                 to_regclass('public.confidential_mlsroomepoch') IS NOT NULL"""
+                 to_regclass('public.confidential_mlsroomepoch') IS NOT NULL,
+                 to_regclass('public.confidential_relayoperation') IS NOT NULL"""
         )
-        has_backups, has_bundles, has_epochs = cursor.fetchone()
+        has_backups, has_bundles, has_epochs, has_operations = cursor.fetchone()
     if has_backups:
         total += int(KeyBackupArchive.objects.filter(organisation_id=organisation_id).count())
     if has_bundles:
@@ -454,23 +653,29 @@ def count_residual_confidential_for_organisation(*, organisation_id: UUID) -> in
         )
     if has_epochs:
         total += int(MlsRoomEpoch.objects.filter(room__organisation_id=organisation_id).count())
+    if has_operations:
+        total += int(RelayOperation.objects.filter(organisation_id=organisation_id).count())
     return total
 
 
 def count_residual_confidential_for_user(*, user_id: UUID) -> int:
-    """Count remaining confidential key backups and verification bundles for an erased person."""
+    """Count remaining confidential key backups, verification bundles, and relay operation
+    outcomes for an erased person."""
     total = 0
     with connection.cursor() as cursor:
         cursor.execute(
             """SELECT
                  to_regclass('public.confidential_keybackuparchive') IS NOT NULL,
-                 to_regclass('public.confidential_deviceverificationbundle') IS NOT NULL"""
+                 to_regclass('public.confidential_deviceverificationbundle') IS NOT NULL,
+                 to_regclass('public.confidential_relayoperation') IS NOT NULL"""
         )
-        has_backups, has_bundles = cursor.fetchone()
+        has_backups, has_bundles, has_operations = cursor.fetchone()
     if has_backups:
         total += int(KeyBackupArchive.objects.filter(membership__user_id=user_id).count())
     if has_bundles:
         total += int(
             DeviceVerificationBundle.objects.filter(device__membership__user_id=user_id).count()
         )
+    if has_operations:
+        total += int(RelayOperation.objects.filter(device__membership__user_id=user_id).count())
     return total

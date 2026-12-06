@@ -1,10 +1,11 @@
-"""Customer routes for confidential transport; each operation enforces its opt-in gate."""
+"""Customer routes for confidential transport, all under `gate.ROOT`, which the edge gate refuses
+while the relay is off; each operation also enforces the gate itself."""
 
 from django.urls import path
 
 from . import views
+from .gate import ROOT
 
-ROOT = "api/v1/organisations/<uuid:organisation_id>/confidential/"
 ROOM = ROOT + "rooms/<uuid:room_id>/"
 urlpatterns = [
     path(ROOT + "devices", views.devices),
@@ -15,4 +16,5 @@ urlpatterns = [
     path(ROOM + "commits", views.commits),
     path(ROOM + "participants/retire", views.retire),
     path(ROOM + "envelopes", views.envelopes),
+    path(ROOM + "operations/<uuid:operation_id>", views.operations),
 ]

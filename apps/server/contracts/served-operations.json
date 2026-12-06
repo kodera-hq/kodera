@@ -902,6 +902,11 @@
       "path": "/organisations/{organisation_id}/workspace/collections/{collection_id}/query"
     },
     {
+      "operation_id": "readConfidentialOperation",
+      "method": "POST",
+      "path": "/organisations/{organisation_id}/confidential/rooms/{room_id}/operations/{operation_id}"
+    },
+    {
       "operation_id": "receiveCoexistenceEvent",
       "method": "POST",
       "path": "/coexistence/bridges/{bridge_id}/events"

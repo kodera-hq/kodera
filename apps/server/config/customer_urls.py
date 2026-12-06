@@ -21,6 +21,7 @@ from apps.billing.api.slug_availability import slug_availability
 from apps.billing.api.vat_status import billing_vat
 from apps.billing.api.webhooks import stripe_webhook
 from apps.confidential.api import views as confidential
+from apps.e2ee.api.gate import ROOT as CONFIDENTIAL
 from apps.engine_intents.api.views import ack, channel_authority, commands, result
 from apps.identity.api.discovery import discovery
 from apps.identity.api.passport import (
@@ -58,15 +59,15 @@ from .urls import urlpatterns as diagnostics
 
 urlpatterns = [
     path(
-        "api/v1/organisations/<uuid:organisation_id>/confidential/rooms/<uuid:room_id>/discovery",
+        CONFIDENTIAL + "rooms/<uuid:room_id>/discovery",
         confidential.discovery,
     ),
     path(
-        "api/v1/organisations/<uuid:organisation_id>/confidential/verification-bundles",
+        CONFIDENTIAL + "verification-bundles",
         confidential.bundles,
     ),
     path(
-        "api/v1/organisations/<uuid:organisation_id>/confidential/key-backup",
+        CONFIDENTIAL + "key-backup",
         confidential.key_backup,
     ),
     path("agent/v1/channel-authority", channel_authority),
@@ -98,7 +99,8 @@ urlpatterns = [
     path("", include("apps.media.api.urls")),
     path("", include("apps.notifications.api.urls")),
     path("", include("apps.proximity.api.urls")),
-    # Every confidential operation independently refuses while its feature gate is disabled.
+    # Every confidential route lies under CONFIDENTIAL: while the relay is off the edge gate
+    # (apps/e2ee/api/gate.py) answers it 503 first, and each operation also refuses on its own.
     path("", include("apps.e2ee.api.urls")),
     path("", include("apps.ai_gateway.api.urls")),
     path("", include("apps.calendar.api.urls")),
