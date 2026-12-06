@@ -593,6 +593,34 @@ def test_scrub_c1_text_redacts_bare_key_value_passwords_and_api_keys() -> None:
     assert "SplitEscapeSecret_99" not in dangling_scrubbed
 
 
+def test_scrub_c1_text_redacts_pem_blocks_linearly_on_unmatched_headers() -> None:
+    import time
+
+    from core.staff_api import scrubber
+
+    assert not hasattr(scrubber, "PEM_PRIVATE_KEY_BLOCK_RE")
+
+    begin_rsa = "-----BEGIN " + "RSA PRIVATE KEY-----"
+    end_rsa = "-----END " + "RSA PRIVATE KEY-----"
+    begin_key = "-----BEGIN " + "PRIVATE KEY-----"
+    matched = scrub_c1_text(f"prefix {begin_rsa}\nMIIEowIBAAK\n{end_rsa} suffix")
+    assert matched == "prefix [REDACTED_PRIVATE_KEY] suffix"
+
+    unmatched = (f"{begin_key}x" * 140) + ("x" * 80)
+    assert len(unmatched) == 4000
+    started = time.perf_counter()
+    scrubbed = scrub_c1_text(unmatched)
+    elapsed = time.perf_counter() - started
+    assert "BEGIN PRIVATE KEY" not in scrubbed
+    assert "[REDACTED_PRIVATE_KEY]" in scrubbed
+    assert elapsed < 0.05
+
+    large_unmatched = f"{begin_key}x" * 1000
+    large_started = time.perf_counter()
+    assert scrubber._scrub_pem_private_key_blocks(large_unmatched) == large_unmatched
+    assert (time.perf_counter() - large_started) < 0.05
+
+
 def test_reserve_public_booking_slot_rejects_invalid_guest_before_locking_host(
     world: Any,
 ) -> None:

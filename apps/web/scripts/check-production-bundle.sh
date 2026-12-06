@@ -260,6 +260,11 @@ MFA_LITERALS=(
 )
 if [ "$mfaOnly" = 1 ]; then LITERALS=(); fi
 LITERALS+=("${MFA_LITERALS[@]}")
+# Standalone OpenAPI/Redoc documentation bundles (embedding DOMPurify) belong strictly to
+# server dev-linting and must never leak into web client bundles.
+if [ "$mfaOnly" = 0 ]; then
+  LITERALS+=("@license DOMPurify" "redoc.standalone.js")
+fi
 # Unconfigured builds carry no collection adapter, even as a dormant lazy chunk.
 if [ "$telemetry" = 0 ] && [ "$mfaOnly" = 0 ]; then
   LITERALS+=('$process_person_profile' '$geoip_disable' '/i/v0/e/')
@@ -344,6 +349,26 @@ if [ "$mfaOnly" = 0 ]; then
     found=1
     echo "check-production-bundle: found a demo branding asset emitted into the build:" >&2
     echo "$demo_assets" | sed 's/^/  /' >&2
+  fi
+  redoc_assets="$(find "$outDir" -iname '*redoc.standalone*' 2>/dev/null || true)"
+  if [ -n "$redoc_assets" ]; then
+    found=1
+    echo "check-production-bundle: found redoc standalone asset emitted into the build:" >&2
+    echo "$redoc_assets" | sed 's/^/  /' >&2
+  fi
+  htmlFiles=()
+  while IFS= read -r htmlFile; do
+    htmlFiles+=("$htmlFile")
+  done < <(find "$outDir" -type f -name '*.html' 2>/dev/null || true)
+  if [ "${#htmlFiles[@]}" -gt 0 ]; then
+    for marker in "@license DOMPurify" "redoc.standalone.js"; do
+      html_matches="$(grep -rl -F -- "$marker" "${htmlFiles[@]}" 2>/dev/null || true)"
+      if [ -n "$html_matches" ]; then
+        found=1
+        echo "check-production-bundle: found '$marker' in:" >&2
+        echo "$html_matches" | sed 's/^/  /' >&2
+      fi
+    done
   fi
 fi
 

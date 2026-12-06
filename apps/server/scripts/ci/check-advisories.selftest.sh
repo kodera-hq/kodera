@@ -758,6 +758,17 @@ rm -r "$work/bundled-no-code/contracts/lint/node_modules/@redocly/cli/lib"
 expect bundled-no-code 1 '@redocly/cli 9.9.9 ships no JavaScript under lib/ or bin/' \
   'a package with no code to look in is not a bundle that omits nothing'
 
+fixture bundled-react-router-dual
+notices | sed 's|  @probe/scoped@2.0.0|  @probe/scoped@2.0.0\n  react-router@7.18.7|' > "$(installed bundled-react-router-dual)/THIRD_PARTY_NOTICES"
+printf '* react-router v8.3.0\n' > "$(installed bundled-react-router-dual)/lib/chunks/redoc.standalone.js"
+bundled_report 4 > "$work/bundled-react-router-dual/npm-bundled-1.out"
+bundled_report 2 high react-router > "$work/bundled-react-router-dual/npm-bundled-2.out"
+status bundled-react-router-dual 1 npm-bundled-2
+expect bundled-react-router-dual 1 'THIRD_PARTY_NOTICES and the licence banners of react-router@8.3.0, which the notices omit, 2 npm audit run(s)
+in: bundled in @redocly/cli 9.9.9 at 8.3.0
+is `high` and is not in advisory-allowlist.json' \
+  'a second bundled version in a chunk banner is audited even when another version sits in THIRD_PARTY_NOTICES'
+
 # --- 54-56. yjs_collab/package-lock.json runtime advisory gate ----------------
 fixture yjs-collab-unlisted
 npm_report high > "$work/yjs-collab-unlisted/npm-yjs.out"
@@ -775,6 +786,27 @@ fixture yjs-collab-empty
 npm_clean | sed 's/"total": 41/"total": 0/' > "$work/yjs-collab-empty/npm-yjs.out"
 expect yjs-collab-empty 1 'npm audit of yjs_collab audited no package at all' \
   'an empty yjs_collab npm audit report is refused'
+
+fixture bundled-where-rejects-runtime
+npm_report high > "$work/bundled-where-rejects-runtime/npm-yjs.out"
+cat <<'JSON' > "$work/bundled-where-rejects-runtime/advisory-allowlist.json"
+{
+  "advisories": [
+    {
+      "ecosystem": "npm",
+      "advisory": "GHSA-p1p1-p2p2-p3p3",
+      "package": "probe-lib",
+      "severity": "high",
+      "range": "<1.2.3",
+      "where": "bundled in @redocly/cli 9.9.9 at 8.3.0",
+      "reason": "bundled CLI only, never runtime yjs_collab"
+    }
+  ]
+}
+JSON
+status bundled-where-rejects-runtime 1 npm-yjs
+expect bundled-where-rejects-runtime 1 'was written for where `"bundled in @redocly/cli 9.9.9 at 8.3.0"`, the audit now reports `"yjs_collab/package-lock.json"`' \
+  'an npm entry bound to a bundled artifact rejects a runtime yjs_collab finding for the same advisory'
 
 echo
 if [ "$fails" -ne 0 ]; then

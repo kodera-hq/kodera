@@ -327,3 +327,40 @@ def test_the_writer_role_serves_both_operations(m, writer):
 def test_other_methods_are_not_allowed(m):
     response = m.client.post(url(m), HTTP_AUTHORIZATION="Bearer " + m.owner.credential)
     assert response.status_code == 405 and response["Allow"] == "GET, PATCH"
+
+
+def test_check_recipient_matches_recipient_regex_and_rejects_overlong():
+    from apps.outbox.sender import RECIPIENT, check_recipient
+
+    prefix = ("a" * 64) + "@" + (("b" * 60 + ".") * 3)
+    boundary_254 = prefix + ("c" * (254 - len(prefix) - 5)) + ".test"
+    overlong_255 = prefix + ("c" * (255 - len(prefix) - 5)) + ".test"
+    assert len(boundary_254) == 254
+    assert len(overlong_255) == 255
+    assert check_recipient(boundary_254) is True
+    assert check_recipient(overlong_255) is False
+
+    candidates = [
+        "",
+        "owner@example.test",
+        "a@b.c",
+        "first.last+tag_1@sub-1.acme.test",
+        "a@b",
+        "a..b@acme.test",
+        ".a@acme.test",
+        "a.@acme.test",
+        "a@@acme.test",
+        "a@acme.test\n",
+        "a@-acme.test",
+        "a@acme-.test",
+        "a@" + "b" * 64 + ".test",
+        "a" * 65 + "@acme.test",
+    ]
+    for address in candidates:
+        local_part = address.partition("@")[0]
+        expected = (
+            len(address) <= 254
+            and len(local_part) <= 64
+            and RECIPIENT.fullmatch(address) is not None
+        )
+        assert check_recipient(address) == expected, address
