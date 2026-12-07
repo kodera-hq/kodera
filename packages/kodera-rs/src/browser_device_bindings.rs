@@ -17,9 +17,7 @@ use crate::browser_room_host::{
     extract_device_vault_and_seed, output_bytes, parse_org_id, parse_relay_id, parse_safe_u64,
     parse_uuid_str, set_prop, verify_ack, MemoryDeviceStore,
 };
-use crate::browser_room_state::{
-    hex, parse_uuid_v7_or_canonical, RoomFailure, ZeroizingKey, ZeroizingVec,
-};
+use crate::browser_room_state::{hex, parse_uuid_v7_or_canonical, RoomFailure, ZeroizingKey};
 use crate::{
     open_kvkb1_capsule_with_secret, seal_kvkb1_capsule_with_secret, validate_relay_kvkb1_capsule,
     Ed25519PublicKey, KeyBackupKdfKind, MlsDeviceScope, NativeRoomScope, OpenMlsDevice,
@@ -718,8 +716,8 @@ impl BrowserConfidentialDevice {
             MAX_RELAY_KEY_BACKUP_CAPSULE_BYTES as u32,
         )
         .map_err(RoomFailure::js)?;
-        self.with_live(|_, op| {
-            let plain = ZeroizingVec(
+        let plain = self
+            .with_live(|_, op| {
                 open_kvkb1_capsule_with_secret(
                     &capsule_bytes,
                     op.actor.binding.scope.organisation().as_str(),
@@ -727,11 +725,10 @@ impl BrowserConfidentialDevice {
                     epoch_val,
                     &secret.0,
                 )
-                .map_err(|_| RoomFailure::Crypto)?,
-            );
-            output_bytes(&plain.0)
-        })
-        .map_err(RoomFailure::js)
+                .map_err(|_| RoomFailure::Crypto)
+            })
+            .map_err(RoomFailure::js)?;
+        output_bytes(&plain).map_err(RoomFailure::js)
     }
 
     #[wasm_bindgen(js_name = validateKvkb1Capsule)]

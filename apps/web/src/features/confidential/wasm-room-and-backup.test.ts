@@ -1491,6 +1491,29 @@ describe('WASM BrowserConfidentialDevice & BrowserConfidentialRoom ABI', () => {
       roomId: ROOM_ID,
     }
     const genBeforeAddConflict = (await bob.store.read(bobScope))!.generation
+    const kdr1AfterEvict = (await bob.store.read(bobScope))!
+    const bExtraRoster = new BrowserConfidentialRoom(
+      bob.makeRoomHost(ROOM_ID),
+      bob.ownerId,
+      ORG_ID,
+      bob.membershipId,
+      ROOM_ID,
+      bob.deviceId
+    )
+    await bExtraRoster.restoreRoom(
+      bob.publicKey,
+      2,
+      kdr1AfterEvict.generation,
+      kdr1AfterEvict.checkpoint,
+      bob.seed,
+      [
+        { deviceId: alice.deviceId, publicKey: alice.publicKey },
+        { deviceId: bob.deviceId, publicKey: bob.publicKey },
+      ]
+    )
+    expect(() => bExtraRoster.exportSecret('kodera-livekit-media-v1')).toThrow('Conflict')
+    bExtraRoster.close()
+    bExtraRoster.free()
     midCasHook = () => {
       midCasHook = undefined
       expect(() =>

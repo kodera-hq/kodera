@@ -3488,24 +3488,23 @@ impl BrowserConfidentialRoom {
                             .checked_add(1)
                             .filter(|g| *g <= MAX_SAFE_INTEGER)
                             .ok_or(RoomFailure::Capacity)?;
-                        let unpack_inner =
-                            |raw: ZeroizingVec| -> Result<ZeroizingVec, RoomFailure> {
-                                let header_len = MEGOLM_INNER_MSG_PREFIX.len() + 32;
-                                if !raw.0.starts_with(MEGOLM_INNER_MSG_PREFIX)
-                                    || raw.0.len() < header_len
-                                {
-                                    return Err(RoomFailure::Crypto);
-                                }
-                                let embedded = &raw.0[MEGOLM_INNER_MSG_PREFIX.len()..header_len];
-                                if embedded != sender_key {
-                                    return Err(RoomFailure::UnauthorisedDevice);
-                                }
-                                let body = &raw.0[header_len..];
-                                if body.len() > MAX_USER_PLAINTEXT_BYTES {
-                                    return Err(RoomFailure::InvalidInput);
-                                }
-                                Ok(ZeroizingVec(body.to_vec()))
-                            };
+                        let unpack_inner = |raw: zeroize::Zeroizing<Vec<u8>>|
+                         -> Result<ZeroizingVec, RoomFailure> {
+                            let header_len = MEGOLM_INNER_MSG_PREFIX.len() + 32;
+                            if !raw.starts_with(MEGOLM_INNER_MSG_PREFIX) || raw.len() < header_len
+                            {
+                                return Err(RoomFailure::Crypto);
+                            }
+                            let embedded = &raw[MEGOLM_INNER_MSG_PREFIX.len()..header_len];
+                            if embedded != sender_key {
+                                return Err(RoomFailure::UnauthorisedDevice);
+                            }
+                            let body = &raw[header_len..];
+                            if body.len() > MAX_USER_PLAINTEXT_BYTES {
+                                return Err(RoomFailure::InvalidInput);
+                            }
+                            Ok(ZeroizingVec(body.to_vec()))
+                        };
                         let use_historical = match &live.pending_commit {
                             None => None,
                             Some(p) => match p.confirmed_sequence {
@@ -3556,15 +3555,12 @@ impl BrowserConfidentialRoom {
                                 session_id: sid.clone(),
                                 ciphertext: ct,
                             };
-                            let raw = ZeroizingVec(hist_rx.open(&pkt).map_err(RoomFailure::from)?);
+                            let raw = hist_rx.open(&pkt).map_err(RoomFailure::from)?;
                             let plain = unpack_inner(raw)?;
                             if !pending.is_removal {
                                 if let Some(cur_rx) = live.inbound_megolm.get_mut(&sender_key) {
                                     if cur_rx.epoch() == m_epoch && cur_rx.session_id() == sid {
-                                        let _ = cur_rx
-                                            .open(&pkt)
-                                            .map(ZeroizingVec)
-                                            .map_err(RoomFailure::from)?;
+                                        let _ = cur_rx.open(&pkt).map_err(RoomFailure::from)?;
                                     }
                                 }
                             }
@@ -3612,16 +3608,14 @@ impl BrowserConfidentialRoom {
                                 .inbound_megolm
                                 .get_mut(&sender_key)
                                 .ok_or(RoomFailure::UnauthorisedDevice)?;
-                            let raw = ZeroizingVec(
-                                receiver
-                                    .open(&MegolmPacket {
-                                        scope: room_scope.clone(),
-                                        epoch: m_epoch,
-                                        session_id: sid.clone(),
-                                        ciphertext: ct,
-                                    })
-                                    .map_err(RoomFailure::from)?,
-                            );
+                            let raw = receiver
+                                .open(&MegolmPacket {
+                                    scope: room_scope.clone(),
+                                    epoch: m_epoch,
+                                    session_id: sid.clone(),
+                                    ciphertext: ct,
+                                })
+                                .map_err(RoomFailure::from)?;
                             match unpack_inner(raw) {
                                 Ok(plain) => Ok((next_gen, cur_epoch, plain, post_cs)),
                                 Err(err) => {
@@ -3755,18 +3749,32 @@ impl BrowserConfidentialRoom {
     pub fn export_secret(&self, domain: JsValue) -> Result<Uint8Array, JsValue> {
         let label = bounded_ascii(&domain, 1, 64).map_err(|_| RoomFailure::InvalidInput.js())?;
         let parsed = MlsExporterDomain::parse(&label).map_err(|e| RoomFailure::from(e).js())?;
-        self.with_live_released(|live, _| {
-            if live.has_unconfirmed_pending_commit() {
-                return Err(RoomFailure::Conflict);
-            }
-            let secret = ZeroizingVec(
+        let secret = self
+            .with_live_released(|live, _| {
+                if live.has_unconfirmed_pending_commit() {
+                    return Err(RoomFailure::Conflict);
+                }
+                live.refuse_read_while_superseded()?;
+                let group_keys: BTreeSet<Ed25519PublicKey> = live
+                    .session
+                    .group_member_keys()
+                    .map_err(RoomFailure::from)?
+                    .into_iter()
+                    .collect();
+                let roster_keys: BTreeSet<Ed25519PublicKey> =
+                    live.roster.values().copied().collect();
+                if !group_keys.is_subset(&roster_keys) {
+                    return Err(RoomFailure::UnauthorisedDevice);
+                }
+                if group_keys != roster_keys {
+                    return Err(RoomFailure::Conflict);
+                }
                 live.session
                     .export_epoch_secret(parsed)
-                    .map_err(RoomFailure::from)?,
-            );
-            output_bytes(&secret.0)
-        })
-        .map_err(RoomFailure::js)
+                    .map_err(RoomFailure::from)
+            })
+            .map_err(RoomFailure::js)?;
+        output_bytes(&secret).map_err(RoomFailure::js)
     }
 
     #[wasm_bindgen(js_name = epoch)]

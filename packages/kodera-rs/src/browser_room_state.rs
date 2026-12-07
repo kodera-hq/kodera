@@ -2,11 +2,10 @@
 //! for dedicated confidential room Web Workers (`#![forbid(unsafe_code)]`).
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::hint::black_box;
 
 use aes_gcm::{aead::AeadInOut, Aes256Gcm, KeyInit, Nonce, Tag};
 use serde_json::json;
-use tls_codec::SecretVLBytes;
+use zeroize::Zeroize;
 
 use crate::{
     hkdf_sha256, sha256, Ed25519PublicKey, MegolmEpochReceiver, MegolmEpochSender,
@@ -93,10 +92,7 @@ pub(super) struct ZeroizingKey(pub(super) [u8; 32]);
 
 impl Drop for ZeroizingKey {
     fn drop(&mut self) {
-        for byte in &mut self.0 {
-            *byte = black_box(0);
-        }
-        let _ = black_box(&self.0);
+        self.0.zeroize();
     }
 }
 
@@ -104,10 +100,7 @@ pub(super) struct ZeroizingSalt(pub(super) [u8; 16]);
 
 impl Drop for ZeroizingSalt {
     fn drop(&mut self) {
-        for byte in &mut self.0 {
-            *byte = black_box(0);
-        }
-        let _ = black_box(&self.0);
+        self.0.zeroize();
     }
 }
 
@@ -115,11 +108,7 @@ pub(super) struct ZeroizingVec(pub(super) Vec<u8>);
 
 impl Drop for ZeroizingVec {
     fn drop(&mut self) {
-        for byte in &mut self.0 {
-            *byte = black_box(0);
-        }
-        let _ = black_box(self.0.as_slice());
-        drop(SecretVLBytes::new(std::mem::take(&mut self.0)));
+        self.0.zeroize();
     }
 }
 
@@ -491,6 +480,128 @@ fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) -> Result<(), RoomFailure> {
     put_u32(out, len);
     out.extend_from_slice(bytes);
     Ok(())
+}
+
+fn len_bytes(bytes: &[u8]) -> Result<usize, RoomFailure> {
+    u32::try_from(bytes.len()).map_err(|_| RoomFailure::Capacity)?;
+    4usize.checked_add(bytes.len()).ok_or(RoomFailure::Capacity)
+}
+
+fn len_directory(dir: &BTreeMap<RelayId, Ed25519PublicKey>) -> Result<usize, RoomFailure> {
+    if dir.is_empty() || dir.len() > MAX_MEMBERS * 2 {
+        return Err(RoomFailure::Capacity);
+    }
+    dir.len()
+        .checked_mul(16 + 32)
+        .and_then(|n| 4usize.checked_add(n))
+        .ok_or(RoomFailure::Capacity)
+}
+
+fn len_digests(digests: &[[u8; 32]]) -> Result<usize, RoomFailure> {
+    if digests.len() > MAX_SEEN_DIGESTS {
+        return Err(RoomFailure::Capacity);
+    }
+    digests
+        .len()
+        .checked_mul(32)
+        .and_then(|n| 4usize.checked_add(n))
+        .ok_or(RoomFailure::Capacity)
+}
+
+fn len_min_epochs(map: &BTreeMap<Ed25519PublicKey, u64>) -> Result<usize, RoomFailure> {
+    if map.len() > MAX_MEMBERS * 2 {
+        return Err(RoomFailure::Capacity);
+    }
+    map.len()
+        .checked_mul(32 + 8)
+        .and_then(|n| 4usize.checked_add(n))
+        .ok_or(RoomFailure::Capacity)
+}
+
+fn len_sids(sids: &BTreeSet<String>) -> Result<usize, RoomFailure> {
+    if sids.len() > MAX_KNOWN_MEGOLM_SESSIONS {
+        return Err(RoomFailure::Capacity);
+    }
+    let mut total = 4usize;
+    for sid in sids {
+        total = total
+            .checked_add(len_bytes(sid.as_bytes())?)
+            .ok_or(RoomFailure::Capacity)?;
+    }
+    Ok(total)
+}
+
+fn len_outbound_pickle(snap: &Option<(u64, u32, String)>) -> Result<usize, RoomFailure> {
+    match snap {
+        None => Ok(1),
+        Some((_, _, pickle)) => 1usize
+            .checked_add(8 + 4)
+            .and_then(|n| n.checked_add(len_bytes(pickle.as_bytes()).ok()?))
+            .ok_or(RoomFailure::Capacity),
+    }
+}
+
+fn len_inbound_pickles(snaps: &[InboundPickleSnapshot]) -> Result<usize, RoomFailure> {
+    if snaps.len() > MAX_MEMBERS {
+        return Err(RoomFailure::Capacity);
+    }
+    let mut total = 4usize;
+    for snap in snaps {
+        let mut entry = 32usize
+            .checked_add(8)
+            .and_then(|n| n.checked_add(len_bytes(snap.pickle.as_bytes()).ok()?))
+            .ok_or(RoomFailure::Capacity)?;
+        let seen_len = snap
+            .seen_indices
+            .len()
+            .checked_mul(4)
+            .and_then(|n| 4usize.checked_add(n))
+            .ok_or(RoomFailure::Capacity)?;
+        entry = entry.checked_add(seen_len).ok_or(RoomFailure::Capacity)?;
+        entry = entry.checked_add(4).ok_or(RoomFailure::Capacity)?;
+        for sid in &snap.session_ids {
+            entry = entry
+                .checked_add(len_bytes(sid.as_bytes())?)
+                .ok_or(RoomFailure::Capacity)?;
+        }
+        total = total.checked_add(entry).ok_or(RoomFailure::Capacity)?;
+    }
+    Ok(total)
+}
+
+fn len_pending(pending: &PendingOutboundCommit) -> Result<usize, RoomFailure> {
+    let mut total = 16usize + 1;
+    total += if pending.confirmed_sequence.is_some() {
+        1 + 8
+    } else {
+        1
+    };
+    total += 8 + 8;
+    total = total
+        .checked_add(len_bytes(&pending.commit_bytes)?)
+        .ok_or(RoomFailure::Capacity)?;
+    total = total
+        .checked_add(match &pending.welcome_bytes {
+            None => 1,
+            Some(w) => 1usize
+                .checked_add(len_bytes(w)?)
+                .ok_or(RoomFailure::Capacity)?,
+        })
+        .ok_or(RoomFailure::Capacity)?;
+    total = total
+        .checked_add(len_bytes(&pending.request_body)?)
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(len_bytes(&pending.rollback_kms1).ok()?))
+        .and_then(|n| n.checked_add(len_directory(&pending.rollback_roster).ok()?))
+        .and_then(|n| n.checked_add(len_directory(&pending.rollback_leaf_directory).ok()?))
+        .and_then(|n| n.checked_add(len_digests(&pending.rollback_seen_digests).ok()?))
+        .and_then(|n| n.checked_add(8))
+        .and_then(|n| n.checked_add(len_min_epochs(&pending.rollback_min_megolm_epochs).ok()?))
+        .and_then(|n| n.checked_add(len_sids(&pending.rollback_known_megolm_sids).ok()?))
+        .and_then(|n| n.checked_add(len_outbound_pickle(&pending.rollback_outbound_megolm).ok()?))
+        .and_then(|n| n.checked_add(len_inbound_pickles(&pending.rollback_inbound_megolm).ok()?))
+        .ok_or(RoomFailure::Capacity)?;
+    Ok(total)
 }
 
 struct SliceReader<'a>(&'a [u8]);
@@ -1158,7 +1269,56 @@ impl LiveRoom {
         if kms1.as_bytes().len() > MAX_KRI1_KMS1_BYTES {
             return Err(RoomFailure::Capacity);
         }
-        let mut plain = ZeroizingVec(Vec::with_capacity(kms1.as_bytes().len() + 1024));
+        let outbound_pickle = self.snapshot_outbound_pickle(&keys.megolm_pickle_key.0)?;
+        let inbound_pickles = self.snapshot_inbound_pickles(&keys.megolm_pickle_key.0)?;
+        if self.unacknowledged_receipts.len() > MAX_UNACKNOWLEDGED_RECEIPTS {
+            return Err(RoomFailure::Capacity);
+        }
+        let mut exact_len = 1usize + 8 + 8 + 8;
+        exact_len += match &self.anchor {
+            InitialAnchor::Creator => 1,
+            InitialAnchor::Welcome { .. } => 1 + 8 + 8 + 16 + 32,
+        };
+        exact_len = exact_len
+            .checked_add(len_bytes(kms1.as_bytes())?)
+            .and_then(|n| n.checked_add(len_directory(&self.leaf_directory).ok()?))
+            .and_then(|n| n.checked_add(len_digests(&self.seen_mls_digests).ok()?))
+            .and_then(|n| n.checked_add(8))
+            .and_then(|n| n.checked_add(len_min_epochs(&self.min_megolm_epoch_by_sender).ok()?))
+            .and_then(|n| n.checked_add(len_sids(&self.known_megolm_session_ids).ok()?))
+            .and_then(|n| n.checked_add(len_outbound_pickle(&outbound_pickle).ok()?))
+            .and_then(|n| n.checked_add(len_inbound_pickles(&inbound_pickles).ok()?))
+            .and_then(|n| {
+                let pending_len = match &self.pending_commit {
+                    None => 1usize,
+                    Some(pending) => {
+                        let parked_len = match &pending.superseded_parked {
+                            None => 1usize,
+                            Some(parked) => 1usize.checked_add(len_pending(parked).ok()?)?,
+                        };
+                        1usize
+                            .checked_add(len_pending(pending).ok()?)?
+                            .checked_add(parked_len)?
+                    }
+                };
+                n.checked_add(pending_len)
+            })
+            .and_then(|n| n.checked_add(4))
+            .ok_or(RoomFailure::Capacity)?;
+        for receipt in &self.unacknowledged_receipts {
+            exact_len = exact_len
+                .checked_add(1 + 8 + 8 + 32 + 32 + 8)
+                .and_then(|n| n.checked_add(len_bytes(receipt.session_id.as_bytes()).ok()?))
+                .and_then(|n| n.checked_add(len_bytes(&receipt.plaintext.0).ok()?))
+                .ok_or(RoomFailure::Capacity)?;
+        }
+        if exact_len
+            .checked_add(32)
+            .map_or(true, |total| total > MAX_KDR1_TOTAL_BYTES)
+        {
+            return Err(RoomFailure::Capacity);
+        }
+        let mut plain = ZeroizingVec(Vec::with_capacity(exact_len));
         plain.0.push(KDR1_BROWSER_VERSION);
         put_u64(&mut plain.0, epoch);
         put_u64(&mut plain.0, next_generation);
@@ -1186,14 +1346,8 @@ impl LiveRoom {
         put_u64(&mut plain.0, self.next_megolm_sender_epoch);
         write_min_epochs(&mut plain.0, &self.min_megolm_epoch_by_sender)?;
         write_sids(&mut plain.0, &self.known_megolm_session_ids)?;
-        write_outbound_pickle(
-            &mut plain.0,
-            &self.snapshot_outbound_pickle(&keys.megolm_pickle_key.0)?,
-        )?;
-        write_inbound_pickles(
-            &mut plain.0,
-            &self.snapshot_inbound_pickles(&keys.megolm_pickle_key.0)?,
-        )?;
+        write_outbound_pickle(&mut plain.0, &outbound_pickle)?;
+        write_inbound_pickles(&mut plain.0, &inbound_pickles)?;
         match &self.pending_commit {
             None => plain.0.push(0),
             Some(pending) => {
@@ -1208,9 +1362,6 @@ impl LiveRoom {
                 }
             }
         }
-        if self.unacknowledged_receipts.len() > MAX_UNACKNOWLEDGED_RECEIPTS {
-            return Err(RoomFailure::Capacity);
-        }
         put_u32(&mut plain.0, self.unacknowledged_receipts.len() as u32);
         for receipt in &self.unacknowledged_receipts {
             plain.0.push(receipt.kind as u8);
@@ -1222,7 +1373,9 @@ impl LiveRoom {
             put_bytes(&mut plain.0, receipt.session_id.as_bytes())?;
             put_bytes(&mut plain.0, &receipt.plaintext.0)?;
         }
-        if plain.0.len() + 32 > MAX_KDR1_TOTAL_BYTES {
+        debug_assert_eq!(plain.0.len(), exact_len);
+        debug_assert_eq!(plain.0.capacity(), exact_len);
+        if plain.0.len() != exact_len || plain.0.capacity() != exact_len {
             return Err(RoomFailure::Capacity);
         }
         let mut nonce = [0u8; 12];

@@ -128,7 +128,7 @@ impl KoderaFfiPacket {
     }
 
     fn write_response(&mut self, status: u32, body: &[u8]) -> i32 {
-        self.data.fill(0);
+        crate::wipe_bytes(&mut self.data);
         if body.len() > KODERA_FFI_PACKET_CAPACITY {
             self.len = 0;
             self.status = KODERA_FFI_STATUS_CAPACITY;
@@ -236,7 +236,10 @@ pub fn invoke_packet(req: &KoderaFfiPacket, resp: &mut KoderaFfiPacket) -> i32 {
     };
 
     let (status, body) = invoke_json(input);
-    resp.write_response(status, body.as_bytes())
+    let rc = resp.write_response(status, body.as_bytes());
+    let mut raw_body = body.into_bytes();
+    crate::wipe_bytes(&mut raw_body);
+    rc
 }
 
 /// Evaluates a raw UTF-8 JSON request payload and returns `(status_code, response_json)`.
@@ -409,7 +412,7 @@ pub fn session_vault_seal(
             .map_err(|_| MobileFfiError::InvalidInput)?,
     };
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| MobileFfiError::InvalidInput)?;
-    let mut buffer = plaintext.to_vec();
+    let mut buffer = zeroize::Zeroizing::new(plaintext.to_vec());
     let tag = cipher
         .encrypt_inout_detached(
             &Nonce::from(nonce_bytes),
@@ -436,7 +439,7 @@ pub fn session_vault_open(
     device_id: &str,
     key: &[u8; 32],
     sealed: &[u8],
-) -> Result<Vec<u8>, MobileFfiError> {
+) -> Result<zeroize::Zeroizing<Vec<u8>>, MobileFfiError> {
     let min_len =
         SESSION_VAULT_MAGIC.len() + SESSION_VAULT_NONCE_BYTES + 1 + SESSION_VAULT_TAG_BYTES;
     let max_len = SESSION_VAULT_MAGIC.len()
@@ -459,20 +462,16 @@ pub fn session_vault_open(
     let tag_bytes: [u8; SESSION_VAULT_TAG_BYTES] = sealed[tag_start..]
         .try_into()
         .map_err(|_| MobileFfiError::InvalidInput)?;
-    let mut buffer = sealed[header_end..tag_start].to_vec();
+    let mut buffer = zeroize::Zeroizing::new(sealed[header_end..tag_start].to_vec());
     let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| MobileFfiError::InvalidInput)?;
-    if cipher
+    cipher
         .decrypt_inout_detached(
             &Nonce::from(nonce_bytes),
             &aad,
             buffer.as_mut_slice().into(),
             &Tag::from(tag_bytes),
         )
-        .is_err()
-    {
-        buffer.fill(0);
-        return Err(MobileFfiError::AuthenticationFailed);
-    }
+        .map_err(|_| MobileFfiError::AuthenticationFailed)?;
     Ok(buffer)
 }
 
@@ -493,14 +492,15 @@ fn handle_session_vault_seal(
     )?;
     let org_id = parse_org_field(root, "org_id")?;
     let device_id = required_str(root, "device_id")?;
-    let key = decode_fixed_hex::<32>(required_str(root, "key_hex")?)?;
+    let mut key = zeroize::Zeroizing::<[u8; 32]>::default();
+    decode_fixed_hex_into_zeroizing(required_str(root, "key_hex")?, &mut key)?;
     let nonce = match root.get("nonce_hex") {
         Some(v) => Some(decode_fixed_hex::<SESSION_VAULT_NONCE_BYTES>(
             v.as_str().ok_or(MobileFfiError::InvalidInput)?,
         )?),
         None => None,
     };
-    let plaintext = decode_lower_hex(required_str(root, "plaintext_hex")?)?;
+    let plaintext = decode_lower_hex_zeroizing(required_str(root, "plaintext_hex")?)?;
     let sealed = session_vault_seal(&org_id, device_id, &key, nonce, &plaintext)?;
     Ok(format!(
         "{{\"ok\":true,\"sealed_hex\":\"{}\"}}",
@@ -525,13 +525,18 @@ fn handle_session_vault_open(
     )?;
     let org_id = parse_org_field(root, "org_id")?;
     let device_id = required_str(root, "device_id")?;
-    let key = decode_fixed_hex::<32>(required_str(root, "key_hex")?)?;
+    let mut key = zeroize::Zeroizing::<[u8; 32]>::default();
+    decode_fixed_hex_into_zeroizing(required_str(root, "key_hex")?, &mut key)?;
     let sealed = decode_lower_hex(required_str(root, "sealed_hex")?)?;
     let plaintext = session_vault_open(&org_id, device_id, &key, &sealed)?;
-    Ok(format!(
-        "{{\"ok\":true,\"plaintext_hex\":\"{}\"}}",
-        encode_hex(&plaintext)
-    ))
+    let hex_plain = zeroize::Zeroizing::new(encode_hex(&plaintext));
+    const PREFIX: &str = "{\"ok\":true,\"plaintext_hex\":\"";
+    const SUFFIX: &str = "\"}";
+    let mut out = String::with_capacity(PREFIX.len() + hex_plain.len() + SUFFIX.len());
+    out.push_str(PREFIX);
+    out.push_str(&hex_plain);
+    out.push_str(SUFFIX);
+    Ok(out)
 }
 
 #[cfg(not(feature = "openmls-engine"))]
@@ -734,7 +739,8 @@ fn handle_mls_device_create(
     let org_id = parse_org_field(root, "org_id")?;
     let membership = RelayId::parse(required_str(root, "membership_id")?).map_err(map_mls_error)?;
     let public_identity = decode_lower_hex(required_str(root, "public_identity_hex")?)?;
-    let wrapping_key = decode_fixed_hex::<32>(required_str(root, "wrapping_key_hex")?)?;
+    let mut wrapping_key = zeroize::Zeroizing::<[u8; 32]>::default();
+    decode_fixed_hex_into_zeroizing(required_str(root, "wrapping_key_hex")?, &mut wrapping_key)?;
 
     let scope = MlsDeviceScope::new(org_id, membership);
     let mut store = SingleShotMlsDeviceStore {
@@ -791,7 +797,8 @@ fn handle_mls_device_restore(
         .get("expected_generation")
         .and_then(FfiJsonValue::as_u64)
         .ok_or(MobileFfiError::InvalidInput)?;
-    let wrapping_key = decode_fixed_hex::<32>(required_str(root, "wrapping_key_hex")?)?;
+    let mut wrapping_key = zeroize::Zeroizing::<[u8; 32]>::default();
+    decode_fixed_hex_into_zeroizing(required_str(root, "wrapping_key_hex")?, &mut wrapping_key)?;
     let sealed_raw = decode_lower_hex(required_str(root, "sealed_hex")?)?;
     let sealed = SealedMlsDeviceState::from_bytes(&sealed_raw).map_err(map_mls_error)?;
 
@@ -1298,12 +1305,58 @@ fn decode_lower_hex(hex: &str) -> Result<Vec<u8>, MobileFfiError> {
     decode_hex(hex).map_err(|_| MobileFfiError::InvalidInput)
 }
 
+fn decode_lower_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        _ => None,
+    }
+}
+
+fn decode_validated_hex_byte(bytes: &[u8], i: usize) -> u8 {
+    match (
+        decode_lower_nibble(bytes[i * 2]),
+        decode_lower_nibble(bytes[i * 2 + 1]),
+    ) {
+        (Some(hi), Some(lo)) => (hi << 4) | lo,
+        _ => unreachable!("hex bytes pre-validated"),
+    }
+}
+
 fn decode_fixed_hex<const N: usize>(hex: &str) -> Result<[u8; N], MobileFfiError> {
-    if hex.len() != N * 2 {
+    let bytes = hex.as_bytes();
+    if bytes.len() != N * 2 || !bytes.iter().all(|&b| decode_lower_nibble(b).is_some()) {
         return Err(MobileFfiError::InvalidInput);
     }
-    let decoded = decode_lower_hex(hex)?;
-    decoded.try_into().map_err(|_| MobileFfiError::InvalidInput)
+    Ok(std::array::from_fn(|i| decode_validated_hex_byte(bytes, i)))
+}
+
+#[cfg(feature = "openmls-engine")]
+fn decode_fixed_hex_into_zeroizing<const N: usize>(
+    hex: &str,
+    out: &mut zeroize::Zeroizing<[u8; N]>,
+) -> Result<(), MobileFfiError> {
+    let bytes = hex.as_bytes();
+    if bytes.len() != N * 2 || !bytes.iter().all(|&b| decode_lower_nibble(b).is_some()) {
+        return Err(MobileFfiError::InvalidInput);
+    }
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = decode_validated_hex_byte(bytes, i);
+    }
+    Ok(())
+}
+
+#[cfg(feature = "openmls-engine")]
+fn decode_lower_hex_zeroizing(hex: &str) -> Result<zeroize::Zeroizing<Vec<u8>>, MobileFfiError> {
+    let bytes = hex.as_bytes();
+    if bytes.len() % 2 != 0 || !bytes.iter().all(|&b| decode_lower_nibble(b).is_some()) {
+        return Err(MobileFfiError::InvalidInput);
+    }
+    let mut out = zeroize::Zeroizing::new(Vec::with_capacity(bytes.len() / 2));
+    for i in 0..(bytes.len() / 2) {
+        out.push(decode_validated_hex_byte(bytes, i));
+    }
+    Ok(out)
 }
 
 fn escape_json_str(value: &str) -> String {
@@ -1325,10 +1378,28 @@ fn escape_json_str(value: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+struct WipingString(String);
+
+impl Drop for WipingString {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        crate::wipe_bytes(&mut bytes);
+    }
+}
+
+impl std::ops::Deref for WipingString {
+    type Target = str;
+
+    fn deref(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum FfiJsonValue {
     Obj(BTreeMap<String, FfiJsonValue>),
     Arr(Vec<FfiJsonValue>),
-    Str(String),
+    Str(WipingString),
     Uint(u64),
     NonUintNumber,
     Bool(bool),
@@ -1338,7 +1409,7 @@ enum FfiJsonValue {
 impl FfiJsonValue {
     fn as_str(&self) -> Option<&str> {
         if let Self::Str(s) = self {
-            Some(s.as_str())
+            Some(s.0.as_str())
         } else {
             None
         }
@@ -1464,14 +1535,15 @@ impl<'a> StrictFfiJson<'a> {
         }
         loop {
             self.skip_ws();
-            let key = self.read_string()?;
-            if map.contains_key(&key) {
+            let mut key = self.read_string()?;
+            let key_str = std::mem::take(&mut key.0);
+            if map.contains_key(&key_str) {
                 return Err(MobileFfiError::InvalidJson);
             }
             self.skip_ws();
             self.expect_byte(b':')?;
             let val = self.read_value(depth + 1)?;
-            map.insert(key, val);
+            map.insert(key_str, val);
             self.skip_ws();
             if self.take_byte(b'}') {
                 return Ok(map);
@@ -1559,9 +1631,32 @@ impl<'a> StrictFfiJson<'a> {
         })
     }
 
-    fn read_string(&mut self) -> Result<String, MobileFfiError> {
+    fn scan_raw_string_cap(&self) -> Result<usize, MobileFfiError> {
+        let mut p = self.pos;
+        while p < self.bytes.len() {
+            let b = self.bytes[p];
+            if b == b'"' {
+                return Ok(p - self.pos);
+            }
+            if b < 0x20 {
+                return Err(MobileFfiError::InvalidJson);
+            }
+            if b == b'\\' {
+                p += 2;
+                if p > self.bytes.len() {
+                    return Err(MobileFfiError::InvalidJson);
+                }
+            } else {
+                p += 1;
+            }
+        }
+        Err(MobileFfiError::InvalidJson)
+    }
+
+    fn read_string(&mut self) -> Result<WipingString, MobileFfiError> {
         self.expect_byte(b'"')?;
-        let mut out = String::new();
+        let cap = self.scan_raw_string_cap()?;
+        let mut out = WipingString(String::with_capacity(cap));
         while self.pos < self.bytes.len() {
             let b = self.bytes[self.pos];
             if b == b'"' {
@@ -1579,14 +1674,14 @@ impl<'a> StrictFfiJson<'a> {
                     .ok_or(MobileFfiError::InvalidJson)?;
                 self.pos += 1;
                 match esc {
-                    b'"' => out.push('"'),
-                    b'\\' => out.push('\\'),
-                    b'/' => out.push('/'),
-                    b'b' => out.push('\u{0008}'),
-                    b'f' => out.push('\u{000C}'),
-                    b'n' => out.push('\n'),
-                    b'r' => out.push('\r'),
-                    b't' => out.push('\t'),
+                    b'"' => out.0.push('"'),
+                    b'\\' => out.0.push('\\'),
+                    b'/' => out.0.push('/'),
+                    b'b' => out.0.push('\u{0008}'),
+                    b'f' => out.0.push('\u{000C}'),
+                    b'n' => out.0.push('\n'),
+                    b'r' => out.0.push('\r'),
+                    b't' => out.0.push('\t'),
                     b'u' => {
                         let code = self.read_hex_u16()?;
                         if (0xD800..=0xDBFF).contains(&code) {
@@ -1601,13 +1696,13 @@ impl<'a> StrictFfiJson<'a> {
                             let scalar =
                                 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
                             let ch = char::from_u32(scalar).ok_or(MobileFfiError::InvalidJson)?;
-                            out.push(ch);
+                            out.0.push(ch);
                         } else if (0xDC00..=0xDFFF).contains(&code) {
                             return Err(MobileFfiError::InvalidJson);
                         } else {
                             let ch =
                                 char::from_u32(code as u32).ok_or(MobileFfiError::InvalidJson)?;
-                            out.push(ch);
+                            out.0.push(ch);
                         }
                     }
                     _ => return Err(MobileFfiError::InvalidJson),
@@ -1619,7 +1714,7 @@ impl<'a> StrictFfiJson<'a> {
                     .chars()
                     .next()
                     .ok_or(MobileFfiError::InvalidJson)?;
-                out.push(ch);
+                out.0.push(ch);
                 self.pos += ch.len_utf8();
             }
         }

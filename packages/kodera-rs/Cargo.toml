@@ -16,10 +16,10 @@ crate-type = ["rlib", "staticlib", "cdylib"]
 default = []
 # Optional UniFFI, OpenMLS (RFC 9420), SFrame v1 AEAD, and BLE GATT bindings enabled by mobile/desktop targets.
 uniffi-bindings = []
-sframe-media = ["dep:aes-gcm", "dep:getrandom"]
-openmls-engine = ["sframe-media", "dep:openmls", "dep:openmls_rust_crypto", "dep:openmls_basic_credential", "dep:openmls_traits", "dep:tls_codec", "dep:aes-gcm", "dep:serde_json", "dep:base64"]
-megolm-engine = ["dep:vodozemac", "dep:getrandom"]
-passkey-bindings = ["dep:p256", "dep:serde", "dep:serde_json", "dep:base64", "dep:getrandom"]
+sframe-media = ["dep:aes-gcm", "dep:getrandom", "dep:zeroize"]
+openmls-engine = ["sframe-media", "dep:openmls", "dep:openmls_rust_crypto", "dep:openmls_basic_credential", "dep:openmls_traits", "dep:tls_codec", "dep:aes-gcm", "dep:serde_json", "dep:base64", "dep:zeroize"]
+megolm-engine = ["dep:vodozemac", "dep:getrandom", "dep:zeroize"]
+passkey-bindings = ["dep:p256", "dep:serde", "dep:serde_json", "dep:base64", "dep:getrandom", "dep:zeroize"]
 native-crypto = ["openmls-engine", "megolm-engine", "passkey-bindings"]
 browser-bindings = ["native-crypto", "dep:wasm-bindgen", "dep:js-sys", "dep:getrandom-legacy", "dep:sha2", "openmls/js", "vodozemac/wasm_js", "getrandom/wasm_js"]
 ble-transport = []
@@ -27,7 +27,8 @@ ble-transport = []
 # The dependency-free default retains the workspace MSRV. Opt-in native crypto
 # requires Rust 1.94, the supported minimum of the backported crypto providers.
 [dependencies]
-aes-gcm = { version = "=0.11.1", optional = true, default-features = false, features = ["aes"] }
+aes-gcm = { version = "=0.11.1", optional = true, default-features = false, features = ["aes", "zeroize"] }
+zeroize = { version = "=1.9.2", optional = true }
 openmls = { version = "=0.9.2", optional = true, default-features = false }
 openmls_rust_crypto = { version = "=0.6.0", optional = true }
 openmls_basic_credential = { version = "=0.6.0", optional = true }

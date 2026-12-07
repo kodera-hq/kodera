@@ -4,7 +4,7 @@
   "scope": "SHA-256-pinned release WASM/JS/TS artifacts for BrowserMlsDevice, BrowserMlsHttpDevice, BrowserConfidentialDevice, and BrowserConfidentialRoom built from packages/kodera-rs with rustc 1.100.0 (release opt-level=s, codegen-units=1, path-remapped) and wasm-bindgen 0.2.130; CI dev-profile proof cross-verifies source hashes, generated declarations, inline JS bridges, and normalized WebAssembly.Module imports/exports",
   "rustcVersion": "rustc 1.100.0",
   "wasmBindgenVersion": "0.2.130",
-  "cargoLockSha256": "a12ab7b3316409983dd9791756a6027205b4d1e4a990f185be2e1750aeb5dae7",
+  "cargoLockSha256": "d83125723d396f6a8a3a8fc60989c214acd3a1935de0ba5de6d3bf7a621729f0",
   "nativeSources": [
     {
       "path": "Cargo.toml",
@@ -16,7 +16,7 @@
     },
     {
       "path": "packages/kodera-rs/Cargo.toml",
-      "sha256": "ef344a2da24725160fcbef2752cebd9984e01b229a038b6853ebd4f5d382d1aa"
+      "sha256": "cf2ff19de61f7e491c87aee71f6f849adac31754ccd6edfcf2fe8e56bc6a0c5e"
     },
     {
       "path": "packages/kodera-rs/src/browser_bindings.rs",
@@ -24,11 +24,11 @@
     },
     {
       "path": "packages/kodera-rs/src/browser_device_bindings.rs",
-      "sha256": "03f0537db61869e43a1ecb7bcbe63fe722c454e9bfb92bdb77f37ff676a97c41"
+      "sha256": "79320241a1292eb8f8082354048a5eaada3942a382a5b1f6c5b23e80ab18034f"
     },
     {
       "path": "packages/kodera-rs/src/browser_room_bindings.rs",
-      "sha256": "cfcb153e4b70e4eb5f8ed89b924a2a4234b08eeb7a80d379b9b5b948ff0c4b61"
+      "sha256": "f816b1124fabeeb2ae47b0339a8471baa87e8aa50b90ac8ad6e0f71390698e91"
     },
     {
       "path": "packages/kodera-rs/src/browser_room_host.rs",
@@ -36,7 +36,7 @@
     },
     {
       "path": "packages/kodera-rs/src/browser_room_state.rs",
-      "sha256": "f71660df8124a48022e7f5b7a0f9ddfbf0eb572631e801008679af0039230885"
+      "sha256": "490bfa95d4731ec5c38317fb3ade42a2a26bb0a10ba71efa4ecadc207f051878"
     },
     {
       "path": "packages/kodera-rs/src/device_http_record.rs",
@@ -48,19 +48,19 @@
     },
     {
       "path": "packages/kodera-rs/src/key_backup.rs",
-      "sha256": "08cdbca165600271c45cda5949cf114c29154aee92cc6f748dac0409b96f31ba"
+      "sha256": "6df9cd58e311b6b62b3d019c407e19273b773e1bf8bffb359c4ff7453940cf32"
     },
     {
       "path": "packages/kodera-rs/src/lib.rs",
-      "sha256": "2d331bdc69eaadd2710cfc75bed5b75d20b9f11d56e78c0580f330269684da56"
+      "sha256": "0456d5583a9d35547eca4c0397296d9847d19bf03e09f176644b766ebc3a92ab"
     },
     {
       "path": "packages/kodera-rs/src/megolm_engine.rs",
-      "sha256": "af448b0a6433f123d755f0dab9253d1ffd16da566603267b5bd8582386c50d92"
+      "sha256": "87440b476152bf5e1ae4149210209069b57c522e41153a10b32f6032cfa02ba5"
     },
     {
       "path": "packages/kodera-rs/src/mls_engine.rs",
-      "sha256": "3113ef34dc538f211801f21448370a3a15793fe7279d10c565a28d141526a0f7"
+      "sha256": "d6c71b4c53c447a0b532fee0f3d71f2cf9731cc4c9e56ceb3d9abb7cf053d193"
     },
     {
       "path": "packages/kodera-rs/src/mls_engine/device.rs",
@@ -80,7 +80,7 @@
     },
     {
       "path": "packages/kodera-rs/src/mls_engine/session.rs",
-      "sha256": "d84eb1b343a7ae58f90f93bc4654e7b858ab0ef57ce6165c306148d17e88b73a"
+      "sha256": "89034168cefa247a255246f4f887d8b82ba04d62211a6b8a6c15eebcd41911d8"
     },
     {
       "path": "packages/kodera-rs/src/mobile_calls.rs",
@@ -88,7 +88,7 @@
     },
     {
       "path": "packages/kodera-rs/src/mobile_ffi.rs",
-      "sha256": "c5b3ec2f108bff3b8f76826113a0708883ba27734c374d82d5ba2c4cc4265f5c"
+      "sha256": "3339d9783db20b1fa1853c2408ae56f557e493e24710dda49f6d2b4e02a322dc"
     },
     {
       "path": "packages/kodera-rs/src/native_scope.rs",
@@ -104,11 +104,11 @@
     },
     {
       "path": "packages/kodera-rs/src/proximity.rs",
-      "sha256": "ebe0386c5129c971775ba97343837cdc3236250eee44e2cb358a99934d2ac04e"
+      "sha256": "affe8e750d9e73a96090fcd52009c02d2aa76d79dd48932b58badb6a8989d88e"
     },
     {
       "path": "packages/kodera-rs/src/proximity_beacon_v2.rs",
-      "sha256": "a7a5bcf67853a7f13b9199441357f213492f037ab6022f65ee473245e3d0a0ee"
+      "sha256": "daed5fb46402746a7a6a9ff565c6c13592f1fd0105e6609a906b5bd1de1d75e9"
     },
     {
       "path": "packages/kodera-rs/src/proximity_frame_vectors.rs",
@@ -120,7 +120,7 @@
     },
     {
       "path": "packages/kodera-rs/src/sframe_media.rs",
-      "sha256": "ae6a6058a3b19546476f6d72c0113eb9935ed2a543c9ac528737be0998cb217d"
+      "sha256": "c0a0ba7ef3aea7ec634f7efe8ea2b8625815e6146b6330fa4461388f8ca048eb"
     },
     {
       "path": "packages/kodera-rs/src/workspace_prefs.rs",
@@ -612,8 +612,8 @@
     },
     {
       "path": "kodera_rs_bg.wasm",
-      "bytes": 3993568,
-      "sha256": "688c3d11b9c130197ea6beb993111a81b690651cb4f3493f55b81cca153a9cf9"
+      "bytes": 4025331,
+      "sha256": "4f2e9e520132862d7a94e105a4ab82c23f3bc5f18ba252fcd3f639b701ec3dc1"
     },
     {
       "path": "kodera_rs_bg.wasm.d.ts",
