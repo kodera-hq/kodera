@@ -108,11 +108,11 @@ DISCOVERY_SCHEMAS = (
 # Rebound at 0.65.1: link expiry example timestamps refreshed; discovery is unchanged.
 # Rebound at 0.66.0: WorkspaceImportSource adds markdown; discovery is unchanged.
 # Rebound at 0.67.0: WorkspaceTemplateId adds hackathon, higher-education, and nonprofit-foundation; discovery is unchanged.
-# Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; discovery is unchanged.# Rebound at 0.69.0 for scoped agent principals and declarative automation; discovery is unchanged.
-# Rebound at 0.69.0 for scoped agent principals and declarative automation; discovery is unchanged.
+# Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; discovery is unchanged.
+# Rebound at 0.69.0: scoped agent principals and declarative automation; discovery is unchanged.
 # Rebound at 0.70.0: WorkspaceImportSource and CoexistenceBridgeSource add Google Drive and Microsoft Teams; discovery is unchanged.
 # Rebound at 0.71.0: channel deletion and category overrides; discovery is unchanged.
-# Rebound at 0.71.0: publishDeviceVerificationBundle 409 names the next verification revision; discovery is unchanged.
+# Rebound at 0.72.0: publishDeviceVerificationBundle 409 names the next verification revision; discovery is unchanged.
 # Rebound at 0.73.0: readConfidentialOperation and ConfidentialOperationOutcome; discovery is unchanged.
 # Rebound at 0.73.0: the confidential operation read is a signed POST, claim and commit take a UUID key, claim declares 410 package-unavailable (a new problem type) and a commit answers commitSha256; discovery is unchanged.
 # Rebound at 0.73.0: the operation read answers 404 for an unknown outcome and is marked read-only, claim and commit declare 429 operation-cap (a new problem type); discovery is unchanged.
