@@ -1170,8 +1170,8 @@ N4_PATH = "/organisations/{organisation_id}/bootstrap"
 # Rebound at 0.65.1: link expiry example timestamps refreshed; N4 assurance guards unchanged.
 # Rebound at 0.66.0: WorkspaceImportSource adds markdown; N4 assurance guards unchanged.
 # Rebound at 0.67.0: WorkspaceTemplateId adds hackathon, higher-education, and nonprofit-foundation; N4 assurance guards unchanged.
-# Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; N4 assurance guards unchanged.# Rebound at 0.69.0 for scoped agent principals and declarative automation; assurance is unchanged.
-# Rebound at 0.69.0 for scoped agent principals and declarative automation; assurance is unchanged.
+# Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; N4 assurance guards unchanged.
+# Rebound at 0.69.0: scoped agent principals and declarative automation; N4 assurance guards unchanged.
 # Rebound at 0.70.0: WorkspaceImportSource and CoexistenceBridgeSource add Google Drive and Microsoft Teams; assurance is unchanged.
 # Rebound at 0.71.0: channel deletion and category overrides; assurance guards unchanged.
 # Rebound at 0.72.0: publishDeviceVerificationBundle 409 names the next revision; assurance guards unchanged.
@@ -1244,6 +1244,7 @@ N4_VERSION = "0.73.0"
 # Rebound at 0.66.0: WorkspaceImportSource adds markdown; N4 assurance guards unchanged.
 # Rebound at 0.67.0: WorkspaceTemplateId adds hackathon, higher-education, and nonprofit-foundation; N4 assurance guards unchanged.
 # Rebound at 0.68.0: CoexistenceBridgeSource adds controlled external Matrix bridges; N4 assurance guards unchanged.
+# Rebound at 0.69.0: scoped agent principals and declarative automation; N4 assurance guards unchanged.
 # Rebound at 0.70.0: WorkspaceImportSource and CoexistenceBridgeSource add Google Drive and Microsoft Teams; N4 assurance guards unchanged.
 # Rebound at 0.72.0: publishDeviceVerificationBundle 409 names the next revision; N4 assurance guards unchanged.
 # Rebound at 0.73.0: the confidential relay operation read, its outcome schemas and the commit and claim answers; N4 assurance guards unchanged.
