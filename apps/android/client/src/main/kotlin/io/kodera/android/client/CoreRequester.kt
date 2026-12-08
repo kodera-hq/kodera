@@ -159,6 +159,11 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
         return send("POST", path, emptyList(), jsonBody.copyOf(), idempotencyKey, read)
     }
 
+    internal fun <T> postWithin(path: String, jsonBody: ByteArray, timeoutMillis: Long, read: (Response) -> T): CoreReply<T> {
+        if (jsonBody.size > REQUEST_BODY_LIMIT || timeoutMillis !in 1..3000) return CoreReply.Unsendable
+        return send("POST", path, emptyList(), jsonBody.copyOf(), null, read, timeoutMillis)
+    }
+
     /** Bounded JSON PUT through the same accepted-owner and response policy as GET. */
     internal fun <T> put(path: String, jsonBody: ByteArray, read: (Response) -> T): CoreReply<T> {
         if (jsonBody.size > REQUEST_BODY_LIMIT) return CoreReply.Unsendable
@@ -177,22 +182,23 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
         jsonBody: ByteArray?,
         idempotencyKey: String?,
         read: (Response) -> T,
+        timeoutMillis: Long? = null,
     ): CoreReply<T> {
         if (!staysOnOrigin(path)) return CoreReply.PathRefused
-        val encodedQuery = encodeAdmittedQuery(query) ?: return CoreReply.PathRefused
+        val encodedQuery = encodeAdmittedQuery(query, path) ?: return CoreReply.PathRefused
         if (idempotencyKey != null && !TrustPolicy.canonicalNonNilUUID(idempotencyKey)) return CoreReply.PathRefused
-        if (closed) return CoreReply.Transport(TransportFailure.OTHER)
+        if (closed || Thread.currentThread().isInterrupted) return CoreReply.Transport(TransportFailure.OTHER)
         val url = origin + path + encodedQuery
         val first = try { accessToken(false) } catch (error: AccessTokenException) { return reply(error) }
-        when (val result = attempt(url, method, first, jsonBody, idempotencyKey, read)) {
+        when (val result = attempt(url, method, first, jsonBody, idempotencyKey, read, timeoutMillis)) {
             is Attempt.Done -> return result.reply
             Attempt.Unauthorized -> Unit
         }
         // The refreshed grant may belong to a session that replaced this one: a closed requester asks for
         // nothing more.
-        if (closed) return CoreReply.Transport(TransportFailure.OTHER)
+        if (closed || Thread.currentThread().isInterrupted) return CoreReply.Transport(TransportFailure.OTHER)
         val second = try { accessToken(true) } catch (error: AccessTokenException) { return reply(error) }
-        return when (val result = attempt(url, method, second, jsonBody, idempotencyKey, read)) {
+        return when (val result = attempt(url, method, second, jsonBody, idempotencyKey, read, timeoutMillis)) {
             is Attempt.Done -> result.reply
             Attempt.Unauthorized -> endSession(second)
         }
@@ -239,9 +245,10 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
         jsonBody: ByteArray?,
         idempotencyKey: String?,
         read: (Response) -> T,
+        timeoutMillis: Long?,
     ): Attempt<T> {
         // Checked before each send: the requester may have been closed while the token was fetched.
-        if (closed) return Attempt.Done(CoreReply.Transport(TransportFailure.OTHER))
+        if (closed || Thread.currentThread().isInterrupted) return Attempt.Done(CoreReply.Transport(TransportFailure.OTHER))
         val request = try {
             Request.Builder().url(url).apply {
                 when (method) {
@@ -259,12 +266,14 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
                 .header("Accept-Encoding", "identity").header("Cache-Control", "no-store").build()
         } catch (_: IllegalArgumentException) { return Attempt.Done(CoreReply.Unsendable) }
         admissions.before()
-        if (closed) return Attempt.Done(CoreReply.Transport(TransportFailure.OTHER))
+        if (closed || Thread.currentThread().isInterrupted) return Attempt.Done(CoreReply.Transport(TransportFailure.OTHER))
         if (ownerRequired && (owner == null || !owner.service.admitSend(owner, token))) return Attempt.Done(CoreReply.SignedOut)
         // S has admitted exactly this token/attempt. Already-admitted work may finish after retirement.
         admissions.after()
         return try {
-            http.newCall(request).execute().use { response ->
+            val call = http.newCall(request)
+            if (timeoutMillis != null) call.timeout().timeout(timeoutMillis, java.util.concurrent.TimeUnit.MILLISECONDS)
+            call.execute().use { response ->
                 when (response.code) {
                     401 -> Attempt.Unauthorized
                     403 -> Attempt.Done(CoreReply.Forbidden)
@@ -307,14 +316,25 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
         private fun isUnreserved(c: Char): Boolean =
             c in 'a'..'z' || c in 'A'..'Z' || c in '0'..'9' || c == '-' || c == '.' || c == '_' || c == '~'
 
-        fun encodeAdmittedQuery(query: List<Pair<String, String>>): String? {
+        fun encodeAdmittedQuery(query: List<Pair<String, String>>, path: String? = null): String? {
             if (query.isEmpty()) return ""
             val seen = HashSet<String>()
             val parts = ArrayList<String>(query.size)
             for ((name, value) in query) {
                 if (!seen.add(name)) return null
                 when (name) {
+                    "workspace_id" -> {
+                        if (path != "/api/v1/proximity/nearby" || !TrustPolicy.canonicalNonNilUUID(value)) return null
+                        parts.add("workspace_id=$value")
+                    }
+                    "event_scope" -> {
+                        if (path != "/api/v1/proximity/nearby" || value.length !in 1..32 ||
+                            !(value.first() in 'a'..'z' || value.first() in '0'..'9') ||
+                            !value.all { it in 'a'..'z' || it in '0'..'9' || it == '_' || it == '-' }) return null
+                        parts.add("event_scope=$value")
+                    }
                     "cursor" -> {
+                        if (path == "/api/v1/proximity/nearby") return null
                         if (value.isEmpty() || value.length > 512) return null
                         val encoded = StringBuilder(value.length + 8)
                         for (c in value) {
@@ -327,6 +347,7 @@ class CoreRequester private constructor(coreApiOrigin: String, loopback: Loopbac
                         parts.add("cursor=$encoded")
                     }
                     "limit" -> {
+                        if (path == "/api/v1/proximity/nearby") return null
                         if (value.isEmpty() || value[0] == '0' || !value.all { it in '0'..'9' }) return null
                         val parsed = value.toIntOrNull() ?: return null
                         if (parsed !in 1..200) return null

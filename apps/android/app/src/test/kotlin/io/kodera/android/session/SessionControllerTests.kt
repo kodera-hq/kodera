@@ -1,5 +1,10 @@
 package io.kodera.android.session
 
+import io.kodera.android.client.ProximityCheckInReceipt
+import io.kodera.android.client.ProximityBrokerPeer
+import io.kodera.android.client.ProximityRefusedException
+import io.kodera.android.client.ProximityInvalidException
+
 import android.content.Intent
 import io.kodera.android.R
 import io.kodera.android.auth.AuthorizationPresenter
@@ -540,7 +545,15 @@ class SessionControllerTests {
     private inner class ChannelFixture(meSteps: List<ReadStep<MeOutcome>>, channelSteps: List<ReadStep<WorkspaceOutcome>>,
         radio: VoluntaryProximitySessionController? = null,
         fetchProximity: (CoreProximityClient, String) -> ProximityBootstrap? = { _, _ -> null },
-        clockUnixSeconds: () -> Long = { 1_800_000_100L }) {
+        clockUnixSeconds: () -> Long = { 1_800_000_100L },
+        checkIn: (String, Long, String) -> ProximityCheckInReceipt = { id, ttl, note ->
+            ProximityCheckInReceipt(id, "default", "prox-self", note, "0123456789abcdef", 2_000_000, ttl,
+                clockUnixSeconds() + ttl, false)
+        },
+        nearby: () -> List<ProximityBrokerPeer> = { emptyList() },
+        depart: (String) -> Unit = {},
+        onCheckInToken: (String) -> Unit = {},
+    ) {
         val browser = FakeBrowser()
         val service = KoderaSignInService(configuration, InMemoryTokenStore(), browser)
         val me = ReadScript(meSteps)
@@ -560,7 +573,10 @@ class SessionControllerTests {
             },
             fetchMember = { me.read() }, fetchWorkspace = { client, id ->
                 clients.add(client); requestedIds.add(id); channels.read()
-            }, voluntaryProximityController = radio, fetchProximity = fetchProximity, clockUnixSeconds = clockUnixSeconds)
+            }, voluntaryProximityController = radio, fetchProximity = fetchProximity, clockUnixSeconds = clockUnixSeconds,
+            checkInProximity = { _, id, token, ttl, note -> onCheckInToken(token); checkIn(id, ttl, note) },
+            nearbyProximity = { _, _ -> nearby() }, resolveProximity = { _, _, _ -> emptyList() },
+            departProximity = { _, id -> depart(id) })
         init {
             controller.start()
             runMainUntil("restored for channels") { controller.phase == SessionPhase.SignedOut }
@@ -593,6 +609,161 @@ class SessionControllerTests {
         val controller = VoluntaryProximitySessionController(ble, nsd,
             RuntimeProximityPermissionChecker({ 33 }, { permissionsGranted }), timer = ProximitySessionTimer { AutoCloseable { } },
             clockUnixSeconds = { 1_800_000_100L })
+    }
+
+    @Test fun activationWorksWithoutRadioPermissionsAndRefusalStopsBrokerSession() {
+        val radio = RadioFixture().apply { permissionsGranted = false }
+        val id = checkNotNull(tree("Current").id)
+        val poll = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val departed = CountDownLatch(1)
+        val departures = AtomicInteger()
+        val f = ChannelFixture(listOf(ReadStep(profile(organisationA))), listOf(ReadStep(loaded("Current"))),
+            radio.controller, { _, _ -> ProximityBootstrap(id, "default", 2_000_000, 1_800_000_900, ByteArray(32) { 7 }) },
+            checkIn = { workspace, ttl, note -> ProximityCheckInReceipt(workspace, "default", "prox-self", note,
+                "0123456789abcdef", 2_000_000, ttl, 1_800_000_160, false) },
+            nearby = { poll.countDown(); release.await(5, TimeUnit.SECONDS); throw ProximityRefusedException() },
+            depart = { departures.incrementAndGet(); departed.countDown() })
+        try {
+            f.settled()
+            assertTrue(f.controller.canActivateProximity)
+            radio.controller.statusNote = "Available"
+            f.controller.activateProximity()
+            runMainUntil("broker check-in") { !f.controller.proximityPreparing }
+            assertTrue(poll.await(5, TimeUnit.SECONDS))
+            assertEquals(1_800_000_160L, radio.controller.expiresAtUnixSeconds)
+            assertTrue(radio.controller.isSessionActive)
+            assertEquals(0, radio.starts)
+            assertEquals(io.kodera.android.proximity.ProximityVoluntaryError.RUNTIME_PERMISSION_REQUIRED, radio.controller.lastRadioWarning)
+            // Broker-only active sessions keep activation readiness (and thus explicit grant button) enabled,
+            // while consent-denied radio warnings stay intact.
+            assertTrue(f.controller.canActivateProximity)
+            release.countDown()
+            runMainUntil("broker refusal") { f.controller.proximityMessage != null }
+            assertFalse(radio.controller.isSessionActive)
+            assertNull(radio.controller.organisationId)
+            assertTrue(departed.await(5, TimeUnit.SECONDS))
+            assertEquals(1, departures.get())
+            f.controller.signOut()
+            assertEquals("", radio.controller.statusNote)
+        } finally { release.countDown(); f.controller.close() }
+    }
+
+    @Test fun leavingWaitsForInFlightCheckInAndRechecksResolvedExpiry() {
+        for (expired in listOf(false, true)) {
+            val radio = RadioFixture()
+            val id = checkNotNull(tree("Current").id)
+            val started = CountDownLatch(1)
+            val release = CountDownLatch(1)
+            val finished = CountDownLatch(1)
+            val departed = CountDownLatch(1)
+            val now = java.util.concurrent.atomic.AtomicLong(1_800_000_100)
+            val f = ChannelFixture(listOf(ReadStep(profile(organisationA))), listOf(ReadStep(loaded("Current"))),
+                radio.controller, { _, _ -> ProximityBootstrap(id, "default", 2_000_000, 1_800_000_900, ByteArray(32) { 7 }) },
+                clockUnixSeconds = now::get,
+                checkIn = { workspace, ttl, note ->
+                    started.countDown()
+                    release.await(5, TimeUnit.SECONDS)
+                    ProximityCheckInReceipt(workspace, "default", "prox-self", note, "0123456789abcdef", 2_000_000,
+                        ttl, 1_800_000_200, false).also { finished.countDown() }
+                }, depart = { departed.countDown() })
+            try {
+                f.settled()
+                f.controller.activateProximity()
+                runMainUntil("check-in started") { started.count == 0L }
+                f.controller.leaveProximitySession()
+                assertFalse(radio.controller.isSessionActive)
+                assertEquals(1L, departed.count)
+                if (expired) now.set(1_800_000_201)
+                release.countDown()
+                assertTrue(finished.await(5, TimeUnit.SECONDS))
+                if (expired) assertFalse(departed.await(200, TimeUnit.MILLISECONDS))
+                else assertTrue(departed.await(5, TimeUnit.SECONDS))
+            } finally { release.countDown(); f.controller.close() }
+        }
+    }
+
+    @Test fun refusedOrMalformedCheckInNeverTriggersDeparture() {
+        for (failure in listOf(ProximityInvalidException(), ProximityRefusedException())) {
+            val radio = RadioFixture()
+            val id = checkNotNull(tree("Current").id)
+            val departures = AtomicInteger()
+            val f = ChannelFixture(listOf(ReadStep(profile(organisationA))), listOf(ReadStep(loaded("Current"))),
+                radio.controller, { _, _ -> ProximityBootstrap(id, "default", 2_000_000, 1_800_000_900, ByteArray(32) { 7 }) },
+                checkIn = { _, _, _ -> throw failure }, depart = { departures.incrementAndGet() })
+            try {
+                f.settled()
+                f.controller.activateProximity()
+                runMainUntil("check-in rejected") { f.controller.proximityMessage != null }
+                assertFalse(radio.controller.isSessionActive)
+                f.controller.leaveProximitySession()
+                assertEquals(0, departures.get())
+            } finally { f.controller.close() }
+        }
+    }
+
+    @Test fun malformed201CheckInReceiptStillTriggersBestEffortDeparture() {
+        val radio = RadioFixture()
+        val id = checkNotNull(tree("Current").id)
+        val departed = CountDownLatch(1)
+        val f = ChannelFixture(listOf(ReadStep(profile(organisationA))), listOf(ReadStep(loaded("Current"))),
+            radio.controller, { _, _ -> ProximityBootstrap(id, "default", 2_000_000, 1_800_000_900, ByteArray(32) { 7 }) },
+            checkIn = { _, _, _ -> throw io.kodera.android.client.ProximityReceiptMalformedException() },
+            depart = { departed.countDown() })
+        try {
+            f.settled()
+            f.controller.activateProximity()
+            runMainUntil("malformed 201 receipt handled") { f.controller.proximityMessage != null }
+            assertFalse(radio.controller.isSessionActive)
+            assertTrue(departed.await(5, TimeUnit.SECONDS))
+        } finally { f.controller.close() }
+    }
+
+    @Test fun foregroundConfigChangePreservesProximityWhileBackgroundDeparts() {
+        val radio = RadioFixture()
+        val id = checkNotNull(tree("Current").id)
+        val departed = CountDownLatch(1)
+        val departures = AtomicInteger()
+        val f = ChannelFixture(listOf(ReadStep(profile(organisationA))), listOf(ReadStep(loaded("Current"))),
+            radio.controller, { _, _ -> ProximityBootstrap(id, "default", 2_000_000, 1_800_000_900, ByteArray(32) { 7 }) },
+            depart = { departures.incrementAndGet(); departed.countDown() })
+        try {
+            f.settled()
+            f.controller.activateProximity()
+            runMainUntil("proximity active") { !f.controller.proximityPreparing }
+            assertTrue(radio.controller.isSessionActive)
+            // Recreated Activity after config change calls onForeground without prior onBackground: must stay active.
+            f.controller.onForeground()
+            runQueuedMainTasks()
+            assertTrue(radio.controller.isSessionActive)
+            assertEquals(0, departures.get())
+            // Genuine backgrounding leaves and departs cleanly.
+            f.controller.onBackground()
+            assertFalse(radio.controller.isSessionActive)
+            assertTrue(departed.await(5, TimeUnit.SECONDS))
+            assertEquals(1, departures.get())
+        } finally { f.controller.close() }
+    }
+
+    @Test fun proximityChannelsPreferActiveTextAndWorkspaceChangeClearsStatusNote() {
+        val radio = RadioFixture()
+        val base = tree("General")
+        val general = base.categories.first().channels.first()
+        val text = general.copy(id = "0192f3a4-5b6c-7d8e-9f01-23456789abd0", name = "PrOxImItY")
+        val audio = general.copy(id = "0192f3a4-5b6c-7d8e-9f01-23456789abd1", kind = ChannelKind.AUDIO)
+        val tree = base.copy(uncategorisedChannels = listOf(
+            text.copy(lifecycle = WorkspaceChannelLifecycle.ARCHIVED), general, text, audio))
+        val f = ChannelFixture(List(2) { ReadStep(profile(organisationA)) },
+            listOf(ReadStep(WorkspaceOutcome.Loaded(tree)), ReadStep(WorkspaceOutcome.Loaded(tree.copy(id = organisationB)))), radio.controller)
+        try {
+            f.settled()
+            assertEquals(text, f.controller.proximityTextChannel)
+            assertEquals(audio, f.controller.proximityAudioChannel)
+            radio.controller.statusNote = "Scoped note"
+            f.controller.retryWorkspace()
+            runMainUntil("new workspace") { (f.controller.workspace as? WorkspaceViewState.Loaded)?.snapshot?.id == organisationB }
+            assertEquals("", radio.controller.statusNote)
+        } finally { f.controller.close() }
     }
 
     @Test fun voluntaryRadioBootstrapUsesWorkspaceIdWithoutAutomaticallyStartingRadios() {
@@ -799,6 +970,266 @@ class SessionControllerTests {
             assertNull(radioController.organisationId)
             assertEquals(3, bootstrapCalls.get())
             assertEquals(actualWorkspace, checkNotNull((f.controller.workspace as WorkspaceViewState.Loaded).snapshot.id))
+        } finally {
+            f.controller.close()
+        }
+    }
+
+    @Test fun activityRecreationDuringPermissionDialogPreservesConsentAndActivatesProximity() {
+        val radio = RadioFixture().apply { permissionsGranted = false }
+        val id = checkNotNull(tree("Current").id)
+        val presenter1 = io.kodera.android.auth.AuthorizationPresenter { false }
+        val presenter2 = io.kodera.android.auth.AuthorizationPresenter { false }
+        val f = ChannelFixture(listOf(ReadStep(profile(organisationA))), listOf(ReadStep(loaded("Current"))),
+            radio.controller, { _, _ -> ProximityBootstrap(id, "default", 2_000_000, 1_800_000_900, ByteArray(32) { 7 }) })
+        try {
+            f.settled()
+            f.controller.attachPresenter(presenter1)
+            var launchedPermissions: Array<String>? = null
+            f.controller.activateProximityWithPermissionCheck { perms -> launchedPermissions = perms; true }
+            assertTrue(launchedPermissions != null)
+            // The OS permission dialog pauses the Activity cleanly, then rotation recreates it without cancelling consent.
+            f.controller.pauseMainActivity(isChangingConfigurations = false)
+            var secondLaunchCalled = false
+            f.controller.requestProximityPermissionFlow(activateAfter = false) { secondLaunchCalled = true; true }
+            assertFalse(secondLaunchCalled)
+            f.controller.pauseMainActivity(isChangingConfigurations = true)
+            f.controller.stopMainActivity(isChangingConfigurations = true)
+            f.controller.destroyMainActivity(isChangingConfigurations = true, presenter1)
+            // User grants permissions; recreated Activity attaches, receives result, resumes and completes.
+            radio.permissionsGranted = true
+            f.controller.attachPresenter(presenter2)
+            f.controller.onProximityPermissionResult()
+            f.controller.resumeMainActivity()
+            f.controller.completeProximityPermissionWhenResumed()
+            runMainUntil("recreated activity activated proximity") { !f.controller.proximityPreparing && radio.controller.isSessionActive }
+            assertTrue(radio.controller.isSessionActive)
+            assertEquals(1, radio.starts)
+        } finally { f.controller.close() }
+    }
+
+    @Test fun leavingWaitsForInFlightRebootstrapCheckInBeforeDeparting() {
+        val now = java.util.concurrent.atomic.AtomicLong(1_800_000_100L)
+        val ticks = mutableListOf<() -> Unit>()
+        val renewalEntered = CountDownLatch(1)
+        val releaseRenewal = CountDownLatch(1)
+        val departed = CountDownLatch(1)
+        val checkIns = AtomicInteger()
+        val radioController = VoluntaryProximitySessionController(
+            bleDriver = object : ProximityBleRadioDriver {
+                override var onPeerTokenObserved: ((ByteArray, Int) -> Unit)? = null
+                override fun startAdvertisingAndScanning(ephemeralToken: ByteArray) { }
+                override fun stopAll() { }
+            },
+            nsdDriver = object : ProximityNsdMdnsDriver {
+                override var onPeerTxtObserved: ((Map<String, String>) -> Unit)? = null
+                override fun startAdvertisingAndDiscovery(attributes: Map<String, String>, quicPort: Int) { }
+                override fun stopAll() { }
+            },
+            permissionChecker = RuntimeProximityPermissionChecker({ 33 }, { true }),
+            timer = ProximitySessionTimer { tick -> ticks.add(tick); AutoCloseable { } },
+            clockUnixSeconds = now::get,
+        )
+        val f = ChannelFixture(
+            meSteps = listOf(ReadStep(profile(organisationA))),
+            channelSteps = listOf(ReadStep(loaded("Current"))),
+            radio = radioController,
+            fetchProximity = { _, id ->
+                val epoch = now.get() / 900L
+                ProximityBootstrap(id, "default", epoch, (epoch + 1L) * 900L, ByteArray(32) { 31 })
+            },
+            clockUnixSeconds = now::get,
+            checkIn = { workspace, ttl, note ->
+                if (checkIns.incrementAndGet() == 2) {
+                    renewalEntered.countDown()
+                    releaseRenewal.await(5, TimeUnit.SECONDS)
+                }
+                ProximityCheckInReceipt(workspace, "default", "prox-self", note, "0123456789abcdef",
+                    now.get() / 900L, ttl, now.get() + ttl, false)
+            },
+            depart = { departed.countDown() },
+        )
+        try {
+            f.settled()
+            radioController.selectedDuration = io.kodera.android.proximity.ProximitySessionDuration.MINUTES_30
+            f.controller.activateProximity()
+            runMainUntil("initial check-in") { checkIns.get() == 1 && !f.controller.proximityPreparing }
+            now.set(1_800_000_900L)
+            ticks.last().invoke()
+            runMainUntil("renewal check-in entered") { renewalEntered.count == 0L }
+            f.controller.leaveProximitySession()
+            assertFalse(departed.await(150, TimeUnit.MILLISECONDS))
+            releaseRenewal.countDown()
+            assertTrue(departed.await(5, TimeUnit.SECONDS))
+        } finally { releaseRenewal.countDown(); f.controller.close() }
+    }
+
+    @Test fun finalEpochRebootstrapUnder60SecondsCompletesWithoutFailingOrExtendingConsent() {
+        val now = java.util.concurrent.atomic.AtomicLong(1_800_000_030L)
+        val ticks = mutableListOf<() -> Unit>()
+        val bootstrapCalls = AtomicInteger()
+        val checkIns = AtomicInteger()
+        val departed = CountDownLatch(1)
+        val radioController = VoluntaryProximitySessionController(
+            bleDriver = object : ProximityBleRadioDriver {
+                override var onPeerTokenObserved: ((ByteArray, Int) -> Unit)? = null
+                override fun startAdvertisingAndScanning(ephemeralToken: ByteArray) { }
+                override fun stopAll() { }
+            },
+            nsdDriver = object : ProximityNsdMdnsDriver {
+                override var onPeerTxtObserved: ((Map<String, String>) -> Unit)? = null
+                override fun startAdvertisingAndDiscovery(attributes: Map<String, String>, quicPort: Int) { }
+                override fun stopAll() { }
+            },
+            permissionChecker = RuntimeProximityPermissionChecker({ 33 }, { true }),
+            timer = ProximitySessionTimer { tick -> ticks.add(tick); AutoCloseable { } },
+            clockUnixSeconds = now::get,
+        )
+        val f = ChannelFixture(
+            meSteps = listOf(ReadStep(profile(organisationA))),
+            channelSteps = listOf(ReadStep(loaded("Current"))),
+            radio = radioController,
+            fetchProximity = { _, id ->
+                bootstrapCalls.incrementAndGet()
+                val epoch = now.get() / 900L
+                ProximityBootstrap(id, "default", epoch, (epoch + 1L) * 900L, ByteArray(32) { 41 })
+            },
+            clockUnixSeconds = now::get,
+            checkIn = { workspace, ttl, note ->
+                checkIns.incrementAndGet()
+                ProximityCheckInReceipt(workspace, "default", "prox-self", note, "0123456789abcdef",
+                    now.get() / 900L, ttl, now.get() + ttl, false)
+            },
+            depart = { departed.countDown() },
+        )
+        try {
+            f.settled()
+            // 15-minute session started 30s into an epoch -> deadline = 1_800_000_930 (30s left at 1_800_000_900).
+            radioController.selectedDuration = io.kodera.android.proximity.ProximitySessionDuration.MINUTES_15
+            f.controller.activateProximity()
+            runMainUntil("initial 15m check-in") { checkIns.get() == 1 && !f.controller.proximityPreparing }
+            now.set(1_800_000_900L)
+            ticks.last().invoke()
+            runMainUntil("under-60s rebootstrap finished") { bootstrapCalls.get() == 2 && !f.controller.proximityPreparing }
+            assertEquals(1, checkIns.get())
+            assertTrue(radioController.isSessionActive)
+            assertEquals(1_800_000_930L, radioController.expiresAtUnixSeconds)
+            assertNull(f.controller.proximityMessage)
+            // At the exact 15m deadline, consent expires immediately without an extra rebootstrap.
+            now.set(1_800_000_930L)
+            ticks.last().invoke()
+            runQueuedMainTasks()
+            assertFalse(radioController.isSessionActive)
+            assertTrue(f.controller.canActivateProximity)
+            assertFalse(departed.await(150, TimeUnit.MILLISECONDS))
+            // Immediate re-activation after consent expiry starts a fresh session rather than silently no-oping.
+            f.controller.activateProximity()
+            runMainUntil("reactivated after expiry") { checkIns.get() == 2 && radioController.isSessionActive }
+        } finally { f.controller.close() }
+    }
+
+    @Test fun heldBootstrapExpiringPastConsentDeadlineEndsQuietlyWithoutError() {
+        val now = java.util.concurrent.atomic.AtomicLong(1_800_000_001L)
+        val ticks = mutableListOf<() -> Unit>()
+        val renewalEntered = CountDownLatch(1)
+        val releaseRenewal = CountDownLatch(1)
+        val bootstrapCalls = AtomicInteger()
+        val radioController = VoluntaryProximitySessionController(
+            bleDriver = object : ProximityBleRadioDriver {
+                override var onPeerTokenObserved: ((ByteArray, Int) -> Unit)? = null
+                override fun startAdvertisingAndScanning(ephemeralToken: ByteArray) { }
+                override fun stopAll() { }
+            },
+            nsdDriver = object : ProximityNsdMdnsDriver {
+                override var onPeerTxtObserved: ((Map<String, String>) -> Unit)? = null
+                override fun startAdvertisingAndDiscovery(attributes: Map<String, String>, quicPort: Int) { }
+                override fun stopAll() { }
+            },
+            permissionChecker = RuntimeProximityPermissionChecker({ 33 }, { true }),
+            timer = ProximitySessionTimer { tick -> ticks.add(tick); AutoCloseable { } },
+            clockUnixSeconds = now::get,
+        )
+        val f = ChannelFixture(
+            meSteps = listOf(ReadStep(profile(organisationA))),
+            channelSteps = listOf(ReadStep(loaded("Current"))),
+            radio = radioController,
+            fetchProximity = { _, id ->
+                if (bootstrapCalls.incrementAndGet() == 2) {
+                    renewalEntered.countDown()
+                    releaseRenewal.await(5, TimeUnit.SECONDS)
+                }
+                val epoch = now.get() / 900L
+                ProximityBootstrap(id, "default", epoch, (epoch + 1L) * 900L, ByteArray(32) { 51 })
+            },
+            clockUnixSeconds = now::get,
+        )
+        try {
+            f.settled()
+            // 15-minute session started at 1s -> deadline = 1_800_000_901; boundary at 900s has only 1s remaining.
+            radioController.selectedDuration = io.kodera.android.proximity.ProximitySessionDuration.MINUTES_15
+            f.controller.activateProximity()
+            runMainUntil("initial 15m check-in") { bootstrapCalls.get() == 1 && !f.controller.proximityPreparing }
+            now.set(1_800_000_900L)
+            ticks.last().invoke()
+            runMainUntil("renewal bootstrap entered") { renewalEntered.count == 0L }
+            // Deadline passes while bootstrap fetch is in flight; completing it ends quietly without an error banner.
+            now.set(1_800_000_902L)
+            releaseRenewal.countDown()
+            runMainUntil("expired rebootstrap settled") { !f.controller.proximityPreparing }
+            assertFalse(radioController.isSessionActive)
+            assertNull(f.controller.proximityMessage)
+        } finally { releaseRenewal.countDown(); f.controller.close() }
+    }
+
+    @Test fun activeSessionRebootstrapReChecksInNewEpochTokenWithBroker() {
+        var now = 1_800_000_100L
+        val ticks = mutableListOf<() -> Unit>()
+        val tokens = java.util.Collections.synchronizedList(mutableListOf<String>())
+        val departed = CountDownLatch(1)
+        val ble = object : ProximityBleRadioDriver {
+            override var onPeerTokenObserved: ((ByteArray, Int) -> Unit)? = null
+            override fun startAdvertisingAndScanning(ephemeralToken: ByteArray) { }
+            override fun stopAll() { }
+        }
+        val nsd = object : ProximityNsdMdnsDriver {
+            override var onPeerTxtObserved: ((Map<String, String>) -> Unit)? = null
+            override fun startAdvertisingAndDiscovery(attributes: Map<String, String>, quicPort: Int) { }
+            override fun stopAll() { }
+        }
+        val radioController = VoluntaryProximitySessionController(
+            bleDriver = ble,
+            nsdDriver = nsd,
+            permissionChecker = RuntimeProximityPermissionChecker({ 33 }, { true }),
+            timer = ProximitySessionTimer { tick -> ticks.add(tick); AutoCloseable { } },
+            clockUnixSeconds = { now },
+        )
+        val bootstrapCalls = AtomicInteger()
+        val f = ChannelFixture(
+            meSteps = listOf(ReadStep<MeOutcome>(profile(organisationA))),
+            channelSteps = listOf(ReadStep<WorkspaceOutcome>(loaded("Current"))),
+            radio = radioController,
+            fetchProximity = { _, id ->
+                val seq = bootstrapCalls.incrementAndGet()
+                val epoch = now / 900L
+                ProximityBootstrap(id, "default", epoch, (epoch + 1L) * 900L, ByteArray(32) { (seq + 20).toByte() })
+            },
+            clockUnixSeconds = { now },
+            onCheckInToken = { token -> tokens.add(token) },
+            depart = { departed.countDown() },
+        )
+        try {
+            f.settled()
+            radioController.selectedDuration = io.kodera.android.proximity.ProximitySessionDuration.MINUTES_30
+            f.controller.activateProximity()
+            runMainUntil("initial check-in settled") { tokens.size == 1 && !f.controller.proximityPreparing }
+            now = 1_800_000_900L
+            ticks.last().invoke()
+            runMainUntil("epoch rotation re-checkin settled") { tokens.size == 2 && !f.controller.proximityPreparing }
+            assertEquals(2, bootstrapCalls.get())
+            assertEquals(2, tokens.toSet().size)
+            assertTrue(radioController.isSessionActive)
+            f.controller.leaveProximitySession()
+            assertTrue(departed.await(5, TimeUnit.SECONDS))
         } finally {
             f.controller.close()
         }

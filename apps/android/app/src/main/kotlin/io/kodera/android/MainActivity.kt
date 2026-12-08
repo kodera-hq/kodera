@@ -23,36 +23,34 @@ class MainActivity : ComponentActivity() {
     private lateinit var model: OrganisationEntryViewModel
     private lateinit var session: SessionController
     private val lifecycleToken = Any()
-    private var pendingProximityConsent: SessionController.ProximityConsentRequest? = null
-    private var proximityPermissionsAnswered = false
     private val proximityPermissions = registerForActivityResult(ActivityResultContracts.RequestMultiplePermissions()) {
-        proximityPermissionsAnswered = pendingProximityConsent != null
+        session.onProximityPermissionResult()
         completeProximityPermissionWhenResumed()
     }
 
-    private fun completeProximityPermissionWhenResumed() {
-        if (!proximityPermissionsAnswered || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
-        val request = pendingProximityConsent
-        pendingProximityConsent = null
-        proximityPermissionsAnswered = false
-        request?.complete?.invoke()
+    private fun launchProximityPermissions(permissions: Array<String>): Boolean {
+        return try {
+            proximityPermissions.launch(permissions)
+            true
+        } catch (_: Exception) {
+            false
+        }
     }
 
-    private fun cancelProximityPermission() {
-        pendingProximityConsent?.cancel?.invoke()
-        pendingProximityConsent = null
-        proximityPermissionsAnswered = false
+    private fun completeProximityPermissionWhenResumed() {
+        if (lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) {
+            session.completeProximityPermissionWhenResumed()
+        }
+    }
+
+    private fun activateProximityWithPermissionCheck() {
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        session.activateProximityWithPermissionCheck(::launchProximityPermissions)
     }
 
     private fun requestProximityConsent() {
-        if (pendingProximityConsent != null || !lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
-        val request = session.proximityConsentRequest() ?: return
-        if (request.permissions.isEmpty()) request.complete()
-        else {
-            pendingProximityConsent = request
-            try { proximityPermissions.launch(request.permissions) }
-            catch (_: Exception) { cancelProximityPermission() }
-        }
+        if (!lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)) return
+        session.requestProximityPermissionFlow(activateAfter = false, launch = ::launchProximityPermissions)
     }
 
     // Registered before STARTED, so a result survives this Activity being recreated while the browser is
@@ -80,32 +78,54 @@ class MainActivity : ComponentActivity() {
             KoderaTheme {
                 when (session.phase) {
                     SessionPhase.Restoring -> RestoringScreen()
-                    is SessionPhase.SignedIn -> SignedInScreen(
-                        member = session.member,
-                        workspace = session.workspace,
-                        onRetry = session::reloadMember,
-                        onCheckAgain = session::checkMemberAgain,
-                        onWorkspaceRetry = session::retryWorkspace,
-                        onSignOut = session::signOut,
-                        telecomCoordinator = session.telecomCoordinator,
-                        proximityV2Controller = session.proximityV2Controller,
-                        voluntaryProximityController = session.voluntaryProximityController,
-                        proximityPreparing = session.proximityPreparing,
-                        proximityMessage = session.proximityMessage,
-                        onProximityConsent = ::requestProximityConsent,
-                        inviteCoordinator = session.inviteCoordinator,
-                        passkeyCoordinator = session.passkeyCoordinator,
-                        activeConversation = session.activeConversation,
-                        onOpenChannel = session::openChannel,
-                        onCloseChannel = session::closeChannel,
-                    )
+                    is SessionPhase.SignedIn -> {
+                        val proximityTextChannel = session.proximityTextChannel
+                        val proximityAudioChannel = session.proximityAudioChannel
+                        SignedInScreen(
+                            member = session.member,
+                            workspace = session.workspace,
+                            onRetry = session::reloadMember,
+                            onCheckAgain = session::checkMemberAgain,
+                            onWorkspaceRetry = session::retryWorkspace,
+                            onSignOut = session::signOut,
+                            telecomCoordinator = session.telecomCoordinator,
+                            proximityV2Controller = session.proximityV2Controller,
+                            voluntaryProximityController = session.voluntaryProximityController,
+                            proximityPreparing = session.proximityPreparing,
+                            proximityMessage = session.proximityMessage,
+                            onProximityConsent = { requestProximityConsent() },
+                            inviteCoordinator = session.inviteCoordinator,
+                            passkeyCoordinator = session.passkeyCoordinator,
+                            activeConversation = session.activeConversation,
+                            onOpenChannel = session::openChannel,
+                            onCloseChannel = session::closeChannel,
+                            onActivateProximity = ::activateProximityWithPermissionCheck,
+                            onLeaveProximity = session::leaveProximitySession,
+                            canActivateProximity = session.canActivateProximity,
+                            proximityTextChannelLabel = proximityTextChannel?.let { "#" + it.name.removePrefix("#").lowercase() },
+                            proximityAudioChannelLabel = proximityAudioChannel?.name,
+                            onOpenProximityThread = proximityTextChannel?.let { { peer -> session.openProximityThread(peer) } },
+                            onStartProximityCall = proximityAudioChannel?.let { { peer -> session.startProximityCall(peer) } },
+                        )
+                    }
                     else -> OrganisationEntryScreen(state = model.state, onSlugChanged = model::updateSlug,
                         onLookup = model::lookup, onClear = model::clear, onCancel = model::cancelLookup,
                         onSelect = model::select,
                         signIn = SignInPanel(configured = session.signInConfigured, canSignIn = session.canSignIn,
                             signingIn = session.phase == SessionPhase.SigningIn,
                             developmentIssuer = session.developmentIssuer, notice = session.notice),
-                        onSignIn = session::signIn, onCancelSignIn = session::cancelSignIn)
+                        onSignIn = { issuer, organisationId, organisationSlug ->
+                            session.signIn(issuer, organisationId, organisationSlug, null)
+                        },
+                        onCancelSignIn = session::cancelSignIn,
+                        // One tap into Community: discovery verifies the `community` organisation, then sign-in
+                        // starts with the requested prompt (account creation for CREATE).
+                        onCommunityAccess = { prompt ->
+                            model.startCommunityAccess(prompt) { organisation, verifiedPrompt ->
+                                session.signIn(organisation.issuer, organisation.organisationId,
+                                    organisation.organisationSlug, verifiedPrompt)
+                            }
+                        })
                 }
             }
         }
@@ -114,23 +134,21 @@ class MainActivity : ComponentActivity() {
     // Exactly one current /me→channels chain for each resumed entry; obsolete answers cannot publish.
     override fun onResume() {
         super.onResume()
-        if (pendingProximityConsent?.resumeAfterDialog?.invoke() != true) session.onForeground()
+        session.resumeMainActivity()
     }
     // Lifecycle RESUMED is delivered after onResume; never bootstrap from a STARTED result callback.
     override fun onPostResume() { super.onPostResume(); completeProximityPermissionWhenResumed() }
     override fun onPause() {
-        if (pendingProximityConsent?.pauseForDialog?.invoke() != true) session.onBackground()
+        session.pauseMainActivity(isChangingConfigurations)
         super.onPause()
     }
     override fun onStop() {
-        cancelProximityPermission()
-        session.onBackground()
+        session.stopMainActivity(isChangingConfigurations)
         model.deactivate(lifecycleToken)
         super.onStop()
     }
     override fun onDestroy() {
-        cancelProximityPermission()
-        session.detachPresenter(presenter)
+        session.destroyMainActivity(isChangingConfigurations, presenter)
         super.onDestroy()
     }
 }

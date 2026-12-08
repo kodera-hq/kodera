@@ -55,4 +55,110 @@ class CoreProximityClientTests {
             }
         }
     }
+    private val receipt = """{"workspace_id":"$workspace","event_scope":"default","handle":"prox-anonymous","status_note":"Ready","rolling_pseudonym":"0123456789abcdef","epoch":2000,"ttl_seconds":1800,"expires_at":1801800,"gps_persisted":false}"""
+    private val peer = """{"handle":"prox-peer","status_note":"Hello","rolling_pseudonym":"abcdef0123456789","transport":"ble","distance_band":"near","expires_in_seconds":300,"expires_at":1800300}"""
+    private val resolved = """{"workspace_id":"$workspace","event_scope":"default","peers":[$peer]}"""
+    private val nearby = resolved.dropLast(1) + ""","self":{"handle":"prox-self","status_note":"","expires_in_seconds":1800,"expires_at":1801800}}"""
+
+    @Test fun brokerEndpointsUseExactScopeAndOmitAbsentHandle() {
+        WireFixture(reply = { request ->
+            when {
+                request.target.endsWith("checkin") -> WireReply(201, receipt.toByteArray())
+                request.target.endsWith("resolve") -> WireReply(200, resolved.toByteArray())
+                request.target.contains("nearby?") -> WireReply(200, nearby.toByteArray())
+                else -> WireReply(200)
+            }
+        }).use { wire ->
+            CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                val client = CoreProximityClient(requester)
+                assertEquals("prox-anonymous", client.checkIn(workspace, "ab".repeat(32), 1800, "Ready").handle)
+                val body = StrictJson.parse(wire.requests.first().body).objectValue()
+                assertFalse(body.containsKey("handle"))
+                assertEquals("default", body.getValue("event_scope").stringValue())
+                assertEquals("prox-peer", client.resolve(workspace, listOf(ObservedProximityToken("cd".repeat(32), "near", "ble"))).single().handle)
+                assertEquals("near", client.nearby(workspace).single().distanceBand)
+                assertEquals("/api/v1/proximity/nearby?workspace_id=$workspace&event_scope=default", wire.requests.last().target)
+                client.departPresence(workspace)
+                assertEquals("POST", wire.requests.last().method)
+                assertEquals(4, wire.requests.size)
+            }
+        }
+    }
+
+    @Test fun invalidInputIsRejectedBeforeTokensAndNetwork() {
+        val tokens = FakeTokens()
+        WireFixture(reply = { WireReply(201, receipt.toByteArray()) }).use { wire ->
+            CoreRequester("https://core.test", tokens, wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                val client = CoreProximityClient(requester)
+                for (note in listOf("a".repeat(81), "a\u0000", "a\u200d", "a\ud800", "a\ue000", "a\u0378")) {
+                    assertThrows(ProximityInvalidException::class.java) { client.checkIn(workspace, "ab".repeat(32), 1800, note) }
+                }
+                assertThrows(ProximityInvalidException::class.java) { client.checkIn(workspace, "ab".repeat(32), -1, "") }
+                assertThrows(ProximityInvalidException::class.java) { client.resolve(workspace, List(33) { ObservedProximityToken("ab".repeat(32), "near", "ble") }) }
+                assertEquals(0, tokens.requested.get())
+                assertTrue(wire.requests.isEmpty())
+            }
+        }
+    }
+
+    @Test fun malformedBrokerReceiptsCannotAuthorizeDeparture() {
+        val changes = listOf(receipt.replace("1800,", "1799,"), receipt.replace("1801800", "-1"),
+            receipt.replace("false", "true"), receipt.replace("Ready", "bad\\u200d"),
+            receipt.replace("2000", "2.5"), receipt.replace("default", "other"),
+            receipt.replace("false}", "false,\"extra\":0}"))
+        changes.forEach { value -> assertThrows(ProximityReceiptMalformedException::class.java) {
+            CoreProximityClient.decodeReceipt(value.toByteArray(), workspace, 1800)
+        } }
+        for (value in listOf(resolved.replace("300,", "-1,"), resolved.replace("near", "unknown"),
+            resolved.replace("Hello", "bad\\ue000"), resolved.replace("1800300", "1.5"))) {
+            assertThrows(ProximityInvalidException::class.java) { CoreProximityClient.decodePeers(value.toByteArray(), workspace, false) }
+        }
+        WireFixture(reply = { WireReply(201, receipt.toByteArray()) }).use { wire ->
+            CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                val preSendError = assertThrows(ProximityInvalidException::class.java) {
+                    CoreProximityClient(requester).checkIn(workspace, "ab".repeat(32), -1, "")
+                }
+                assertFalse(preSendError is ProximityReceiptMalformedException)
+                assertTrue(wire.requests.isEmpty())
+            }
+        }
+        WireFixture(reply = { WireReply(201, receipt.replace("false", "true").toByteArray()) }).use { wire ->
+            CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                assertThrows(ProximityReceiptMalformedException::class.java) {
+                    CoreProximityClient(requester).checkIn(workspace, "ab".repeat(32), 1800, "Ready")
+                }
+            }
+        }
+    }
+
+    @Test fun deniedBrokerAccessIsTypedAndDoesNotForceRefresh() {
+        for (status in listOf(403, 503)) {
+            val tokens = FakeTokens()
+            WireFixture(reply = { WireReply(status) }).use { wire ->
+                CoreRequester("https://core.test", tokens, wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                    val client = CoreProximityClient(requester)
+                    val expected = if (status == 403) ProximityRefusedException::class.java else ProximityUnavailableException::class.java
+                    assertThrows(expected) { client.nearby(workspace) }
+                    assertEquals(0, tokens.forcedRefreshes.get())
+                }
+            }
+        }
+    }
+
+    @Test fun presenceDepartureReturnsWithinItsDeadlineWhenReplyIsWithheld() {
+        val release = java.util.concurrent.CountDownLatch(1)
+        WireFixture(reply = { WireReply(200, hold = release) }).use { wire ->
+            CoreRequester("https://core.test", FakeTokens(), wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                try {
+                    val start = System.nanoTime()
+                    CoreProximityClient(requester).departPresence(workspace)
+                    val elapsed = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start)
+                    assertTrue("departure exceeded its bounded wait: $elapsed", elapsed < 4000)
+                    wire.awaitRequests()
+                    assertEquals(1L, release.count)
+                } finally { release.countDown() }
+            }
+        }
+    }
+
 }

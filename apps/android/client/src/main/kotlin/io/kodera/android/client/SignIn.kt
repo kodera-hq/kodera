@@ -102,6 +102,7 @@ class SignInException(val failure: SignInFailure) : Exception(failure.name)
 interface SignInService : AccessTokenProvider {
     /** Atomically returns the owner accepted by this operation, never a later current owner. */
     fun signInAccepted(issuer: String): AcceptedOwner
+    fun signInAccepted(issuer: String, prompt: AuthPrompt?): AcceptedOwner = signInAccepted(issuer)
     /** No network. A repeated restore of the same held grant returns the same receipt. */
     fun restoreAccepted(): AcceptedOwner?
     /** Capture once when constructing a legacy requester; absent owners must fail closed. No store I/O. */
