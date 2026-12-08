@@ -691,6 +691,136 @@ final class Wave5ParitySurfaceTests: XCTestCase {
         XCTAssertNil(ChannelConversationView.timelineSpring(reduceMotion: true))
         XCTAssertNotNil(ChannelConversationView.timelineSpring(reduceMotion: false))
     }
+
+    func testOrganisationEntryMotionRespectsAccessibilityReduceMotion() {
+        XCTAssertNil(OrganisationEntryView.entranceAnimation(reduceMotion: true))
+        XCTAssertNotNil(OrganisationEntryView.entranceAnimation(reduceMotion: false))
+        XCTAssertNil(OrganisationEntryView.disclosureAnimation(reduceMotion: true))
+        XCTAssertNotNil(OrganisationEntryView.disclosureAnimation(reduceMotion: false))
+        XCTAssertNil(OrganisationEntryView.QuickEntryIntent.enter.prompt)
+        XCTAssertEqual(OrganisationEntryView.QuickEntryIntent.create.prompt, .create)
+    }
+
+    func testOrganisationEntryNormalisesSlugsWorkspaceAddressesAndEmailsLocally() {
+        let normalise = OrganisationEntryModel.normalizedQuery(from:)
+        XCTAssertEqual(normalise("atelier"), .slug("atelier"))
+        XCTAssertEqual(normalise("  Atelier \n"), .slug("atelier"))
+        XCTAssertEqual(normalise("atelier.kodera.io"), .slug("atelier"))
+        XCTAssertEqual(normalise("community.kodera.io"), .slug("community"))
+        XCTAssertEqual(normalise("https://Atelier.Kodera.io/rooms/general"), .slug("atelier"))
+        XCTAssertEqual(normalise("www.atelier.example:8443/"), .slug("atelier"))
+        XCTAssertEqual(normalise("ada@atelier.example"), .email("ada@atelier.example"))
+        XCTAssertEqual(normalise(" ada@atelier.example "), .email("ada@atelier.example"))
+        XCTAssertNil(normalise(""))
+        XCTAssertNil(normalise("abc"), "Below Core's five-character slug minimum")
+        XCTAssertNil(normalise("-atelier"))
+        XCTAssertNil(normalise("ate lier"))
+        XCTAssertNil(normalise("ada@"))
+        XCTAssertNil(normalise("ada@atelier"))
+        XCTAssertNil(normalise("a@b@atelier.example"))
+        XCTAssertTrue(OrganisationEntryModel.canonicalSlug(OrganisationEntryModel.communitySlug))
+    }
+
+    func testOrganisationEntryKeepsTypedTextAndOffersLookupForPastedAddress() throws {
+        let model = OrganisationEntryModel(configuration: entryConfiguration())
+        model.activate()
+        defer { model.deactivate() }
+        model.updateSlug("Atelier.Kodera.io")
+        XCTAssertEqual(model.organisationSlug, "Atelier.Kodera.io", "The field keeps what the member typed")
+        XCTAssertEqual(model.normalizedQuery, .slug("atelier"))
+        XCTAssertEqual(model.resolvedSlugPreview, "atelier")
+        XCTAssertTrue(model.canLookup)
+        model.updateSlug("atelier")
+        XCTAssertNil(model.resolvedSlugPreview, "No preview when the text already is the slug")
+        model.updateSlug("atelier.kodera.io/people/ada@atelier.example")
+        XCTAssertEqual(model.normalizedQuery, .slug("atelier"))
+        model.updateSlug("sales/ops@atelier.example")
+        XCTAssertEqual(model.normalizedQuery, .email("sales/ops@atelier.example"))
+        model.updateSlug("sales.eu+west/ops@atelier.example")
+        XCTAssertEqual(model.normalizedQuery, .email("sales.eu+west/ops@atelier.example"))
+        model.updateSlug("ada@atelier.example")
+        XCTAssertEqual(model.normalizedQuery, .email("ada@atelier.example"))
+        XCTAssertTrue(model.canLookup)
+        model.updateSlug("no")
+        XCTAssertFalse(model.canLookup)
+        model.lookup()
+        XCTAssertEqual(model.messageKey, "discovery.input_rules")
+    }
+
+    func testCommunityAccessAcceptsOnlyTheCommunityOrganisation() {
+        let community = entryOrganisation(slug: "community")
+        let other = entryOrganisation(slug: "atelier")
+        XCTAssertEqual(OrganisationEntryModel.communityResolution(.result(.single(community))), .verified(community))
+        XCTAssertEqual(OrganisationEntryModel.communityResolution(.result(.single(other))),
+                       .failed("discovery.no_match"))
+        XCTAssertEqual(OrganisationEntryModel.communityResolution(.result(.multiple([other, community]))),
+                       .verified(community))
+        XCTAssertEqual(OrganisationEntryModel.communityResolution(.result(.multiple([other]))),
+                       .failed("discovery.no_match"))
+        XCTAssertEqual(OrganisationEntryModel.communityResolution(.result(.noMatch)), .failed("discovery.no_match"))
+        XCTAssertEqual(OrganisationEntryModel.communityResolution(.failure(.transport(.offline))),
+                       .failed("discovery.offline"))
+        XCTAssertEqual(OrganisationEntryModel.communityResolution(.failure(.protocolViolation)),
+                       .failed("discovery.invalid_response"))
+        XCTAssertEqual(OrganisationEntryModel.communityResolution(.cancelled), .cancelled)
+    }
+
+    func testCommunityAccessWithoutDiscoveryReportsUnavailableAndNeverSignsIn() {
+        let unconfigured = OrganisationEntryModel(configuration: .unconfigured)
+        unconfigured.activate()
+        unconfigured.startCommunityAccess(prompt: .create) { _, _ in XCTFail("No organisation was verified") }
+        XCTAssertEqual(unconfigured.quickEntryErrorKey, "discovery.unavailable")
+        XCTAssertFalse(unconfigured.quickEntryBusy)
+
+        let inactive = OrganisationEntryModel(configuration: entryConfiguration())
+        inactive.startCommunityAccess { _, _ in XCTFail("An inactive screen starts nothing") }
+        XCTAssertEqual(inactive.quickEntryErrorKey, "discovery.unavailable")
+        XCTAssertFalse(inactive.quickEntryBusy)
+    }
+
+    func testCommunityAccessStartsSearchAndCancelsWhenTheScreenLeaves() {
+        let model = OrganisationEntryModel(configuration: entryConfiguration())
+        model.activate()
+        model.startCommunityAccess { _, _ in XCTFail("Deactivation cancels the lookup before any answer") }
+        XCTAssertTrue(model.quickEntryBusy)
+        XCTAssertNil(model.quickEntryErrorKey)
+        model.deactivate()
+        XCTAssertFalse(model.quickEntryBusy)
+    }
+
+    func testOnboardingAndShellCopyResolvesInBothLanguages() {
+        let keys = [
+            "welcome.community_title", "welcome.community_subtitle", "welcome.community_enter",
+            "welcome.community_enter_hint", "welcome.community_create", "welcome.community_create_hint",
+            "welcome.community_connecting", "welcome.other_workspace", "welcome.other_workspace_hint",
+            "organisation.resolved_label",
+        ]
+        for key in keys {
+            XCTAssertNotEqual(NSLocalizedString(key, comment: ""), key, "Missing localization in bundle for \(key)")
+        }
+    }
+
+    private func entryConfiguration() -> AppConfiguration {
+        AppConfiguration.read({ key in
+            switch key {
+            case "KoderaCoreOrigin": "https://api.kodera.test"
+            case "KoderaIssuerOrigins": "https://auth.kodera.test"
+            case "KoderaClientID": "synthetic-client"
+            default: ""
+            }
+        }, loopback: .refuse, admitsDevelopmentIssuer: false)
+    }
+
+    private func entryOrganisation(slug: String) -> AnonymousOrganisationMetadata {
+        AnonymousOrganisationMetadata(
+            organisationId: "01935800-0000-7000-8000-0000000000\(slug.count)",
+            organisationSlug: slug,
+            displayName: slug.capitalized,
+            realm: slug,
+            issuer: "https://auth.kodera.test/realms/\(slug)",
+            openidConfigurationURL: "https://auth.kodera.test/realms/\(slug)/.well-known/openid-configuration"
+        )
+    }
 }
 
 private final class FaultyVaultTokenStore: TokenStore, @unchecked Sendable {

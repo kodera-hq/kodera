@@ -93,6 +93,10 @@ public actor KoderaSignInService: SignInService {
     }
 
     public func signIn(issuer: String) async throws(SignInFailure) -> Session {
+        try await signIn(issuer: issuer, prompt: nil)
+    }
+
+    public func signIn(issuer: String, prompt: AuthPrompt?) async throws(SignInFailure) -> Session {
         let admitted = try configuration.admit(issuer)
         guard !signingIn else { throw .inProgress }
         signingIn = true
@@ -103,7 +107,7 @@ public actor KoderaSignInService: SignInService {
             await Self.awaitRevocation(revocation, within: revocationWait)
             awaitingRevocation -= 1
         }
-        do throws(SignInFailure) { return try await authorizeAndKeep(admitted) }
+        do throws(SignInFailure) { return try await authorizeAndKeep(admitted, prompt: prompt) }
         catch {
             // The copy of the grant this sign-in replaced could not be deleted, and no new grant overwrote
             // it: the caller must make the next launch wipe it before anything is restored.
@@ -112,9 +116,9 @@ public actor KoderaSignInService: SignInService {
         }
     }
 
-    private func authorizeAndKeep(_ admitted: AdmittedIssuer) async throws(SignInFailure) -> Session {
+    private func authorizeAndKeep(_ admitted: AdmittedIssuer, prompt: AuthPrompt?) async throws(SignInFailure) -> Session {
         let grant: StoredGrant
-        do { grant = try await backend.authorize(issuer: admitted, configuration: configuration) }
+        do { grant = try await backend.authorize(issuer: admitted, configuration: configuration, prompt: prompt) }
         catch {
             switch error {
             case .cancelled: throw .cancelled

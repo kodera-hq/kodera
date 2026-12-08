@@ -837,6 +837,7 @@ public final class VoluntaryProximityRadioSession: WorkspacePreferencesObservabl
     @WorkspacePublished public private(set) var expiresAtUnixSeconds: UInt64?
     @WorkspacePublished public private(set) var peers: [DiscoveredProximityPeer] = []
     @WorkspacePublished public private(set) var lastError: ProximityRadioAdapterError?
+    @WorkspacePublished public private(set) var lastRadioWarning: ProximityRadioAdapterError? = nil
     public var onAuthenticatedRebootstrapRequired: (@MainActor (UInt64) -> Void)?
 
     private let gattDriver: any ProximityGattRadioDriver
@@ -848,6 +849,14 @@ public final class VoluntaryProximityRadioSession: WorkspacePreferencesObservabl
     private var scopeTag = "default"
     private var emissionCounter: UInt32 = 0
     private static let maxTrackedPeers = 256
+    private var observedPeerTokens: [String: String] = [:]
+    private var brokerExpiries: [String: UInt64] = [:]
+    public var observedTokens: [(beaconTokenHex: String, distanceBand: String?, transport: String?)] {
+        peers.compactMap { peer in
+            observedPeerTokens[peer.id].map { (beaconTokenHex: $0, distanceBand: Optional(peer.distanceBand.rawValue),
+                                               transport: Optional(peer.rssiDbm != nil ? "ble" : "mdns_quic")) }
+        }.prefix(32).map { $0 }
+    }
     private var seenPeerCounters: [String: UInt32] = [:]
     private var rssiClassifiers: [String: ProximityRssiHysteresisClassifier] = [:]
     private var autoStopTask: Task<Void, Never>?
@@ -959,11 +968,7 @@ public final class VoluntaryProximityRadioSession: WorkspacePreferencesObservabl
         )
 
         do {
-            try gattDriver.startAdvertisingAndScanning(ephemeralToken: minted.raw)
-            try bonjourDriver.startAdvertisingAndBrowsing(
-                txtRecord: txtRecord.toDictionary(),
-                quicPort: quicPort
-            )
+            try startRadios(token: minted.raw, record: txtRecord.toDictionary())
         } catch {
             clearProvisioning()
             lastError = (error as? ProximityRadioAdapterError) ?? .bluetoothUnavailable
@@ -992,11 +997,12 @@ public final class VoluntaryProximityRadioSession: WorkspacePreferencesObservabl
             let minted = try mintToken(nowUnixSeconds: nowUnixSeconds)
             emissionCounter &+= 1
             let record = try BonjourProximityTxtCodec.Record(epoch: minted.epoch, token: minted.raw, quicPort: quicPort)
-            try gattDriver.startAdvertisingAndScanning(ephemeralToken: minted.raw)
-            try bonjourDriver.startAdvertisingAndBrowsing(txtRecord: record.toDictionary(), quicPort: quicPort)
+            try startRadios(token: minted.raw, record: record.toDictionary())
             activeTokenHex = minted.tokenHex
             activeEpoch = minted.epoch
             peers.removeAll()
+            observedPeerTokens.removeAll()
+            brokerExpiries.removeAll()
             rssiClassifiers.removeAll()
         } catch {
             clearProvisioning()
@@ -1075,13 +1081,14 @@ public final class VoluntaryProximityRadioSession: WorkspacePreferencesObservabl
 
         let peer = DiscoveredProximityPeer(
             id: decoded.rollingPseudonymHex,
-            handle: "prox-\(decoded.rollingPseudonymHex.prefix(8))",
-            statusNote: String(peerNote.prefix(ProximityRadioConstants.maxStatusNoteLength)),
+            handle: peers.first(where: { $0.id == decoded.rollingPseudonymHex })?.handle ?? "prox-\(decoded.rollingPseudonymHex.prefix(8))",
+            statusNote: peers.first(where: { $0.id == decoded.rollingPseudonymHex })?.statusNote ?? String(peerNote.prefix(ProximityRadioConstants.maxStatusNoteLength)),
             distanceBand: band,
             viaBonjourLan: peers.first(where: { $0.id == decoded.rollingPseudonymHex })?.viaBonjourLan ?? false,
             rssiDbm: rssiDbm,
             observedAtUnixSeconds: nowUnixSeconds
         )
+        observedPeerTokens[decoded.rollingPseudonymHex] = decoded.tokenHex
         upsertPeer(peer)
         return peer
     }
@@ -1095,15 +1102,60 @@ public final class VoluntaryProximityRadioSession: WorkspacePreferencesObservabl
         let existing = peers.first(where: { $0.id == decoded.rollingPseudonymHex })
         let peer = DiscoveredProximityPeer(
             id: decoded.rollingPseudonymHex,
-            handle: "prox-\(decoded.rollingPseudonymHex.prefix(8))",
+            handle: existing?.handle ?? "prox-\(decoded.rollingPseudonymHex.prefix(8))",
             statusNote: existing?.statusNote ?? "",
             distanceBand: existing?.distanceBand ?? .near,
             viaBonjourLan: true,
             rssiDbm: existing?.rssiDbm,
             observedAtUnixSeconds: nowUnixSeconds
         )
+        observedPeerTokens[decoded.rollingPseudonymHex] = decoded.tokenHex
         upsertPeer(peer)
         return peer
+    }
+
+    public func mergeBrokerPeers(_ brokerPeers: [ProximityBrokerPeer], nowUnixSeconds: UInt64 = ProximityBounds.currentUnixSeconds()) {
+        evaluateExpiry(nowUnixSeconds: nowUnixSeconds)
+        guard isSessionActive, isForegroundActive, hasForegroundConsent, organisationId != nil else { return }
+        let expired = Set(brokerExpiries.filter { $0.value <= nowUnixSeconds }.map(\.key))
+        peers.removeAll { expired.contains($0.id) && observedPeerTokens[$0.id] == nil }
+        brokerExpiries = brokerExpiries.filter { $0.value > nowUnixSeconds }
+        for broker in brokerPeers.prefix(512) {
+            guard broker.expiresAt > nowUnixSeconds, broker.expiresInSeconds > 0,
+                  broker.rollingPseudonym.utf8.count == 16,
+                  broker.rollingPseudonym.utf8.allSatisfy({ (48...57).contains($0) || (97...102).contains($0) }),
+                  let band = ProximityRadioDistanceBand(rawValue: broker.distanceBand) else { continue }
+            let existing = peers.first { $0.id == broker.rollingPseudonym }
+            guard existing != nil || peers.count < Self.maxTrackedPeers else { continue }
+            brokerExpiries[broker.rollingPseudonym] = min(broker.expiresAt, nowUnixSeconds + min(broker.expiresInSeconds, 7200))
+            upsertPeer(DiscoveredProximityPeer(id: broker.rollingPseudonym, handle: broker.handle,
+                statusNote: broker.statusNote, distanceBand: existing?.rssiDbm != nil ? existing!.distanceBand : band,
+                viaBonjourLan: (existing?.viaBonjourLan ?? false) || ["mdns_quic", "hybrid"].contains(broker.transport),
+                rssiDbm: existing?.rssiDbm, observedAtUnixSeconds: existing?.observedAtUnixSeconds ?? nowUnixSeconds))
+        }
+    }
+
+    private func recordRadioFailure(_ error: ProximityRadioAdapterError) {
+        if error == .bluetoothUnavailable || error == .bonjourUnavailable {
+            lastRadioWarning = error
+        } else {
+            clearProvisioning()
+            lastError = error
+        }
+    }
+
+    private func startRadios(token: Data, record: [String: String]) throws {
+        lastRadioWarning = nil
+        do { try gattDriver.startAdvertisingAndScanning(ephemeralToken: token) }
+        catch ProximityRadioAdapterError.bluetoothUnavailable {
+            gattDriver.stopAll()
+            lastRadioWarning = .bluetoothUnavailable
+        }
+        do { try bonjourDriver.startAdvertisingAndBrowsing(txtRecord: record, quicPort: quicPort) }
+        catch ProximityRadioAdapterError.bonjourUnavailable {
+            bonjourDriver.stopAll()
+            lastRadioWarning = lastRadioWarning ?? .bonjourUnavailable
+        }
     }
 
     private func validateIncomingPeerToken(
@@ -1157,12 +1209,10 @@ public final class VoluntaryProximityRadioSession: WorkspacePreferencesObservabl
 
     private func bindDriverCallbacks() {
         bonjourDriver.onFailure = { [weak self] error in
-            self?.clearProvisioning()
-            self?.lastError = error
+            self?.recordRadioFailure(error)
         }
         gattDriver.onFailure = { [weak self] error in
-            self?.clearProvisioning()
-            self?.lastError = error
+            self?.recordRadioFailure(error)
         }
         gattDriver.onPeerTokenObserved = { [weak self] tokenData, rssi in
             _ = try? self?.ingestBleObservation(tokenData: tokenData, rssiDbm: rssi)
@@ -1227,6 +1277,9 @@ public final class VoluntaryProximityRadioSession: WorkspacePreferencesObservabl
         expiresAtUnixSeconds = nil
         peers.removeAll()
         seenPeerCounters.removeAll()
+        observedPeerTokens.removeAll()
+        brokerExpiries.removeAll()
+        lastRadioWarning = nil
         rssiClassifiers.removeAll()
     }
 }

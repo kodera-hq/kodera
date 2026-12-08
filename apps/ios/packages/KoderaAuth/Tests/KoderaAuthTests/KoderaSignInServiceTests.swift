@@ -14,6 +14,7 @@ private actor FakeBackend: AuthorizationBackend {
 
     var authorizeResult: Result<StoredGrant, BackendFailure>
     var refreshResults: [Result<FreshToken, BackendFailure>] = []
+    private(set) var prompts: [AuthPrompt?] = []
     private(set) var authorized: [AdmittedIssuer] = []
     private(set) var refreshes: [(StoredGrant, Bool)] = []
     private(set) var revoked: [StoredGrant] = []
@@ -36,6 +37,11 @@ private actor FakeBackend: AuthorizationBackend {
         calls.append(.authorize)
         if let observed { storeAtAuthorize.append(try? observed.load()) }
         return try authorizeResult.get()
+    }
+
+    func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?) async throws(BackendFailure) -> StoredGrant {
+        prompts.append(prompt)
+        return try await authorize(issuer: issuer, configuration: configuration)
     }
 
     func freshAccessToken(grant: StoredGrant, forceRefresh: Bool) async throws(BackendFailure) -> FreshToken {
@@ -92,6 +98,16 @@ final class KoderaSignInServiceTests: XCTestCase {
         let session = try await service.signIn(issuer: Self.issuer)
         XCTAssertEqual(session, Session(issuer: Self.issuer, realm: "acme-sa"))
         return service
+    }
+
+    func testCreatePromptAndDefaultReachBackend() async throws {
+        let backend = FakeBackend(authorize: .success(Self.grant))
+        let service = KoderaSignInService(configuration: try configuration(), store: InMemoryTokenStore(), backend: backend)
+        _ = try await service.signIn(issuer: Self.issuer, prompt: .create)
+        _ = try await service.signIn(issuer: Self.issuer, prompt: nil)
+        _ = try await service.signIn(issuer: Self.issuer)
+        let prompts = await backend.prompts
+        XCTAssertEqual(prompts, [.create, nil, nil])
     }
 
     // MARK: trust

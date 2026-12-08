@@ -41,6 +41,10 @@ public final class AppAuthBackend: AuthorizationBackend {
 
     public func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) async throws(BackendFailure)
         -> StoredGrant {
+        try await authorize(issuer: issuer, configuration: configuration, prompt: nil)
+    }
+
+    public func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?) async throws(BackendFailure) -> StoredGrant {
         guard let issuerURL = URL(string: issuer.issuer),
               let redirect = URL(string: SignInConfiguration.redirectURI) else { throw .protocolViolation }
         let service = try await discover(issuerURL)
@@ -48,7 +52,7 @@ public final class AppAuthBackend: AuthorizationBackend {
         // This initializer generates state, nonce and a PKCE S256 verifier and challenge.
         let request = OIDAuthorizationRequest(configuration: service, clientId: configuration.clientID,
             scopes: configuration.scopes, redirectURL: redirect, responseType: OIDResponseTypeCode,
-            additionalParameters: nil)
+            additionalParameters: prompt.map { ["prompt": $0.rawValue] })
         let response = try await present(request)
         // RFC 9207, before the code is exchanged: required when discovery advertises it (Keycloak does),
         // and when present it must be the admitted issuer.

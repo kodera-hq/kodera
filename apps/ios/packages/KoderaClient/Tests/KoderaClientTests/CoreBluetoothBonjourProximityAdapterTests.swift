@@ -8,9 +8,11 @@ private final class MockGattDriver: ProximityGattRadioDriver {
     var onPeerTokenObserved: (@MainActor (Data, Int) -> Void)?
     var onFailure: (@MainActor (ProximityRadioAdapterError) -> Void)?
     private(set) var advertisedTokens: [Data] = []
+    var failNextStart = false
     private(set) var stopCount = 0
 
     func startAdvertisingAndScanning(ephemeralToken: Data) throws {
+        if failNextStart { throw ProximityRadioAdapterError.bluetoothUnavailable }
         advertisedTokens.append(ephemeralToken)
     }
 
@@ -45,6 +47,69 @@ final class CoreBluetoothBonjourProximityAdapterTests: XCTestCase {
     private let masterKey = Data((1...32).map(UInt8.init))
     private let aliceSeed = Data((33...64).map(UInt8.init))
     private let bobSeed = Data((65...96).map(UInt8.init))
+
+    func testUnavailableRadiosBothAttemptStartAndKeepBrokerSessionUntilLeave() throws {
+        let gatt = MockGattDriver(), bonjour = MockBonjourDriver()
+        gatt.failNextStart = true
+        let session = VoluntaryProximityRadioSession(gattDriver: gatt, bonjourDriver: bonjour)
+        try session.provision(organisationId: orgId, workspaceMasterKey: masterKey, deviceSeed: aliceSeed)
+        try session.grantForegroundConsent()
+        try session.startVoluntarySession(nowUnixSeconds: 1_800_000)
+        XCTAssertEqual(bonjour.advertisedRecords.count, 1)
+        XCTAssertEqual(session.lastRadioWarning, .bluetoothUnavailable)
+        session.leaveProximity()
+        gatt.failNextStart = false
+        bonjour.failNextStart = true
+        try session.grantForegroundConsent()
+        try session.startVoluntarySession(nowUnixSeconds: 1_800_000)
+        XCTAssertTrue(session.isSessionActive)
+        XCTAssertNotNil(session.activeTokenHex)
+        XCTAssertEqual(session.lastRadioWarning, .bonjourUnavailable)
+        session.leaveProximity()
+        gatt.failNextStart = true
+        try session.grantForegroundConsent()
+        try session.startVoluntarySession(nowUnixSeconds: 1_800_000)
+        XCTAssertTrue(session.isSessionActive)
+        XCTAssertEqual(session.lastRadioWarning, .bluetoothUnavailable)
+        session.handleSceneForegroundChange(isActive: false)
+        XCTAssertFalse(session.isSessionActive)
+        XCTAssertNil(session.activeTokenHex)
+        XCTAssertTrue(session.peers.isEmpty)
+    }
+
+    func testBrokerMergePreservesBleBandAndRealNamesAcrossRadioUpdatesAndBoundsPeers() throws {
+        let session = VoluntaryProximityRadioSession(gattDriver: MockGattDriver(), bonjourDriver: MockBonjourDriver())
+        let now: UInt64 = 1_800_000
+        try session.provision(organisationId: orgId, workspaceMasterKey: masterKey, deviceSeed: aliceSeed)
+        try session.grantForegroundConsent()
+        try session.startVoluntarySession(nowUnixSeconds: now)
+        let token = try EphemeralHkdfTokenCodec.mint(organisationId: orgId, workspaceMasterKey: masterKey,
+            deviceSeed: bobSeed, nowUnixSeconds: now)
+        _ = try session.ingestBleObservation(tokenData: token.raw, rssiDbm: -48, nowUnixSeconds: now)
+        let broker = ProximityBrokerPeer(handle: "bob", statusNote: "Here", rollingPseudonym: token.rollingPseudonymHex,
+            transport: "hybrid", distanceBand: "ambient", expiresInSeconds: 900, expiresAt: now + 900)
+        session.mergeBrokerPeers([broker], nowUnixSeconds: now)
+        XCTAssertEqual(session.peers.first?.distanceBand, .immediate)
+        XCTAssertEqual(session.peers.first?.rssiDbm, -48)
+        XCTAssertEqual(session.peers.first?.handle, "bob")
+        XCTAssertEqual(session.peers.first?.statusNote, "Here")
+        XCTAssertEqual(session.peers.first?.viaBonjourLan, true)
+        let next = try EphemeralHkdfTokenCodec.mint(organisationId: orgId, workspaceMasterKey: masterKey,
+            deviceSeed: bobSeed, nowUnixSeconds: now, counter: 1)
+        _ = try session.ingestBleObservation(tokenData: next.raw, rssiDbm: -49, nowUnixSeconds: now)
+        XCTAssertEqual(session.peers.first?.handle, "bob")
+        XCTAssertEqual(session.observedTokens.first?.beaconTokenHex, next.tokenHex)
+        session.mergeBrokerPeers((0..<300).map { index in
+            ProximityBrokerPeer(handle: "member", statusNote: "", rollingPseudonym: String(format: "%016x", index),
+                transport: "mdns_quic", distanceBand: "near", expiresInSeconds: 60, expiresAt: now + 60)
+        }, nowUnixSeconds: now)
+        XCTAssertEqual(session.peers.count, 256)
+        session.mergeBrokerPeers([], nowUnixSeconds: now + 61)
+        XCTAssertEqual(session.peers.count, 1)
+        session.leaveProximity()
+        session.mergeBrokerPeers([broker], nowUnixSeconds: now)
+        XCTAssertTrue(session.peers.isEmpty)
+    }
 
     func testCurrentEpochLeaseMatchesSharedFrozenWireAndCannotAuthorizeFutureEpoch() throws {
         var root = URL(fileURLWithPath: #filePath)
@@ -215,7 +280,7 @@ final class CoreBluetoothBonjourProximityAdapterTests: XCTestCase {
         XCTAssertEqual(requestedDeadlines, [deadline])
     }
 
-    func testBonjourFailureWipesPreparedEpochCapability() throws {
+    func testBonjourFailureKeepsPreparedEpochCapability() throws {
         let gatt = MockGattDriver(), bonjour = MockBonjourDriver()
         let session = VoluntaryProximityRadioSession(gattDriver: gatt, bonjourDriver: bonjour)
         try session.provisionEpoch(organisationId: orgId, epoch: 2_000, epochExpiresAtUnixSeconds: 1_800_900,
@@ -223,13 +288,16 @@ final class CoreBluetoothBonjourProximityAdapterTests: XCTestCase {
         try session.grantForegroundConsent()
         try session.startVoluntarySession(nowUnixSeconds: 1_800_001)
         bonjour.onFailure?(.bonjourUnavailable)
-        XCTAssertFalse(session.isSessionActive)
+        XCTAssertTrue(session.isSessionActive)
+        XCTAssertEqual(session.organisationId, orgId)
+        XCTAssertNotNil(session.activeTokenHex)
+        XCTAssertEqual(session.lastRadioWarning, .bonjourUnavailable)
+        XCTAssertNil(session.lastError)
+        session.clearProvisioning()
         XCTAssertNil(session.organisationId)
-        XCTAssertNil(session.activeTokenHex)
-        XCTAssertEqual(session.lastError, .bonjourUnavailable)
     }
 
-    func testActiveSessionRotatesBothTransportsWithoutExtendingTtlAndFailsClosed() throws {
+    func testActiveSessionRotatesBothTransportsWithoutExtendingTtlWithRadioWarning() throws {
         let gatt = MockGattDriver()
         let bonjour = MockBonjourDriver()
         let session = VoluntaryProximityRadioSession(gattDriver: gatt, bonjourDriver: bonjour)
@@ -252,14 +320,14 @@ final class CoreBluetoothBonjourProximityAdapterTests: XCTestCase {
             workspaceMasterKey: masterKey, nowUnixSeconds: start + 1
         ))
         bonjour.failNextStart = true
-        XCTAssertThrowsError(try session.refreshSession(nowUnixSeconds: start + 901))
-        XCTAssertFalse(session.isSessionActive)
-        XCTAssertNil(session.activeTokenHex)
-        XCTAssertGreaterThan(gatt.stopCount, 0)
-        XCTAssertGreaterThan(bonjour.stopCount, 0)
+        XCTAssertNoThrow(try session.refreshSession(nowUnixSeconds: start + 901))
+        XCTAssertTrue(session.isSessionActive)
+        XCTAssertNotNil(session.activeTokenHex)
+        XCTAssertEqual(session.lastRadioWarning, .bonjourUnavailable)
+        XCTAssertEqual(session.expiresAtUnixSeconds, expiry)
         let count = gatt.advertisedTokens.count
         try session.refreshSession(nowUnixSeconds: start + 1_801)
-        XCTAssertEqual(gatt.advertisedTokens.count, count)
+        XCTAssertEqual(gatt.advertisedTokens.count, count + 1)
         session.leaveProximity()
     }
 
@@ -284,7 +352,7 @@ final class CoreBluetoothBonjourProximityAdapterTests: XCTestCase {
         ))
     }
 
-    func testAsynchronousAdvertisingFailureClearsSessionAndBothTransports() throws {
+    func testAsynchronousAdvertisingWarningPreservesSessionUntilExplicitRevocation() throws {
         let gatt = MockGattDriver()
         let bonjour = MockBonjourDriver()
         let session = VoluntaryProximityRadioSession(gattDriver: gatt, bonjourDriver: bonjour)
@@ -292,9 +360,14 @@ final class CoreBluetoothBonjourProximityAdapterTests: XCTestCase {
         try session.grantForegroundConsent()
         try session.startVoluntarySession(nowUnixSeconds: 1_800_000)
         gatt.onFailure?(.bluetoothUnavailable)
+        XCTAssertTrue(session.isSessionActive)
+        XCTAssertNotNil(session.activeTokenHex)
+        XCTAssertEqual(session.lastRadioWarning, .bluetoothUnavailable)
+        XCTAssertNil(session.lastError)
+        gatt.onFailure?(.authenticationFailed)
         XCTAssertFalse(session.isSessionActive)
         XCTAssertNil(session.activeTokenHex)
-        XCTAssertEqual(session.lastError, .bluetoothUnavailable)
+        XCTAssertEqual(session.lastError, .authenticationFailed)
         XCTAssertGreaterThan(gatt.stopCount, 0)
         XCTAssertGreaterThan(bonjour.stopCount, 0)
     }
