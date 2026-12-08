@@ -25,6 +25,10 @@ public struct FreshToken: Sendable {
     }
 }
 
+public enum AuthPrompt: String, Equatable, Sendable {
+    case create = "create"
+}
+
 public enum BackendFailure: Error, Equatable, Sendable {
     case cancelled
     /// An OAuth error from the provider: the grant is no longer usable.
@@ -39,6 +43,7 @@ public enum BackendFailure: Error, Equatable, Sendable {
 public protocol AuthorizationBackend: Sendable {
     func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) async throws(BackendFailure)
         -> StoredGrant
+    func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?) async throws(BackendFailure) -> StoredGrant
     func freshAccessToken(grant: StoredGrant, forceRefresh: Bool) async throws(BackendFailure) -> FreshToken
     /// Best effort: revoke the refresh token at the issuer's RFC 7009 endpoint, if it publishes one.
     /// Called by the explicit sign-out only.
@@ -48,6 +53,10 @@ public protocol AuthorizationBackend: Sendable {
 }
 
 extension AuthorizationBackend {
+    public func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?) async throws(BackendFailure) -> StoredGrant {
+        try await authorize(issuer: issuer, configuration: configuration)
+    }
+
     public func authenticatedSubject(for grant: StoredGrant) -> String? {
         grant.subject
     }

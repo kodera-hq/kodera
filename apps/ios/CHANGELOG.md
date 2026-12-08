@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Add one-tap `community.kodera.io` sign-in and OIDC `prompt=create` account registration alongside collapsible workspace discovery, wire Core `#proximity` check-in, peer resolution, nearby discovery, and presence departure with tolerant radio degradation, add the reduced-motion-safe radar check-in view, and organize `SignedInView` into `Salons`, `Proximity`, and `Profil` tabs.
+
 - Add wire-compatible KVKB1 recovery-key and passphrase backup codecs, relay admission validation and cross-client refusal vectors, including UTF-8 BOM header rejection. Preserve the capsule-bounds error for authenticated oversized plaintext.
 
 - Return a typed error when a Matrix sync filter cannot be serialized.

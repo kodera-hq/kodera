@@ -617,6 +617,23 @@ fresh; printf '\n// .package(name: "Paddle")\n' >> "$work/packages/KoderaClient/
 expect_refusal "a billing provider in a package manifest" 1 \
   "packages/KoderaClient/Package.swift:$(($(wc -l < "$root/packages/KoderaClient/Package.swift") + 2)) names a billing provider or store purchase API (\"Paddle\")$SOLD"
 
+# The presence departure route is admitted only in its owning adapter.
+proximity_source="packages/KoderaClient/Sources/KoderaClient/Proximity/CoreProximityClient.swift"
+fresh; printf 'let route = "/api/v1/proximity/checkout"\n' > "$work/$proximity_source"
+expect_clean "the exact presence departure route in its adapter"
+
+fresh; printf 'let route = "/checkout"\n' > "$work/$proximity_source"
+expect_refusal "a short commerce route in the presence adapter" 2 \
+  "$proximity_source:1 carries commercial wording (\"checkout\")$SOLD"
+
+fresh; printf 'let openCheckout = true\n' > "$work/$proximity_source"
+expect_refusal "a commerce identifier in the presence adapter" 1 \
+  "$proximity_source:1 carries commercial wording (\"Checkout\")$SOLD"
+
+fresh; printf 'let route = "/api/v1/proximity/checkout"\n' > "$work/packages/KoderaClient/Sources/KoderaClient/CoreMeClient.swift"
+expect_refusal "the presence departure route in another source" 1 \
+  "packages/KoderaClient/Sources/KoderaClient/CoreMeClient.swift:1 carries commercial wording (\"checkout\")$SOLD"
+
 # ── app icon (Noir 950 #08090A + Givre #EEF3F8) ────────────────────────────
 fresh
 python3 - "$work/project.yml" <<'PY'
@@ -758,6 +775,6 @@ fresh
 expect_clean "the copy passes again once restored"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=132
+expected_cases=136
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

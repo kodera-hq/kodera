@@ -102,13 +102,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "votre-organisation"
+            "value": "equipe, equipe.kodera.io ou e-mail"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "your-organisation"
+            "value": "atelier, atelier.kodera.io or email"
           }
         }
       }
@@ -118,13 +118,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "L’identifiant fourni par votre équipe."
+            "value": "L’identifiant fourni par votre équipe, l’adresse de votre espace ou votre e-mail professionnel."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The identifier provided by your team."
+            "value": "The identifier provided by your team, your workspace address or your work email."
           }
         }
       }
@@ -358,13 +358,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Saisissez l’identifiant fourni par votre équipe."
+            "value": "Saisissez un identifiant, une adresse d’espace ou un e-mail professionnel."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enter the identifier provided by your team."
+            "value": "Enter an identifier, a workspace address or a work email."
           }
         }
       }
@@ -486,13 +486,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Utilisez 5 à 20 lettres minuscules, chiffres ou tirets, avec une lettre ou un chiffre au début et à la fin."
+            "value": "Saisissez un identifiant de 5 à 20 lettres minuscules, chiffres ou tirets, une adresse comme equipe.kodera.io ou un e-mail professionnel."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Use 5 to 20 lowercase letters, numbers or hyphens, with a letter or number at each end."
+            "value": "Enter an identifier of 5 to 20 lowercase letters, numbers or hyphens, an address such as atelier.kodera.io, or a work email."
           }
         }
       }
@@ -4726,13 +4726,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Quitter la proximité"
+            "value": "Quitter Proximity"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Leave proximity"
+            "value": "Leave Proximity"
           }
         }
       }
@@ -4865,18 +4865,66 @@
         }
       }
     },
-    "proximity.voluntary_open_thread": {
+    "proximity.voluntary_checked_in_badge": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Fil éphémère"
+            "value": "Enregistré"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ephemeral thread"
+            "value": "Checked in"
+          }
+        }
+      }
+    },
+    "proximity.voluntary_note_audience": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Visible sous votre pseudonyme d’espace par les membres enregistrés."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Shown under your workspace pseudonym to checked-in members."
+          }
+        }
+      }
+    },
+    "proximity.voluntary_workspace_pending": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L’espace termine son initialisation avant d’activer #proximity."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Workspace setup must finish before activating #proximity."
+          }
+        }
+      }
+    },
+    "proximity.voluntary_open_thread": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salon #proximity"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "#proximity room"
           }
         }
       }
@@ -4886,13 +4934,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Appel direct"
+            "value": "Salon vocal"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Direct call"
+            "value": "Audio room"
           }
         }
       }
@@ -5341,6 +5389,422 @@
           "stringUnit": {
             "state": "translated",
             "value": "Refresh"
+          }
+        }
+      }
+    },
+    "welcome.community_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kodera Community"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kodera Community"
+          }
+        }
+      }
+    },
+    "welcome.community_subtitle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "The open space to discover Kodera and talk with the team and other members."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "L’espace ouvert pour découvrir Kodera et échanger avec l’équipe et les autres membres."
+          }
+        }
+      }
+    },
+    "welcome.community_enter": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Enter Kodera Community"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Entrer dans Kodera Community"
+          }
+        }
+      }
+    },
+    "welcome.community_enter_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Signs you in to Kodera Community with your account."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous connecte à Kodera Community avec votre compte."
+          }
+        }
+      }
+    },
+    "welcome.community_create": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Create a Community account"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Créer un compte Community"
+          }
+        }
+      }
+    },
+    "welcome.community_create_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens Kodera Community account creation directly."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ouvre directement la création d’un compte Kodera Community."
+          }
+        }
+      }
+    },
+    "welcome.community_connecting": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connecting…"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connexion en cours…"
+          }
+        }
+      }
+    },
+    "welcome.other_workspace": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Join another workspace"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Rejoindre une autre organisation"
+          }
+        }
+      }
+    },
+    "welcome.other_workspace_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Search by identifier, workspace address or work email."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recherche par identifiant, adresse de l’espace ou e-mail professionnel."
+          }
+        }
+      }
+    },
+    "organisation.resolved_label": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Recognised identifier:"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Identifiant reconnu :"
+          }
+        }
+      }
+    },
+    "proximity.voluntary_live_active": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Live"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Actif"
+          }
+        }
+      }
+    },
+    "proximity.voluntary_live_ready": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ready"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Prêt"
+          }
+        }
+      }
+    },
+    "proximity.voluntary_ble_badge": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BLE"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "BLE"
+          }
+        }
+      }
+    },
+    "proximity.voluntary_workspace_badge": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Workspace"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Espace"
+          }
+        }
+      }
+    },
+    "proximity.voluntary_activate": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turn on my #proximity presence"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Activer ma présence #proximity"
+          }
+        }
+      }
+    },
+    "proximity.voluntary_activate_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Allows the local radio while the screen is on, then joins #proximity under a workspace pseudonym and shares any note with checked-in members."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Autorise la radio locale tant que l’écran est actif, puis rejoint #proximity sous un pseudonyme d’espace en partageant votre note éventuelle avec les membres enregistrés."
+          }
+        }
+      }
+    },
+    "proximity.voluntary_leave_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Turns the local radio off at once and clears detected peers."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Coupe immédiatement la radio locale et efface les pairs détectés."
+          }
+        }
+      }
+    },
+    "workspace.tab_channels": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Channels"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Salons"
+          }
+        }
+      }
+    },
+    "workspace.tab_proximity": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Proximity"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Proximity"
+          }
+        }
+      }
+    },
+    "workspace.tab_profile": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Profile"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Profil"
+          }
+        }
+      }
+    },
+    "workspace.refresh": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Refresh organisation"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Actualiser l’organisation"
+          }
+        }
+      }
+    },
+    "workspace.proximity_card_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "#proximity"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "#proximity"
+          }
+        }
+      }
+    },
+    "workspace.proximity_card_hint": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Opens the Proximity tab."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Ouvre l’onglet Proximity."
+          }
+        }
+      }
+    },
+    "workspace.proximity_card_idle": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "See who is around you, without GPS."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Voyez qui est à côté de vous, sans GPS."
+          }
+        }
+      }
+    },
+    "workspace.proximity_card_active": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Presence on · looking for peers"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Présence active · recherche de pairs"
+          }
+        }
+      }
+    },
+    "workspace.proximity_card_peers": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Presence on · peers nearby"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Présence active · pairs à proximité"
           }
         }
       }

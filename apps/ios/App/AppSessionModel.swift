@@ -37,14 +37,17 @@ final class AppSessionModel: ObservableObject {
     typealias RequesterFactory = @MainActor (String, LoopbackPolicy, any SignInService) throws -> CoreRequester
     private let fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)?
     private let requesterFactory: RequesterFactory
-    let proximityRadioSession = VoluntaryProximityRadioSession(
-        gattDriver: CoreBluetoothGattRadioDriver(), bonjourDriver: NetworkBonjourProximityDriver()
-    )
+    let proximityRadioSession: VoluntaryProximityRadioSession
     @Published private(set) var isPreparingProximity = false
     @Published private(set) var proximityPreparationErrorKey: String?
-    private var proximityTask: Task<Void, Never>?
+    private var proximityTask: Task<UInt64?, Never>?
+    private var proximityPollTask: Task<Void, Never>?
+    private(set) var proximityDepartureTask: Task<Void, Never>?
     private var proximityAttempt = UUID()
     private var proximityScope: (organisation: String, workspace: String)?
+    private var proximityCheckedIn = false
+    private var proximityExpiresAt: UInt64?
+    private var loadedWorkspaceKey: String?
     private var isForegroundActive = false
     /// Completion includes the coordinator reducer and synchronous App effects; actions remain Void.
     private static let vaultDeviceIdDefaultsKey = "io.kodera.app.session.vault_device_id"
@@ -76,6 +79,8 @@ final class AppSessionModel: ObservableObject {
             if let left = oldValue?.requester, left !== core?.requester {
                 left.invalidate()
                 rotateSessionFence()
+                loadedWorkspaceKey = nil
+                proximityRadioSession.statusNote = ""
                 resetProximity()
                 closeChannel()
             }
@@ -118,7 +123,11 @@ final class AppSessionModel: ObservableObject {
          conversationTransportFactory: ConversationTransportFactory? = nil,
          matrixSsoAuthorizerFactory: (@MainActor (SessionFence) -> MatrixSsoAuthorizer)? = nil,
          matrixProtocolClass: URLProtocol.Type? = nil,
-         fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)? = nil) {
+         fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)? = nil,
+         proximityRadioSession: VoluntaryProximityRadioSession? = nil) {
+        self.proximityRadioSession = proximityRadioSession ?? VoluntaryProximityRadioSession(
+            gattDriver: CoreBluetoothGattRadioDriver(), bonjourDriver: NetworkBonjourProximityDriver()
+        )
         self.configuration = configuration
         self.service = service
         self.store = store
@@ -131,7 +140,7 @@ final class AppSessionModel: ObservableObject {
         self.matrixSsoAuthorizerFactory = matrixSsoAuthorizerFactory
         self.matrixProtocolClass = matrixProtocolClass
         self.vaultUnwiped = defaults.bool(forKey: Self.vaultUnwipedDefaultsKey)
-        proximityRadioSession.onAuthenticatedRebootstrapRequired = { [weak self] deadline in
+        self.proximityRadioSession.onAuthenticatedRebootstrapRequired = { [weak self] deadline in
             self?.prepareProximity(renewUntil: deadline)
         }
         channels.onChange = { [weak self] state in
@@ -163,11 +172,20 @@ final class AppSessionModel: ObservableObject {
                     }
                 }
             }
-            if let self, let scope = self.proximityScope {
-                guard case .loaded = state.member, case let .loaded(snapshot) = state.workspace,
-                      snapshot.organisationId == scope.organisation, snapshot.id == scope.workspace else {
-                    self.resetProximity()
-                    return
+            if let self {
+                if case let .loaded(snapshot) = state.workspace {
+                    let nextKey = "\(snapshot.organisationId):\(snapshot.id ?? "")"
+                    if let previous = self.loadedWorkspaceKey, previous != nextKey {
+                        self.proximityRadioSession.statusNote = ""
+                    }
+                    self.loadedWorkspaceKey = nextKey
+                }
+                if let scope = self.proximityScope {
+                    guard case .loaded = state.member, case let .loaded(snapshot) = state.workspace,
+                          snapshot.organisationId == scope.organisation, snapshot.id == scope.workspace else {
+                        self.resetProximity()
+                        return
+                    }
                 }
             }
         }
@@ -263,7 +281,7 @@ final class AppSessionModel: ObservableObject {
         }
     }
 
-    func signIn(issuer: String, organisationId: String? = nil, organisationSlug: String? = nil) {
+    func signIn(issuer: String, organisationId: String? = nil, organisationSlug: String? = nil, prompt: AuthPrompt? = nil) {
         guard let service, phase == .signedOut, let context = channels.beginAuthentication() else { return }
         pendingOrganisationSelection = (organisationId, organisationSlug)
         let hasUnwipedVault = vaultUnwiped || defaults.bool(forKey: Self.vaultUnwipedDefaultsKey)
@@ -292,7 +310,7 @@ final class AppSessionModel: ObservableObject {
         phase = .signingIn
         signInTask = Task {
             let result: Result<Session, SignInFailure>
-            do throws(SignInFailure) { result = .success(try await service.signIn(issuer: issuer)) }
+            do throws(SignInFailure) { result = .success(try await service.signIn(issuer: issuer, prompt: prompt)) }
             catch { result = .failure(error) }
             let failed: Bool
             let notWiped: Bool
@@ -339,6 +357,8 @@ final class AppSessionModel: ObservableObject {
     func checkMemberAgain() { channels.checkAgain() }
     func retryChannels() { channels.retry() }
     func selectOrganisation(id: String? = nil, slug: String? = nil) {
+        proximityRadioSession.statusNote = ""
+        resetProximity()
         pendingOrganisationSelection = (id, slug)
         channels.selectOrganisation(id: id, slug: slug)
     }
@@ -350,8 +370,18 @@ final class AppSessionModel: ObservableObject {
         channels.setForeground(active)
     }
 
+    var canActivateProximity: Bool {
+        guard case .signedIn = phase, case .loaded = member,
+              case let .loaded(snapshot) = workspace, snapshot.state == .initialised,
+              snapshot.setup.state == .ready, snapshot.id != nil, core != nil else { return false }
+        return true
+    }
+
     /// An explicit consent action obtains fresh current-member radio material; no automatic scan.
-    func prepareProximity() {
+    func prepareProximity() { activateProximity() }
+
+    func activateProximity() {
+        proximityPreparationErrorKey = nil
         prepareProximity(renewUntil: nil)
     }
 
@@ -367,14 +397,24 @@ final class AppSessionModel: ObservableObject {
         let attempt = proximityAttempt
         proximityScope = (snapshot.organisationId, workspaceId)
         isPreparingProximity = true
-        proximityTask = Task { [weak self] in
+        let departure = proximityDepartureTask
+        proximityTask = Task { [weak self] () -> UInt64? in
+            var attemptedCheckIn = false
+            var provisionalExpiry: UInt64? = nil
             do {
-                let material = try await CoreProximityClient(requester: clients.requester).bootstrap(workspaceId: workspaceId)
-                guard !Task.isCancelled, let self, self.proximityAttempt == attempt,
-                      self.isForegroundActive, self.core?.requester === clients.requester,
+                await departure?.value
+                try Task.checkCancellation()
+                let client = CoreProximityClient(requester: clients.requester)
+                let material = try await client.bootstrap(workspaceId: workspaceId)
+                guard !Task.isCancelled, let self, self.proximityAttempt == attempt else { return nil }
+                guard self.isForegroundActive, self.core?.requester === clients.requester,
                       case .signedIn = self.phase, case .loaded = self.member,
                       case let .loaded(current) = self.workspace,
-                      current.organisationId == snapshot.organisationId, current.id == workspaceId else { return }
+                      current.state == .initialised, current.setup.state == .ready,
+                      current.organisationId == snapshot.organisationId, current.id == workspaceId else {
+                    self.resetProximity()
+                    return nil
+                }
                 let seed = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
                 try self.proximityRadioSession.provisionEpoch(
                     organisationId: material.workspaceId, scopeTag: material.scopeTag,
@@ -382,33 +422,151 @@ final class AppSessionModel: ObservableObject {
                     epochMacKey: material.epochMacKey, deviceSeed: seed
                 )
                 try self.proximityRadioSession.grantForegroundConsent()
-                if let renewUntil {
-                    try self.proximityRadioSession.startVoluntarySession(consentExpiresAtUnixSeconds: renewUntil)
+                try self.proximityRadioSession.startVoluntarySession(consentExpiresAtUnixSeconds: renewUntil)
+                guard let token = self.proximityRadioSession.activeTokenHex,
+                      let deadline = self.proximityRadioSession.expiresAtUnixSeconds else { throw ProximityBootstrapFailure.malformed }
+                let now = ProximityBounds.currentUnixSeconds()
+                guard deadline >= now + 60 else { throw ProximityBootstrapFailure.malformed }
+                let ttl = min(self.proximityRadioSession.selectedDuration.durationSeconds, deadline - now)
+                let localExpiry = now + ttl
+                attemptedCheckIn = true
+                provisionalExpiry = localExpiry
+                self.proximityCheckedIn = true
+                self.proximityExpiresAt = localExpiry
+                let receipt = try await client.checkIn(workspaceId: workspaceId, beaconTokenHex: token,
+                    ttlSeconds: ttl, statusNote: self.proximityRadioSession.statusNote, handle: nil)
+                let effectiveExpiry = min(receipt.expiresAt, localExpiry)
+                guard !Task.isCancelled, self.proximityAttempt == attempt else { return effectiveExpiry }
+                self.proximityExpiresAt = effectiveExpiry
+                guard self.isForegroundActive, self.core?.requester === clients.requester,
+                      case .signedIn = self.phase, case .loaded = self.member,
+                      case let .loaded(current) = self.workspace,
+                      current.state == .initialised, current.setup.state == .ready,
+                      current.organisationId == snapshot.organisationId, current.id == workspaceId,
+                      self.proximityRadioSession.isSessionActive else {
+                    self.resetProximity()
+                    if self.isForegroundActive {
+                        self.proximityPreparationErrorKey = "proximity.voluntary_unavailable"
+                    }
+                    return effectiveExpiry
                 }
+                self.startProximityPolling(client: client, workspaceId: workspaceId, attempt: attempt)
                 self.isPreparingProximity = false
                 self.proximityTask = nil
+                return effectiveExpiry
             } catch {
-                guard let self, self.proximityAttempt == attempt else { return }
-                self.proximityRadioSession.clearProvisioning()
-                self.isPreparingProximity = false
-                self.proximityPreparationErrorKey = "proximity.voluntary_unavailable"
-                self.proximityTask = nil
+                let failure = error as? ProximityBootstrapFailure
+                let noCheckInCreated = failure == .malformed || failure == .refused
+                if let self, self.proximityAttempt == attempt {
+                    if noCheckInCreated { self.proximityCheckedIn = false }
+                    self.resetProximity()
+                    self.proximityPreparationErrorKey = "proximity.voluntary_unavailable"
+                    self.proximityTask = nil
+                }
+                return noCheckInCreated || !attemptedCheckIn ? nil : provisionalExpiry
             }
         }
     }
 
+    private func startProximityPolling(client: CoreProximityClient, workspaceId: String, attempt: UUID) {
+        proximityPollTask?.cancel()
+        proximityPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                guard let self, self.proximityAttempt == attempt else { return }
+                guard self.isForegroundActive, self.proximityRadioSession.isSessionActive else {
+                    self.resetProximity()
+                    return
+                }
+                do {
+                    let nearby = try await client.nearby(workspaceId: workspaceId)
+                    guard !Task.isCancelled, self.proximityAttempt == attempt, self.isForegroundActive else { return }
+                    self.proximityRadioSession.mergeBrokerPeers(nearby)
+                    guard !Task.isCancelled, self.proximityAttempt == attempt, self.proximityRadioSession.isSessionActive else { return }
+                    let observed = self.proximityRadioSession.observedTokens
+                    let resolved = try await client.resolve(workspaceId: workspaceId, observedTokens: observed)
+                    guard !Task.isCancelled, self.proximityAttempt == attempt, self.isForegroundActive else { return }
+                    self.proximityRadioSession.mergeBrokerPeers(resolved)
+                } catch ProximityBootstrapFailure.refused {
+                    guard !Task.isCancelled, self.proximityAttempt == attempt else { return }
+                    self.resetProximity()
+                    self.proximityPreparationErrorKey = "proximity.voluntary_unavailable"
+                    return
+                } catch {
+                    guard !Task.isCancelled, self.proximityAttempt == attempt else { return }
+                }
+                do { try await Task.sleep(nanoseconds: 8_000_000_000) }
+                catch { return }
+            }
+        }
+    }
+
+    func leaveProximitySession() {
+        proximityRadioSession.leaveProximity()
+        resetProximity()
+    }
+
     private func resetProximity() {
+        let pending = proximityTask
+        let checkedInExpiry = proximityCheckedIn ? proximityExpiresAt : nil
         proximityAttempt = UUID()
-        proximityTask?.cancel()
+        pending?.cancel()
         proximityTask = nil
+        proximityPollTask?.cancel()
+        proximityPollTask = nil
+        if let scope = proximityScope,
+           pending != nil || (checkedInExpiry.map { $0 > ProximityBounds.currentUnixSeconds() } ?? false),
+           let origin = configuration.coreApiOrigin, let service,
+           let requester = try? requesterFactory(origin, AppConfiguration.loopback, service) {
+            let previous = proximityDepartureTask
+            proximityDepartureTask = Task {
+                await previous?.value
+                let resolvedExpiry: UInt64?
+                if let pending {
+                    resolvedExpiry = await pending.value
+                } else {
+                    resolvedExpiry = checkedInExpiry
+                }
+                if let expiry = resolvedExpiry, expiry > ProximityBounds.currentUnixSeconds() {
+                    await CoreProximityClient(requester: requester).departPresence(workspaceId: scope.workspace)
+                }
+                requester.invalidate()
+            }
+        }
+        proximityCheckedIn = false
+        proximityExpiresAt = nil
         proximityScope = nil
         isPreparingProximity = false
         proximityPreparationErrorKey = nil
         proximityRadioSession.clearProvisioning()
     }
 
+    var proximityTextChannel: WorkspaceChannel? {
+        guard case let .loaded(snapshot) = workspace else { return nil }
+        let activeText = (snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels))
+            .filter { $0.lifecycle == .active && $0.kind == .text }
+        return activeText.first(where: { $0.name.lowercased() == "proximity" }) ?? activeText.first
+    }
+
+    var proximityAudioChannel: WorkspaceChannel? {
+        guard case let .loaded(snapshot) = workspace else { return nil }
+        return (snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels))
+            .first(where: { $0.lifecycle == .active && $0.kind == .audio })
+    }
+
+    func openProximityThread(for peer: DiscoveredProximityPeer) {
+        guard case let .loaded(snapshot) = workspace, let channel = proximityTextChannel else { return }
+        openChannel(channel, organisationId: snapshot.organisationId)
+    }
+
+    func startProximityCall(for peer: DiscoveredProximityPeer) {
+        guard case let .loaded(snapshot) = workspace, let channel = proximityAudioChannel else { return }
+        openChannel(channel, organisationId: snapshot.organisationId)
+    }
+
     func signOut() {
         guard !channels.isAuthenticating, case .signedIn = phase, let service else { return }
+        resetProximity()
+        let departure = proximityDepartureTask
         let pushDeviceId = registeredPushDeviceId ?? defaults.string(forKey: Self.pushDeviceIdDefaultsKey)
         let matrixTransport = activeMatrixTransport
         var matrixSessionToLogout = activeMatrixSession
@@ -431,6 +589,7 @@ final class AppSessionModel: ObservableObject {
         let makeRequester = requesterFactory
         let protocolClass = matrixProtocolClass
         signOutTask = Task {
+            await departure?.value
             if let pushDeviceId,
                let coreOrigin,
                let revokeRequester = try? makeRequester(coreOrigin, AppConfiguration.loopback, service) {

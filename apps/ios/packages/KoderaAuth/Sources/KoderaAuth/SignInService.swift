@@ -74,6 +74,7 @@ public enum SignInFailure: Error, Equatable, Sendable {
 /// tests never touch AppAuth.
 public protocol SignInService: AccessTokenProvider {
     func signIn(issuer: String) async throws(SignInFailure) -> Session
+    func signIn(issuer: String, prompt: AuthPrompt?) async throws(SignInFailure) -> Session
     /// The session left in the Keychain by a previous launch, if it is still admissible. No network.
     func restore() async -> Session?
     /// Launch: `restore()`, then one silent forced refresh. A refused refresh (revoked, member removed,
@@ -120,6 +121,10 @@ public struct SessionEnded: Equatable, Sendable {
 }
 
 extension SignInService {
+    public func signIn(issuer: String, prompt: AuthPrompt?) async throws(SignInFailure) -> Session {
+        try await signIn(issuer: issuer)
+    }
+
     public func freshAccessToken() async throws(AccessTokenFailure) -> String {
         try await accessToken(forceRefresh: false).value
     }

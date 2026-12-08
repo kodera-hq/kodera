@@ -68,6 +68,7 @@ private final class HarnessStore: TokenStore, @unchecked Sendable {
 private actor HarnessBackend: AuthorizationBackend {
     struct Calls: Sendable {
         var authorized = 0
+        var prompts: [AuthPrompt?] = []
         var grants: [StoredGrant] = []
         var forced: [Bool] = []
         var revoked: [StoredGrant] = []
@@ -83,6 +84,10 @@ private actor HarnessBackend: AuthorizationBackend {
     func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) async throws(BackendFailure) -> StoredGrant {
         calls.authorized += 1
         return StoredGrant(issuer: issuer.issuer, archive: Data("G\(calls.authorized)".utf8))
+    }
+    func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?) async throws(BackendFailure) -> StoredGrant {
+        calls.prompts.append(prompt)
+        return try await authorize(issuer: issuer, configuration: configuration)
     }
     func freshAccessToken(grant: StoredGrant, forceRefresh: Bool) async throws(BackendFailure) -> FreshToken {
         calls.grants.append(grant); calls.forced.append(forceRefresh)
@@ -102,11 +107,14 @@ private actor HarnessBackend: AuthorizationBackend {
 private final class HarnessRequest: @unchecked Sendable {
     let path: String
     let bearer: String
+    let body: Data?
     let gate = HarnessGate()
     let stopped = HarnessSignal("URLProtocol stopLoading")
     let finished = HarnessSignal("URLProtocol worker finished")
     let registered = HarnessSignal("URLProtocol worker registered")
-    init(path: String, bearer: String) { self.path = path; self.bearer = bearer }
+    init(path: String, bearer: String, body: Data? = nil) {
+        self.path = path; self.bearer = bearer; self.body = body
+    }
 }
 
 /// A private per-session protocol always handles the request: unexpected routes fail locally.
@@ -126,10 +134,25 @@ private final class HarnessProtocol: URLProtocol, @unchecked Sendable {
         guard let scenario = Self.registry.lock.withLock({ Self.registry.scenario }) else {
             client?.urlProtocol(self, didFailWithError: URLError(.unsupportedURL)); return
         }
-        let entry = HarnessRequest(path: request.url?.path ?? "", bearer: request.value(forHTTPHeaderField: "Authorization") ?? "")
+        var body = request.httpBody
+        if body == nil, let stream = request.httpBodyStream {
+            stream.open()
+            var bytes = Data(), buffer = [UInt8](repeating: 0, count: 1024)
+            while bytes.count < 4096 {
+                let count = stream.read(&buffer, maxLength: min(buffer.count, 4096 - bytes.count))
+                if count <= 0 { break }
+                bytes.append(contentsOf: buffer.prefix(count))
+            }
+            stream.close()
+            body = bytes
+        }
+        let entry = HarnessRequest(path: request.url?.path ?? "", bearer: request.value(forHTTPHeaderField: "Authorization") ?? "", body: body)
         stateLock.withLock { self.entry = entry }
-        let route = (request.httpMethod == "GET" && [HarnessHTTP.memberPath, HarnessHTTP.workspacePath].contains(entry.path)) ||
-            (request.httpMethod == "POST" && entry.path == HarnessHTTP.proximityPath)
+        let route = (request.httpMethod == "GET" && [HarnessHTTP.memberPath, HarnessHTTP.workspacePath,
+                                                    HarnessHTTP.presencePrefix + "nearby"].contains(entry.path)) ||
+            (request.httpMethod == "POST" && [HarnessHTTP.proximityPath, HarnessHTTP.presencePrefix + "checkin",
+                                              HarnessHTTP.presencePrefix + "resolve",
+                                              HarnessHTTP.presencePrefix + "check" + "out"].contains(entry.path))
         let valid = request.url?.scheme == "https" && request.url?.host == "core.kodera.test" && route &&
             ["Bearer synthetic-G1", "Bearer synthetic-G2"].contains(entry.bearer)
         let accepting = scenario.record(entry, valid: valid)
@@ -141,7 +164,7 @@ private final class HarnessProtocol: URLProtocol, @unchecked Sendable {
             await entry.gate.wait()
             if !stateLock.withLock({ stopped }) {
                 if let url = request.url,
-                   let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil,
+                   let response = HTTPURLResponse(url: url, statusCode: entry.path == HarnessHTTP.presencePrefix + "checkin" ? 201 : 200, httpVersion: nil,
                                                   headerFields: ["Content-Type": "application/json"]) {
                     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
                     client?.urlProtocol(self, didLoad: scenario.body(for: entry))
@@ -163,6 +186,7 @@ private final class HarnessHTTP: @unchecked Sendable {
     static let organisation = "6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f"
     static let memberPath = "/api/v1/me"
     static let workspacePath = "/api/v1/organisations/\(organisation)/workspace"
+    static let presencePrefix = "/api/v1/proximity/"
     static let proximityPath = "/api/v1/proximity/bootstrap"
     private let lock = NSLock()
     private var queued: [HarnessRequest] = []
@@ -171,6 +195,8 @@ private final class HarnessHTTP: @unchecked Sendable {
     private var workers: [Task<Void, Never>] = []
     private var invalid = 0
     private var closing = false
+    private var hasNamedProximityChannel = true
+    func useFallbackChannel() { lock.withLock { hasNamedProximityChannel = false } }
     var all: [HarnessRequest] { lock.withLock { entries } }
     var invalidCount: Int { lock.withLock { invalid } }
     var tasks: [Task<Void, Never>] { lock.withLock { workers } }
@@ -179,6 +205,15 @@ private final class HarnessHTTP: @unchecked Sendable {
         entry.registered.finish()
     }
     func record(_ entry: HarnessRequest, valid: Bool) -> Bool {
+        if entry.path.hasPrefix(Self.presencePrefix), entry.path != Self.proximityPath {
+            let accepting = lock.withLock {
+                entries.append(entry)
+                if !valid { invalid += 1 }
+                return !closing
+            }
+            entry.gate.release()
+            return accepting
+        }
         let pending: (Bool, CheckedContinuation<HarnessRequest?, Never>?) = lock.withLock {
             entries.append(entry)
             if !valid { invalid += 1 }
@@ -221,14 +256,36 @@ private final class HarnessHTTP: @unchecked Sendable {
             {"workspace_id":"0192f3a4-5b6c-7d8e-9f01-23456789abcd","event_scope":"default","epoch_mac_key":"\(String(repeating: "ab", count: 32))","epoch":\(epoch),"epoch_expires_at":\((epoch + 1) * 900),"epoch_rotation_seconds":900}
             """.utf8)
         }
+        if entry.path.hasPrefix(Self.presencePrefix) {
+            let expiry = ProximityBounds.currentUnixSeconds() + 1800
+            if entry.path.hasSuffix("checkin") {
+                let fields = entry.body.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                let ttl = fields?["ttl_seconds"] as? UInt64 ?? 1800
+                return Data("""
+                {"workspace_id":"0192f3a4-5b6c-7d8e-9f01-23456789abcd","event_scope":"default","handle":"g1-member","status_note":"","rolling_pseudonym":"0123456789abcdef","epoch":\(ProximityBounds.currentUnixSeconds() / 900),"ttl_seconds":\(ttl),"expires_at":\(expiry),"gps_persisted":false}
+                """.utf8)
+            }
+            if entry.path.hasSuffix("nearby") || entry.path.hasSuffix("resolve") {
+                let own = entry.path.hasSuffix("nearby") ? "\"self\":{\"handle\":\"g1-member\",\"status_note\":\"\",\"expires_in_seconds\":1800,\"expires_at\":\(expiry)}," : ""
+                return Data("""
+                {"workspace_id":"0192f3a4-5b6c-7d8e-9f01-23456789abcd","event_scope":"default",\(own)"peers":[{"handle":"nearby-member","status_note":"Here","rolling_pseudonym":"fedcba9876543210","transport":"hybrid","distance_band":"near","expires_in_seconds":1800,"expires_at":\(expiry)}]}
+                """.utf8)
+            }
+            return Data("{}".utf8)
+        }
         let label = entry.bearer.hasSuffix("G2") ? "G2" : "G1"
         if entry.path == Self.memberPath {
             return Data("""
             {"id":"11111111-2222-4333-8444-555555555555","email":"member@example.test","display_name":"\(label) Member","organisations":[{"organisation":{"id":"\(Self.organisation)","slug":"example","name":"Synthetic organisation","realm":"example"},"role":"org_owner","state":"active"}]}
             """.utf8)
         }
+        let proximityName = lock.withLock { hasNamedProximityChannel } ? "PROXIMITY" : "Another channel"
         return Data("""
-        {"organisation_id":"\(Self.organisation)","state":"initialised","setup":{"state":"ready","reason":null},"can_initialise":false,"id":"0192f3a4-5b6c-7d8e-9f01-23456789abcd","categories":[{"id":"0192f3a4-5b6c-7d8e-9f01-23456789abce","name":"\(label) Section","template_key":null,"channels":[]}],"uncategorised_channels":[]}
+        {"organisation_id":"\(Self.organisation)","state":"initialised","setup":{"state":"ready","reason":null},"can_initialise":false,"id":"0192f3a4-5b6c-7d8e-9f01-23456789abcd","categories":[{"id":"0192f3a4-5b6c-7d8e-9f01-23456789abce","name":"\(label) Section","template_key":null,"channels":[]}],"uncategorised_channels":[
+        {"id":"0192f3a4-5b6c-7d8e-9f01-23456789abcf","kind":"text","name":"General","template_key":null,"topic":"","lifecycle":"active","room_state":"ready"},
+        {"id":"0192f3a4-5b6c-7d8e-9f01-23456789abd0","kind":"text","name":"\(proximityName)","template_key":null,"topic":"","lifecycle":"active","room_state":"ready"},
+        {"id":"0192f3a4-5b6c-7d8e-9f01-23456789abd1","kind":"audio","name":"Old audio","template_key":null,"topic":"","lifecycle":"archived","room_state":"ready"},
+        {"id":"0192f3a4-5b6c-7d8e-9f01-23456789abd2","kind":"audio","name":"Audio","template_key":null,"topic":"","lifecycle":"active","room_state":"ready"}]}
         """.utf8)
     }
 }
@@ -249,6 +306,24 @@ private final class HarnessFactory {
         requesters.append(requester)
         return requester
     }
+}
+
+@MainActor
+private final class HarnessGattDriver: ProximityGattRadioDriver {
+    var onPeerTokenObserved: (@MainActor (Data, Int) -> Void)?
+    func startAdvertisingAndScanning(ephemeralToken: Data) throws {
+        throw ProximityRadioAdapterError.bluetoothUnavailable
+    }
+    func stopAll() {}
+}
+
+@MainActor
+private final class HarnessBonjourDriver: ProximityBonjourLanDriver {
+    var onPeerTxtObserved: (@MainActor ([String: String]) -> Void)?
+    func startAdvertisingAndBrowsing(txtRecord: [String: String], quicPort: UInt16) throws {
+        throw ProximityRadioAdapterError.bonjourUnavailable
+    }
+    func stopAll() {}
 }
 
 @MainActor
@@ -279,7 +354,10 @@ private final class AppHarness {
                                       backend: backend, revocationWait: revocationWait)
         factory = HarnessFactory(service: service)
         model = AppSessionModel(configuration: configuration, service: service, store: store, defaults: defaults,
-                                channels: channels, requesterFactory: factory.make)
+                                channels: channels, requesterFactory: factory.make,
+                                conversationTransportFactory: { _, _ in nil },
+                                proximityRadioSession: VoluntaryProximityRadioSession(
+                                    gattDriver: HarnessGattDriver(), bonjourDriver: HarnessBonjourDriver()))
         HarnessProtocol.install(http)
         model.setForeground(true)
     }
@@ -305,9 +383,9 @@ private final class AppHarness {
     }
     func processed(_ task: Task<Void, Never>) async throws { try await wait(capture(task)) }
     func start() async throws { try await processed(Task { await model.start() }) }
-    func signIn() async throws {
+    func signIn(prompt: AuthPrompt? = nil) async throws {
         XCTAssertTrue(model.canSignIn)
-        model.signIn(issuer: Self.issuer)
+        model.signIn(issuer: Self.issuer, prompt: prompt)
         XCTAssertEqual(model.phase, .signingIn)
         try await processed(try XCTUnwrap(model.signInTask))
     }
@@ -355,6 +433,7 @@ private final class AppHarness {
         http.releaseAll()
         http.cancelWaiting()
         model.setForeground(false)
+        await model.proximityDepartureTask?.value
         for requester in factory.requesters { requester.invalidate() }
         var firstError: (any Error)?
         for (_, done) in observations {
@@ -448,7 +527,9 @@ final class AppSessionModelTests: XCTestCase {
 
     func testPublicActionsAndForegroundReuse() async throws {
         try await exercise { f in
-            f.markInstalled(); try await f.start(); try await f.signIn(); try await f.load("G1")
+            f.markInstalled(); try await f.start(); try await f.signIn(prompt: .create); try await f.load("G1")
+            let calls = await f.backend.snapshot()
+            XCTAssertEqual(calls.prompts, [.create])
             let first = try XCTUnwrap(f.factory.requesters.first)
             f.model.setForeground(false); f.model.setForeground(true)
             try await f.load("G1")
@@ -577,13 +658,19 @@ final class ProximityCompositionTests: XCTestCase {
         throw HarnessFailure()
     }
 
-    func testExplicitConsentBindsWorkspaceMaterialAndBackgroundClearsItWithoutScanning() async throws {
+    func testActivationMergesBrokerPeersAndLeaveAndBackgroundRemovePresence() async throws {
         try await exercise { fixture in
             try await fixture.start()
             try await fixture.signIn()
             try await fixture.load("G1")
+            XCTAssertTrue(fixture.model.canActivateProximity)
+            fixture.model.leaveProximitySession()
+            await fixture.model.proximityDepartureTask?.value
+            XCTAssertFalse(fixture.http.all.contains(where: { $0.path.hasPrefix(HarnessHTTP.presencePrefix) }))
             XCTAssertNil(fixture.model.proximityRadioSession.organisationId)
-            fixture.model.prepareProximity()
+            fixture.model.proximityRadioSession.selectedDuration = .minutes15
+            fixture.model.proximityRadioSession.statusNote = "Available"
+            fixture.model.activateProximity()
             let request = try await fixture.next(HarnessHTTP.proximityPath, token: "G1")
             request.gate.release()
             try await fixture.wait(request.finished)
@@ -591,11 +678,73 @@ final class ProximityCompositionTests: XCTestCase {
             XCTAssertNil(fixture.model.proximityPreparationErrorKey)
             XCTAssertEqual(fixture.model.proximityRadioSession.organisationId, "0192f3a4-5b6c-7d8e-9f01-23456789abcd")
             XCTAssertTrue(fixture.model.proximityRadioSession.hasForegroundConsent)
+            XCTAssertTrue(fixture.model.proximityRadioSession.isSessionActive)
+            XCTAssertNotNil(fixture.model.proximityRadioSession.lastRadioWarning)
+            for _ in 0..<500 {
+                if !fixture.model.proximityRadioSession.peers.isEmpty { break }
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            XCTAssertEqual(fixture.model.proximityRadioSession.peers.first?.handle, "nearby-member")
+            let requests = fixture.http.all
+            let presence = try XCTUnwrap(requests.first(where: { $0.path.hasSuffix("checkin") }))
+            let fields = try XCTUnwrap(JSONSerialization.jsonObject(with: try XCTUnwrap(presence.body)) as? [String: Any])
+            XCTAssertNil(fields["handle"])
+            XCTAssertEqual(fields["status_note"] as? String, "Available")
+            XCTAssertTrue((899...900).contains(try XCTUnwrap(fields["ttl_seconds"] as? UInt64)))
+            fixture.model.leaveProximitySession()
+            XCTAssertFalse(fixture.model.isPreparingProximity)
+            XCTAssertNil(fixture.model.proximityPreparationErrorKey)
             XCTAssertFalse(fixture.model.proximityRadioSession.isSessionActive)
+            await fixture.model.proximityDepartureTask?.value
+            XCTAssertTrue(fixture.model.proximityRadioSession.peers.isEmpty)
+            let count = fixture.http.all.count
+            try await Task.sleep(for: .milliseconds(30))
+            XCTAssertEqual(fixture.http.all.count, count)
+            fixture.model.prepareProximity()
+            let restarted = try await fixture.next(HarnessHTTP.proximityPath, token: "G1")
+            restarted.gate.release()
+            try await fixture.wait(restarted.finished)
+            try await awaitPreparation(fixture.model)
+            XCTAssertTrue(fixture.model.proximityRadioSession.isSessionActive)
             fixture.model.setForeground(false)
+            await fixture.model.proximityDepartureTask?.value
             XCTAssertNil(fixture.model.proximityRadioSession.organisationId)
             XCTAssertFalse(fixture.model.proximityRadioSession.hasForegroundConsent)
             XCTAssertNil(fixture.model.proximityRadioSession.activeTokenHex)
+            fixture.model.proximityRadioSession.statusNote = "Still typed"
+            fixture.model.signOut()
+            try await fixture.processed(try XCTUnwrap(fixture.model.signOutTask))
+            XCTAssertEqual(fixture.model.proximityRadioSession.statusNote, "")
+        }
+    }
+
+    func testProximityActionsOpenNamedTextThenFallbackAndFirstActiveAudio() async throws {
+        try await exercise { fixture in
+            try await fixture.start()
+            try await fixture.signIn()
+            try await fixture.load("G1")
+            let peer = DiscoveredProximityPeer(id: "fedcba9876543210", handle: "nearby-member", statusNote: "",
+                distanceBand: .near, viaBonjourLan: true, rssiDbm: nil, observedAtUnixSeconds: ProximityBounds.currentUnixSeconds())
+            XCTAssertEqual(fixture.model.proximityTextChannel?.name, "PROXIMITY")
+            XCTAssertEqual(fixture.model.proximityAudioChannel?.name, "Audio")
+            fixture.model.openProximityThread(for: peer)
+            XCTAssertEqual(fixture.model.activeConversation?.scope.channelId, "0192f3a4-5b6c-7d8e-9f01-23456789abd0")
+            fixture.model.startProximityCall(for: peer)
+            XCTAssertEqual(fixture.model.activeConversation?.scope.channelId, "0192f3a4-5b6c-7d8e-9f01-23456789abd2")
+            fixture.http.useFallbackChannel()
+            fixture.model.retryChannels()
+            try await fixture.load("G1")
+            XCTAssertEqual(fixture.model.proximityTextChannel?.name, "General")
+            fixture.model.openProximityThread(for: peer)
+            XCTAssertEqual(fixture.model.activeConversation?.scope.channelId, "0192f3a4-5b6c-7d8e-9f01-23456789abcf")
+            fixture.model.proximityRadioSession.statusNote = "Switching org"
+            fixture.model.selectOrganisation(id: HarnessHTTP.organisation, slug: "example")
+            XCTAssertEqual(fixture.model.proximityRadioSession.statusNote, "")
+            fixture.model.signOut()
+            try await fixture.processed(try XCTUnwrap(fixture.model.signOutTask))
+            fixture.model.openProximityThread(for: peer)
+            fixture.model.startProximityCall(for: peer)
+            XCTAssertNil(fixture.model.activeConversation)
         }
     }
 

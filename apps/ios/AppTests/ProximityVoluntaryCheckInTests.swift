@@ -53,6 +53,8 @@ final class ProximityVoluntaryCheckInTests: XCTestCase {
             ProximityVoluntaryPresentation.durationKey(for: .hours2),
             "proximity.voluntary_note_label",
             "proximity.voluntary_note_placeholder",
+            "proximity.voluntary_note_audience",
+            "proximity.voluntary_workspace_pending",
             "proximity.voluntary_consent_grant",
             "proximity.voluntary_start",
             "proximity.voluntary_leave",
@@ -64,9 +66,15 @@ final class ProximityVoluntaryCheckInTests: XCTestCase {
             ProximityVoluntaryPresentation.distanceBandKey(for: .near),
             ProximityVoluntaryPresentation.distanceBandKey(for: .ambient),
             "proximity.voluntary_lan_badge",
+            "proximity.voluntary_checked_in_badge",
             "proximity.voluntary_open_thread",
             "proximity.voluntary_start_call",
-        ]
+            "proximity.voluntary_activate",
+            "proximity.voluntary_activate_hint",
+            "proximity.voluntary_leave_hint",
+            ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: true),
+            ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: false),
+        ] + ProximityVoluntaryPresentation.Transport.allCases.map(ProximityVoluntaryPresentation.transportKey(for:))
 
         for key in allKeys {
             let localized = NSLocalizedString(key, comment: "")
@@ -130,5 +138,95 @@ final class ProximityVoluntaryCheckInTests: XCTestCase {
         XCTAssertTrue(session.peers.isEmpty)
         XCTAssertEqual(gatt.stopCount, gattStopsBeforeLeave + 1)
         XCTAssertEqual(bonjour.stopCount, bonjourStopsBeforeLeave + 1)
+    }
+
+    func testTransportBadgesSeparateBluetoothLocalNetworkAndWorkspaceRelay() {
+        func peer(rssi: Int?, lan: Bool) -> DiscoveredProximityPeer {
+            DiscoveredProximityPeer(id: "0123456789abcdef", handle: "prox-01234567", statusNote: "",
+                                    distanceBand: .near, viaBonjourLan: lan, rssiDbm: rssi,
+                                    observedAtUnixSeconds: 1_760_000_000)
+        }
+        XCTAssertEqual(ProximityVoluntaryPresentation.transports(for: peer(rssi: -60, lan: false)), [.bluetooth])
+        XCTAssertEqual(ProximityVoluntaryPresentation.transports(for: peer(rssi: nil, lan: true)), [.localNetwork])
+        XCTAssertEqual(ProximityVoluntaryPresentation.transports(for: peer(rssi: -60, lan: true)),
+                       [.bluetooth, .localNetwork])
+        XCTAssertEqual(ProximityVoluntaryPresentation.transports(for: peer(rssi: nil, lan: false)), [.workspace])
+        XCTAssertEqual(ProximityVoluntaryPresentation.distanceBadgeKey(for: peer(rssi: -60, lan: false)),
+                       "proximity.voluntary_band_near")
+        XCTAssertEqual(ProximityVoluntaryPresentation.distanceBadgeKey(for: peer(rssi: nil, lan: true)),
+                       "proximity.voluntary_checked_in_badge")
+        XCTAssertEqual(ProximityVoluntaryPresentation.distanceBadgeKey(for: peer(rssi: nil, lan: false)),
+                       "proximity.voluntary_checked_in_badge")
+        XCTAssertNotEqual(ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: true),
+                          ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: false))
+    }
+
+    func testRadarPulseRunsOnlyForAnActiveSessionWithoutReducedMotion() {
+        XCTAssertNotNil(ProximityVoluntaryPresentation.pulsePeriod(isSessionActive: true, reduceMotion: false))
+        XCTAssertNil(ProximityVoluntaryPresentation.pulsePeriod(isSessionActive: true, reduceMotion: true))
+        XCTAssertNil(ProximityVoluntaryPresentation.pulsePeriod(isSessionActive: false, reduceMotion: false))
+        XCTAssertNil(ProximityVoluntaryPresentation.pulsePeriod(isSessionActive: false, reduceMotion: true))
+        XCTAssertGreaterThan(ProximityVoluntaryPresentation.pulsePeriod(isSessionActive: true, reduceMotion: false) ?? 0, 0)
+    }
+
+    func testOneTapActivationPrefersHostActivationThenPreparationAndLeaveRoutesToKillSwitch() throws {
+        let session = VoluntaryProximityRadioSession(gattDriver: HostedTestGattDriver(),
+                                                     bonjourDriver: HostedTestBonjourDriver())
+        var activations = 0
+        var preparations = 0
+        var leaves = 0
+
+        ProximityVoluntaryCheckInView(session: session, onPrepare: { preparations += 1 },
+                                      onActivate: { activations += 1 }).activatePresence()
+        XCTAssertEqual(activations, 1)
+        XCTAssertEqual(preparations, 0)
+
+        ProximityVoluntaryCheckInView(session: session, onPrepare: { preparations += 1 }).activatePresence()
+        XCTAssertEqual(preparations, 1)
+
+        ProximityVoluntaryCheckInView(session: session, onLeave: { leaves += 1 }).leavePresence()
+        XCTAssertEqual(leaves, 1)
+        XCTAssertFalse(session.isSessionActive)
+    }
+
+    func testOneTapActivationWithoutHostCallbacksGrantsConsentAndStartsProvisionedSession() throws {
+        let gatt = HostedTestGattDriver()
+        let bonjour = HostedTestBonjourDriver()
+        let session = VoluntaryProximityRadioSession(gattDriver: gatt, bonjourDriver: bonjour)
+        let unprovisioned = ProximityVoluntaryCheckInView(session: session)
+        XCTAssertFalse(unprovisioned.canActivate, "Nothing to start before provisioning or a host preparation")
+        XCTAssertTrue(ProximityVoluntaryCheckInView(session: session, canPrepare: true).canActivate)
+        XCTAssertFalse(ProximityVoluntaryCheckInView(session: session, isPreparing: true, canPrepare: true).canActivate)
+
+        try session.provision(
+            organisationId: orgId,
+            scopeTag: "paris-hub",
+            workspaceMasterKey: masterKey,
+            deviceSeed: localSeed
+        )
+        let view = ProximityVoluntaryCheckInView(session: session, statusNoteIsShared: true)
+        XCTAssertTrue(view.canActivate)
+        XCTAssertFalse(session.hasForegroundConsent)
+
+        view.activatePresence()
+        XCTAssertTrue(session.hasForegroundConsent)
+        XCTAssertTrue(session.isSessionActive)
+        XCTAssertEqual(gatt.startedTokens.count, 1)
+        XCTAssertEqual(bonjour.startedTxtRecords.count, 1)
+
+        view.leavePresence()
+        XCTAssertFalse(session.isSessionActive)
+        XCTAssertTrue(session.peers.isEmpty)
+    }
+
+    func testProximityQuickCardSubtitleFollowsSessionAndPeers() {
+        XCTAssertEqual(ProximityQuickCard.subtitleKey(isSessionActive: false, peerCount: 3), "workspace.proximity_card_idle")
+        XCTAssertEqual(ProximityQuickCard.subtitleKey(isSessionActive: true, peerCount: 0), "workspace.proximity_card_active")
+        XCTAssertEqual(ProximityQuickCard.subtitleKey(isSessionActive: true, peerCount: 2), "workspace.proximity_card_peers")
+        for key in ["workspace.proximity_card_idle", "workspace.proximity_card_active", "workspace.proximity_card_peers",
+                    "workspace.proximity_card_title", "workspace.proximity_card_hint", "workspace.tab_channels",
+                    "workspace.tab_proximity", "workspace.tab_profile", "workspace.refresh"] {
+            XCTAssertNotEqual(NSLocalizedString(key, comment: ""), key, "Missing localization in bundle for \(key)")
+        }
     }
 }

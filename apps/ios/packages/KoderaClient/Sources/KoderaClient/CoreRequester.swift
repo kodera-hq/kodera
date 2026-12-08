@@ -167,7 +167,7 @@ public actor CoreRequester {
         idempotencyKey: String?
     ) async -> CoreReply {
         guard Self.staysOnOrigin(path),
-              let encodedQuery = Self.encodeAdmittedQuery(query),
+              let encodedQuery = Self.encodeAdmittedQuery(query, path: path),
               Self.admitsIdempotencyKey(idempotencyKey),
               let url = URL(string: origin + path + encodedQuery) else { return .pathRefused }
         guard !closed.isClosed else { return .transport(.other) }
@@ -227,14 +227,23 @@ public actor CoreRequester {
         }
     }
 
-    static func encodeAdmittedQuery(_ query: [(String, String)]) -> String? {
+    static func encodeAdmittedQuery(_ query: [(String, String)], path: String? = nil) -> String? {
         guard !query.isEmpty else { return "" }
+        if path == "/api/v1/proximity/nearby", query.contains(where: { !["workspace_id", "event_scope"].contains($0.0) }) { return nil }
         var seen: Set<String> = []
         var parts: [String] = []
         parts.reserveCapacity(query.count)
         for (name, value) in query {
             guard seen.insert(name).inserted else { return nil }
             switch name {
+            case "workspace_id":
+                guard path == "/api/v1/proximity/nearby", TrustPolicy.canonicalNonNilUUID(value) else { return nil }
+                parts.append(name + "=" + value)
+            case "event_scope":
+                guard path == "/api/v1/proximity/nearby", (1...32).contains(value.utf8.count),
+                      value.utf8.first.map({ (97...122).contains($0) || (48...57).contains($0) }) == true,
+                      value.utf8.allSatisfy({ (97...122).contains($0) || (48...57).contains($0) || $0 == 95 || $0 == 45 }) else { return nil }
+                parts.append(name + "=" + value)
             case "cursor":
                 let bytes = Array(value.utf8)
                 guard (1...512).contains(bytes.count) else { return nil }

@@ -6,12 +6,20 @@ import KoderaClient
 final class OrganisationEntryModel: ObservableObject {
     @Published private(set) var organisationSlug = ""
     @Published private(set) var state: AnonymousDiscoveryState = .editing
+    /// The one-tap Community entry runs beside the manual form: its progress and failure never
+    /// overwrite what the member typed under "Join another workspace".
+    @Published private(set) var quickEntryBusy = false
+    @Published private(set) var quickEntryErrorKey: String? = nil
+    /// The canonical slug of the public Community organisation. A slug, not an origin: discovery
+    /// still resolves its realm and issuer, and admits that issuer against the configured origins.
+    static let communitySlug = "community"
     private let configuration: AppConfiguration
     private var stateMachine = DiscoveryState()
     private var client: CoreDiscoveryClient?
     private var lookupTask: Task<Void, Never>?
     private var currentTicket: DiscoveryTicket?
     private var closeTask: Task<Void, Never>?
+    private var quickEntryTask: Task<Void, Never>?
     private var isActive = false
 
     init(configuration: AppConfiguration) {
@@ -19,18 +27,21 @@ final class OrganisationEntryModel: ObservableObject {
         if configuration.discoveryConfiguration == nil { present(.notConfigured) }
     }
 
-    deinit { lookupTask?.cancel() }
+    deinit {
+        lookupTask?.cancel()
+        quickEntryTask?.cancel()
+    }
 
     var isLoading: Bool { if case .loading = state { true } else { false } }
     var canLookup: Bool {
-        isActive && client != nil && !isLoading && canonicalSlug
+        isActive && client != nil && !isLoading && normalizedQuery != nil
     }
-    private var canonicalSlug: Bool {
-        let bytes = Array(organisationSlug.utf8)
-        let alphanumeric: (UInt8) -> Bool = { (48...57).contains($0) || (97...122).contains($0) }
-        guard (5...20).contains(bytes.count), let first = bytes.first, let last = bytes.last,
-              alphanumeric(first), alphanumeric(last) else { return false }
-        return bytes.allSatisfy { alphanumeric($0) || $0 == 45 }
+    /// What the typed text resolves to: a pasted workspace address becomes its slug, an email stays an email.
+    var normalizedQuery: DiscoveryQuery? { Self.normalizedQuery(from: organisationSlug) }
+    /// The slug a pasted address resolves to, shown only when it differs from what was typed.
+    var resolvedSlugPreview: String? {
+        guard case let .slug(slug)? = normalizedQuery, slug != organisationSlug else { return nil }
+        return slug
     }
     var candidates: [AnonymousOrganisationMetadata] {
         if case let .choosing(values) = state { values } else { [] }
@@ -54,7 +65,9 @@ final class OrganisationEntryModel: ObservableObject {
             "discovery.status_unavailable"
         }
     }
-    var messageKey: String {
+    var messageKey: String { Self.messageKey(for: presentation) }
+
+    static func messageKey(for presentation: DiscoveryPresentation) -> String {
         switch presentation {
         case .ready: "discovery.ready"
         case .searching: "discovery.loading"
@@ -78,6 +91,64 @@ final class OrganisationEntryModel: ObservableObject {
         }
     }
 
+    /// Normalises what a member types or pastes into one discovery query, locally and without parsing a URL:
+    /// - text holding `@` is an email (trimmed); Core matches its domain against verified organisation domains;
+    /// - anything else is lowercased, stripped of a scheme, path and port, and a workspace host
+    ///   (`atelier.kodera.io`, `www.atelier.example`) is reduced to its first label.
+    /// The result must still be a canonical slug or an approved-looking email, or there is nothing to send.
+    static func normalizedQuery(from raw: String) -> DiscoveryQuery? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        // A scheme ends in ":" before its double slash; splitting on "/" drops both the scheme and any path.
+        // Only treat the input as a pasted workspace URL/path when the first host segment carries a dot before "@".
+        let components = trimmed.lowercased().split(separator: "/", omittingEmptySubsequences: true)
+        if trimmed.contains("/"),
+           let host = components.first(where: { !$0.hasSuffix(":") }),
+           !host.contains("@") {
+            let hostWithoutPort = host.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first ?? host
+            var labels = hostWithoutPort.split(separator: ".", omittingEmptySubsequences: false)
+            let isDnsLabel: (Substring) -> Bool = { label in
+                !label.isEmpty && label.utf8.allSatisfy { (97...122).contains($0) || (48...57).contains($0) || $0 == 45 }
+            }
+            if labels.count >= 2, labels.allSatisfy(isDnsLabel) {
+                if labels.first == "www" { labels.removeFirst() }
+                guard let first = labels.first else { return nil }
+                let slug = String(first)
+                return canonicalSlug(slug) ? .slug(slug) : nil
+            }
+        }
+        if trimmed.contains("@") {
+            return plausibleEmail(trimmed) ? .email(trimmed) : nil
+        }
+        guard let host = components.first(where: { !$0.hasSuffix(":") }) else { return nil }
+        let hostWithoutPort = host.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false).first ?? host
+        var labels = hostWithoutPort.split(separator: ".", omittingEmptySubsequences: true)
+        if labels.count > 1, labels.first == "www" { labels.removeFirst() }
+        guard let first = labels.first else { return nil }
+        let slug = String(first)
+        return canonicalSlug(slug) ? .slug(slug) : nil
+    }
+
+    /// The bounds Core applies to `RealmDiscoveryRequest.slug`; the client re-checks before sending.
+    static func canonicalSlug(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        let alphanumeric: (UInt8) -> Bool = { (48...57).contains($0) || (97...122).contains($0) }
+        guard (5...20).contains(bytes.count), let first = bytes.first, let last = bytes.last,
+              alphanumeric(first), alphanumeric(last) else { return false }
+        return bytes.allSatisfy { alphanumeric($0) || $0 == 45 }
+    }
+
+    /// A cheap shape check so the Search button reflects what will be sent; the discovery client applies
+    /// Core's exact email grammar and answers `invalidInput` for anything it refuses.
+    private static func plausibleEmail(_ value: String) -> Bool {
+        let bytes = Array(value.utf8)
+        guard (3...254).contains(bytes.count), bytes.allSatisfy({ $0 > 32 && $0 < 127 }) else { return false }
+        let parts = value.split(separator: "@", omittingEmptySubsequences: false)
+        guard parts.count == 2, (1...64).contains(parts[0].utf8.count) else { return false }
+        let domain = parts[1].split(separator: ".", omittingEmptySubsequences: false)
+        return domain.count >= 2 && domain.allSatisfy { !$0.isEmpty }
+    }
+
     func activate() {
         isActive = true
         guard configuration.discoveryConfiguration != nil else { present(.notConfigured); return }
@@ -87,6 +158,7 @@ final class OrganisationEntryModel: ObservableObject {
     func deactivate() {
         isActive = false
         cancelWork()
+        cancelQuickEntry()
         stateMachine.reset()
         publish()
         guard closeTask == nil, let retired = client else { return }
@@ -119,19 +191,88 @@ final class OrganisationEntryModel: ObservableObject {
     func lookup() {
         guard isActive, let client else { present(.notConfigured); return }
         guard !isLoading else { return }
-        guard canonicalSlug else { present(.invalidInput); return }
+        guard let query = normalizedQuery else { present(.invalidInput); return }
         cancelWork()
         let ticket = stateMachine.begin()
         currentTicket = ticket
-        let slug = organisationSlug
         publish()
         lookupTask = Task { [weak self, client] in
-            let outcome = await client.discover(slug: slug)
+            let outcome = await client.discover(query)
             guard let self, !Task.isCancelled, self.isActive, self.currentTicket == ticket else { return }
             self.currentTicket = nil
             self.stateMachine.receive(outcome, for: ticket)
             self.publish()
             self.lookupTask = nil
+        }
+    }
+
+    /// One tap into the public Community organisation: discovers `community`, and hands the admitted
+    /// organisation (with the requested prompt, `.create` for registration) to `onVerified` to start sign-in.
+    /// A Community organisation already found by the form is used as is, without a second request.
+    func startCommunityAccess(
+        prompt: AuthPrompt? = nil,
+        onVerified: @escaping @MainActor (AnonymousOrganisationMetadata, AuthPrompt?) -> Void
+    ) {
+        guard !quickEntryBusy else { return }
+        quickEntryErrorKey = nil
+        if let known = Self.communityOrganisation(in: state) {
+            onVerified(known, prompt)
+            return
+        }
+        guard isActive, let client else {
+            quickEntryErrorKey = Self.messageKey(for: .notConfigured)
+            return
+        }
+        quickEntryBusy = true
+        quickEntryTask = Task { [weak self, client] in
+            let outcome = await client.discover(slug: Self.communitySlug)
+            guard let self, !Task.isCancelled, self.isActive else { return }
+            self.quickEntryTask = nil
+            self.quickEntryBusy = false
+            switch Self.communityResolution(outcome) {
+            case let .verified(organisation): onVerified(organisation, prompt)
+            case let .failed(key): self.quickEntryErrorKey = key
+            case .cancelled: break
+            }
+        }
+    }
+
+    func cancelQuickEntry() {
+        quickEntryTask?.cancel()
+        quickEntryTask = nil
+        quickEntryBusy = false
+    }
+
+    enum CommunityResolution: Equatable {
+        case verified(AnonymousOrganisationMetadata)
+        case failed(String)
+        case cancelled
+    }
+
+    /// Only the organisation whose canonical slug is `community` is accepted: a lookup answering with
+    /// another organisation, or none, is reported rather than signed into.
+    static func communityResolution(_ outcome: AnonymousDiscoveryOutcome) -> CommunityResolution {
+        switch outcome {
+        case let .result(.single(organisation)):
+            organisation.organisationSlug == communitySlug
+                ? .verified(organisation) : .failed(messageKey(for: .noOrganisation))
+        case let .result(.multiple(organisations)):
+            organisations.first { $0.organisationSlug == communitySlug }
+                .map(CommunityResolution.verified) ?? .failed(messageKey(for: .noOrganisation))
+        case .result(.noMatch):
+            .failed(messageKey(for: .noOrganisation))
+        case let .failure(failure):
+            .failed(messageKey(for: DiscoveryPresentation(.unavailable(failure))))
+        case .cancelled:
+            .cancelled
+        }
+    }
+
+    private static func communityOrganisation(in state: AnonymousDiscoveryState) -> AnonymousOrganisationMetadata? {
+        switch state {
+        case let .selected(organisation) where organisation.organisationSlug == communitySlug: organisation
+        case let .choosing(organisations): organisations.first { $0.organisationSlug == communitySlug }
+        default: nil
         }
     }
 
