@@ -55,6 +55,33 @@ private class ClosingTokens(private val onForcedRefresh: Boolean) : AccessTokenP
  * reads the body.
  */
 class CoreRequesterTests {
+    @Test fun proximityQueriesAreAdmittedOnlyForNearbyAndBeforeTokenAccess() {
+        val workspace = "11111111-1111-4111-8111-111111111111"
+        val tokens = FakeTokens()
+        WireFixture(reply = { WireReply(200) }).use { wire ->
+            CoreRequester("https://core.test", tokens, wire.route(), Fixtures.COLD_START_MILLIS).use { requester ->
+                val nearby = "/api/v1/proximity/nearby"
+                val invalid = listOf(
+                    "/api/v1/me" to listOf("workspace_id" to workspace),
+                    "/api/v1/me" to listOf("event_scope" to "default"),
+                    nearby to listOf("workspace_id" to "00000000-0000-0000-0000-000000000000"),
+                    nearby to listOf("workspace_id" to workspace.uppercase().replace("1111", "AAAA")),
+                    nearby to listOf("workspace_id" to workspace, "workspace_id" to workspace),
+                    nearby to listOf("limit" to "10"), nearby to listOf("cursor" to "page"),
+                    nearby to listOf("latitude" to "0"),
+                ) + listOf("", "A", "_first", "-first", "a.b", "a:b", "a b", "a".repeat(33), "é").map {
+                    nearby to listOf("event_scope" to it)
+                }
+                invalid.forEach { (path, query) -> assertEquals(CoreReply.PathRefused, requester.get(path, query) { it.code }) }
+                assertEquals(0, tokens.requested.get())
+                assertTrue(wire.requests.isEmpty())
+                assertEquals(CoreReply.Answered(200), requester.get(nearby,
+                    listOf("workspace_id" to workspace, "event_scope" to "event_01-a")) { it.code })
+                assertEquals(1, wire.requests.size)
+            }
+        }
+    }
+
     private val headers = listOf("Content-Type" to "application/json", "Cache-Control" to "no-store")
     private fun ok() = WireReply(200, """{"synthetic":true}""".toByteArray(), headers)
     private fun status(code: Int) = WireReply(code, """{"type":"about:blank","status":$code}""".toByteArray(),

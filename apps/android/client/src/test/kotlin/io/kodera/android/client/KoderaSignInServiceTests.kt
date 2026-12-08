@@ -24,6 +24,7 @@ import javax.crypto.SecretKey
 internal class FakeBackend(@Volatile var authorizeResult: () -> StoredGrant) : AuthorizationBackend {
     val refreshResults = CopyOnWriteArrayList<() -> FreshToken>()
     val authorized = CopyOnWriteArrayList<AdmittedIssuer>()
+    val prompts = CopyOnWriteArrayList<AuthPrompt?>()
     val refreshes = CopyOnWriteArrayList<Pair<StoredGrant, Boolean>>()
     val revoked = CopyOnWriteArrayList<StoredGrant>()
     private val inFlight = AtomicInteger()
@@ -32,6 +33,11 @@ internal class FakeBackend(@Volatile var authorizeResult: () -> StoredGrant) : A
     override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration): StoredGrant {
         authorized += issuer
         return authorizeResult()
+    }
+
+    override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?): StoredGrant {
+        prompts.add(prompt)
+        return authorize(issuer, configuration)
     }
 
     override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean): FreshToken {
@@ -137,6 +143,15 @@ private class EndedLog(private val store: TokenStore?, private val backend: Fake
 private fun failing(failure: BackendFailure): () -> Nothing = { throw BackendException(failure) }
 
 class KoderaSignInServiceTests {
+    @Test fun acceptedSignInForwardsCreatePromptAndLegacySignInUsesNoPrompt() {
+        val backend = FakeBackend { grant }
+        val service = KoderaSignInService(configuration(), InMemoryTokenStore(), backend)
+        assertEquals(Session(issuer, "acme-sa"), service.signInAccepted(issuer, AuthPrompt.CREATE).session)
+        assertEquals("create", AuthPrompt.CREATE.rawValue)
+        service.signInAccepted(issuer)
+        assertEquals(listOf(AuthPrompt.CREATE, null), backend.prompts.toList())
+    }
+
     private val issuer = "https://auth.kodera.test/realms/acme-sa"
     private val grant = StoredGrant(issuer, "grant-1")
     private val rotated = StoredGrant(issuer, "grant-2")

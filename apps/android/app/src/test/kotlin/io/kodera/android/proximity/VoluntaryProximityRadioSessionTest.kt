@@ -290,6 +290,7 @@ class VoluntaryProximityRadioSessionTest {
         assertFalse(controller.isSessionActive)
         assertFalse(controller.hasForegroundConsent)
         assertEquals(1, ble.advertisedTokens.size)
+        controller.provision(orgA, "default", masterKey, aliceSeed)
         controller.grantForegroundConsent()
         controller.startVoluntarySession(now)
         now += 900
@@ -302,7 +303,7 @@ class VoluntaryProximityRadioSessionTest {
     }
 
     @Test
-    fun failedEpochRefreshStopsBothRadiosAndClearsActiveToken() {
+    fun unavailableNsdDuringRotationKeepsBrokerSessionAndBleActive() {
         val ble = FakeBleDriver()
         val nsd = FakeNsdDriver()
         val checker = RuntimeProximityPermissionChecker({ Build.VERSION_CODES.TIRAMISU }, { true })
@@ -311,17 +312,18 @@ class VoluntaryProximityRadioSessionTest {
         controller.grantForegroundConsent()
         controller.startVoluntarySession(1_800_899L)
         nsd.failNextStart = true
-        assertThrows(ProximityVoluntaryFailure::class.java) { controller.refreshSession(1_800_900L) }
-        assertFalse(controller.isSessionActive)
-        assertNull(controller.activeTokenHex)
-        assertEquals(ProximityVoluntaryError.NSD_UNAVAILABLE, controller.lastError)
+        controller.refreshSession(1_800_900L)
+        assertTrue(controller.isSessionActive)
+        assertTrue(controller.activeTokenHex != null)
+        assertNull(controller.lastError)
+        assertEquals(ProximityVoluntaryError.NSD_UNAVAILABLE, controller.lastRadioWarning)
         assertTrue(ble.stopCount > 0)
         assertTrue(nsd.stopCount > 0)
         controller.close()
     }
 
     @Test
-    fun asynchronousAdvertisingFailureClearsSessionAndBothTransports() {
+    fun asynchronousAdvertisingFailureKeepsBrokerSessionAndFirstWarning() {
         val ble = FakeBleDriver()
         val nsd = FakeNsdDriver()
         val checker = RuntimeProximityPermissionChecker({ Build.VERSION_CODES.TIRAMISU }, { true })
@@ -330,16 +332,18 @@ class VoluntaryProximityRadioSessionTest {
         controller.grantForegroundConsent()
         controller.startVoluntarySession(1_800_000L)
         ble.onFailure?.invoke(ProximityVoluntaryError.BLUETOOTH_UNAVAILABLE)
-        assertFalse(controller.isSessionActive)
-        assertNull(controller.activeTokenHex)
-        assertEquals(ProximityVoluntaryError.BLUETOOTH_UNAVAILABLE, controller.lastError)
+        nsd.onFailure?.invoke(ProximityVoluntaryError.NSD_UNAVAILABLE)
+        assertTrue(controller.isSessionActive)
+        assertTrue(controller.activeTokenHex != null)
+        assertNull(controller.lastError)
+        assertEquals(ProximityVoluntaryError.BLUETOOTH_UNAVAILABLE, controller.lastRadioWarning)
         assertTrue(ble.stopCount > 0)
         assertTrue(nsd.stopCount > 0)
         controller.close()
     }
 
     @Test
-    fun mdnsFailureWipesPreparedEpochCapability() {
+    fun mdnsFailurePreservesEpochCapabilityAndFatalFailureWipesIt() {
         val ble = FakeBleDriver()
         val nsd = FakeNsdDriver()
         val checker = RuntimeProximityPermissionChecker({ Build.VERSION_CODES.TIRAMISU }, { true })
@@ -348,10 +352,14 @@ class VoluntaryProximityRadioSessionTest {
         controller.grantForegroundConsent()
         controller.startVoluntarySession(1_800_001)
         nsd.onFailure?.invoke(ProximityVoluntaryError.NSD_UNAVAILABLE)
+        assertTrue(controller.isSessionActive)
+        assertEquals(orgA, controller.organisationId)
+        assertEquals(ProximityVoluntaryError.NSD_UNAVAILABLE, controller.lastRadioWarning)
+        ble.onFailure?.invoke(ProximityVoluntaryError.AUTHENTICATION_FAILED)
         assertFalse(controller.isSessionActive)
         assertNull(controller.organisationId)
         assertNull(controller.activeTokenHex)
-        assertEquals(ProximityVoluntaryError.NSD_UNAVAILABLE, controller.lastError)
+        assertEquals(ProximityVoluntaryError.AUTHENTICATION_FAILED, controller.lastError)
         controller.close()
     }
 
@@ -410,11 +418,9 @@ class VoluntaryProximityRadioSessionTest {
         controller.provision(orgA, "default", masterKey, aliceSeed)
         controller.grantForegroundConsent()
 
-        val missingFailure = assertThrows(ProximityVoluntaryFailure::class.java) {
-            controller.startVoluntarySession(1_760_000_100L)
-        }
-        assertEquals(ProximityVoluntaryError.RUNTIME_PERMISSION_REQUIRED, missingFailure.reason)
-        assertFalse(controller.isSessionActive)
+        controller.startVoluntarySession(1_760_000_100L)
+        assertEquals(ProximityVoluntaryError.RUNTIME_PERMISSION_REQUIRED, controller.lastRadioWarning)
+        assertTrue(controller.isSessionActive)
         assertTrue(ble.advertisedTokens.isEmpty())
 
         // Android 12 (API 31) requires only BLE advertise + scan, not NEARBY_WIFI_DEVICES.
@@ -526,6 +532,8 @@ class VoluntaryProximityRadioSessionTest {
 
         // Re-foregrounding + starting again, then TTL expiry wipes session & consent.
         controller.onForegroundChanged(true)
+        controller.provision(orgA, "event-floor-2", masterKey, aliceSeed)
+        controller.grantForegroundConsent()
         controller.startVoluntarySession(now + 10L)
         assertTrue(controller.isSessionActive)
         controller.evaluateExpiry(now + 911L)
@@ -534,6 +542,7 @@ class VoluntaryProximityRadioSessionTest {
         assertNull(controller.activeTokenHex)
 
         // Explicit kill-switch (`leaveProximity`) stops radios immediately.
+        controller.provision(orgA, "event-floor-2", masterKey, aliceSeed)
         controller.grantForegroundConsent()
         controller.startVoluntarySession(now + 20L)
         assertTrue(controller.isSessionActive)
@@ -653,4 +662,60 @@ class VoluntaryProximityRadioSessionTest {
             pool.shutdownNow()
         }
     }
+    @Test fun brokerMergePreservesBleEvidenceAndTeardownWipesObservations() {
+        val now = 1_800_001L
+        val controller = VoluntaryProximitySessionController(FakeBleDriver(), FakeNsdDriver(),
+            RuntimeProximityPermissionChecker({ 33 }, { true }), timer = ManualTimer(), clockUnixSeconds = { now })
+        controller.provisionEpoch(orgA, "default", 2000, 1_800_900, masterKey, aliceSeed, now)
+        controller.grantForegroundConsent()
+        controller.startVoluntarySession(now)
+        val token = EphemeralHkdfTokenCodec.mintWithEpochMacKey(orgA, "default", 2000, 1_800_900, masterKey, bobSeed, now)
+        val local = controller.ingestBleObservation(token.raw, -50, nowUnixSeconds = now)
+        assertEquals(token.tokenHex, controller.observedTokens.single().beaconTokenHex)
+        val broker = io.kodera.android.client.ProximityBrokerPeer("prox-peer", "Available", local.id,
+            "mdns_quic", "ambient", 60, now + 60)
+        controller.mergeBrokerPeers(listOf(broker), now)
+        val merged = controller.peers.single()
+        assertEquals(local.rssiDbm, merged.rssiDbm)
+        assertEquals(local.distanceBand, merged.distanceBand)
+        assertEquals("prox-peer", merged.handle)
+        assertEquals("Available", merged.statusNote)
+        // Broker transport metadata alone never marks local LAN mDNS observation.
+        assertFalse(merged.viaMdnsLan)
+        // A fresh BLE packet while broker metadata is still valid preserves the broker handle and note.
+        val tokenCounter1 = EphemeralHkdfTokenCodec.mintWithEpochMacKey(orgA, "default", 2000, 1_800_900, masterKey, bobSeed, now + 5, counter = 1L)
+        val updatedLocal = controller.ingestBleObservation(tokenCounter1.raw, -45, nowUnixSeconds = now + 5)
+        assertEquals("prox-peer", updatedLocal.handle)
+        assertEquals("Available", updatedLocal.statusNote)
+        // Once the broker entry expires (now >= now + 60), reconciling with an empty roster scrubs stale metadata.
+        controller.mergeBrokerPeers(emptyList(), now + 60, reconcileRoster = true)
+        val afterExpiry = controller.peers.single()
+        assertEquals(local.id, afterExpiry.id)
+        assertEquals("prox-${local.id.take(8)}", afterExpiry.handle)
+        assertEquals("", afterExpiry.statusNote)
+        controller.mergeBrokerPeers(listOf(broker.copy(expiresAt = now + 120)), now + 60)
+        controller.mergeBrokerPeers(List(300) { index -> broker.copy(rollingPseudonym = "%016x".format(index), expiresAt = now + 120) }, now + 60)
+        assertEquals(256, controller.peers.size)
+        // Reconciling with an empty nearby roster drops departed broker-only peers and clears stale broker metadata on BLE peers.
+        controller.mergeBrokerPeers(emptyList(), now + 60, reconcileRoster = true)
+        val remaining = controller.peers.single()
+        assertEquals(local.id, remaining.id)
+        assertEquals("prox-${local.id.take(8)}", remaining.handle)
+        assertEquals("", remaining.statusNote)
+        // Re-observing > 32 local tokens keeps the 32 most recent entries in LRU order.
+        for (i in 0 until 35) {
+            val extraSeed = ByteArray(32) { (i + 10).toByte() }
+            val extraToken = EphemeralHkdfTokenCodec.mintWithEpochMacKey(orgA, "default", 2000, 1_800_900, masterKey, extraSeed, now)
+            controller.ingestBleObservation(extraToken.raw, -60, nowUnixSeconds = now)
+        }
+        assertEquals(32, controller.observedTokens.size)
+        assertFalse(controller.observedTokens.any { it.beaconTokenHex == token.tokenHex })
+        controller.leaveProximity()
+        assertTrue(controller.peers.isEmpty())
+        assertTrue(controller.observedTokens.isEmpty())
+        controller.mergeBrokerPeers(listOf(broker), now)
+        assertTrue(controller.peers.isEmpty())
+        assertNull(controller.organisationId)
+    }
+
 }

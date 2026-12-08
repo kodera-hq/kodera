@@ -1,5 +1,20 @@
 package io.kodera.android.session
 
+import io.kodera.android.client.AuthPrompt
+import io.kodera.android.client.ProximityCheckInReceipt
+import io.kodera.android.client.ProximityRefusedException
+import io.kodera.android.client.ProximityInvalidException
+import io.kodera.android.client.ProximityReceiptMalformedException
+import io.kodera.android.client.ProximityBrokerPeer
+import io.kodera.android.client.ObservedProximityToken
+import io.kodera.android.client.WorkspaceState
+import io.kodera.android.client.WorkspaceSetupState
+import io.kodera.android.proximity.DiscoveredProximityPeer
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.Future
+import java.util.concurrent.FutureTask
+import java.util.Timer
+import java.util.TimerTask
 import android.content.Context
 import android.content.Intent
 import android.os.Handler
@@ -172,6 +187,11 @@ class SessionController internal constructor(
         String?,
         SessionFence,
     ) -> ChannelConversationTransport?)? = null,
+    private val checkInProximity: (CoreProximityClient, String, String, Long, String) -> ProximityCheckInReceipt =
+        { client, id, token, ttl, note -> client.checkIn(id, token, ttl, note, handle = null) },
+    private val nearbyProximity: (CoreProximityClient, String) -> List<ProximityBrokerPeer> = CoreProximityClient::nearby,
+    private val resolveProximity: (CoreProximityClient, String, List<ObservedProximityToken>) -> List<ProximityBrokerPeer> = CoreProximityClient::resolve,
+    private val departProximity: (CoreProximityClient, String) -> Unit = CoreProximityClient::departPresence,
 ) : AutoCloseable {
     // Exact service-issued receipt returned by the accepted sign-in or restore.
     @Volatile private var generation: AcceptedOwner? = null
@@ -203,7 +223,22 @@ class SessionController internal constructor(
     private var started = false
     /** The sign-in in flight was cancelled because no Activity could receive its result, not by the member. */
     private var stranded = false
+    private class ProximityRun(val client: CoreProximityClient, val workspaceId: String, val owner: AcceptedOwner) {
+        @Volatile var finished = CompletableFuture<Unit>()
+        @Volatile var checkedIn = false
+        @Volatile var expiresAt = 0L
+        @Volatile var stopped = false
+        var pollTimer: Timer? = null
+    }
+    private var proximityRun: ProximityRun? = null
+    private var proximityDeparture = CompletableFuture.completedFuture(Unit)
+    private var loadedWorkspaceKey: String? = null
     private var proximityTicket = Any()
+    @Volatile private var proximityRebootstrapPending = false
+    private var activeProximityConsent: ProximityConsentRequest? = null
+    private var proximityConsentAnswered = false
+    private var activateAfterProximityConsent = false
+    private var proximityPermissionsPrompted = false
     var proximityPreparing by mutableStateOf(false)
         private set
     var proximityMessage by mutableStateOf<Int?>(null)
@@ -234,7 +269,11 @@ class SessionController internal constructor(
     val consoleOrigin: String? get() = deployment.consoleOrigin
 
     fun selectOrganisation(organisationId: String? = null, slug: String? = null) {
+        requireMain()
         if (closed) return
+        leaveProximitySession()
+        proximityPermissionsPrompted = false
+        voluntaryProximityController?.updateStatusNote("")
         preferredOrganisationId = organisationId
         preferredOrganisationSlug = slug
         if (phase is SessionPhase.SignedIn) loadMember(refreshFirst = false)
@@ -249,7 +288,15 @@ class SessionController internal constructor(
             main.execute { if (!closed && endedOwner != null && generation === endedOwner) onSessionEnded(event) }
         }
         voluntaryProximityController?.onAuthenticatedRebootstrapRequired = { deadline ->
+            proximityRebootstrapPending = true
             main.execute { rebootstrapProximityUntil(deadline) }
+        }
+        voluntaryProximityController?.onConsentExpired = {
+            main.execute {
+                if (!closed && proximityRun != null && voluntaryProximityController.isSessionActive != true) {
+                    leaveProximitySession()
+                }
+            }
         }
     }
 
@@ -347,7 +394,7 @@ class SessionController internal constructor(
         }
     }
 
-    fun signIn(issuer: String, organisationId: String? = null, organisationSlug: String? = null) {
+    fun signIn(issuer: String, organisationId: String? = null, organisationSlug: String? = null, prompt: AuthPrompt? = null) {
         requireMain()
         val owner = service ?: return
         if (closed || phase != SessionPhase.SignedOut) return
@@ -367,7 +414,7 @@ class SessionController internal constructor(
                 }
                 return@execute
             }
-            val outcome = try { Result.success(owner.signInAccepted(issuer)) } catch (error: SignInException) { Result.failure(error) }
+            val outcome = try { Result.success(owner.signInAccepted(issuer, prompt)) } catch (error: SignInException) { Result.failure(error) }
             main.execute {
                 if (closed || phase != SessionPhase.SigningIn) return@execute
                 outcome.onSuccess {
@@ -432,11 +479,16 @@ class SessionController internal constructor(
     }
 
     private fun invalidateRead() {
+        stopProximityRun()
         proximityPermissionPause = null
         proximityScope = null
         proximityTicket = Any()
+        proximityRebootstrapPending = false
         proximityPreparing = false
         proximityMessage = null
+        activeProximityConsent = null
+        proximityConsentAnswered = false
+        activateAfterProximityConsent = false
         voluntaryProximityController?.clearProvisioning()
         readTicket = Any()
         targetOrganisation = null
@@ -664,6 +716,294 @@ class SessionController internal constructor(
             readTicket === binding.ticket && targetOrganisation == binding.organisation &&
             core?.requester === binding.requester && !binding.requester.isClosed
 
+    val canActivateProximity: Boolean get() {
+        val snapshot = (workspace as? WorkspaceViewState.Loaded)?.snapshot ?: return false
+        return !closed && phase is SessionPhase.SignedIn && member is MemberState.Loaded &&
+            snapshot.state == WorkspaceState.INITIALISED && snapshot.setup.state == WorkspaceSetupState.READY &&
+            snapshot.id != null && core != null && voluntaryProximityController != null &&
+            !proximityPreparing && !proximityRebootstrapPending
+    }
+
+    private val proximityChannels: List<WorkspaceChannel> get() {
+        val snapshot = (workspace as? WorkspaceViewState.Loaded)?.snapshot ?: return emptyList()
+        return (snapshot.uncategorisedChannels + snapshot.categories.flatMap { it.channels })
+            .filter { it.lifecycle == WorkspaceChannelLifecycle.ACTIVE }
+    }
+    val proximityTextChannel: WorkspaceChannel? get() {
+        val text = proximityChannels.filter { it.kind == ChannelKind.TEXT }
+        return text.firstOrNull { it.name.equals("proximity", ignoreCase = true) } ?: text.firstOrNull()
+    }
+    val proximityAudioChannel: WorkspaceChannel? get() = proximityChannels.firstOrNull { it.kind == ChannelKind.AUDIO }
+
+    fun openProximityThread(peer: DiscoveredProximityPeer) {
+        requireMain()
+        val radio = voluntaryProximityController ?: return
+        if (!radio.isSessionActive || radio.peers.none { it.id == peer.id }) return
+        val channel = proximityTextChannel ?: return
+        val organisation = (workspace as? WorkspaceViewState.Loaded)?.snapshot?.organisationId ?: return
+        openChannel(channel, organisation)
+    }
+
+    fun startProximityCall(peer: DiscoveredProximityPeer) {
+        requireMain()
+        val radio = voluntaryProximityController ?: return
+        if (!radio.isSessionActive || radio.peers.none { it.id == peer.id }) return
+        val channel = proximityAudioChannel ?: return
+        val organisation = (workspace as? WorkspaceViewState.Loaded)?.snapshot?.organisationId ?: return
+        openChannel(channel, organisation)
+    }
+
+    /** Explicit foreground consent can run with only the broker transport available. */
+    fun activateProximity() {
+        requireMain()
+        val radio = voluntaryProximityController ?: return
+        if (proximityRun != null && !radio.isSessionActive && !proximityPreparing && !proximityRebootstrapPending) {
+            leaveProximitySession()
+        }
+        if (!canActivateProximity || !resumed || proximityPreparing || proximityRebootstrapPending || proximityRun != null) return
+        val snapshot = (workspace as? WorkspaceViewState.Loaded)?.snapshot ?: return
+        val workspaceId = snapshot.id ?: return
+        val clients = core ?: return
+        val owner = generation ?: return
+        val organisation = targetOrganisation ?: return
+        val binding = PublicationBinding(owner, readTicket, organisation, clients.requester)
+        if (!isCurrentPublication(binding) || snapshot.organisationId != organisation) return
+        val ticket = Any()
+        proximityTicket = ticket
+        val run = ProximityRun(clients.proximity, workspaceId, owner)
+        proximityRun = run
+        proximityScope = organisation to workspaceId
+        proximityPreparing = true
+        proximityMessage = null
+        proximityDeparture.whenComplete { _, _ ->
+            if (run.stopped) { run.finished.complete(Unit); return@whenComplete }
+            val task = FutureTask {
+                val material = runCatching { fetchProximity(clients.proximity, workspaceId) }.getOrNull()
+                main.execute publish@{
+                    try {
+                        if (run.stopped || proximityTicket !== ticket || !isCurrentPublication(binding)) {
+                            run.finished.complete(Unit)
+                            return@publish
+                        }
+                        if (material == null || material.workspaceId != workspaceId) {
+                            run.finished.complete(Unit)
+                            failProximity(run)
+                            return@publish
+                        }
+                        val seed = ByteArray(32).also(SecureRandom()::nextBytes)
+                        try {
+                            radio.provisionEpoch(workspaceId, material.scopeTag, material.epoch,
+                                material.epochExpiresAtUnixSeconds, material.epochMacKey, seed, clockUnixSeconds())
+                            radio.grantForegroundConsent()
+                            radio.startVoluntarySession(clockUnixSeconds())
+                            run.expiresAt = radio.expiresAtUnixSeconds ?: clockUnixSeconds()
+                            val token = radio.activeTokenHex ?: throw ProximityInvalidException()
+                            val ttl = run.expiresAt - clockUnixSeconds()
+                            val note = radio.statusNote
+                            val checkInTask = FutureTask {
+                                try {
+                                    if (!run.stopped) {
+                                        run.checkedIn = true
+                                        val receipt = checkInProximity(run.client, workspaceId, token, ttl, note)
+                                        run.expiresAt = minOf(run.expiresAt, receipt.expiresAt)
+                                    }
+                                    main.execute {
+                                        if (!run.stopped && proximityRun === run && isCurrentPublication(binding)) {
+                                            proximityPreparing = false
+                                            radio.constrainSessionExpiry(run.expiresAt, clockUnixSeconds())
+                                            if (run.expiresAt <= clockUnixSeconds()) leaveProximitySession()
+                                            else pollProximity(run, binding)
+                                        }
+                                    }
+                                } catch (error: Exception) {
+                                    if ((error is ProximityInvalidException && error !is ProximityReceiptMalformedException) ||
+                                        error is ProximityRefusedException
+                                    ) {
+                                        run.checkedIn = false
+                                    }
+                                    main.execute { if (!run.stopped && proximityRun === run) failProximity(run) }
+                                } finally { run.finished.complete(Unit) }
+                            }
+                            workers.execute(checkInTask)
+                        } catch (_: Exception) {
+                            run.finished.complete(Unit)
+                            failProximity(run)
+                        } finally { seed.fill(0) }
+                    } finally { material?.epochMacKey?.fill(0) }
+                }
+            }
+            workers.execute(task)
+        }
+    }
+
+    fun completeProximityConsentAndActivate() = activateProximity()
+
+    internal fun activateProximityWithPermissionCheck(launch: (Array<String>) -> Boolean) {
+        requireMain()
+        val missing = voluntaryProximityController?.refreshPermissionState().orEmpty()
+        if (missing.isEmpty() || proximityPermissionsPrompted) {
+            activateProximity()
+            return
+        }
+        proximityPermissionsPrompted = true
+        requestProximityPermissionFlow(activateAfter = true, launch = launch)
+    }
+
+    internal fun requestProximityPermissionFlow(activateAfter: Boolean = false, launch: (Array<String>) -> Boolean) {
+        requireMain()
+        if (activeProximityConsent != null || !resumed) return
+        val wasActive = voluntaryProximityController?.isSessionActive == true
+        if (wasActive && !activateAfter) leaveProximitySession()
+        val shouldActivate = activateAfter || wasActive
+        val request = proximityConsentRequest() ?: run {
+            if (shouldActivate) activateProximity()
+            return
+        }
+        if (request.permissions.isEmpty()) {
+            if (shouldActivate) completeProximityConsentAndActivate() else request.complete()
+            return
+        }
+        activeProximityConsent = request
+        proximityConsentAnswered = false
+        activateAfterProximityConsent = shouldActivate
+        val launched = runCatching { launch(request.permissions) }.getOrDefault(false)
+        if (!launched) {
+            cancelProximityPermissionFlow()
+            if (shouldActivate) activateProximity()
+        }
+    }
+
+    internal fun onProximityPermissionResult() {
+        requireMain()
+        proximityConsentAnswered = activeProximityConsent != null
+    }
+
+    internal fun resumeMainActivity() {
+        requireMain()
+        if (activeProximityConsent?.resumeAfterDialog?.invoke() != true) onForeground()
+    }
+
+    internal fun completeProximityPermissionWhenResumed() {
+        requireMain()
+        if (!proximityConsentAnswered) return
+        val request = activeProximityConsent
+        val activateAfter = activateAfterProximityConsent
+        activeProximityConsent = null
+        proximityConsentAnswered = false
+        activateAfterProximityConsent = false
+        if (activateAfter) {
+            if (request != null) completeProximityConsentAndActivate()
+        } else {
+            request?.complete?.invoke()
+        }
+    }
+
+    internal fun pauseMainActivity(isChangingConfigurations: Boolean) {
+        requireMain()
+        if (!isChangingConfigurations && activeProximityConsent?.pauseForDialog?.invoke() != true) onBackground()
+    }
+
+    internal fun stopMainActivity(isChangingConfigurations: Boolean) {
+        requireMain()
+        if (!isChangingConfigurations) {
+            cancelProximityPermissionFlow()
+            onBackground()
+        }
+    }
+
+    internal fun destroyMainActivity(isChangingConfigurations: Boolean, presenter: AuthorizationPresenter) {
+        requireMain()
+        if (!isChangingConfigurations) cancelProximityPermissionFlow()
+        detachPresenter(presenter)
+    }
+
+    private fun cancelProximityPermissionFlow() {
+        activeProximityConsent?.cancel?.invoke()
+        activeProximityConsent = null
+        proximityConsentAnswered = false
+        activateAfterProximityConsent = false
+    }
+
+    private fun pollProximity(run: ProximityRun, binding: PublicationBinding) {
+        if (run.stopped || proximityRun !== run || !isCurrentPublication(binding)) return
+        val radio = voluntaryProximityController ?: return
+        if (clockUnixSeconds() >= run.expiresAt) { leaveProximitySession(); return }
+        if (proximityPreparing || proximityRebootstrapPending) { scheduleProximityPoll(run, binding); return }
+        if (!radio.isSessionActive) { leaveProximitySession(); return }
+        val observed = radio.observedTokens
+        val task = FutureTask poll@{
+            try {
+                if (run.stopped) return@poll
+                val nearby = nearbyProximity(run.client, run.workspaceId)
+                if (run.stopped) return@poll
+                val resolved = if (observed.isEmpty()) emptyList() else resolveProximity(run.client, run.workspaceId, observed)
+                main.execute {
+                    if (!run.stopped && proximityRun === run && isCurrentPublication(binding)) {
+                        val now = clockUnixSeconds()
+                        radio.mergeBrokerPeers(nearby, now, reconcileRoster = true)
+                        if (resolved.isNotEmpty()) radio.mergeBrokerPeers(resolved, now, reconcileRoster = false)
+                        if (now >= run.expiresAt) leaveProximitySession()
+                        else scheduleProximityPoll(run, binding)
+                    }
+                }
+            } catch (error: Exception) {
+                main.execute {
+                    if (!run.stopped && proximityRun === run && isCurrentPublication(binding)) {
+                        if (error is ProximityRefusedException) failProximity(run)
+                        else scheduleProximityPoll(run, binding)
+                    }
+                }
+            }
+        }
+        workers.execute(task)
+    }
+
+    private fun scheduleProximityPoll(run: ProximityRun, binding: PublicationBinding) {
+        run.pollTimer?.cancel()
+        run.pollTimer = Timer("proximity-poll", true).apply {
+            schedule(object : TimerTask() {
+                override fun run() { main.execute { pollProximity(run, binding) } }
+            }, 8_000L)
+        }
+    }
+
+    private fun failProximity(run: ProximityRun) {
+        if (proximityRun !== run) return
+        leaveProximitySession()
+        proximityMessage = R.string.proximity_voluntary_bootstrap_unavailable
+    }
+
+    private fun stopProximityRun() {
+        val run = proximityRun ?: return
+        proximityRun = null
+        run.stopped = true
+        run.pollTimer?.cancel()
+        // Finish the in-flight check-in before deciding whether a departure is still timely.
+        val previous = proximityDeparture
+        proximityDeparture = previous.thenCombine(run.finished) { _, _ -> Unit }.thenApplyAsync({
+            if (run.checkedIn && run.expiresAt > clockUnixSeconds()) {
+                // The ordinary requester closes immediately at session end. Cleanup retains only this owner.
+                val origin = deployment.coreApiOrigin
+                if (origin != null) runCatching {
+                    CoreRequester(origin, DevelopmentBuild.loopback, run.owner).use { requester ->
+                        if (run.expiresAt > clockUnixSeconds()) departProximity(CoreProximityClient(requester), run.workspaceId)
+                    }
+                }
+            }
+        }, workers)
+    }
+
+    fun leaveProximitySession() {
+        requireMain()
+        stopProximityRun()
+        proximityTicket = Any()
+        proximityScope = null
+        proximityRebootstrapPending = false
+        proximityPreparing = false
+        proximityMessage = null
+        voluntaryProximityController?.clearProvisioning()
+    }
+
     internal class ProximityConsentRequest(
         val permissions: Array<String>,
         val pauseForDialog: () -> Boolean,
@@ -777,9 +1117,12 @@ class SessionController internal constructor(
      * surviving backgrounding, workspace changes, or sign-out.
      */
     private fun rebootstrapProximityUntil(deadlineUnixSeconds: Long) {
+        requireMain()
+        proximityRebootstrapPending = false
         if (closed || !resumed || proximityPreparing) return
         val nowAtRequest = clockUnixSeconds()
-        if (deadlineUnixSeconds <= nowAtRequest) return
+        val effectiveDeadline = minOf(deadlineUnixSeconds, proximityRun?.expiresAt ?: Long.MAX_VALUE)
+        if (effectiveDeadline <= nowAtRequest) return
         val radio = voluntaryProximityController ?: return
         val snapshot = (workspace as? WorkspaceViewState.Loaded)?.snapshot ?: return
         val workspaceId = snapshot.id ?: return
@@ -789,12 +1132,6 @@ class SessionController internal constructor(
         val binding = PublicationBinding(owner, readTicket, organisation, clients.requester)
         if (!isCurrentPublication(binding) || snapshot.organisationId != organisation) return
         if (proximityScope != (organisation to workspaceId)) return
-        if (radio.refreshPermissionState().isNotEmpty()) {
-            proximityScope = null
-            proximityMessage = R.string.proximity_voluntary_permissions_missing
-            return
-        }
-
         val ticket = Any()
         proximityTicket = ticket
         proximityPreparing = true
@@ -809,14 +1146,22 @@ class SessionController internal constructor(
                     ) {
                         return@publish
                     }
-                    proximityPreparing = false
                     val now = clockUnixSeconds()
-                    if (now >= deadlineUnixSeconds || material == null || material.workspaceId != workspaceId ||
-                        radio.refreshPermissionState().isNotEmpty()
-                    ) {
-                        proximityScope = null
-                        radio.clearProvisioning()
-                        proximityMessage = R.string.proximity_voluntary_bootstrap_unavailable
+                    if (now >= effectiveDeadline) {
+                        proximityPreparing = false
+                        if (proximityRun != null) {
+                            leaveProximitySession()
+                        } else {
+                            proximityScope = null
+                            radio.clearProvisioning()
+                        }
+                    } else if (material == null || material.workspaceId != workspaceId) {
+                        proximityPreparing = false
+                        proximityRun?.let { failProximity(it) } ?: run {
+                            proximityScope = null
+                            radio.clearProvisioning()
+                            proximityMessage = R.string.proximity_voluntary_bootstrap_unavailable
+                        }
                     } else {
                         val seed = ByteArray(32).also(SecureRandom()::nextBytes)
                         try {
@@ -832,12 +1177,55 @@ class SessionController internal constructor(
                             radio.grantForegroundConsent()
                             radio.startVoluntarySession(
                                 nowUnixSeconds = now,
-                                consentExpiresAtUnixSeconds = deadlineUnixSeconds,
+                                consentExpiresAtUnixSeconds = effectiveDeadline,
                             )
+                            val run = proximityRun
+                            if (run == null || run.stopped) {
+                                proximityPreparing = false
+                            } else {
+                                val remaining = effectiveDeadline - now
+                                run.expiresAt = minOf(run.expiresAt, effectiveDeadline)
+                                if (remaining < 60L) {
+                                    // Core /checkin enforces ttl_seconds in 60..7200; let the provisioned final tail
+                                    // expire at the member's deadline without extending consent or failing.
+                                    proximityPreparing = false
+                                    radio.constrainSessionExpiry(run.expiresAt, now)
+                                    if (run.expiresAt <= clockUnixSeconds()) leaveProximitySession()
+                                } else {
+                                    val token = radio.activeTokenHex ?: throw ProximityInvalidException()
+                                    val note = radio.statusNote
+                                    val checkInDone = CompletableFuture<Unit>()
+                                    run.finished = checkInDone
+                                    val checkInTask = FutureTask {
+                                        try {
+                                            if (!run.stopped) {
+                                                val receipt = checkInProximity(run.client, workspaceId, token, remaining, note)
+                                                run.checkedIn = true
+                                                run.expiresAt = minOf(effectiveDeadline, receipt.expiresAt)
+                                            }
+                                            main.execute {
+                                                if (!run.stopped && proximityRun === run && isCurrentPublication(binding)) {
+                                                    proximityPreparing = false
+                                                    radio.constrainSessionExpiry(run.expiresAt, clockUnixSeconds())
+                                                    if (run.expiresAt <= clockUnixSeconds()) leaveProximitySession()
+                                                }
+                                            }
+                                        } catch (_: Exception) {
+                                            main.execute { if (!run.stopped && proximityRun === run) failProximity(run) }
+                                        } finally {
+                                            checkInDone.complete(Unit)
+                                        }
+                                    }
+                                    workers.execute(checkInTask)
+                                }
+                            }
                         } catch (_: Exception) {
-                            proximityScope = null
-                            radio.clearProvisioning()
-                            proximityMessage = R.string.proximity_voluntary_bootstrap_unavailable
+                            proximityPreparing = false
+                            proximityRun?.let { failProximity(it) } ?: run {
+                                proximityScope = null
+                                radio.clearProvisioning()
+                                proximityMessage = R.string.proximity_voluntary_bootstrap_unavailable
+                            }
                         } finally {
                             seed.fill(0)
                         }
@@ -861,6 +1249,13 @@ class SessionController internal constructor(
                 if (service?.isSignedIn == true) WorkspaceViewState.Unavailable(R.string.workspace_service_unavailable)
                 else { leaveEndedSession(); WorkspaceViewState.Hidden }
             }
+        }
+        val nextWorkspace = (workspace as? WorkspaceViewState.Loaded)?.snapshot
+        val nextKey = nextWorkspace?.let { "${it.organisationId}:${it.id}" }
+        if (nextKey != null && nextKey != loadedWorkspaceKey) {
+            leaveProximitySession()
+            voluntaryProximityController?.updateStatusNote("")
+            loadedWorkspaceKey = nextKey
         }
         if (outcome is WorkspaceOutcome.Loaded) {
             activeConversation?.let { conversation ->
@@ -1114,6 +1509,10 @@ class SessionController internal constructor(
 
     /** Closes the ended session's requester, once: a request still in flight finishes and is fenced. */
     private fun endCore() {
+        leaveProximitySession()
+        proximityPermissionsPrompted = false
+        voluntaryProximityController?.updateStatusNote("")
+        loadedWorkspaceKey = null
         closeChannel()
         configureSessionCoordinators(null)
         core?.requester?.close()

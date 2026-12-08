@@ -6,6 +6,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import io.kodera.android.client.AuthPrompt
 import io.kodera.android.client.AuthorizationBackend
 import io.kodera.android.client.BackendException
 import io.kodera.android.client.BackendFailure
@@ -114,17 +115,19 @@ internal class AppAuthBackend(context: Context, private val loopback: LoopbackPo
         main.post { service?.dispose(); service = null }
     }
 
-    override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration): StoredGrant {
+    override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration): StoredGrant = authorize(issuer, configuration, null)
+
+    override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?): StoredGrant {
         // Claimed before discovery, so a cancel reaches every step of this sign-in.
         val claim = browser.claim() ?: throw failure(BackendFailure.UNAVAILABLE)
         try {
-            return authorize(claim, issuer, configuration)
+            return authorize(claim, issuer, configuration, prompt)
         } finally {
             browser.release(claim)
         }
     }
 
-    private fun authorize(claim: BrowserStep.Claim<Intent>, issuer: AdmittedIssuer, configuration: SignInConfiguration): StoredGrant {
+    private fun authorize(claim: BrowserStep.Claim<Intent>, issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?): StoredGrant {
         val discovered = onMain<AuthorizationServiceConfiguration> { call ->
             AuthorizationServiceConfiguration.fetchFromIssuer(Uri.parse(issuer.issuer), { found, error ->
                 if (found != null) call.answer(found) else call.fail(classify(error))
@@ -136,7 +139,9 @@ internal class AppAuthBackend(context: Context, private val loopback: LoopbackPo
             discovered.tokenEndpoint.toString(), issuer)
         // The builder generates state, nonce and a PKCE verifier; S256 is required, never plain.
         val request = AuthorizationRequest.Builder(discovered, configuration.clientId, ResponseTypeValues.CODE,
-            Uri.parse(SignInConfiguration.REDIRECT_URI)).setScopes(configuration.scopes).build()
+            Uri.parse(SignInConfiguration.REDIRECT_URI)).setScopes(configuration.scopes).apply {
+                if (prompt != null) setPrompt(prompt.rawValue)
+            }.build()
         AppAuthChecks.requireS256(request.codeVerifierChallengeMethod)
         browser.presenting(claim)
         browser.ensureLive(claim)

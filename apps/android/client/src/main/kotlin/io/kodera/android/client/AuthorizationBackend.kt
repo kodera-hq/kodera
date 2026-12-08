@@ -15,6 +15,8 @@ class FreshToken(val accessToken: String, val grant: StoredGrant) {
     override fun toString(): String = "FreshToken(<redacted>)"
 }
 
+enum class AuthPrompt(val rawValue: String) { CREATE("create") }
+
 enum class BackendFailure {
     CANCELLED,
     /** An OAuth error from the provider: the grant is no longer usable. */
@@ -33,6 +35,8 @@ class BackendException(val failure: BackendFailure) : Exception(failure.name)
 interface AuthorizationBackend {
     /** @throws BackendException */
     fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration): StoredGrant
+    fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?): StoredGrant =
+        authorize(issuer, configuration)
     /** @throws BackendException */
     fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean): FreshToken
     /**

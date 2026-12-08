@@ -1,5 +1,8 @@
 package io.kodera.android.proximity
 
+import androidx.annotation.MainThread
+import io.kodera.android.client.ProximityBrokerPeer
+import io.kodera.android.client.ObservedProximityToken
 import android.Manifest
 import android.annotation.SuppressLint
 import android.bluetooth.BluetoothManager
@@ -1061,7 +1064,15 @@ class VoluntaryProximitySessionController(
 
     var lastError by mutableStateOf<ProximityVoluntaryError?>(null)
         private set
+    var lastRadioWarning by mutableStateOf<ProximityVoluntaryError?>(null)
+        private set
+    val observedTokens: List<ObservedProximityToken>
+        @Synchronized get() = observations.values.toList().takeLast(32)
+    private val observations = LinkedHashMap<String, ObservedProximityToken>()
+    private val brokerExpiries = LinkedHashMap<String, Long>()
+
     var onAuthenticatedRebootstrapRequired: ((Long) -> Unit)? = null
+    var onConsentExpired: (() -> Unit)? = null
 
     private var workspaceMasterKey: ByteArray? = null
     private data class EpochLease(val epoch: Long, val expiresAt: Long, val key: ByteArray)
@@ -1081,16 +1092,14 @@ class VoluntaryProximitySessionController(
         nsdDriver.onFailure = { error ->
             Snapshot.withMutableSnapshot {
                 synchronized(this) {
-                    clearProvisioning()
-                    lastError = error
+                    handleRadioFailure(error)
                 }
             }
         }
         bleDriver.onFailure = { error ->
             Snapshot.withMutableSnapshot {
                 synchronized(this) {
-                    clearProvisioning()
-                    lastError = error
+                    handleRadioFailure(error)
                 }
             }
         }
@@ -1191,14 +1200,14 @@ class VoluntaryProximitySessionController(
             lastError = ProximityVoluntaryError.FOREGROUND_CONSENT_REQUIRED
             throw ProximityVoluntaryFailure(ProximityVoluntaryError.FOREGROUND_CONSENT_REQUIRED)
         }
-        val missing = refreshPermissionState()
-        if (missing.isNotEmpty()) {
-            lastError = ProximityVoluntaryError.RUNTIME_PERMISSION_REQUIRED
-            throw ProximityVoluntaryFailure(ProximityVoluntaryError.RUNTIME_PERMISSION_REQUIRED)
-        }
+        lastRadioWarning = null
+        refreshPermissionState()
         val trimmedNote = statusNote.trim()
         if (trimmedNote.length > ProximityRadioConstants.MAX_STATUS_NOTE_LENGTH ||
-            trimmedNote.any { Character.isISOControl(it.code) }
+            statusNote.codePoints().anyMatch {
+                Character.getType(it) in setOf(Character.CONTROL.toInt(), Character.FORMAT.toInt(),
+                    Character.SURROGATE.toInt(), Character.PRIVATE_USE.toInt(), Character.UNASSIGNED.toInt())
+            }
         ) {
             lastError = ProximityVoluntaryError.INVALID_STATUS_NOTE
             throw ProximityVoluntaryFailure(ProximityVoluntaryError.INVALID_STATUS_NOTE)
@@ -1218,14 +1227,8 @@ class VoluntaryProximitySessionController(
             quicPort = quicPort,
         )
 
-        try {
-            bleDriver.startAdvertisingAndScanning(minted.raw)
-            nsdDriver.startAdvertisingAndDiscovery(txtRecord.toAttributeMap(), quicPort)
-        } catch (err: Exception) {
-            clearProvisioning()
-            lastError = (err as? ProximityVoluntaryFailure)?.reason ?: ProximityVoluntaryError.BLUETOOTH_UNAVAILABLE
-            throw err
-        }
+        startRadios(minted.raw, txtRecord)
+        lastError?.let { clearProvisioning(); throw ProximityVoluntaryFailure(it) }
 
         activeTokenHex = minted.tokenHex
         activeEpoch = minted.epoch
@@ -1259,11 +1262,13 @@ class VoluntaryProximitySessionController(
             val minted = mintToken(nowUnixSeconds)
             emissionCounter = (emissionCounter + 1L) and 0xFFFF_FFFFL
             val record = MdnsProximityTxtCodec.Record(minted.epoch, minted.raw, quicPort)
-            bleDriver.startAdvertisingAndScanning(minted.raw)
-            nsdDriver.startAdvertisingAndDiscovery(record.toAttributeMap(), quicPort)
+            startRadios(minted.raw, record)
+            lastError?.let { throw ProximityVoluntaryFailure(it) }
             activeTokenHex = minted.tokenHex
             activeEpoch = minted.epoch
             peers = emptyList()
+            observations.clear()
+            brokerExpiries.clear()
             rssiClassifiers.clear()
         } catch (error: Exception) {
             clearProvisioning()
@@ -1272,11 +1277,19 @@ class VoluntaryProximitySessionController(
         }
     }
 
+    @MainThread
+    @Synchronized
+    fun constrainSessionExpiry(deadlineUnixSeconds: Long, nowUnixSeconds: Long = clockUnixSeconds()) {
+        val current = expiresAtUnixSeconds ?: return
+        expiresAtUnixSeconds = minOf(current, deadlineUnixSeconds)
+        evaluateExpiry(nowUnixSeconds)
+    }
+
     @Synchronized
     fun onForegroundChanged(active: Boolean) {
         isForegroundActive = active
         if (!active) {
-            if (epochLease != null) clearProvisioning() else stopRadiosPreservingProvisioning()
+            clearProvisioning()
         }
     }
 
@@ -1285,6 +1298,7 @@ class VoluntaryProximitySessionController(
         val exp = expiresAtUnixSeconds
         if (exp != null && nowUnixSeconds >= exp) {
             if (epochLease != null) clearProvisioning() else leaveProximity()
+            onConsentExpired?.invoke()
             return
         }
         val lease = epochLease
@@ -1297,16 +1311,15 @@ class VoluntaryProximitySessionController(
 
     @Synchronized
     fun leaveProximity() {
-        val hadEpochLease = epochLease != null
         stopRadiosPreservingProvisioning()
         hasForegroundConsent = false
-        if (hadEpochLease) {
-            epochLease?.key?.fill(0)
-            epochLease = null
-            deviceSeed?.fill(0)
-            deviceSeed = null
-            organisationId = null
-        }
+        epochLease?.key?.fill(0)
+        epochLease = null
+        workspaceMasterKey?.fill(0)
+        workspaceMasterKey = null
+        deviceSeed?.fill(0)
+        deviceSeed = null
+        organisationId = null
     }
 
     @Synchronized
@@ -1320,16 +1333,20 @@ class VoluntaryProximitySessionController(
         val classifier = rssiClassifiers.getOrPut(decoded.rollingPseudonymHex) { ProximityRssiClassifier() }
         val band = classifier.observe(rssiDbm)
         val existing = peers.firstOrNull { it.id == decoded.rollingPseudonymHex }
+        val preservedBroker = existing?.takeIf {
+            (brokerExpiries[decoded.rollingPseudonymHex] ?: Long.MIN_VALUE) > nowUnixSeconds
+        }
         val peer = DiscoveredProximityPeer(
             id = decoded.rollingPseudonymHex,
-            handle = "prox-${decoded.rollingPseudonymHex.take(8)}",
-            statusNote = peerNote.take(ProximityRadioConstants.MAX_STATUS_NOTE_LENGTH),
+            handle = preservedBroker?.handle ?: "prox-${decoded.rollingPseudonymHex.take(8)}",
+            statusNote = preservedBroker?.statusNote ?: peerNote.take(ProximityRadioConstants.MAX_STATUS_NOTE_LENGTH),
             distanceBand = band,
             viaMdnsLan = existing?.viaMdnsLan ?: false,
             rssiDbm = rssiDbm,
             observedAtUnixSeconds = nowUnixSeconds,
         )
         upsertPeer(peer)
+        recordObservation(peer, decoded.tokenHex, if (peer.viaMdnsLan) "hybrid" else "ble")
         return peer
     }
 
@@ -1341,16 +1358,20 @@ class VoluntaryProximitySessionController(
         val record = MdnsProximityTxtCodec.decode(attributes)
         val decoded = validateIncomingPeerToken(record.token, nowUnixSeconds)
         val existing = peers.firstOrNull { it.id == decoded.rollingPseudonymHex }
+        val preservedBroker = existing?.takeIf {
+            (brokerExpiries[decoded.rollingPseudonymHex] ?: Long.MIN_VALUE) > nowUnixSeconds
+        }
         val peer = DiscoveredProximityPeer(
             id = decoded.rollingPseudonymHex,
-            handle = "prox-${decoded.rollingPseudonymHex.take(8)}",
-            statusNote = existing?.statusNote ?: "",
+            handle = preservedBroker?.handle ?: "prox-${decoded.rollingPseudonymHex.take(8)}",
+            statusNote = preservedBroker?.statusNote ?: "",
             distanceBand = existing?.distanceBand ?: ProximityDistanceBand.NEAR,
             viaMdnsLan = true,
             rssiDbm = existing?.rssiDbm,
             observedAtUnixSeconds = nowUnixSeconds,
         )
         upsertPeer(peer)
+        recordObservation(peer, decoded.tokenHex, if (peer.rssiDbm != null) "hybrid" else "mdns_quic")
         return peer
     }
 
@@ -1367,6 +1388,96 @@ class VoluntaryProximitySessionController(
         workspaceMasterKey = null
         deviceSeed = null
         organisationId = null
+    }
+
+    private fun recordObservation(peer: DiscoveredProximityPeer, tokenHex: String, transport: String) {
+        observations.remove(peer.id)
+        observations[peer.id] = ObservedProximityToken(tokenHex, peer.distanceBand.name.lowercase(), transport)
+        while (observations.size > 32) {
+            val oldest = observations.keys.firstOrNull() ?: break
+            observations.remove(oldest)
+        }
+    }
+
+    private fun scrubBrokerMetadata(ids: Set<String>) {
+        if (ids.isEmpty()) return
+        ids.forEach { brokerExpiries.remove(it) }
+        peers = peers.mapNotNull { peer ->
+            if (peer.id !in ids) peer
+            else if (!observations.containsKey(peer.id)) null
+            else peer.copy(handle = "prox-${peer.id.take(8)}", statusNote = "")
+        }
+    }
+
+    @MainThread
+    @Synchronized
+    fun mergeBrokerPeers(
+        brokerPeers: List<ProximityBrokerPeer>,
+        nowUnixSeconds: Long = clockUnixSeconds(),
+        reconcileRoster: Boolean = false,
+    ) {
+        evaluateExpiry(nowUnixSeconds)
+        if (!isSessionActive || !isForegroundActive || !hasForegroundConsent) return
+        val expired = brokerExpiries.filterValues { it <= nowUnixSeconds }.keys.toSet()
+        scrubBrokerMetadata(expired)
+        val admitted = brokerPeers.take(512)
+        if (reconcileRoster) {
+            val activeBrokerIds = admitted.mapNotNull { broker ->
+                val valid = broker.expiresAt > nowUnixSeconds && broker.expiresInSeconds > 0 &&
+                    broker.distanceBand in setOf("immediate", "near", "ambient")
+                if (valid) broker.rollingPseudonym else null
+            }.toSet()
+            val departed = brokerExpiries.keys.filter { it !in activeBrokerIds }.toSet()
+            scrubBrokerMetadata(departed)
+        }
+        for (broker in admitted) {
+            if (broker.expiresAt <= nowUnixSeconds || broker.expiresInSeconds <= 0) continue
+            val existing = peers.firstOrNull { it.id == broker.rollingPseudonym }
+            if (existing == null && peers.size >= maxTrackedPeers) continue
+            val locallyObserved = observations.containsKey(broker.rollingPseudonym)
+            val band = when (broker.distanceBand) {
+                "immediate" -> ProximityDistanceBand.IMMEDIATE
+                "near" -> ProximityDistanceBand.NEAR
+                "ambient" -> ProximityDistanceBand.AMBIENT
+                else -> continue
+            }
+            upsertPeer(DiscoveredProximityPeer(broker.rollingPseudonym, broker.handle, broker.statusNote,
+                if (locallyObserved && existing != null) existing.distanceBand else band,
+                existing?.viaMdnsLan == true, existing?.rssiDbm, nowUnixSeconds))
+            brokerExpiries[broker.rollingPseudonym] = broker.expiresAt
+        }
+    }
+
+    @Synchronized
+    fun updateStatusNote(value: String) { statusNote = value }
+
+    private fun handleRadioFailure(error: ProximityVoluntaryError) {
+        if (error in setOf(ProximityVoluntaryError.BLUETOOTH_UNAVAILABLE, ProximityVoluntaryError.NSD_UNAVAILABLE,
+                ProximityVoluntaryError.RUNTIME_PERMISSION_REQUIRED)) {
+            lastRadioWarning = lastRadioWarning ?: error
+        } else {
+            clearProvisioning()
+            lastError = error
+        }
+    }
+
+    private fun startRadios(token: ByteArray, record: MdnsProximityTxtCodec.Record) {
+        fun attempt(permitted: Boolean, unavailable: ProximityVoluntaryError, start: () -> Unit) {
+            if (!permitted) { handleRadioFailure(ProximityVoluntaryError.RUNTIME_PERMISSION_REQUIRED); return }
+            try { start() }
+            catch (error: Exception) {
+                val reason = (error as? ProximityVoluntaryFailure)?.reason ?:
+                    if (error is SecurityException) ProximityVoluntaryError.RUNTIME_PERMISSION_REQUIRED else unavailable
+                handleRadioFailure(reason)
+                if (lastError != null) throw error
+            }
+        }
+        attempt(permissionChecker.hasBlePermissions(), ProximityVoluntaryError.BLUETOOTH_UNAVAILABLE) {
+            bleDriver.startAdvertisingAndScanning(token)
+        }
+        attempt(permissionChecker.hasNsdPermissions(), ProximityVoluntaryError.NSD_UNAVAILABLE) {
+            nsdDriver.startAdvertisingAndDiscovery(record.toAttributeMap(), quicPort)
+        }
     }
 
     private fun validateIncomingPeerToken(
@@ -1446,6 +1557,9 @@ class VoluntaryProximitySessionController(
         activeEpoch = null
         expiresAtUnixSeconds = null
         peers = emptyList()
+        observations.clear()
+        brokerExpiries.clear()
+        lastRadioWarning = null
         seenPeerCounters.clear()
         rssiClassifiers.clear()
     }

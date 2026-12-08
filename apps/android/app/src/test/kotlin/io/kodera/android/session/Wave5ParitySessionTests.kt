@@ -127,6 +127,20 @@ class Wave5ParitySessionTests {
     }
 
     @Test
+    fun signedInShellOffersChannelsProximityAndProfileTabsInIosOrder() {
+        assertEquals(listOf(WorkspaceTab.CHANNELS, WorkspaceTab.PROXIMITY, WorkspaceTab.PROFILE), WorkspaceTab.entries.toList())
+        assertEquals(R.string.workspace_tab_channels, WorkspaceTab.CHANNELS.label)
+        assertEquals(R.string.workspace_tab_proximity, WorkspaceTab.PROXIMITY.label)
+        assertEquals(R.string.workspace_tab_profile, WorkspaceTab.PROFILE.label)
+        // The #proximity quick card on the Channels tab says whether presence is on, and whether peers are near.
+        assertEquals(R.string.workspace_proximity_card_idle, ProximityQuickCardPresentation.subtitleRes(false, 0))
+        assertEquals(R.string.workspace_proximity_card_idle, ProximityQuickCardPresentation.subtitleRes(false, 3))
+        assertEquals(R.string.workspace_proximity_card_active, ProximityQuickCardPresentation.subtitleRes(true, 0))
+        assertEquals(R.string.workspace_proximity_card_checked_in, ProximityQuickCardPresentation.subtitleRes(true, 2, hasLocalObservation = false))
+        assertEquals(R.string.workspace_proximity_card_peers, ProximityQuickCardPresentation.subtitleRes(true, 2, hasLocalObservation = true))
+    }
+
+    @Test
     fun cielThemeResolvesLightAndDarkVariants() {
         val lightTheme = resolveCielTheme(darkTheme = false)
         assertEquals(KoderaTokens.Theme.Ciel, lightTheme)

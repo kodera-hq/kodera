@@ -108,7 +108,9 @@ class KoderaSignInService private constructor(
 
     override fun captureAcceptedOwner(): AcceptedOwner? = synchronized(lock) { acceptedOwner }
 
-    override fun signInAccepted(issuer: String): AcceptedOwner {
+    override fun signInAccepted(issuer: String): AcceptedOwner = signInAccepted(issuer, null)
+
+    override fun signInAccepted(issuer: String, prompt: AuthPrompt?): AcceptedOwner {
         val admitted = configuration.admit(issuer)
         synchronized(lock) {
             if (signingIn) throw SignInException(SignInFailure.IN_PROGRESS)
@@ -117,7 +119,7 @@ class KoderaSignInService private constructor(
         return try {
             wipeHeld()?.send()
             awaitRevocation()
-            val grant = try { backend.authorize(admitted, configuration) } catch (error: BackendException) {
+            val grant = try { backend.authorize(admitted, configuration, prompt) } catch (error: BackendException) {
                 throw SignInException(when (error.failure) {
                     BackendFailure.CANCELLED -> SignInFailure.CANCELLED
                     BackendFailure.UNAVAILABLE -> SignInFailure.IDENTITY_UNAVAILABLE

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Enter Kodera Community or create a Community account in one tap, search another workspace by identifier, workspace address or work email, and use a three-tab signed-in shell (Channels, Proximity, Profile) whose live `#proximity` radar stays on across tabs and conversations.
+
 - Add wire-compatible KVKB1 recovery-key and passphrase backup codecs, relay admission validation and cross-client refusal vectors, including UTF-8 BOM header rejection.
 
 - Accept domainless Matrix room version 12 IDs alongside legacy IDs without changing their wire values.

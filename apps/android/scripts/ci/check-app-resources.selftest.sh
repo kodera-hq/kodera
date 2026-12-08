@@ -644,6 +644,23 @@ fresh; printf '\nconst val INVOICES = "/invoices"\n' >> "$work/domain/src/main/k
 expect_refusal "a billing path in the domain module" 1 \
   "domain/src/main/kotlin/io/kodera/android/domain/ConsoleOrigin.kt:$(($(lines domain/src/main/kotlin/io/kodera/android/domain/ConsoleOrigin.kt) + 2)) names a billing destination (\"\"/invoices\"\")$SOLD"
 
+PROX=client/src/main/kotlin/io/kodera/android/client/CoreProximityClient.kt
+fresh; printf '\nconst val ROUTE = "/api/v1/proximity/checkout"\n' >> "$work/$PROX"
+expect_clean "the exact presence departure route in its client"
+
+fresh; printf '\nconst val ROUTE = "/checkout"\n' >> "$work/$PROX"
+expect_refusal "a short route in the proximity client" 2 \
+  "$PROX:$(($(lines "$PROX") + 2)) carries commercial wording (\"checkout\")$SOLD"
+
+fresh; printf '\nfun openCheckout() {}\n' >> "$work/$PROX"
+expect_refusal "an unrelated action in the proximity client" 1 \
+  "$PROX:$(($(lines "$PROX") + 2)) carries commercial wording (\"Checkout\")$SOLD"
+
+OTHER=client/src/main/kotlin/io/kodera/android/client/CoreMeClient.kt
+fresh; printf '\nconst val ROUTE = "/api/v1/proximity/checkout"\n' >> "$work/$OTHER"
+expect_refusal "the presence departure route in another client" 1 \
+  "$OTHER:$(($(lines "$OTHER") + 2)) carries commercial wording (\"checkout\")$SOLD"
+
 fresh; printf '\n// A paywall would live here.\n' >> "$work/client/build.gradle.kts"
 expect_refusal "a paywall in the client build file" 1 \
   "client/build.gradle.kts:$(($(lines client/build.gradle.kts) + 2)) carries commercial wording (\"paywall\")$SOLD"
@@ -973,6 +990,6 @@ call_merged; replace $F 'phoneCall|microphone' 'location'
 expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=187
+expected_cases=191
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"
