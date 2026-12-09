@@ -1002,6 +1002,7 @@ final class MatrixRoomAndWakeupTests: XCTestCase {
         XCTAssertEqual(URLProtocolFixture.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer mtx_leaked_1")
 
         let vaultBox = VaultBytesBox()
+        let signInPrompts = CounterBox()
         let transport = MatrixChannelConversationTransport(
             roomClient: client,
             organisationId: Self.orgId,
@@ -1011,7 +1012,8 @@ final class MatrixRoomAndWakeupTests: XCTestCase {
             initialExpectedSubject: oidcSubject,
             expectedSubjectProvider: { oidcSubject },
             ssoAuthorizer: { req throws(MatrixClientFailure) -> MatrixSsoTokenGrant in
-                try MatrixRoomClient.consumeSsoCallbackURI(
+                signInPrompts.increment()
+                return try MatrixRoomClient.consumeSsoCallbackURI(
                     "\(req.callbackURI)&loginToken=sso_tok_valid_01",
                     expectedState: req.state
                 )
@@ -1072,6 +1074,43 @@ final class MatrixRoomAndWakeupTests: XCTestCase {
             limit: 10
         )
         XCTAssertTrue(backfilled.isEmpty)
+        XCTAssertEqual(signInPrompts.value, 1)
+
+        // A background poll whose session cannot be renewed silently fails instead of opening the sign-in sheet.
+        URLProtocolFixture.install(sequence: [
+            .body(status: 401, headers: Self.jsonHeaders, chunks: [Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8)]),
+            .body(status: 401, headers: Self.jsonHeaders, chunks: [Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8)]),
+        ])
+        do {
+            _ = try await transport.syncRoom(roomId: "!roomAlpha:atelier.kodera.io", since: "s_next_2", allowsSignInPrompt: false)
+            XCTFail("Expected a silent poll to fail without a sign-in prompt")
+        } catch {
+            XCTAssertEqual(error, .unauthorized)
+        }
+        XCTAssertEqual(signInPrompts.value, 1)
+        XCTAssertEqual(URLProtocolFixture.requests.map { $0.url?.path ?? "" }, [
+            "/_matrix/client/v3/sync",
+            "/_matrix/client/v3/refresh",
+        ])
+
+        // The same poll filling a gap: its backfill follows the same rule.
+        URLProtocolFixture.install(sequence: [
+            .body(status: 401, headers: Self.jsonHeaders, chunks: [Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8)]),
+            .body(status: 401, headers: Self.jsonHeaders, chunks: [Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8)]),
+        ])
+        do {
+            _ = try await transport.backfillRoomMessages(
+                roomId: "!roomAlpha:atelier.kodera.io",
+                fromToken: "s_prev_1",
+                limit: 10,
+                allowsSignInPrompt: false
+            )
+            XCTFail("Expected a silent backfill to fail without a sign-in prompt")
+        } catch {
+            XCTAssertEqual(error, .unauthorized)
+        }
+        XCTAssertEqual(signInPrompts.value, 1)
+        XCTAssertEqual(URLProtocolFixture.requests.map { $0.url?.lastPathComponent ?? "" }, ["messages", "refresh"])
 
         // Logout revokes the rotated token, and fence invalidation blocks any subsequent call before network I/O.
         URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))

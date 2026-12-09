@@ -6,7 +6,7 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sending is disabled until a public room is verified. Confidential and encrypted rooms require secure messaging support."
+            "value": "Sending is disabled until this channel is confirmed as public. Confidential and encrypted channels need secure messaging."
           }
         },
         "fr": {
@@ -5046,45 +5046,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Synchronisation du salon Matrix…"
+            "value": "Chargement des messages…"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Synchronising Matrix room…"
-          }
-        }
-      }
-    },
-    "conversation.status_live": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Salon synchronisé"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Room synchronised"
-          }
-        }
-      }
-    },
-    "conversation.status_offline": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Synchronisation Matrix en attente. Vos brouillons restent en file locale."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Matrix sync pending. Draft sends stay queued locally."
+            "value": "Loading messages…"
           }
         }
       }
@@ -5094,13 +5062,45 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aucun message dans ce salon pour le moment."
+            "value": "Aucun message dans ce salon pour l’instant."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No messages in this room yet."
+            "value": "No messages in this channel yet."
+          }
+        }
+      }
+    },
+    "conversation.load_failed": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible de charger les messages."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t load messages."
+          }
+        }
+      }
+    },
+    "conversation.load_retry": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réessayer"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try again"
           }
         }
       }
@@ -5149,22 +5149,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Send"
-          }
-        }
-      }
-    },
-    "conversation.retry_send": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Réessayer"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Retry"
           }
         }
       }
@@ -5366,13 +5350,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Échec de l’envoi"
+            "value": "Échec de l’envoi. Touchez pour réessayer."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Delivery failed"
+            "value": "Not sent. Tap to retry."
           }
         }
       }
@@ -5805,6 +5789,22 @@
           "stringUnit": {
             "state": "translated",
             "value": "Présence active · pairs à proximité"
+          }
+        }
+      }
+    },
+    "conversation.status_connection_lost": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connexion perdue. Nouvel essai en cours…"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Connection lost. Retrying…"
           }
         }
       }

@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Expose failed-message retry as an accessible button and keep it disabled until the channel can send again, so retries during connection loss stay available after recovery.
+
+- Clear the conversation connection notice on recovery, keep sends and reactions from changing it, provide one retry control per failed message, and retry a failed conversation load on returning to the app. Align French conversation apostrophes with the shared copy.
+
+- Align French and English conversation states, keep first-load errors in the timeline, disable the composer after a failed first load, and show send failures only on the affected message.
+
+- Keep loaded conversations steady during connection interruptions with one status line, Retry and slower automatic retries. Return nearby threads and calls to Proximity, and clarify bilingual loading and channel guidance.
+
+- Restore the native sign-in callback for conversations, return to channels with system Back, and return from Proximity to the previous tab without ending nearby presence. Failed message loads now show a clear error with Retry instead of an empty conversation.
+
 - Enter Kodera Community or create a Community account in one tap, search another workspace by identifier, workspace address or work email, and use a three-tab signed-in shell (Channels, Proximity, Profile) whose live `#proximity` radar stays on across tabs and conversations.
 
 - Add wire-compatible KVKB1 recovery-key and passphrase backup codecs, relay admission validation and cross-client refusal vectors, including UTF-8 BOM header rejection.

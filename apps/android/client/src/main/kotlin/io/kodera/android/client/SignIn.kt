@@ -4,6 +4,7 @@ import io.kodera.android.domain.AdmittedIssuer
 import io.kodera.android.domain.DomainFailure
 import io.kodera.android.domain.IssuerAdmission
 import io.kodera.android.domain.LoopbackPolicy
+import io.kodera.android.domain.NativeAuthCallback
 
 /**
  * The protected sign-in configuration: the platform's public client, the issuer origins this build
@@ -42,10 +43,10 @@ class SignInConfiguration(clientId: String, admittedIssuerOrigins: Set<String>, 
 
     companion object {
         /**
-         * RFC 8252 private-use scheme. The literal scheme is fixed here and in the Gradle manifest
-         * placeholder; it is never derived from the application ID or configured.
+         * RFC 8252 private-use scheme. The domain callback and Gradle manifest placeholder fix
+         * the scheme; it is never derived from the application ID or configured.
          */
-        const val REDIRECT_URI = "io.kodera.app:/oauth2redirect"
+        const val REDIRECT_URI = NativeAuthCallback.REDIRECT_URI
 
         /** Keycloak adds the client's default scopes (basic, acr, profile, email, web-origins) itself. */
         val BASE_SCOPES: List<String> = listOf("openid")

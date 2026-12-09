@@ -15,7 +15,6 @@ struct KoderaApp: App {
 /// Organisation entry while signed out, the member screen while signed in.
 @MainActor
 struct RootView: View {
-    @Environment(\.scenePhase) private var scenePhase
     @ObservedObject var session: AppSessionModel
 
     var body: some View {
@@ -27,10 +26,24 @@ struct RootView: View {
             case .signedOut, .signingIn: OrganisationEntryView(session: session)
             }
         }
-        .onAppear { session.setForeground(scenePhase == .active) }
-        .onChange(of: scenePhase) { phase in session.setForeground(phase == .active) }
-        .onDisappear { session.setForeground(false) }
+        .modifier(SceneLifecycleBridge(session: session))
         .task { await session.start() }
+    }
+}
+
+/// Hands the window's scene phase to the session, unchanged: a system alert or the sign-in sheet (`.inactive`)
+/// must not stop channel loads, only `.background` does (`AppSessionModel.handleScenePhase`). A modifier of its
+/// own so tests drive this exact wiring with a scene phase of their choosing.
+@MainActor
+struct SceneLifecycleBridge: ViewModifier {
+    @Environment(\.scenePhase) private var scenePhase
+    let session: AppSessionModel
+
+    func body(content: Content) -> some View {
+        content
+            .onAppear { session.handleScenePhase(scenePhase) }
+            .onChange(of: scenePhase) { phase in session.handleScenePhase(phase) }
+            .onDisappear { session.setForeground(false) }
     }
 }
 

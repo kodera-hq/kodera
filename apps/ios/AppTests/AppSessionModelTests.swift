@@ -1,4 +1,6 @@
 import Foundation
+import SwiftUI
+import UIKit
 import XCTest
 import KoderaAuth
 import KoderaDomain
@@ -340,7 +342,8 @@ private final class AppHarness {
     let factory: HarnessFactory
     let configuration: AppConfiguration
     private var observations: [(Task<Void, Never>, HarnessSignal)] = []
-    init(revocationWait: Duration = KoderaSignInService.revocationWaitLimit) throws {
+    init(revocationWait: Duration = KoderaSignInService.revocationWaitLimit,
+         conversationTransport: (any ChannelConversationTransport)? = nil) throws {
         defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         configuration = AppConfiguration.read({ key in
             switch key {
@@ -355,7 +358,7 @@ private final class AppHarness {
         factory = HarnessFactory(service: service)
         model = AppSessionModel(configuration: configuration, service: service, store: store, defaults: defaults,
                                 channels: channels, requesterFactory: factory.make,
-                                conversationTransportFactory: { _, _ in nil },
+                                conversationTransportFactory: { _, _ in conversationTransport },
                                 proximityRadioSession: VoluntaryProximityRadioSession(
                                     gattDriver: HarnessGattDriver(), bonjourDriver: HarnessBonjourDriver()))
         HarnessProtocol.install(http)
@@ -642,8 +645,9 @@ final class AppSessionModelTests: XCTestCase {
 
 @MainActor
 final class ProximityCompositionTests: XCTestCase {
-    private func exercise(_ body: @MainActor (AppHarness) async throws -> Void) async throws {
-        let fixture = try AppHarness()
+    private func exercise(conversationTransport: (any ChannelConversationTransport)? = nil,
+                          _ body: @MainActor (AppHarness) async throws -> Void) async throws {
+        let fixture = try AppHarness(conversationTransport: conversationTransport)
         do { try await body(fixture) }
         catch { try await fixture.cleanup(); throw error }
         try await fixture.cleanup()
@@ -748,6 +752,75 @@ final class ProximityCompositionTests: XCTestCase {
         }
     }
 
+    /// The App's own scene path: `RootView`'s `SceneLifecycleBridge`, hosted in a window and fed scene phases
+    /// through the environment. The sign-in alert's `.inactive` keeps the open channel's first load, only
+    /// `.background` stops its updates, and coming back resumes them. Mapping the phase as `phase == .active`
+    /// in the bridge fails here.
+    func testInactiveScenePhaseKeepsTheOpenChannelsFirstLoad() async throws {
+        let transport = GatedConversationTransport()
+        try await exercise(conversationTransport: transport) { fixture in
+            try await fixture.start()
+            try await fixture.signIn()
+            try await fixture.load("G1")
+            let driver = ScenePhaseDriver()
+            let windowScene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: windowScene)
+            window.rootViewController = UIHostingController(rootView: SceneBridgeHost(driver: driver, session: fixture.model))
+            window.isHidden = false
+            defer { window.isHidden = true; window.rootViewController = nil }
+            let appeared = await Self.waitUntil { fixture.model.isForegroundActive && fixture.model.isSceneVisible }
+            XCTAssertTrue(appeared, "the hosted bridge never handed .active to the session")
+
+            guard case let .loaded(snapshot) = fixture.model.workspace else { XCTFail("workspace not loaded"); return }
+            let channel = try XCTUnwrap(snapshot.uncategorisedChannels.first { $0.kind == .text && $0.lifecycle == .active })
+            fixture.model.openChannel(channel, organisationId: snapshot.organisationId)
+            let conversation = try XCTUnwrap(fixture.model.activeConversation)
+            conversation.startSyncLoop()
+            let entered = await Self.waitUntil { await transport.bootstrapCalls == 1 }
+            XCTAssertTrue(entered, "the first load never started")
+
+            driver.phase = .inactive
+            let delivered = await Self.waitUntil { !fixture.model.isForegroundActive }
+            XCTAssertTrue(delivered, "the bridge never delivered .inactive")
+            XCTAssertTrue(fixture.model.isSceneVisible, "an alert over the app hid the scene")
+            XCTAssertTrue(conversation.isForeground, "an alert over the app took the channel out of the foreground")
+            XCTAssertTrue(conversation.isSyncLoopRunning)
+
+            await transport.releaseBootstrap()
+            let loaded = await Self.waitUntil { !conversation.messages.isEmpty }
+            XCTAssertTrue(loaded)
+            let cancelled = await transport.bootstrapSawCancellation
+            XCTAssertFalse(cancelled, "the alert's .inactive cancelled the first load and its sign-in")
+            XCTAssertTrue(conversation.isSyncLoopRunning, "the alert's .inactive stopped live updates")
+
+            driver.phase = .background
+            let backgrounded = await Self.waitUntil { !conversation.isForeground }
+            XCTAssertTrue(backgrounded, "background must take the channel out of the foreground")
+            XCTAssertFalse(conversation.isSyncLoopRunning, "background must stop live updates")
+            // Coming back passes through .inactive, which is visible again.
+            driver.phase = .inactive
+            let visibleAgain = await Self.waitUntil { fixture.model.isSceneVisible }
+            XCTAssertTrue(visibleAgain)
+            driver.phase = .active
+            let resumed = await Self.waitUntil { fixture.model.isForegroundActive }
+            XCTAssertTrue(resumed)
+            XCTAssertTrue(conversation.isForeground)
+            XCTAssertTrue(conversation.isSyncLoopRunning, "coming back must resume live updates")
+            try await fixture.load("G1")
+            fixture.model.closeChannel()
+            XCTAssertNil(fixture.model.activeConversation)
+        }
+    }
+
+    private static func waitUntil(_ condition: @MainActor () async -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        return await condition()
+    }
+
     func testOldOwnerBootstrapCannotGrantRadioConsentToReplacementSession() async throws {
         try await exercise { fixture in
             try await fixture.start()
@@ -766,5 +839,22 @@ final class ProximityCompositionTests: XCTestCase {
             XCTAssertFalse(fixture.model.proximityRadioSession.hasForegroundConsent)
             fixture.assertLoaded("G2")
         }
+    }
+}
+
+@MainActor
+private final class ScenePhaseDriver: ObservableObject {
+    @Published var phase: ScenePhase = .active
+}
+
+/// Stands in for the window's own scene phase, so the test feeds `RootView`'s bridge the phases it chooses.
+private struct SceneBridgeHost: View {
+    @ObservedObject var driver: ScenePhaseDriver
+    let session: AppSessionModel
+
+    var body: some View {
+        Color.clear
+            .modifier(SceneLifecycleBridge(session: session))
+            .environment(\.scenePhase, driver.phase)
     }
 }

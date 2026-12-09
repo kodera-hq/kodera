@@ -2,6 +2,10 @@ package io.kodera.android.auth
 
 import io.kodera.android.client.BackendException
 import io.kodera.android.client.BackendFailure
+import io.kodera.android.client.MatrixClientError
+import io.kodera.android.client.MatrixClientException
+import io.kodera.android.client.MatrixRoomClient
+import io.kodera.android.client.MatrixSsoRedirectRequest
 import io.kodera.android.domain.IssuerAdmission
 import io.kodera.android.domain.LoopbackPolicy
 import org.json.JSONException
@@ -15,6 +19,14 @@ internal object AppAuthChecks {
     const val PKCE_S256 = "S256"
     const val ISSUER_PARAMETER = "iss"
     const val ISSUER_PARAMETER_SUPPORTED = "authorization_response_iss_parameter_supported"
+
+    /** Refuse a different callback, stale state or altered redirect before opening the browser. */
+    fun checkMatrixSsoRequest(request: MatrixSsoRedirectRequest, loopback: LoopbackPolicy) {
+        val canonical = MatrixRoomClient.buildSsoRedirectRequest(
+            request.homeserverOrigin, request.callbackUri, request.state, loopback,
+        )
+        if (canonical != request) throw MatrixClientException(MatrixClientError.INVALID_INPUT)
+    }
 
     /** PKCE with S256 only; `plain`, or no challenge at all, is refused before the browser opens. */
     fun requireS256(method: String?) {
