@@ -288,6 +288,13 @@ public protocol ChannelConversationTransport: Sendable {
         fromToken: String,
         limit: Int
     ) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent]
+    /// The backfill of a background poll passes `allowsSignInPrompt: false`, like its `syncRoom`.
+    func backfillRoomMessages(
+        roomId: String,
+        fromToken: String,
+        limit: Int,
+        allowsSignInPrompt: Bool
+    ) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent]
 }
 
 public extension ChannelConversationTransport {
@@ -307,6 +314,15 @@ public extension ChannelConversationTransport {
         limit: Int
     ) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] {
         []
+    }
+
+    func backfillRoomMessages(
+        roomId: String,
+        fromToken: String,
+        limit: Int,
+        allowsSignInPrompt: Bool
+    ) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] {
+        try await backfillRoomMessages(roomId: roomId, fromToken: fromToken, limit: limit)
     }
 }
 
@@ -1934,7 +1950,16 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         fromToken: String,
         limit: Int
     ) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] {
-        try await withAuthenticatedRetry { origin, token in
+        try await backfillRoomMessages(roomId: roomId, fromToken: fromToken, limit: limit, allowsSignInPrompt: true)
+    }
+
+    public func backfillRoomMessages(
+        roomId: String,
+        fromToken: String,
+        limit: Int,
+        allowsSignInPrompt: Bool
+    ) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] {
+        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt) { origin, token in
             try await roomClient.fetchRoomMessages(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,

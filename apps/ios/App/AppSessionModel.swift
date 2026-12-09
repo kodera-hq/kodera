@@ -48,8 +48,8 @@ final class AppSessionModel: ObservableObject {
     private var proximityCheckedIn = false
     private var proximityExpiresAt: UInt64?
     private var loadedWorkspaceKey: String?
-    private var isForegroundActive = false
-    private var isSceneVisible = false
+    private(set) var isForegroundActive = false
+    private(set) var isSceneVisible = false
     /// Completion includes the coordinator reducer and synchronous App effects; actions remain Void.
     private static let vaultDeviceIdDefaultsKey = "io.kodera.app.session.vault_device_id"
     private static let pushDeviceIdDefaultsKey = "io.kodera.app.session.push_device_id"

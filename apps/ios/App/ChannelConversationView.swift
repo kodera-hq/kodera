@@ -142,6 +142,12 @@ final class ChannelConversationModel: ObservableObject {
         transport != nil
     }
 
+    /// A failed send can be retried right now. While the channel status line says the connection is lost (or
+    /// not secure), the row's "Tap to retry" is disabled instead of doing nothing.
+    var canRetrySend: Bool {
+        !fence.isInvalidated && isForeground && isConfidential == false && (transport == nil || plaintextAllowed)
+    }
+
     var canSend: Bool {
         canCompose
             && (!composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !stagedAttachments.isEmpty)
@@ -298,7 +304,7 @@ final class ChannelConversationModel: ObservableObject {
               let transport, let currentRoomId = roomId else { return false }
         isSyncing = true
         defer { isSyncing = false }
-        do {
+        do throws(MatrixClientFailure) {
             let batch = try await transport.syncRoom(
                 roomId: currentRoomId,
                 since: requiresFullSync ? nil : sinceToken,
@@ -313,11 +319,16 @@ final class ChannelConversationModel: ObservableObject {
                 var backfilled: [MatrixRawTimelineEvent] = []
                 if delta.limited, let prevBatch = delta.prevBatch, !prevBatch.isEmpty {
                     do {
+                        // Same sign-in policy as the update itself: a poll never opens the sign-in sheet.
                         backfilled = try await transport.backfillRoomMessages(
                             roomId: currentRoomId,
                             fromToken: prevBatch,
-                            limit: MatrixRoomClient.syncTimelineLimit
+                            limit: MatrixRoomClient.syncTimelineLimit,
+                            allowsSignInPrompt: allowsSignInPrompt
                         )
+                    } catch let failure where failure == .unauthorized {
+                        // The session could not be renewed: the update failed, as a refused sync does.
+                        throw failure
                     } catch {
                         guard !fence.isInvalidated, !Task.isCancelled else { return false }
                         onTransportFailure(error)
@@ -406,7 +417,7 @@ final class ChannelConversationModel: ObservableObject {
     }
 
     func retryFailedMessage(transactionId: String) async {
-        guard isForeground, isConfidential == false, transport == nil || plaintextAllowed else { return }
+        guard canRetrySend else { return }
         guard let failed = failedOutbounds[transactionId] else { return }
         reducer.markOptimisticRetrying(transactionId: transactionId)
         messages = reducer.messages
@@ -621,7 +632,7 @@ struct ChannelConversationView: View {
     @State private var selectedPhotos: [PhotosPickerItem] = []
     /// VoiceOver focus on the timeline state, moved there after "Try again" so focus is not lost when the
     /// button it was on goes away.
-    @AccessibilityFocusState private var isTimelineStateFocused: Bool
+    @AccessibilityFocusState private var focusedTimelineState: ChannelConversationModel.TimelinePlaceholder?
     @State private var retryRequested = false
 
     static func timelineSpring(reduceMotion: Bool) -> Animation? {
@@ -750,6 +761,7 @@ struct ChannelConversationView: View {
                                 message: message,
                                 channelName: model.scope.channelName,
                                 isReactionBarExpanded: model.expandedReactionMessageKey == message.key,
+                                canRetrySend: model.canRetrySend,
                                 palette: palette,
                                 onReply: {
                                     triggerHapticImpact()
@@ -800,7 +812,7 @@ struct ChannelConversationView: View {
                 .padding(.vertical, KoderaTokens.Space.s8)
                 .frame(maxWidth: .infinity, alignment: .center)
                 .accessibilityLabel(Text("conversation.status_connecting"))
-                .accessibilityFocused($isTimelineStateFocused)
+                .accessibilityFocused($focusedTimelineState, equals: .loading)
         case .failed:
             VStack(spacing: KoderaTokens.Space.s3) {
                 Text("conversation.load_failed")
@@ -808,7 +820,7 @@ struct ChannelConversationView: View {
                     .foregroundStyle(palette.ink2)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityFocused($isTimelineStateFocused)
+                    .accessibilityFocused($focusedTimelineState, equals: .failed)
                 Button {
                     retryRequested = true
                     model.reload()
@@ -833,28 +845,49 @@ struct ChannelConversationView: View {
                 .foregroundStyle(palette.ink3)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
+                .accessibilityFocused($focusedTimelineState, equals: .empty)
                 .padding(.vertical, KoderaTokens.Space.s8)
                 .frame(maxWidth: .infinity, alignment: .center)
         }
     }
 
-    /// A failed first load is announced once. After "Try again", VoiceOver focus follows the state that
-    /// replaces the button (the spinner, then the result) instead of falling back to the top of the screen.
     private func announceTimelineState(_ placeholder: ChannelConversationModel.TimelinePlaceholder?) {
+        let update = Self.timelineAccessibilityUpdate(for: placeholder, afterRetry: retryRequested)
+        retryRequested = update.retryStillPending
+        if let focus = update.focus { focusedTimelineState = focus }
+        if update.announcesFailure {
+            UIAccessibility.post(notification: .announcement,
+                                 argument: NSLocalizedString("conversation.load_failed", comment: ""))
+        }
+    }
+
+    struct TimelineAccessibilityUpdate: Equatable {
+        /// The timeline state VoiceOver focus moves to. Each state is its own focus target, so a spinner that
+        /// turns into a failure (or an empty channel) is a real focus move, never a silent no-op.
+        var focus: ChannelConversationModel.TimelinePlaceholder?
+        var announcesFailure: Bool
+        var retryStillPending: Bool
+    }
+
+    /// A failed first load is announced once. After "Try again", VoiceOver focus follows the state that
+    /// replaces the button (the spinner, then the failure or the empty channel) instead of falling back to the
+    /// top of the screen; the focused element reads itself, so nothing is announced on top of it.
+    static func timelineAccessibilityUpdate(
+        for placeholder: ChannelConversationModel.TimelinePlaceholder?,
+        afterRetry: Bool
+    ) -> TimelineAccessibilityUpdate {
         switch placeholder {
         case .loading:
-            if retryRequested { isTimelineStateFocused = true }
+            return TimelineAccessibilityUpdate(focus: afterRetry ? .loading : nil, announcesFailure: false,
+                                               retryStillPending: afterRetry)
         case .failed:
-            if retryRequested {
-                retryRequested = false
-                // Focus reads the message itself; an announcement on top would repeat it.
-                isTimelineStateFocused = true
-            } else {
-                UIAccessibility.post(notification: .announcement,
-                                     argument: NSLocalizedString("conversation.load_failed", comment: ""))
-            }
-        case .empty, nil:
-            retryRequested = false
+            return TimelineAccessibilityUpdate(focus: afterRetry ? .failed : nil, announcesFailure: !afterRetry,
+                                               retryStillPending: false)
+        case .empty:
+            return TimelineAccessibilityUpdate(focus: afterRetry ? .empty : nil, announcesFailure: false,
+                                               retryStillPending: false)
+        case nil:
+            return TimelineAccessibilityUpdate(focus: nil, announcesFailure: false, retryStillPending: false)
         }
     }
 
@@ -1010,6 +1043,7 @@ private struct ConversationMessageRow: View {
     let message: MatrixTimelineMessage
     let channelName: String
     let isReactionBarExpanded: Bool
+    let canRetrySend: Bool
     let palette: KoderaTokens.Palette
     let onReply: () -> Void
     let onToggleReactionBar: () -> Void
@@ -1221,7 +1255,7 @@ private struct ConversationMessageRow: View {
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .disabled(message.transactionId == nil)
+            .disabled(message.transactionId == nil || !canRetrySend)
         case .sent:
             EmptyView()
         }

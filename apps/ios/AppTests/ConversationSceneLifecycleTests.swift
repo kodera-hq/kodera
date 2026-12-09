@@ -307,6 +307,29 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         XCTAssertTrue(stopped)
     }
 
+    func testPollBackfillNeverOpensSignInAndShowsTheLostConnection() async throws {
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        // Every poll reports a gap, and filling it hits an expired session whose silent renewal is refused.
+        await transport.limitSyncs()
+        await transport.expireSessionForBackfill()
+        let model = fastPollingModel(try scope(), transport)
+        defer { model.clear() }
+        model.startSyncLoop()
+
+        let lost = await waitUntil { model.connectionLost }
+        XCTAssertTrue(lost, "a refused renewal during a poll must show the lost connection")
+        let backfills = await transport.backfillPrompts
+        XCTAssertFalse(backfills.isEmpty, "the poll never filled its gap")
+        XCTAssertFalse(backfills.contains(true), "a poll's backfill was allowed to open the sign-in sheet")
+        let prompts = await transport.signInPrompts
+        XCTAssertEqual(prompts, 0, "a poll opened the sign-in sheet")
+        XCTAssertEqual(model.channelStatusKey, "conversation.status_connection_lost")
+        XCTAssertEqual(model.messages.map(\.body), ["Bienvenue"], "the messages stay visible")
+        XCTAssertNil(model.timelinePlaceholder)
+        XCTAssertTrue(model.isSyncLoopRunning, "polling carries on with a growing pause")
+    }
+
     func testSendFailureStaysOnTheMessageRow() async throws {
         let transport = GatedConversationTransport()
         await transport.stopHolding()
@@ -320,6 +343,49 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         XCTAssertNil(model.channelStatusKey, "a failed send is not a channel problem")
         XCTAssertFalse(model.connectionLost)
         XCTAssertTrue(model.isComposerAvailable)
+    }
+
+    func testFailedSendRetryIsDisabledWhileTheConnectionIsLost() async throws {
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        let model = ChannelConversationModel(scope: try scope(), transport: transport)
+        defer { model.clear() }
+        await model.bootstrap()
+        await transport.failSends(true)
+        model.composerText = "Bonjour"
+        await model.sendComposerMessage()
+        let txnId = try XCTUnwrap(model.messages.last?.transactionId)
+        XCTAssertTrue(model.canRetrySend)
+
+        // A later update fails: the status line says so, and "Tap to retry" is disabled instead of doing nothing.
+        await transport.failSync(.serviceUnavailable)
+        await model.refreshSync()
+        XCTAssertEqual(model.channelStatusKey, "conversation.status_connection_lost")
+        XCTAssertFalse(model.canRetrySend)
+
+        await transport.failSync(nil)
+        await transport.failSends(false)
+        await model.refreshSync()
+        XCTAssertNil(model.channelStatusKey)
+        XCTAssertTrue(model.canRetrySend)
+        await model.retryFailedMessage(transactionId: txnId)
+        XCTAssertEqual(model.messages.last?.deliveryStatus, .sent)
+    }
+
+    /// After "Try again", VoiceOver focus moves to each state that replaces the button, so a spinner that turns
+    /// into a failure or an empty channel is a real focus move; without a retry only a failure is announced.
+    func testTimelineAccessibilityFollowsEachStateAfterTryAgain() {
+        typealias Update = ChannelConversationView.TimelineAccessibilityUpdate
+        let update = ChannelConversationView.timelineAccessibilityUpdate
+        XCTAssertEqual(update(.loading, true), Update(focus: .loading, announcesFailure: false, retryStillPending: true))
+        XCTAssertEqual(update(.failed, true), Update(focus: .failed, announcesFailure: false, retryStillPending: false))
+        XCTAssertEqual(update(.empty, true), Update(focus: .empty, announcesFailure: false, retryStillPending: false))
+        XCTAssertEqual(update(nil, true), Update(focus: nil, announcesFailure: false, retryStillPending: false))
+        XCTAssertEqual(update(.loading, false), Update(focus: nil, announcesFailure: false, retryStillPending: false))
+        XCTAssertEqual(update(.failed, false), Update(focus: nil, announcesFailure: true, retryStillPending: false))
+        XCTAssertEqual(update(.empty, false), Update(focus: nil, announcesFailure: false, retryStillPending: false))
+        XCTAssertNotEqual(update(.loading, true).focus, update(.failed, true).focus)
+        XCTAssertNotEqual(update(.loading, true).focus, update(.empty, true).focus)
     }
 
     /// The shared conversation-state copy (the same table drives the Android client).
@@ -396,6 +462,12 @@ actor GatedConversationTransport: ChannelConversationTransport {
     private var holdsBootstrap = true
     private var bootstrapFailure: MatrixClientFailure?
     private var welcomeMessages = true
+    private var limitsSyncs = false
+    private var backfillSessionExpired = false
+    /// Whether each backfill was allowed to open the sign-in sheet.
+    private(set) var backfillPrompts: [Bool] = []
+    /// Sign-in sheets opened to fill a gap.
+    private(set) var signInPrompts = 0
 
     func releaseBootstrap() { releasedBootstraps += 1 }
     func stopHolding() { holdsBootstrap = false }
@@ -403,6 +475,8 @@ actor GatedConversationTransport: ChannelConversationTransport {
     func emptyRoom() { welcomeMessages = false }
     func failSync(_ failure: MatrixClientFailure?) { syncFailure = failure }
     func failSends(_ fail: Bool) { sendsFail = fail }
+    func limitSyncs() { limitsSyncs = true }
+    func expireSessionForBackfill() { backfillSessionExpired = true }
 
     func bootstrapRoom(organisationId: String, channelId: String)
         async throws(MatrixClientFailure) -> (roomId: String, initialBatch: MatrixSyncBatch) {
@@ -436,15 +510,33 @@ actor GatedConversationTransport: ChannelConversationTransport {
         syncCalls += 1
         syncPrompts.append(allowsSignInPrompt)
         if let syncFailure { throw syncFailure }
-        var batch = MatrixSyncBatch(nextBatch: "s\(syncCalls + 1)", roomEvents: [:])
+        // With `limitSyncs()`, too many new messages: the update asks for the gap to be filled with a backfill.
+        var batch = limitsSyncs
+            ? MatrixSyncBatch(nextBatch: "s\(syncCalls + 1)",
+                              roomDeltas: [roomId: MatrixRoomSyncDelta(events: [], limited: true, prevBatch: "gap\(syncCalls)")])
+            : MatrixSyncBatch(nextBatch: "s\(syncCalls + 1)", roomEvents: [:])
         batch.plaintextAllowedRooms = [roomId]
         return batch
     }
 
     func updateChannelSecurity(organisationId: String, channelId: String, isConfidential: Bool?) async {}
 
+    /// Like the production transport, the three-argument backfill may open the sign-in sheet.
     func backfillRoomMessages(roomId: String, fromToken: String, limit: Int)
-        async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] { [] }
+        async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] {
+        try await backfillRoomMessages(roomId: roomId, fromToken: fromToken, limit: limit, allowsSignInPrompt: true)
+    }
+
+    func backfillRoomMessages(roomId: String, fromToken: String, limit: Int, allowsSignInPrompt: Bool)
+        async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] {
+        backfillPrompts.append(allowsSignInPrompt)
+        if backfillSessionExpired {
+            // 401, then the silent renewal is refused: only the sign-in sheet could recover the session.
+            guard allowsSignInPrompt else { throw .unauthorized }
+            signInPrompts += 1
+        }
+        return []
+    }
 
     func sendMessage(roomId: String, transactionId: String, body: String, replyToEventId: String?,
                      attachments: [AttachmentMetadataRef]) async throws(MatrixClientFailure) -> String {
