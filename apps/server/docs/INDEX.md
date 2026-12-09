@@ -59,6 +59,7 @@ Every document under `docs/` and `contracts/` is listed here. A pull request tha
 | [`adr/0024-default-community-membership.md`](adr/0024-default-community-membership.md) | Accepted | API seat | Canonical community membership, issuer isolation and explicit account binding |
 | [`adr/0025-explicit-partner-room-federation.md`](adr/0025-explicit-partner-room-federation.md) | Proposed | API seat | Explicit bounded partner federation, closed internal rooms and immutable replacement boundary |
 | [`adr/0026-immutable-confidential-room-boundaries.md`](adr/0026-immutable-confidential-room-boundaries.md) | Proposed | API seat | Immutable confidential-room algorithms, epoch media exporters and explicit federation transport boundaries |
+| [`adr/0027-matrix-session-exchange-for-native-clients.md`](adr/0027-matrix-session-exchange-for-native-clients.md) | Proposed | API seat | Browserless Matrix session exchange for native clients: realm ID token, agent-resolved account, revocation that wins |
 
 ## API specifications
 
