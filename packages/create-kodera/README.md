@@ -55,6 +55,23 @@ self-host. Matrix sign-in therefore stays off until you set
 `KODERA_SYNAPSE_OIDC_ISSUER` and `KODERA_SYNAPSE_OIDC_CLIENT_SECRET` (see
 `deploy/community/README.md`, "Matrix sign-in").
 
+Once sign-in is configured, `configure_synapse.py` writes `sso.client_whitelist`
+with only the HTTPS `/espace/callback?` URL on each configured web origin. Each
+grant ends with `?` so similarly named paths cannot match. Grants are rewritten
+on every start, so removing an optional web origin revokes its callback on an
+existing volume too, and any old native grants are revoked.
+Native apps keep Synapse's confirmation page until SRV-ADR-0027 lands (planned
+native session exchange; apps/server/docs/adr/0027-matrix-session-exchange-for-native-clients.md,
+in review). Whitelisting a custom scheme would let another app on the device
+obtain a sign-in without the member seeing it.
+
+For an existing generated stack, copy the updated `assets/configure_synapse.py`
+into its directory and re-run configuration by recreating Synapse with
+`docker compose up -d --force-recreate synapse`, using the same Compose files as
+at startup, to apply the bounded web callbacks and revoke persisted native grants.
+Updating the source checkout alone does not update the generated copy or the
+running configuration.
+
 ## Templates
 
 `audiovisual-production`, `tech-studio`, `b2b-advisory`, `public-sector`,
