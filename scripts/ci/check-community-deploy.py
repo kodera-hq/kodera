@@ -1676,6 +1676,12 @@ SPLIT_PROXY_OPTIONS: dict[tuple[str, str], tuple[str, ...]] = {
 }
 
 
+ANDROID_CALLBACK_HEADERS = (
+    'header @android_callback >Referrer-Policy "no-referrer"',
+    'header @android_callback >Cache-Control "no-store"',
+)
+
+
 def _directive(line: str) -> str:
     """The first word of a line: errors name the directive, never the rest of the line."""
     return line.split()[0] if line.split() else ""
@@ -1777,6 +1783,7 @@ def _check_caddy(
 
     proxied = 0
     for site in sites:
+        web_host = site.header == REVIEWED_CADDY_SITE
         # Matchers belong to their site block: one block never answers for another.
         matchers: dict[str, list[str]] = {}
         routed_to_upstream: dict[str, set[str]] = {}
@@ -1931,7 +1938,10 @@ def _check_caddy(
                         )
                     else:
                         errors.append(f"{label} exposes an unreviewed route to '{upstream}': '{path}'")
-        if header_blocks != 1 or tuple(conditional_headers) != REVIEWED_CADDY_CONDITIONAL_HEADERS:
+        expected_headers = (*REVIEWED_CADDY_CONDITIONAL_HEADERS, *ANDROID_CALLBACK_HEADERS) if web_host else REVIEWED_CADDY_CONDITIONAL_HEADERS
+        if web_host and matchers.get("android_callback") != ["/espace/callback/android"]:
+            errors.append(f"{label} must protect the exact Android callback path")
+        if header_blocks != 1 or tuple(conditional_headers) != expected_headers:
             errors.append(f"{label} response headers differ from the reviewed set")
         if "api-admission:8080" in site_upstreams.get(site.header, frozenset()):
             server_routes = routed_to_upstream.get("api-admission:8080", set())
@@ -2269,6 +2279,10 @@ def check_synapse_config(source: str) -> list[str]:
         app = configure(copy.deepcopy(signed), dict(community, KODERA_APP_ORIGIN="https://app.example.org"))
         if app["sso"]["client_whitelist"] != ["https://chat.example.org/espace/callback?", "https://app.example.org/espace/callback?"]:
             problems.append("Synapse split sign-in must grant only the two bounded HTTPS web callbacks")
+        android = configure(_existing_homeserver(), dict(community, KODERA_APP_ORIGIN="https://app.kodera.io"))
+        android_callback = "https://app.kodera.io/espace/callback/android?state=x"
+        if any(android_callback.startswith(prefix) for prefix in android["sso"]["client_whitelist"]):
+            problems.append("The Android callback must keep Synapse confirmation, never a whitelist grant")
         if (app["user_directory"].get("search_all_users") is not False or app["allow_public_rooms_without_auth"] is not False
                 or app["allow_public_rooms_over_federation"] is not False or app["federation_domain_whitelist"] != []
                 or "federation" in listener_names(app)):
@@ -2930,6 +2944,12 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
         source = (ROOT / "deploy/community" / file_name).read_text()
         check = check_caddy_routes if file_name == "Caddyfile" else check_split_caddy_routes
         scope_lines = SPLIT_SCOPE_LINES if file_name == "Caddyfile.split" else REVIEWED_SCOPE_LINES
+        if file_name == "Caddyfile":
+            for guard in ANDROID_CALLBACK_HEADERS:
+                changed = source.replace("\t" + guard + "\n", "", 1)
+                if changed == source or not any("response headers differ" in error for error in check(changed)):
+                    print(f"[FAIL] Android callback header mutation escaped: {file_name}", file=sys.stderr)
+                    return 1
         gate = "\t\tforward_auth synapse:8008 {\n" + "".join("\t\t\t" + line + "\n" for line in scope_lines) + "\t\t}\n"
         for line in scope_lines:
             changed = source.replace(gate, gate.replace("\t\t\t" + line + "\n", "", 1), 1)
@@ -4116,6 +4136,9 @@ SYNAPSE_CONFIG_MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
      "enable_set_displayname is not true: fresh, no OIDC, split"),
     ("the login token goes to a look-alike origin", 'callbacks = [f"https://{server}/espace/callback?"]', 'callbacks = [f"https://{server}"]',
      "Synapse OIDC sign-in must grant only the bounded HTTPS web callback"),
+    ("the Android callback bypasses confirmation", 'callbacks.append(app_origin + "/espace/callback?")',
+     'callbacks.append(app_origin + "/espace/callback")',
+     "The Android callback must keep Synapse confirmation, never a whitelist grant"),
     ("a plain-http issuer is accepted", 'r"https://" + PUBLIC_DOMAIN + r"(?:/[A-Za-z0-9._~/-]{0,512})?", issuer', 'r"https?://" + PUBLIC_DOMAIN + r"(?:/[A-Za-z0-9._~/-]{0,512})?", issuer',
      "Synapse OIDC sign-in accepts an unsafe issuer or a missing client credential"),
     ("an unrelated identity provider is replaced", 'raise ValueError("Synapse sign-in refuses to replace an unrelated identity provider")', 'pass',

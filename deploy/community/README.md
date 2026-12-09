@@ -84,7 +84,7 @@ Use it when the web client is a static site hosted elsewhere (for example `https
 
 What `docker-compose.split.yml` changes, and nothing more:
 
-- Caddy reads `Caddyfile.split`: three site blocks, `api.<KODERA_MATRIX_DOMAIN>`, `matrix.<KODERA_DOMAIN>` and `livekit.<KODERA_DOMAIN>`. Each routes only its own upstreams, with the paths of "What the internet can reach", and answers `404` on every other path, so `/agent/*`, `/_matrix/federation/*`, `/_matrix/key/*`, `/_synapse/admin/*` and `/.well-known/matrix/server` all answer `404`.
+- Caddy reads `Caddyfile.split`: exactly three backend site blocks, `api.<KODERA_MATRIX_DOMAIN>`, `matrix.<KODERA_DOMAIN>` and `livekit.<KODERA_DOMAIN>`. Each routes only its own upstreams, with the paths of "What the internet can reach", and answers `404` on every other path, so `/agent/*`, `/_matrix/federation/*`, `/_matrix/key/*`, `/_synapse/admin/*` and `/.well-known/matrix/server` all answer `404`.
 - The `web` service is not started (it is moved to the `single-origin-web` profile, which this topology never enables).
 - Core, room-access and Yjs collaboration admit `https://<KODERA_DOMAIN>`. To host the web client at a second origin, pass `--app-origin https://app.example.org` to the generator or set `KODERA_APP_ORIGIN` in the split deployment's environment file. Each service then admits both exact origins. The additional origin must use HTTPS on a dedicated subdomain of `KODERA_MATRIX_DOMAIN` so browser requests to `/api/v1/auth/discover` are same-site. Discovery rejects requests marked `Sec-Fetch-Site: cross-site`.
 - Cardless workspace signup links to the sole console origin or, when both origins are configured, to `KODERA_APP_ORIGIN`. If an operator runs the invitation mail worker separately, set the same app origin there and include it in `KODERA_MAIL_LINK_ORIGINS`.
@@ -191,6 +191,75 @@ to the Apple Team ID prefix and signing certificate fingerprints of your signed
 # KODERA_IOS_APP_IDS=ABCDE12345.io.kodera.app
 # KODERA_ANDROID_ASSETLINKS_SHA256=AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:01:23:45:67:89:AB:CD:EF:FE:DC:BA:98:76:54:32:10,10:32:54:76:98:BA:DC:FE:EF:CD:AB:89:67:45:23:01:99:88:77:66:55:44:33:22:11:00:FF:EE:DD:CC:BB:AA
 ```
+
+### Android conversation sign-in
+
+The official release Android client returns bearer SSO grants only to
+`https://app.kodera.io/espace/callback/android`. The manifest claims this exact
+sub-path, leaving the web sign-in return `/espace/callback` in the browser.
+Synapse grants only the query-bounded web return
+`<KODERA_APP_ORIGIN>/espace/callback?`. The Android sub-path is deliberately
+**not whitelisted**: its Synapse confirmation page stays until the native
+session exchange in SRV-ADR-0027. No Android grant is added. On the
+**Kodera-operated split topology**, `KODERA_APP_ORIGIN=https://app.kodera.io`
+configures that web origin without admitting the Android sub-path.
+`KODERA_APP_ORIGIN` is valid only with `KODERA_TOPOLOGY=split`. Self-hosters must
+keep their own web origin, never point this value at a host they do not operate.
+Per-deployment hosts in the official Android build are Planned; self-host builds
+must change the registered host and validation pins together as described below.
+No private-scheme Synapse whitelist entry is needed or permitted. The separate
+Core OIDC private-scheme callback carries a PKCE-bound code, not an SSO bearer grant.
+
+The operator of **app.kodera.io** must serve the direct HTTPS
+`/.well-known/assetlinks.json` response from the Community API with no redirect.
+Set the existing `KODERA_ANDROID_ASSETLINKS_SHA256` runtime variable to the
+release signing certificate SHA-256 fingerprint(s) for `io.kodera.app`, as
+above; never publish debug fingerprints or commit signing material. The empty
+`.env.example` value is intentional. The single-origin Caddyfile routes the
+association endpoint. In the split topology, the external static host must serve
+`/.well-known/assetlinks.json` by proxying to
+`https://api.<KODERA_MATRIX_DOMAIN>/.well-known/assetlinks.json` (already served
+by the API site), or by publishing the same document. It must answer **200 over
+HTTPS with no redirect**. The split Caddyfile serves only its three backend
+origins; the web client and fallback stay on the external static host.
+If `apps/web/server/static.mjs` fronts that host directly, publish an operator-maintained
+copy of the API's public document at `<static root>/.well-known/assetlinks.json`.
+The server allows exactly that dot-path, including with a web prefix, and returns
+404 when it is absent; every other dot-path remains refused. Update that copy
+with every signing-fingerprint rotation. Association on the API host alone does not
+verify app.kodera.io. Publish signing-fingerprint rotations before distributing
+builds signed with the new key. The web host must serve the Android sub-path
+through the web client's dedicated fallback route (or an equivalent static page),
+never the web sign-in callback. That page discards the query and asks the member
+to close the tab, return to the Kodera app and try again without exchanging or forwarding the grant.
+Serve `/espace/callback/android` with `Referrer-Policy: no-referrer` and
+`Cache-Control: no-store`; the single-origin Caddyfile enforces these headers. An external static host must
+apply them too; the repository static server already does.
+Redact callback query strings in both the **request line** and the **Referer field**
+at every access-log and CDN layer: a browser fallback necessarily sends the one-use
+bearer grant to this HTTPS host. Production hosting of app.kodera.io, including its
+association, headers and log configuration, remains an operator task.
+A self-host build using a different app host must change
+the registered `MatrixSsoCallback.APP_LINK_URI`, manifest host and validation
+pins together, and configure that same HTTPS app origin and association.
+
+After installing a release-signed build, follow the [Android App Links verification guide](https://developer.android.com/training/app-links/verify-applinks) and verify the host on a test device with
+`adb shell pm verify-app-links --re-verify io.kodera.app` then
+`adb shell pm get-app-links io.kodera.app` (Android 12+): app.kodera.io must
+report `verified`. Before opening sign-in, Android 12+ requires verified domain
+ownership (a manual selection alone is refused), enabled supported-link handling,
+and this package's exact receiver as the default handler. Android 8–11 also requires
+that exact receiver to resolve as the default for the callback URL. Failed
+Android 12+ verification, a chooser, browser, other app or absent handler refuses
+sign-in before a tab opens and shows the same guidance with Try again. Debug private-scheme development
+keeps its existing behavior. Check successful sign-in and disabled-link handling.
+If handling changes after the preflight, the browser fallback still discards the
+grant and never redirects to a private scheme; device qualification must cover
+that race as well as both supported Android version ranges.
+Closing the browser tab or returning with Back shows the interrupted sign-in
+message and Try again in Kodera. If no browser result arrives, the existing
+10-minute watchdog ends the wait. There is no custom-scheme fallback in
+release. A host test or unsigned build does not prove device verification.
 
 ## Synapse database
 

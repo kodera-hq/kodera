@@ -18,6 +18,7 @@ import { createRouter } from '@tanstack/react-router'
 import type { RouterHistory } from '@tanstack/react-router'
 import { callbackRoute } from './callback-route'
 import { espaceCallbackRoute } from './espace-callback-route'
+import { espaceAndroidCallbackRoute } from './espace-android-callback-route'
 import { publicBookingRoute } from '../features/calendar/route'
 import { invitationRoute, joinRoute } from '../features/invitation/route'
 import { loginRoute } from '../features/login/routes'
@@ -248,6 +249,7 @@ async function entryRoutes() {
     loginRoute,
     callbackRoute,
     espaceCallbackRoute,
+    espaceAndroidCallbackRoute,
     ...(await firstOwnerRoutes()),
     // An invitation's acceptance, in every build (docs/specs/12-invitation-accept.md).
     invitationRoute,

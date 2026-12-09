@@ -2,6 +2,7 @@ package io.kodera.android.auth
 
 import io.kodera.android.client.BackendException
 import io.kodera.android.client.BackendFailure
+import io.kodera.android.client.MatrixClientError
 import io.kodera.android.client.MatrixClientException
 import io.kodera.android.client.MatrixRoomClient
 import io.kodera.android.client.SignInConfiguration
@@ -24,15 +25,15 @@ private fun refusal(block: () -> Unit): BackendFailure? =
 class AppAuthChecksTests {
     private val issuer = url(ConnectionPolicy.HTTPS, "id.kodera.test/realms/acme-sa")
 
-    @Test fun testNativeMatrixCallbackPassesBrowserAdmissionAndRoundTrips() {
+    @Test fun testVerifiedMatrixCallbackPassesBrowserAdmissionAndRoundTrips() {
         val request = MatrixRoomClient.buildSsoRedirectRequest(
             url("https", "chat.kodera.test"), loopback = LoopbackPolicy.REFUSE,
         )
         AppAuthChecks.checkMatrixSsoRequest(request, LoopbackPolicy.REFUSE)
-        assertEquals(SignInConfiguration.REDIRECT_URI + "?state=" + request.state, request.callbackUri)
+        assertEquals(MatrixRoomClient.DEFAULT_SSO_CALLBACK_URI + "?state=" + request.state, request.callbackUri)
         val grant = MatrixRoomClient.consumeSsoCallbackUri("${request.callbackUri}&loginToken=single-use", request.state)
         assertEquals("single-use", grant.loginToken)
-        assertEquals(SignInConfiguration.REDIRECT_URI, grant.redactedCallbackUri)
+        assertEquals(MatrixRoomClient.DEFAULT_SSO_CALLBACK_URI, grant.redactedCallbackUri)
     }
 
     @Test fun testBrowserAdmissionRejectsAlteredMatrixCallbackOrState() {
@@ -51,6 +52,17 @@ class AppAuthChecksTests {
                 AppAuthChecks.checkMatrixSsoRequest(altered, LoopbackPolicy.REFUSE)
             }
         }
+    }
+
+    @Test fun testMissingBrowserReturnAllowsRetryWithoutEndingTheCoreSession() {
+        assertEquals(MatrixClientError.SSO_CALLBACK_UNAVAILABLE,
+            AppAuthChecks.matrixSsoBrowserFailure(BackendFailure.CANCELLED))
+        assertEquals(MatrixClientError.IDENTITY_UNAVAILABLE,
+            AppAuthChecks.matrixSsoBrowserFailure(BackendFailure.UNAVAILABLE))
+        assertEquals(MatrixClientError.FORBIDDEN,
+            AppAuthChecks.matrixSsoBrowserFailure(BackendFailure.REFUSED))
+        assertEquals(MatrixClientError.PROTOCOL_VIOLATION,
+            AppAuthChecks.matrixSsoBrowserFailure(BackendFailure.PROTOCOL_VIOLATION))
     }
 
     // PKCE

@@ -80,6 +80,7 @@ import androidx.compose.ui.unit.IntOffset
 import io.kodera.android.R
 import io.kodera.android.client.AttachmentUploadPayload
 import io.kodera.android.client.ChannelConversationTransport
+import io.kodera.android.client.MatrixClientError
 import io.kodera.android.client.MatrixClientException
 import io.kodera.android.client.MatrixDeliveryStatus
 import io.kodera.android.client.MatrixRawTimelineEvent
@@ -185,6 +186,7 @@ class ChannelConversationController(
     private var bootstrapAttempted = false
     private var backgroundedDuringBootstrap = false
     private var syncInFlight = false
+    private var signInRetryRequired = false
 
     val isCleared: Boolean
         get() = cleared || fence.isInvalidated
@@ -215,7 +217,8 @@ class ChannelConversationController(
             val (cancelledFence, bootstrapRunning) = synchronized(lock) {
                 val previous = syncCycleFence
                 syncCycleFence = newChildSyncFence()
-                syncInFlight = false
+                // Keep the worker's ownership until its browser result arrives. A resume
+                // must not start another sign-in while this refresh is still pending.
                 if (bootstrapInFlight) {
                     backgroundedDuringBootstrap = true
                 }
@@ -230,7 +233,7 @@ class ChannelConversationController(
                 (roomId != null || bootstrapAttempted) && !bootstrapInFlight && !syncInFlight
             }
             if (shouldCatchUp && !isCleared && transport != null) {
-                refreshSync()
+                refreshAutomatically()
             }
         }
     }
@@ -254,8 +257,12 @@ class ChannelConversationController(
     private var hasLoadedTimeline by mutableStateOf(false)
     private var refreshFailures by mutableIntStateOf(0)
 
+    val timelineErrorRes: Int
+        get() = if (syncStatusRes == R.string.conversation_signin_return_failed)
+            R.string.conversation_signin_return_failed else R.string.conversation_load_error
+
     val hasRefreshFailure: Boolean
-        get() = refreshFailures > 0
+        get() = refreshFailures > 0 || signInRetryRequired
 
     /** Wait after a completed poll; failures back off from 8 seconds to at most one minute. */
     internal val nextRefreshDelayMillis: Long
@@ -408,15 +415,22 @@ class ChannelConversationController(
                     plaintextAllowed = isConfidential == false && boot.initialBatch.plaintextAllowedRooms.contains(boot.roomId)
                     syncStatusRes = if (plaintextAllowed) null else R.string.conversation_status_secure_transport_required
                     if (shouldCatchUpAfterSso) {
-                        refreshSync()
+                        refreshAutomatically()
                     }
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
                     timelineLoadFailed = true
-                    syncStatusRes = R.string.conversation_load_error
+                    signInRetryRequired = (failure as? MatrixClientException)?.reason == MatrixClientError.SSO_CALLBACK_UNAVAILABLE
+                    syncStatusRes = if (signInRetryRequired)
+                        R.string.conversation_signin_return_failed else R.string.conversation_load_error
                 }
             }
         }
+    }
+
+    /** Missing browser returns require an explicit Retry, rather than reopening sign-in on each poll. */
+    fun refreshAutomatically() {
+        if (!signInRetryRequired) refreshSync()
     }
 
     fun refreshSync() {
@@ -436,6 +450,7 @@ class ChannelConversationController(
                 Triple(roomId, if (requiresFullSync) null else sinceToken, syncCycleFence)
             }
         }
+        signInRetryRequired = false
         if (currentRoom == null) {
             bootstrap()
             return
@@ -444,8 +459,9 @@ class ChannelConversationController(
         isSyncing = true
         workerExecutor.execute {
             if (isCleared || cycleFence.isInvalidated || !_isForeground.value) {
-                synchronized(lock) {
-                    if (syncCycleFence === cycleFence) syncInFlight = false
+                mainExecutor.execute {
+                    synchronized(lock) { syncInFlight = false }
+                    if (!isCleared && _isForeground.value) refreshAutomatically()
                 }
                 return@execute
             }
@@ -478,14 +494,28 @@ class ChannelConversationController(
             }
             mainExecutor.execute {
                 val stillCurrentCycle = synchronized(lock) {
-                    if (syncCycleFence === cycleFence) {
-                        syncInFlight = false
-                        true
-                    } else {
-                        false
-                    }
+                    syncInFlight = false
+                    syncCycleFence === cycleFence
                 }
-                if (isCleared || !stillCurrentCycle || cycleFence.isInvalidated || !_isForeground.value) return@execute
+                if (isCleared) return@execute
+                val failure = result.exceptionOrNull()
+                // A missing browser return belongs to the conversation's session, even
+                // when the Custom Tab invalidated the foreground-only sync cycle.
+                if ((failure as? MatrixClientException)?.reason == MatrixClientError.SSO_CALLBACK_UNAVAILABLE) {
+                    onTransportFailure(failure)
+                    signInRetryRequired = true
+                    isSyncing = false
+                    plaintextAllowed = false
+                    requiresFullSync = true
+                    timelineLoadFailed = !hasLoadedTimeline
+                    refreshFailures = (refreshFailures + 1).coerceAtMost(4)
+                    syncStatusRes = R.string.conversation_signin_return_failed
+                    return@execute
+                }
+                if (!stillCurrentCycle || cycleFence.isInvalidated || !_isForeground.value) {
+                    if (_isForeground.value) refreshAutomatically()
+                    return@execute
+                }
                 isSyncing = false
                 result.onSuccess { (batch, backfilled) ->
                     val snapshot = synchronized(lock) {
@@ -627,6 +657,10 @@ class ChannelConversationController(
                         }
                     }.onFailure { failure ->
                         if (failure is MatrixClientException) onTransportFailure(failure)
+                        if ((failure as? MatrixClientException)?.reason == MatrixClientError.SSO_CALLBACK_UNAVAILABLE) {
+                            signInRetryRequired = true
+                            syncStatusRes = R.string.conversation_signin_return_failed
+                        }
                     }
                 }
             }
@@ -739,6 +773,10 @@ class ChannelConversationController(
                     }
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
+                    if ((failure as? MatrixClientException)?.reason == MatrixClientError.SSO_CALLBACK_UNAVAILABLE) {
+                        signInRetryRequired = true
+                        syncStatusRes = R.string.conversation_signin_return_failed
+                    }
                     messages = synchronized(lock) {
                         failedOutbounds[transactionId] = FailedOutbound(body, replyToEventId, remaining, completedRefs)
                         reducer.markOptimisticFailed(transactionId)
@@ -811,13 +849,13 @@ fun ChannelConversationScreen(
                 controller.bootstrap()
             }
         } else {
-            controller.refreshSync()
+            controller.refreshAutomatically()
         }
         while (isForeground && !controller.isCleared && controller.hasLiveTransport) {
             snapshotFlow { controller.isSyncing }.first { !it }
             delay(controller.nextRefreshDelayMillis)
             if (isForeground && !controller.isCleared && controller.hasLiveTransport && controller.isBootstrapped) {
-                controller.refreshSync()
+                controller.refreshAutomatically()
             }
         }
     }
@@ -859,7 +897,7 @@ fun ChannelConversationScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
                         ) {
-                            Text(stringResource(R.string.conversation_load_error), style = NativeTypography.body,
+                            Text(stringResource(controller.timelineErrorRes), style = NativeTypography.body,
                                 color = palette.ink2, textAlign = TextAlign.Center,
                                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                             OutlinedButton(onClick = controller::refreshSync, enabled = !controller.isSyncing,

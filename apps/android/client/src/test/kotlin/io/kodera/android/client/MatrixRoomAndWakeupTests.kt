@@ -853,20 +853,20 @@ class MatrixRoomAndWakeupTests {
     }
 
     @Test
-    fun matrixSsoUsesRegisteredNativeCallbackAndRoundTripsSingleUseGrant() {
+    fun matrixSsoUsesVerifiedAppLinkAndRoundTripsSingleUseGrant() {
         val request = MatrixRoomClient.buildSsoRedirectRequest(
             homeserverOrigin = "https://atelier.kodera.io",
             explicitState = "fixed_state_0123456789abcdef",
             loopback = LoopbackPolicy.REFUSE,
         )
-        assertEquals(SignInConfiguration.REDIRECT_URI, MatrixRoomClient.DEFAULT_SSO_CALLBACK_URI)
-        assertEquals("io.kodera.app:/oauth2redirect?state=${request.state}", request.callbackUri)
+        assertEquals("https://app.kodera.io/espace/callback/android", MatrixRoomClient.DEFAULT_SSO_CALLBACK_URI)
+        assertEquals("https://app.kodera.io/espace/callback/android?state=${request.state}", request.callbackUri)
         assertEquals(request.callbackUri, java.net.URLDecoder.decode(
             java.net.URI(request.ssoRedirectUrl).rawQuery.removePrefix("redirectUrl="), Charsets.UTF_8,
         ))
         val grant = MatrixRoomClient.consumeSsoCallbackUri("${request.callbackUri}&loginToken=single-use%2Bgrant", request.state)
         assertEquals("single-use+grant", grant.loginToken)
-        assertEquals("io.kodera.app:/oauth2redirect", grant.redactedCallbackUri)
+        assertEquals(MatrixRoomClient.DEFAULT_SSO_CALLBACK_URI, grant.redactedCallbackUri)
         assertFalse(grant.redactedCallbackUri.contains("single-use"))
         assertFalse(grant.redactedCallbackUri.contains(request.state))
     }
@@ -890,7 +890,12 @@ class MatrixRoomAndWakeupTests {
     fun matrixSsoRejectsUnregisteredCallbackDestinations() {
         val state = "fixed_state_0123456789abcdef"
         for (base in listOf(
-            "https://app.kodera.io/oauth2redirect", "https://chat.example.org/espace/callback",
+            "https://app.kodera.io/oauth2redirect", "https://app.kodera.io/espace/callback",
+            "https://chat.example.org/espace/callback/android",
+            "https://app.kodera.io/espace/callback/android#fragment", "https://user@app.kodera.io/espace/callback/android",
+            "https://app.kodera.io/espace/callback/android/", "https://app.kodera.io/espace/%63allback/android",
+            "https://app.kodera.io:443/espace/callback/android", "https://localhost/espace/callback/android",
+            "https://app.kodera.io.evil.test/espace/callback/android", "io.kodera.app:/oauth2redirect",
             "http://app.kodera.io/oauth2redirect", "other.app:/oauth2redirect",
             "io.kodera.app://host/oauth2redirect", "io.kodera.app:///oauth2redirect",
             "io.kodera.app://user@host/oauth2redirect", "io.kodera.app:/oauth2redirect#fragment",
@@ -907,11 +912,42 @@ class MatrixRoomAndWakeupTests {
     }
 
     @Test
+    fun matrixSsoRejectsFragmentsAfterTheQuery() {
+        val state = "fixed_state_0123456789abcdef"
+        for (fragment in listOf("#fragment", "#")) {
+            val callback = "${MatrixRoomClient.DEFAULT_SSO_CALLBACK_URI}?state=$state&loginToken=single-use$fragment"
+            assertEquals(MatrixClientError.PROTOCOL_VIOLATION, assertThrows(MatrixClientException::class.java) {
+                MatrixRoomClient.consumeSsoCallbackUri(callback, state)
+            }.reason)
+        }
+    }
+
+    @Test
+    fun matrixSsoAllowsTheLocalSchemeOnlyWithDevelopmentPolicy() {
+        val request = MatrixRoomClient.buildSsoRedirectRequest(
+            "http://localhost:8008", SignInConfiguration.REDIRECT_URI,
+            loopback = LoopbackPolicy.ADMIT_FOR_DEVELOPMENT,
+        )
+        val callback = "${request.callbackUri}&loginToken=single-use"
+        val grant = MatrixRoomClient.consumeSsoCallbackUri(callback, request.state, LoopbackPolicy.ADMIT_FOR_DEVELOPMENT)
+        assertEquals(SignInConfiguration.REDIRECT_URI, grant.redactedCallbackUri)
+        assertThrows(MatrixClientException::class.java) {
+            MatrixRoomClient.consumeSsoCallbackUri(callback, request.state, LoopbackPolicy.REFUSE)
+        }
+        // Debug admission does not widen HTTPS host/path validation.
+        assertThrows(MatrixClientException::class.java) {
+            MatrixRoomClient.buildSsoRedirectRequest("http://localhost:8008", "https://evil.test/espace/callback/android",
+                loopback = LoopbackPolicy.ADMIT_FOR_DEVELOPMENT)
+        }
+    }
+
+    @Test
     fun matrixSsoRejectsMissingMismatchedStateAndMissingOrInvalidGrant() {
         val state = "fixed_state_0123456789abcdef"
         for (query in listOf(
             "state=wrong_state_0123456789abcdef&loginToken=single-use", "loginToken=single-use",
             "state=$state", "state=$state&loginToken=", "state=$state&loginToken=bad%0Agrant",
+            "state=$state&state=$state&loginToken=single-use", "state=$state&loginToken=one&loginToken=two",
         )) {
             assertEquals(MatrixClientError.FORBIDDEN, assertThrows(MatrixClientException::class.java) {
                 MatrixRoomClient.consumeSsoCallbackUri("${MatrixRoomClient.DEFAULT_SSO_CALLBACK_URI}?$query", state)

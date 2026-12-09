@@ -9,6 +9,7 @@ import io.kodera.android.domain.IssuerAdmission
 import io.kodera.android.domain.Kdv1SessionVaultCodec
 import io.kodera.android.domain.KoderaMobileFfiBridge
 import io.kodera.android.domain.LoopbackPolicy
+import io.kodera.android.domain.MatrixSsoCallback
 import io.kodera.android.domain.MatrixRoomAlias
 import io.kodera.android.domain.MatrixRoomId
 import io.kodera.android.domain.MatrixServerName
@@ -56,6 +57,7 @@ enum class MatrixClientError {
     SERVICE_UNAVAILABLE,
     SIGNED_OUT,
     IDENTITY_UNAVAILABLE,
+    SSO_CALLBACK_UNAVAILABLE,
     TRANSPORT,
 }
 
@@ -342,6 +344,7 @@ class MatrixRoomClient private constructor(
     private val loopback: LoopbackPolicy,
     private val fence: SessionFence,
     private val httpClient: OkHttpClient,
+    private val ssoCallbackUri: String,
 ) : AutoCloseable {
 
     // Serialize HTTP and room-knowledge updates across UI and companion readers.
@@ -408,10 +411,12 @@ class MatrixRoomClient private constructor(
         loopback: LoopbackPolicy,
         fence: SessionFence = SessionFence(),
         httpStub: MatrixHttpStub? = null,
+        ssoCallbackUri: String = DEFAULT_SSO_CALLBACK_URI,
     ) : this(
         coreRequester = coreRequester,
         loopback = loopback,
         fence = fence,
+        ssoCallbackUri = ssoCallbackUri,
         httpClient = buildHardenedHttpClient(
             testInterceptor = httpStub?.let(::stubToInterceptor),
             timeoutMillis = 15_000L,
@@ -429,6 +434,7 @@ class MatrixRoomClient private constructor(
         loopback = loopback,
         fence = fence,
         httpClient = buildHardenedHttpClient(testInterceptor = testInterceptor, timeoutMillis = timeoutMillis),
+        ssoCallbackUri = DEFAULT_SSO_CALLBACK_URI,
     )
 
     override fun close() {
@@ -719,7 +725,7 @@ class MatrixRoomClient private constructor(
         deviceId: String,
         expectedSubject: String,
         ssoAuthorizer: MatrixSsoAuthorizer,
-        callbackBaseUri: String = DEFAULT_SSO_CALLBACK_URI,
+        callbackBaseUri: String = ssoCallbackUri,
     ): PersistedMatrixSession {
         fence.checkActive()
         if (runCatching { MatrixServerName.parse(serverName) }.isFailure ||
@@ -1321,8 +1327,7 @@ class MatrixRoomClient private constructor(
     companion object {
         const val SYNC_TIMELINE_LIMIT: Int = 25
         const val JSON_BYTE_LIMIT: Int = 65_536
-        const val DEFAULT_SSO_CALLBACK_URI: String = SignInConfiguration.REDIRECT_URI
-        const val SSO_CALLBACK_SCHEME: String = "io.kodera.app"
+        const val DEFAULT_SSO_CALLBACK_URI: String = MatrixSsoCallback.APP_LINK_URI
         const val SYNC_RESPONSE_BYTE_LIMIT = 262_144
         fun boundedSyncFilterJson(roomId: String): String = JsonObject().apply {
             add("room", JsonObject().apply {
@@ -1350,7 +1355,7 @@ class MatrixRoomClient private constructor(
             } catch (_: DomainFailure) {
                 throw MatrixClientException(MatrixClientError.INVALID_INPUT)
             }
-            val parsedCallback = validatedSsoCallback(callbackBaseUri, MatrixClientError.INVALID_INPUT)
+            val parsedCallback = validatedSsoCallback(callbackBaseUri, MatrixClientError.INVALID_INPUT, loopback)
             val state = if (explicitState != null) {
                 if (!isValidSsoState(explicitState)) throw MatrixClientException(MatrixClientError.INVALID_INPUT)
                 explicitState
@@ -1365,7 +1370,7 @@ class MatrixRoomClient private constructor(
             val callbackQuery = keptPairs.joinToString("&") { (k, v) ->
                 "${percentEncodeSegment(k)}=${percentEncodeSegment(v)}"
             }
-            val callbackUri = "${parsedCallback.scheme}:${parsedCallback.rawPath}?$callbackQuery"
+            val callbackUri = "${callbackBase(parsedCallback)}?$callbackQuery"
             val ssoRedirectUrl =
                 "$homeserverOrigin/_matrix/client/v3/login/sso/redirect?redirectUrl=${percentEncodeSegment(callbackUri)}"
             return MatrixSsoRedirectRequest(
@@ -1376,22 +1381,31 @@ class MatrixRoomClient private constructor(
             )
         }
 
-        // State binds this response to the request but does not prevent another Android app
-        // registering io.kodera.app from receiving and redeeming the bearer loginToken.
-        // ADR 0027 tracks the browserless session exchange that mitigates this interception risk.
-        private fun validatedSsoCallback(value: String, error: MatrixClientError): URI {
+        // A bearer loginToken has no PKCE binding. Release requests use only the exact HTTPS
+        // App Link: Android verifies domain ownership against the installed signing certificate.
+        // The Android adapter refuses to open sign-in unless this package is the default handler;
+        // Android 12+ additionally requires verified domain ownership and enabled link handling.
+        // Never retry via a private scheme. The dedicated path leaves web sign-in in the browser.
+        private fun validatedSsoCallback(value: String, error: MatrixClientError, loopback: LoopbackPolicy): URI {
             if (value.length > 4096) throw MatrixClientException(error)
             try {
                 val uri = URI(value)
-                if (uri.scheme != SSO_CALLBACK_SCHEME ||
-                    uri.rawAuthority != null || uri.rawFragment != null ||
-                    value.substringBefore('?') != DEFAULT_SSO_CALLBACK_URI
+                if (uri.rawUserInfo != null || uri.rawFragment != null) throw MatrixClientException(error)
+                val base = value.substringBefore('?')
+                if (loopback.admitsLoopback && base == SignInConfiguration.REDIRECT_URI) return uri
+                if (uri.scheme != "https" || base != DEFAULT_SSO_CALLBACK_URI ||
+                    uri.rawPath != "/espace/callback/android" || uri.host != "app.kodera.io"
                 ) throw MatrixClientException(error)
+                IssuerAdmission.validateOrigin("${uri.scheme}://${uri.rawAuthority}", LoopbackPolicy.REFUSE)
                 return uri
             } catch (_: Exception) {
                 throw MatrixClientException(error)
             }
         }
+
+        private fun callbackBase(uri: URI): String =
+            if (uri.rawAuthority == null) "${uri.scheme}:${uri.rawPath}"
+            else "${uri.scheme}://${uri.rawAuthority}${uri.rawPath}"
 
         /**
          * Strips `loginToken` and `state` from [rawCallbackUri] immediately, verifies `state == expectedState`
@@ -1400,18 +1414,19 @@ class MatrixRoomClient private constructor(
         fun consumeSsoCallbackUri(
             rawCallbackUri: String,
             expectedState: String,
+            loopback: LoopbackPolicy = LoopbackPolicy.REFUSE,
         ): MatrixSsoTokenGrant {
             if (!isValidSsoState(expectedState) || rawCallbackUri.length > 4096) {
                 throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
             }
-            val parsed = validatedSsoCallback(rawCallbackUri, MatrixClientError.PROTOCOL_VIOLATION)
+            val parsed = validatedSsoCallback(rawCallbackUri, MatrixClientError.PROTOCOL_VIOLATION, loopback)
             val pairs = parseRawQueryPairs(parsed.rawQuery)
             val loginToken = pairs.firstOrNull { it.first == "loginToken" }?.second
             val returnedState = pairs.firstOrNull { it.first == "state" }?.second
 
             // Immediately strip both `loginToken` and `state` before any further validation.
             val remaining = pairs.filter { it.first != "loginToken" && it.first != "state" }
-            val callbackBase = "${parsed.scheme}:${parsed.rawPath}"
+            val callbackBase = callbackBase(parsed)
             val redactedUri = if (remaining.isEmpty()) {
                 callbackBase
             } else {
@@ -1421,7 +1436,8 @@ class MatrixRoomClient private constructor(
                 "$callbackBase?$q"
             }
 
-            if (returnedState == null ||
+            if (pairs.count { it.first == "state" } != 1 || pairs.count { it.first == "loginToken" } != 1 ||
+                returnedState == null ||
                 !MessageDigest.isEqual(
                     returnedState.toByteArray(Charsets.UTF_8),
                     expectedState.toByteArray(Charsets.UTF_8),

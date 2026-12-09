@@ -26,9 +26,14 @@ sealed interface ServiceReadiness {
     data object Unknown : ServiceReadiness
 }
 
-/** Registered native browser destination, shared by Core sign-in and conversation sign-in. */
+/** Registered Core authorization-code destination; PKCE S256 binds its code to this app. */
 object NativeAuthCallback {
     const val REDIRECT_URI = "io.kodera.app:/oauth2redirect"
+}
+
+/** A bearer SSO grant requires a verified HTTPS App Link; it has no PKCE binding. */
+object MatrixSsoCallback {
+    const val APP_LINK_URI = "https://app.kodera.io/espace/callback/android"
 }
 
 data class EnvironmentTrust(
@@ -36,7 +41,7 @@ data class EnvironmentTrust(
     val admittedIssuerOrigins: Set<String>,
     val nativeClientId: String,
     val redirectUri: String = NativeAuthCallback.REDIRECT_URI,
-    val matrixRedirectUri: String = NativeAuthCallback.REDIRECT_URI
+    val matrixRedirectUri: String = MatrixSsoCallback.APP_LINK_URI
 )
 
 /**
@@ -206,7 +211,11 @@ object TrustPolicy {
             CallbackHop.MATRIX -> environment.matrixRedirectUri
         }
         fun refuse(): Nothing = throw DomainFailure(DomainError.CALLBACK_MISMATCH)
-        if (value != expected || expected != NativeAuthCallback.REDIRECT_URI ||
+        val registered = when (hop) {
+            CallbackHop.CORE -> NativeAuthCallback.REDIRECT_URI
+            CallbackHop.MATRIX -> MatrixSsoCallback.APP_LINK_URI
+        }
+        if (value != expected || expected != registered ||
             !isVisibleASCII(value) || '%' in value || '\\' in value) refuse()
         val uri = try { URI(value) } catch (_: URISyntaxException) { refuse() }
         val scheme = uri.scheme ?: refuse()

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Show Try again after an interrupted conversation sign-in during loading, sending or reacting.
+
+- Refuse conversation sign-in before opening the browser when the app cannot safely receive its return. Keep Try again available after message, reaction and incoming-notification sign-in failures.
+
+- Keep Android conversation sign-in separate from web sign-in, show interrupted sign-in after returning from the browser, and wait for Retry before opening sign-in again. End calls cleanly when sign-in cannot finish. Release conversation callbacks use the verified HTTPS `/espace/callback/android` link; local callbacks remain debug-only.
+
 - Expose failed-message retry as an accessible button and keep it disabled until the channel can send again, so retries during connection loss stay available after recovery.
 
 - Clear the conversation connection notice on recovery, keep sends and reactions from changing it, provide one retry control per failed message, and retry a failed conversation load on returning to the app. Align French conversation apostrophes with the shared copy.

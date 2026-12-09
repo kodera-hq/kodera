@@ -1,5 +1,8 @@
 package io.kodera.android
 
+import io.kodera.android.client.MatrixRoomClient
+import io.kodera.android.client.SignInConfiguration
+import io.kodera.android.auth.AppAuthChecks
 import io.kodera.android.auth.url
 import io.kodera.android.domain.LoopbackPolicy
 import io.kodera.android.entry.BuildValues
@@ -12,6 +15,16 @@ import org.junit.Test
 class DevelopmentBuildDebugTests {
     @Test fun testADebugBuildAdmitsLoopback() {
         assertEquals(LoopbackPolicy.ADMIT_FOR_DEVELOPMENT, DevelopmentBuild.loopback)
+    }
+
+    @Test fun testADebugBuildSelectsTheLocalConversationCallback() {
+        assertEquals(SignInConfiguration.REDIRECT_URI, DevelopmentBuild.matrixSsoCallbackUri)
+        val request = MatrixRoomClient.buildSsoRedirectRequest(url("http", "localhost:8008"),
+            DevelopmentBuild.matrixSsoCallbackUri, loopback = DevelopmentBuild.loopback)
+        AppAuthChecks.checkMatrixSsoRequest(request, DevelopmentBuild.loopback)
+        val grant = MatrixRoomClient.consumeSsoCallbackUri(request.callbackUri + "&loginToken=grant",
+            request.state, DevelopmentBuild.loopback)
+        assertEquals(SignInConfiguration.REDIRECT_URI, grant.redactedCallbackUri)
     }
 
     @Test fun testADebugBuildReachesTheLocalRealmAndRequestsOfflineAccessWhenAsked() {

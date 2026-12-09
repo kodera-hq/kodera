@@ -31,6 +31,11 @@
 	header ?Referrer-Policy "strict-origin-when-cross-origin"
 	header ?Permissions-Policy "accelerometer=(), autoplay=(self), browsing-topics=(), camera=(self), display-capture=(self), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(self), midi=(), payment=(), picture-in-picture=(self), publickey-credentials-get=(self), screen-wake-lock=(self), serial=(), speaker-selection=(self), usb=(), xr-spatial-tracking=()"
 
+	# A browser fallback must not forward or cache the bearer grant in its URL.
+	@android_callback path /espace/callback/android
+	header @android_callback >Referrer-Policy "no-referrer"
+	header @android_callback >Cache-Control "no-store"
+
 	# The agent API and staff plane are never exposed on the public Community ingress.
 	@internal path /agent /agent/* /staff /staff/*
 	handle @internal {

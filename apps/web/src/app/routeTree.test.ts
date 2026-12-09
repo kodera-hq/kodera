@@ -130,8 +130,29 @@ describe('the Espace Matrix SSO callback route', () => {
     await router.load()
     const matchedIds = router.state.matches.map((match) => match.routeId)
     expect(matchedIds).toContain('/espace/callback')
+    expect(matchedIds).not.toContain('/espace/callback/android')
     expect(matchedIds).not.toContain('/$org')
     expect(window.sessionStorage.getItem('kodera.web.auth.returnTo')).toBeNull()
+    expect(window.sessionStorage.length).toBe(0)
+    expect(window.localStorage.length).toBe(0)
+  })
+})
+
+describe('the Android conversation sign-in return', () => {
+  it('matches its own root route without running the web callback or organisation guard', async () => {
+    window.sessionStorage.clear()
+    window.localStorage.clear()
+    const router = createRouter({
+      routeTree: await buildRouteTree(),
+      history: createMemoryHistory({
+        initialEntries: ['/espace/callback/android?state=android&loginToken=single-use'],
+      }),
+    })
+    await router.load()
+    const matchedIds = router.state.matches.map((match) => match.routeId)
+    expect(matchedIds).toContain('/espace/callback/android')
+    expect(matchedIds).not.toContain('/espace/callback')
+    expect(matchedIds).not.toContain('/$org')
     expect(window.sessionStorage.length).toBe(0)
     expect(window.localStorage.length).toBe(0)
   })

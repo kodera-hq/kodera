@@ -459,7 +459,7 @@ class NativeCallCoordinatorTests {
     }
     @Test fun liveAuthorityFailuresAndLateCancellationWakesAreSafe() {
         for (failure in listOf(MatrixClientError.NOT_FOUND, MatrixClientError.FORBIDDEN, MatrixClientError.UNAUTHORIZED,
-            MatrixClientError.PLAINTEXT_FORBIDDEN, MatrixClientError.PROTOCOL_VIOLATION, MatrixClientError.IDENTITY_UNAVAILABLE)) {
+            MatrixClientError.PLAINTEXT_FORBIDDEN, MatrixClientError.PROTOCOL_VIOLATION, MatrixClientError.IDENTITY_UNAVAILABLE, MatrixClientError.SSO_CALLBACK_UNAVAILABLE)) {
             val media = MediaFixture(); val presenter = PresenterFixture()
             val coordinator = NativeCallCoordinator(ORG, "local", resolver(), media, ChatFixture(), { 100 })
             coordinator.bind(presenter); coordinator.receive(wake()); coordinator.answer(CALL)
@@ -472,6 +472,27 @@ class NativeCallCoordinatorTests {
             assertEquals(1, media.disconnects.get()); assertEquals(listOf(NativeRingPhase.REVOKED), presenter.reasons)
         }
     }
+    @Test fun aMissingSignInReturnEndsTheCallAndStopsCompanionPolling() {
+        for (connected in listOf(false, true)) {
+            val media = MediaFixture(); val presenter = PresenterFixture()
+            val chat = ChatFixture()
+            val coordinator = NativeCallCoordinator(ORG, "local", resolver(), media, chat, { 100 })
+            coordinator.bind(presenter); coordinator.receive(wake()); coordinator.answer(CALL)
+            if (connected) coordinator.audioSession(true)
+            assertEquals(connected, media.microphone)
+            chat.syncFailure = MatrixClientError.SSO_CALLBACK_UNAVAILABLE
+            coordinator.pollCompanionTimeline()
+            assertNull(coordinator.currentCall())
+            assertFalse(media.microphone)
+            assertEquals(1, media.disconnects.get())
+            assertEquals(listOf(NativeRingPhase.REVOKED), presenter.reasons)
+            assertEquals(1, chat.syncRequests.size)
+            repeat(5) { coordinator.pollCompanionTimeline() }
+            assertEquals(1, chat.syncRequests.size)
+            assertEquals(1, media.disconnects.get())
+        }
+    }
+
     @Test fun audioFocusRevocationDiscardsLateCancellationWakes() {
         val media = MediaFixture(); val presenter = PresenterFixture()
         val coordinator = NativeCallCoordinator(ORG, "local", resolver(), media, ChatFixture(), { 100 })

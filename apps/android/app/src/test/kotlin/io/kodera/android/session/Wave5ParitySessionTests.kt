@@ -1130,7 +1130,7 @@ class Wave5ParitySessionTests {
                     }
                     io.kodera.android.client.MatrixRoomClient.consumeSsoCallbackUri(
                         "${ssoReq.callbackUri}&loginToken=sso_tok_android_live",
-                        ssoReq.state,
+                        ssoReq.state, io.kodera.android.DevelopmentBuild.loopback,
                     )
                 },
                 matrixHttpStub = matrixStub,
@@ -1402,6 +1402,78 @@ class Wave5ParitySessionTests {
             drainUntil("authority lost") { controller.activeConversation == null }
             assertTrue(conversation.isCleared)
             assertEquals("", conversation.composerText)
+        } finally {
+            controller.close()
+            workers.shutdownNow()
+        }
+    }
+
+    @Test
+    fun pushWakeupsCannotRestartSignInWhileWaitingForRetry() {
+        val workers = Executors.newSingleThreadExecutor()
+        val mainQueue = LinkedBlockingQueue<Runnable>()
+        val testThread = Thread.currentThread()
+        fun drainUntil(label: String, predicate: () -> Boolean) {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (!predicate()) {
+                check(System.nanoTime() < deadline) { "Timed out waiting for $label" }
+                mainQueue.poll(20, TimeUnit.MILLISECONDS)?.run()
+            }
+        }
+        val client = "test-client"
+        val configuration = SignInConfiguration(
+            client, setOf(url(ConnectionPolicy.HTTPS, "auth.kodera.test")), LoopbackPolicy.REFUSE,
+        )
+        val backend = object : AuthorizationBackend {
+            override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) =
+                StoredGrant(issuer.issuer, "workspace-grant", "member-subject")
+            override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean) =
+                FreshToken("workspace-token", grant)
+            override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) {}
+        }
+        val channel = WorkspaceChannel(
+            id = "22222222-2222-4222-8222-222222222222", kind = ChannelKind.TEXT,
+            name = "general", templateKey = "general", topic = "General",
+            lifecycle = WorkspaceChannelLifecycle.ACTIVE, roomState = ChannelRoomState.READY,
+            isConfidential = false,
+        )
+        val snapshot = WorkspaceSnapshot(
+            orgA, WorkspaceState.INITIALISED, WorkspaceSetup(WorkspaceSetupState.READY, null),
+            false, "99999999-9999-4999-8999-999999999999", emptyList(), listOf(channel),
+        )
+        val answer = AtomicReference<WorkspaceOutcome>(WorkspaceOutcome.Loaded(snapshot))
+        val profile = MemberProfile(orgA, "member@kodera.test", "Member", listOf(
+            MemberOrganisation(orgA, "atelier", "Atelier", "atelier", "org_owner", "active"),
+        ))
+        val transport = ConversationCallTransport().apply { failure = MatrixClientError.SSO_CALLBACK_UNAVAILABLE }
+        val controller = SessionController(
+            deployment = Deployment(null, configuration, url(ConnectionPolicy.HTTPS, "api.kodera.test"), null),
+            backend = null,
+            service = KoderaSignInService(configuration, InMemoryTokenStore(), backend),
+            main = Executor { mainQueue.add(it) },
+            onMainThread = { Thread.currentThread() === testThread }, workers = workers,
+            fetchMember = { MeOutcome.Member(profile) }, fetchWorkspace = { _, _ -> answer.get() },
+            conversationTransportFactory = { _, _, _, _, _, _ -> transport },
+        )
+        try {
+            controller.onForeground()
+            controller.start()
+            drainUntil("signed out") { controller.phase == SessionPhase.SignedOut }
+            controller.signIn(url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/atelier"))
+            drainUntil("workspace loaded") { controller.workspace is WorkspaceViewState.Loaded }
+            controller.openChannel(channel, orgA)
+            val conversation = checkNotNull(controller.activeConversation)
+            conversation.bootstrap()
+            drainUntil("missing sign-in return") {
+                conversation.timelineErrorRes == R.string.conversation_signin_return_failed
+            }
+            val wakeup = """{"wakeup_id":"01935800-0000-7000-8000-000000000301","organisation_id":"$orgA","sync_hint":"sync_v1_42"}""".toByteArray()
+            repeat(3) { assertTrue(controller.handleIncomingPushWakeup(wakeup)) }
+            assertEquals(1, transport.bootstrapRequests)
+            assertTrue(transport.syncRequests.isEmpty())
+            assertFalse(conversation.isSyncing)
+            assertEquals(1, transport.bootstrapRequests)
+            assertEquals(R.string.conversation_signin_return_failed, conversation.timelineErrorRes)
         } finally {
             controller.close()
             workers.shutdownNow()
