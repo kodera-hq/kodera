@@ -204,10 +204,11 @@ class ChannelConversationController(
      * Updates foreground activity:
      * - On `false`, immediately invalidates `syncCycleFence` to cancel in-flight periodic `/sync`
      *   calls without aborting an in-flight SSO/room `bootstrap()` (which is bound to `fence`).
-     * - On `true`, if already bootstrapped, triggers an immediate catch-up `refreshSync()` under
-     *   the fresh `syncCycleFence`.
+     * - On return to `true`, triggers an immediate catch-up `refreshSync()` under the fresh
+     *   `syncCycleFence`, or retries a failed first load.
      */
     fun onForegroundChanged(foreground: Boolean) {
+        if (_isForeground.value == foreground) return
         _isForeground.value = foreground
         if (!foreground) {
             val (cancelledFence, bootstrapRunning) = synchronized(lock) {
@@ -225,7 +226,7 @@ class ChannelConversationController(
             }
         } else {
             val shouldCatchUp = synchronized(lock) {
-                roomId != null && !bootstrapInFlight && !syncInFlight
+                (roomId != null || bootstrapAttempted) && !bootstrapInFlight && !syncInFlight
             }
             if (shouldCatchUp && !isCleared && transport != null) {
                 refreshSync()
@@ -244,7 +245,7 @@ class ChannelConversationController(
     var expandedReactionMessageKey by mutableStateOf<String?>(null)
         private set
     @get:StringRes
-    var syncStatusRes by mutableStateOf(if (transport == null) R.string.conversation_load_error else R.string.conversation_status_connecting)
+    var syncStatusRes by mutableStateOf<Int?>(if (transport == null) R.string.conversation_load_error else R.string.conversation_status_connecting)
         private set
     var isSyncing by mutableStateOf(false)
         private set
@@ -401,7 +402,7 @@ class ChannelConversationController(
                     timelineLoadFailed = false
                     refreshFailures = 0
                     plaintextAllowed = isConfidential == false && boot.initialBatch.plaintextAllowedRooms.contains(boot.roomId)
-                    syncStatusRes = if (plaintextAllowed) R.string.conversation_status_live else R.string.conversation_status_secure_transport_required
+                    syncStatusRes = if (plaintextAllowed) null else R.string.conversation_status_secure_transport_required
                     if (shouldCatchUpAfterSso) {
                         refreshSync()
                     }
@@ -500,7 +501,7 @@ class ChannelConversationController(
                     timelineLoadFailed = false
                     refreshFailures = 0
                     plaintextAllowed = isConfidential == false && batch.plaintextAllowedRooms.contains(currentRoom)
-                    syncStatusRes = if (plaintextAllowed) R.string.conversation_status_live else R.string.conversation_status_secure_transport_required
+                    syncStatusRes = if (plaintextAllowed) null else R.string.conversation_status_secure_transport_required
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
                     plaintextAllowed = false
@@ -622,7 +623,6 @@ class ChannelConversationController(
                         }
                     }.onFailure { failure ->
                         if (failure is MatrixClientException) onTransportFailure(failure)
-                        syncStatusRes = R.string.conversation_action_failed
                     }
                 }
             }
@@ -733,7 +733,6 @@ class ChannelConversationController(
                         reducer.acknowledgeOptimisticSend(transactionId, eventId)
                         reducer.messages()
                     }
-                    syncStatusRes = R.string.conversation_status_live
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
                     messages = synchronized(lock) {
@@ -1287,19 +1286,6 @@ private fun ConversationMessageItem(
                         style = NativeTypography.caption,
                         color = palette.ink2,
                     )
-                }
-                val retryTxnId = message.transactionId
-                if (message.deliveryStatus == MatrixDeliveryStatus.FAILED && retryTxnId != null) {
-                    OutlinedButton(
-                        onClick = { onRetrySend(retryTxnId) },
-                        modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.conversation_retry_send),
-                            style = NativeTypography.caption,
-                            color = palette.badInk,
-                        )
-                    }
                 }
             }
         }

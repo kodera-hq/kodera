@@ -711,7 +711,8 @@ class Wave5ParitySessionTests {
 
         val controller = ChannelConversationController(scope = textScope, transport = fakeTransport)
         controller.bootstrap()
-        assertEquals(R.string.conversation_status_live, controller.syncStatusRes)
+        assertNull(controller.syncStatusRes)
+        assertNull(controller.headerStatusRes)
         assertEquals(1, controller.messages.size)
         assertEquals("Bienvenue sur Kodera", controller.messages[0].body)
 
@@ -725,7 +726,8 @@ class Wave5ParitySessionTests {
         val stableUiKey = controller.messages[1].key
         val txnId = checkNotNull(controller.messages[1].transactionId)
         assertEquals(MatrixDeliveryStatus.FAILED, controller.messages[1].deliveryStatus)
-        assertEquals(R.string.conversation_status_live, controller.syncStatusRes)
+        assertNull(controller.syncStatusRes)
+        assertNull(controller.headerStatusRes)
 
         failNextSend = false
         controller.retryFailedMessage(txnId)
@@ -1177,7 +1179,7 @@ class Wave5ParitySessionTests {
             // Custom Tab delivers single-use loginToken (ActivityResult arrives in STARTED before onResume):
             callbackA.countDown()
             drainUntil("bootstrap completed post-SSO while still pre-resume") {
-                ssoConvA.isBootstrapped && ssoConvA.syncStatusRes == R.string.conversation_status_live
+                ssoConvA.isBootstrapped && ssoConvA.headerStatusRes == null
             }
             val syncHitsAfterBootA = syncHits.get()
             assertTrue(syncHitsAfterBootA >= 1)
@@ -1226,7 +1228,7 @@ class Wave5ParitySessionTests {
             drainUntil("bootstrap B live & catch-up sync completed") {
                 controller.workspace is WorkspaceViewState.Loaded &&
                     openConv.isBootstrapped && !openConv.isSyncing &&
-                    openConv.syncStatusRes == R.string.conversation_status_live &&
+                    openConv.headerStatusRes == null &&
                     syncHits.get() >= syncHitsBeforeReleaseB + 2 &&
                     !openConv.isSyncing
             }

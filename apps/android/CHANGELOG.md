@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Clear the conversation connection notice on recovery, keep sends and reactions from changing it, provide one retry control per failed message, and retry a failed conversation load on returning to the app. Align French conversation apostrophes with the shared copy.
+
 - Align French and English conversation states, keep first-load errors in the timeline, disable the composer after a failed first load, and show send failures only on the affected message.
 
 - Keep loaded conversations steady during connection interruptions with one status line, Retry and slower automatic retries. Return nearby threads and calls to Proximity, and clarify bilingual loading and channel guidance.

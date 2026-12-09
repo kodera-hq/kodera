@@ -345,11 +345,9 @@
     <string name="conversation_back">Retour</string>
     <string name="conversation_companion_audio_badge">Salon écrit associé au salon audio</string>
     <string name="conversation_status_connecting">Chargement des messages…</string>
-    <string name="conversation_status_live">Messages à jour</string>
     <string name="conversation_status_refresh_failed">Connexion perdue. Nouvel essai en cours…</string>
-    <string name="conversation_action_failed">Cette action n’a pas pu aboutir. Réessayez.</string>
     <string name="conversation_load_error">Impossible de charger les messages.</string>
-    <string name="conversation_empty_timeline">Aucun message dans ce salon pour l\'instant.</string>
+    <string name="conversation_empty_timeline">Aucun message dans ce salon pour l’instant.</string>
     <string name="conversation_composer_placeholder">Écrire un message…</string>
     <string name="conversation_send_action">Envoyer</string>
     <string name="conversation_retry_send">Réessayer</string>
@@ -365,7 +363,7 @@
     <string name="conversation_edited_badge">modifié</string>
     <string name="conversation_redacted_placeholder">Message retiré</string>
     <string name="conversation_delivery_sending">Envoi…</string>
-    <string name="conversation_delivery_failed">Échec de l\'envoi. Touchez pour réessayer.</string>
+    <string name="conversation_delivery_failed">Échec de l’envoi. Touchez pour réessayer.</string>
     <string name="conversation_sync_refresh">Actualiser</string>
     <string name="conversation_status_secure_transport_required">L’envoi est désactivé tant qu’un salon public n’est pas vérifié. Les salons confidentiels et chiffrés nécessitent la messagerie sécurisée.</string>
     <string name="native_call_channel">Appels</string>
