@@ -61,6 +61,7 @@ as [`GOVERNANCE.md`](../../GOVERNANCE.md#3-architectural-changes-docsrfcs) descr
 | `SRV-ADR-0024` | [Default community membership](../../apps/server/docs/adr/0024-default-community-membership.md) |
 | `SRV-ADR-0025` | [ADR-0025: Explicit, bounded partner-room federation](../../apps/server/docs/adr/0025-explicit-partner-room-federation.md) |
 | `SRV-ADR-0026` | [ADR-0026: Explicit confidential rooms and federation boundaries](../../apps/server/docs/adr/0026-immutable-confidential-room-boundaries.md) |
+| `SRV-ADR-0027` | [ADR-0027: Matrix session exchange for native clients](../../apps/server/docs/adr/0027-matrix-session-exchange-for-native-clients.md) |
 
 ### Web client (`WEB-ADR-*`, in `apps/web/docs/adr/`)
 
