@@ -54,7 +54,7 @@ The client sends the ID token returned by a refresh it forces for this one reque
 
 - **Core advertises the URL.** The `Tenant` resource gains a read-only `matrix_session_exchange_url`, `null` unless the exchange is on for that tenant, the tenant meets the scope above, and Core has recorded a member set for its organisation. Its value is `https://{the tenant's Matrix client-API host}/_kodera/matrix/session`, written by Core from the host recorded when the tenant was provisioned, never from `.well-known` or from `server_name` alone. The sign-out endpoint is that URL followed by `/sign-out`.
 - **The client uses that URL and nothing else.** It reads it from its authenticated `getTenant` or `listTenants` answer and also checks it: `https`, the default port, no user information, query or fragment, on `server_name` or a host under it. **When the field is `null` or absent, or fails that check, the client sends no credential anywhere** and uses the interactive path where it works ("Availability and fallback").
-- **The request follows no redirect and uses no proxy.** An advertised endpoint that answers outside this contract (a `3xx`, a `404` or `405`, or a `502`, `503` or `504` that persists after back-off) is treated as unavailable. The credential then reached only the tenant's own edge, where it is valid nowhere else.
+- **The request follows no redirect and uses no proxy.** An advertised endpoint that answers outside this contract (a `3xx`, a `404` or `405`, or a `502`, `503` or `504` that persists through the client's back-off, "Availability and fallback") is treated as unavailable. The credential then reached only the tenant's own edge, where it is valid nowhere else.
 
 ### One exchange-enabled homeserver per realm
 
@@ -98,7 +98,7 @@ The service uses the assertion `admit` returned, as it is; it can neither sign n
 
 ### What the service does, in order
 
-1. **Shape and rate.** A bounded body (`application/json`, at most 2 KiB) and a bounded `Authorization: Bearer` value (at most 8 KiB, printable ASCII). The per-address limit applies before any verification work.
+1. **Shape and rate.** A bounded body (`application/json`, at most 2 KiB) and a bounded `Authorization: Bearer` value (at most 8 KiB, printable ASCII; a longer one is `431 header-too-large`). The per-address limit applies before any verification work.
 2. **The ID token,** checked as above.
 3. **The per-device lock.** The service derives the `device_id` and holds an in-process lock on it until it answers; the sign-out takes the locks of both devices it ends, in a fixed order. The exchange and the sign-out of one device never interleave.
 4. **`admit`** at the agent.
@@ -107,6 +107,12 @@ The service uses the assertion `admit` returned, as it is; it can neither sign n
 The sign-out runs steps 1 to 3, then `sign_out` for the installation's `app` and `notifications` devices. It answers `204` only on `done`, and `503` otherwise: it never answers `204` while a device it owns, or a pusher of one, survives.
 
 The agent's outcomes map to answers: `ready` to the login; `not-ready` and `signed-out` to `409 account-not-ready`; `ended` to `403 access-ended`; `replayed` to `401`; `unavailable` to `503 exchange-unavailable`. For `signed-out`, `Retry-After` is `max(1, watermark + 31 − min(now, iat))` seconds, measured on the VM's clock against the refused token's `iat`, so that the fresh ID token the client fetches after waiting clears the margin even when the realm's clock lags the VM's by up to the admitted 30 s.
+
+**`Retry-After` on every retryable answer.** Every `409`, `429` and `503`, on both routes, carries it, in whole seconds, at least 1:
+
+- `409 account-not-ready` from `not-ready`: **30**, one ordinary poll of the agent; from `signed-out`: the formula above.
+- `503 exchange-unavailable`, for every cause (the agent, Synapse or the issuer's keys unreachable, a stale member set, an unknown login outcome) and for `/sign-out`'s `503`: **15**.
+- `429`: the seconds until the limit that refused the request next admits one, or Synapse's own value rounded up ("How it signs in").
 
 ### How it signs in
 
@@ -164,11 +170,13 @@ V1 adds no revocation channel from the realm. Exchanged sessions end through the
 - **Never logged:** the `Authorization` header, any ID, access or refresh token, the login assertion, the `installation_id`, a request or response body, or an upstream error's raw text.
 - **Logged:** the `X-Request-Id`, the outcome type, the `device_id`, the issuer's host, and the first 12 hex characters of `SHA-256(jti)`. The Matrix user ID appears only on refusals, at warning level. An account binding mismatch is logged for an operator with the user IDs only.
 - **Upstream failures** are logged by type and status, with no `exc_info` that could embed a header.
+- **The edge's access log** redacts the `Authorization` header on both routes, `/_kodera/matrix/session` and `/_kodera/matrix/session/sign-out`, and records no request body; the log-leak test captures the edge's log with the service's and the agent's (IC-11).
 
 ### Availability and fallback
 
 - **The flag** is Core's per-tenant desired state, converged by Fleet onto the VM: when it is off, the service is not started, Synapse has no `jwt_config`, the edge has no route and Core advertises no URL. Turning it off takes effect at Core immediately; a client that still calls the URL meets an unavailable endpoint and falls back. The agent keeps its ledger and sweeps with the flag off: an exchanged session left on a device ends by the sign-out rule's step 2, or by the staleness sweep within 24 hours.
-- **The client tries the exchange only when Core advertises it.** It falls back when there is no URL, when the endpoint is unavailable as defined above, and on `409 account-not-ready`. It never falls back on `401`, `403` or `429`, which an interactive sign-in would not cure.
+- **The client tries the exchange only when Core advertises it.** It falls back when there is no URL, when the endpoint is unavailable as defined above, and on `409 account-not-ready` after its one retry. It never falls back on `401`, `403` or `429`, which an interactive sign-in would not cure.
+- **The client's back-off.** A retry never comes before `Retry-After`. On `409 account-not-ready` the client retries once, after `Retry-After`, with a fresh ID token; a second `409` falls back. On a `502`, `503` or `504` of the exchange it retries at most three times: the n-th consecutive retry waits `min(60, max(R, 15 × 2^(n−1)))` seconds, where `R` is `Retry-After` (15 when the answer has none), plus a uniformly random extra of 0 to 20 % of that wait, so about 15, 30 and 60 s. A fourth consecutive `502`, `503` or `504` makes the endpoint unavailable, and the client falls back. On `429` it waits `Retry-After` and retries, with no fallback. On `/sign-out` a `503` gets one retry after `Retry-After`, with a fresh ID token; a second `503` moves that session to the sign-out rule's step 2. A background re-exchange follows the same waits and never shows the fallback; the session it could not renew is retried at the next app start or return to the foreground.
 - **The fallback is interactive SSO, and only where it works.** It is offered only behind a visible "Open messages" action, never at app start or in the background, and only on a platform where all of the following have merged: B13, the native callbacks in `sso.client_whitelist` (branch `fix/community-native-sso-whitelist-and-turn`); on iOS, the scene-lifecycle fix that stops the sign-in sheet from cancelling the first load (branch `fix/ios-matrix-sso-scene-inactive`); on Android, the Matrix callback fix (branch `fix/android-matrix-callback-and-back`). A platform without its fix shows "Messages are not available yet" with Retry, never a broken sheet.
 
 ## Out of scope for v1 — follow-up ADR
@@ -185,7 +193,7 @@ Each item keeps the interactive path, or the behaviour of today, until a follow-
 
 ## API contract
 
-The service is not part of the Core contract, as room-access is not. Once implemented, this fragment becomes its own contract file under `packages/api-contract/`. Its errors are RFC 9457 problem documents (`application/problem+json`) with `request_id` and `X-Request-Id`. Its new `type` values (`account-not-ready`, `access-ended`, `exchange-unavailable`) are added to `docs/api/CONVENTIONS.md` §6 when the contract file lands.
+The service is not part of the Core contract, as room-access is not. Once implemented, this fragment becomes its own contract file under `packages/api-contract/`. Its errors are RFC 9457 problem documents (`application/problem+json`) with `request_id` and `X-Request-Id`. Its new `type` values (`account-not-ready`, `access-ended`, `exchange-unavailable`, `header-too-large`) are added to `docs/api/CONVENTIONS.md` §6 when the contract file lands.
 
 **Core contract change:** `Tenant` gains `matrix_session_exchange_url: {type: [string, 'null'], format: uri, readOnly: true}`, described as above.
 
@@ -244,12 +252,12 @@ paths:
         '400': {$ref: '#/components/responses/Problem'}   # malformed-request
         '401': {$ref: '#/components/responses/Problem'}   # unauthenticated: one answer for every token reason and a replayed jti
         '403': {$ref: '#/components/responses/Problem'}   # access-ended: terminal for this homeserver
-        '409': {$ref: '#/components/responses/Retryable'} # account-not-ready (also an ID token issued before this device's sign-out): interactive fallback where available
+        '409': {$ref: '#/components/responses/Retryable'} # account-not-ready, Retry-After 30 (an ID token issued before this device's sign-out: the sign-out margin): one retry, then the interactive fallback where available
         '413': {$ref: '#/components/responses/Problem'}   # payload-too-large
         '415': {$ref: '#/components/responses/Problem'}   # unsupported-media-type
         '429': {$ref: '#/components/responses/Retryable'} # rate-limited, or Synapse's own limit
-        '431': {$ref: '#/components/responses/Problem'}   # Authorization header over 8 KiB
-        '503': {$ref: '#/components/responses/Retryable'} # exchange-unavailable: agent, Synapse or issuer keys unreachable, the agent's member set stale, or an unknown login outcome
+        '431': {$ref: '#/components/responses/Problem'}   # header-too-large: Authorization header over 8 KiB
+        '503': {$ref: '#/components/responses/Retryable'} # exchange-unavailable, Retry-After 15: agent, Synapse or issuer keys unreachable, the agent's member set stale, or an unknown login outcome; back-off, fallback after the third retry
   /_kodera/matrix/session/sign-out:
     post:
       operationId: signOutMatrixDevices
@@ -279,8 +287,8 @@ paths:
         '413': {$ref: '#/components/responses/Problem'}
         '415': {$ref: '#/components/responses/Problem'}
         '429': {$ref: '#/components/responses/Retryable'}
-        '431': {$ref: '#/components/responses/Problem'}
-        '503': {$ref: '#/components/responses/Retryable'} # a device or pusher not confirmed gone; the watermarks hold; retry with a fresh ID token, then Matrix logout
+        '431': {$ref: '#/components/responses/Problem'}   # header-too-large
+        '503': {$ref: '#/components/responses/Retryable'} # exchange-unavailable, Retry-After 15: a device or pusher not confirmed gone; the watermarks hold; one retry with a fresh ID token, then Matrix logout
 components:
   securitySchemes:
     realmIdToken:
@@ -317,6 +325,7 @@ components:
             - https://kodera.io/problems/unsupported-media-type
             - https://kodera.io/problems/rate-limited
             - https://kodera.io/problems/exchange-unavailable
+            - https://kodera.io/problems/header-too-large
         title: {type: string, maxLength: 200}
         status: {type: integer, minimum: 100, maximum: 599}
         detail: {type: string, maxLength: 2000}
@@ -331,7 +340,11 @@ components:
         application/problem+json:
           schema: {$ref: '#/components/schemas/Problem'}
     Retryable:
-      description: Retry after Retry-After seconds, with a fresh ID token.
+      description: >-
+        Retry no sooner than Retry-After seconds, with a fresh ID token: 30 for account-not-ready (the
+        sign-out margin when the ID token predates this device's sign-out), 15 for every
+        exchange-unavailable, and the limit's own wait for rate-limited. The client's back-off and
+        fallback are in the record's "Availability and fallback".
       headers:
         X-Request-Id: {$ref: '#/components/headers/XRequestId'}
         Retry-After: {required: true, schema: {type: integer, minimum: 1}}
@@ -342,14 +355,15 @@ components:
 
 **What each answer means to the client, and to the member:**
 
-| Answer | Client state | What the member sees |
-|---|---|---|
-| `200` | session stored in the issuer's vault entry, under this homeserver | the workspace, synced |
-| `409` `account-not-ready` | nothing wiped; one retry after `Retry-After`, then the fallback; the exchange is tried again at the next app start | "Open messages" where the fallback works, otherwise "Messages are not available yet" with Retry |
-| `403` `access-ended` | wipe this homeserver's Matrix sessions and pushers only | "You no longer have access to this workspace" |
-| `401` | one retry with a fresh ID token; then the realm grant is refreshed, or the member signs in to the realm again | the ordinary realm sign-in, only if the realm grant is gone |
-| `429` | wait `Retry-After` | nothing, unless the wait is long: "Try again in a moment" |
-| unavailable (see above) | the fallback rule | as for `409` |
+| Answer | Retry, or fall back | Client state | What the member sees |
+|---|---|---|---|
+| `200` | — | session stored in the issuer's vault entry, under this homeserver | the workspace, synced |
+| `409` `account-not-ready` | **retry once** after `Retry-After` (30, or the sign-out margin); a second `409` **falls back** | nothing wiped; the exchange is tried again at the next app start | while retrying, nothing; after the fallback, "Open messages" where it works, otherwise "Messages are not available yet" with Retry |
+| `503` `exchange-unavailable`, `502`, `504` | **retry** with the back-off (15, 30, 60 s, with jitter); a fourth consecutive one **falls back** | nothing wiped | while retrying, nothing; after the fallback, as for `409` |
+| `429` | **retry** after `Retry-After`; never falls back | nothing wiped | nothing, unless the wait is long: "Try again in a moment" |
+| `401` | one retry with a fresh ID token; then the realm grant is refreshed, or the member signs in to the realm again; never falls back | nothing wiped | the ordinary realm sign-in, only if the realm grant is gone |
+| `403` `access-ended` | neither: terminal for this homeserver | wipe this homeserver's Matrix sessions and pushers only | "You no longer have access to this workspace" |
+| no URL, `3xx`, `404`, `405` | **falls back** at once | nothing wiped | as for `409` after the fallback |
 
 ## Options considered
 
@@ -428,7 +442,7 @@ Each test must be able to fail; each refusal has a mutation that proves it.
 - **Service, with fakes for Synapse, the issuer and the agent:**
   - every `401` reason gives the same answer: wrong `iss`, `aud` or `azp`; a missing `azp`; payload `typ` `Bearer`, `Refresh`, `Logout` or absent; a JOSE `typ` other than `JWT`; an `events` claim; expired; `iat` too old or in the future; `exp − iat` too long; `alg: none`; `HS256` with the public key; an unknown `kid`; a forbidden header; a replayed `jti`;
   - a real Keycloak logout token and a real refresh token, each refused;
-  - `409` (including an ID token issued before the device's sign-out, with its `Retry-After`), `403` and `503` mapped from the agent's outcomes, with `request_id` and `X-Request-Id`;
+  - `409` (including an ID token issued before the device's sign-out, with its `Retry-After`), `403` and `503` mapped from the agent's outcomes, with `request_id` and `X-Request-Id`; a plain `not-ready` with `Retry-After: 30`, every `503` cause on both routes with `Retry-After: 15`, and no `409`, `429` or `503` without `Retry-After`;
   - the `signed-out` `Retry-After` with the realm's clock 0, 10 and 30 s behind the VM's: the fresh ID token fetched after the wait is admitted;
   - `/sign-out` answers `204` only on `done`, and `503` when the agent reports a device or pusher not confirmed gone;
   - the service process can read no signing key and no administrator token;
