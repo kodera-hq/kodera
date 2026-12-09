@@ -137,12 +137,17 @@ Members sign in to Synapse through your identity provider, never with a Matrix p
 - the confidential client **`synapse`** of your realm, with the callback `https://<KODERA_DOMAIN>/_synapse/client/oidc/callback` (`https://matrix.<KODERA_DOMAIN>/…` in the split topology), PKCE S256 and back-channel logout;
 - the Matrix localpart with the exact `{{ user.sub }}` template (Core ADR-0018), from the stable `sub` claim;
 - the initial display name from the realm's `given_name` claim only: the community realm sets `registrationEmailAsUsername`, so `preferred_username` is the member's e-mail address and neither it nor the full `name` claim is ever shown; members can change it (`enable_set_displayname`), and later SSO sign-ins never overwrite it (`sso.update_profile_information` stays off);
-- `sso.client_whitelist` holding the `/espace/callback?` URL on each configured web origin and `io.kodera.app:/oauth2redirect?` for both native apps. Synapse matches these prefixes when the client appends its sign-in state. The query delimiter prevents similarly named paths from matching, without granting the whole custom scheme. These entries remove Synapse's extra redirect confirmation page for the native apps. Android's custom scheme is not owner-verified: another installed app can register the same scheme and intercept the single-use sign-in credential, which has no PKCE binding. This residual risk lasts until SRV-ADR-0027 lands (planned native session exchange; apps/server/docs/adr/0027-matrix-session-exchange-for-native-clients.md, in review). Existing persisted grants are replaced on every start, including when an optional web origin is removed.
+- `sso.client_whitelist` holding only the HTTPS `/espace/callback?` URL on each configured web origin. Synapse matches these prefixes when the client appends its sign-in state; the query delimiter prevents similarly named paths from matching. Existing persisted grants are replaced on every start, including when an optional web origin is removed or an old native grant must be revoked.
+
+Native apps keep Synapse's confirmation page until SRV-ADR-0027 lands (planned
+native session exchange; apps/server/docs/adr/0027-matrix-session-exchange-for-native-clients.md,
+in review). Whitelisting a custom scheme would let another app on the device
+obtain a sign-in without the member seeing it.
 
 For an existing stack, update `configure_synapse.py` and re-run it by recreating
 Synapse with `docker compose up -d --force-recreate synapse` (include the same
 Compose files used at startup, including the split override when applicable).
-The updated whitelist removes the native apps' extra redirect confirmation page;
+This applies the bounded web callbacks and revokes any persisted native grants;
 updating the checkout alone does not change a running Synapse configuration.
 
 Which realm it is:

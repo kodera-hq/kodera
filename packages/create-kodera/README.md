@@ -56,21 +56,21 @@ self-host. Matrix sign-in therefore stays off until you set
 `deploy/community/README.md`, "Matrix sign-in").
 
 Once sign-in is configured, `configure_synapse.py` writes `sso.client_whitelist`
-with `/espace/callback?` on each configured web origin and
-`io.kodera.app:/oauth2redirect?` for both native apps. Each grant ends with `?`
-so similarly named paths cannot match. This removes the native apps' extra
-redirect confirmation page. Grants are rewritten on every start, so removing an
-optional web origin revokes its callback on an existing volume too.
-Android's custom scheme is not owner-verified; another installed app can register
-it and intercept the single-use sign-in credential, which has no PKCE binding.
-This residual risk lasts until SRV-ADR-0027 lands (planned native session exchange;
-apps/server/docs/adr/0027-matrix-session-exchange-for-native-clients.md, in review).
+with only the HTTPS `/espace/callback?` URL on each configured web origin. Each
+grant ends with `?` so similarly named paths cannot match. Grants are rewritten
+on every start, so removing an optional web origin revokes its callback on an
+existing volume too, and any old native grants are revoked.
+Native apps keep Synapse's confirmation page until SRV-ADR-0027 lands (planned
+native session exchange; apps/server/docs/adr/0027-matrix-session-exchange-for-native-clients.md,
+in review). Whitelisting a custom scheme would let another app on the device
+obtain a sign-in without the member seeing it.
 
 For an existing generated stack, copy the updated `assets/configure_synapse.py`
 into its directory and re-run configuration by recreating Synapse with
 `docker compose up -d --force-recreate synapse`, using the same Compose files as
-at startup. Updating the source checkout alone does not update the generated
-copy or the running configuration.
+at startup, to apply the bounded web callbacks and revoke persisted native grants.
+Updating the source checkout alone does not update the generated copy or the
+running configuration.
 
 ## Templates
 
