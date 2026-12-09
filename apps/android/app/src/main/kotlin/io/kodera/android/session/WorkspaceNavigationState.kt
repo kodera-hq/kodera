@@ -14,7 +14,7 @@ internal data class WorkspaceNavigationState(
     fun canGoBack(conversationOpen: Boolean): Boolean = conversationOpen || selectedTab != WorkspaceTab.CHANNELS
 
     fun back(conversationOpen: Boolean): WorkspaceNavigationState = when {
-        conversationOpen -> WorkspaceNavigationState()
+        conversationOpen -> this
         selectedTab == WorkspaceTab.PROXIMITY -> copy(selectedTab = proximityOrigin)
         else -> WorkspaceNavigationState()
     }

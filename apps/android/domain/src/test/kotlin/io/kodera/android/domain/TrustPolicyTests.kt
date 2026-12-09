@@ -11,7 +11,7 @@ internal object Fixtures {
     const val issuer = "https://identity.test/realms/atelier"
     val environment = EnvironmentTrust(
         "https://core.test", setOf("https://identity.test"), "test.kodera.android",
-        "io.kodera.app:/oauth2redirect", "io.kodera.app:/matrix/oauth2redirect"
+        NativeAuthCallback.REDIRECT_URI, NativeAuthCallback.REDIRECT_URI
     )
     fun discovery(
         organisationId: String = organisation, slug: String = "atelier", realm: String = "atelier",
@@ -138,14 +138,17 @@ class TrustPolicyTests {
         assertTrue(succeeds { Fixtures.validatedDescriptor() }.canAttemptConnection)
     }
 
-    @Test fun coreAndMatrixCallbacksHaveIndependentExactProfiles() {
-        succeeds { TrustPolicy.validateCallback("io.kodera.app:/oauth2redirect", CallbackHop.CORE, Fixtures.environment) }
-        succeeds { TrustPolicy.validateCallback("io.kodera.app:/matrix/oauth2redirect", CallbackHop.MATRIX, Fixtures.environment) }
-        for (callback in listOf(
-            "io.kodera.app:/oauth2redirect", "io.kodera.app:/matrix/oauth2redirect/",
-            "evil:/matrix/callback", "https://matrix.test/_synapse/client/oidc/callback"
-        )) refuses(DomainError.CALLBACK_MISMATCH) {
-            TrustPolicy.validateCallback(callback, CallbackHop.MATRIX, Fixtures.environment)
+    @Test fun coreAndMatrixCallbacksUseTheSameRegisteredNativeDestination() {
+        assertEquals("io.kodera.app:/oauth2redirect", NativeAuthCallback.REDIRECT_URI)
+        for (hop in CallbackHop.entries) {
+            succeeds { TrustPolicy.validateCallback(NativeAuthCallback.REDIRECT_URI, hop, Fixtures.environment) }
+            for (callback in listOf(
+                "io.kodera.app:/matrix/oauth2redirect", "io.kodera.app:/oauth2redirect/",
+                "io.kodera.app://oauth2redirect", "io.kodera.app:/oauth2redirect?state=returned",
+                "evil:/matrix/callback", "https://matrix.test/_synapse/client/oidc/callback"
+            )) refuses(DomainError.CALLBACK_MISMATCH) {
+                TrustPolicy.validateCallback(callback, hop, Fixtures.environment)
+            }
         }
     }
 

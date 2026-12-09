@@ -157,36 +157,75 @@ class NativeCallConversationTests {
         controller.clear()
     }
 
-    @Test fun failureAfterAnEmptyLoadDoesNotClaimThereAreNoMessages() {
+    @Test fun refreshFailureAfterAnEmptyLoadKeepsTheLoadedStateDuringRetry() {
         val transport = ConversationCallTransport()
-        val controller = ChannelConversationController(scope(), transport)
+        val queue = mutableListOf<Runnable>()
+        val controller = ChannelConversationController(scope(), transport, workerExecutor = Executor { queue += it })
         controller.bootstrap()
+        queue.removeAt(0).run()
         assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
         transport.failure = MatrixClientError.TRANSPORT
         controller.refreshSync()
-        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
-        transport.failure = null
+        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        queue.removeAt(0).run()
+        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        assertTrue(controller.hasRefreshFailure)
+        assertEquals(R.string.conversation_status_refresh_failed, controller.syncStatusRes)
         controller.refreshSync()
         assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        assertTrue(controller.hasRefreshFailure)
+        assertEquals(R.string.conversation_status_refresh_failed, controller.syncStatusRes)
+        transport.failure = null
+        queue.removeAt(0).run()
+        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        assertFalse(controller.hasRefreshFailure)
+        assertEquals(R.string.conversation_status_live, controller.syncStatusRes)
+        assertEquals(4_000L, controller.nextRefreshDelayMillis)
         controller.clear()
     }
 
-    @Test fun refreshFailureKeepsLoadedMessagesVisibleAndRetryRestoresTheTimeline() {
+    @Test fun repeatedOfflinePollsKeepMessagesAndOneStableStatusUntilRecovery() {
         val transport = ConversationCallTransport().apply {
             batch = MatrixSyncBatch("s", mapOf(ROOM to listOf(MatrixRawTimelineEvent(
                 "m.room.message", "\$message", ownUserId, 100, msgtype = "m.text", body = "Hello",
             ))), plaintextAllowedRooms = setOf(ROOM))
         }
-        val controller = ChannelConversationController(scope(), transport)
+        val queue = mutableListOf<Runnable>()
+        val controller = ChannelConversationController(scope(), transport, workerExecutor = Executor { queue += it })
         controller.bootstrap()
+        queue.removeAt(0).run()
         assertEquals(ConversationTimelineState.MESSAGES, controller.timelineState)
+        assertFalse(controller.hasRefreshFailure)
+        assertEquals(4_000L, controller.nextRefreshDelayMillis)
         transport.failure = MatrixClientError.TRANSPORT
-        controller.refreshSync()
-        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
-        assertEquals("Hello", controller.messages.single().body)
+        for ((index, delay) in listOf(8_000L, 16_000L, 32_000L, 60_000L, 60_000L).withIndex()) {
+            controller.refreshSync()
+            assertTrue(controller.isSyncing)
+            assertEquals(ConversationTimelineState.MESSAGES, controller.timelineState)
+            assertEquals("Hello", controller.messages.single().body)
+            if (index > 0) {
+                // No reset while a later request is in flight: the live region and Retry stay put.
+                assertTrue(controller.hasRefreshFailure)
+                assertEquals(R.string.conversation_status_refresh_failed, controller.syncStatusRes)
+            }
+            queue.removeAt(0).run()
+            assertFalse(controller.isSyncing)
+            assertTrue(controller.hasRefreshFailure)
+            assertEquals(ConversationTimelineState.MESSAGES, controller.timelineState)
+            assertEquals("Hello", controller.messages.single().body)
+            assertEquals(R.string.conversation_status_refresh_failed, controller.syncStatusRes)
+            assertEquals(delay, controller.nextRefreshDelayMillis)
+        }
         transport.failure = null
         controller.refreshSync()
+        assertTrue(controller.hasRefreshFailure)
+        assertEquals(R.string.conversation_status_refresh_failed, controller.syncStatusRes)
+        queue.removeAt(0).run()
         assertEquals(ConversationTimelineState.MESSAGES, controller.timelineState)
+        assertFalse(controller.hasRefreshFailure)
+        assertEquals(R.string.conversation_status_live, controller.syncStatusRes)
+        assertEquals(4_000L, controller.nextRefreshDelayMillis)
+        assertEquals(null, transport.syncRequests.last().second) // Recovery still revalidates room security.
         controller.clear()
     }
 

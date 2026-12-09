@@ -1376,8 +1376,9 @@ class MatrixRoomClient private constructor(
             )
         }
 
-        // Use exactly the native callback registered with the browser adapter. State binds the
-        // response to this request; the single-use grant is consumed and redacted immediately.
+        // State binds this response to the request but does not prevent another Android app
+        // registering io.kodera.app from receiving and redeeming the bearer loginToken.
+        // ADR 0027 tracks the browserless session exchange that mitigates this interception risk.
         private fun validatedSsoCallback(value: String, error: MatrixClientError): URI {
             if (value.length > 4096) throw MatrixClientException(error)
             try {

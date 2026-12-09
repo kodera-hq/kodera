@@ -4,13 +4,22 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class WorkspaceNavigationStateTests {
-    @Test fun backFromConversationAlwaysReturnsToChannelsBeforeLeavingTheShell() {
-        for (tab in WorkspaceTab.entries) {
-            val state = WorkspaceNavigationState().select(tab)
-            assertTrue(state.canGoBack(conversationOpen = true))
+    @Test fun backFromAChannelConversationReturnsToChannelsBeforeLeavingTheShell() {
+        val state = WorkspaceNavigationState()
+        assertTrue(state.canGoBack(conversationOpen = true))
+        val returned = state.back(conversationOpen = true)
+        assertEquals(WorkspaceTab.CHANNELS, returned.selectedTab)
+        assertFalse(returned.canGoBack(conversationOpen = false))
+    }
+
+    @Test fun backFromANearbyThreadOrCallPreservesProximityAndItsOrigin() {
+        for (origin in listOf(WorkspaceTab.CHANNELS, WorkspaceTab.PROFILE)) {
+            val state = WorkspaceNavigationState().select(origin).select(WorkspaceTab.PROXIMITY)
             val returned = state.back(conversationOpen = true)
-            assertEquals(WorkspaceTab.CHANNELS, returned.selectedTab)
-            assertFalse(returned.canGoBack(conversationOpen = false))
+            assertEquals(state, returned)
+            assertEquals(WorkspaceTab.PROXIMITY, returned.selectedTab)
+            assertTrue(returned.canGoBack(conversationOpen = false))
+            assertEquals(origin, returned.back(conversationOpen = false).selectedTab)
         }
     }
 

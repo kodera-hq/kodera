@@ -28,6 +28,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -38,6 +39,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -49,9 +51,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -62,14 +66,16 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import io.kodera.android.R
 import io.kodera.android.client.AttachmentUploadPayload
@@ -101,6 +107,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executor
 import kotlin.math.roundToInt
@@ -244,13 +251,21 @@ class ChannelConversationController(
         private set
     private var timelineLoadFailed by mutableStateOf(transport == null)
     private var hasLoadedTimeline by mutableStateOf(false)
+    private var refreshFailures by mutableIntStateOf(0)
+
+    val hasRefreshFailure: Boolean
+        get() = refreshFailures > 0
+
+    /** Wait after a completed poll; failures back off from 8 seconds to at most one minute. */
+    internal val nextRefreshDelayMillis: Long
+        get() = (SYNC_POLL_INTERVAL_MS * (1L shl refreshFailures)).coerceAtMost(60_000L)
 
     val timelineState: ConversationTimelineState
         get() = when {
-            timelineLoadFailed -> ConversationTimelineState.FAILED
+            !hasLoadedTimeline && timelineLoadFailed -> ConversationTimelineState.FAILED
             messages.isNotEmpty() -> ConversationTimelineState.MESSAGES
-            isSyncing || !hasLoadedTimeline -> ConversationTimelineState.LOADING
-            else -> ConversationTimelineState.EMPTY
+            hasLoadedTimeline -> ConversationTimelineState.EMPTY
+            else -> ConversationTimelineState.LOADING
         }
 
     var isConfidential by mutableStateOf(scope.isConfidential)
@@ -377,6 +392,7 @@ class ChannelConversationController(
                     messages = snapshot
                     hasLoadedTimeline = true
                     timelineLoadFailed = false
+                    refreshFailures = 0
                     plaintextAllowed = isConfidential == false && boot.initialBatch.plaintextAllowedRooms.contains(boot.roomId)
                     syncStatusRes = if (plaintextAllowed) R.string.conversation_status_live else R.string.conversation_status_secure_transport_required
                     if (shouldCatchUpAfterSso) {
@@ -475,14 +491,18 @@ class ChannelConversationController(
                     messages = snapshot
                     hasLoadedTimeline = true
                     timelineLoadFailed = false
+                    refreshFailures = 0
                     plaintextAllowed = isConfidential == false && batch.plaintextAllowedRooms.contains(currentRoom)
                     syncStatusRes = if (plaintextAllowed) R.string.conversation_status_live else R.string.conversation_status_secure_transport_required
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
                     plaintextAllowed = false
                     requiresFullSync = true
-                    timelineLoadFailed = true
-                    syncStatusRes = R.string.conversation_status_offline
+                    timelineLoadFailed = !hasLoadedTimeline
+                    refreshFailures = (refreshFailures + 1).coerceAtMost(4)
+                    // Keep the same status through subsequent attempts so the header and its
+                    // polite announcement do not flicker while the last loaded messages remain.
+                    syncStatusRes = R.string.conversation_status_refresh_failed
                 }
             }
         }
@@ -784,7 +804,8 @@ fun ChannelConversationScreen(
             controller.refreshSync()
         }
         while (isForeground && !controller.isCleared && controller.hasLiveTransport) {
-            delay(ChannelConversationController.SYNC_POLL_INTERVAL_MS)
+            snapshotFlow { controller.isSyncing }.first { !it }
+            delay(controller.nextRefreshDelayMillis)
             if (isForeground && !controller.isCleared && controller.hasLiveTransport && controller.isBootstrapped) {
                 controller.refreshSync()
             }
@@ -828,8 +849,10 @@ fun ChannelConversationScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
                         ) {
-                            Text(stringResource(R.string.conversation_load_error), style = NativeTypography.body, color = palette.ink2)
-                            OutlinedButton(onClick = controller::refreshSync, enabled = !controller.isSyncing) {
+                            Text(stringResource(R.string.conversation_load_error), style = NativeTypography.body,
+                                color = palette.ink2, textAlign = TextAlign.Center)
+                            OutlinedButton(onClick = controller::refreshSync, enabled = !controller.isSyncing,
+                                modifier = Modifier.heightIn(min = KoderaTokens.Space.s12)) {
                                 Text(stringResource(R.string.conversation_retry_send), color = palette.accentInk)
                             }
                         }
@@ -840,12 +863,20 @@ fun ChannelConversationScreen(
                             modifier = Modifier.fillMaxWidth().padding(vertical = KoderaTokens.Space.s8),
                             contentAlignment = Alignment.Center,
                         ) {
-                            Text(
-                                text = stringResource(if (controller.timelineState == ConversationTimelineState.EMPTY)
-                                    R.string.conversation_empty_timeline else R.string.conversation_status_connecting),
-                                style = NativeTypography.body,
-                                color = palette.ink3,
-                            )
+                            if (controller.timelineState == ConversationTimelineState.EMPTY) {
+                                Text(
+                                    text = stringResource(R.string.conversation_empty_timeline),
+                                    style = NativeTypography.body,
+                                    color = palette.ink3,
+                                    textAlign = TextAlign.Center,
+                                )
+                            } else {
+                                // The header already names the loading state for TalkBack.
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(KoderaTokens.Space.s6).clearAndSetSemantics {},
+                                    color = palette.accentInk,
+                                )
+                            }
                         }
                     }
                 }
@@ -929,7 +960,7 @@ private fun ConversationTopBar(
                 modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
             ) {
                 Text(
-                    text = stringResource(R.string.conversation_back_to_channels),
+                    text = stringResource(R.string.conversation_back),
                     style = NativeTypography.emphasis,
                     color = palette.accentInk,
                 )
@@ -948,6 +979,7 @@ private fun ConversationTopBar(
                     text = stringResource(if (controller.isConfidential == false) controller.syncStatusRes else R.string.conversation_status_secure_transport_required),
                     style = NativeTypography.caption,
                     color = palette.ink3,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
             OutlinedButton(
@@ -956,7 +988,8 @@ private fun ConversationTopBar(
                 modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
             ) {
                 Text(
-                    text = stringResource(R.string.conversation_sync_refresh),
+                    text = stringResource(if (controller.hasRefreshFailure) R.string.conversation_retry_send
+                        else R.string.conversation_sync_refresh),
                     style = NativeTypography.caption,
                     color = palette.accentInk,
                 )
