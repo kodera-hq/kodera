@@ -2339,6 +2339,29 @@ def derive_scaffolder_asset(name: str, source: str) -> str:
     return source
 
 
+def canonical_stack_compose(compose: str) -> str:
+    """Admit the generated stack's exact reviewed path rewrite, and nothing else.
+
+    Run the normal guards on the source form only if the entire generated file
+    matches. Partial rewrites or other edits still go through the refusal guards.
+    Certificate paths remain relative to the selected operator stack directory.
+    """
+    source = read_regular_file(DEFAULT_COMPOSE)
+    if source is not None and compose == derive_scaffolder_asset("docker-compose.yml", source):
+        return source
+    return compose
+
+
+def scaffolder_source_errors(settings: dict[str, str], *, shell_environment=None) -> list[str]:
+    """The accepted generated path rewrite must still build the checkout being checked."""
+    source = settings.get("KODERA_SOURCE_DIR", "").strip("'\"")
+    if source != str(ROOT):
+        return ["Generated stack KODERA_SOURCE_DIR must name this source checkout"]
+    if shell_environment and shell_environment.get("KODERA_SOURCE_DIR", source) != source:
+        return ["KODERA_SOURCE_DIR must not conflict with exported environment variables"]
+    return []
+
+
 def check_scaffolder_parity(manifest: object, sources: dict[str, str], assets: dict[str, str]) -> list[str]:
     """Every way packages/create-kodera/assets differs from deploy/community, by name."""
     errors: list[str] = []
@@ -2677,7 +2700,7 @@ services:
     ports:
       # v1.13.11 advertises turns:<domain>:443, independently of turn.tls_port.
       - "${LIVEKIT_TURN_BIND_IP:?Set the relay host IPv4 address}:443:5349/tcp"
-      - "3478:3478/udp"
+      - "${LIVEKIT_TURN_BIND_IP:?Set the relay host IPv4 address}:3478:3478/udp"
       - "51000-51200:51000-51200/udp"
     volumes:
       - type: bind
@@ -2717,6 +2740,14 @@ def turn_certificate_errors(directory: Path, hostname: str) -> list[str]:
     errors = turn_path_errors(directory, directory=True)
     if errors:
         return errors
+    try:
+        directory_stat = directory.stat()
+        if directory_stat.st_mode & 0o077 or directory_stat.st_uid not in (0, os.getuid()):
+            return ["TURN certificate directory must be owner-only and owned by the operator or root"]
+        if {path.name for path in directory.iterdir()} != {"fullchain.pem", "privkey.pem"}:
+            return ["TURN certificate directory must contain only fullchain.pem and privkey.pem"]
+    except OSError:
+        return ["TURN certificate directory must be readable"]
     cert, key = directory / "fullchain.pem", directory / "privkey.pem"
     for path in (cert, key):
         errors.extend(turn_path_errors(path))
@@ -2726,26 +2757,56 @@ def turn_certificate_errors(directory: Path, hostname: str) -> list[str]:
     if key_stat.st_mode & 0o077 or key_stat.st_uid not in (0, os.getuid()):
         return ["TURN private key must be owner-only and owned by the operator or root"]
     try:
-        # CPython's stdlib decoder reads only the public leaf certificate. Require SAN,
-        # never a legacy CN fallback; DNS wildcards match exactly one label.
+        # CPython's stdlib decoder reads only the public leaf certificate. A runtime
+        # without it must refuse clearly. SAN matching below needs no private helper.
         leaf = ssl._ssl._test_decode_cert(str(cert))
         now = time.time()
         if not (ssl.cert_time_to_seconds(leaf["notBefore"]) <= now < ssl.cert_time_to_seconds(leaf["notAfter"])):
             errors.append("TURN certificate must be currently valid")
-        if not any(kind == "DNS" and ssl._dnsname_match(name, hostname)
+        if not any(kind == "DNS" and turn_dnsname_matches(name, hostname)
                    for kind, name in leaf.get("subjectAltName", ())):
             errors.append("TURN certificate SAN must cover LIVEKIT_TURN_DOMAIN")
         # Also refuse malformed, encrypted or mismatched keys, without prompting or
         # reporting certificate/key contents. Chain trust remains an operator check.
         context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         context.load_cert_chain(str(cert), str(key), password=lambda: "")
+    except AttributeError:
+        errors.append("TURN certificate validation requires a Python runtime with certificate decoding support")
     except (OSError, ValueError, KeyError, ssl.SSLError):
         errors.append("TURN certificate and private key must form a readable unencrypted pair")
     return errors
 
 
+def turn_dnsname_matches(pattern: str, hostname: str) -> bool:
+    """Require exact DNS SANs or a whole leftmost wildcard with two suffix labels."""
+    pattern, hostname = pattern.lower(), hostname.lower()
+    if "*" not in pattern:
+        return pattern == hostname
+    labels = pattern.split(".")
+    return (len(labels) >= 3 and labels[0] == "*" and pattern.count("*") == 1
+            and len(hostname.split(".")) == len(labels)
+            and hostname.split(".")[1:] == labels[1:])
+
+
+def turn_hostname_errors(settings: dict[str, str], hostname: str) -> list[str]:
+    """The relay's separate address cannot also serve any Caddy hostname."""
+    web = settings.get("KODERA_DOMAIN", "").strip("'\"").lower().rstrip(".")
+    base = settings.get("KODERA_MATRIX_DOMAIN", "").strip("'\"").lower().rstrip(".")
+    reserved = {web, f"api.{base}", f"matrix.{web}", f"livekit.{web}"}
+    try:
+        app_host = urllib.parse.urlsplit(settings.get("KODERA_APP_ORIGIN", "").strip("'\"")).hostname
+    except ValueError:
+        return ["TURN requires a valid KODERA_APP_ORIGIN"]
+    if app_host:
+        reserved.add(app_host.lower().rstrip("."))
+    if hostname.lower().rstrip(".") in reserved:
+        return ["LIVEKIT_TURN_DOMAIN must be distinct from the web, API, Matrix, LiveKit and app hosts"]
+    return []
+
+
 def turn_preflight(actual: dict[str, str], *, compose_dir: Path | None = None, shell_environment=None) -> list[str]:
     values = {key: actual.get(key, "").strip("'\"") for key in TURN_ENV_KEYS}
+    values["LIVEKIT_TURN_ENABLED"] = values["LIVEKIT_TURN_ENABLED"] or "false"
     # Compose gives exported variables precedence over --env-file. Refuse an
     # inconsistent opt-in rather than validating a different mount/routing choice.
     if shell_environment and any(key in shell_environment and shell_environment[key] != value
@@ -2760,6 +2821,10 @@ def turn_preflight(actual: dict[str, str], *, compose_dir: Path | None = None, s
     hostname = values["LIVEKIT_TURN_DOMAIN"]
     if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", hostname) or hostname.endswith((".local", ".localhost", ".internal")):
         errors.append("LIVEKIT_TURN_DOMAIN must be a public DNS hostname")
+    errors.extend(turn_hostname_errors(actual, hostname))
+    if shell_environment:
+        effective = {**actual, **shell_environment}
+        errors.extend(error for error in turn_hostname_errors(effective, hostname) if error not in errors)
     addresses = []
     for name in ("KODERA_HTTPS_BIND_IP", "LIVEKIT_TURN_BIND_IP"):
         try:
@@ -5121,7 +5186,7 @@ def main() -> int:
     if args.selftest and run_community_structure_selftest(structure_sources):
         return 1
 
-    compose_text = texts["docker-compose.yml"]
+    compose_text = canonical_stack_compose(texts["docker-compose.yml"])
     env_text = texts[".env.example"]
     caddyfile_text = texts["Caddyfile"]
     policy_source = texts["configure_synapse.py"]
@@ -5207,7 +5272,12 @@ def main() -> int:
             print("[FAIL] .env is not UTF-8 text", file=sys.stderr)
             return 1
         errors += [f".env: {err}" for err in preflight_env(env_text, operator_env, shell_environment=os.environ, compose_dir=args.compose.parent)]
+        if compose_text != texts["docker-compose.yml"]:
+            settings, _ = parse_env_example(operator_env)
+            errors += scaffolder_source_errors(settings, shell_environment=os.environ)
     else:
+        if compose_text != texts["docker-compose.yml"]:
+            errors.append("Generated stack validation requires --preflight")
         errors += check_generator_and_allowed_hosts(texts["kodera_deploy.py"], texts["test_deploy_allowed_hosts.py"])
         errors += check_media_worker_startup()
     if errors:

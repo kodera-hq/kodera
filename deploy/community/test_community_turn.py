@@ -1,10 +1,13 @@
 """Opt-in relay routing, certificate refusal and pre-maintenance upgrade contracts."""
 
+import contextlib
 import fnmatch
+import io
 import re
 import shutil
 import ssl
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -44,7 +47,7 @@ class CommunityTurnTests(unittest.TestCase):
         return "\n".join(lines) + "\n"
 
     def fake_pair(self):
-        self.directory.mkdir()
+        self.directory.mkdir(mode=0o700)
         for name in ("fullchain.pem", "privkey.pem"):
             path = self.directory / name
             path.write_text("synthetic-invalid-fixture")
@@ -77,7 +80,7 @@ class CommunityTurnTests(unittest.TestCase):
                 self.assertIn("${LIVEKIT_TURN_DOMAIN:", flags["turn.domain"])
                 advertised = urlsplit("turns://" + TURN["LIVEKIT_TURN_DOMAIN"] + ":443?transport=tcp")
                 routes = GATE.section_entries(services["livekit"], "ports")
-                tls_route = next(entry for entry in routes if "LIVEKIT_TURN_BIND_IP" in entry)
+                tls_route = next(entry for entry in routes if entry.endswith('/tcp"'))
                 host_port, listener_port = re.search(r'}:(\d+):(\d+)/tcp', tls_route).groups()
                 self.assertEqual(advertised.hostname, TURN["LIVEKIT_TURN_DOMAIN"])
                 self.assertEqual(advertised.port, int(host_port))
@@ -88,7 +91,8 @@ class CommunityTurnTests(unittest.TestCase):
                 self.assertNotEqual(TURN["KODERA_HTTPS_BIND_IP"], TURN["LIVEKIT_TURN_BIND_IP"])
                 start, end = flags["turn.relay_range_start"], flags["turn.relay_range_end"]
                 self.assertIn(f'- "{start}-{end}:{start}-{end}/udp"', routes)
-                self.assertIn(f'- "{flags["turn.udp_port"]}:{flags["turn.udp_port"]}/udp"', routes)
+                self.assertIn('- "${LIVEKIT_TURN_BIND_IP:?Set the relay host IPv4 address}:'
+                              f'{flags["turn.udp_port"]}:{flags["turn.udp_port"]}/udp"', routes)
 
     def test_disabled_has_no_added_ports_or_mount_and_needs_no_certificate(self):
         base = GATE.parse_compose_services((HERE / "docker-compose.yml").read_text())["livekit"]
@@ -112,6 +116,7 @@ class CommunityTurnTests(unittest.TestCase):
             ("51000-51200:51000-51200", "51000-51300:51000-51300"),
             ("read_only: true", "read_only: false"),
             ("create_host_path: false", "create_host_path: true"),
+            ("${LIVEKIT_TURN_BIND_IP:?Set the relay host IPv4 address}:3478", "3478"),
         ):
             with self.subTest(before=before):
                 self.assertIn(before, self.override)
@@ -134,7 +139,7 @@ class CommunityTurnTests(unittest.TestCase):
         for name in ("fullchain.pem", "privkey.pem"):
             with self.subTest(name=name):
                 path = self.directory / name
-                original = self.directory / (name + ".original")
+                original = self.stack / (name + ".original")
                 path.rename(original)
                 path.symlink_to(original)
                 self.assertTrue(GATE.turn_certificate_errors(self.directory, TURN["LIVEKIT_TURN_DOMAIN"]))
@@ -152,6 +157,9 @@ class CommunityTurnTests(unittest.TestCase):
                 (self.decoded_leaf(subjectAltName=()), ["SAN"]),
                 (self.decoded_leaf(subjectAltName=(("DNS", "*.example.org"),)), []),
                 (self.decoded_leaf(subjectAltName=(("DNS", "*.org"),)), ["SAN"]),
+                (self.decoded_leaf(subjectAltName=(("DNS", "sub*.other.org"), ("DNS", "relay.example.org"))), []),
+                (self.decoded_leaf(subjectAltName=(("DNS", "*.*.org"),)), ["SAN"]),
+                (self.decoded_leaf(subjectAltName=(("DNS", "*.relay.example.org"),)), ["SAN"]),
             ):
                 with self.subTest(leaf=leaf), mock.patch.object(ssl._ssl, "_test_decode_cert", return_value=leaf):
                     errors = GATE.turn_preflight(TURN, compose_dir=self.stack)
@@ -164,9 +172,30 @@ class CommunityTurnTests(unittest.TestCase):
         (self.directory / "privkey.pem").chmod(0o644)
         self.assertTrue(any("owner-only" in error for error in GATE.turn_preflight(TURN, compose_dir=self.stack)))
 
-    @unittest.skipUnless(shutil.which("openssl"), "existing openssl binary unavailable")
-    def test_real_synthetic_certificate_decode_and_key_pair(self):
-        self.directory.mkdir()
+    def test_certificate_decoder_unavailable_and_tld_wildcards_fail_closed(self):
+        self.fake_pair()
+        with mock.patch.object(ssl._ssl, "_test_decode_cert", side_effect=AttributeError):
+            errors = GATE.turn_certificate_errors(self.directory, TURN["LIVEKIT_TURN_DOMAIN"])
+        self.assertTrue(any("decoding support" in error for error in errors))
+        with mock.patch.object(ssl._ssl, "_test_decode_cert", return_value=self.decoded_leaf(
+            subjectAltName=(("DNS", "*.org"),))), mock.patch.object(ssl, "SSLContext"):
+            errors = GATE.turn_certificate_errors(self.directory, "example.org")
+        self.assertTrue(any("SAN" in error for error in errors))
+
+    def test_certificate_directory_permissions_and_contents_fail_before_decode(self):
+        self.fake_pair()
+        self.directory.chmod(0o755)
+        with mock.patch.object(ssl._ssl, "_test_decode_cert") as decode:
+            self.assertTrue(any("owner-only" in error for error in GATE.turn_certificate_errors(
+                self.directory, TURN["LIVEKIT_TURN_DOMAIN"])))
+            self.directory.chmod(0o700)
+            (self.directory / "unrelated.data").write_text("synthetic fixture")
+            self.assertTrue(any("contain only" in error for error in GATE.turn_certificate_errors(
+                self.directory, TURN["LIVEKIT_TURN_DOMAIN"])))
+            decode.assert_not_called()
+
+    def real_pair(self):
+        self.directory.mkdir(mode=0o700)
         # Generate disposable test material only; never use an operator certificate.
         subprocess.run([
             "openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-days", "1",
@@ -175,6 +204,10 @@ class CommunityTurnTests(unittest.TestCase):
             "-out", str(self.directory / "fullchain.pem"),
         ], check=True, capture_output=True)
         (self.directory / "privkey.pem").chmod(0o600)
+
+    @unittest.skipUnless(shutil.which("openssl"), "existing openssl binary unavailable")
+    def test_real_synthetic_certificate_decode_and_key_pair(self):
+        self.real_pair()
         self.assertEqual(GATE.turn_preflight(TURN, compose_dir=self.stack), [])
         wrong = GATE.turn_preflight({**TURN, "LIVEKIT_TURN_DOMAIN": "wrong.example.org"}, compose_dir=self.stack)
         self.assertTrue(any("SAN" in error for error in wrong))
@@ -195,6 +228,111 @@ class CommunityTurnTests(unittest.TestCase):
             self.assertTrue(GATE.turn_preflight(TURN))
             self.assertTrue(GATE.turn_preflight(TURN, compose_dir=self.stack, shell_environment={"LIVEKIT_TURN_ENABLED": "false"}))
             self.assertTrue(GATE.turn_preflight({}, compose_dir=self.stack, shell_environment={"LIVEKIT_TURN_ENABLED": "true"}))
+            self.assertEqual(GATE.turn_preflight({}, compose_dir=self.stack,
+                                                shell_environment={"LIVEKIT_TURN_ENABLED": "false"}), [])
+
+    def test_relay_hostname_collisions_are_refused_in_file_and_exported_settings(self):
+        example = (HERE / ".env.example").read_text()
+        with mock.patch.object(GATE, "turn_certificate_errors", return_value=[]):
+            for topology in ("single", "split"):
+                overrides = {**TURN, "KODERA_TOPOLOGY": topology}
+                if topology == "split":
+                    overrides["DJANGO_ALLOWED_HOSTS"] = "api.example.org,127.0.0.1,server"
+                    overrides["KODERA_APP_ORIGIN"] = "https://app.example.org"
+                valid = self.env_text(overrides)
+                self.assertEqual(GATE.preflight_env(example, valid, compose_dir=self.stack), [])
+                for hostname in ("chat.example.org", "api.example.org", "matrix.chat.example.org",
+                                 "livekit.chat.example.org", "app.example.org"):
+                    with self.subTest(topology=topology, hostname=hostname):
+                        env = self.env_text({**overrides, "LIVEKIT_TURN_DOMAIN": hostname,
+                                             "KODERA_APP_ORIGIN": "https://app.example.org"})
+                        errors = GATE.preflight_env(example, env, compose_dir=self.stack)
+                        self.assertTrue(any("must be distinct from" in error for error in errors), errors)
+                for exported in (
+                    {"KODERA_DOMAIN": "relay.example.org"},
+                    {"KODERA_DOMAIN": "'RELAY.EXAMPLE.ORG.'"},
+                    {"KODERA_MATRIX_DOMAIN": "alternate.org", "LIVEKIT_TURN_DOMAIN": "api.alternate.org"},
+                    {"KODERA_APP_ORIGIN": "https://RELAY.EXAMPLE.ORG."},
+                ):
+                    with self.subTest(topology=topology, exported=exported):
+                        # The relay value itself agrees with Compose; only a served host changes.
+                        env = self.env_text({**overrides, "LIVEKIT_TURN_DOMAIN": exported.get("LIVEKIT_TURN_DOMAIN", TURN["LIVEKIT_TURN_DOMAIN"])})
+                        errors = GATE.preflight_env(example, env, compose_dir=self.stack, shell_environment=exported)
+                        self.assertTrue(any("must be distinct from" in error for error in errors), errors)
+
+    @unittest.skipUnless(shutil.which("openssl"), "existing openssl binary unavailable")
+    def test_generated_stack_preflight_uses_its_own_certificate_directory(self):
+        # Use the actual shipped assets, whose exact generator rewrite is parity-checked.
+        for name in GATE.SCAFFOLDER_MANIFEST["files"]:
+            shutil.copyfile(ROOT / "packages/create-kodera/assets" / name, self.stack / name)
+        self.real_pair()
+        env = self.stack / "operator.conf"
+        configuration = (self.env_text({**TURN, "KODERA_TOPOLOGY": "single"})
+                         + f"KODERA_SOURCE_DIR='{ROOT}'\n")
+        env.write_text(configuration)
+        env.chmod(0o600)
+        argv = ["check-community-deploy.py", "--compose", str(self.stack / "docker-compose.yml"),
+                "--caddyfile", str(self.stack / "Caddyfile"), "--preflight", str(env)]
+        with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(GATE.main(), 0)
+        ctx = ctl.preflight_stack(env_file=env, stack_dir=self.stack, invoke_deploy_cli=False)
+        self.assertIn(str(self.stack / "docker-compose.turn.yml"), ctl.build_compose_argv(ctx))
+        for source in ("", "/unreviewed"):
+            with self.subTest(source=source):
+                env.write_text(configuration.replace(f"KODERA_SOURCE_DIR='{ROOT}'", f"KODERA_SOURCE_DIR='{source}'"))
+                with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                    self.assertEqual(GATE.main(), 1)
+                runner = mock.Mock()
+                with self.assertRaisesRegex(ctl.CtlPreflightError, "KODERA_SOURCE_DIR"):
+                    ctl.execute_upgrade(env_file=env, stack_dir=self.stack, runner=runner,
+                                        skip_preflight_http=True, invoke_deploy_cli=False)
+                runner.assert_not_called()
+        env.write_text(configuration)
+        # Missing material in that workspace must refuse before any Docker command.
+        (self.directory / "fullchain.pem").unlink()
+        runner = mock.Mock()
+        with self.assertRaisesRegex(ctl.CtlPreflightError, "TURN certificate"):
+            ctl.execute_upgrade(env_file=env, stack_dir=self.stack, runner=runner,
+                                skip_preflight_http=True, invoke_deploy_cli=False)
+        runner.assert_not_called()
+
+    def test_generated_compose_admits_only_the_exact_reviewed_rewrite(self):
+        source = (HERE / "docker-compose.yml").read_text()
+        generated = (ROOT / "packages/create-kodera/assets/docker-compose.yml").read_text()
+        example, caddy = (HERE / ".env.example").read_text(), (HERE / "Caddyfile").read_text()
+        self.assertEqual(GATE.canonical_stack_compose(generated), source)
+        self.assertEqual(GATE.canonical_stack_compose(source), source)
+        self.assertEqual(GATE.scaffolder_source_errors({"KODERA_SOURCE_DIR": str(ROOT)}), [])
+        for settings, exported in (
+            ({}, {}),
+            ({"KODERA_SOURCE_DIR": "/unreviewed"}, {}),
+            ({"KODERA_SOURCE_DIR": str(ROOT)}, {"KODERA_SOURCE_DIR": "/unreviewed"}),
+        ):
+            with self.subTest(settings=settings, exported=exported):
+                self.assertTrue(GATE.scaffolder_source_errors(settings, shell_environment=exported))
+        for before, after in (
+            ("${KODERA_SOURCE_DIR:?Set the Community source checkout}", "/unreviewed"),
+            ("/opt/community/configure_synapse.py", "/opt/community/removed.py"),
+            ('"7881:7881"', '"7880:7880"'),
+        ):
+            with self.subTest(before=before):
+                self.assertIn(before, generated)
+                mutated = generated.replace(before, after)
+                self.assertTrue(GATE.check_community_deploy(GATE.canonical_stack_compose(mutated), example, caddy))
+
+    def test_upgrade_refuses_hostname_collision_before_every_command(self):
+        for name in ("docker-compose.yml", "Caddyfile", ".env.example", "livekit.yaml"):
+            shutil.copyfile(HERE / name, self.stack / name)
+        env = self.stack / "operator.conf"
+        env.write_text(self.env_text({**TURN, "KODERA_TOPOLOGY": "single",
+                                     "LIVEKIT_TURN_DOMAIN": "chat.example.org"}))
+        env.chmod(0o600)
+        runner = mock.Mock()
+        with mock.patch.object(GATE, "turn_certificate_errors", return_value=[]):
+            with self.assertRaisesRegex(ctl.CtlPreflightError, "must be distinct from"):
+                ctl.execute_upgrade(env_file=env, stack_dir=self.stack, runner=runner,
+                                    skip_preflight_http=True, invoke_deploy_cli=False)
+        runner.assert_not_called()
 
     def test_tls_material_is_excluded_from_all_root_build_contexts(self):
         # The Dockerfile-specific ignore takes precedence over the root ignore.

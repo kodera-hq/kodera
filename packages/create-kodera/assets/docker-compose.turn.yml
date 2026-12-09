@@ -23,7 +23,7 @@ services:
     ports:
       # v1.13.11 advertises turns:<domain>:443, independently of turn.tls_port.
       - "${LIVEKIT_TURN_BIND_IP:?Set the relay host IPv4 address}:443:5349/tcp"
-      - "3478:3478/udp"
+      - "${LIVEKIT_TURN_BIND_IP:?Set the relay host IPv4 address}:3478:3478/udp"
       - "51000-51200:51000-51200/udp"
     volumes:
       - type: bind

@@ -48,7 +48,12 @@ another difference.
 The generated stack leaves the call relay disabled. To opt in, follow
 [`deploy/community/README.md`, "Calls on filtered networks"](../../deploy/community/README.md#calls-on-filtered-networks).
 The shipped override requires two distinct host IPv4 addresses, Compose 2.24.4 or
-newer and operator-provisioned regular certificate files in `turn-certs/`. Apply it
+newer and operator-provisioned regular certificate files in the generated directory's
+`turn-certs/`. From the source checkout, run
+`python3 scripts/ci/check-community-deploy.py --compose /path/to/workspace/docker-compose.yml --preflight /path/to/workspace/.env`.
+The checker accepts the generator's exact source-path rewrite and checks the
+certificates beside that generated Compose file. `KODERA_SOURCE_DIR` must name
+the checkout running the checker. Apply the override
 last with `-f docker-compose.turn.yml` after preflight. It routes the relay's
 advertised TLS port 443 directly to LiveKit and changes Caddy to the web address.
 The disabled default adds no ports or certificate mount. Do not copy certificate

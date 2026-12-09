@@ -371,15 +371,19 @@ provide the domain, listener, certificate and allocation settings used here.
 1. Assign both addresses to the host. Set `KODERA_HTTPS_BIND_IP` to the web address,
    `LIVEKIT_TURN_BIND_IP` to the relay address, and `LIVEKIT_TURN_DOMAIN` to a
    dedicated public hostname pointing to the relay address. Keep web/signalling
-   DNS on the web address. With NAT, forward public TCP 443 to relay TCP 443
+   DNS on the web address. The relay hostname must differ from the primary web,
+   API, Matrix, LiveKit and app-origin hostnames, in either topology. With NAT,
+   forward public TCP 443 to relay TCP 443
    without changing the advertised public port. Do not publish an AAAA record
    unless that IPv6 path is separately provisioned; this override binds IPv4 only.
 2. Before starting Docker, create an operator-owned `turn-certs/` beside the
    Compose files. Copy a trusted full certificate chain to `fullchain.pem` and its
    unencrypted matching key to `privkey.pem`. Use a dedicated directory containing
-   only these files. The directory, its ancestors and both files must be real
-   paths without symlinks. The key must be owner-only (0600 or 0400), owned by the
-   operator or root and readable by LiveKit. Never mount an ACME store directly.
+   only these files, with owner-only permissions (0700 or 0500). The directory,
+   its ancestors and both files must be real paths without symlinks. The key must
+   be owner-only (0600 or 0400), owned by the operator or root and readable by
+   LiveKit. Run preflight as that operator; running it as root requires root-owned
+   material. Never mount an ACME store directly.
 3. Set `LIVEKIT_TURN_ENABLED=true`. Open TCP 443 on the relay address, UDP 3478
    and UDP 51000–51200 on the host, in addition to the base media ports. Keep the
    fixed allocation range aligned with the reviewed override; no range variables
@@ -392,13 +396,21 @@ provide the domain, listener, certificate and allocation settings used here.
 
    It refuses missing or linked paths, permissive key permissions, an invalid pair,
    expired/not-yet-valid certificates and SANs that do not cover the relay hostname.
-   It also checks distinct explicit binding addresses and exported-variable conflicts.
+   It also checks distinct binding addresses and hostnames, and exported-variable conflicts.
    Public CA trust, DNS, assigned host addresses and firewall reachability require
    operator verification. No certificate values are printed.
+   For a `create-kodera` directory, use the same command with `--compose` pointing
+   to its generated `docker-compose.yml`. Preflight accepts its exact reviewed
+   source-path rewrite and reads `turn-certs/` beside that file; certificate
+   material stays outside the source checkout. `KODERA_SOURCE_DIR` must name the
+   checkout running preflight, without a conflicting exported value. Other Compose
+   edits remain refused.
 5. From the stack directory, always include the relay override **last**:
 
    ```sh
    docker compose --env-file .env -f docker-compose.yml -f docker-compose.turn.yml config --quiet
+   # On an existing stack, release both services' port bindings before recreating either.
+   docker compose --env-file .env -f docker-compose.yml stop caddy livekit
    docker compose --env-file .env -f docker-compose.yml -f docker-compose.turn.yml up -d
    # Split topology: insert -f docker-compose.split.yml before the TURN override.
    ```
@@ -416,9 +428,12 @@ offline routing test checks the pinned advertised URL against the configured por
 mapping in both topologies; it does not prove DNS, a TLS handshake, allocation or
 two-way audio. The existing UDP probe does not qualify TLS relay traffic.
 
-To disable, set `LIVEKIT_TURN_ENABLED=false` and recreate LiveKit and Caddy using
-only the base files (plus the split override if applicable). This removes the
-extra bindings and certificate mount and restores Caddy's base wildcard bindings.
+To disable, stop Caddy and LiveKit first using the currently active Compose files,
+then set `LIVEKIT_TURN_ENABLED=false` and recreate them using only the base files
+(plus the split override if applicable). Stopping both before starting either
+avoids a race over TCP 443 when changing between wildcard and dedicated bindings.
+This removes the extra bindings and certificate mount and restores Caddy's base
+wildcard bindings.
 
 ## Images and limits
 

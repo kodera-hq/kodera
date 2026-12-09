@@ -866,6 +866,12 @@ def preflight_stack(
     active_blocks_fed = single_blocks_fed
 
     gate = deploy_gate()
+    canonical_compose = gate.canonical_stack_compose(compose_text)
+    if canonical_compose != compose_text:
+        source_errors = gate.scaffolder_source_errors(env_map, shell_environment=os.environ)
+        if source_errors:
+            raise CtlPreflightError("stack guardrail refusal: " + "; ".join(source_errors))
+        compose_text = canonical_compose
     stack_errors: list[str] = list(
         gate.check_community_deploy(compose_text, env_example_text, caddy_text)
     )
