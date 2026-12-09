@@ -1,6 +1,6 @@
 # p0-conv: a failed send stays visible, with Retry and Delete
 
-Status: Planned. Wave V1. Ticket 0.12. Security-relevant: unsent message bodies are kept in memory.
+Status: Planned. Wave V2. Ticket 0.12. Security-relevant: unsent message bodies are kept in memory, bound to the session, so it gets the security-angle review and the dedicated security audit (README rule 8).
 
 ## 1. Problem
 
@@ -8,8 +8,8 @@ Findings: COV-02 (P0), MSG-27.
 
 What a member sees today, after the V0 fixes. V0 removed the false "drafts stay queued locally" text on both platforms, and a failed send shows on its row as "Not sent. Tap to retry." But the failed message itself is **dropped without a word**:
 
-- iOS: `ChannelConversationModel` keeps failed sends in `failedOutbounds` (`App/ChannelConversationView.swift:55` *(m0)*). `clear()` (`:524-546` *(m0)*) empties it when the member leaves the channel or the conversation closes. Reopening the channel shows no trace of the unsent message.
-- Android: `ChannelConversationController.failedOutbounds` (`session/ChannelConversationScreen.kt:178` *(m0)*) is emptied the same way in `clear()` (`:670-680` *(m0)*).
+- iOS: `ChannelConversationModel` keeps failed sends in `failedOutbounds` (`App/ChannelConversationView.swift:55`). `clear()` (`:524-546`) empties it when the member leaves the channel or the conversation closes. Reopening the channel shows no trace of the unsent message.
+- Android: `ChannelConversationController.failedOutbounds` (`session/ChannelConversationScreen.kt:178`) is emptied the same way in `clear()` (`:670-680`).
 - The only action is retry. Nothing removes a message the member no longer wants to send.
 
 ## 2. Required behaviour (iOS and Android), Lead decision 5
@@ -33,7 +33,15 @@ R3. A failed message disappears in exactly these cases:
 - the member signs out, or the session ends or changes (account, organisation);
 - the app process ends.
 
-R4. Retry keeps the V0 rule. It is disabled while the channel says the connection is lost or not secure (`canRetrySend`), and then the row shows "Try again when you're back online." Retry reuses the existing `retryFailedMessage` path: same transaction id and same attachment handling.
+R4. Retry keeps the V0 rule: it is enabled only when `canRetrySend` is true (iOS `ChannelConversationView.swift:147-149`; Android `ChannelConversationScreen.kt:286-287`). `canRetrySend` is false for several reasons, and the row says only what is true. The hint follows the channel status the conversation already computes (iOS `channelStatusKey`, `:96-101`; Android `headerStatusRes`, `:281-284`):
+
+| Why Retry is disabled | Channel status today | Hint on the failed row |
+|---|---|---|
+| The connection is lost | `conversation.status_connection_lost` | `conversation.failed.offline_hint` ("Try again when you’re back online.") |
+| The channel is confidential, its confidentiality is unknown, or it does not accept plain messages | `conversation.status_secure_transport_required` | `conversation.failed.blocked_hint` ("This message can’t be sent here any more. You can delete it.") |
+| The channel is still loading (no status yet, `plaintextAllowed` still false), or the app is in the background | none | no hint. Retry is disabled until loading ends |
+
+Retry reuses the existing `retryFailedMessage` path: same transaction id and same attachment handling.
 
 R5. Delete removes the message at once, with no confirmation: it was never sent, and nobody else saw it. VoiceOver and TalkBack announce "Unsent message deleted."
 
@@ -61,10 +69,12 @@ R9. Memory only. Nothing is written to disk, keychain, keystore, `UserDefaults`,
 | `App/ChannelConversationView.swift` | `app/src/main/kotlin/io/kodera/android/session/ChannelConversationScreen.kt` |
 | `App/AppSessionModel.swift` (store ownership, wiring at channel open and close, clearing at sign-out) | `…/session/SessionController.kt` (the same) |
 | `App/FailedSendStore.swift` (new, optional) | `…/session/FailedSendStore.kt` (new, optional) |
-| `packages/KoderaClient/Sources/KoderaClient/MatrixTimelineReducer.swift` (re-inject a failed optimistic message), only if the reducer has no such entry point | `client/src/main/kotlin/io/kodera/android/client/MatrixTimelineReducer.kt` (the same) |
+| `packages/KoderaClient/Sources/KoderaClient/MatrixTimelineReducer.swift`: add one entry point that removes a single failed optimistic message by transaction id (none exists today). Re-showing a stored failed message on reopen uses the existing `enqueueOptimisticSend` then `markOptimisticFailed` | `client/src/main/kotlin/io/kodera/android/client/MatrixTimelineReducer.kt` (the same) |
+| `AppTests/{AppSessionModelTests,ConversationSceneLifecycleTests,Wave5ParitySurfaceTests}.swift`; new `packages/KoderaClient/Tests/KoderaClientTests/MatrixTimelineReducerFailedSendTests.swift` | `app/src/test/…/session/{SessionControllerTests,NativeCallConversationTests,Wave5ParitySessionTests}.kt`; new `client/src/test/…/client/MatrixTimelineReducerFailedSendTests.kt` |
+| `scripts/ci/validate-app-session-results.py` (if a listed test changes) | |
 | `App/Resources/Localizable.xcstrings` (add `conversation.failed.*` only) | `app/src/main/res/values/strings.xml`, `values-en/strings.xml` (add `conversation_failed_*` only) |
 
-`MatrixRoomClient` is not changed. Shared with other lanes: `AppSessionModel.swift` and `SessionController.kt` (p0-entry, p0-blocking), and the catalogues.
+`MatrixRoomClient` and `MainActivity.kt` are not changed: the store is reached through the session. Earlier and later waves: `AppSessionModel.swift`, `SessionController.kt` and `validate-app-session-results.py` belong to p0-entry (V1) and p0-blocking (V3); the conversation files go to p0-copy (V4).
 
 ## 5. Strings
 
@@ -74,10 +84,11 @@ R9. Memory only. Nothing is written to disk, keychain, keystore, `UserDefaults`,
 | `conversation.failed.retry` | Réessayer | Try again |
 | `conversation.failed.delete` | Supprimer | Delete |
 | `conversation.failed.offline_hint` | Réessayez quand la connexion revient. | Try again when you’re back online. |
+| `conversation.failed.blocked_hint` | Ce message ne peut plus être envoyé ici. Vous pouvez le supprimer. | This message can’t be sent here any more. You can delete it. |
 | `conversation.failed.deleted` | Message non envoyé supprimé. | Unsent message deleted. |
 | `conversation.failed.actions` | Actions pour le message non envoyé | Actions for the unsent message |
 
-The existing `conversation.delivery_failed` ("Not sent. Tap to retry.") is no longer displayed. p0-copy deletes it in V3. Android pins it in `PINNED_COPY` *(m0)*, so p0-copy removes that pin too.
+The existing `conversation.delivery_failed` ("Not sent. Tap to retry.") is no longer displayed. p0-copy deletes it in V4. Android pins it in `PINNED_COPY`, so p0-copy removes that pin too.
 
 ## 6. Acceptance criteria
 
@@ -86,25 +97,31 @@ The existing `conversation.delivery_failed` ("Not sent. Tap to retry.") is no lo
 3. Retry while connected sends it. The row becomes a sent message, and the store no longer holds it.
 4. Delete removes it from the timeline and the store. The announcement fires.
 5. Sign out, then sign in again with the same or another account: no failed message from before remains.
-6. With the connection lost, Retry is disabled and the offline hint is shown. Delete still works.
+6. With the connection lost, Retry is disabled and the offline hint is shown. With the channel confidential, Retry is disabled and the blocked hint is shown. While the reopened channel is still loading, Retry is disabled and **no** hint is shown. Delete works in all three cases.
 7. Static check: no write of message bodies to persistent storage (review, plus a test that the store type has no persistence dependency).
 8. Visual proof (README rule 7): `p0-conv-<platform>-failed-row-{dark,light,large}.png`, and `p0-conv-<platform>-failed-row-offline-dark.png`.
+9. Snapshots (wave V2, with p0-testinfra): the failed row in dark, light and large, on both platforms.
 
 ## 7. Tests to add
 
-- iOS (`KoderaAppTests`, plus `KoderaClient` if the reducer changes):
+- iOS (`KoderaAppTests`, plus `KoderaClientTests` for the reducer):
   - a store unit test (add, retry-success removes, delete, clear on session end, keyed by organisation and channel);
   - `ChannelConversationModel` close-reopen with a fake transport;
-  - an `AppSessionModel` sign-out test that clears the store. Update `validate-app-session-results.py` if a listed test changes.
+  - an `AppSessionModel` sign-out test that clears the store. Update `validate-app-session-results.py` if a listed test changes;
+  - the three hint cases of criterion 6;
+  - `MatrixTimelineReducerFailedSendTests`: remove one failed message; re-inject keeps order, reply target and attachments.
 - Android:
   - a store JVM test;
   - `ChannelConversationController` close-reopen with a fake transport;
   - `SessionControllerTests`: sign-out and account switch clear the store.
-  - `NativeCallConversationTests` and the m0 retry tests still pass.
+  - the three hint cases of criterion 6;
+  - `MatrixTimelineReducerFailedSendTests` (the same cases as iOS);
+  - `NativeCallConversationTests` and the V0 retry tests still pass.
 
 ## 8. Security notes
 
 - Unsent bodies and staged attachment bytes stay **in process memory only**. They are never persisted, logged or sent to analytics or crash reports.
 - The store is bound to the signed-in session. iOS uses the session fence: `SessionFence` / `fence.invalidate()`. Android uses the session owner fence. A new session (account or organisation) starts with an empty store. The old store is released before the new session's first render.
 - Entries are keyed by organisation **and** channel. A failed message can never appear in another channel or another organisation's workspace.
-- Retry goes through the existing send path, with its confidentiality checks (`status_secure_transport_required`). A failed message for a channel that has since become confidential, or has left the workspace, cannot be retried. It can only be deleted.
+- Retry goes through the existing send path, with its confidentiality checks (`status_secure_transport_required`). A failed message for a channel that has since become confidential cannot be retried; it shows the blocked hint and can only be deleted. A failed message for a channel that has left the workspace is never shown again, because the channel cannot be opened; it is released with the session.
+- Review: the security angle and the dedicated security audit (README rule 8).

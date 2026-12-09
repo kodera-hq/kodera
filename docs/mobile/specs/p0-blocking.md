@@ -1,20 +1,20 @@
 # p0-blocking: full-screen blocking states, a stable shell, and Around me without per-person actions
 
-Status: Planned. Wave V2. Tickets 0.9 and 0.11. Security-relevant: session and member states.
+Status: Planned. Wave V3. Tickets 0.9 and 0.11. Security-relevant: session and member states, so it gets the security-angle review and the dedicated security audit (README rule 8). It also owns the final G0 Android back UI test (Lead answer 5).
 
 ## 1. Problem
 
 Findings: IA-03 (P0), AND-14, IA-08, AND-19, COV-10.
 
 **0.9: what a member sees today.**
-- iOS: the shell (`TabView`) shows from the moment the member is signed in. While `/me` is loading, or when it fails or answers "no organisation yet" (403), the default Channels tab shows an **empty card, with no message and no spinner**. `OrganisationChannelsLoader` sets `workspace = .hidden` (`packages/KoderaClient/Sources/KoderaClient/OrganisationChannelsLoader.swift:174`) and `member = .loading` (`:178`), and `workspaceStatusKey` maps `.hidden` to nothing (`App/SignedInView.swift:312-314`). The explanation and its "Try again" / "Check again" buttons exist only on the Profile tab (`memberCard`, `SignedInView.swift:246-310`).
-- Android: until `/me` answers, the screen is a column with no tab bar, holding the header, the member card and Sign out (`session/SignedInScreen.kt:184-191`; `:197` *(m0)*). The tab bar appears when the answer arrives, and the layout jumps (AND-14). Going to the background calls `invalidateRead`, which sets the workspace to `Hidden` (`SessionController`, the background path). On return the screen drops back to that column until `/me` answers again.
+- iOS: the shell (`TabView`) shows from the moment the member is signed in. While `/me` is loading, or when it fails or answers "no organisation yet" (403), the default Channels tab shows an **empty card, with no message and no spinner**. `OrganisationChannelsLoader` sets `workspace = .hidden` (`packages/KoderaClient/Sources/KoderaClient/OrganisationChannelsLoader.swift:174`) and `member = .loading` (`:179`), and `workspaceStatusKey` maps `.hidden` to nothing (`App/SignedInView.swift:312-314`). The explanation and its "Try again" / "Check again" buttons exist only on the Profile tab (`memberCard`, `SignedInView.swift:246-310`).
+- Android: until `/me` answers, the screen is a column with no tab bar, holding the header, the member card and Sign out (`session/SignedInScreen.kt:197-201`). The tab bar appears when the answer arrives, and the layout jumps (AND-14). Going to the background calls `invalidateRead`, which sets the workspace to `Hidden` (`SessionController`, the background path). On return the screen drops back to that column until `/me` answers again.
 - Both: a workspace that is not initialised, or whose setup is pending or failed, shows only a line of text inside the channel card.
 
 **0.11: what a member sees today on the Proximity tab.**
-- Android shows the voluntary check-in screen **and** the old `ProximityCheckInCard` below it (`SignedInScreen.kt:239-245`; `:252` *(m0)*), with "Safe", "Need help" and "Muster point" buttons and radio jargon (AND-19). iOS still carries the same old card, `App/ProximityCheckInCard.swift`, as dead code that nothing references.
-- Each detected person has two buttons, "#proximity room" and "Voice channel" (iOS `App/Proximity/ProximityVoluntaryCheckInView.swift:380-416`; Android `proximity/ProximityVoluntaryCheckInScreen.kt:507-535`). They suggest a private exchange or a call with **that person**. In fact the `peer` argument is ignored (`AppSessionModel.openProximityThread(for:)` / `startProximityCall(for:)`, `:579-588` *(m0)*; `SessionController.openProximityThread` / `startProximityCall`, `:738-754` *(m0)*).
-- When no channel is named `proximity`, `proximityTextChannel` falls back to **the first text channel** (`AppSessionModel.swift:566-571` *(m0)*; `SessionController.kt:732-735` *(m0)*). "Voice channel" opens the first audio channel.
+- Android shows the voluntary check-in screen **and** the old `ProximityCheckInCard` below it (`SignedInScreen.kt:252`), with "Safe", "Need help" and "Muster point" buttons and radio jargon (AND-19). iOS still carries the same old card, `App/ProximityCheckInCard.swift`, as dead code that nothing references.
+- Each detected person has two buttons, "#proximity room" and "Voice channel" (iOS `App/Proximity/ProximityVoluntaryCheckInView.swift:380-416`; Android `proximity/ProximityVoluntaryCheckInScreen.kt:507-535`). They suggest a private exchange or a call with **that person**. In fact the `peer` argument is ignored (`AppSessionModel.openProximityThread(for:)` / `startProximityCall(for:)`, `:579-588`; `SessionController.openProximityThread` / `startProximityCall`, `:738-754`).
+- When no channel is named `proximity`, `proximityTextChannel` falls back to **the first text channel** (`AppSessionModel.swift:566-571`; `SessionController.kt:732-735`). "Voice channel" opens the first audio channel.
 
 ## 2. Required behaviour (iOS and Android)
 
@@ -22,20 +22,20 @@ Findings: IA-03 (P0), AND-14, IA-08, AND-19, COV-10.
 
 R1. Between sign-in and the first usable workspace, the app shows **one full-screen blocking view**, with no tab bar, on both platforms. The shell with its tabs appears **once**, when the member is loaded and the workspace answer is loaded and usable. Android stops showing the column with no tabs. iOS stops showing tabs over an empty list.
 
-R2. The blocking view has a monogram tile, a title, an optional body, and actions. Sign out is **always** visible without scrolling. Its states:
+R2. The blocking view has a monogram tile, a title, an optional body, its actions, and **Sign out**. Sign out is part of every state, the first 400 ms included, and is always visible without scrolling; the *Actions* column below lists only what comes **in addition** to it. Its states:
 
 | State (iOS `member` / `workspace`; Android `MemberState` / `WorkspaceViewState`) | Title | Body | Actions |
 |---|---|---|---|
 | member loading, under 400 ms | none (tile only) | none | none |
 | member loading, 400 ms to 5 s | `shell.blocked.loading` | none | spinner, silent to assistive tech |
-| member loading, 5 s or more | `shell.blocked.loading` | `shell.blocked.slow` | Try again (`session.retry`), Sign out |
-| `coreUnavailable` | `shell.blocked.unavailable_title` | `shell.blocked.unavailable_body` | Try again, Sign out |
-| `noOrganisationYet` (403) | `shell.blocked.no_workspace_title` | `shell.blocked.no_workspace_body` | Check again (`session.check_again`), Sign out |
+| member loading, 5 s or more | `shell.blocked.loading` | `shell.blocked.slow` | Try again (`session.retry`) |
+| `coreUnavailable` | `shell.blocked.unavailable_title` | `shell.blocked.unavailable_body` | Try again |
+| `noOrganisationYet` (403) | `shell.blocked.no_workspace_title` | `shell.blocked.no_workspace_body` | Check again (`session.check_again`) |
 | member loaded, workspace loading | as "member loading", with the same timers | | |
-| workspace loaded, `state == not_initialised`, or `setup.state` `pending` / `running` | `shell.blocked.not_ready_title` | `shell.blocked.not_ready_body` | Check again, Sign out |
-| workspace loaded, `setup.state == failed` | `shell.blocked.failed_title` | `shell.blocked.failed_body` | Check again, Sign out |
-| workspace `unavailable` with `forbidden` or `notFound` | `shell.blocked.no_workspace_title` | `shell.blocked.no_workspace_body` | Check again, Sign out |
-| workspace `unavailable` with any other failure, or `targetUnavailable` | `shell.blocked.unavailable_title` | `shell.blocked.unavailable_body` | Try again, Sign out |
+| workspace loaded, `state == not_initialised`, or `setup.state` `pending` / `running` | `shell.blocked.not_ready_title` | `shell.blocked.not_ready_body` | Check again |
+| workspace loaded, `setup.state == failed` | `shell.blocked.failed_title` | `shell.blocked.failed_body` | Check again |
+| workspace `unavailable` with `forbidden` or `notFound` | `shell.blocked.no_workspace_title` | `shell.blocked.no_workspace_body` | Check again |
+| workspace `unavailable` with any other failure, or `targetUnavailable` | `shell.blocked.unavailable_title` | `shell.blocked.unavailable_body` | Try again |
 
 R3. Each state change announces the title once (VoiceOver announcement; TalkBack live region). Focus moves to the title on a terminal state, and never while the state is merely loading.
 
@@ -56,6 +56,10 @@ R9. Add **one** row, outside the people list: "Open #proximity" (existing key `p
 
 R10. Nothing else on the Around me screen changes in this lane: radar copy, badges and the consent flow stay.
 
+### 2.3 The G0 back test (Lead answer 5)
+
+R11. This lane owns the final Android UI test of the G0 criterion "system back from a conversation returns to the channel list". It runs on the **production** `SignedInScreen`, with the blocking states of this lane in place, using the harness and the back witness from p0-testinfra (Robolectric, `createComposeRule`). If composing `SignedInScreen` needs a test seam, the seam is part of this lane's `SignedInScreen.kt` change.
+
 ## 3. Out of scope
 
 - Skeleton rows, pull-to-refresh, and the channel list redesign (Phase 2).
@@ -70,14 +74,15 @@ R10. Nothing else on the Around me screen changes in this lane: radar copy, badg
 | `App/SignedInView.swift` | `app/src/main/kotlin/io/kodera/android/session/SignedInScreen.kt` |
 | `App/BlockingStateView.swift` (new) | `…/session/BlockingStateScreen.kt` (new) |
 | `App/AppSessionModel.swift` (the shell-visibility state, the proximity members in R8 and R9) | `…/session/SessionController.kt` (the same, and the foreground re-read in R4) |
-| `packages/KoderaClient/Sources/KoderaClient/OrganisationChannelsLoader.swift` (only if R4 needs to keep the last workspace during a re-read) | `…/session/WorkspaceNavigationState.kt` *(m0)* |
+| `packages/KoderaClient/Sources/KoderaClient/OrganisationChannelsLoader.swift` (only if R4 needs to keep the last workspace during a re-read) | `…/session/WorkspaceNavigationState.kt` |
 | `App/Proximity/ProximityVoluntaryCheckInView.swift` | `app/src/main/kotlin/io/kodera/android/proximity/ProximityVoluntaryCheckInScreen.kt` |
 | `App/ProximityCheckInCard.swift` (delete) | `…/session/ProximityCheckInCard.kt` (delete) |
 | `AppTests/ProximityVoluntaryCheckInTests.swift`, `AppTests/AppSessionModelTests.swift` (`testProximityActionsOpenNamedTextThenFallbackAndFirstActiveAudio` is rewritten without the fallback) | `app/src/test/…/proximity/*`, `…/session/SessionControllerTests.kt`, `…/session/MemberStateTests.kt` |
-| `scripts/ci/validate-app-session-results.py` (if a listed test changes) | `app/src/main/kotlin/io/kodera/android/MainActivity.kt` (the proximity wiring hunk, `:107-108` *(m0)*) |
+| `scripts/ci/validate-app-session-results.py` (if a listed test changes) | `app/src/main/kotlin/io/kodera/android/MainActivity.kt` (the proximity wiring: `:82-83`, `:105-108`) |
+| `packages/KoderaClient/Tests/KoderaClientTests/OrganisationChannelsLoaderTests.swift` (only with the loader change) | `app/src/test/…/session/SignedInScreenBackTests.kt` (new, R11) |
 | `App/Resources/Localizable.xcstrings` (add `shell.blocked.*` only) | `app/src/main/res/values/strings.xml`, `values-en/strings.xml` (add `shell_blocked_*` only) |
 
-Shared with other lanes: `SignedInView.swift` and `SignedInScreen.kt` (p0-shell merged in V1; p0-copy in V3), `AppSessionModel.swift` and `SessionController.kt` (p0-entry, p0-conv), and `MainActivity.kt`.
+This lane runs alone in wave V3, so no other lane edits these files at the same time. Earlier owners: p0-shell (V1) for the shell files and `WorkspaceNavigationState.kt`; p0-entry (V1) and p0-conv (V2) for the session files; p0-theme (V2) for `MainActivity.kt`. p0-copy (V4) comes next.
 
 ## 5. Strings
 
@@ -86,9 +91,9 @@ Shared with other lanes: `SignedInView.swift` and `SignedInScreen.kt` (p0-shell 
 | `shell.blocked.loading` | Chargement de votre espace… | Loading your workspace… |
 | `shell.blocked.slow` | C’est plus long que d’habitude. Vous pouvez réessayer ou vous déconnecter. | This is taking longer than usual. You can try again or sign out. |
 | `shell.blocked.unavailable_title` | Kodera ne répond pas | Kodera isn’t responding |
-| `shell.blocked.unavailable_body` | Vous êtes toujours connecté. Réessayez dans un instant. | You’re still signed in. Try again in a moment. |
+| `shell.blocked.unavailable_body` | Votre session reste active. Réessayez dans un instant. | You’re still signed in. Try again in a moment. |
 | `shell.blocked.no_workspace_title` | Pas encore d’espace | No workspace yet |
-| `shell.blocked.no_workspace_body` | Votre compte n’a encore accès à aucun espace. Si l’on vous a demandé d’en créer un, terminez sur le web, puis vérifiez à nouveau. | Your account doesn’t have access to a workspace yet. If you were asked to set one up, finish on the web, then check again. |
+| `shell.blocked.no_workspace_body` | Votre compte n’a encore accès à aucun espace. Si vous êtes en train d’en créer un, terminez sur le web, puis vérifiez à nouveau. | Your account doesn’t have access to a workspace yet. If you’re setting one up, finish on the web, then check again. |
 | `shell.blocked.not_ready_title` | Votre espace se prépare | Your workspace is being set up |
 | `shell.blocked.not_ready_body` | Cela peut prendre quelques minutes. Vérifiez à nouveau dans un instant. | This can take a few minutes. Check again in a moment. |
 | `shell.blocked.failed_title` | Votre espace n’est pas prêt | Your workspace isn’t ready |
@@ -102,10 +107,11 @@ Existing keys used without change: `session.retry`, `session.check_again`, `sess
 2. No tab bar is visible in any blocking state. Exactly one transition goes from blocking to shell. No layout jump happens inside the shell.
 3. Background, then foreground, with a loaded shell: the shell stays (Android test of the foreground re-read).
 4. A 403 after the shell was shown switches to the "no workspace" blocking view.
-5. Sign out is visible without scrolling in every blocking state, at large text, on a 393 × 852 viewport.
+5. Sign out is visible without scrolling in every blocking state, including the first 400 ms, at default and large text, on a 393 × 852 viewport. The presentation function of criterion 1 returns Sign out for every state.
 6. No per-person action exists in Around me. With no `proximity` channel there is no "Open #proximity" row, and no other channel opens.
 7. Android: `ProximityCheckInCard` and its strings are no longer referenced. Its keys become dead, and p0-copy deletes them.
-8. **Snapshots are required (wave V2)**, for each blocking state in dark, light and large, with the same names on both platforms (`p0-blocking-<platform>-<state>-<variant>`), plus Around me with two people detected. Simulator captures of the same are attached to the pull request.
+8. **Snapshots are required (from wave V2 on)**, for each blocking state in dark, light and large, with the same names on both platforms (`p0-blocking-<platform>-<state>-<variant>`), plus Around me with two people detected. Simulator captures of the same are attached to the pull request.
+9. **G0 back test (R11).** On Android, a Robolectric UI test composes the production `SignedInScreen` with a loaded member and workspace, opens a conversation, sends system back through `onBackPressedDispatcher.onBackPressed()`, and asserts that the channel list is shown, the conversation is closed and the activity is still alive. A second back from Channels leaves the app, as today. The test is green in CI and named in the pull request as the G0 evidence.
 
 ## 7. Tests to add
 
@@ -119,7 +125,7 @@ Existing keys used without change: `session.retry`, `session.check_again`, `sess
   - `SessionControllerTests` for the foreground re-read and the 403 after the shell;
   - Around me tests without the per-person callbacks;
   - Roborazzi snapshots;
-  - the full `SignedInScreen` back test if p0-testinfra could not write it.
+  - `SignedInScreenBackTests` (new): the G0 back test of criterion 9.
 
 ## 8. Security notes
 
