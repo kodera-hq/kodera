@@ -82,13 +82,18 @@ internal fun carriesAuthorizationResult(intent: Intent?): Boolean = intent != nu
  * methods wait for them on the caller's worker thread. Only the serialised `AuthState` leaves here.
  * The app holds one per process.
  */
-internal class AppAuthBackend(context: Context, private val loopback: LoopbackPolicy) : AuthorizationBackend,
+internal class AppAuthBackend(
+    context: Context,
+    private val loopback: LoopbackPolicy,
+    callbackHandler: MatrixSsoCallbackHandler = AndroidMatrixSsoCallbackHandler(context.applicationContext),
+) : AuthorizationBackend,
     BrowserAuthorization {
     private val context = context.applicationContext
     private val main = Handler(Looper.getMainLooper())
     private val lock = Any()
     private val rotations = LateRotations()
     private val browser = BrowserStep<Intent>()
+    private val matrixCallbackGuard = MatrixSsoCallbackGuard(callbackHandler)
     private var presenter: AuthorizationPresenter? = null
     private var closed = false
     /** Main thread only. */
@@ -211,6 +216,10 @@ internal class AppAuthBackend(context: Context, private val loopback: LoopbackPo
             throw MatrixClientException(MatrixClientError.INVALID_INPUT)
         }
         AppAuthChecks.checkMatrixSsoRequest(request, loopback)
+        return matrixCallbackGuard.beforeBrowser(request.callbackUri, loopback) { authorizeAdmittedMatrixSso(request) }
+    }
+
+    private fun authorizeAdmittedMatrixSso(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant {
         val claim = browser.claim() ?: throw MatrixClientException(MatrixClientError.IDENTITY_UNAVAILABLE)
         return try {
             val endpointUri = Uri.parse("${request.homeserverOrigin}/_matrix/client/v3/login/sso/redirect")

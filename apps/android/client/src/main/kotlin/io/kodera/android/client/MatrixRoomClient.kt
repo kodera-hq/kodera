@@ -1383,7 +1383,8 @@ class MatrixRoomClient private constructor(
 
         // A bearer loginToken has no PKCE binding. Release requests use only the exact HTTPS
         // App Link: Android verifies domain ownership against the installed signing certificate.
-        // Android 12+ sends unverified links to the browser; older versions may show a chooser.
+        // The Android adapter refuses to open sign-in unless this package is the default handler;
+        // Android 12+ additionally requires verified domain ownership and enabled link handling.
         // Never retry via a private scheme. The dedicated path leaves web sign-in in the browser.
         private fun validatedSsoCallback(value: String, error: MatrixClientError, loopback: LoopbackPolicy): URI {
             if (value.length > 4096) throw MatrixClientException(error)

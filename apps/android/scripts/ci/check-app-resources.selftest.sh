@@ -641,6 +641,13 @@ for entry in "${open_cases[@]}"; do
     "main/kotlin/io/kodera/android/session/Offer.kt:2 opens a page outside the app (\"${entry#*|}\")$SOLD"
 done
 
+# The handler-inspection exception cannot authorize a second intent or a launch.
+fresh
+handler=app/src/main/kotlin/io/kodera/android/auth/MatrixSsoCallbackHandler.kt
+printf '\nval unrelated = Intent(Intent.ACTION_VIEW, target)\n' >> "$work/$handler"
+expect_refusal "the handler inspector adds an unrelated external intent" 1 \
+  "main/kotlin/io/kodera/android/auth/MatrixSsoCallbackHandler.kt:$(($(lines "$handler") + 2)) opens a page outside the app (\"ACTION_VIEW\")$SOLD"
+
 fresh; printf '<offer provider="stripe" />\n' > "$work/$M/res/xml/offer.xml"
 expect_refusal "a billing provider in app XML" 1 \
   "main/res/xml/offer.xml:1 names a billing provider or store purchase API (\"stripe\")$SOLD"
@@ -1022,6 +1029,6 @@ call_merged; replace $F 'phoneCall|microphone' 'location'
 expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=215
+expected_cases=216
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

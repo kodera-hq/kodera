@@ -396,6 +396,74 @@ class NativeCallConversationTests {
         }
     }
 
+    @Test fun aMissingFirstSignInReturnWaitsForRetryInBothResumeOrders() {
+        for (resumeBeforeResult in listOf(false, true)) {
+            val transport = ConversationCallTransport().apply { failure = MatrixClientError.SSO_CALLBACK_UNAVAILABLE }
+            val failures = mutableListOf<MatrixClientError>()
+            val controller = ChannelConversationController(scope(), transport,
+                onTransportFailure = { failures += it.reason })
+            transport.beforeBootstrap = {
+                controller.onForegroundChanged(false)
+                if (resumeBeforeResult) controller.onForegroundChanged(true)
+                controller.bootstrap()
+                controller.refreshAutomatically()
+                assertEquals(1, transport.bootstrapRequests)
+            }
+            controller.bootstrap()
+            assertEquals(R.string.conversation_signin_return_failed, controller.timelineErrorRes)
+            assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
+            assertEquals(listOf(MatrixClientError.SSO_CALLBACK_UNAVAILABLE), failures)
+            transport.beforeBootstrap = null
+            controller.onForegroundChanged(true)
+            repeat(3) {
+                controller.refreshAutomatically()
+                controller.onForegroundChanged(false)
+                controller.onForegroundChanged(true)
+            }
+            assertEquals(1, transport.bootstrapRequests)
+            assertTrue(transport.syncRequests.isEmpty())
+            transport.failure = null
+            controller.refreshSync()
+            assertEquals(2, transport.bootstrapRequests)
+            assertTrue(controller.isBootstrapped)
+            controller.clear()
+        }
+    }
+
+    @Test fun outboundSignInFailuresPauseAutomaticRefreshUntilRetry() {
+        for (reaction in listOf(false, true)) {
+            val transport = ConversationCallTransport().apply {
+                batch = MatrixSyncBatch("s", mapOf(ROOM to listOf(MatrixRawTimelineEvent(
+                    "m.room.message", "\$message", ownUserId, 100, msgtype = "m.text", body = "Hello",
+                ))), plaintextAllowedRooms = setOf(ROOM))
+            }
+            val failures = mutableListOf<MatrixClientError>()
+            val controller = ChannelConversationController(scope(), transport,
+                onTransportFailure = { failures += it.reason })
+            controller.bootstrap()
+            if (reaction) {
+                transport.reactionFailure = MatrixClientError.SSO_CALLBACK_UNAVAILABLE
+                controller.toggleReaction(controller.messages.single(), "🎉")
+            } else {
+                transport.sendFailure = MatrixClientError.SSO_CALLBACK_UNAVAILABLE
+                controller.updateComposerText("Hello")
+                controller.sendComposerMessage()
+            }
+            assertEquals(R.string.conversation_signin_return_failed, controller.headerStatusRes)
+            assertEquals(listOf(MatrixClientError.SSO_CALLBACK_UNAVAILABLE), failures)
+            repeat(3) {
+                controller.refreshAutomatically()
+                controller.onForegroundChanged(false)
+                controller.onForegroundChanged(true)
+            }
+            assertTrue(transport.syncRequests.isEmpty())
+            controller.refreshSync()
+            assertEquals(1, transport.syncRequests.size)
+            assertNull(controller.headerStatusRes)
+            controller.clear()
+        }
+    }
+
     @Test fun aMissingSignInReturnCannotPublishIntoAClearedConversation() {
         val transport = ConversationCallTransport()
         val failures = mutableListOf<MatrixClientError>()
@@ -565,7 +633,7 @@ private class ConversationCallMedia : LiveKitWebRTCSession {
     override fun disconnect() { disconnects++; microphoneEnabled = false }
 }
 
-private class ConversationCallTransport : ChannelConversationTransport {
+internal class ConversationCallTransport : ChannelConversationTransport {
     override val ownUserId = "@member:example.org"
     var backfillFailure: MatrixClientError? = null
     override fun backfillRoomMessages(roomId: String, fromToken: String, limit: Int): List<MatrixRawTimelineEvent> {
@@ -575,6 +643,7 @@ private class ConversationCallTransport : ChannelConversationTransport {
     var failure: MatrixClientError? = null
     var reactionFailure: MatrixClientError? = null
     var sendFailure: MatrixClientError? = null
+    var beforeBootstrap: (() -> Unit)? = null
     var beforeSync: (() -> Unit)? = null
     val sentTransactions = mutableListOf<String>()
     var bootstrapRequests = 0
@@ -582,6 +651,7 @@ private class ConversationCallTransport : ChannelConversationTransport {
     val syncRequests = mutableListOf<Pair<String, String?>>()
     override fun bootstrapRoom(organisationId: String, channelId: String): BootstrappedMatrixRoom {
         bootstrapRequests++
+        beforeBootstrap?.invoke()
         if (channelId == OTHER_CHANNEL) return BootstrappedMatrixRoom(OTHER_ROOM,
             MatrixSyncBatch("other", emptyMap(), plaintextAllowedRooms = setOf(OTHER_ROOM)))
         failure?.let { throw MatrixClientException(it) }

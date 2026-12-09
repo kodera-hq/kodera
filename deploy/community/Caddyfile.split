@@ -11,7 +11,8 @@
 
 # Split topology (README.md, "Topologies"). The web client is served from its own static origin,
 # https://{$KODERA_DOMAIN}, by another host; this stack publishes one origin per backend and never
-# the web client. Selected by docker-compose.split.yml; checked by scripts/ci/check-community-deploy.py.
+# the web client. The web-host ingress below exposes only Android association.
+# Selected by docker-compose.split.yml; checked by scripts/ci/check-community-deploy.py.
 
 # Caddy is the only proxy of this profile, so the client address an upstream reads is the peer
 # Caddy accepted, never a value the client sent. No `trusted_proxies` is declared: nothing sits
@@ -145,6 +146,40 @@ livekit.{$KODERA_DOMAIN} {
 	@livekit path /rtc /rtc/*
 	handle @livekit {
 		reverse_proxy livekit:7880 {
+			import client_address
+		}
+	}
+
+	handle {
+		respond 404
+	}
+}
+
+# Only the association document on the web hosts. External static hosts may
+# forward this exact path here; the web client and its fallback stay external.
+{$KODERA_DOMAIN} {$KODERA_APP_ORIGIN} {
+	encode zstd gzip
+
+	header {
+		Strict-Transport-Security "max-age=63072000; includeSubDomains; preload"
+		-Server
+		defer
+	}
+	header ?X-Content-Type-Options "nosniff"
+	header ?X-Frame-Options "DENY"
+	header ?Referrer-Policy "strict-origin-when-cross-origin"
+	header ?Permissions-Policy "accelerometer=(), autoplay=(self), browsing-topics=(), camera=(self), display-capture=(self), encrypted-media=(), fullscreen=(self), geolocation=(), gyroscope=(), magnetometer=(), microphone=(self), midi=(), payment=(), picture-in-picture=(self), publickey-credentials-get=(self), screen-wake-lock=(self), serial=(), speaker-selection=(self), usb=(), xr-spatial-tracking=()"
+
+	@android_callback path /espace/callback/android
+	header @android_callback >Referrer-Policy "no-referrer"
+	header @android_callback >Cache-Control "no-store"
+
+	@android_association path /.well-known/assetlinks.json
+	handle @android_association {
+		request_body {
+			max_size 1MiB
+		}
+		reverse_proxy api-admission:8080 {
 			import client_address
 		}
 	}

@@ -286,7 +286,18 @@ def companion_findings(where, text, rules, numbered=True):
     """One finding per rule: the first match, quoted, at its line when the text is a file."""
     errors = []
     for pattern, reason in rules:
-        match = pattern.search(text)
+        checked = text
+        if pattern is EXTERNAL_OPEN and where == "main/kotlin/io/kodera/android/auth/MatrixSsoCallbackHandler.kt":
+            # Resolving a handler inspects package metadata; it never opens a page.
+            # Exempt only this complete inspection expression, keeping line numbers intact.
+            inspection = (
+                "context.packageManager.resolveActivity(\n"
+                "            Intent(Intent.ACTION_VIEW, uri).addCategory(Intent.CATEGORY_BROWSABLE),\n"
+                "            PackageManager.MATCH_DEFAULT_ONLY,\n"
+                "        )?.activityInfo"
+            )
+            checked = text.replace(inspection, inspection.replace("ACTION_VIEW", " " * len("ACTION_VIEW")))
+        match = pattern.search(checked)
         if match:
             location = f"{where}:{text.count(chr(10), 0, match.start()) + 1}" if numbered else where
             errors.append(f'{location} {reason} ("{match.group(0)}"); {COMPANION}')

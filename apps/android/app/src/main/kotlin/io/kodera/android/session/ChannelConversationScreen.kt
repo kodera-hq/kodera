@@ -657,6 +657,10 @@ class ChannelConversationController(
                         }
                     }.onFailure { failure ->
                         if (failure is MatrixClientException) onTransportFailure(failure)
+                        if ((failure as? MatrixClientException)?.reason == MatrixClientError.SSO_CALLBACK_UNAVAILABLE) {
+                            signInRetryRequired = true
+                            syncStatusRes = R.string.conversation_signin_return_failed
+                        }
                     }
                 }
             }
@@ -769,6 +773,10 @@ class ChannelConversationController(
                     }
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
+                    if ((failure as? MatrixClientException)?.reason == MatrixClientError.SSO_CALLBACK_UNAVAILABLE) {
+                        signInRetryRequired = true
+                        syncStatusRes = R.string.conversation_signin_return_failed
+                    }
                     messages = synchronized(lock) {
                         failedOutbounds[transactionId] = FailedOutbound(body, replyToEventId, remaining, completedRefs)
                         reducer.markOptimisticFailed(transactionId)

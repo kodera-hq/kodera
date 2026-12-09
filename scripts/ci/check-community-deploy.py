@@ -1633,16 +1633,17 @@ REVIEWED_SCOPE_LINES = (
 )
 REVIEWED_CADDY_REWRITES = {"rewrite * /token": "room-access:8095"}
 SINGLE_CADDY_SITES: dict[str, frozenset[str]] = {REVIEWED_CADDY_SITE: frozenset(ALLOWED_PUBLIC_ROUTES)}
-# Split topology (README.md, "Topologies"): the web client is served from its own static origin,
-# https://{$KODERA_DOMAIN}, and the stack publishes one origin per backend. Each upstream belongs to
-# exactly one of them, so the Core API is never reachable on the Matrix origin and so on.
+# Split topology keeps backend origins separate. Its web-host ingress exposes
+# only the Android association document; the web client stays on its static host.
 SPLIT_API_SITE = "api.{$KODERA_MATRIX_DOMAIN}"
 SPLIT_MATRIX_SITE = "matrix.{$KODERA_DOMAIN}"
 SPLIT_LIVEKIT_SITE = "livekit.{$KODERA_DOMAIN}"
+SPLIT_WEB_SITE = "{$KODERA_DOMAIN} {$KODERA_APP_ORIGIN}"
 SPLIT_CADDY_SITES: dict[str, frozenset[str]] = {
     SPLIT_API_SITE: frozenset({"api-admission:8080", "yjs-collab:8098"}),
     SPLIT_MATRIX_SITE: frozenset({"synapse:8008", "room-access:8095"}),
     SPLIT_LIVEKIT_SITE: frozenset({"livekit:7880"}),
+    SPLIT_WEB_SITE: frozenset({"api-admission:8080"}),
 }
 # The single topology returns its fixed web origin. Split matches the complete Origin value
 # before returning it, including on denials from the Matrix scope check.
@@ -1676,6 +1677,12 @@ SPLIT_PROXY_OPTIONS: dict[tuple[str, str], tuple[str, ...]] = {
 }
 
 
+ANDROID_CALLBACK_HEADERS = (
+    'header @android_callback >Referrer-Policy "no-referrer"',
+    'header @android_callback >Cache-Control "no-store"',
+)
+
+
 def _directive(line: str) -> str:
     """The first word of a line: errors name the directive, never the rest of the line."""
     return line.split()[0] if line.split() else ""
@@ -1693,8 +1700,7 @@ def check_caddy_routes(caddyfile_text: str) -> list[str]:
 
 
 def check_split_caddy_routes(caddyfile_text: str) -> list[str]:
-    """The split-origin Caddyfile: one site block per public backend origin, no web client, and
-    an explicit `respond 404` for everything a site does not route (README.md, "Topologies")."""
+    """Separate backend origins and optional web ingress with an exact association route."""
     return _check_caddy(caddyfile_text, label="Caddyfile.split", site_upstreams=SPLIT_CADDY_SITES, catch_all=None,
                         proxy_options=SPLIT_PROXY_OPTIONS)
 
@@ -1777,6 +1783,7 @@ def _check_caddy(
 
     proxied = 0
     for site in sites:
+        web_host = site.header in (REVIEWED_CADDY_SITE, SPLIT_WEB_SITE)
         # Matchers belong to their site block: one block never answers for another.
         matchers: dict[str, list[str]] = {}
         routed_to_upstream: dict[str, set[str]] = {}
@@ -1931,16 +1938,21 @@ def _check_caddy(
                         )
                     else:
                         errors.append(f"{label} exposes an unreviewed route to '{upstream}': '{path}'")
-        if header_blocks != 1 or tuple(conditional_headers) != REVIEWED_CADDY_CONDITIONAL_HEADERS:
+        expected_headers = (*REVIEWED_CADDY_CONDITIONAL_HEADERS, *ANDROID_CALLBACK_HEADERS) if web_host else REVIEWED_CADDY_CONDITIONAL_HEADERS
+        if web_host and matchers.get("android_callback") != ["/espace/callback/android"]:
+            errors.append(f"{label} must protect the exact Android callback path")
+        if header_blocks != 1 or tuple(conditional_headers) != expected_headers:
             errors.append(f"{label} response headers differ from the reviewed set")
         if "api-admission:8080" in site_upstreams.get(site.header, frozenset()):
             server_routes = routed_to_upstream.get("api-admission:8080", set())
-            for required_route in sorted(MOBILE_ASSOCIATION_ROUTES):
+            for required_route in sorted({"/.well-known/assetlinks.json"} if site.header == SPLIT_WEB_SITE else MOBILE_ASSOCIATION_ROUTES):
                 if required_route not in server_routes:
                     errors.append(
                         f"{label} must proxy mobile association route '{required_route}' to 'api-admission:8080'"
                     )
-            for closed_route in CLOSED_INTERNAL_SERVER_ROUTES:
+            if site.header == SPLIT_WEB_SITE and server_routes != {"/.well-known/assetlinks.json"}:
+                errors.append(f"{label} web host must proxy only the exact Android association document to Core")
+            for closed_route in (() if site.header == SPLIT_WEB_SITE else CLOSED_INTERNAL_SERVER_ROUTES):
                 if closed_route not in closed_paths:
                     errors.append(
                         f"{label} must answer 404 on internal or staff path '{closed_route}'"
@@ -2269,6 +2281,10 @@ def check_synapse_config(source: str) -> list[str]:
         app = configure(copy.deepcopy(signed), dict(community, KODERA_APP_ORIGIN="https://app.example.org"))
         if app["sso"]["client_whitelist"] != ["https://chat.example.org/espace/callback?", "https://app.example.org/espace/callback?"]:
             problems.append("Synapse split sign-in must grant only the two bounded HTTPS web callbacks")
+        android = configure(_existing_homeserver(), dict(community, KODERA_APP_ORIGIN="https://app.kodera.io"))
+        android_callback = "https://app.kodera.io/espace/callback/android?state=x"
+        if any(android_callback.startswith(prefix) for prefix in android["sso"]["client_whitelist"]):
+            problems.append("The Android callback must keep Synapse confirmation, never a whitelist grant")
         if (app["user_directory"].get("search_all_users") is not False or app["allow_public_rooms_without_auth"] is not False
                 or app["allow_public_rooms_over_federation"] is not False or app["federation_domain_whitelist"] != []
                 or "federation" in listener_names(app)):
@@ -2930,6 +2946,16 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
         source = (ROOT / "deploy/community" / file_name).read_text()
         check = check_caddy_routes if file_name == "Caddyfile" else check_split_caddy_routes
         scope_lines = SPLIT_SCOPE_LINES if file_name == "Caddyfile.split" else REVIEWED_SCOPE_LINES
+        for guard in ANDROID_CALLBACK_HEADERS:
+            changed = source.replace("\t" + guard + "\n", "", 1)
+            if changed == source or not any("response headers differ" in error for error in check(changed)):
+                print(f"[FAIL] Android callback header mutation escaped: {file_name}", file=sys.stderr)
+                return 1
+        if file_name == "Caddyfile.split":
+            changed = source.replace("@android_association path /.well-known/assetlinks.json", "@android_association path /.well-known/*")
+            if changed == source or not any("web host must proxy only" in error for error in check(changed)):
+                print("[FAIL] web-host Android association mutation escaped", file=sys.stderr)
+                return 1
         gate = "\t\tforward_auth synapse:8008 {\n" + "".join("\t\t\t" + line + "\n" for line in scope_lines) + "\t\t}\n"
         for line in scope_lines:
             changed = source.replace(gate, gate.replace("\t\t\t" + line + "\n", "", 1), 1)
@@ -4116,6 +4142,9 @@ SYNAPSE_CONFIG_MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
      "enable_set_displayname is not true: fresh, no OIDC, split"),
     ("the login token goes to a look-alike origin", 'callbacks = [f"https://{server}/espace/callback?"]', 'callbacks = [f"https://{server}"]',
      "Synapse OIDC sign-in must grant only the bounded HTTPS web callback"),
+    ("the Android callback bypasses confirmation", 'callbacks.append(app_origin + "/espace/callback?")',
+     'callbacks.append(app_origin + "/espace/callback")',
+     "The Android callback must keep Synapse confirmation, never a whitelist grant"),
     ("a plain-http issuer is accepted", 'r"https://" + PUBLIC_DOMAIN + r"(?:/[A-Za-z0-9._~/-]{0,512})?", issuer', 'r"https?://" + PUBLIC_DOMAIN + r"(?:/[A-Za-z0-9._~/-]{0,512})?", issuer',
      "Synapse OIDC sign-in accepts an unsafe issuer or a missing client credential"),
     ("an unrelated identity provider is replaced", 'raise ValueError("Synapse sign-in refuses to replace an unrelated identity provider")', 'pass',
@@ -4205,12 +4234,12 @@ SPLIT_MUTATIONS: tuple[SplitMutation, ...] = (
     ("an unrouted API path falls through to the web client", "caddy",
      _first("\thandle {\n\t\trespond 404\n\t}", "\thandle {\n\t\treverse_proxy web:8080 {\n\t\t\timport client_address\n\t\t}\n\t}"),
      "Caddyfile.split catch-all must answer 404, never proxy (got 'web:8080')"),
-    ("the signalling origin answers unrouted paths", "caddy", _last("\n\thandle {\n\t\trespond 404\n\t}", ""),
+    ("the signalling origin answers unrouted paths", "caddy", _first("\n\thandle {\n\t\trespond 404\n\t}\n}\n\n# Only the association", "\n}\n\n# Only the association"),
      "Caddyfile.split site 'livekit.{$KODERA_DOMAIN}' must answer 404 for every path it does not route"),
     ("a client-supplied address reaches the API", "caddy", _first("\t\t\timport client_address\n", ""),
      "Caddyfile.split must overwrite X-Forwarded-For with the peer address for 'api-admission:8080'"),
-    ("the stack serves the web origin too", "caddy", _last("}\n", "}\n\n{$KODERA_DOMAIN} {\n\thandle {\n\t\trespond 404\n\t}\n}\n"),
-     "Caddyfile.split must hold exactly the site blocks api.{$KODERA_MATRIX_DOMAIN}, matrix.{$KODERA_DOMAIN}, livekit.{$KODERA_DOMAIN}, in that order"),
+    ("an additional unreviewed web host is declared", "caddy", _last("}\n", "}\n\n{$KODERA_DOMAIN} {\n\thandle {\n\t\trespond 404\n\t}\n}\n"),
+     "Caddyfile.split must hold exactly the site blocks api.{$KODERA_MATRIX_DOMAIN}, matrix.{$KODERA_DOMAIN}, livekit.{$KODERA_DOMAIN}, {$KODERA_DOMAIN} {$KODERA_APP_ORIGIN}, in that order"),
     ("a forwarded address is believed", "caddy", _first("\temail {$KODERA_ACME_EMAIL}\n", "\temail {$KODERA_ACME_EMAIL}\n\tservers {\n\t\ttrusted_proxies static private_ranges\n\t}\n"),
      "Caddyfile.split must not declare trusted_proxies"),
     ("the web client is started", "override", _first("  web:\n    profiles: [single-origin-web]\n", ""),

@@ -1389,7 +1389,7 @@ class SessionController internal constructor(
         val orgId = activeMemberOrganisation?.id ?: targetOrganisation ?: return false
         val envelope = runCatching { ZeroPayloadWakeupEnvelope.admit(rawPayload) }.getOrNull() ?: return false
         if (envelope.organisationId != orgId) return false
-        activeConversation?.refreshSync()
+        activeConversation?.refreshAutomatically()
         return true
     }
 

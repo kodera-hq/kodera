@@ -92,7 +92,9 @@ Source checks, host tests, unsigned builds, simulators and physical-device tests
 ## Conversation sign-in App Link
 
 Release conversation sign-in uses `https://app.kodera.io/espace/callback/android`,
-which the Community stack admits through its existing HTTPS app-origin grant.
+which deliberately keeps Synapse confirmation: the bounded HTTPS web grant
+does not admit the Android sub-path. Before opening the browser, the app requires
+its exact default receiver; Android 12+ also requires a verified, enabled App Link.
 The operator must configure the release signing fingerprint and serve the
 association on that exact host; see [Community Android sign-in](../../../deploy/community/README.md#android-conversation-sign-in).
 The debug `DevelopmentBuild` alone selects the private-scheme callback for local
