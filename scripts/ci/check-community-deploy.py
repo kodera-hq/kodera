@@ -2199,8 +2199,8 @@ def check_synapse_config(source: str) -> list[str]:
             # neither claim may ever reach a public display name.
             if "preferred_username" in template or "email" in template:
                 problems.append(f"Synapse OIDC sign-in must never expose the preferred_username or email claim in the public display name ({idp_id})")
-            if (signed.get("sso") or {}).get("client_whitelist") != ["https://chat.example.org/espace/callback"] or signed.get("public_baseurl") != "https://chat.example.org/":
-                problems.append(f"Synapse OIDC sign-in must return to the web callback only ({idp_id})")
+            if (signed.get("sso") or {}).get("client_whitelist") != ["https://chat.example.org/espace/callback?", "io.kodera.app:/oauth2redirect?"] or signed.get("public_baseurl") != "https://chat.example.org/":
+                problems.append(f"Synapse OIDC sign-in must return to the web and native callbacks only ({idp_id})")
             if (signed.get("password_config") or {}).get("enabled") is not False or signed.get("enable_registration") is not False:
                 problems.append(f"Synapse OIDC sign-in must keep password sign-in and registration off ({idp_id})")
             if configure(copy.deepcopy(signed), environment) != signed:
@@ -2264,11 +2264,11 @@ def check_synapse_config(source: str) -> list[str]:
         signed = configure(_existing_homeserver(), community)
         if signed.get("public_baseurl") != "https://matrix.chat.example.org/":
             problems.append("Synapse split topology must publish its client API at https://matrix.<server_name>/")
-        if (signed.get("sso") or {}).get("client_whitelist") != ["https://chat.example.org/espace/callback"]:
-            problems.append("Synapse split sign-in must return the login token to the web callback only")
+        if (signed.get("sso") or {}).get("client_whitelist") != ["https://chat.example.org/espace/callback?", "io.kodera.app:/oauth2redirect?"]:
+            problems.append("Synapse split sign-in must return the login token to the web and native callbacks only")
         app = configure(copy.deepcopy(signed), dict(community, KODERA_APP_ORIGIN="https://app.example.org"))
-        if app["sso"]["client_whitelist"] != ["https://chat.example.org/espace/callback", "https://app.example.org/espace/callback"]:
-            problems.append("Synapse split sign-in must grant only the two web callback prefixes")
+        if app["sso"]["client_whitelist"] != ["https://chat.example.org/espace/callback?", "https://app.example.org/espace/callback?", "io.kodera.app:/oauth2redirect?"]:
+            problems.append("Synapse split sign-in must grant only the two web and native callback prefixes")
         if (app["user_directory"].get("search_all_users") is not False or app["allow_public_rooms_without_auth"] is not False
                 or app["allow_public_rooms_over_federation"] is not False or app["federation_domain_whitelist"] != []
                 or "federation" in listener_names(app)):
@@ -4001,6 +4001,14 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
 # Each entry breaks one hardening invariant in configure_synapse.py; the behavioural check must
 # then name that invariant. (label, text to replace, replacement, expected refusal)
 SYNAPSE_CONFIG_MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
+    ("web callback lacks query boundary", 'callbacks = [f"https://{server}/espace/callback?"]', 'callbacks = [f"https://{server}/espace/callback"]',
+     "Synapse OIDC sign-in must return to the web and native callbacks only"),
+    ("optional web callback lacks query boundary", 'callbacks.append(app_origin + "/espace/callback?")', 'callbacks.append(app_origin + "/espace/callback")',
+     "Synapse split sign-in must grant only the two web and native callback prefixes"),
+    ("native SSO callback missing", 'callbacks.append("io.kodera.app:/oauth2redirect?")', 'pass',
+     "Synapse OIDC sign-in must return to the web and native callbacks only"),
+    ("native SSO prefix admits look-alike paths", 'callbacks.append("io.kodera.app:/oauth2redirect?")', 'callbacks.append("io.kodera.app:/oauth2redirect")',
+     "Synapse OIDC sign-in must return to the web and native callbacks only"),
     ("persisted OIDC providers retained", 'document.pop("oidc_providers", None)', 'pass',
      "Synapse must revoke persisted OIDC providers when its issuer is removed"),
     ("open federation loses rate control", 'document["rc_federation"] = copy.deepcopy(FEDERATION_RATE_LIMITS)', 'document["rc_federation"] = {"concurrent": 10000}',
@@ -4104,16 +4112,16 @@ SYNAPSE_CONFIG_MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
      "enable_set_displayname is not true: fresh, kodera, single"),
     ("split topology disables member display-name edits", 'document["enable_set_displayname"] = True', 'document["enable_set_displayname"] = not split',
      "enable_set_displayname is not true: fresh, no OIDC, split"),
-    ("the login token goes to a look-alike origin", 'callbacks = [f"https://{server}/espace/callback"]', 'callbacks = [f"https://{server}"]',
-     "Synapse OIDC sign-in must return to the web callback only"),
+    ("the login token goes to a look-alike origin", 'callbacks = [f"https://{server}/espace/callback?"]', 'callbacks = [f"https://{server}"]',
+     "Synapse OIDC sign-in must return to the web and native callbacks only"),
     ("a plain-http issuer is accepted", 'r"https://" + PUBLIC_DOMAIN + r"(?:/[A-Za-z0-9._~/-]{0,512})?", issuer', 'r"https?://" + PUBLIC_DOMAIN + r"(?:/[A-Za-z0-9._~/-]{0,512})?", issuer',
      "Synapse OIDC sign-in accepts an unsafe issuer or a missing client credential"),
     ("an unrelated identity provider is replaced", 'raise ValueError("Synapse sign-in refuses to replace an unrelated identity provider")', 'pass',
      "Synapse OIDC sign-in must not silently replace an unrelated identity provider (kodera)"),
     ("the split client API is published on the web origin", 'split_baseurl = f"https://matrix.{server}/"', 'split_baseurl = f"https://{server}/"',
      "Synapse split topology must publish its client API at https://matrix.<server_name>/"),
-    ("split sign-in returns the login token to the Matrix origin", 'callbacks = [f"https://{server}/espace/callback"]', 'callbacks = [split_baseurl if split else f"https://{server}/espace/callback"]',
-     "Synapse split sign-in must return the login token to the web callback only"),
+    ("split sign-in returns the login token to the Matrix origin", 'callbacks = [f"https://{server}/espace/callback?"]', 'callbacks = [split_baseurl if split else f"https://{server}/espace/callback?"]',
+     "Synapse split sign-in must return the login token to the web and native callbacks only"),
     ("a topology the Compose files do not run is accepted", '    if chosen != running:', '    if False:',
      "Synapse must refuse a topology the Compose files do not run"),
     ("an unknown topology is accepted", '    if chosen not in TOPOLOGIES or running not in TOPOLOGIES:', '    if False:',
