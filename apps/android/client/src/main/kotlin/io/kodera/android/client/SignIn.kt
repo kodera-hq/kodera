@@ -43,8 +43,9 @@ class SignInConfiguration(clientId: String, admittedIssuerOrigins: Set<String>, 
 
     companion object {
         /**
-         * RFC 8252 private-use scheme. The domain callback and Gradle manifest placeholder fix
-         * the scheme; it is never derived from the application ID or configured.
+         * RFC 8252 private-use scheme for the Core authorization code, protected by PKCE S256.
+         * It must never carry a release conversation SSO bearer grant. The domain callback and
+         * Gradle manifest placeholder fix the scheme; it is not derived from the application ID.
          */
         const val REDIRECT_URI = NativeAuthCallback.REDIRECT_URI
 

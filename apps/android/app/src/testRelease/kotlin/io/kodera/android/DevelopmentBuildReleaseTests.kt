@@ -1,5 +1,8 @@
 package io.kodera.android
 
+import io.kodera.android.client.MatrixRoomClient
+import io.kodera.android.client.MatrixClientException
+import io.kodera.android.client.SignInConfiguration
 import io.kodera.android.auth.AppAuthChecks
 import io.kodera.android.auth.ConnectionPolicy
 import io.kodera.android.auth.url
@@ -10,6 +13,7 @@ import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Test
 
 /**
@@ -22,6 +26,26 @@ class DevelopmentBuildReleaseTests {
         assertEquals("", DevelopmentBuild.developmentIssuer)
         assertFalse(AppAuthChecks.skipIssuerHttpsCheck(DevelopmentBuild.loopback))
         assertFalse(ConnectionPolicy.admits("http", "localhost:8080", DevelopmentBuild.loopback))
+    }
+
+    @Test fun testAReleaseBuildCannotSelectOrConsumeThePrivateSchemeForConversationSignIn() {
+        assertEquals(MatrixRoomClient.DEFAULT_SSO_CALLBACK_URI, DevelopmentBuild.matrixSsoCallbackUri)
+        val state = "release_state_0123456789abcdef"
+        assertThrows(MatrixClientException::class.java) {
+            MatrixRoomClient.buildSsoRedirectRequest(url("https", "chat.kodera.test"),
+                SignInConfiguration.REDIRECT_URI, state, DevelopmentBuild.loopback)
+        }
+        assertThrows(MatrixClientException::class.java) {
+            MatrixRoomClient.consumeSsoCallbackUri(SignInConfiguration.REDIRECT_URI + "?state=$state&loginToken=grant",
+                state, DevelopmentBuild.loopback)
+        }
+        val request = MatrixRoomClient.buildSsoRedirectRequest(url("https", "chat.kodera.test"),
+            DevelopmentBuild.matrixSsoCallbackUri, state, DevelopmentBuild.loopback)
+        AppAuthChecks.checkMatrixSsoRequest(request, DevelopmentBuild.loopback)
+        assertThrows(MatrixClientException::class.java) {
+            AppAuthChecks.checkMatrixSsoRequest(request.copy(callbackUri =
+                SignInConfiguration.REDIRECT_URI + "?state=$state"), DevelopmentBuild.loopback)
+        }
     }
 
     @Test fun testAReleaseBuildGivenLoopbackValuesIsUnconfigured() {

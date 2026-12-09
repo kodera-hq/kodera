@@ -1130,7 +1130,7 @@ class Wave5ParitySessionTests {
                     }
                     io.kodera.android.client.MatrixRoomClient.consumeSsoCallbackUri(
                         "${ssoReq.callbackUri}&loginToken=sso_tok_android_live",
-                        ssoReq.state,
+                        ssoReq.state, io.kodera.android.DevelopmentBuild.loopback,
                     )
                 },
                 matrixHttpStub = matrixStub,

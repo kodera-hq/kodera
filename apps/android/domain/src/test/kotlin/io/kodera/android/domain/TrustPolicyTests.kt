@@ -11,7 +11,7 @@ internal object Fixtures {
     const val issuer = "https://identity.test/realms/atelier"
     val environment = EnvironmentTrust(
         "https://core.test", setOf("https://identity.test"), "test.kodera.android",
-        NativeAuthCallback.REDIRECT_URI, NativeAuthCallback.REDIRECT_URI
+        NativeAuthCallback.REDIRECT_URI, MatrixSsoCallback.APP_LINK_URI
     )
     fun discovery(
         organisationId: String = organisation, slug: String = "atelier", realm: String = "atelier",
@@ -138,10 +138,13 @@ class TrustPolicyTests {
         assertTrue(succeeds { Fixtures.validatedDescriptor() }.canAttemptConnection)
     }
 
-    @Test fun coreAndMatrixCallbacksUseTheSameRegisteredNativeDestination() {
+    @Test fun coreUsesPkceSchemeAndMatrixUsesVerifiedHttpsDestination() {
         assertEquals("io.kodera.app:/oauth2redirect", NativeAuthCallback.REDIRECT_URI)
         for (hop in CallbackHop.entries) {
-            succeeds { TrustPolicy.validateCallback(NativeAuthCallback.REDIRECT_URI, hop, Fixtures.environment) }
+            val expected = if (hop == CallbackHop.CORE) NativeAuthCallback.REDIRECT_URI else MatrixSsoCallback.APP_LINK_URI
+            val other = if (hop == CallbackHop.CORE) MatrixSsoCallback.APP_LINK_URI else NativeAuthCallback.REDIRECT_URI
+            succeeds { TrustPolicy.validateCallback(expected, hop, Fixtures.environment) }
+            refuses(DomainError.CALLBACK_MISMATCH) { TrustPolicy.validateCallback(other, hop, Fixtures.environment) }
             for (callback in listOf(
                 "io.kodera.app:/matrix/oauth2redirect", "io.kodera.app:/oauth2redirect/",
                 "io.kodera.app://oauth2redirect", "io.kodera.app:/oauth2redirect?state=returned",

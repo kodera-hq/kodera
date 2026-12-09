@@ -28,6 +28,14 @@ internal object AppAuthChecks {
         if (canonical != request) throw MatrixClientException(MatrixClientError.INVALID_INPUT)
     }
 
+    /** A browser closed without a callback cannot distinguish cancellation from an unverified link. */
+    fun matrixSsoBrowserFailure(failure: BackendFailure): MatrixClientError = when (failure) {
+        BackendFailure.CANCELLED -> MatrixClientError.SSO_CALLBACK_UNAVAILABLE
+        BackendFailure.UNAVAILABLE -> MatrixClientError.IDENTITY_UNAVAILABLE
+        BackendFailure.REFUSED -> MatrixClientError.FORBIDDEN
+        BackendFailure.PROTOCOL_VIOLATION -> MatrixClientError.PROTOCOL_VIOLATION
+    }
+
     /** PKCE with S256 only; `plain`, or no challenge at all, is refused before the browser opens. */
     fun requireS256(method: String?) {
         if (method != PKCE_S256) throw BackendException(BackendFailure.PROTOCOL_VIOLATION)

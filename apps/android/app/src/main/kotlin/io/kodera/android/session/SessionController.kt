@@ -1410,6 +1410,7 @@ class SessionController internal constructor(
             loopback = DevelopmentBuild.loopback,
             fence = conversationFence,
             httpStub = matrixHttpStub,
+            ssoCallbackUri = DevelopmentBuild.matrixSsoCallbackUri,
         )
         val ssoAuthorizer = matrixSsoAuthorizer ?: MatrixSsoAuthorizer { request ->
             backend?.authorizeMatrixSso(request)

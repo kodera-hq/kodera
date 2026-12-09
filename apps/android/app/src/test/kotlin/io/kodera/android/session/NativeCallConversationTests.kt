@@ -324,6 +324,41 @@ class NativeCallConversationTests {
         }
     }
 
+    @Test fun aMissingSignInReturnShowsAnHonestFailureAndCanBeRetried() {
+        val transport = ConversationCallTransport().apply { failure = MatrixClientError.SSO_CALLBACK_UNAVAILABLE }
+        val controller = ChannelConversationController(scope(), transport)
+        controller.bootstrap()
+        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
+        assertFalse(controller.isSyncing)
+        assertEquals(R.string.conversation_signin_return_failed, controller.timelineErrorRes)
+        assertEquals(R.string.conversation_signin_return_failed, controller.syncStatusRes)
+        controller.refreshAutomatically()
+        assertEquals(1, transport.bootstrapRequests)
+        transport.failure = null
+        controller.refreshSync()
+        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        assertEquals(2, transport.bootstrapRequests)
+        controller.clear()
+    }
+
+    @Test fun anExpiredConversationWaitsForRetryAfterAMissingSignInReturn() {
+        val transport = ConversationCallTransport()
+        val controller = ChannelConversationController(scope(), transport)
+        controller.bootstrap()
+        transport.failure = MatrixClientError.SSO_CALLBACK_UNAVAILABLE
+        controller.refreshSync()
+        assertEquals(R.string.conversation_signin_return_failed, controller.headerStatusRes)
+        val attempts = transport.syncRequests.size
+        controller.refreshAutomatically()
+        controller.onForegroundChanged(false)
+        controller.onForegroundChanged(true)
+        assertEquals(attempts, transport.syncRequests.size)
+        transport.failure = null
+        controller.refreshSync()
+        assertNull(controller.headerStatusRes)
+        controller.clear()
+    }
+
     @Test fun returningToForegroundRetriesAFailedFirstLoadOnceWithoutOverlappingRequests() {
         val transport = ConversationCallTransport().apply { failure = MatrixClientError.TRANSPORT }
         val queue = mutableListOf<Runnable>()

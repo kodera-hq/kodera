@@ -240,30 +240,20 @@ internal class AppAuthBackend(context: Context, private val loopback: LoopbackPo
 
             val authErr = AuthorizationException.fromIntent(data)
             if (authErr != null) {
-                val mapped = when (classify(authErr)) {
-                    BackendFailure.CANCELLED -> MatrixClientError.SIGNED_OUT
-                    BackendFailure.UNAVAILABLE -> MatrixClientError.IDENTITY_UNAVAILABLE
-                    BackendFailure.REFUSED -> MatrixClientError.FORBIDDEN
-                    BackendFailure.PROTOCOL_VIOLATION -> MatrixClientError.PROTOCOL_VIOLATION
-                }
+                val mapped = AppAuthChecks.matrixSsoBrowserFailure(classify(authErr))
                 throw MatrixClientException(mapped)
             }
             if (rawCallbackUri == null) {
-                throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
+                throw MatrixClientException(MatrixClientError.SSO_CALLBACK_UNAVAILABLE)
             }
             browser.ensureLive(claim)
-            val grant = MatrixRoomClient.consumeSsoCallbackUri(rawCallbackUri, request.state)
+            val grant = MatrixRoomClient.consumeSsoCallbackUri(rawCallbackUri, request.state, loopback)
             data.setData(Uri.parse(grant.redactedCallbackUri))
             grant
         } catch (err: MatrixClientException) {
             throw err
         } catch (backendErr: BackendException) {
-            val mapped = when (backendErr.failure) {
-                BackendFailure.CANCELLED -> MatrixClientError.SIGNED_OUT
-                BackendFailure.UNAVAILABLE -> MatrixClientError.IDENTITY_UNAVAILABLE
-                BackendFailure.REFUSED -> MatrixClientError.FORBIDDEN
-                BackendFailure.PROTOCOL_VIOLATION -> MatrixClientError.PROTOCOL_VIOLATION
-            }
+            val mapped = AppAuthChecks.matrixSsoBrowserFailure(backendErr.failure)
             throw MatrixClientException(mapped)
         } finally {
             browser.release(claim)

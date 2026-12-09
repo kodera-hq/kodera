@@ -80,6 +80,7 @@ import androidx.compose.ui.unit.IntOffset
 import io.kodera.android.R
 import io.kodera.android.client.AttachmentUploadPayload
 import io.kodera.android.client.ChannelConversationTransport
+import io.kodera.android.client.MatrixClientError
 import io.kodera.android.client.MatrixClientException
 import io.kodera.android.client.MatrixDeliveryStatus
 import io.kodera.android.client.MatrixRawTimelineEvent
@@ -230,7 +231,7 @@ class ChannelConversationController(
                 (roomId != null || bootstrapAttempted) && !bootstrapInFlight && !syncInFlight
             }
             if (shouldCatchUp && !isCleared && transport != null) {
-                refreshSync()
+                refreshAutomatically()
             }
         }
     }
@@ -253,6 +254,10 @@ class ChannelConversationController(
     private var timelineLoadFailed by mutableStateOf(transport == null)
     private var hasLoadedTimeline by mutableStateOf(false)
     private var refreshFailures by mutableIntStateOf(0)
+
+    val timelineErrorRes: Int
+        get() = if (syncStatusRes == R.string.conversation_signin_return_failed)
+            R.string.conversation_signin_return_failed else R.string.conversation_load_error
 
     val hasRefreshFailure: Boolean
         get() = refreshFailures > 0
@@ -408,15 +413,21 @@ class ChannelConversationController(
                     plaintextAllowed = isConfidential == false && boot.initialBatch.plaintextAllowedRooms.contains(boot.roomId)
                     syncStatusRes = if (plaintextAllowed) null else R.string.conversation_status_secure_transport_required
                     if (shouldCatchUpAfterSso) {
-                        refreshSync()
+                        refreshAutomatically()
                     }
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
                     timelineLoadFailed = true
-                    syncStatusRes = R.string.conversation_load_error
+                    syncStatusRes = if ((failure as? MatrixClientException)?.reason == MatrixClientError.SSO_CALLBACK_UNAVAILABLE)
+                        R.string.conversation_signin_return_failed else R.string.conversation_load_error
                 }
             }
         }
+    }
+
+    /** Missing browser returns require an explicit Retry, rather than reopening sign-in on each poll. */
+    fun refreshAutomatically() {
+        if (syncStatusRes != R.string.conversation_signin_return_failed) refreshSync()
     }
 
     fun refreshSync() {
@@ -514,7 +525,8 @@ class ChannelConversationController(
                     refreshFailures = (refreshFailures + 1).coerceAtMost(4)
                     // Keep the same status through subsequent attempts so the header and its
                     // polite announcement do not flicker while the last loaded messages remain.
-                    syncStatusRes = R.string.conversation_status_refresh_failed
+                    syncStatusRes = if ((failure as? MatrixClientException)?.reason == MatrixClientError.SSO_CALLBACK_UNAVAILABLE)
+                        R.string.conversation_signin_return_failed else R.string.conversation_status_refresh_failed
                 }
             }
         }
@@ -811,13 +823,13 @@ fun ChannelConversationScreen(
                 controller.bootstrap()
             }
         } else {
-            controller.refreshSync()
+            controller.refreshAutomatically()
         }
         while (isForeground && !controller.isCleared && controller.hasLiveTransport) {
             snapshotFlow { controller.isSyncing }.first { !it }
             delay(controller.nextRefreshDelayMillis)
             if (isForeground && !controller.isCleared && controller.hasLiveTransport && controller.isBootstrapped) {
-                controller.refreshSync()
+                controller.refreshAutomatically()
             }
         }
     }
@@ -859,7 +871,7 @@ fun ChannelConversationScreen(
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
                         ) {
-                            Text(stringResource(R.string.conversation_load_error), style = NativeTypography.body,
+                            Text(stringResource(controller.timelineErrorRes), style = NativeTypography.body,
                                 color = palette.ink2, textAlign = TextAlign.Center,
                                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                             OutlinedButton(onClick = controller::refreshSync, enabled = !controller.isSyncing,

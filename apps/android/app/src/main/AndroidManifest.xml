@@ -33,6 +33,14 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name="net.openid.appauth.RedirectUriReceiverActivity" android:exported="true">
+            <intent-filter android:autoVerify="true">
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="app.kodera.io" android:path="/espace/callback" />
+            </intent-filter>
+        </activity>
         <service android:name=".calls.KoderaConnectionService"
             android:exported="true" android:foregroundServiceType="phoneCall|microphone"
             android:permission="android.permission.BIND_TELECOM_CONNECTION_SERVICE">

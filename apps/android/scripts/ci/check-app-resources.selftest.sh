@@ -272,7 +272,7 @@ fresh; replace $M/AndroidManifest.xml 'android:roundIcon="@mipmap/ic_launcher_ro
 expect_refusal "an unapproved round launcher icon reference" 1 'AndroidManifest.xml does not set android:roundIcon="@mipmap/ic_launcher_round"'
 
 fresh; printf '<manifest xmlns:android="http://schemas.android.com/apk/res/android"><uses-permission android:name="android.permission.INTERNET"/></manifest>\n' > "$work/$M/AndroidManifest.xml"
-expect_refusal "a manifest with no application element" 9 'AndroidManifest.xml does not set android:allowBackup="false"'
+expect_refusal "a manifest with no application element" 10 'AndroidManifest.xml does not set android:allowBackup="false"'
 
 fresh; replace $M/AndroidManifest.xml '<application' '<uses-permission android:name="android.permission.CAMERA"/><application'
 expect_refusal "an extra permission" 1 "AndroidManifest.xml permissions differ from the reviewed foreground radio allowlist"
@@ -319,12 +319,16 @@ fresh; replace $M/AndroidManifest.xml '    </application>' '        <receiver an
     </application>'
 expect_refusal "a receiver exposed by an intent filter alone" 2 "AndroidManifest.xml exports a receiver (.Boot)"
 
-fresh; replace $M/AndroidManifest.xml '        </activity>' '            <intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="io.kodera.app"/></intent-filter>
-        </activity>'
+fresh; replace $M/AndroidManifest.xml '                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>' '                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <intent-filter><action android:name="android.intent.action.VIEW"/><category android:name="android.intent.category.BROWSABLE"/><data android:scheme="io.kodera.app"/></intent-filter>'
 expect_refusal "a callback intent filter" 1 "AndroidManifest.xml declares an intent filter other than MAIN/LAUNCHER"
 
-fresh; replace $M/AndroidManifest.xml '        <activity' '        <meta-data android:name="io.kodera.android.CORE_ORIGIN" android:resource="@string/brand_name"/>
-        <activity'
+fresh; replace $M/AndroidManifest.xml '        <activity
+' '        <meta-data android:name="io.kodera.android.CORE_ORIGIN" android:resource="@string/brand_name"/>
+        <activity
+'
 expect_refusal "a default Core origin in the manifest" 1 \
   "main/AndroidManifest.xml carries default deployment key io.kodera.android.CORE_ORIGIN"
 
@@ -717,6 +721,14 @@ expect_unreadable "a domain module without sources"
 fresh
 expect_clean "the copy passes again once restored"
 
+# The bearer callback must keep its exact verified host and path.
+fresh; replace $M/AndroidManifest.xml 'android:autoVerify="true"' 'android:autoVerify="false"'
+expect_refusal "SSO App Link without verification" 1 "AndroidManifest.xml must declare the exact verified SSO App Link"
+fresh; replace $M/AndroidManifest.xml 'android:host="app.kodera.io"' 'android:host="evil.test"'
+expect_refusal "SSO App Link on another host" 1 "AndroidManifest.xml must declare the exact verified SSO App Link"
+fresh; replace $M/AndroidManifest.xml 'android:path="/espace/callback"' 'android:pathPrefix="/espace/callback"'
+expect_refusal "SSO App Link with a wider path" 1 "AndroidManifest.xml must declare the exact verified SSO App Link"
+
 # ── --merged: the manifest AGP merged from every dependency ────────────────
 # Fed by a fixture shaped like today's merged debug manifest; CI runs the same
 # mode on the real one after assembleDebug.
@@ -741,6 +753,13 @@ expect_merged_refusal() {
   cases=$((cases + 1))
   printf '  ok  --merged: %s\n' "$label"
 }
+
+merged_fresh; replace $F 'android:autoVerify="true"' 'android:autoVerify="false"'
+expect_merged_refusal "SSO App Link loses verification during merge" 1 "merged manifest must retain the exact verified SSO App Link"
+merged_fresh; replace $F 'android:host="app.kodera.io"' 'android:host="evil.test"'
+expect_merged_refusal "SSO App Link changes host during merge" 2 "merged manifest must retain the exact verified SSO App Link"
+merged_fresh; replace $F 'android:path="/espace/callback"' 'android:pathPrefix="/espace/callback"'
+expect_merged_refusal "SSO App Link path widened during merge" 2 "merged manifest must retain the exact verified SSO App Link"
 
 merged_fresh; run_merged
 printf '%s\n' "$_out" | grep -qxF "the merged manifest stays inside its allowlist" || fail "--merged: the fixture was refused
@@ -858,8 +877,8 @@ expect_merged_refusal "the redirect receiver with no scheme at all" 1 "merged ma
 
 merged_fresh; replace $F '                <category android:name="android.intent.category.DEFAULT" />
                 <category android:name="android.intent.category.BROWSABLE" />
-                <data' '                <category android:name="android.intent.category.BROWSABLE" />
-                <data'
+                <data android:scheme="io.kodera.app" />' '                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="io.kodera.app" />'
 expect_merged_refusal "the redirect receiver without DEFAULT" 1 "merged manifest gives $RA an intent filter outside the allowlist"
 
 merged_fresh; replace $F '            </intent-filter>
@@ -1003,6 +1022,6 @@ call_merged; replace $F 'phoneCall|microphone' 'location'
 expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=209
+expected_cases=215
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

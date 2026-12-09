@@ -12,8 +12,8 @@ Gradle and AGP do not fail a build on any of these, and each ships silently:
 - an AndroidManifest.xml that allows backup or cleartext traffic, lacks the
   adaptive launcher icons or predictive-back callback opt-in, names a
   network security configuration, asks for a permission outside the reviewed foreground radio allowlist,
-  declares an intent filter other than the MAIN/LAUNCHER entry (AppAuth's
-  redirect activity arrives through the merger and is allowlisted there), or
+  declares an intent filter other than MAIN/LAUNCHER and the exact verified SSO
+  App Link (the PKCE redirect filter arrives through the merger), or
   exports a provider, receiver or service;
 - launcher icon resources whose palette or monogram vector geometry drifted
   from the approved Cobalt x Givre tokens and kodera_monogram.xml;
@@ -192,6 +192,10 @@ PROFILE_ACTIONS = ("INSTALL_PROFILE", "SKIP_FILE", "SAVE_PROFILE", "BENCHMARK_OP
 # intent filters it may carry as (actions, categories, data) triples). `data` is the exact set of <data>
 # elements, each the exact set of its attributes: one allowed scheme per
 # filter, never a blanket pass for any <data>.
+SSO_RECEIVER = "net.openid.appauth.RedirectUriReceiverActivity"
+APP_LINK_DATA = frozenset({frozenset({("scheme", "https"), ("host", "app.kodera.io"), ("path", "/espace/callback")})})
+VIEW_ACTIONS = {"android.intent.action.VIEW"}
+VIEW_CATEGORIES = {"android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"}
 REDIRECT_DATA = frozenset({frozenset({("scheme", "io.kodera.app")})})
 CALL_SERVICE = "io.kodera.android.calls.KoderaConnectionService"
 CALL_BIND_PERMISSION = "android.permission.BIND_TELECOM_CONNECTION_SERVICE"
@@ -202,11 +206,11 @@ MERGED_EXPORTED = {
         "activity", None, [({"android.intent.action.MAIN"}, {"android.intent.category.LAUNCHER"}, frozenset())]),
     "androidx.profileinstaller.ProfileInstallReceiver": (
         "receiver", "android.permission.DUMP", [({f"androidx.profileinstaller.action.{a}"}, set(), frozenset()) for a in PROFILE_ACTIONS]),
-    # AppAuth's redirect receiver, for io.kodera.app:/oauth2redirect only. An
+    # AppAuth receives PKCE codes via the private scheme and bearer SSO grants via the App Link. An
     # <activity-alias> of that name could forward the code to any activity.
     "net.openid.appauth.RedirectUriReceiverActivity": (
         "activity", None, [({"android.intent.action.VIEW"},
-                {"android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"}, REDIRECT_DATA)]),
+                VIEW_CATEGORIES, REDIRECT_DATA), (VIEW_ACTIONS, VIEW_CATEGORIES, APP_LINK_DATA)]),
 }
 
 
@@ -404,7 +408,14 @@ def findings(root):
         name = declaration.get(ANDROID + "name")
         if name in PROXIMITY_LOCATION_FREE and declaration.get(ANDROID + "usesPermissionFlags") != "neverForLocation":
             errors.append(f"AndroidManifest.xml {name} must assert neverForLocation")
+    receivers = [c for c in manifest.iter("activity") if c.get(ANDROID + "name") == SSO_RECEIVER]
+    if (len(receivers) != 1 or receivers[0].get(ANDROID + "exported") != "true"
+            or len(receivers[0].findall("intent-filter")) != 1
+            or not verified_sso_filter(receivers[0].find("intent-filter"))):
+        errors.append("AndroidManifest.xml must declare the exact verified SSO App Link")
     for intent_filter in manifest.iter("intent-filter"):
+        if any(intent_filter in list(receiver) for receiver in receivers):
+            continue
         actions = {a.get(ANDROID + "name") for a in intent_filter.findall("action")}
         categories = {c.get(ANDROID + "name") for c in intent_filter.findall("category")}
         is_call_service = any(intent_filter in list(service) and service.get(ANDROID + "name") == ".calls.KoderaConnectionService"
@@ -642,6 +653,21 @@ def build_findings(root):
     return errors
 
 
+def filter_parts(intent_filter):
+    return (
+        {a.get(ANDROID + "name") for a in intent_filter.findall("action")},
+        {c.get(ANDROID + "name") for c in intent_filter.findall("category")},
+        frozenset(frozenset((k.removeprefix(ANDROID), v) for k, v in d.attrib.items())
+                  for d in intent_filter.findall("data")),
+    )
+
+
+def verified_sso_filter(intent_filter):
+    return (intent_filter is not None and intent_filter.get(ANDROID + "autoVerify") == "true"
+            and len(intent_filter.findall("data")) == 1
+            and filter_parts(intent_filter) == (VIEW_ACTIONS, VIEW_CATEGORIES, APP_LINK_DATA))
+
+
 def exposed(component):
     # Anything but an explicit "false" may export: "TRUE", or a @bool/
     # resource resolved at build time. Absent, an intent filter exports it.
@@ -703,6 +729,8 @@ def merged_findings(path, release=False):
             errors.append(f"merged manifest gives {name} a targetActivity")
         if permission is not None and component.get(ANDROID + "permission") != permission:
             errors.append(f"merged manifest exports {name} without requiring {permission}")
+        if name == SSO_RECEIVER and sum(verified_sso_filter(f) for f in component.findall("intent-filter")) != 1:
+            errors.append("merged manifest must retain the exact verified SSO App Link")
         for intent_filter in component.findall("intent-filter"):
             actions = {a.get(ANDROID + "name") for a in intent_filter.findall("action")}
             categories = {c.get(ANDROID + "name") for c in intent_filter.findall("category")}

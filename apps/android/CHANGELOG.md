@@ -73,6 +73,8 @@ Status: Kodera for Android is in development; no store release is recorded here.
 
 ### Fixed
 
+- Protect release conversation sign-in with the verified HTTPS App Link at `/espace/callback`. Local callbacks remain debug-only. An interrupted browser return explains how to allow supported links and offers Try again.
+
 - Verify and sign emergency frames on Android 8 to 12, whose platform provider has no Ed25519: the platform provider is used where it has Ed25519 and a bundled BouncyCastle lightweight implementation otherwise, with the same RFC 8032 bytes either way.
 
 - Reject nil entity identifiers before session or network admission, bound voice/Docs scope metadata and rendered names/titles as valid scalar UTF-8, and retain only validated bounded snapshots of caller-supplied rosters and pad lists. Fence disposed or replaced emergency-card actions by their current organisation while preserving the signed wire protocol; align the bilingual around-me antenna heading above the workspace channels.

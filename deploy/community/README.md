@@ -192,6 +192,37 @@ to the Apple Team ID prefix and signing certificate fingerprints of your signed
 # KODERA_ANDROID_ASSETLINKS_SHA256=AA:BB:CC:DD:EE:FF:00:11:22:33:44:55:66:77:88:99:01:23:45:67:89:AB:CD:EF:FE:DC:BA:98:76:54:32:10,10:32:54:76:98:BA:DC:FE:EF:CD:AB:89:67:45:23:01:99:88:77:66:55:44:33:22:11:00:FF:EE:DD:CC:BB:AA
 ```
 
+### Android conversation sign-in
+
+The release Android client returns bearer SSO grants only to
+`https://app.kodera.io/espace/callback`. This uses the existing Synapse
+`<KODERA_APP_ORIGIN>/espace/callback` whitelist entry: set `KODERA_APP_ORIGIN`
+to `https://app.kodera.io` on the stack serving that client. No private-scheme
+Synapse whitelist entry is needed or permitted. The separate Core OIDC
+private-scheme callback carries a PKCE-bound code, not an SSO bearer grant.
+
+The operator of **app.kodera.io** must serve the direct HTTPS
+`/.well-known/assetlinks.json` response from the Community API with no redirect.
+Set the existing `KODERA_ANDROID_ASSETLINKS_SHA256` runtime variable to the
+release signing certificate SHA-256 fingerprint(s) for `io.kodera.app`, as
+above; never publish debug fingerprints or commit signing material. The empty
+`.env.example` value is intentional. Both Caddy topologies already route the
+association endpoint; when the app web host is separate, proxy that exact
+endpoint to the API there too. Association on the API host alone does not
+verify app.kodera.io. A self-host build using a different app host must change
+the registered `MatrixSsoCallback.APP_LINK_URI`, manifest host and validation
+pins together, and configure that same HTTPS app origin and association.
+
+After installing a release-signed build, follow the [Android App Links verification guide](https://developer.android.com/training/app-links/verify-applinks) and verify the host on a test device with
+`adb shell pm verify-app-links --re-verify io.kodera.app` then
+`adb shell pm get-app-links io.kodera.app` (Android 12+): app.kodera.io must
+report `verified`. Check both successful conversation sign-in and the case
+where supported-link handling is disabled. Without verification the return
+stays in the browser; closing it or returning with Back shows the interrupted
+sign-in message and Try again. If no browser result arrives, the existing
+10-minute watchdog ends the wait. There is no custom-scheme fallback in
+release. A host test or unsigned build does not prove device verification.
+
 ## Synapse database
 
 Synapse runs on PostgreSQL, in the dedicated `synapse-db` service (collation `C`, as Synapse requires), with its own password, `SYNAPSE_POSTGRES_PASSWORD`. That password reaches Synapse as `PGPASSWORD` and is not written to `homeserver.yaml`; the server API never holds it, and Synapse never holds the server's `POSTGRES_PASSWORD`.
