@@ -1,6 +1,7 @@
 package io.kodera.android.auth
 
 import android.content.Intent
+import io.kodera.android.client.SignInAttempt
 import io.kodera.android.client.BackendException
 import io.kodera.android.client.BackendFailure
 import io.kodera.android.client.MatrixClientError
@@ -33,7 +34,7 @@ internal interface BrowserAuthorization {
  * from an earlier sign-in is never read as this one's.
  */
 internal class BrowserStep<T : Any>(private val limitMillis: Long = LIMIT_MILLIS) {
-    class Claim<V : Any> internal constructor() {
+    class Claim<V : Any> internal constructor(internal val attempt: SignInAttempt?) {
         internal val answered = CountDownLatch(1)
         internal var result: V? = null
         internal var awaiting = false
@@ -44,10 +45,28 @@ internal class BrowserStep<T : Any>(private val limitMillis: Long = LIMIT_MILLIS
     private val lock = Any()
     private var current: Claim<T>? = null
     private var closed = false
+    private var preCancelled: SignInAttempt? = null
 
     /** This sign-in's claim; null when the step is closed or another sign-in holds it. */
-    fun claim(): Claim<T>? = synchronized(lock) {
-        if (closed || current != null) null else Claim<T>().also { current = it }
+    fun claim(attempt: SignInAttempt? = null): Claim<T>? = synchronized(lock) {
+        if (attempt != null && preCancelled === attempt) {
+            preCancelled = null
+            throw BackendException(BackendFailure.CANCELLED)
+        }
+        if (closed || current != null) null else Claim<T>(attempt).also { current = it }
+    }
+
+    /** Cancellation and the actual main-thread presentation share this critical section. */
+    fun <R> presentIfLive(claim: Claim<T>, present: () -> R): R = synchronized(lock) {
+        ensureLive(claim)
+        if (current !== claim) throw BackendException(BackendFailure.CANCELLED)
+        claim.awaiting = true
+        present()
+    }
+
+    fun cancel(attempt: SignInAttempt): Boolean = synchronized(lock) {
+        if (current?.attempt === attempt) cancel()
+        else { preCancelled = attempt; true }
     }
 
     /** The browser is about to open for [claim]: from now on an answer is its own. */

@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import io.kodera.android.client.AuthPrompt
+import io.kodera.android.client.SignInAttempt
 import io.kodera.android.client.AuthorizationBackend
 import io.kodera.android.client.BackendException
 import io.kodera.android.client.BackendFailure
@@ -114,6 +115,8 @@ internal class AppAuthBackend(
 
     override fun cancelAuthorization(): Boolean = browser.cancel()
 
+    override fun cancelAuthorization(attempt: SignInAttempt): Boolean = browser.cancel(attempt)
+
     fun close() {
         synchronized(lock) { closed = true; presenter = null }
         browser.close()
@@ -122,9 +125,12 @@ internal class AppAuthBackend(
 
     override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration): StoredGrant = authorize(issuer, configuration, null)
 
-    override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?): StoredGrant {
+    override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?): StoredGrant =
+        authorize(issuer, configuration, prompt, SignInAttempt())
+
+    override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?, attempt: SignInAttempt): StoredGrant {
         // Claimed before discovery, so a cancel reaches every step of this sign-in.
-        val claim = browser.claim() ?: throw failure(BackendFailure.UNAVAILABLE)
+        val claim = browser.claim(attempt) ?: throw failure(BackendFailure.UNAVAILABLE)
         try {
             return authorize(claim, issuer, configuration, prompt)
         } finally {
@@ -151,9 +157,11 @@ internal class AppAuthBackend(
         browser.presenting(claim)
         browser.ensureLive(claim)
         val presented = onMain<Boolean> { call ->
-            val target = synchronized(lock) { presenter }
-            call.answer(try { target?.present(authorizationService().getAuthorizationRequestIntent(request)) == true }
-                catch (_: ActivityNotFoundException) { false })
+            browser.presentIfLive(claim) {
+                val target = synchronized(lock) { presenter }
+                call.answer(try { target?.present(authorizationService().getAuthorizationRequestIntent(request)) == true }
+                    catch (_: ActivityNotFoundException) { false })
+            }
         }
         if (!presented) throw failure(BackendFailure.UNAVAILABLE)
         // Bounded: a cancel, a fresh Activity that can never receive the result, or the step's limit ends it.

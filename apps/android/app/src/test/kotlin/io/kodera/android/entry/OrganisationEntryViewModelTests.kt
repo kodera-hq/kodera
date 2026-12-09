@@ -5,6 +5,7 @@ import io.kodera.android.client.AnonymousDiscoveryOutcome
 import io.kodera.android.client.AnonymousDiscoveryResult
 import io.kodera.android.client.AnonymousDiscoveryState
 import io.kodera.android.client.AnonymousOrganisationMetadata
+import io.kodera.android.client.DiscoveryOperation
 import io.kodera.android.client.DiscoveryFailure
 import io.kodera.android.client.DiscoveryQuery
 import io.kodera.android.client.TransportFailure
@@ -16,6 +17,61 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class OrganisationEntryViewModelTests {
+    private class LookupFixture {
+        val pending = ArrayDeque<() -> Unit>()
+        var answer: ((AnonymousDiscoveryOutcome) -> Unit)? = null
+        var cancels = 0
+        var starts = 0
+        val model = OrganisationEntryViewModel(true, { _, completion ->
+            answer = completion
+            object : DiscoveryOperation { override fun cancel() { cancels++ } }
+        }, { pending.add(it) }, { true })
+        init { model.activate(Any()) }
+        fun deliver(outcome: AnonymousDiscoveryOutcome) {
+            checkNotNull(answer)(outcome)
+            while (pending.isNotEmpty()) pending.removeFirst()()
+        }
+    }
+
+    @Test fun communityCancelFencesALateVerifiedAnswerAndClearsNoticeAtStart() {
+        val fixture = LookupFixture()
+        var verified = 0
+        fixture.model.startCommunityAccess(onAttemptStarted = { fixture.starts++ }) { _, _ -> verified++ }
+        assertTrue(fixture.model.state.quickEntryBusy)
+        assertEquals(1, fixture.starts)
+        fixture.model.cancelCommunityAccess()
+        assertFalse(fixture.model.state.quickEntryBusy)
+        assertEquals(1, fixture.cancels)
+        fixture.deliver(AnonymousDiscoveryOutcome.Result(AnonymousDiscoveryResult.Single(organisation("community"))))
+        assertEquals(0, verified)
+        assertNull(fixture.model.state.quickEntryError)
+    }
+
+    @Test fun manualCancelFencesALateSearchAnswerAndClearsNoticeAtStart() {
+        val fixture = LookupFixture()
+        fixture.model.updateSlug("atelier")
+        fixture.model.lookup { fixture.starts++ }
+        assertTrue(fixture.model.state.isLoading)
+        assertEquals(1, fixture.starts)
+        fixture.model.cancelLookup()
+        assertEquals(1, fixture.cancels)
+        fixture.deliver(AnonymousDiscoveryOutcome.Failure(DiscoveryFailure.Transport(TransportFailure.OFFLINE)))
+        assertEquals(AnonymousDiscoveryState.Cancelled, fixture.model.state.discovery)
+    }
+
+    @Test fun newSearchClearsCommunityFailureAndKeepsOfflineFailureAtTheField() {
+        val fixture = LookupFixture()
+        fixture.model.startCommunityAccess { _, _ -> error("unexpected verification") }
+        fixture.deliver(AnonymousDiscoveryOutcome.Failure(DiscoveryFailure.Transport(TransportFailure.OFFLINE)))
+        assertEquals(R.string.discovery_offline, fixture.model.state.quickEntryError)
+        fixture.model.updateSlug("atelier")
+        fixture.model.lookup { fixture.starts++ }
+        assertNull(fixture.model.state.quickEntryError)
+        fixture.deliver(AnonymousDiscoveryOutcome.Failure(DiscoveryFailure.Transport(TransportFailure.OFFLINE)))
+        assertEquals(AnonymousDiscoveryState.Unavailable(DiscoveryFailure.Transport(TransportFailure.OFFLINE)), fixture.model.state.discovery)
+        assertEquals(1, fixture.starts)
+    }
+
     private fun normalise(raw: String) = OrganisationEntryViewModel.normalizedQuery(raw)
 
     private fun organisation(slug: String) = AnonymousOrganisationMetadata(

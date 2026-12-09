@@ -37,6 +37,9 @@ interface AuthorizationBackend {
     fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration): StoredGrant
     fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?): StoredGrant =
         authorize(issuer, configuration)
+    fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?, attempt: SignInAttempt): StoredGrant =
+        authorize(issuer, configuration, prompt)
+    fun cancelAuthorization(attempt: SignInAttempt): Boolean = false
     /** @throws BackendException */
     fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean): FreshToken
     /**

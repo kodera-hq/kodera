@@ -1,13 +1,12 @@
 package io.kodera.android.entry
 
-import android.app.Application
 import android.os.Handler
 import android.os.Looper
 import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.ViewModel
 import io.kodera.android.client.AnonymousDiscoveryOutcome
 import io.kodera.android.client.AnonymousDiscoveryResult
 import io.kodera.android.client.AnonymousDiscoveryState
@@ -21,11 +20,21 @@ import io.kodera.android.client.DiscoveryState
 import io.kodera.android.client.DiscoveryTicket
 import java.util.UUID
 
-/** One protected client per retained model; no saved state, arbitrary factory or automatic request. */
-class OrganisationEntryViewModel(application: Application) : AndroidViewModel(application) {
-    private val configuration = DeploymentConfiguration.read().discovery
-    private val client = configuration?.let { CoreDiscoveryClient(it) }
-    private val mainHandler = Handler(Looper.getMainLooper())
+/** One protected client per retained model; test wiring is internal and no request starts automatically. */
+class OrganisationEntryViewModel internal constructor(
+    private val configured: Boolean,
+    private val discover: ((DiscoveryQuery, (AnonymousDiscoveryOutcome) -> Unit) -> DiscoveryOperation)?,
+    private val postMain: (() -> Unit) -> Unit,
+    private val isMain: () -> Boolean,
+    private val closeClient: () -> Unit = {},
+) : ViewModel() {
+    private constructor(runtime: EntryDiscoveryRuntime) : this(
+        runtime.client != null, runtime.client?.let { it::discover },
+        { task -> runtime.handler.post(task) },
+        { Looper.myLooper() == Looper.getMainLooper() },
+        { runtime.client?.close() },
+    )
+    constructor() : this(EntryDiscoveryRuntime())
     private val reducer = DiscoveryState()
     private var operation: DiscoveryOperation? = null
     private var currentTicket: DiscoveryTicket? = null
@@ -35,11 +44,11 @@ class OrganisationEntryViewModel(application: Application) : AndroidViewModel(ap
     // The one-tap Community entry: its own fence, so an obsolete answer can neither sign in nor publish.
     private var quickOperation: DiscoveryOperation? = null
     private var quickTicket: Any? = null
-    var state by mutableStateOf(OrganisationEntryState(configured = configuration != null))
+    var state by mutableStateOf(OrganisationEntryState(configured = configured))
         private set
 
-    init { if (configuration == null) present(DiscoveryFailure.NotConfigured) else publish() }
-    private fun requireMain() { check(Looper.myLooper() == Looper.getMainLooper()) }
+    init { if (!configured) present(DiscoveryFailure.NotConfigured) else publish() }
+    private fun requireMain() { check(isMain()) }
     fun activate(owner: Any) {
         requireMain(); if (cleared) return
         activeOwner = owner; publish()
@@ -47,26 +56,28 @@ class OrganisationEntryViewModel(application: Application) : AndroidViewModel(ap
     fun deactivate(owner: Any) {
         requireMain(); if (activeOwner !== owner) return
         activeOwner = null; fenceWork(); fenceQuickEntry(); reducer.reset()
-        if (configuration == null) present(DiscoveryFailure.NotConfigured) else publish()
+        if (!configured) present(DiscoveryFailure.NotConfigured) else publish()
     }
     fun updateSlug(value: String) {
         requireMain(); if (cleared || value == state.organisationSlug) return
         fenceWork(); reducer.reset(); state = state.copy(organisationSlug = value)
-        if (configuration == null) present(DiscoveryFailure.NotConfigured) else publish()
+        if (!configured) present(DiscoveryFailure.NotConfigured) else publish()
     }
-    fun lookup() {
+    fun lookup(onAttemptStarted: () -> Unit = {}) {
         requireMain(); if (cleared || !state.canLookup) return
-        val ownedClient = client ?: return
+        val ownedDiscover = discover ?: return
         val owner = activeOwner ?: return
         val query = state.normalizedQuery ?: return
+        onAttemptStarted()
+        state = state.copy(quickEntryError = null)
         // One discovery at a time on the shared client: a search supersedes a running one-tap entry.
         fenceQuickEntry()
         fenceWork()
         val ticket = reducer.begin(); currentTicket = ticket
         val capturedLifecycle = lifecycleId
         publish()
-        val returned = ownedClient.discover(query) { outcome ->
-            mainHandler.post {
+        val returned = ownedDiscover(query) { outcome ->
+            postMain {
                 if (!cleared && activeOwner === owner && lifecycleId == capturedLifecycle && currentTicket === ticket) {
                     currentTicket = null; operation = null
                     reducer.receive(outcome, ticket); publish()
@@ -85,14 +96,16 @@ class OrganisationEntryViewModel(application: Application) : AndroidViewModel(ap
      */
     fun startCommunityAccess(
         prompt: AuthPrompt? = null,
+        onAttemptStarted: () -> Unit = {},
         onVerified: (AnonymousOrganisationMetadata, AuthPrompt?) -> Unit,
     ) {
         requireMain(); if (cleared || state.quickEntryBusy) return
+        onAttemptStarted()
         state = state.copy(quickEntryError = null)
         communityOrganisation(reducer.value)?.let { known -> onVerified(known, prompt); return }
-        val ownedClient = client
+        val ownedDiscover = discover
         val owner = activeOwner
-        if (ownedClient == null || owner == null) {
+        if (ownedDiscover == null || owner == null) {
             state = state.copy(quickEntryError = discoveryMessageId(AnonymousDiscoveryState.Unavailable(DiscoveryFailure.NotConfigured)))
             return
         }
@@ -100,9 +113,9 @@ class OrganisationEntryViewModel(application: Application) : AndroidViewModel(ap
         if (state.isLoading) { fenceWork(); reducer.cancel(); publish() }
         val ticket = Any(); quickTicket = ticket
         state = state.copy(quickEntryBusy = true, quickEntryPrompt = prompt)
-        val returned = ownedClient.discover(DiscoveryQuery.Slug(COMMUNITY_SLUG)) { outcome ->
-            mainHandler.post {
-                if (cleared || activeOwner !== owner || quickTicket !== ticket) return@post
+        val returned = ownedDiscover(DiscoveryQuery.Slug(COMMUNITY_SLUG)) { outcome ->
+            postMain {
+                if (cleared || activeOwner !== owner || quickTicket !== ticket) return@postMain
                 quickTicket = null; quickOperation = null
                 state = state.copy(quickEntryBusy = false, quickEntryPrompt = null)
                 when (val resolution = communityResolution(outcome)) {
@@ -115,6 +128,9 @@ class OrganisationEntryViewModel(application: Application) : AndroidViewModel(ap
         if (!cleared && activeOwner === owner && quickTicket === ticket) quickOperation = returned
         else returned.cancel()
     }
+    fun clearQuickEntryError() {
+        requireMain(); if (!cleared) state = state.copy(quickEntryError = null)
+    }
     fun cancelCommunityAccess() {
         requireMain(); if (cleared) return
         fenceQuickEntry()
@@ -126,7 +142,7 @@ class OrganisationEntryViewModel(application: Application) : AndroidViewModel(ap
     fun clear() {
         requireMain(); if (cleared) return
         fenceWork(); fenceQuickEntry(); reducer.reset(); state = state.copy(organisationSlug = "", quickEntryError = null)
-        if (configuration == null) present(DiscoveryFailure.NotConfigured) else publish()
+        if (!configured) present(DiscoveryFailure.NotConfigured) else publish()
     }
     fun select(organisationId: String) {
         requireMain(); if (cleared || activeOwner == null) return
@@ -146,7 +162,7 @@ class OrganisationEntryViewModel(application: Application) : AndroidViewModel(ap
     }
     private fun publish() {
         requireMain()
-        state = state.copy(discovery = reducer.value, configured = configuration != null && !cleared, active = activeOwner != null && !cleared)
+        state = state.copy(discovery = reducer.value, configured = configured && !cleared, active = activeOwner != null && !cleared)
     }
     private fun present(failure: DiscoveryFailure) {
         fenceWork(); val ticket = reducer.begin()
@@ -154,7 +170,7 @@ class OrganisationEntryViewModel(application: Application) : AndroidViewModel(ap
     }
     override fun onCleared() {
         requireMain(); cleared = true; activeOwner = null; fenceWork(); fenceQuickEntry(); reducer.reset(); publish()
-        client?.close()
+        closeClient()
         super.onCleared()
     }
 
@@ -260,4 +276,10 @@ class OrganisationEntryViewModel(application: Application) : AndroidViewModel(ap
             else -> null
         }
     }
+}
+
+/** Production-only Android wiring; host tests exercise the same ownership logic without a Looper. */
+private class EntryDiscoveryRuntime {
+    val client = DeploymentConfiguration.read().discovery?.let { CoreDiscoveryClient(it) }
+    val handler = Handler(Looper.getMainLooper())
 }

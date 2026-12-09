@@ -47,6 +47,12 @@ class KoderaSignInService private constructor(
     /** Bumped on every sign-in and sign-out, so a refresh that finishes afterwards cannot resurrect state. */
     private var generation = 0L
     private var signingIn = false
+    private var runningAttempt: SignInAttempt? = null
+    private var preCancelled: SignInAttempt? = null
+    private var runningCancelled = false
+    private var lastAttempt: SignInAttempt? = null
+    private var lastAttemptStored = false
+    private var attemptStored = false
     /**
      * A wipe failed in this process: the stored copy left behind belongs to a session whose end was
      * reported already, so wiping it again ends nothing new.
@@ -110,16 +116,47 @@ class KoderaSignInService private constructor(
 
     override fun signInAccepted(issuer: String): AcceptedOwner = signInAccepted(issuer, null)
 
-    override fun signInAccepted(issuer: String, prompt: AuthPrompt?): AcceptedOwner {
-        val admitted = configuration.admit(issuer)
+    override fun signInAccepted(issuer: String, prompt: AuthPrompt?): AcceptedOwner =
+        signInAccepted(issuer, prompt, SignInAttempt())
+
+    override fun cancelSignIn(attempt: SignInAttempt): Boolean = synchronized(lock) {
+        if (runningAttempt === attempt) {
+            if (attemptStored) return@synchronized false
+            runningCancelled = true
+        } else {
+            if (lastAttempt === attempt) return@synchronized !lastAttemptStored
+            preCancelled = attempt
+        }
+        backend.cancelAuthorization(attempt)
+        true
+    }
+
+    private fun ensureNotCancelled(attempt: SignInAttempt) {
+        if ((runningAttempt === attempt && runningCancelled) || preCancelled === attempt) {
+            throw SignInException(SignInFailure.CANCELLED)
+        }
+    }
+
+    override fun signInAccepted(issuer: String, prompt: AuthPrompt?, attempt: SignInAttempt): AcceptedOwner {
         synchronized(lock) {
+            if (preCancelled === attempt) {
+                preCancelled = null
+                lastAttempt = attempt
+                lastAttemptStored = false
+                throw SignInException(SignInFailure.CANCELLED)
+            }
             if (signingIn) throw SignInException(SignInFailure.IN_PROGRESS)
             signingIn = true
+            runningAttempt = attempt
+            runningCancelled = false
+            attemptStored = false
         }
         return try {
+            val admitted = configuration.admit(issuer)
             wipeHeld()?.send()
             awaitRevocation()
-            val grant = try { backend.authorize(admitted, configuration, prompt) } catch (error: BackendException) {
+            synchronized(lock) { ensureNotCancelled(attempt) }
+            val grant = try { backend.authorize(admitted, configuration, prompt, attempt) } catch (error: BackendException) {
                 throw SignInException(when (error.failure) {
                     BackendFailure.CANCELLED -> SignInFailure.CANCELLED
                     BackendFailure.UNAVAILABLE -> SignInFailure.IDENTITY_UNAVAILABLE
@@ -129,9 +166,11 @@ class KoderaSignInService private constructor(
             // Dropped, never revoked: see the revocation policy above.
             if (grant.issuer != admitted.issuer) throw SignInException(SignInFailure.REFUSED)
             val accepted = synchronized(lock) {
+                ensureNotCancelled(attempt)
                 generation++
                 try {
                     persist(grant)
+                    attemptStored = true
                     this.grant = grant
                     this.admitted = admitted
                     leftover = false // the stored copy is now this session's
@@ -144,7 +183,14 @@ class KoderaSignInService private constructor(
             }
             accepted ?: throw SignInException(SignInFailure.STORAGE)
         } finally {
-            synchronized(lock) { signingIn = false }
+            synchronized(lock) {
+                lastAttempt = attempt
+                lastAttemptStored = attemptStored
+                runningAttempt = null
+                runningCancelled = false
+                if (preCancelled === attempt) preCancelled = null
+                signingIn = false
+            }
         }
     }
 

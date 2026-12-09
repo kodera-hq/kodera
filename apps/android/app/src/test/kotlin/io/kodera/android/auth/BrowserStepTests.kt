@@ -1,5 +1,6 @@
 package io.kodera.android.auth
 
+import io.kodera.android.client.SignInAttempt
 import io.kodera.android.client.BackendException
 import io.kodera.android.client.BackendFailure
 import org.junit.Assert.assertEquals
@@ -13,6 +14,64 @@ import java.util.concurrent.TimeUnit
 import kotlin.concurrent.thread
 
 class BrowserStepTests {
+    @Test fun preCancelledAttemptCannotClaimOrOpenTheBrowser() {
+        val step = BrowserStep<String>()
+        val attempt = SignInAttempt()
+        assertTrue(step.cancel(attempt))
+        assertEquals(BackendFailure.CANCELLED, failure { step.claim(attempt) })
+        assertNotNull(step.claim(SignInAttempt()))
+    }
+
+    @Test fun cancelAfterWorkerCheckIsRecheckedAtMainThreadPresentation() {
+        val step = BrowserStep<String>()
+        val attempt = SignInAttempt()
+        val claim = checkNotNull(step.claim(attempt))
+        step.ensureLive(claim)
+        assertTrue(step.cancel(attempt))
+        var opens = 0
+        assertEquals(BackendFailure.CANCELLED, failure { step.presentIfLive(claim) { opens++ } })
+        assertEquals(0, opens)
+        step.release(claim)
+        assertNotNull(step.claim(SignInAttempt()))
+    }
+
+    @Test fun cancelAndClaimRacingLeaveNoLiveClaim() {
+        repeat(100) {
+            val step = BrowserStep<String>()
+            val attempt = SignInAttempt()
+            val gate = CountDownLatch(1)
+            var claim: BrowserStep.Claim<String>? = null
+            var refused: BackendFailure? = null
+            val claiming = thread {
+                gate.await()
+                refused = failure { claim = step.claim(attempt) }
+            }
+            val cancelling = thread { gate.await(); step.cancel(attempt) }
+            gate.countDown()
+            claiming.join(5000); cancelling.join(5000)
+            assertFalse(claiming.isAlive); assertFalse(cancelling.isAlive)
+            assertTrue(refused == BackendFailure.CANCELLED || claim?.cancelled == true)
+        }
+    }
+
+    @Test fun cancellationWaitsForAnAdmittedPresentationAndFencesLaterOnes() {
+        val step = BrowserStep<String>()
+        val attempt = SignInAttempt()
+        val claim = checkNotNull(step.claim(attempt))
+        val presenting = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val cancelled = CountDownLatch(1)
+        val opening = thread {
+            step.presentIfLive(claim) { presenting.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
+        }
+        assertTrue(presenting.await(5, TimeUnit.SECONDS))
+        val cancelling = thread { step.cancel(attempt); cancelled.countDown() }
+        try { assertFalse(cancelled.await(50, TimeUnit.MILLISECONDS)) } finally { release.countDown() }
+        opening.join(5000); cancelling.join(5000)
+        assertTrue(claim.cancelled)
+        assertEquals(BackendFailure.CANCELLED, failure { step.presentIfLive(claim) { error("opened after cancellation") } })
+    }
+
     /** The failure [block] ended with, or null when it returned. */
     private fun failure(block: () -> Unit): BackendFailure? =
         try { block(); null } catch (error: BackendException) { error.failure }
