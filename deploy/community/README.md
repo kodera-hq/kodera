@@ -231,7 +231,7 @@ verify app.kodera.io. Publish signing-fingerprint rotations before distributing
 builds signed with the new key. The web host must serve the Android sub-path
 through the web client's dedicated fallback route (or an equivalent static page),
 never the web sign-in callback. That page discards the query and asks the member
-to return to the app and tap Try again without exchanging or forwarding the grant.
+to close the tab, return to the Kodera app and try again without exchanging or forwarding the grant.
 Serve `/espace/callback/android` with `Referrer-Policy: no-referrer` and
 `Cache-Control: no-store`; the single-origin Caddyfile enforces these headers. An external static host must
 apply them too; the repository static server already does.

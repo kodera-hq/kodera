@@ -1051,7 +1051,7 @@ describe('actual source static-serving boundary', { concurrent: false }, () => {
 
 // Finite real-source controls. The production file is read and hash-checked only;
 // each executable variant is an owned temporary exact copy, never a fake server.
-const PRISTINE_SHA = '9daac4d6e01ed63a7c8395b63397ecdfb52fcf0ef65ce799b4bedd4385e8a597'
+const PRISTINE_SHA = '7a6f7749a521baf5b992cb0511055ddfcee48095a6713d983fad540a2e14def9'
 type Scenario =
   | 'referrer'
   | 'permissions-policy'
