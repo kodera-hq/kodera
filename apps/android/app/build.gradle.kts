@@ -3,6 +3,7 @@ import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
+    id("io.github.takahirom.roborazzi")
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
@@ -55,6 +56,17 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            all { test ->
+                // The exported Compose host is debug-only; release keeps its existing host tests.
+                if (test.name == "testReleaseUnitTest") {
+                    test.exclude("io/kodera/android/snapshots/WitnessSnapshotTests*", "io/kodera/android/snapshots/ComposeHarnessTests*")
+                }
+            }
+        }
+    }
     buildFeatures {
         compose = true
         buildConfig = true
@@ -63,6 +75,11 @@ android {
 
 kotlin {
     compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }
+}
+
+roborazzi {
+    outputDir.set(file("src/test/snapshots"))
+    compare { outputDir.set(file("build/outputs/snapshot-comparisons")) }
 }
 
 dependencies {
@@ -80,4 +97,10 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.16.1")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi:1.79.0")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-compose:1.79.0")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-junit-rule:1.79.0")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }
