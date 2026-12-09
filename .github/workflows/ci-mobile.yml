@@ -44,14 +44,21 @@ jobs:
           echo "${XCODEGEN_SHA256}  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      # The generated workspace resolves packages only from the committed lock
+      # (swiftpm/Package.resolved); every xcodebuild below refuses to move it.
       - name: Unsigned simulator build of the app
         working-directory: apps/ios
         run: |
           test ! -e Config/Local.xcconfig && test ! -L Config/Local.xcconfig
           xcodegen generate --spec project.yml
+          lock=Kodera.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+          mkdir -p "$(dirname "$lock")"
+          cp swiftpm/Package.resolved "$lock"
           xcodebuild -project Kodera.xcodeproj -scheme Kodera \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
             -destination 'generic/platform=iOS Simulator' \
             build CODE_SIGNING_ALLOWED=NO
+          cmp swiftpm/Package.resolved "$lock"
       # Snapshot references need one device model and one runtime. Both hosted
       # test steps use the simulator this step resolves: the named model on the
       # runtime of the pinned Xcode's simulator SDK, created when absent. There
@@ -89,6 +96,7 @@ jobs:
         working-directory: apps/ios
         run: |
           xcodebuild -project Kodera.xcodeproj -scheme KoderaAppTests \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
             -destination "platform=iOS Simulator,id=$KODERA_SIMULATOR_ID" \
             -skip-testing:KoderaAppTests/AppSessionModelTests \
             test CODE_SIGNING_ALLOWED=NO KODERA_OFFLINE_ACCESS=NO
@@ -98,6 +106,7 @@ jobs:
           results="$RUNNER_TEMP/app-session-results"
           mkdir "$results"
           xcodebuild -project Kodera.xcodeproj -scheme KoderaAppTests \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
             -destination "platform=iOS Simulator,id=$KODERA_SIMULATOR_ID" \
             -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1 \
             -resultBundlePath "$results/run.xcresult" \
@@ -112,6 +121,7 @@ jobs:
         working-directory: apps/ios
         run: |
           xcodebuild -project Kodera.xcodeproj -scheme Kodera \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
             -configuration Release -destination 'generic/platform=iOS Simulator' \
             build CODE_SIGNING_ALLOWED=NO
 

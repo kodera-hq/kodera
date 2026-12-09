@@ -110,6 +110,9 @@ fresh() {
   # Tracked files only: a developer's untracked Local.xcconfig is not under test.
   cp "$root/Config/Kodera.xcconfig" "$root/Config/Local.xcconfig.example" "$root/Config/ExportOptions.plist" "$work/Config/"
   cp "$root/project.yml" "$work/project.yml"
+  if [ -d "$work/swiftpm" ]; then rm -r -- "$work/swiftpm"; fi
+  mkdir "$work/swiftpm"
+  cp "$root/swiftpm/Package.resolved" "$work/swiftpm/Package.resolved"
   # Manifests and sources only: build products and resolved dependencies are not under test.
   if [ -d "$work/packages" ]; then rm -r -- "$work/packages"; fi
   for package in "$root"/packages/*/; do
@@ -800,6 +803,50 @@ fresh; edit_project $'        excludes:\n          - "**/__Snapshots__/**"\n' ""
 expect_refusal "snapshot references copied into the test bundle" 1 \
   "project.yml KoderaAppTests sources must exclude \"**/__Snapshots__/**\", or two suites recording the same file name fail the build"
 
+fresh; edit_project $'        excludes:\n          - "**/__Snapshots__/**"\n' $'        excludes:\n        includes:\n          - "**/__Snapshots__/**"\n'
+expect_refusal "the snapshot pattern outside the excludes list" 1 \
+  "project.yml KoderaAppTests sources must exclude \"**/__Snapshots__/**\", or two suites recording the same file name fail the build"
+
+fresh; edit_project $'    exactVersion: 1.19.7\nsettings:' $'    exactVersion: 1.19.7\n  swift-collections:\n    url: https://github.com/apple/swift-collections\n    from: 1.1.0\nsettings:'
+expect_refusal "a hyphenated remote package pinned by a range" 1 \
+  "project.yml package swift-collections must be pinned with exactVersion only"
+
+fresh; edit_project $'    exactVersion: 1.19.7\nsettings:' $'    exactVersion: 1.19.7\n  Collections:\n    github: apple/swift-collections\n    from: 1.1.0\nsettings:'
+expect_refusal "a github: remote package pinned by a range" 1 \
+  "project.yml package Collections must be pinned with exactVersion only"
+
+fresh; edit_project "    exactVersion: 1.19.7" "    exactVersion:"
+expect_refusal "an empty exactVersion" 1 \
+  "project.yml package SnapshotTesting has an empty exactVersion"
+
+fresh; edit_project $'    exactVersion: 1.19.7\nsettings:' $'    exactVersion: 1.19.7\n  swift-collections:\n    url: https://github.com/apple/swift-collections\n    exactVersion: 1.1.0\nsettings:'
+expect_refusal "an exactly pinned package missing from the workspace lock" 1 \
+  "swiftpm/Package.resolved has no pin for swift-collections (project.yml package swift-collections)"
+
+fresh; rm -- "$work/swiftpm/Package.resolved"
+expect_refusal "a missing workspace lock" 1 \
+  "swiftpm/Package.resolved is missing; it locks the generated workspace's package graph (see docs/DEVELOPMENT.md)"
+
+# edit_lock OLD NEW — replaces exactly one occurrence in the copied workspace lock.
+edit_lock() {
+  python3 - "$work/swiftpm/Package.resolved" "$1" "$2" <<'PY'
+import sys
+path, old, new = sys.argv[1:]
+text = open(path, encoding="utf-8").read()
+if text.count(old) != 1:
+    sys.exit(f"edit_lock: {old!r} occurs {text.count(old)} times in the lock")
+open(path, "w", encoding="utf-8").write(text.replace(old, new))
+PY
+}
+
+fresh; edit_lock '"version" : "1.19.7"' '"version" : "1.19.6"'
+expect_refusal "a workspace lock disagreeing with the snapshot exactVersion" 1 \
+  "swiftpm/Package.resolved pins swift-snapshot-testing 1.19.6, but project.yml package SnapshotTesting has exactVersion 1.19.7"
+
+fresh; edit_lock '"revision" : "050f1a346fbbac0ca2cfb15a95274f7bd1cf0ccf",' '"branch" : "main", "revision" : "050f1a346fbbac0ca2cfb15a95274f7bd1cf0ccf",'
+expect_refusal "a workspace lock pin following a branch" 1 \
+  "swiftpm/Package.resolved pin 'swift-syntax' must name a released version and its exact revision"
+
 # ── could not look ─────────────────────────────────────────────────────────
 # expect_unreadable LABEL — after the mutation was applied.
 expect_unreadable() {
@@ -840,6 +887,6 @@ fresh
 expect_clean "the copy passes again once restored"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=149
+expected_cases=157
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

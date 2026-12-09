@@ -75,12 +75,13 @@ The monorepo `../../../.github/workflows/ci-mobile.yml` runs all three Swift pac
 `KoderaAppTests` carries a snapshot harness built on [swift-snapshot-testing](https://github.com/pointfreeco/swift-snapshot-testing). Every snapshot goes through `AppTests/Snapshots/KoderaSnapshot.swift`, which fixes the precision (0.99 per pixel, 0.98 perceptual), the display scale (3x) and the record mode. `WitnessSnapshotTests` snapshots the monogram tile in the three variants every UI pull request captures: `dark`, `light` and `large` (Accessibility Extra Large, dark). From wave V2 on, UI pull requests add snapshot suites for their screens in the same way.
 
 - **References** live in `__Snapshots__/<Suite>/<test>.<variant>.png` next to the test file. They are read from the source tree, never from the test bundle: `project.yml` excludes `**/__Snapshots__/**` from `KoderaAppTests`, otherwise two suites recording the same file name fail the build with "Multiple commands produce".
-- **Device.** References are recorded and verified on an iPhone 17 Pro simulator, the model CI pins. Another model fails the comparison; never loosen the precision to make it pass.
+- **Canvas.** Each variant has its own fixed canvas: the scaled tile plus 8 pt. A one-point layout change then moves enough of the image to fail all three variants at 0.99; one large shared canvas dilutes it below the threshold in `dark` and `light`.
+- **Device and toolchain.** References are recorded on the CI pin: Xcode 26.3, its iOS simulator runtime, and an iPhone 17 Pro simulator. Another model or runtime can fail the comparison; never loosen the precision to make it pass, re-record on the pin instead. The witness references in the tree were recorded on Xcode 27.2 with the iOS 26.5 runtime, because Xcode 26.3 is not installed on the machine that recorded them; the first CI run on the pin verifies them, and they are re-recorded on the pin if it fails.
 - **Recording is local only.** With `SNAPSHOT_RECORD=1` in the test runner's environment the suite records every reference and fails, to be run again in normal mode. Without it, a missing reference is a failure and nothing is written. The CI step refuses to run with the variable set.
 - **Metadata.** The recorder strips the `tEXt`, `iTXt`, `zTXt`, `eXIf`, `caBX` and `dSIG` chunks, which `check-vendor-attribution.py` refuses; `check-app-resources.py` refuses them in any `AppTests/**/__Snapshots__/` PNG, and refuses a reference that is not a well-formed PNG.
 
 ```sh
-# Record (local only), then verify; $UDID is an existing iPhone 17 Pro simulator.
+# Record (local only), then verify; $UDID is an iPhone 17 Pro simulator on Xcode 26.3's runtime.
 TEST_RUNNER_SNAPSHOT_RECORD=1 xcodebuild -project Kodera.xcodeproj -scheme KoderaAppTests \
   -destination "platform=iOS Simulator,id=$UDID" \
   -only-testing:KoderaAppTests/WitnessSnapshotTests test CODE_SIGNING_ALLOWED=NO
@@ -102,7 +103,7 @@ Approved test dependency (founder decision, 2026-12-09). It is declared in `proj
 | swift-issue-reporting | 2.1.2 | `b23bb4493c439d3e05152bc167014235ba3d47fc` | MIT | Required by swift-custom-dump; not built |
 | swift-syntax | 604.0.0 | `050f1a346fbbac0ca2cfb15a95274f7bd1cf0ccf` | Apache-2.0 | Required by the package manifest (`509.0.0..<605.0.0`); not built |
 
-SwiftPM resolves the transitive packages even though `KoderaAppTests` builds only `SnapshotTesting`, which has no dependency of its own. `Kodera.xcodeproj` is generated and ignored, so its `Package.resolved` is not committed: the transitive versions above are what a resolution produced on 2026-12-09 and can move within their ranges. Measured on a cold DerivedData: package resolution 7 s before, 35 s after; checkouts +34.9 MB (snapshot-testing 19.5 MB, swift-syntax 12.4 MB, issue-reporting 2.1 MB, custom-dump 0.9 MB); the global SwiftPM repository cache +121.8 MB; the hosted test bundle +2.8 MB (17.1 to 19.9 MB). `scripts/ci/check-licenses.py` reads only the root `package-lock.json`, so this table is the licence evidence.
+SwiftPM resolves the transitive packages even though `KoderaAppTests` builds only `SnapshotTesting`, which has no dependency of its own. `Kodera.xcodeproj` is generated and ignored, so the whole resolved graph (AppAuth 3.0.0 and the four packages above, each at its exact revision) is locked in the committed `swiftpm/Package.resolved`. CI copies it into the generated workspace and every `xcodebuild` runs with `-disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile`, so a version cannot move without a reviewed change to the lock; a lock missing a package fails with "an out-of-date resolved file was detected". `check-app-resources.py` refuses a missing lock, a pin without a released version and exact revision, and a remote package whose locked version differs from its `exactVersion`. To move a version, change `exactVersion` and the lock together. The lock has no `originHash`: Xcode 27.2 accepts it without one and leaves it byte-identical, and CI's `cmp` after its first build proves the same on Xcode 26.3. Measured on a cold DerivedData: package resolution 7 s before, 35 s after; checkouts +34.9 MB (snapshot-testing 19.5 MB, swift-syntax 12.4 MB, issue-reporting 2.1 MB, custom-dump 0.9 MB); the global SwiftPM repository cache +121.8 MB; the hosted test bundle +2.8 MB (17.1 to 19.9 MB). `scripts/ci/check-licenses.py` reads only the root `package-lock.json`, so this table is the licence evidence.
 
 ## Actual App model harness
 
@@ -116,10 +117,10 @@ Local qualification may explicitly use installed Xcode 27.1; CI remains pinned t
 export DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer
 test ! -e Config/Local.xcconfig && test ! -L Config/Local.xcconfig
 xcodegen generate --spec project.yml
-# In this NEW isolated checkout only, stage the unchanged committed lock metadata.
+# In this NEW isolated checkout only, stage the committed workspace lock (the whole graph, not the KoderaAuth one).
 mkdir -p Kodera.xcodeproj/project.xcworkspace/xcshareddata/swiftpm
-cp packages/KoderaAuth/Package.resolved Kodera.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
-cmp packages/KoderaAuth/Package.resolved Kodera.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+cp swiftpm/Package.resolved Kodera.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+cmp swiftpm/Package.resolved Kodera.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
 git check-ignore -v Kodera.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
 # Confirm the generated destination is untracked and all paths are owned, contained and non-symlinks.
 # Set A2_DEVICE_UDID to that single selected existing Shutdown iPhone.
@@ -137,7 +138,7 @@ xcrun xcresulttool get test-results summary --path "$A2_RESULTS/run.xcresult" > 
 xcrun xcresulttool get test-results tests --path "$A2_RESULTS/run.xcresult" > "$A2_RESULTS/tests.json"
 ```
 
-Never copy packages, checkouts, artifacts, private configuration or old workspace metadata. Record source/destination lock hashes and byte equality; a lock schema/originHash/graph mismatch stops the attempt without rewriting it or resolving packages. Shut down only the selected device if this invocation booted it, and release every fixture gate/whole worker before cleanup. Preserve all logs and result bundles.
+Never copy packages, checkouts, artifacts, private configuration or old workspace metadata. Record source/destination lock hashes and byte equality before and after the run; a lock schema/graph mismatch stops the attempt without rewriting it or resolving packages. Shut down only the selected device if this invocation booted it, and release every fixture gate/whole worker before cleanup. Preserve all logs and result bundles.
 
 Run the same checked-in result validator that mobile CI uses, including its refusal tests:
 
