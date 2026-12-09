@@ -2,6 +2,9 @@ package io.kodera.android.auth
 
 import io.kodera.android.client.BackendException
 import io.kodera.android.client.BackendFailure
+import io.kodera.android.client.MatrixClientException
+import io.kodera.android.client.MatrixRoomClient
+import io.kodera.android.client.SignInConfiguration
 import io.kodera.android.domain.LoopbackPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
@@ -20,6 +23,35 @@ private fun refusal(block: () -> Unit): BackendFailure? =
 
 class AppAuthChecksTests {
     private val issuer = url(ConnectionPolicy.HTTPS, "id.kodera.test/realms/acme-sa")
+
+    @Test fun testNativeMatrixCallbackPassesBrowserAdmissionAndRoundTrips() {
+        val request = MatrixRoomClient.buildSsoRedirectRequest(
+            url("https", "chat.kodera.test"), loopback = LoopbackPolicy.REFUSE,
+        )
+        AppAuthChecks.checkMatrixSsoRequest(request, LoopbackPolicy.REFUSE)
+        assertEquals(SignInConfiguration.REDIRECT_URI + "?state=" + request.state, request.callbackUri)
+        val grant = MatrixRoomClient.consumeSsoCallbackUri("${request.callbackUri}&loginToken=single-use", request.state)
+        assertEquals("single-use", grant.loginToken)
+        assertEquals(SignInConfiguration.REDIRECT_URI, grant.redactedCallbackUri)
+    }
+
+    @Test fun testBrowserAdmissionRejectsAlteredMatrixCallbackOrState() {
+        val request = MatrixRoomClient.buildSsoRedirectRequest(
+            url("https", "chat.kodera.test"), loopback = LoopbackPolicy.REFUSE,
+        )
+        for (altered in listOf(
+            request.copy(callbackUri = SignInConfiguration.REDIRECT_URI + "-other?state=" + request.state),
+            request.copy(callbackUri = url("https", "app.kodera.test/oauth2redirect") + "?state=" + request.state),
+            request.copy(callbackUri = request.callbackUri + "&state=duplicate"),
+            request.copy(callbackUri = request.callbackUri + "&loginToken=stale"),
+            request.copy(state = "another_state_0123456789abcdef"),
+            request.copy(ssoRedirectUrl = request.ssoRedirectUrl + "&extra=1"),
+        )) {
+            assertThrows(MatrixClientException::class.java) {
+                AppAuthChecks.checkMatrixSsoRequest(altered, LoopbackPolicy.REFUSE)
+            }
+        }
+    }
 
     // PKCE
 

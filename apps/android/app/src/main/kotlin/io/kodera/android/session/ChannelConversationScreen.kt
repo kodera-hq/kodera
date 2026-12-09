@@ -61,6 +61,8 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
@@ -134,6 +136,8 @@ data class ChannelConversationScope(
         }
     }
 }
+
+enum class ConversationTimelineState { LOADING, FAILED, EMPTY, MESSAGES }
 
 /**
  * Session-fenced conversation controller managing a channel's live Matrix timeline,
@@ -234,10 +238,20 @@ class ChannelConversationController(
     var expandedReactionMessageKey by mutableStateOf<String?>(null)
         private set
     @get:StringRes
-    var syncStatusRes by mutableStateOf(R.string.conversation_status_connecting)
+    var syncStatusRes by mutableStateOf(if (transport == null) R.string.conversation_status_offline else R.string.conversation_status_connecting)
         private set
     var isSyncing by mutableStateOf(false)
         private set
+    private var timelineLoadFailed by mutableStateOf(transport == null)
+    private var hasLoadedTimeline by mutableStateOf(false)
+
+    val timelineState: ConversationTimelineState
+        get() = when {
+            timelineLoadFailed -> ConversationTimelineState.FAILED
+            messages.isNotEmpty() -> ConversationTimelineState.MESSAGES
+            isSyncing || !hasLoadedTimeline -> ConversationTimelineState.LOADING
+            else -> ConversationTimelineState.EMPTY
+        }
 
     var isConfidential by mutableStateOf(scope.isConfidential)
         private set
@@ -316,6 +330,7 @@ class ChannelConversationController(
         if (isCleared || !_isForeground.value) return
         val activeTransport = transport
         if (activeTransport == null) {
+            timelineLoadFailed = true
             syncStatusRes = R.string.conversation_status_offline
             return
         }
@@ -325,6 +340,7 @@ class ChannelConversationController(
             bootstrapAttempted = true
             backgroundedDuringBootstrap = false
         }
+        timelineLoadFailed = false
         isSyncing = true
         syncStatusRes = R.string.conversation_status_connecting
         workerExecutor.execute {
@@ -359,6 +375,8 @@ class ChannelConversationController(
                         reducer.messages()
                     }
                     messages = snapshot
+                    hasLoadedTimeline = true
+                    timelineLoadFailed = false
                     plaintextAllowed = isConfidential == false && boot.initialBatch.plaintextAllowedRooms.contains(boot.roomId)
                     syncStatusRes = if (plaintextAllowed) R.string.conversation_status_live else R.string.conversation_status_secure_transport_required
                     if (shouldCatchUpAfterSso) {
@@ -366,6 +384,7 @@ class ChannelConversationController(
                     }
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
+                    timelineLoadFailed = true
                     syncStatusRes = R.string.conversation_status_offline
                 }
             }
@@ -376,6 +395,7 @@ class ChannelConversationController(
         if (isCleared || !_isForeground.value) return
         val activeTransport = transport
         if (activeTransport == null) {
+            timelineLoadFailed = true
             syncStatusRes = R.string.conversation_status_offline
             return
         }
@@ -392,6 +412,7 @@ class ChannelConversationController(
             bootstrap()
             return
         }
+        timelineLoadFailed = false
         isSyncing = true
         workerExecutor.execute {
             if (isCleared || cycleFence.isInvalidated || !_isForeground.value) {
@@ -452,12 +473,15 @@ class ChannelConversationController(
                         reducer.messages()
                     }
                     messages = snapshot
+                    hasLoadedTimeline = true
+                    timelineLoadFailed = false
                     plaintextAllowed = isConfidential == false && batch.plaintextAllowedRooms.contains(currentRoom)
                     syncStatusRes = if (plaintextAllowed) R.string.conversation_status_live else R.string.conversation_status_secure_transport_required
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
                     plaintextAllowed = false
                     requiresFullSync = true
+                    timelineLoadFailed = true
                     syncStatusRes = R.string.conversation_status_offline
                 }
             }
@@ -571,7 +595,7 @@ class ChannelConversationController(
                         }
                     }.onFailure { failure ->
                         if (failure is MatrixClientException) onTransportFailure(failure)
-                        syncStatusRes = R.string.conversation_status_offline
+                        syncStatusRes = R.string.conversation_action_failed
                     }
                 }
             }
@@ -650,7 +674,7 @@ class ChannelConversationController(
                 reducer.messages()
             }
             messages = snapshot
-            syncStatusRes = R.string.conversation_status_offline
+            syncStatusRes = R.string.conversation_action_failed
             return
         }
 
@@ -691,7 +715,7 @@ class ChannelConversationController(
                         reducer.markOptimisticFailed(transactionId)
                         reducer.messages()
                     }
-                    syncStatusRes = R.string.conversation_status_offline
+                    syncStatusRes = R.string.conversation_action_failed
                 }
             }
         }
@@ -796,22 +820,36 @@ fun ChannelConversationScreen(
                 item(key = "header-spacer") {
                     Spacer(modifier = Modifier.heightIn(min = KoderaTokens.Space.s2))
                 }
-                if (controller.messages.isEmpty()) {
+                if (controller.timelineState == ConversationTimelineState.FAILED) {
+                    item(key = "load-error") {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = KoderaTokens.Space.s8)
+                                .semantics { liveRegion = LiveRegionMode.Polite },
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
+                        ) {
+                            Text(stringResource(R.string.conversation_load_error), style = NativeTypography.body, color = palette.ink2)
+                            OutlinedButton(onClick = controller::refreshSync, enabled = !controller.isSyncing) {
+                                Text(stringResource(R.string.conversation_retry_send), color = palette.accentInk)
+                            }
+                        }
+                    }
+                } else if (controller.messages.isEmpty()) {
                     item(key = "empty-state") {
                         Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = KoderaTokens.Space.s8),
+                            modifier = Modifier.fillMaxWidth().padding(vertical = KoderaTokens.Space.s8),
                             contentAlignment = Alignment.Center,
                         ) {
                             Text(
-                                text = stringResource(R.string.conversation_empty_timeline),
+                                text = stringResource(if (controller.timelineState == ConversationTimelineState.EMPTY)
+                                    R.string.conversation_empty_timeline else R.string.conversation_status_connecting),
                                 style = NativeTypography.body,
                                 color = palette.ink3,
                             )
                         }
                     }
-                } else {
+                }
+                if (controller.messages.isNotEmpty()) {
                     items(
                         items = controller.messages,
                         key = { it.key },

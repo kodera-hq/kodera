@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
 import android.provider.Settings
+import androidx.activity.compose.BackHandler
 import androidx.annotation.StringRes
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -19,6 +20,7 @@ import androidx.compose.material3.LocalContentColor
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
+import androidx.compose.runtime.saveable.listSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
@@ -156,8 +158,19 @@ fun SignedInScreen(
     DisposableEffect(Unit) {
         onDispose { if (hostActivity?.isChangingConfigurations != true) currentOnLeaveProximity?.invoke() }
     }
-    var selectedTab by rememberSaveable { mutableStateOf(WorkspaceTab.CHANNELS) }
+    var navigation by rememberSaveable(stateSaver = listSaver<WorkspaceNavigationState, String>(
+        save = { listOf(it.selectedTab.name, it.proximityOrigin.name) },
+        restore = { WorkspaceNavigationState(WorkspaceTab.valueOf(it[0]), WorkspaceTab.valueOf(it[1])) },
+    )) { mutableStateOf(WorkspaceNavigationState()) }
     val conversationTarget = if (activeConversation != null && onCloseChannel != null) activeConversation else null
+    val navigateBack: () -> Unit = {
+        navigation = navigation.back(conversationTarget != null)
+        if (conversationTarget != null) onCloseChannel?.invoke()
+    }
+    BackHandler(enabled = navigation.canGoBack(conversationTarget != null) &&
+        (conversationTarget != null || (member is MemberState.Loaded && workspace != WorkspaceViewState.Hidden))) {
+        navigateBack()
+    }
     AnimatedContent(
         targetState = conversationTarget,
         transitionSpec = {
@@ -174,7 +187,7 @@ fun SignedInScreen(
         if (targetConversation != null && onCloseChannel != null) {
             ChannelConversationScreen(
                 controller = targetConversation,
-                onBack = onCloseChannel,
+                onBack = navigateBack,
             )
             return@AnimatedContent
         }
@@ -196,13 +209,13 @@ fun SignedInScreen(
                         .imePadding(),
                     contentAlignment = Alignment.TopCenter,
                 ) {
-                    when (selectedTab) {
+                    when (navigation.selectedTab) {
                         WorkspaceTab.CHANNELS -> ShellColumn {
                             WorkspaceHeader(member = member, workspace = workspace, onRefresh = onWorkspaceRetry)
                             if (voluntaryProximityController != null) {
                                 ProximityQuickCard(
                                     controller = voluntaryProximityController,
-                                    onOpen = { selectedTab = WorkspaceTab.PROXIMITY },
+                                    onOpen = { navigation = navigation.select(WorkspaceTab.PROXIMITY) },
                                 )
                             }
                             WorkspaceSection(
@@ -295,7 +308,7 @@ fun SignedInScreen(
                         }
                     }
                 }
-                WorkspaceNavigationBar(selected = selectedTab, onSelect = { selectedTab = it })
+                WorkspaceNavigationBar(selected = navigation.selectedTab, onSelect = { navigation = navigation.select(it) })
             }
         }
     }

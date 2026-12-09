@@ -344,9 +344,11 @@
     <string name="workspace_open_channel_action">Open</string>
     <string name="conversation_back_to_channels">Channels</string>
     <string name="conversation_companion_audio_badge">Companion text chat for audio channel</string>
-    <string name="conversation_status_connecting">Synchronising Matrix room…</string>
-    <string name="conversation_status_live">Room synchronised</string>
-    <string name="conversation_status_offline">Matrix sync pending. Draft sends stay queued locally.</string>
+    <string name="conversation_status_connecting">Loading messages…</string>
+    <string name="conversation_status_live">Messages up to date</string>
+    <string name="conversation_status_offline">Unable to load messages.</string>
+    <string name="conversation_action_failed">This action could not be completed. Please try again.</string>
+    <string name="conversation_load_error">This conversation could not be loaded. Try again to see its messages.</string>
     <string name="conversation_empty_timeline">No messages in this room yet.</string>
     <string name="conversation_composer_placeholder">Write a message…</string>
     <string name="conversation_send_action">Send</string>

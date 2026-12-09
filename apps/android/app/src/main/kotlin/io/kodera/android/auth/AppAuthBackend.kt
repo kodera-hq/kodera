@@ -210,11 +210,7 @@ internal class AppAuthBackend(context: Context, private val loopback: LoopbackPo
         } catch (_: DomainFailure) {
             throw MatrixClientException(MatrixClientError.INVALID_INPUT)
         }
-        if (!request.callbackUri.startsWith(SignInConfiguration.REDIRECT_URI) ||
-            !request.ssoRedirectUrl.startsWith("${request.homeserverOrigin}/_matrix/client/v3/login/sso/redirect?")
-        ) {
-            throw MatrixClientException(MatrixClientError.INVALID_INPUT)
-        }
+        AppAuthChecks.checkMatrixSsoRequest(request, loopback)
         val claim = browser.claim() ?: throw MatrixClientException(MatrixClientError.IDENTITY_UNAVAILABLE)
         return try {
             val endpointUri = Uri.parse("${request.homeserverOrigin}/_matrix/client/v3/login/sso/redirect")

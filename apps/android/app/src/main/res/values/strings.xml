@@ -344,9 +344,11 @@
     <string name="workspace_open_channel_action">Ouvrir</string>
     <string name="conversation_back_to_channels">Canaux</string>
     <string name="conversation_companion_audio_badge">Salon écrit associé au canal audio</string>
-    <string name="conversation_status_connecting">Synchronisation du salon Matrix…</string>
-    <string name="conversation_status_live">Salon synchronisé</string>
-    <string name="conversation_status_offline">Synchronisation Matrix en attente. Vos brouillons restent en file locale.</string>
+    <string name="conversation_status_connecting">Chargement des messages…</string>
+    <string name="conversation_status_live">Messages à jour</string>
+    <string name="conversation_status_offline">Impossible de charger les messages.</string>
+    <string name="conversation_action_failed">Cette action n’a pas pu aboutir. Réessayez.</string>
+    <string name="conversation_load_error">Cette conversation n’a pas pu être chargée. Réessayez pour voir ses messages.</string>
     <string name="conversation_empty_timeline">Aucun message dans ce salon pour le moment.</string>
     <string name="conversation_composer_placeholder">Écrire un message…</string>
     <string name="conversation_send_action">Envoyer</string>

@@ -17,6 +17,8 @@ import io.kodera.android.domain.ChannelKind
 import io.kodera.android.domain.ChannelRoomState
 import io.kodera.android.domain.NativeCallWake
 import io.kodera.android.domain.NativeRingPhase
+import io.kodera.android.R
+import java.util.concurrent.Executor
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -131,6 +133,72 @@ class NativeCallConversationTests {
         transport.failure = null; controller.bootstrap(); assertEquals(1, syncs)
         controller.clear(); controller.refreshSync(); controller.updateChannelSecurity(true)
         assertEquals(1, syncs); assertEquals(0, securityChanges)
+    }
+
+    @Test fun failedInitialLoadShowsErrorAndRetryCanConfirmAnEmptyConversation() {
+        val transport = ConversationCallTransport().apply { failure = MatrixClientError.IDENTITY_UNAVAILABLE }
+        val queue = mutableListOf<Runnable>()
+        val controller = ChannelConversationController(scope(), transport, workerExecutor = Executor { queue += it })
+        assertEquals(ConversationTimelineState.LOADING, controller.timelineState)
+        controller.bootstrap()
+        assertTrue(controller.isSyncing)
+        assertEquals(ConversationTimelineState.LOADING, controller.timelineState)
+        queue.removeAt(0).run()
+        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
+        assertEquals(R.string.conversation_status_offline, controller.syncStatusRes)
+        assertFalse(controller.isSyncing)
+        assertFalse(controller.canSend)
+        transport.failure = null
+        controller.refreshSync()
+        assertEquals(ConversationTimelineState.LOADING, controller.timelineState)
+        queue.removeAt(0).run()
+        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        assertEquals(R.string.conversation_status_live, controller.syncStatusRes)
+        controller.clear()
+    }
+
+    @Test fun failureAfterAnEmptyLoadDoesNotClaimThereAreNoMessages() {
+        val transport = ConversationCallTransport()
+        val controller = ChannelConversationController(scope(), transport)
+        controller.bootstrap()
+        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        transport.failure = MatrixClientError.TRANSPORT
+        controller.refreshSync()
+        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
+        transport.failure = null
+        controller.refreshSync()
+        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        controller.clear()
+    }
+
+    @Test fun refreshFailureKeepsLoadedMessagesVisibleAndRetryRestoresTheTimeline() {
+        val transport = ConversationCallTransport().apply {
+            batch = MatrixSyncBatch("s", mapOf(ROOM to listOf(MatrixRawTimelineEvent(
+                "m.room.message", "\$message", ownUserId, 100, msgtype = "m.text", body = "Hello",
+            ))), plaintextAllowedRooms = setOf(ROOM))
+        }
+        val controller = ChannelConversationController(scope(), transport)
+        controller.bootstrap()
+        assertEquals(ConversationTimelineState.MESSAGES, controller.timelineState)
+        transport.failure = MatrixClientError.TRANSPORT
+        controller.refreshSync()
+        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
+        assertEquals("Hello", controller.messages.single().body)
+        transport.failure = null
+        controller.refreshSync()
+        assertEquals(ConversationTimelineState.MESSAGES, controller.timelineState)
+        controller.clear()
+    }
+
+    @Test fun anUnavailableConversationHasAnErrorWithoutClaimingAnEmptyHistory() {
+        val controller = ChannelConversationController(scope())
+        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
+        assertEquals(R.string.conversation_status_offline, controller.syncStatusRes)
+        controller.bootstrap()
+        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
+        controller.refreshSync()
+        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
+        controller.clear()
     }
 
     private fun scope() = ChannelConversationScope(ORG, CHANNEL, "audio", "", ChannelKind.AUDIO, ChannelRoomState.READY, false)

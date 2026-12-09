@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Restore the native sign-in callback for conversations, return to channels with system Back, and return from Proximity to the previous tab without ending nearby presence. Failed message loads now show a clear error with Retry instead of an empty conversation.
+
 - Enter Kodera Community or create a Community account in one tap, search another workspace by identifier, workspace address or work email, and use a three-tab signed-in shell (Channels, Proximity, Profile) whose live `#proximity` radar stays on across tabs and conversations.
 
 - Add wire-compatible KVKB1 recovery-key and passphrase backup codecs, relay admission validation and cross-client refusal vectors, including UTF-8 BOM header rejection.
