@@ -265,9 +265,16 @@ def configure(document, environment=None):
     # Synapse matches prefixes. Rewrite existing grants too, so disabling the app
     # origin revokes it on a persistent volume, even if OIDC is also deconfigured.
     if issuer or "client_whitelist" in document["sso"]:
-        callbacks = [f"https://{server}/espace/callback"]
+        callbacks = [f"https://{server}/espace/callback?"]
         if app_origin:
-            callbacks.append(app_origin + "/espace/callback")
+            callbacks.append(app_origin + "/espace/callback?")
+        # Both native apps append state to this exact custom-scheme callback.
+        # This skips Synapse confirmation. Android's custom scheme is not
+        # owner-verified; residual interception risk lasts until SRV-ADR-0027 lands:
+        # apps/server/docs/adr/0027-matrix-session-exchange-for-native-clients.md.
+        # Include the query delimiter: a prefix grant without it also admits
+        # look-alike paths such as /oauth2redirect-other.
+        callbacks.append("io.kodera.app:/oauth2redirect?")
         document["sso"]["client_whitelist"] = callbacks
     return document
 
