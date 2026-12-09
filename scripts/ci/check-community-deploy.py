@@ -1633,17 +1633,16 @@ REVIEWED_SCOPE_LINES = (
 )
 REVIEWED_CADDY_REWRITES = {"rewrite * /token": "room-access:8095"}
 SINGLE_CADDY_SITES: dict[str, frozenset[str]] = {REVIEWED_CADDY_SITE: frozenset(ALLOWED_PUBLIC_ROUTES)}
-# Split topology keeps backend origins separate. Its web-host ingress exposes
-# only the Android association document; the web client stays on its static host.
+# Split topology (README.md, "Topologies"): the web client is served from its own static origin,
+# https://{$KODERA_DOMAIN}, and the stack publishes one origin per backend. Each upstream belongs to
+# exactly one of them, so the Core API is never reachable on the Matrix origin and so on.
 SPLIT_API_SITE = "api.{$KODERA_MATRIX_DOMAIN}"
 SPLIT_MATRIX_SITE = "matrix.{$KODERA_DOMAIN}"
 SPLIT_LIVEKIT_SITE = "livekit.{$KODERA_DOMAIN}"
-SPLIT_WEB_SITE = "{$KODERA_DOMAIN} {$KODERA_APP_ORIGIN}"
 SPLIT_CADDY_SITES: dict[str, frozenset[str]] = {
     SPLIT_API_SITE: frozenset({"api-admission:8080", "yjs-collab:8098"}),
     SPLIT_MATRIX_SITE: frozenset({"synapse:8008", "room-access:8095"}),
     SPLIT_LIVEKIT_SITE: frozenset({"livekit:7880"}),
-    SPLIT_WEB_SITE: frozenset({"api-admission:8080"}),
 }
 # The single topology returns its fixed web origin. Split matches the complete Origin value
 # before returning it, including on denials from the Matrix scope check.
@@ -1700,7 +1699,8 @@ def check_caddy_routes(caddyfile_text: str) -> list[str]:
 
 
 def check_split_caddy_routes(caddyfile_text: str) -> list[str]:
-    """Separate backend origins and optional web ingress with an exact association route."""
+    """The split-origin Caddyfile: one site block per public backend origin, no web client, and
+    an explicit `respond 404` for everything a site does not route (README.md, "Topologies")."""
     return _check_caddy(caddyfile_text, label="Caddyfile.split", site_upstreams=SPLIT_CADDY_SITES, catch_all=None,
                         proxy_options=SPLIT_PROXY_OPTIONS)
 
@@ -1783,7 +1783,7 @@ def _check_caddy(
 
     proxied = 0
     for site in sites:
-        web_host = site.header in (REVIEWED_CADDY_SITE, SPLIT_WEB_SITE)
+        web_host = site.header == REVIEWED_CADDY_SITE
         # Matchers belong to their site block: one block never answers for another.
         matchers: dict[str, list[str]] = {}
         routed_to_upstream: dict[str, set[str]] = {}
@@ -1945,14 +1945,12 @@ def _check_caddy(
             errors.append(f"{label} response headers differ from the reviewed set")
         if "api-admission:8080" in site_upstreams.get(site.header, frozenset()):
             server_routes = routed_to_upstream.get("api-admission:8080", set())
-            for required_route in sorted({"/.well-known/assetlinks.json"} if site.header == SPLIT_WEB_SITE else MOBILE_ASSOCIATION_ROUTES):
+            for required_route in sorted(MOBILE_ASSOCIATION_ROUTES):
                 if required_route not in server_routes:
                     errors.append(
                         f"{label} must proxy mobile association route '{required_route}' to 'api-admission:8080'"
                     )
-            if site.header == SPLIT_WEB_SITE and server_routes != {"/.well-known/assetlinks.json"}:
-                errors.append(f"{label} web host must proxy only the exact Android association document to Core")
-            for closed_route in (() if site.header == SPLIT_WEB_SITE else CLOSED_INTERNAL_SERVER_ROUTES):
+            for closed_route in CLOSED_INTERNAL_SERVER_ROUTES:
                 if closed_route not in closed_paths:
                     errors.append(
                         f"{label} must answer 404 on internal or staff path '{closed_route}'"
@@ -2946,16 +2944,12 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
         source = (ROOT / "deploy/community" / file_name).read_text()
         check = check_caddy_routes if file_name == "Caddyfile" else check_split_caddy_routes
         scope_lines = SPLIT_SCOPE_LINES if file_name == "Caddyfile.split" else REVIEWED_SCOPE_LINES
-        for guard in ANDROID_CALLBACK_HEADERS:
-            changed = source.replace("\t" + guard + "\n", "", 1)
-            if changed == source or not any("response headers differ" in error for error in check(changed)):
-                print(f"[FAIL] Android callback header mutation escaped: {file_name}", file=sys.stderr)
-                return 1
-        if file_name == "Caddyfile.split":
-            changed = source.replace("@android_association path /.well-known/assetlinks.json", "@android_association path /.well-known/*")
-            if changed == source or not any("web host must proxy only" in error for error in check(changed)):
-                print("[FAIL] web-host Android association mutation escaped", file=sys.stderr)
-                return 1
+        if file_name == "Caddyfile":
+            for guard in ANDROID_CALLBACK_HEADERS:
+                changed = source.replace("\t" + guard + "\n", "", 1)
+                if changed == source or not any("response headers differ" in error for error in check(changed)):
+                    print(f"[FAIL] Android callback header mutation escaped: {file_name}", file=sys.stderr)
+                    return 1
         gate = "\t\tforward_auth synapse:8008 {\n" + "".join("\t\t\t" + line + "\n" for line in scope_lines) + "\t\t}\n"
         for line in scope_lines:
             changed = source.replace(gate, gate.replace("\t\t\t" + line + "\n", "", 1), 1)
@@ -4234,12 +4228,12 @@ SPLIT_MUTATIONS: tuple[SplitMutation, ...] = (
     ("an unrouted API path falls through to the web client", "caddy",
      _first("\thandle {\n\t\trespond 404\n\t}", "\thandle {\n\t\treverse_proxy web:8080 {\n\t\t\timport client_address\n\t\t}\n\t}"),
      "Caddyfile.split catch-all must answer 404, never proxy (got 'web:8080')"),
-    ("the signalling origin answers unrouted paths", "caddy", _first("\n\thandle {\n\t\trespond 404\n\t}\n}\n\n# Only the association", "\n}\n\n# Only the association"),
+    ("the signalling origin answers unrouted paths", "caddy", _last("\n\thandle {\n\t\trespond 404\n\t}", ""),
      "Caddyfile.split site 'livekit.{$KODERA_DOMAIN}' must answer 404 for every path it does not route"),
     ("a client-supplied address reaches the API", "caddy", _first("\t\t\timport client_address\n", ""),
      "Caddyfile.split must overwrite X-Forwarded-For with the peer address for 'api-admission:8080'"),
-    ("an additional unreviewed web host is declared", "caddy", _last("}\n", "}\n\n{$KODERA_DOMAIN} {\n\thandle {\n\t\trespond 404\n\t}\n}\n"),
-     "Caddyfile.split must hold exactly the site blocks api.{$KODERA_MATRIX_DOMAIN}, matrix.{$KODERA_DOMAIN}, livekit.{$KODERA_DOMAIN}, {$KODERA_DOMAIN} {$KODERA_APP_ORIGIN}, in that order"),
+    ("the stack serves the web origin too", "caddy", _last("}\n", "}\n\n{$KODERA_DOMAIN} {\n\thandle {\n\t\trespond 404\n\t}\n}\n"),
+     "Caddyfile.split must hold exactly the site blocks api.{$KODERA_MATRIX_DOMAIN}, matrix.{$KODERA_DOMAIN}, livekit.{$KODERA_DOMAIN}, in that order"),
     ("a forwarded address is believed", "caddy", _first("\temail {$KODERA_ACME_EMAIL}\n", "\temail {$KODERA_ACME_EMAIL}\n\tservers {\n\t\ttrusted_proxies static private_ranges\n\t}\n"),
      "Caddyfile.split must not declare trusted_proxies"),
     ("the web client is started", "override", _first("  web:\n    profiles: [single-origin-web]\n", ""),

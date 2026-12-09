@@ -262,7 +262,7 @@ class ChannelConversationController(
             R.string.conversation_signin_return_failed else R.string.conversation_load_error
 
     val hasRefreshFailure: Boolean
-        get() = refreshFailures > 0
+        get() = refreshFailures > 0 || signInRetryRequired
 
     /** Wait after a completed poll; failures back off from 8 seconds to at most one minute. */
     internal val nextRefreshDelayMillis: Long

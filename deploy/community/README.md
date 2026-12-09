@@ -84,7 +84,7 @@ Use it when the web client is a static site hosted elsewhere (for example `https
 
 What `docker-compose.split.yml` changes, and nothing more:
 
-- Caddy reads `Caddyfile.split`: three site blocks, `api.<KODERA_MATRIX_DOMAIN>`, `matrix.<KODERA_DOMAIN>` and `livekit.<KODERA_DOMAIN>`. Each routes only its own upstreams, with the paths of "What the internet can reach", and answers `404` on every other path, so `/agent/*`, `/_matrix/federation/*`, `/_matrix/key/*`, `/_synapse/admin/*` and `/.well-known/matrix/server` all answer `404`.
+- Caddy reads `Caddyfile.split`: exactly three backend site blocks, `api.<KODERA_MATRIX_DOMAIN>`, `matrix.<KODERA_DOMAIN>` and `livekit.<KODERA_DOMAIN>`. Each routes only its own upstreams, with the paths of "What the internet can reach", and answers `404` on every other path, so `/agent/*`, `/_matrix/federation/*`, `/_matrix/key/*`, `/_synapse/admin/*` and `/.well-known/matrix/server` all answer `404`.
 - The `web` service is not started (it is moved to the `single-origin-web` profile, which this topology never enables).
 - Core, room-access and Yjs collaboration admit `https://<KODERA_DOMAIN>`. To host the web client at a second origin, pass `--app-origin https://app.example.org` to the generator or set `KODERA_APP_ORIGIN` in the split deployment's environment file. Each service then admits both exact origins. The additional origin must use HTTPS on a dedicated subdomain of `KODERA_MATRIX_DOMAIN` so browser requests to `/api/v1/auth/discover` are same-site. Discovery rejects requests marked `Sec-Fetch-Site: cross-site`.
 - Cardless workspace signup links to the sole console origin or, when both origins are configured, to `KODERA_APP_ORIGIN`. If an operator runs the invitation mail worker separately, set the same app origin there and include it in `KODERA_MAIL_LINK_ORIGINS`.
@@ -216,12 +216,12 @@ Set the existing `KODERA_ANDROID_ASSETLINKS_SHA256` runtime variable to the
 release signing certificate SHA-256 fingerprint(s) for `io.kodera.app`, as
 above; never publish debug fingerprints or commit signing material. The empty
 `.env.example` value is intentional. The single-origin Caddyfile routes the
-association endpoint; the split Caddyfile also routes it on its web-host block
-(`KODERA_DOMAIN` and the optional `KODERA_APP_ORIGIN`). Only the exact association
-path is exposed there; the web client and fallback stay on their existing static
-host. Forward that association path from the static host to this ingress, or proxy
-it directly to the Community API with no redirect. The split web service profile
-stays unstarted; this does not change ordinary web hosting.
+association endpoint. In the split topology, the external static host must serve
+`/.well-known/assetlinks.json` by proxying to
+`https://api.<KODERA_MATRIX_DOMAIN>/.well-known/assetlinks.json` (already served
+by the API site), or by publishing the same document. It must answer **200 over
+HTTPS with no redirect**. The split Caddyfile serves only its three backend
+origins; the web client and fallback stay on the external static host.
 If `apps/web/server/static.mjs` fronts that host directly, publish an operator-maintained
 copy of the API's public document at `<static root>/.well-known/assetlinks.json`.
 The server allows exactly that dot-path, including with a web prefix, and returns
@@ -233,7 +233,7 @@ through the web client's dedicated fallback route (or an equivalent static page)
 never the web sign-in callback. That page discards the query and asks the member
 to return to the app and tap Try again without exchanging or forwarding the grant.
 Serve `/espace/callback/android` with `Referrer-Policy: no-referrer` and
-`Cache-Control: no-store`; both Caddy web-host blocks enforce these headers. An external static host must
+`Cache-Control: no-store`; the single-origin Caddyfile enforces these headers. An external static host must
 apply them too; the repository static server already does.
 Redact callback query strings in both the **request line** and the **Referer field**
 at every access-log and CDN layer: a browser fallback necessarily sends the one-use

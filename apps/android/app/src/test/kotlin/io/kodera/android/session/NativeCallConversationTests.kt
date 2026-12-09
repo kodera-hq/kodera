@@ -430,6 +430,40 @@ class NativeCallConversationTests {
         }
     }
 
+    @Test fun signInFailuresSelectTheHeaderRetryActionUntilExplicitRecovery() {
+        for (operation in listOf("load", "send", "reaction")) {
+            val transport = ConversationCallTransport().apply {
+                batch = MatrixSyncBatch("s", mapOf(ROOM to listOf(MatrixRawTimelineEvent(
+                    "m.room.message", "\$message", ownUserId, 100, msgtype = "m.text", body = "Hello",
+                ))), plaintextAllowedRooms = setOf(ROOM))
+                if (operation == "load") failure = MatrixClientError.SSO_CALLBACK_UNAVAILABLE
+            }
+            val controller = ChannelConversationController(scope(), transport)
+            assertFalse(controller.hasRefreshFailure)
+            controller.bootstrap()
+            when (operation) {
+                "send" -> {
+                    transport.sendFailure = MatrixClientError.SSO_CALLBACK_UNAVAILABLE
+                    controller.updateComposerText("Hello")
+                    controller.sendComposerMessage()
+                }
+                "reaction" -> {
+                    transport.reactionFailure = MatrixClientError.SSO_CALLBACK_UNAVAILABLE
+                    controller.toggleReaction(controller.messages.single(), "🎉")
+                }
+            }
+            assertEquals(R.string.conversation_signin_return_failed, controller.syncStatusRes)
+            assertTrue(operation, controller.hasRefreshFailure)
+            controller.refreshAutomatically()
+            assertTrue(operation, controller.hasRefreshFailure)
+            transport.failure = null
+            controller.refreshSync()
+            assertFalse(operation, controller.hasRefreshFailure)
+            assertNull(controller.headerStatusRes)
+            controller.clear()
+        }
+    }
+
     @Test fun outboundSignInFailuresPauseAutomaticRefreshUntilRetry() {
         for (reaction in listOf(false, true)) {
             val transport = ConversationCallTransport().apply {
