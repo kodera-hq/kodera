@@ -270,7 +270,8 @@ def configure(document, environment=None):
             callbacks.append(app_origin + "/espace/callback?")
         # Both native apps append state to this exact custom-scheme callback.
         # This skips Synapse confirmation. Android schemes are not owner-verified;
-        # interception remains possible until the browserless exchange (ADR 0027).
+        # interception remains possible until SRV-ADR-0027 (in review):
+        # apps/server/docs/adr/0027-matrix-session-exchange-for-native-clients.md.
         # Include the query delimiter: a prefix grant without it also admits
         # look-alike paths such as /oauth2redirect-other.
         callbacks.append("io.kodera.app:/oauth2redirect?")

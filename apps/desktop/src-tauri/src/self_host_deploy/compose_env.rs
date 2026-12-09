@@ -1,6 +1,6 @@
 //! Per-service Compose user and environment variable allowlists for `deploy/community`.
 
-use super::input_and_stack::validate_oidc_provider_origin;
+use super::input_and_stack::{validate_and_normalize_domain, validate_oidc_provider_origin};
 use super::CommunityDeployError;
 
 pub(super) fn is_admitted_service_user(service_name: &str, user_val: &str) -> bool {
@@ -18,7 +18,13 @@ const CADDY_ADMITTED_ENV_KEYS: &[&str] =
 
 const DB_ADMITTED_ENV_KEYS: &[&str] = &["POSTGRES_DB", "POSTGRES_PASSWORD", "POSTGRES_USER"];
 
-const LIVEKIT_ADMITTED_ENV_KEYS: &[&str] = &["LIVEKIT_KEYS"];
+const LIVEKIT_ADMITTED_ENV_KEYS: &[&str] = &[
+    "LIVEKIT_KEYS",
+    "LIVEKIT_TURN_DOMAIN",
+    "LIVEKIT_TURN_ENABLED",
+    "LIVEKIT_TURN_RELAY_RANGE_END",
+    "LIVEKIT_TURN_RELAY_RANGE_START",
+];
 
 const MIGRATE_ADMITTED_ENV_KEYS: &[&str] = &[
     "DATABASE_URL",
@@ -224,6 +230,31 @@ pub(super) fn is_admitted_service_env_var(
         return false;
     }
     match key {
+        "LIVEKIT_TURN_ENABLED" => matches!(
+            val_opt,
+            Some("${LIVEKIT_TURN_ENABLED:-false}" | "true" | "false")
+        ),
+        "LIVEKIT_TURN_DOMAIN" => val_opt.is_some_and(|v| {
+            matches!(
+                v,
+                "${KODERA_DOMAIN:-chat.example.org}"
+                    | "livekit.${KODERA_DOMAIN:?Set KODERA_DOMAIN to the web client host}"
+            ) || validate_and_normalize_domain(v).is_ok()
+        }),
+        "LIVEKIT_TURN_RELAY_RANGE_START" | "LIVEKIT_TURN_RELAY_RANGE_END" => {
+            let expression = if key == "LIVEKIT_TURN_RELAY_RANGE_START" {
+                "${LIVEKIT_TURN_RELAY_RANGE_START:-51000}"
+            } else {
+                "${LIVEKIT_TURN_RELAY_RANGE_END:-51200}"
+            };
+            val_opt.is_some_and(|v| {
+                v == expression
+                    || (!v.is_empty()
+                        && v.bytes().all(|b| b.is_ascii_digit())
+                        && v.parse::<u16>()
+                            .is_ok_and(|port| (50201..=60000).contains(&port)))
+            })
+        }
         "PYTHONPATH" => service_name == "synapse" && val_opt == Some("/tmp/kodera-policy"),
         "DJANGO_SETTINGS_MODULE" => {
             matches!(service_name, "server" | "tenant-agent")

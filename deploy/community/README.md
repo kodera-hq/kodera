@@ -49,6 +49,7 @@ cp .env.example .env
 # 5. Generate 32-byte base64url keys (KODERA_CONTACT_SEAL_KEY, KODERA_OUTBOX_SEAL_KEY,
 #    KODERA_COLLAB_TICKET_KEY):
 #      openssl rand -base64 32 | tr '+/' '-_'
+mkdir -p turn-certs # Create as the operator before Docker can create it root-owned.
 # 6. Recommended: provision relay certificates, then set LIVEKIT_TURN_ENABLED=true
 #    (see "Call relay"). Leave it false until the certificates are ready.
 # 7. Check your .env before starting: it names keys only, never prints a value.
@@ -148,19 +149,26 @@ advertises `<KODERA_DOMAIN>`, while the split override advertises
 host, without an HTTP CDN or proxy in front of these ports.
 
 Before enabling TURN, create `turn-certs/` beside `docker-compose.yml` (beside the
-generated Compose file when using `create-kodera`). Have your certificate issuer
-place the trusted full certificate chain in `turn-certs/fullchain.pem` and its
-matching private key in `turn-certs/privkey.pem`, for the advertised hostname above.
-Keep the directory private, the key readable only by the operator/container user,
-and both files outside version control. The directory is mounted read-only into
-LiveKit alone; Caddy's certificate storage is not shared.
+generated Compose file when using `create-kodera`) with `mkdir -p turn-certs`
+**before the first start, even with TURN off**, so Docker does not create it root-owned.
+Use your certificate issuer's deploy hook to copy (not symlink) the trusted full
+certificate chain to `turn-certs/fullchain.pem` and its matching private key to
+`turn-certs/privkey.pem`, for the advertised hostname above.
+Keep the directory private and both files outside version control. Grant directory
+traversal and file read permission to LiveKit's container user (root in the pinned
+image) and the preflight user; run preflight as the file owner when necessary.
+Do not make the key world-readable to satisfy preflight. Certbot files under
+`/etc/letsencrypt/` must be copied into this directory by a renewal deploy hook;
+links outside this mount cannot be opened inside the container. The directory
+is mounted read-only into LiveKit alone; Caddy's certificate storage is not shared.
 
 Set `LIVEKIT_TURN_ENABLED=true` only after provisioning both files. Run
 `python3 ../../scripts/ci/check-community-deploy.py --preflight .env` before
 every start or configuration change (from `deploy/community`). For a generated
 workspace, use the preflight command in its README. The preflight refuses
-missing, empty, nonregular or unreadable files before starting services; it checks
-file metadata without reading the private key. LiveKit loads the certificate
+missing, empty, nonregular or unreadable files and all certificate symlinks
+(including targets outside `turn-certs/`)
+before starting services; it checks file metadata without reading the private key. LiveKit loads the certificate
 and checks key compatibility when it starts; clients check trust and hostname.
 After automated certificate renewal replaces these files, restart LiveKit to load
 them (`docker compose restart livekit`, with the same Compose files used at startup). Certificate issuance and renewal remain the
@@ -169,14 +177,28 @@ operator's responsibility; the stack does not create a self-signed substitute.
 Open 5349/tcp and 3478/udp in the host firewall and forward them unchanged to this
 host, alongside the existing media ports. Also open the inclusive UDP relay range
 selected by `LIVEKIT_TURN_RELAY_RANGE_START` and `LIVEKIT_TURN_RELAY_RANGE_END`
-(default **51000–51200/udp**). These variables configure both LiveKit and the
-one-to-one Docker port mapping. Keep the range within 50201..65535 to avoid the
+(default **51000–51200/udp**). These variables configure LiveKit; the published
+Compose mapping is deliberately literal for the desktop deployment policy. Keep
+the range within 50201..60000 and update a local Compose override in step with
+the variables when widening it, to avoid the
 other published listeners, including LiveKit's 50000–50200/udp media range.
 The default provides 201 relay ports, roughly 201 simultaneous allocations,
 shared across participants. A participant may use more than one allocation;
 size for peak relayed participation plus headroom, rather than total call count.
-For example, 52000–54000 provides 2001 ports; widen the host/NAT firewall range
-together with the variables, rerun preflight, and recreate LiveKit.
+For example, retain the default start and set `LIVEKIT_TURN_RELAY_RANGE_END=54000`
+for 3001 ports. Add this local `compose.turn-range.yml` (Compose merges these
+additional ports with the base ports):
+
+```yaml
+services:
+  livekit:
+    ports:
+      - "51201-54000:51201-54000/udp"
+```
+
+Widen the host/NAT firewall range too, rerun preflight, and recreate LiveKit with
+`docker compose -f docker-compose.yml -f compose.turn-range.yml up -d livekit`
+(include the split override as well when used). Keep the same files on later starts.
 
 Keep public IP detection enabled. LiveKit issues authenticated relay credentials to room participants; no static public
 relay password is needed. See [LiveKit deployment guidance](https://docs.livekit.io/transport/self-hosting/deployment/). The pinned server maps nested config fields to environment variables, including `LIVEKIT_TURN_DOMAIN`, `LIVEKIT_TURN_ENABLED` and the relay range settings ([implementation](https://github.com/livekit/livekit/blob/v1.13.11/pkg/config/config.go)).
@@ -196,7 +218,7 @@ Members sign in to Synapse through your identity provider, never with a Matrix p
 - the confidential client **`synapse`** of your realm, with the callback `https://<KODERA_DOMAIN>/_synapse/client/oidc/callback` (`https://matrix.<KODERA_DOMAIN>/…` in the split topology), PKCE S256 and back-channel logout;
 - the Matrix localpart with the exact `{{ user.sub }}` template (Core ADR-0018), from the stable `sub` claim;
 - the initial display name from the realm's `given_name` claim only: the community realm sets `registrationEmailAsUsername`, so `preferred_username` is the member's e-mail address and neither it nor the full `name` claim is ever shown; members can change it (`enable_set_displayname`), and later SSO sign-ins never overwrite it (`sso.update_profile_information` stays off);
-- `sso.client_whitelist` holding the `/espace/callback` URL on each configured web origin and `io.kodera.app:/oauth2redirect?` for both native apps. Every entry ends with a query delimiter; the native callback matches the apps' required `state` query without granting similarly named paths or the whole scheme. Synapse uses a plain prefix check and supports custom schemes ([pinned implementation](https://github.com/element-hq/synapse/blob/v1.165.0/synapse/handlers/auth.py)); The web client also includes `state` before the redirect, so the `?` boundary covers its actual request. These entries remove Synapse's extra redirect confirmation page. Android custom schemes are not owner-verified: another installed app can register the same scheme and intercept the single-use sign-in credential, which has no PKCE binding. This residual risk remains until the planned browserless Matrix session exchange (ADR 0027). iOS captures the callback within its authentication session. Existing persisted grants are replaced on every start, including when an optional web origin is removed.
+- `sso.client_whitelist` holding the `/espace/callback` URL on each configured web origin and `io.kodera.app:/oauth2redirect?` for both native apps. Every entry ends with a query delimiter; the native callback matches the apps' required `state` query without granting similarly named paths or the whole scheme. Synapse uses a plain prefix check and supports custom schemes ([pinned implementation](https://github.com/element-hq/synapse/blob/v1.165.0/synapse/handlers/auth.py)); the web client also includes `state` before the redirect, so the `?` boundary covers its actual request. These entries remove Synapse's extra redirect confirmation page. Android custom schemes are not owner-verified: another installed app can register the same scheme and intercept the single-use sign-in credential, which has no PKCE binding. This residual risk remains until the planned browserless Matrix session exchange ([SRV-ADR-0027](../../apps/server/docs/adr/0027-matrix-session-exchange-for-native-clients.md), in review; integration lands that ADR first). iOS captures the callback within its authentication session. Existing persisted grants are replaced on every start, including when an optional web origin is removed.
 
 Which realm it is:
 
@@ -254,8 +276,9 @@ A stack started from an earlier revision of this profile kept Synapse's data in 
 
 ## Upgrading an existing stack
 
-A stack started from an earlier revision of this profile meets four changes. None is applied silently:
+A stack started from an earlier revision of this profile meets five changes. None is applied silently:
 
+- **New host ports are reserved even with TURN off.** Compose publishes 5349/tcp, 3478/udp and 51000–51200/udp unconditionally. Free these ports before upgrading (including any older call relay service), or adjust the local Compose ports before starting. Check for conflicts first: a bind failure prevents LiveKit and all calls from starting. Profiles select whole services and cannot toggle ports on the existing LiveKit service; the base file keeps a single service and explicit desktop-admitted mappings. Create `turn-certs/` as the operator before the first start. TURN itself remains off until certificates are ready.
 - **A new required secret.** Add `SYNAPSE_POSTGRES_PASSWORD` to your `.env` (`openssl rand -hex 32`). Compose refuses to start without it, and the preflight names it.
 - **Synapse's data moves to PostgreSQL.** Port it first, as "Synapse database" describes; Synapse refuses to start while the SQLite file is still there.
 - **Matrix password sign-in is off in every mode.** Members sign in through your identity provider ("Matrix sign-in"). An account that only ever had a Matrix password can no longer sign in.

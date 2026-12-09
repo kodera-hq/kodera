@@ -822,7 +822,12 @@ pub(super) fn validate_compose_file_policy(
                         {
                             return Err(CommunityDeployError::ComposeConfigInvalid);
                         }
-                        validate_compose_volume_entry(volume_spec)?;
+                        validate_compose_volume_entry(
+                            current_service
+                                .as_deref()
+                                .ok_or(CommunityDeployError::ComposeConfigInvalid)?,
+                            volume_spec,
+                        )?;
                     }
                     Some("cap_add") => {
                         let Some(cap_spec) = uncommented.strip_prefix("- ") else {

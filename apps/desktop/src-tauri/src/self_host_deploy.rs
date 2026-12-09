@@ -91,6 +91,7 @@ const ADMITTED_READONLY_BIND_SOURCES: &[&str] = &[
     "./Caddyfile.split",
     "./configure_synapse.py",
     "./livekit.yaml",
+    "./turn-certs",
     "../../packages/synapse-policy",
 ];
 

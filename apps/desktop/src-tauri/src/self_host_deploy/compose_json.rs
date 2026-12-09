@@ -235,7 +235,7 @@ pub fn validate_resolved_compose_config_json_with_source(
                             if short_spec.contains("${") {
                                 return Err(CommunityDeployError::ComposeConfigInvalid);
                             }
-                            validate_compose_volume_entry(short_spec)?;
+                            validate_compose_volume_entry(svc_name, short_spec)?;
                         } else if let Some(vobj) = entry.as_object() {
                             for vk in vobj.keys() {
                                 if !matches!(
@@ -309,7 +309,9 @@ pub fn validate_resolved_compose_config_json_with_source(
                                         }
                                     }
                                     validate_resolved_bind_source(
+                                        svc_name,
                                         source,
+                                        target,
                                         canonical_stack_dir,
                                         &mut verified_source_root,
                                     )?;

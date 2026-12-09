@@ -989,3 +989,170 @@ fn api_admission_hardening_is_mandatory_in_raw_yaml_and_resolved_json() {
         );
     }
 }
+
+#[test]
+fn turn_environment_policy_limits_keys_and_values_in_yaml_and_resolved_json() {
+    use super::super::compose_env::is_admitted_service_env_var;
+    for (key, values) in [
+        (
+            "LIVEKIT_TURN_ENABLED",
+            vec!["${LIVEKIT_TURN_ENABLED:-false}", "false", "true"],
+        ),
+        (
+            "LIVEKIT_TURN_DOMAIN",
+            vec![
+                "${KODERA_DOMAIN:-chat.example.org}",
+                "livekit.${KODERA_DOMAIN:?Set KODERA_DOMAIN to the web client host}",
+                "chat.example.org",
+            ],
+        ),
+        (
+            "LIVEKIT_TURN_RELAY_RANGE_START",
+            vec!["${LIVEKIT_TURN_RELAY_RANGE_START:-51000}", "50201", "51000"],
+        ),
+        (
+            "LIVEKIT_TURN_RELAY_RANGE_END",
+            vec!["${LIVEKIT_TURN_RELAY_RANGE_END:-51200}", "51200", "60000"],
+        ),
+    ] {
+        for value in values {
+            assert!(
+                is_admitted_service_env_var("livekit", key, Some(value)),
+                "{key}={value}"
+            );
+            assert!(!is_admitted_service_env_var("server", key, Some(value)));
+        }
+        assert!(!is_admitted_service_env_var("livekit", key, None));
+        assert!(!is_admitted_service_env_var("livekit", key, Some("")));
+    }
+    for (key, value) in [
+        ("LIVEKIT_TURN_ENABLED", "${LIVEKIT_TURN_ENABLED:-true}"),
+        ("LIVEKIT_TURN_ENABLED", "yes"),
+        ("LIVEKIT_TURN_DOMAIN", "https://chat.example.org"),
+        ("LIVEKIT_TURN_DOMAIN", "${UNREVIEWED_DOMAIN}"),
+        ("LIVEKIT_TURN_RELAY_RANGE_START", "50000"),
+        ("LIVEKIT_TURN_RELAY_RANGE_END", "60001"),
+        ("LIVEKIT_TURN_RELAY_RANGE_END", "${UNREVIEWED_PORT}"),
+        ("LIVEKIT_TURN_UNKNOWN", "true"),
+    ] {
+        assert!(
+            !is_admitted_service_env_var("livekit", key, Some(value)),
+            "{key}={value}"
+        );
+    }
+    let livekit_image = "livekit/livekit-server:v1.13.11@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20";
+    let fixture = TempStackFixture::new_with_compose();
+    let canonical_dir = fs::canonicalize(&fixture.dir).unwrap();
+    for (value, accepted) in [("false", true), ("true", true), ("yes", false), ("", false)] {
+        let resolved = serde_json::json!({"services": {"livekit": {"image": livekit_image,
+            "environment": {"LIVEKIT_TURN_ENABLED": value}
+        }}})
+        .to_string();
+        assert_eq!(
+            validate_resolved_compose_config_json(&resolved, &canonical_dir).is_ok(),
+            accepted
+        );
+        fs::write(
+            fixture.dir.join("docker-compose.yml"),
+            format!(
+            "services:\n  livekit:\n    image: {livekit_image}\n    environment:\n      LIVEKIT_TURN_ENABLED: \"{value}\"\n"
+        ),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_compose_file_policy(&fixture.dir.join("docker-compose.yml")).is_ok(),
+            accepted
+        );
+    }
+}
+
+#[test]
+fn turn_certificate_mount_is_readonly_and_exclusive_to_livekit() {
+    let livekit_image = "livekit/livekit-server:v1.13.11@sha256:25cd902de7cacbd5f1f779f6a6ac1eae20ba8f56b0935934ce6b0ab80d1e3d20";
+    let fixture = TempStackFixture::new_with_compose();
+    let canonical_dir = fs::canonicalize(&fixture.dir).unwrap();
+    let certs = canonical_dir.join("turn-certs");
+    fs::create_dir(&certs).unwrap();
+    for (service, target, readonly, accepted) in [
+        ("livekit", "/etc/livekit-turn", true, true),
+        ("livekit", "/etc/livekit-turn", false, false),
+        ("livekit", "/unexpected", true, false),
+        ("server", "/etc/livekit-turn", true, false),
+        ("caddy", "/etc/livekit-turn", true, false),
+    ] {
+        let image = match service {
+            "livekit" => livekit_image,
+            "caddy" => "caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0",
+            _ => "ghcr.io/kodera/server:0.1.1@sha256:1111111111111111111111111111111111111111111111111111111111111111",
+        };
+        let mode = if readonly { "ro" } else { "rw" };
+        fs::write(
+            fixture.dir.join("docker-compose.yml"),
+            format!(
+                "services:\n  {service}:\n    image: {image}\n    volumes:\n      - ./turn-certs:{target}:{mode}\n"
+            ),
+        )
+        .unwrap();
+        assert_eq!(
+            validate_compose_file_policy(&fixture.dir.join("docker-compose.yml")).is_ok(),
+            accepted
+        );
+        for source in [certs.to_str().unwrap(), "./turn-certs"] {
+            let volume = if source.starts_with('/') {
+                serde_json::json!({"type": "bind", "source": source, "target": target, "read_only": readonly})
+            } else {
+                serde_json::json!(format!("{source}:{target}:{mode}"))
+            };
+            let resolved =
+                serde_json::json!({"services": {service: {"image": image, "volumes": [volume]}}})
+                    .to_string();
+            assert_eq!(
+                validate_resolved_compose_config_json(&resolved, &canonical_dir).is_ok(),
+                accepted
+            );
+        }
+    }
+    for source in [
+        canonical_dir.join("other-certs"),
+        certs.join("child"),
+        canonical_dir.join("../turn-certs"),
+    ] {
+        let resolved =
+            serde_json::json!({"services": {"livekit": {"image": livekit_image,"volumes": [{
+                "type": "bind", "source": source, "target": "/etc/livekit-turn", "read_only": true
+            }]}}})
+            .to_string();
+        assert!(validate_resolved_compose_config_json(&resolved, &canonical_dir).is_err());
+    }
+    fs::remove_dir(&certs).unwrap();
+    fs::write(&certs, "not a directory").unwrap();
+    let resolved = serde_json::json!({"services": {"livekit": {"image": livekit_image,"volumes": [{
+        "type": "bind", "source": certs, "target": "/etc/livekit-turn", "read_only": true
+    }]}}})
+    .to_string();
+    assert!(validate_resolved_compose_config_json(&resolved, &canonical_dir).is_err());
+    #[cfg(unix)]
+    {
+        fs::remove_file(&certs).unwrap();
+        std::os::unix::fs::symlink(&canonical_dir, &certs).unwrap();
+        assert_eq!(
+            validate_resolved_compose_config_json(&resolved, &canonical_dir),
+            Err(CommunityDeployError::SymlinkRejected)
+        );
+    }
+}
+
+#[test]
+fn turn_relay_port_policy_keeps_literal_udp_ranges_bounded() {
+    use super::super::compose_service_policy::validate_yaml_port_entry;
+    for entry in ["51000-51200:51000-51200/udp", "51201-54000:51201-54000/udp"] {
+        assert_eq!(validate_yaml_port_entry("livekit", entry), Ok(()));
+    }
+    for entry in [
+        "${START}-${END}:${START}-${END}/udp",
+        "51000-51200:51000-51200/tcp",
+        "60000-60001:60000-60001/udp",
+    ] {
+        assert!(validate_yaml_port_entry("livekit", entry).is_err());
+    }
+}

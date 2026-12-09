@@ -134,7 +134,7 @@ TOPOLOGIES = ("single", "split")
 # The media ports LiveKit publishes, and the firewall must open: the reviewed livekit.yaml values.
 LIVEKIT_PUBLISHED_PORTS = (
     '- "7881:7881"', '- "5349:5349/tcp"', '- "3478:3478/udp"',
-    '- "${LIVEKIT_TURN_RELAY_RANGE_START:-51000}-${LIVEKIT_TURN_RELAY_RANGE_END:-51200}:${LIVEKIT_TURN_RELAY_RANGE_START:-51000}-${LIVEKIT_TURN_RELAY_RANGE_END:-51200}/udp"', '- "50000-50200:50000-50200/udp"',
+    '- "51000-51200:51000-51200/udp"', '- "50000-50200:50000-50200/udp"',
 )
 LIVEKIT_TURN_CERT_MOUNT = "./turn-certs:/etc/livekit-turn:ro"
 TURN_DEFAULTS = {
@@ -2679,19 +2679,26 @@ def turn_preflight(actual, *, shell_environment=None, compose_dir=None) -> list[
         errors.append("LIVEKIT_TURN_ENABLED must be true or false")
     start, end = (effective[key] for key in ("LIVEKIT_TURN_RELAY_RANGE_START", "LIVEKIT_TURN_RELAY_RANGE_END"))
     if not (re.fullmatch(r"[0-9]{1,5}", start) and re.fullmatch(r"[0-9]{1,5}", end)
-            and 50201 <= int(start) <= int(end) <= 65535):
-        errors.append("LIVEKIT_TURN_RELAY_RANGE_START and LIVEKIT_TURN_RELAY_RANGE_END must form an inclusive range within 50201..65535")
+            and 50201 <= int(start) <= int(end) <= 60000):
+        errors.append("LIVEKIT_TURN_RELAY_RANGE_START and LIVEKIT_TURN_RELAY_RANGE_END must form an inclusive range within 50201..60000")
     if effective["LIVEKIT_TURN_ENABLED"] == "true" and compose_dir is not None:
+        certs = Path(compose_dir) / "turn-certs"
         for name in ("fullchain.pem", "privkey.pem"):
-            path = Path(compose_dir) / "turn-certs" / name
+            path = certs / name
             try:
-                metadata = path.stat()
-                readable = (stat.S_ISREG(metadata.st_mode) and metadata.st_size > 0
-                            and metadata.st_mode & 0o444 and os.access(path, os.R_OK))
-            except OSError:
+                resolved = path.resolve(strict=True)
+                contained = resolved.is_relative_to(certs.resolve(strict=True))
+                # Require copied files so link chains cannot reference host-only paths.
+                if path.is_symlink() or not contained:
+                    errors.append(f"turn-certs/{name} must resolve inside turn-certs/ and be a copied file, not a symlink; copy certificate issuer files in a deploy hook instead of linking outside the mount")
+                    continue
+                metadata = resolved.stat()
+                readable = (contained and stat.S_ISREG(metadata.st_mode) and metadata.st_size > 0
+                            and metadata.st_mode & 0o444 and os.access(resolved, os.R_OK))
+            except (OSError, RuntimeError):
                 readable = False
             if not readable:
-                errors.append(f"LIVEKIT_TURN_ENABLED=true requires a nonempty readable regular file turn-certs/{name} beside docker-compose.yml; provision it or set LIVEKIT_TURN_ENABLED=false before starting")
+                errors.append(f"LIVEKIT_TURN_ENABLED=true requires a nonempty regular file turn-certs/{name} inside turn-certs/ beside docker-compose.yml; grant read/traverse permission to LiveKit's container user and the preflight user (run preflight as the file owner if needed), or set LIVEKIT_TURN_ENABLED=false before starting")
     return errors
 
 
@@ -2717,14 +2724,36 @@ def run_turn_preflight_selftest() -> int:
         key.unlink()
         key.mkdir()
         assert len(turn_preflight(enabled, compose_dir=root)) == 1
+        key.rmdir()
+        outside = root / "outside.pem"
+        outside.write_text("synthetic fixture")
+        key.symlink_to(outside)
+        assert "inside turn-certs/" in turn_preflight(enabled, compose_dir=root)[0]
+        key.unlink()
+        key.symlink_to("../outside.pem")
+        assert "inside turn-certs/" in turn_preflight(enabled, compose_dir=root)[0]
+        key.unlink()
+        key.symlink_to("missing.pem")
+        assert len(turn_preflight(enabled, compose_dir=root)) == 1
+        key.unlink()
+        key.symlink_to("privkey.pem")
+        assert len(turn_preflight(enabled, compose_dir=root)) == 1
+        key.unlink()
+        inside = certs / "renewed.pem"
+        inside.write_text("synthetic fixture")
+        key.symlink_to("renewed.pem")
+        assert "not a symlink" in turn_preflight(enabled, compose_dir=root)[0]
+        key.unlink()
+        key.symlink_to(inside)
+        assert "inside turn-certs/" in turn_preflight(enabled, compose_dir=root)[0]
         assert not turn_preflight(enabled, shell_environment={"LIVEKIT_TURN_ENABLED": "false"}, compose_dir=root)
         for changed in ({"LIVEKIT_TURN_ENABLED": "invalid"},
                         {"LIVEKIT_TURN_RELAY_RANGE_START": "50000"},
                         {"LIVEKIT_TURN_RELAY_RANGE_END": "50999"},
-                        {"LIVEKIT_TURN_RELAY_RANGE_END": "65536"},
+                        {"LIVEKIT_TURN_RELAY_RANGE_END": "60001"},
                         {"LIVEKIT_TURN_RELAY_RANGE_START": "abc"}):
             assert turn_preflight(changed, compose_dir=root)
-    print("OK: TURN preflight passed 13 default, opt-in, export, file and range cases.")
+    print("OK: TURN preflight passed 19 default, opt-in, export, file, symlink and range cases.")
     return 0
 
 
@@ -3048,7 +3077,7 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
          "service 'livekit' must publish exactly the media ports of livekit.yaml"),
         ("TURN UDP port unpublished", lambda c, e, cf: (c.replace('      - "3478:3478/udp"\n', ''), e, cf),
          "service 'livekit' must publish exactly the media ports of livekit.yaml"),
-        ("TURN relay ports unpublished", lambda c, e, cf: (c.replace('      - "${LIVEKIT_TURN_RELAY_RANGE_START:-51000}-${LIVEKIT_TURN_RELAY_RANGE_END:-51200}:${LIVEKIT_TURN_RELAY_RANGE_START:-51000}-${LIVEKIT_TURN_RELAY_RANGE_END:-51200}/udp"\n', ''), e, cf),
+        ("TURN relay ports unpublished", lambda c, e, cf: (c.replace('      - "51000-51200:51000-51200/udp"\n', ''), e, cf),
          "service 'livekit' must publish exactly the media ports of livekit.yaml"),
         ("TURN advertises wrong domain", lambda c, e, cf: (c.replace('LIVEKIT_TURN_DOMAIN: ${KODERA_DOMAIN:-chat.example.org}', 'LIVEKIT_TURN_DOMAIN: wrong.example.org'), e, cf),
          "LiveKit TURN must advertise KODERA_DOMAIN"),
@@ -3085,7 +3114,7 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
         (
             "the LiveKit media range is narrower than the firewall range",
             lambda c, e, cf: (c.replace('"50000-50200:50000-50200/udp"', '"50000-50060:50000-50060/udp"', 1), e, cf),
-            "service 'livekit' must publish exactly the media ports of livekit.yaml: 7881:7881, 5349:5349/tcp, 3478:3478/udp, ${LIVEKIT_TURN_RELAY_RANGE_START:-51000}-${LIVEKIT_TURN_RELAY_RANGE_END:-51200}:${LIVEKIT_TURN_RELAY_RANGE_START:-51000}-${LIVEKIT_TURN_RELAY_RANGE_END:-51200}/udp, 50000-50200:50000-50200/udp",
+            "service 'livekit' must publish exactly the media ports of livekit.yaml: 7881:7881, 5349:5349/tcp, 3478:3478/udp, 51000-51200:51000-51200/udp, 50000-50200:50000-50200/udp",
         ),
         (
             "LiveKit publishes its signalling port around Caddy",

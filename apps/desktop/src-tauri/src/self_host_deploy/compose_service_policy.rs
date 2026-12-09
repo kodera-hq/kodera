@@ -280,7 +280,10 @@ pub(super) fn is_admitted_named_volume_source(source: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-pub(super) fn validate_compose_volume_entry(entry: &str) -> Result<(), CommunityDeployError> {
+pub(super) fn validate_compose_volume_entry(
+    service_name: &str,
+    entry: &str,
+) -> Result<(), CommunityDeployError> {
     let unquoted = entry
         .trim()
         .strip_prefix('"')
@@ -305,6 +308,12 @@ pub(super) fn validate_compose_volume_entry(entry: &str) -> Result<(), Community
     let mode = parts.get(2).map(|m| m.trim());
 
     if source.is_empty() || !target.starts_with('/') || target == "/" {
+        return Err(CommunityDeployError::ComposeConfigInvalid);
+    }
+
+    if source == "./turn-certs"
+        && (service_name != "livekit" || target != "/etc/livekit-turn" || mode != Some("ro"))
+    {
         return Err(CommunityDeployError::ComposeConfigInvalid);
     }
 
@@ -345,7 +354,9 @@ fn get_or_verify_source_root<'a>(
 }
 
 pub(super) fn validate_resolved_bind_source(
+    service_name: &str,
     source: &str,
+    target: &str,
     canonical_stack_dir: &Path,
     verified_source_root: &mut Option<PathBuf>,
 ) -> Result<(), CommunityDeployError> {
@@ -366,6 +377,28 @@ pub(super) fn validate_resolved_bind_source(
         || has_sensitive_credential_segment(source_path)
     {
         return Err(CommunityDeployError::ComposeConfigInvalid);
+    }
+
+    let turn_certs = canonical_stack_dir.join("turn-certs");
+    if source_path == turn_certs {
+        if service_name != "livekit" || target != "/etc/livekit-turn" {
+            return Err(CommunityDeployError::ComposeConfigInvalid);
+        }
+        match fs::symlink_metadata(&turn_certs) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(CommunityDeployError::SymlinkRejected);
+                }
+                if !meta.is_dir()
+                    || fs::canonicalize(&turn_certs).ok().as_deref() != Some(turn_certs.as_path())
+                {
+                    return Err(CommunityDeployError::ComposeConfigInvalid);
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(CommunityDeployError::ComposeConfigInvalid),
+        }
+        return Ok(());
     }
 
     for rel in [

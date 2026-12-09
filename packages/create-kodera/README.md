@@ -56,14 +56,18 @@ self-host. Matrix sign-in therefore stays off until you set
 `deploy/community/README.md`, "Matrix sign-in").
 
 TURN is recommended for filtered networks and defaults off (`LIVEKIT_TURN_ENABLED=false`),
-including on upgrades without certificates. Before enabling it, provision a trusted
+including on upgrades without certificates. Run `mkdir -p turn-certs` before the
+first start so Docker does not create it root-owned. Before enabling it, copy a trusted
 certificate for
 `KODERA_DOMAIN` as `turn-certs/fullchain.pem` and its matching key as
 `turn-certs/privkey.pem` beside the generated Compose file. Embedded TURN terminates
 TLS on 5349/tcp and also uses 3478/udp. The inclusive relay range is configured by
 `LIVEKIT_TURN_RELAY_RANGE_START` / `LIVEKIT_TURN_RELAY_RANGE_END` (51000–51200 by
 default, 201 allocations at most; allow headroom for several per participant).
-The same variables set the Docker mappings; widen the firewall together with them.
+The Docker mapping is literal; widening requires a local Compose override and a
+matching firewall change. These host ports are reserved even with TURN off; free
+them before upgrading to avoid preventing LiveKit from starting. Copy renewed
+files in a deploy hook instead of linking outside `turn-certs/`.
 The generator does not issue or renew certificates. See
 [`deploy/community/README.md`, "Call relay"](../../deploy/community/README.md#call-relay)
 for permissions, renewal and filtered-network verification.
