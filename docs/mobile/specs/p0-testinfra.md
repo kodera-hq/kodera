@@ -23,6 +23,8 @@ R1. Add **`swift-snapshot-testing`** (Point-Free), product `SnapshotTesting` onl
 
 R2. Record in the pull request and in `apps/ios/docs/DEVELOPMENT.md`: the exact version, the licence (MIT expected; the lane checks the tag's `LICENSE`), and every transitive package SwiftPM resolves with its version. Recent releases pull `swift-custom-dump` and `swift-syntax`. The lane measures and reports their checkout size and resolution time.
 
+R2b. In `project.yml`, the `KoderaAppTests` target's `sources` entry for `AppTests` gains `excludes: ["**/__Snapshots__/**"]`. Without it, XcodeGen copies every reference PNG into the test bundle's flat resources phase, and two suites recording the same file name (for example `testSnapshots.dark.png`) fail the build with "Multiple commands produce". `swift-snapshot-testing` reads references from the source directory, not from the bundle, so excluding them changes no test.
+
 R3. Witness test: `AppTests/Snapshots/WitnessSnapshotTests.swift` snapshots one small token-driven view, the monogram tile (`KoderaMonogram`), at a fixed layout, in three variants: dark, light, and `UITraitCollection(preferredContentSizeCategory: .accessibilityExtraLarge)`. References go in `AppTests/Snapshots/__Snapshots__/`. Precision 0.99, perceptual precision 0.98.
 
 R4. Recording happens **only locally**, when `SNAPSHOT_RECORD=1` is set. In CI a missing reference is a failure, never a recording.
@@ -50,7 +52,11 @@ R9. Witness tests in `app/src/test/kotlin/io/kodera/android/…`:
 - (b) A Compose UI test (`createComposeRule` on Robolectric) that renders a composable and asserts a semantics node.
 - (c) **A back witness:** a test-host composable wires `WorkspaceNavigationState` to a `BackHandler`, as `SignedInScreen` does, with a fake conversation flag. With the flag set, `onBackPressedDispatcher.onBackPressed()` clears it and the host shows its channel-list placeholder, and the activity stays alive. This proves the harness can drive system back. The final G0 test, on the production `SignedInScreen`, belongs to p0-blocking (its criterion 9). This lane changes no production file to make it possible.
 
-R10. `ui-test-manifest` adds a test activity to the **debug** merged manifest. Update the debug expectations of `check-app-resources.py --merged` (`MERGED_EXPORTED` and the fixture `check-app-resources.merged-fixture.xml`) for exactly that activity. The **release** merged manifest must stay byte-identical.
+R10. `ui-test-manifest` adds a test activity (`androidx.activity.ComponentActivity`, exported, no intent filter; the lane confirms the name from the generated debug merged manifest) to the **debug** merged manifest.
+- Admit exactly that activity in `check-app-resources.py`, for the **debug** merged manifest only: the entry applies only when `merged_findings(path, release=False)` runs (`--merged`), gated by `if not release` or by a separate debug-only table merged in that case. `MERGED_EXPORTED` itself (`:199-210`) is shared by `--merged` and `--merged-release` (`:654-713`), so the activity must not be added to it unconditionally.
+- Update the debug fixture `check-app-resources.merged-fixture.xml` with that activity.
+- Self-test cases: the debug merged fixture with the activity passes `--merged`; the same manifest passed to `--merged-release` fails with "merged manifest exports activity androidx.activity.ComponentActivity, outside the allowlist".
+- The **release** merged manifest must stay byte-identical.
 
 ### 2.3 Both platforms
 
@@ -78,7 +84,7 @@ R13. **Measure and report**, in the pull request and in the handback:
 
 | iOS (`apps/ios/`) | Android (`apps/android/`) |
 |---|---|
-| `project.yml` (`packages:` and the `KoderaAppTests` dependencies only) | `build.gradle.kts` (plugin declaration), `app/build.gradle.kts`, `gradle.properties` |
+| `project.yml` (`packages:`, the `KoderaAppTests` dependencies, and the `KoderaAppTests` `sources` `excludes` of R2b only) | `build.gradle.kts` (plugin declaration), `app/build.gradle.kts`, `gradle.properties` |
 | `AppTests/Snapshots/**` (new) | `app/src/test/kotlin/**` (new tests), `app/src/test/snapshots/**` (new) |
 | `scripts/ci/check-app-resources.py` + `.selftest.sh` (PNG chunk guard; the `project.yml` assertions it already makes) | `scripts/ci/check-app-resources.py`, `.selftest.sh`, `check-app-resources.merged-fixture.xml` |
 | `docs/DEVELOPMENT.md` | `docs/DEVELOPMENT.md` |
@@ -97,11 +103,12 @@ None.
 3. A one-point (iOS) or one-dp (Android) padding change in the witness view makes the snapshot test fail. This is shown in the pull request, not committed.
 4. Release artefacts are unchanged, as R12 describes. The release merged manifest is unchanged.
 5. The R13 measurements are in the pull request.
-6. The checkers pass, including the new PNG chunk guard and its self-test (one case per chunk type of R11).
+6. The checkers pass, including the new PNG chunk guard and its self-test (one case per chunk type of R11), and the R10 self-tests: the test activity passes `--merged` and fails `--merged-release`.
+7. iOS: two snapshot suites that record a reference with the same file name build and pass together (R2b). Shown in the pull request with a temporary second suite, not committed.
 
 ## 7. Tests to add
 
-The witness tests R3 and R9, and the self-test cases R11.
+The witness tests R3 and R9, and the self-test cases of R10 and R11.
 
 ## 8. Security notes
 

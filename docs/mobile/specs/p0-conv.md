@@ -35,11 +35,13 @@ R3. A failed message disappears in exactly these cases:
 
 R4. Retry keeps the V0 rule: it is enabled only when `canRetrySend` is true (iOS `ChannelConversationView.swift:147-149`; Android `ChannelConversationScreen.kt:286-287`). `canRetrySend` is false for several reasons, and the row says only what is true. The hint follows the channel status the conversation already computes (iOS `channelStatusKey`, `:96-101`; Android `headerStatusRes`, `:281-284`):
 
-| Why Retry is disabled | Channel status today | Hint on the failed row |
-|---|---|---|
-| The connection is lost | `conversation.status_connection_lost` | `conversation.failed.offline_hint` ("Try again when you’re back online.") |
-| The channel is confidential, its confidentiality is unknown, or it does not accept plain messages | `conversation.status_secure_transport_required` | `conversation.failed.blocked_hint` ("This message can’t be sent here any more. You can delete it.") |
-| The channel is still loading (no status yet, `plaintextAllowed` still false), or the app is in the background | none | no hint. Retry is disabled until loading ends |
+| Why Retry is disabled | Channel status today, iOS (`channelStatusKey`) | Channel status today, Android (`headerStatusRes`) | Hint on the failed row |
+|---|---|---|---|
+| The connection is lost | `conversation.status_connection_lost` (`:99`) | `R.string.conversation_status_refresh_failed`, set as `syncStatusRes` after a failed refresh (`ChannelConversationScreen.kt:511-517`) and returned through `headerStatusRes` | `conversation.failed.offline_hint` ("Try again when you’re back online.") |
+| The channel is confidential, its confidentiality is unknown, or it does not accept plain messages | `conversation.status_secure_transport_required` (`:98`, `:100`) | `R.string.conversation_status_secure_transport_required` (`:284`) | `conversation.failed.blocked_hint` ("This message can’t be sent here any more. You can delete it.") |
+| The channel is still loading (no status yet, `plaintextAllowed` still false), or the app is in the background | none | none | no hint. Retry is disabled until loading ends |
+
+The two platforms name the connection-loss status differently, and README rule 5 does not map one to the other: Android has no `conversation_status_connection_lost` key. Each platform matches its own identifier from this table; neither adds a key for it.
 
 Retry reuses the existing `retryFailedMessage` path: same transaction id and same attachment handling.
 
@@ -97,7 +99,7 @@ The existing `conversation.delivery_failed` ("Not sent. Tap to retry.") is no lo
 3. Retry while connected sends it. The row becomes a sent message, and the store no longer holds it.
 4. Delete removes it from the timeline and the store. The announcement fires.
 5. Sign out, then sign in again with the same or another account: no failed message from before remains.
-6. With the connection lost, Retry is disabled and the offline hint is shown. With the channel confidential, Retry is disabled and the blocked hint is shown. While the reopened channel is still loading, Retry is disabled and **no** hint is shown. Delete works in all three cases.
+6. With the connection lost (iOS status `conversation.status_connection_lost`; Android `headerStatusRes == R.string.conversation_status_refresh_failed`, reached through a real failed refresh), Retry is disabled and the offline hint is shown. With the channel confidential, Retry is disabled and the blocked hint is shown. While the reopened channel is still loading, Retry is disabled and **no** hint is shown. Delete works in all three cases.
 7. Static check: no write of message bodies to persistent storage (review, plus a test that the store type has no persistence dependency).
 8. Visual proof (README rule 7): `p0-conv-<platform>-failed-row-{dark,light,large}.png`, and `p0-conv-<platform>-failed-row-offline-dark.png`.
 9. Snapshots (wave V2, with p0-testinfra): the failed row in dark, light and large, on both platforms.
@@ -108,13 +110,13 @@ The existing `conversation.delivery_failed` ("Not sent. Tap to retry.") is no lo
   - a store unit test (add, retry-success removes, delete, clear on session end, keyed by organisation and channel);
   - `ChannelConversationModel` close-reopen with a fake transport;
   - an `AppSessionModel` sign-out test that clears the store. Update `validate-app-session-results.py` if a listed test changes;
-  - the three hint cases of criterion 6;
+  - the three hint cases of criterion 6, each driven to its real status (`conversation.status_connection_lost`, `conversation.status_secure_transport_required`, none), not to a hand-set key;
   - `MatrixTimelineReducerFailedSendTests`: remove one failed message; re-inject keeps order, reply target and attachments.
 - Android:
   - a store JVM test;
   - `ChannelConversationController` close-reopen with a fake transport;
   - `SessionControllerTests`: sign-out and account switch clear the store.
-  - the three hint cases of criterion 6;
+  - the three hint cases of criterion 6, each driven to its real status (a failed refresh giving `conversation_status_refresh_failed`, a confidential channel giving `conversation_status_secure_transport_required`, a channel still loading giving none);
   - `MatrixTimelineReducerFailedSendTests` (the same cases as iOS);
   - `NativeCallConversationTests` and the V0 retry tests still pass.
 

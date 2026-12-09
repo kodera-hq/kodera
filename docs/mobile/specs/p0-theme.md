@@ -1,6 +1,6 @@
 # p0-theme: dark by default, applied at the root
 
-Status: Planned. Wave V2. Ticket 0.8.
+Status: Planned. Wave V2. Ticket 0.8. The Android pull request merges after [p0-jargonci](p0-jargonci.md) (README rule 3).
 
 ## 1. Problem
 
@@ -45,7 +45,7 @@ R5. Nothing changes for screens that already force a palette (`cielPalette` on i
 | | `app/src/main/kotlin/io/kodera/android/ui/theme/KoderaTheme.kt`, only to add a named constant for the root theme |
 | new test files only | new test files only (`app/src/test/…/ui/theme/RootThemeTests.kt`, `RootThemeResourcesTests.kt`, and the snapshot test) |
 
-Not touched: both `check-app-resources.py` checkers. p0-jargonci owns them in this wave, so the window colour is pinned by a JVM test instead of a checker rule (section 7). Earlier and later waves: `MainActivity.kt` belongs to p0-entry (V1) and p0-blocking (V3).
+Not touched: both `check-app-resources.py` checkers. p0-jargonci owns them in this wave and admits `window_background` = `#08090A` in the Android colour palette (p0-jargonci R4). **Merge order inside V2:** this lane's Android pull request merges only after p0-jargonci has merged, and is rebased on it, because before that the checker refuses any third colour in `colors.xml` (`check-app-resources.py:534-536`). The iOS pull request has no such dependency. Earlier and later waves: `MainActivity.kt` belongs to p0-entry (V1) and p0-blocking (V3).
 
 ## 5. Strings
 
@@ -56,7 +56,7 @@ None. The `appearance.*` prefix is reserved for the Phase 2 picker.
 1. A simulator or emulator in **light** system mode shows the dark theme on: the entry screen, the sign-in sheet hand-off, Channels, a conversation, You, and an open sheet.
 2. On Android with system light mode, a cold start recorded at 60 fps (screen recording attached to the pull request) shows no light frame before the entry screen.
 3. On Android with system light mode, status-bar and navigation-bar icons are light. On iOS, the status bar is light.
-4. The checkers pass, unchanged. `RootThemeResourcesTests` fails when `window_background` differs from `#08090A` or when the `Theme.Kodera` parent contains `Light`, in either `values` or `values-night`.
+4. The checkers pass, unchanged by this lane (on Android, with p0-jargonci R4 merged). `RootThemeResourcesTests` fails when `window_background` differs from `#08090A` or when the `Theme.Kodera` parent contains `Light`, in either `values` or `values-night`.
 5. Visual proof (README rule 7): `p0-theme-<platform>-{entry,channels,conversation}-light.png` taken with the **system** in light mode (the app must look dark), plus `-dark` and `-large` of the entry screen.
 6. Snapshots (wave V2, with p0-testinfra): the entry screen rendered with the system in light mode (iOS `UITraitCollection(userInterfaceStyle: .light)` around `RootView`'s modifier; Android `notnight` qualifiers) is dark, in the three variants.
 

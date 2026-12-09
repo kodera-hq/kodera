@@ -1,6 +1,6 @@
 # p0-jargonci: a blocking jargon check on the release catalogues
 
-Status: Planned. Wave V2. Ticket 0.7 (the check). The purge itself is [p0-copy](p0-copy.md), in wave V4. **One pull request, by one author, covers both platforms.** It changes scripts, data files and documentation only: no app code and no build file.
+Status: Planned. Wave V2. Ticket 0.7 (the check). The purge itself is [p0-copy](p0-copy.md), in wave V4. **One pull request, by one author, covers both platforms.** It changes scripts, data files and documentation only: no app code and no build file. It also admits the Android window colour that p0-theme needs (R4).
 
 ## 1. Problem
 
@@ -175,6 +175,10 @@ Lead decision 2 accepts that DEBUG-only strings still ship in the release catalo
 - `scripts/ci/ci-plan.py:49-52` already starts the mobile jobs for any path under `apps/ios/` or `apps/android/`, so the term and allowlist files are covered. **No workflow or plan file changes.**
 - Locally: `cd apps/ios && python3 scripts/ci/check-app-resources.py`, and the same in `apps/android`.
 
+### 2.5 Android window colour (for p0-theme)
+
+R4. The Android checker's approved colour palette (`LAUNCHER_COLORS`, `apps/android/scripts/ci/check-app-resources.py:135-138`, enforced by `launcher_icon_findings`, `:528-540`) gains **exactly one** entry: `window_background` = `#08090A`. Nothing else in that rule changes: `res/values/colors.xml` must still hold exactly the approved entries, with no other colour file. The entry exists for [p0-theme](p0-theme.md) R3, which merges after this lane in wave V2 (README rule 3). Until p0-theme merges, `colors.xml` holds only the two launcher colours, so the rule accepts the palette **with or without** `window_background`, and nothing else. The lane may rename the constant (for example `APPROVED_COLORS`) and its message, as long as the check is otherwise unchanged.
+
 ## 3. Out of scope
 
 - Changing any string, key or code that displays copy (p0-copy).
@@ -193,7 +197,7 @@ Lead decision 2 accepts that DEBUG-only strings still ship in the release catalo
 | `scripts/ci/jargon-allowlist.json` (new) | `scripts/ci/jargon-allowlist.json` (new) |
 | `docs/DEVELOPMENT.md` (one paragraph on the check) | `docs/DEVELOPMENT.md` (the same) |
 
-In this wave no other lane touches these files: p0-theme pins its window colour with a JVM test, and p0-testinfra merged in V1. The checkers then go to p0-copy (V4) and p0-en-fallback (V5).
+In this wave no other lane touches these files: p0-testinfra merged in V1, and p0-theme edits no checker. p0-theme's Android pull request merges **after** this one (README rule 3), because it adds the `window_background` colour that R4 admits. The checkers then go to p0-copy (V4) and p0-en-fallback (V5).
 
 ## 5. Strings
 
@@ -218,7 +222,8 @@ None.
    13. (iOS, lexer) each of these fixtures keeps a release reference **checked**: a `#if DEBUG` … `#endif` pair written inside a `/* */` block comment around the reference; the same pair inside a `//` comment; the same pair inside a `"""` multi-line string; the same pair inside a raw string `#"…"#`; a nested `/* /* */ */` comment that contains `#endif`;
    14. (iOS, lexer) a key that appears only in a comment counts as unreferenced, and an unterminated string or comment is refused;
    15. (Android) `getIdentifier(` fails; `import io.kodera.android.R.string` and `import io.kodera.android.R.*` fail; a `BuildConfig.DEBUG` branch in `src/main` is not exempt; an `R.string.<key>` inside a `/* */` comment in `src/main` does not count as a reference;
-   16. a banned term in an `InfoPlist.xcstrings` value fails.
+   16. a banned term in an `InfoPlist.xcstrings` value fails;
+   17. (Android, R4) `colors.xml` with the two launcher colours passes; adding `window_background` = `#08090A` passes; `window_background` with any other value (for example `#08090B`) fails; any other extra colour fails.
 3. Neither workflow file nor `ci-plan.py` changes.
 4. The two `jargon-terms.json` files are byte-identical.
 

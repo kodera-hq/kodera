@@ -41,6 +41,7 @@ R3. Each state change announces the title once (VoiceOver announcement; TalkBack
 
 R4. **The shell stays stable once shown.** A re-read in the background, on returning to the foreground or on retry keeps the shell and its last data on screen. The app goes back to the blocking view only on a *terminal* answer: `noOrganisationYet`, workspace `forbidden` or `notFound`, or `not_initialised`. Android's foreground re-read must not flash the blocking view.
 - On a transient failure after the shell was shown, the Channels tab shows an error row with Try again, inside the tab, as today's `workspace.*` messages do.
+- **What is retained is display-only.** The shell keeps a separate presentation snapshot of the last loaded workspace (names and order of the channels and categories it shows). The snapshot grants nothing. The authoritative workspace state, the `Loaded` state that authorises opening a channel and the proximity scope (Android `SessionController.kt:720-764`, `:1019-1144`; iOS `AppSessionModel.swift:166-190`), is still invalidated at the start of every re-read: it leaves `Loaded` until the server answers again. Until the re-read answers, opening a channel or starting a proximity action from the snapshot is refused (the row shows the in-tab loading or error state), never served from the snapshot.
 
 R5. Returning to the foreground while blocked on `noOrganisationYet` checks again, as today (`SessionController.kt:445`; the iOS `body` comment at `SignedInView.swift:285-288`).
 
@@ -74,7 +75,7 @@ R11. This lane owns the final Android UI test of the G0 criterion "system back f
 | `App/SignedInView.swift` | `app/src/main/kotlin/io/kodera/android/session/SignedInScreen.kt` |
 | `App/BlockingStateView.swift` (new) | `…/session/BlockingStateScreen.kt` (new) |
 | `App/AppSessionModel.swift` (the shell-visibility state, the proximity members in R8 and R9) | `…/session/SessionController.kt` (the same, and the foreground re-read in R4) |
-| `packages/KoderaClient/Sources/KoderaClient/OrganisationChannelsLoader.swift` (only if R4 needs to keep the last workspace during a re-read) | `…/session/WorkspaceNavigationState.kt` |
+| `packages/KoderaClient/Sources/KoderaClient/OrganisationChannelsLoader.swift` (only if R4's presentation snapshot needs a read-only copy of the last workspace; the authoritative state is still invalidated on every re-read) | `…/session/WorkspaceNavigationState.kt` |
 | `App/Proximity/ProximityVoluntaryCheckInView.swift` | `app/src/main/kotlin/io/kodera/android/proximity/ProximityVoluntaryCheckInScreen.kt` |
 | `App/ProximityCheckInCard.swift` (delete) | `…/session/ProximityCheckInCard.kt` (delete) |
 | `AppTests/ProximityVoluntaryCheckInTests.swift`, `AppTests/AppSessionModelTests.swift` (`testProximityActionsOpenNamedTextThenFallbackAndFirstActiveAudio` is rewritten without the fallback) | `app/src/test/…/proximity/*`, `…/session/SessionControllerTests.kt`, `…/session/MemberStateTests.kt` |
@@ -105,7 +106,7 @@ Existing keys used without change: `session.retry`, `session.check_again`, `sess
 
 1. iOS and Android show the same blocking view for each state in R2. A pure presentation function from (member, workspace, elapsed time) to the view state is tested on each platform.
 2. No tab bar is visible in any blocking state. Exactly one transition goes from blocking to shell. No layout jump happens inside the shell.
-3. Background, then foreground, with a loaded shell: the shell stays (Android test of the foreground re-read).
+3. Background, then foreground, with a loaded shell: the shell stays (Android test of the foreground re-read). During that re-read the authoritative workspace state is not `Loaded`, and opening a channel from the snapshot is refused until the re-read answers (tested on both platforms).
 4. A 403 after the shell was shown switches to the "no workspace" blocking view.
 5. Sign out is visible without scrolling in every blocking state, including the first 400 ms, at default and large text, on a 393 × 852 viewport. The presentation function of criterion 1 returns Sign out for every state.
 6. No per-person action exists in Around me. With no `proximity` channel there is no "Open #proximity" row, and no other channel opens.
@@ -130,5 +131,5 @@ Existing keys used without change: `session.retry`, `session.check_again`, `sess
 ## 8. Security notes
 
 - The blocking view must reveal no organisation, workspace or channel data it did not already have. For `noOrganisationYet` and a 403 it shows nothing from a previous session.
-- R4 keeps stale data on screen only for the **same** signed-in session and organisation. A session or organisation change clears the shell before anything renders. A terminal authorisation answer (403, `forbidden`, `notFound`) removes the shell at once. The app never keeps showing channels the server has stopped returning.
+- R4 keeps stale data on screen only for the **same** signed-in session and organisation, and only as a display-only presentation snapshot: it never authorises opening a channel or a proximity action, so a member removed meanwhile cannot act on stale authority. A session or organisation change clears the shell before anything renders. A terminal authorisation answer (403, `forbidden`, `notFound`) removes the shell at once. The app never keeps showing channels the server has stopped returning.
 - R9 matches a channel name only to choose which visible channel to open. It never decides visibility or permissions, in line with Lead decision 3. The list it searches is the server-filtered `getWorkspace` answer. Removing the first-text-channel fallback stops the app opening an unrelated channel under a "#proximity" label.
