@@ -357,7 +357,21 @@ class SessionControllerTests {
         previousSessionWipeCancellation(failWipe = true)
     }
 
-    private fun previousSessionWipeCancellation(failWipe: Boolean) {
+    @Test fun lookupCannotClearAFailedWipeNotice() {
+        previousSessionWipeCancellation(failWipe = true) { session ->
+            session.clearEntryNotice()
+            assertEquals(R.string.session_not_wiped, session.notice)
+        }
+    }
+
+    @Test fun communityLookupCancelCannotOverwriteAFailedWipeNotice() {
+        previousSessionWipeCancellation(failWipe = true) { session ->
+            session.communityAccessCancelled()
+            assertEquals(R.string.session_not_wiped, session.notice)
+        }
+    }
+
+    private fun previousSessionWipeCancellation(failWipe: Boolean, afterWipe: (SessionController) -> Unit = {}) {
         val directory = java.nio.file.Files.createTempDirectory("entry-wipe").toFile()
         val wiping = CountDownLatch(1)
         val release = CountDownLatch(1)
@@ -389,6 +403,7 @@ class SessionControllerTests {
             release.countDown()
             runMainUntil("wipe worker drained") { session.canSignIn }
             assertEquals(if (failWipe) R.string.session_not_wiped else R.string.signin_cancelled, session.notice)
+            afterWipe(session)
             assertEquals(0, backend.openCount.get())
             assertEquals(0, store.saves)
             assertNull(store.load())

@@ -48,7 +48,8 @@ class KoderaSignInService private constructor(
     private var generation = 0L
     private var signingIn = false
     private var runningAttempt: SignInAttempt? = null
-    private var cancelledAttempt: SignInAttempt? = null
+    private var preCancelled: SignInAttempt? = null
+    private var runningCancelled = false
     private var lastAttempt: SignInAttempt? = null
     private var lastAttemptStored = false
     private var attemptStored = false
@@ -119,21 +120,27 @@ class KoderaSignInService private constructor(
         signInAccepted(issuer, prompt, SignInAttempt())
 
     override fun cancelSignIn(attempt: SignInAttempt): Boolean = synchronized(lock) {
-        if (runningAttempt === attempt && attemptStored) return@synchronized false
-        if (lastAttempt === attempt) return@synchronized !lastAttemptStored
-        cancelledAttempt = attempt
+        if (runningAttempt === attempt) {
+            if (attemptStored) return@synchronized false
+            runningCancelled = true
+        } else {
+            if (lastAttempt === attempt) return@synchronized !lastAttemptStored
+            preCancelled = attempt
+        }
         backend.cancelAuthorization(attempt)
         true
     }
 
     private fun ensureNotCancelled(attempt: SignInAttempt) {
-        if (cancelledAttempt === attempt) throw SignInException(SignInFailure.CANCELLED)
+        if ((runningAttempt === attempt && runningCancelled) || preCancelled === attempt) {
+            throw SignInException(SignInFailure.CANCELLED)
+        }
     }
 
     override fun signInAccepted(issuer: String, prompt: AuthPrompt?, attempt: SignInAttempt): AcceptedOwner {
         synchronized(lock) {
-            if (cancelledAttempt === attempt) {
-                cancelledAttempt = null
+            if (preCancelled === attempt) {
+                preCancelled = null
                 lastAttempt = attempt
                 lastAttemptStored = false
                 throw SignInException(SignInFailure.CANCELLED)
@@ -141,6 +148,7 @@ class KoderaSignInService private constructor(
             if (signingIn) throw SignInException(SignInFailure.IN_PROGRESS)
             signingIn = true
             runningAttempt = attempt
+            runningCancelled = false
             attemptStored = false
         }
         return try {
@@ -179,7 +187,8 @@ class KoderaSignInService private constructor(
                 lastAttempt = attempt
                 lastAttemptStored = attemptStored
                 runningAttempt = null
-                if (cancelledAttempt === attempt) cancelledAttempt = null
+                runningCancelled = false
+                if (preCancelled === attempt) preCancelled = null
                 signingIn = false
             }
         }

@@ -361,11 +361,13 @@ class SessionController internal constructor(
     }
 
     /** Entry lookup and search start before the service owns a ticket. */
-    fun clearEntryNotice() { requireMain(); if (!closed) notice = null }
+    fun clearEntryNotice() { requireMain(); if (!closed && notice != R.string.session_not_wiped) notice = null }
 
     fun communityAccessCancelled() {
         requireMain()
-        if (!closed && phase == SessionPhase.SignedOut && runningSignIn == null) notice = R.string.signin_cancelled
+        if (!closed && phase == SessionPhase.SignedOut && runningSignIn == null && notice != R.string.session_not_wiped) {
+            notice = R.string.signin_cancelled
+        }
     }
 
     /**

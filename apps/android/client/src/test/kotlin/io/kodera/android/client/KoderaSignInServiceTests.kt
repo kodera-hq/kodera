@@ -163,6 +163,24 @@ class KoderaSignInServiceTests {
         assertEquals(1, store.saves)
     }
 
+    @Test fun preCancellingAnotherTicketCannotEraseTheRunningCancellation() {
+        val store = InMemoryTokenStore()
+        val running = SignInAttempt()
+        val next = SignInAttempt()
+        lateinit var service: KoderaSignInService
+        val backend = FakeBackend {
+            assertTrue(service.cancelSignIn(running))
+            assertTrue(service.cancelSignIn(next))
+            grant
+        }
+        service = KoderaSignInService(configuration(), store, backend)
+        assertEquals(SignInFailure.CANCELLED, signInFailure { service.signInAccepted(issuer, null, running) })
+        assertEquals(SignInFailure.CANCELLED, signInFailure { service.signInAccepted(issuer, null, next) })
+        assertEquals(1, backend.authorized.size)
+        assertEquals(0, store.saves)
+        assertNull(store.load())
+    }
+
     @Test fun cancelAfterStorageKeepsTheGrantAndMarksNothing() {
         val store = InMemoryTokenStore()
         val backend = FakeBackend { grant }

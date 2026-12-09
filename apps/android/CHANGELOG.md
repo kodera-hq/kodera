@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep sign-in progress and Cancel visible when folding workspace search, preserve cleanup warnings, improve Cancel accessibility and light-mode progress contrast, and scroll search above the keyboard after expansion.
+
 - Keep one sign-in indicator in the starting button, allow cancellation at every step without saving the cancelled attempt, and keep search feedback beside the field above the keyboard.
 
 - Show Try again after an interrupted conversation sign-in during loading, sending or reacting.
