@@ -426,6 +426,7 @@ class SessionControllerTests {
         runMainUntil("cancelled") { session.phase != SessionPhase.SigningIn }
         assertEquals(SessionPhase.SignedOut, session.phase)
         assertEquals(R.string.signin_cancelled, session.notice)
+        runMainUntil("cancelled worker returned") { session.canSignIn }
         assertTrue("a new sign-in can start", session.canSignIn)
         assertTrue("the step is free again", backend.step.claim() != null)
         assertEquals("a cancel revokes nothing", 0, backend.revocations.get())

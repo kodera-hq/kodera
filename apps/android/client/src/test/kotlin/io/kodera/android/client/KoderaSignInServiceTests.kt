@@ -286,9 +286,6 @@ class KoderaSignInServiceTests {
         assertNull(store.load())
     }
 
-    private fun signInFailure(block: () -> Unit): SignInFailure? =
-        try { block(); null } catch (error: SignInException) { error.failure }
-
     @Test fun acceptedSignInForwardsCreatePromptAndLegacySignInUsesNoPrompt() {
         val backend = FakeBackend { grant }
         val service = KoderaSignInService(configuration(), InMemoryTokenStore(), backend)
