@@ -20,7 +20,7 @@ This file defines repository-wide engineering, security, and contribution rules 
 - `packages/synapse-policy/` — Matrix Synapse room-policy module (`AGPL-3.0-or-later`).
 - `extensions/` — Starter and community extensions, each a reference implementation; `extensions/catalog.json` is generated from their manifests (`Apache-2.0`).
 - `deploy/community/` — Single-node self-hosted Docker Compose profile (`Apache-2.0`); it brings no identity provider (`KODERA_AUTH_TRUST`, see its README).
-- `docs/` — RFCs (`docs/rfcs/`), specifications (`docs/specs/`), implementation reviews (`docs/reviews/`) and the index of every ADR (`docs/adr/README.md`). An ADR stays in its package and is cited across packages by its prefixed identifier (`SRV-ADR-0003`).
+- `docs/` — RFCs (`docs/rfcs/`), specifications (`docs/specs/`), frozen mobile bundle specifications ([`docs/mobile/specs/`](docs/mobile/specs/README.md)), implementation reviews (`docs/reviews/`) and the index of every ADR (`docs/adr/README.md`). An ADR stays in its package and is cited across packages by its prefixed identifier (`SRV-ADR-0003`).
 - `ee/` — Commercial Enterprise Edition (`LicenseRef-Kodera-EE`, Copyright Samouraï Coop).
 
 ## Non-Negotiable Engineering Rules
