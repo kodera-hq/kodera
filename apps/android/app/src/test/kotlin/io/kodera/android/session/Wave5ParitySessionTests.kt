@@ -725,6 +725,7 @@ class Wave5ParitySessionTests {
         val stableUiKey = controller.messages[1].key
         val txnId = checkNotNull(controller.messages[1].transactionId)
         assertEquals(MatrixDeliveryStatus.FAILED, controller.messages[1].deliveryStatus)
+        assertEquals(R.string.conversation_status_live, controller.syncStatusRes)
 
         failNextSend = false
         controller.retryFailedMessage(txnId)
@@ -764,21 +765,17 @@ class Wave5ParitySessionTests {
         )
         val scope = checkNotNull(ChannelConversationScope.fromChannel(orgA, channel))
 
-        // Offline/null-transport controller produces a FAILED optimistic message with eventId == null.
+        val reducer = io.kodera.android.client.MatrixTimelineReducer("@member:example.org")
+        reducer.enqueueOptimisticSend("draft", "Draft", null, emptyList(), 100L)
+        assertFalse(ChannelConversationController.canReact(reducer.messages().single()))
+        reducer.markOptimisticFailed("draft")
+        val failed = reducer.messages().single()
+        assertEquals(MatrixDeliveryStatus.FAILED, failed.deliveryStatus)
+        assertNull(failed.eventId)
+        assertFalse(ChannelConversationController.canReact(failed))
         val offline = ChannelConversationController(scope = scope, transport = null)
-        offline.updateComposerText("Brouillon hors ligne")
-        offline.sendComposerMessage()
-
-        assertEquals(1, offline.messages.size)
-        assertEquals(MatrixDeliveryStatus.FAILED, offline.messages[0].deliveryStatus)
-        assertNull(offline.messages[0].eventId)
-        assertFalse(ChannelConversationController.canReact(offline.messages[0]))
-
-        // Tapping react must NEVER transition FAILED -> SENT or fabricate a server eventId.
-        offline.toggleReaction(offline.messages[0], "👍")
-        assertEquals(MatrixDeliveryStatus.FAILED, offline.messages[0].deliveryStatus)
-        assertNull(offline.messages[0].eventId)
-        assertTrue(offline.messages[0].reactions.isEmpty())
+        offline.toggleReaction(failed, "👍")
+        assertTrue(offline.messages.isEmpty())
     }
 
     @Test
@@ -1151,7 +1148,7 @@ class Wave5ParitySessionTests {
             val mismatchedConv = checkNotNull(controller.activeConversation)
             mismatchedConv.bootstrap()
             drainUntil("mismatched user_id refused") {
-                mismatchedConv.syncStatusRes == R.string.conversation_status_offline &&
+                mismatchedConv.syncStatusRes == R.string.conversation_load_error &&
                     matrixLogoutHeaders.size == 1
             }
             assertEquals(listOf("Bearer aaa_bad"), matrixLogoutHeaders.toList())

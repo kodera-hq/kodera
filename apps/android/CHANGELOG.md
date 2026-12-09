@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Align French and English conversation states, keep first-load errors in the timeline, disable the composer after a failed first load, and show send failures only on the affected message.
+
 - Keep loaded conversations steady during connection interruptions with one status line, Retry and slower automatic retries. Return nearby threads and calls to Proximity, and clarify bilingual loading and channel guidance.
 
 - Restore the native sign-in callback for conversations, return to channels with system Back, and return from Proximity to the previous tab without ending nearby presence. Failed message loads now show a clear error with Retry instead of an empty conversation.

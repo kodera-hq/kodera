@@ -67,7 +67,6 @@ import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.heading
@@ -245,7 +244,7 @@ class ChannelConversationController(
     var expandedReactionMessageKey by mutableStateOf<String?>(null)
         private set
     @get:StringRes
-    var syncStatusRes by mutableStateOf(if (transport == null) R.string.conversation_status_offline else R.string.conversation_status_connecting)
+    var syncStatusRes by mutableStateOf(if (transport == null) R.string.conversation_load_error else R.string.conversation_status_connecting)
         private set
     var isSyncing by mutableStateOf(false)
         private set
@@ -274,8 +273,16 @@ class ChannelConversationController(
     var plaintextAllowed by mutableStateOf(false)
         private set
 
+    val composerEnabled: Boolean
+        get() = timelineState != ConversationTimelineState.FAILED
+
+    @get:StringRes
+    val headerStatusRes: Int?
+        get() = if (timelineState == ConversationTimelineState.LOADING || timelineState == ConversationTimelineState.FAILED) null
+            else if (isConfidential != false) R.string.conversation_status_secure_transport_required else syncStatusRes
+
     val canSend: Boolean
-        get() = !isCleared && _isForeground.value && isConfidential == false && (transport == null || plaintextAllowed) &&
+        get() = composerEnabled && !isCleared && _isForeground.value && isConfidential == false && (transport == null || plaintextAllowed) &&
             (composerText.trim().isNotEmpty() || stagedAttachments.isNotEmpty())
 
     fun updateChannelSecurity(confidential: Boolean?) {
@@ -346,7 +353,7 @@ class ChannelConversationController(
         val activeTransport = transport
         if (activeTransport == null) {
             timelineLoadFailed = true
-            syncStatusRes = R.string.conversation_status_offline
+            syncStatusRes = R.string.conversation_load_error
             return
         }
         synchronized(lock) {
@@ -401,7 +408,7 @@ class ChannelConversationController(
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
                     timelineLoadFailed = true
-                    syncStatusRes = R.string.conversation_status_offline
+                    syncStatusRes = R.string.conversation_load_error
                 }
             }
         }
@@ -412,7 +419,7 @@ class ChannelConversationController(
         val activeTransport = transport
         if (activeTransport == null) {
             timelineLoadFailed = true
-            syncStatusRes = R.string.conversation_status_offline
+            syncStatusRes = R.string.conversation_load_error
             return
         }
         val (currentRoom, currentSince, cycleFence) = synchronized(lock) {
@@ -694,7 +701,6 @@ class ChannelConversationController(
                 reducer.messages()
             }
             messages = snapshot
-            syncStatusRes = R.string.conversation_action_failed
             return
         }
 
@@ -735,7 +741,6 @@ class ChannelConversationController(
                         reducer.markOptimisticFailed(transactionId)
                         reducer.messages()
                     }
-                    syncStatusRes = R.string.conversation_action_failed
                 }
             }
         }
@@ -780,6 +785,7 @@ fun ChannelConversationScreen(
     val haptics = LocalHapticFeedback.current
     val listState = rememberLazyListState()
     val shareTitle = stringResource(R.string.conversation_share_action)
+    val loadingDescription = stringResource(R.string.conversation_status_connecting)
 
     val shareLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -836,7 +842,8 @@ fun ChannelConversationScreen(
                     .weight(1f)
                     .fillMaxWidth()
                     .padding(horizontal = KoderaTokens.Space.s4),
-                verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
+                verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3,
+                    if (controller.messages.isEmpty()) Alignment.CenterVertically else Alignment.Top),
             ) {
                 item(key = "header-spacer") {
                     Spacer(modifier = Modifier.heightIn(min = KoderaTokens.Space.s2))
@@ -844,13 +851,13 @@ fun ChannelConversationScreen(
                 if (controller.timelineState == ConversationTimelineState.FAILED) {
                     item(key = "load-error") {
                         Column(
-                            modifier = Modifier.fillMaxWidth().padding(vertical = KoderaTokens.Space.s8)
-                                .semantics { liveRegion = LiveRegionMode.Polite },
+                            modifier = Modifier.fillMaxWidth().padding(vertical = KoderaTokens.Space.s8),
                             horizontalAlignment = Alignment.CenterHorizontally,
                             verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
                         ) {
                             Text(stringResource(R.string.conversation_load_error), style = NativeTypography.body,
-                                color = palette.ink2, textAlign = TextAlign.Center)
+                                color = palette.ink2, textAlign = TextAlign.Center,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                             OutlinedButton(onClick = controller::refreshSync, enabled = !controller.isSyncing,
                                 modifier = Modifier.heightIn(min = KoderaTokens.Space.s12)) {
                                 Text(stringResource(R.string.conversation_retry_send), color = palette.accentInk)
@@ -871,9 +878,10 @@ fun ChannelConversationScreen(
                                     textAlign = TextAlign.Center,
                                 )
                             } else {
-                                // The header already names the loading state for TalkBack.
+                                // Keep the loading announcement in the timeline.
                                 CircularProgressIndicator(
-                                    modifier = Modifier.size(KoderaTokens.Space.s6).clearAndSetSemantics {},
+                                    modifier = Modifier.size(KoderaTokens.Space.s6)
+                                        .semantics { contentDescription = loadingDescription },
                                     color = palette.accentInk,
                                 )
                             }
@@ -975,14 +983,16 @@ private fun ConversationTopBar(
                     color = palette.ink,
                     modifier = Modifier.semantics { heading() },
                 )
-                Text(
-                    text = stringResource(if (controller.isConfidential == false) controller.syncStatusRes else R.string.conversation_status_secure_transport_required),
-                    style = NativeTypography.caption,
-                    color = palette.ink3,
-                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
-                )
+                controller.headerStatusRes?.let { statusRes ->
+                    Text(
+                        text = stringResource(statusRes),
+                        style = NativeTypography.caption,
+                        color = palette.ink3,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
             }
-            OutlinedButton(
+            if (controller.headerStatusRes != null) OutlinedButton(
                 onClick = controller::refreshSync,
                 enabled = !controller.isSyncing,
                 modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
@@ -1133,6 +1143,8 @@ private fun ConversationMessageItem(
                     text = stringResource(R.string.conversation_delivery_failed),
                     style = NativeTypography.caption,
                     color = palette.badInk,
+                    modifier = Modifier.heightIn(min = KoderaTokens.Space.s12)
+                        .clickable { message.transactionId?.let(onRetrySend) },
                 )
                 MatrixDeliveryStatus.SENT -> Unit
             }
@@ -1384,6 +1396,7 @@ private fun ConversationComposerBar(
         ) {
             OutlinedButton(
                 onClick = onPickAttachment,
+                enabled = controller.composerEnabled,
                 modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
             ) {
                 Text(
@@ -1394,6 +1407,7 @@ private fun ConversationComposerBar(
             }
             OutlinedTextField(
                 value = controller.composerText,
+                enabled = controller.composerEnabled,
                 onValueChange = controller::updateComposerText,
                 modifier = Modifier
                     .weight(1f)

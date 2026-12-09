@@ -89,6 +89,25 @@ LICENCE_NOTICES = 2
 PINNED_COPY = {
     ("values", "session_sign_out_hint"): "Vous déconnecte de l’application Kodera sur tous vos appareils Android.",
     ("values-en", "session_sign_out_hint"): "Signs you out of the Kodera app on all your Android devices.",
+    # Shared conversation-state wording and channel glossary.
+    ('values', 'conversation_status_connecting'): 'Chargement des messages…',
+    ('values', 'conversation_load_error'): 'Impossible de charger les messages.',
+    ('values', 'conversation_status_refresh_failed'): 'Connexion perdue. Nouvel essai en cours…',
+    ('values', 'conversation_empty_timeline'): "Aucun message dans ce salon pour l\\'instant.",
+    ('values', 'conversation_delivery_failed'): "Échec de l\\'envoi. Touchez pour réessayer.",
+    ('values', 'conversation_retry_send'): 'Réessayer',
+    ('values', 'workspace_open_channel_hint'): 'Touchez un salon actif pour ouvrir sa discussion.',
+    ('values', 'conversation_companion_audio_badge'): 'Salon écrit associé au salon audio',
+    ('values', 'conversation_status_secure_transport_required'): 'L’envoi est désactivé tant qu’un salon public n’est pas vérifié. Les salons confidentiels et chiffrés nécessitent la messagerie sécurisée.',
+    ('values-en', 'conversation_status_connecting'): 'Loading messages…',
+    ('values-en', 'conversation_load_error'): "Couldn\\'t load messages.",
+    ('values-en', 'conversation_status_refresh_failed'): 'Connection lost. Retrying…',
+    ('values-en', 'conversation_empty_timeline'): 'No messages in this channel yet.',
+    ('values-en', 'conversation_delivery_failed'): 'Not sent. Tap to retry.',
+    ('values-en', 'conversation_retry_send'): 'Try again',
+    ('values-en', 'workspace_open_channel_hint'): 'Tap an active channel to open its conversation.',
+    ('values-en', 'conversation_companion_audio_badge'): 'Companion text chat for audio channel',
+    ('values-en', 'conversation_status_secure_transport_required'): 'Sending is disabled until a public channel is verified. Confidential and encrypted channels require secure messaging support.',
 }
 
 ANDROID = "{http://schemas.android.com/apk/res/android}"

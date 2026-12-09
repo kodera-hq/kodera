@@ -132,6 +132,19 @@ expect_unreadable() {
 fresh
 expect_clean "the real app/src passes"
 
+# Every canonical conversation string must reject drift independently.
+while IFS=$'\t' read -r folder key copy; do
+  fresh
+  replace "$M/res/$folder/strings.xml" "<string name=\"$key\">$copy</string>" "<string name=\"$key\">Changed copy</string>"
+  expect_refusal "$folder $key copy drift" 1 "res/$folder/strings.xml: $key must read \"$copy\""
+done < <(python3 - "$check" <<'PYCODE'
+import runpy, sys
+for (folder, key), copy in runpy.run_path(sys.argv[1])["PINNED_COPY"].items():
+    if key != "session_sign_out_hint":
+        print(folder, key, copy, sep="\t")
+PYCODE
+)
+
 # ── tokens ─────────────────────────────────────────────────────────────────
 fresh; printf '\n// hand edit\n' >> "$work/$M/kotlin/io/kodera/tokens/KoderaTokens.kt"
 expect_refusal "a hand-edited token file" 1 \
@@ -990,6 +1003,6 @@ call_merged; replace $F 'phoneCall|microphone' 'location'
 expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=191
+expected_cases=209
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"
