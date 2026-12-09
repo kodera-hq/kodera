@@ -56,6 +56,15 @@ final class AppSessionModel: ObservableObject {
     private static let vaultUnwipedDefaultsKey = "io.kodera.app.session.vault_unwiped"
 
     private(set) var signInTask: Task<Void, Never>?
+    /// The running sign-in's ticket, passed to the service as its attempt. Nil once the attempt completed
+    /// or once its cancel was accepted: a completion whose ticket is no longer this one changes nothing.
+    private(set) var signInAttempt: SignInAttempt?
+    /// A Cancel is waiting for the service's answer: the busy button stays and Cancel is disabled.
+    @Published private(set) var isCancellingSignIn = false
+    /// A cancelled attempt has not returned from the service yet: the start buttons stay disabled, so a
+    /// new attempt never meets the service's `inProgress` refusal.
+    @Published private(set) var isCancelledSignInReturning = false
+    private(set) var signInCancelTask: Task<Void, Never>?
     private(set) var signOutTask: Task<Void, Never>?
     @Published private(set) var activeConversation: ChannelConversationModel?
     typealias ConversationTransportFactory = @MainActor (ChannelConversationScope, CoreRequester?) -> (any ChannelConversationTransport)?
@@ -218,7 +227,11 @@ final class AppSessionModel: ObservableObject {
         }
     }
 
-    var canSignIn: Bool { service != nil && phase == .signedOut && !channels.isAuthenticating }
+    var canSignIn: Bool {
+        service != nil && phase == .signedOut && !channels.isAuthenticating && !isCancelledSignInReturning
+    }
+    /// A sign-in runs and can still be cancelled.
+    var canCancelSignIn: Bool { phase == .signingIn && signInAttempt != nil && !isCancellingSignIn }
     var canRetryChannels: Bool {
         guard case .loaded = member else { return false }
         return channels.canRetry
@@ -308,11 +321,17 @@ final class AppSessionModel: ObservableObject {
                 }
             }
         }
+        // Every obligation a previous attempt left is discharged: this attempt starts with no notice.
+        noticeKey = nil
+        let attempt = SignInAttempt()
+        signInAttempt = attempt
+        isCancellingSignIn = false
         phase = .signingIn
         signInTask = Task {
             let result: Result<Session, SignInFailure>
-            do throws(SignInFailure) { result = .success(try await service.signIn(issuer: issuer, prompt: prompt)) }
-            catch { result = .failure(error) }
+            do throws(SignInFailure) {
+                result = .success(try await service.signIn(issuer: issuer, prompt: prompt, attempt: attempt))
+            } catch { result = .failure(error) }
             let failed: Bool
             let notWiped: Bool
             switch result {
@@ -320,7 +339,15 @@ final class AppSessionModel: ObservableObject {
             case .failure(.sessionNotWiped): failed = true; notWiped = true
             case .failure: failed = true; notWiped = false
             }
+            let current = signInAttempt === attempt
+            if current {
+                signInAttempt = nil
+                isCancellingSignIn = false
+            }
+            isCancelledSignInReturning = false
             channels.completeAuthentication(context, failed: failed, notWiped: notWiped) {
+                // A completion from an invalidated or superseded ticket changes nothing on screen.
+                guard current else { return }
                 switch result {
                 case let .success(session): enter(session)
                 case .failure(.sessionNotWiped): break // Already mapped through the coordinator's terminal reducer.
@@ -330,7 +357,47 @@ final class AppSessionModel: ObservableObject {
                     noticeKey = notice
                 }
             }
+            if notWiped {
+                // Whatever the ticket, a copy the service could not delete makes the next launch wipe it, and
+                // says so: an invalidated ticket never masks that obligation.
+                sessionNotWiped()
+            } else if current, case .failure(.cancelled) = result, phase == .signedOut {
+                // Also when the coordinator stopped the attempt without applying it.
+                noticeKey = "signin.cancelled"
+            }
         }
+    }
+
+    /// Cancel for the running sign-in, at whatever step it is. The screen follows the service's answer: true,
+    /// the ticket is invalidated and the screen returns signed out with "Sign-in cancelled."; false, the
+    /// attempt had already stored its grant, and the screen follows its signed-in completion.
+    func cancelSignIn() {
+        guard canCancelSignIn, let service, let attempt = signInAttempt else { return }
+        isCancellingSignIn = true
+        signInCancelTask = Task {
+            let cancelled = await service.cancelSignIn(attempt)
+            // Applied only while the ticket is still the one it cancelled.
+            guard signInAttempt === attempt else { return }
+            isCancellingSignIn = false
+            guard cancelled else { return }
+            signInAttempt = nil
+            isCancelledSignInReturning = true
+            phase = .signedOut
+            noticeKey = "signin.cancelled"
+        }
+    }
+
+    /// A step before sign-in (the Community lookup, a manual search) starts a new attempt: the previous notice
+    /// goes. A copy that could not be deleted stays announced until a sign-in wipes it.
+    func clearNotice() {
+        guard noticeKey != "session.not_wiped" else { return }
+        noticeKey = nil
+    }
+
+    /// A Community lookup cancelled before it reached the service: nothing ran, so nothing is cancelled here.
+    func noteLookupCancelled() {
+        guard phase == .signedOut else { return }
+        noticeKey = "signin.cancelled"
     }
 
     /// The catalogue key for a sign-in that did not end signed in; nil when there is nothing to say yet.

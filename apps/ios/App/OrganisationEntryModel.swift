@@ -19,11 +19,16 @@ final class OrganisationEntryModel: ObservableObject {
     private var lookupTask: Task<Void, Never>?
     private var currentTicket: DiscoveryTicket?
     private var closeTask: Task<Void, Never>?
-    private var quickEntryTask: Task<Void, Never>?
+    /// The Community lookup in flight. Readable by tests, which wait for its whole run.
+    private(set) var quickEntryTask: Task<Void, Never>?
     private var isActive = false
+    typealias CommunityLookup = @Sendable (String) async -> AnonymousDiscoveryOutcome
+    /// Tests replace the Community lookup; production asks the discovery client.
+    private let communityLookup: CommunityLookup?
 
-    init(configuration: AppConfiguration) {
+    init(configuration: AppConfiguration, communityLookup: CommunityLookup? = nil) {
         self.configuration = configuration
+        self.communityLookup = communityLookup
         if configuration.discoveryConfiguration == nil { present(.notConfigured) }
     }
 
@@ -66,6 +71,16 @@ final class OrganisationEntryModel: ObservableObject {
         }
     }
     var messageKey: String { Self.messageKey(for: presentation) }
+    /// The manual search ended without an organisation to sign in to: shown under the field, as an error.
+    var isSearchFailure: Bool { Self.isFailure(presentation) }
+
+    static func isFailure(_ presentation: DiscoveryPresentation) -> Bool {
+        switch presentation {
+        case .ready, .searching, .cancelled, .found, .severalCandidates: false
+        case .noOrganisation, .tryAgainLater, .networkError, .serviceUnavailable, .requestRefused, .invalidResponse,
+             .invalidInput, .notConfigured: true
+        }
+    }
 
     static func messageKey(for presentation: DiscoveryPresentation) -> String {
         switch presentation {
@@ -224,8 +239,10 @@ final class OrganisationEntryModel: ObservableObject {
             return
         }
         quickEntryBusy = true
-        quickEntryTask = Task { [weak self, client] in
-            let outcome = await client.discover(slug: Self.communitySlug)
+        let lookup = communityLookup ?? { [client] slug in await client.discover(slug: slug) }
+        quickEntryTask = Task { [weak self] in
+            let outcome = await lookup(Self.communitySlug)
+            // A cancelled lookup's answer never reaches `onVerified`: the attempt never reached sign-in.
             guard let self, !Task.isCancelled, self.isActive else { return }
             self.quickEntryTask = nil
             self.quickEntryBusy = false
@@ -241,6 +258,11 @@ final class OrganisationEntryModel: ObservableObject {
         quickEntryTask?.cancel()
         quickEntryTask = nil
         quickEntryBusy = false
+    }
+
+    /// A new attempt starts elsewhere on the screen: the last Community failure goes.
+    func clearQuickEntryError() {
+        quickEntryErrorKey = nil
     }
 
     enum CommunityResolution: Equatable {

@@ -12,6 +12,8 @@ import UIKit
 /// archived `OIDAuthState` leaves it.
 @MainActor
 public final class AppAuthBackend: AuthorizationBackend {
+    /// Which attempt the browser step serves, and its cancel.
+    private let gate = BrowserAttemptGate()
     #if os(iOS)
     public typealias Presenter = @MainActor () -> UIViewController?
     private let presenter: Presenter
@@ -45,6 +47,16 @@ public final class AppAuthBackend: AuthorizationBackend {
     }
 
     public func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?) async throws(BackendFailure) -> StoredGrant {
+        try await authorize(issuer: issuer, configuration: configuration, prompt: prompt, attempt: SignInAttempt())
+    }
+
+    /// `cancelAuthorization(_:)` stops `attempt` at any step: refused before discovery when it came first,
+    /// the browser never opened after discovery, the sheet closed while it is open, the code never exchanged
+    /// once the sheet answered, and the tokens dropped (never revoked) once the exchange answered.
+    public func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?,
+                          attempt: SignInAttempt) async throws(BackendFailure) -> StoredGrant {
+        try gate.begin(attempt)
+        defer { gate.end(attempt) }
         guard let issuerURL = URL(string: issuer.issuer),
               let redirect = URL(string: SignInConfiguration.redirectURI) else { throw .protocolViolation }
         let service = try await discover(issuerURL)
@@ -53,12 +65,14 @@ public final class AppAuthBackend: AuthorizationBackend {
         let request = OIDAuthorizationRequest(configuration: service, clientId: configuration.clientID,
             scopes: configuration.scopes, redirectURL: redirect, responseType: OIDResponseTypeCode,
             additionalParameters: prompt.map { ["prompt": $0.rawValue] })
-        let response = try await present(request)
+        let response = try await present(request, attempt: attempt)
+        try gate.check(attempt)
         // RFC 9207, before the code is exchanged: required when discovery advertises it (Keycloak does),
         // and when present it must be the admitted issuer.
         try Self.checkIssuerParameter(response.additionalParameters?["iss"],
                                       required: Self.advertisesIssuerParameter(service), against: issuer)
         let tokens = try await Self.exchange(response)
+        try gate.check(attempt)
         // A sign-in that fails after the provider issued tokens drops them, and never revokes them:
         // revocation would end the member's sessions for this client on their other devices too.
         try Self.checkTokens(accessToken: tokens.accessToken, idToken: tokens.idToken)
@@ -66,6 +80,13 @@ public final class AppAuthBackend: AuthorizationBackend {
         guard state.isAuthorized else { throw .refused }
         let subject = Self.extractJwtSubject(tokens.idToken)
         return StoredGrant(issuer: issuer.issuer, archive: try Self.archive(state), subject: subject)
+    }
+
+    /// On the main actor, like the browser step: a cancel and the sheet opening never interleave. It closes
+    /// the sheet when it is open (AppAuth then answers `programCanceledAuthorizationFlow` and the `flow` slot
+    /// is released), and otherwise remembers the attempt, which covers discovery, run while `flow` is nil.
+    public func cancelAuthorization(_ attempt: SignInAttempt) async -> Bool {
+        gate.cancel(attempt)
     }
 
     public func freshAccessToken(grant: StoredGrant, forceRefresh: Bool) async throws(BackendFailure) -> FreshToken {
@@ -118,7 +139,9 @@ public final class AppAuthBackend: AuthorizationBackend {
     static let browserLimit: Duration = .seconds(600)
 
     /// The browser step alone. AppAuth checks `state` against the request before it answers.
-    private func present(_ request: OIDAuthorizationRequest) async throws(BackendFailure) -> OIDAuthorizationResponse {
+    private func present(_ request: OIDAuthorizationRequest,
+                         attempt: SignInAttempt) async throws(BackendFailure) -> OIDAuthorizationResponse {
+        try gate.check(attempt)
         #if os(iOS)
         guard flow == nil else { throw .unavailable }
         guard let presenting = presenter() else { throw .unavailable }
@@ -129,16 +152,25 @@ public final class AppAuthBackend: AuthorizationBackend {
             // The explicit form: AppAuth's `cancel(completion:)` is also imported as an async `cancel()`.
             self?.flow?.cancel(completion: nil)
         }
-        defer { watchdog.cancel() }
+        defer {
+            watchdog.cancel()
+            gate.closed(attempt)
+        }
         let result: Result<OIDAuthorizationResponse, BackendFailure> = await withCheckedContinuation { continuation in
-            // Non-ephemeral by owner decision: the system browser keeps its cookies, so saved passwords and
-            // passkeys work. Whether a live Keycloak browser session spares a second sign-in is expected, not
-            // yet measured (see docs/native-auth.md).
-            flow = OIDAuthorizationService.present(request, presenting: presenting,
-                                                   prefersEphemeralSession: false) { response, error in
-                if let response { continuation.resume(returning: .success(response)) }
-                else { continuation.resume(returning: .failure(Self.classify(error))) }
+            // The cancel is checked and the sheet presented in this one synchronous main-actor turn, so a
+            // cancel that came first keeps the sheet closed, and one that comes later closes it.
+            let opened = gate.open(attempt) {
+                // Non-ephemeral by owner decision: the system browser keeps its cookies, so saved passwords and
+                // passkeys work. Whether a live Keycloak browser session spares a second sign-in is expected,
+                // not yet measured (see docs/native-auth.md).
+                flow = OIDAuthorizationService.present(request, presenting: presenting,
+                                                       prefersEphemeralSession: false) { response, error in
+                    if let response { continuation.resume(returning: .success(response)) }
+                    else { continuation.resume(returning: .failure(Self.classify(error))) }
+                }
+                return { [weak self] in self?.flow?.cancel(completion: nil) }
             }
+            if !opened { continuation.resume(returning: .failure(.cancelled)) }
         }
         flow = nil
         return try result.get()
@@ -274,5 +306,60 @@ public final class AppAuthBackend: AuthorizationBackend {
             return nil
         }
         return sub
+    }
+}
+
+/// Which sign-in attempt the browser step serves, and one cancel slot. On the main actor with the browser
+/// step, so a cancel and the sheet opening never interleave.
+@MainActor
+final class BrowserAttemptGate {
+    private var serving: SignInAttempt?
+    /// The last attempt cancelled: the one being served, or one that has not started yet.
+    private var cancelled: SignInAttempt?
+    /// Closes the open sheet of the attempt being served.
+    private var close: (@MainActor () -> Void)?
+
+    /// Starts serving `attempt`. Refuses one cancelled before it started.
+    func begin(_ attempt: SignInAttempt) throws(BackendFailure) {
+        try check(attempt)
+        serving = attempt
+        close = nil
+    }
+
+    func check(_ attempt: SignInAttempt) throws(BackendFailure) {
+        guard cancelled !== attempt else { throw .cancelled }
+    }
+
+    /// Calls `open`, which presents the sheet and returns how to close it, only when `attempt` is the one
+    /// being served and was not cancelled: the check and the call happen in this one synchronous turn.
+    /// False when `open` was not called.
+    func open(_ attempt: SignInAttempt, _ open: () -> @MainActor () -> Void) -> Bool {
+        guard serving === attempt, cancelled !== attempt else { return false }
+        close = open()
+        return true
+    }
+
+    /// The sheet answered: there is nothing left to close.
+    func closed(_ attempt: SignInAttempt) {
+        if serving === attempt { close = nil }
+    }
+
+    func end(_ attempt: SignInAttempt) {
+        if serving === attempt {
+            serving = nil
+            close = nil
+        }
+        if cancelled === attempt { cancelled = nil }
+    }
+
+    /// Remembers `attempt` as cancelled, and closes its sheet when it is open.
+    @discardableResult
+    func cancel(_ attempt: SignInAttempt) -> Bool {
+        cancelled = attempt
+        if serving === attempt, let close {
+            self.close = nil
+            close()
+        }
+        return true
     }
 }

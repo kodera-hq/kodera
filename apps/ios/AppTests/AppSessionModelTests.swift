@@ -78,14 +78,22 @@ private actor HarnessBackend: AuthorizationBackend {
     private var calls = Calls()
     private var refusal: HarnessGate?
     private var revocation: HarnessGate?
+    private var authorization: HarnessGate?
     private var gates: [HarnessGate] = []
     func snapshot() -> Calls { calls }
     func refuseNextRefresh(_ gate: HarnessGate) { refusal = gate; gates.append(gate) }
     func holdRevocation(_ gate: HarnessGate) { revocation = gate; gates.append(gate) }
+    /// Holds the next browser step until the gate opens; its grant is returned afterwards.
+    func holdAuthorization(_ gate: HarnessGate) { authorization = gate; gates.append(gate) }
     func releaseAll() { for gate in gates { gate.release() } }
     func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) async throws(BackendFailure) -> StoredGrant {
         calls.authorized += 1
-        return StoredGrant(issuer: issuer.issuer, archive: Data("G\(calls.authorized)".utf8))
+        let label = "G\(calls.authorized)"
+        if let gate = authorization {
+            authorization = nil
+            await gate.wait()
+        }
+        return StoredGrant(issuer: issuer.issuer, archive: Data(label.utf8))
     }
     func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?) async throws(BackendFailure) -> StoredGrant {
         calls.prompts.append(prompt)
@@ -296,9 +304,9 @@ private struct HarnessFailure: Error {}
 
 @MainActor
 private final class HarnessFactory {
-    let service: KoderaSignInService
+    let service: AnyObject
     var requesters: [CoreRequester] = []
-    init(service: KoderaSignInService) { self.service = service }
+    init(service: AnyObject) { self.service = service }
     func make(origin: String, policy: LoopbackPolicy, supplied: any SignInService) throws -> CoreRequester {
         XCTAssertEqual(origin, "https://core.kodera.test")
         XCTAssertEqual(policy, AppConfiguration.loopback)
@@ -328,6 +336,36 @@ private final class HarnessBonjourDriver: ProximityBonjourLanDriver {
     func stopAll() {}
 }
 
+/// The real service, with its answer to the App held after the grant is stored, so a Cancel can reach the
+/// service after the write and before the App applies the completion.
+private actor StoredFirstService: SignInService {
+    let inner: KoderaSignInService
+    let stored = HarnessSignal("the attempt stored its grant")
+    let completion = HarnessGate()
+    init(inner: KoderaSignInService) { self.inner = inner }
+    func signIn(issuer: String) async throws(SignInFailure) -> Session { try await inner.signIn(issuer: issuer) }
+    func signIn(issuer: String, prompt: AuthPrompt?, attempt: SignInAttempt) async throws(SignInFailure) -> Session {
+        let session = try await inner.signIn(issuer: issuer, prompt: prompt, attempt: attempt)
+        stored.finish()
+        await completion.wait()
+        return session
+    }
+    func cancelSignIn(_ attempt: SignInAttempt) async -> Bool { await inner.cancelSignIn(attempt) }
+    func restore() async -> Session? { await inner.restore() }
+    func resume() async throws(SessionNotWiped) -> Session? { try await inner.resume() }
+    func accessToken(forceRefresh: Bool) async throws(AccessTokenFailure) -> AccessToken {
+        try await inner.accessToken(forceRefresh: forceRefresh)
+    }
+    func signOut() async throws(SessionNotWiped) { try await inner.signOut() }
+    func endSessionLocally(servedBy session: UInt64) async throws(SessionNotWiped) {
+        try await inner.endSessionLocally(servedBy: session)
+    }
+    func authenticatedSubject() async -> String? { await inner.authenticatedSubject() }
+    func addSessionEndedListener(_ listener: @escaping @Sendable (SessionEnded) -> Void) async {
+        await inner.addSessionEndedListener(listener)
+    }
+}
+
 @MainActor
 private final class AppHarness {
     static let issuer = "https://auth.kodera.test/realms/example"
@@ -338,12 +376,15 @@ private final class AppHarness {
     let http = HarnessHTTP()
     let channels = OrganisationChannelsLoader()
     let service: KoderaSignInService
+    /// What the App model was given: the service, or a test wrapper around it.
+    let supplied: any SignInService
     let model: AppSessionModel
     let factory: HarnessFactory
     let configuration: AppConfiguration
     private var observations: [(Task<Void, Never>, HarnessSignal)] = []
     init(revocationWait: Duration = KoderaSignInService.revocationWaitLimit,
-         conversationTransport: (any ChannelConversationTransport)? = nil) throws {
+         conversationTransport: (any ChannelConversationTransport)? = nil,
+         wrapService: ((KoderaSignInService) -> any SignInService)? = nil) throws {
         defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         configuration = AppConfiguration.read({ key in
             switch key {
@@ -355,8 +396,9 @@ private final class AppHarness {
         }, loopback: .refuse, admitsDevelopmentIssuer: false)
         service = KoderaSignInService(configuration: try XCTUnwrap(configuration.signIn), store: store,
                                       backend: backend, revocationWait: revocationWait)
-        factory = HarnessFactory(service: service)
-        model = AppSessionModel(configuration: configuration, service: service, store: store, defaults: defaults,
+        supplied = wrapService?(service) ?? service
+        factory = HarnessFactory(service: supplied as AnyObject)
+        model = AppSessionModel(configuration: configuration, service: supplied, store: store, defaults: defaults,
                                 channels: channels, requesterFactory: factory.make,
                                 conversationTransportFactory: { _, _ in conversationTransport },
                                 proximityRadioSession: VoluntaryProximityRadioSession(
@@ -459,8 +501,9 @@ private final class RequestBox { var entry: HarnessRequest? }
 @MainActor
 final class AppSessionModelTests: XCTestCase {
     private func exercise(revocationWait: Duration = KoderaSignInService.revocationWaitLimit,
+                          wrapService: ((KoderaSignInService) -> any SignInService)? = nil,
                           _ body: @MainActor (AppHarness) async throws -> Void) async throws {
-        let f = try AppHarness(revocationWait: revocationWait)
+        let f = try AppHarness(revocationWait: revocationWait, wrapService: wrapService)
         do { try await body(f) }
         catch { try await f.cleanup(); throw error }
         try await f.cleanup()
@@ -639,6 +682,170 @@ final class AppSessionModelTests: XCTestCase {
             let calls = await backend.snapshot()
             XCTAssertEqual(calls.authorized, 0); XCTAssertTrue(calls.forced.isEmpty)
             XCTAssertTrue(factory.requesters.isEmpty)
+        }
+    }
+
+    // MARK: Cancel (p0-entry)
+
+    /// Starts a sign-in whose browser step the backend holds, and waits until it is held.
+    private func heldSignIn(_ f: AppHarness) async throws -> (HarnessGate, Task<Void, Never>) {
+        let browser = HarnessGate()
+        await f.backend.holdAuthorization(browser)
+        XCTAssertTrue(f.model.canSignIn)
+        f.model.signIn(issuer: AppHarness.issuer)
+        let attempt = try XCTUnwrap(f.model.signInTask)
+        try await f.wait(browser.entered)
+        XCTAssertEqual(f.model.phase, .signingIn)
+        return (browser, attempt)
+    }
+
+    /// Cancel during the browser step: the busy state stays until the service answers; on true the screen is
+    /// signed out with the neutral notice, the start buttons stay disabled until the attempt returns, the
+    /// attempt writes nothing, and a new attempt then runs normally.
+    func testCancelDuringTheBrowserStepEndsSignedOutAndWritesNothing() async throws {
+        try await exercise { f in
+            f.markInstalled(); try await f.start()
+            f.store.clearLog()
+            let (browser, attempt) = try await heldSignIn(f)
+            XCTAssertTrue(f.model.canCancelSignIn)
+            f.model.cancelSignIn()
+            XCTAssertTrue(f.model.isCancellingSignIn); XCTAssertFalse(f.model.canCancelSignIn)
+            XCTAssertEqual(f.model.phase, .signingIn); XCTAssertNil(f.model.noticeKey)
+            try await f.processed(try XCTUnwrap(f.model.signInCancelTask))
+            XCTAssertEqual(f.model.phase, .signedOut); XCTAssertEqual(f.model.noticeKey, "signin.cancelled")
+            XCTAssertFalse(f.model.isCancellingSignIn); XCTAssertNil(f.model.signInAttempt)
+            XCTAssertTrue(f.model.isCancelledSignInReturning); XCTAssertFalse(f.model.canSignIn)
+            f.model.signIn(issuer: AppHarness.issuer)
+            XCTAssertEqual(f.model.phase, .signedOut, "a new attempt started before the cancelled one returned")
+            browser.release()
+            try await f.processed(attempt)
+            XCTAssertEqual(f.model.phase, .signedOut); XCTAssertEqual(f.model.noticeKey, "signin.cancelled")
+            XCTAssertFalse(f.model.isCancelledSignInReturning); XCTAssertTrue(f.model.canSignIn)
+            XCTAssertFalse(f.store.log.contains("save"), "the cancelled attempt wrote its grant")
+            XCTAssertNil(f.store.bytes)
+            XCTAssertTrue(f.factory.requesters.isEmpty)
+            try await f.signIn(); try await f.load("G2")
+            XCTAssertEqual(f.store.log.filter { $0 == "save" }.count, 1)
+        }
+    }
+
+    /// Cancel right after the tap, whether or not the attempt has reached the service yet: signed out, the
+    /// neutral notice, nothing written.
+    func testCancelRightAfterTheTapWritesNothing() async throws {
+        try await exercise { f in
+            f.markInstalled(); try await f.start()
+            f.store.clearLog()
+            let browser = HarnessGate()
+            await f.backend.holdAuthorization(browser)
+            f.model.signIn(issuer: AppHarness.issuer)
+            let attempt = try XCTUnwrap(f.model.signInTask)
+            f.model.cancelSignIn()
+            try await f.processed(try XCTUnwrap(f.model.signInCancelTask))
+            XCTAssertEqual(f.model.phase, .signedOut); XCTAssertEqual(f.model.noticeKey, "signin.cancelled")
+            browser.release()
+            try await f.processed(attempt)
+            XCTAssertEqual(f.model.phase, .signedOut); XCTAssertEqual(f.model.noticeKey, "signin.cancelled")
+            XCTAssertTrue(f.model.canSignIn)
+            XCTAssertFalse(f.store.log.contains("save")); XCTAssertNil(f.store.bytes)
+            let calls = await f.backend.snapshot()
+            XCTAssertLessThanOrEqual(calls.authorized, 1)
+        }
+    }
+
+    /// Cancel while an earlier sign-out's revocation is awaited: the attempt returns at once, without
+    /// waiting for the revocation, and the backend is never asked for it.
+    func testCancelWhileARevocationIsAwaitedEndsSignedOut() async throws {
+        try await exercise { f in
+            f.markInstalled(); try await f.start(); try await f.signIn(); try await f.load("G1")
+            let revoke = HarnessGate()
+            await f.backend.holdRevocation(revoke)
+            f.model.signOut()
+            let signingOut = f.capture(try XCTUnwrap(f.model.signOutTask))
+            try await f.wait(revoke.entered)
+            XCTAssertTrue(f.model.canSignIn)
+            f.store.clearLog()
+            f.model.signIn(issuer: AppHarness.issuer)
+            let attempt = try XCTUnwrap(f.model.signInTask)
+            try await Task.sleep(for: .milliseconds(50))
+            f.model.cancelSignIn()
+            try await f.processed(try XCTUnwrap(f.model.signInCancelTask))
+            XCTAssertEqual(f.model.phase, .signedOut); XCTAssertEqual(f.model.noticeKey, "signin.cancelled")
+            try await f.processed(attempt)
+            XCTAssertFalse(signingOut.isFinished, "the attempt waited for the revocation")
+            XCTAssertTrue(f.model.canSignIn)
+            let calls = await f.backend.snapshot()
+            XCTAssertEqual(calls.authorized, 1, "the backend was asked for the cancelled attempt")
+            XCTAssertFalse(f.store.log.contains("save")); XCTAssertNil(f.store.bytes)
+            revoke.release(); try await f.wait(signingOut)
+        }
+    }
+
+    /// A Cancel that reaches the service after the grant is stored is answered false: the ticket is kept,
+    /// no notice is shown, and the screen follows the signed-in completion.
+    func testCancelAnsweredFalseKeepsTheTicketAndSignsIn() async throws {
+        try await exercise(wrapService: { StoredFirstService(inner: $0) }) { f in
+            let wrapper = try XCTUnwrap(f.supplied as? StoredFirstService)
+            f.markInstalled(); try await f.start()
+            f.model.signIn(issuer: AppHarness.issuer)
+            let attempt = try XCTUnwrap(f.model.signInTask)
+            try await f.wait(wrapper.stored)
+            f.model.cancelSignIn()
+            try await f.processed(try XCTUnwrap(f.model.signInCancelTask))
+            XCTAssertEqual(f.model.phase, .signingIn); XCTAssertNil(f.model.noticeKey)
+            XCTAssertFalse(f.model.isCancellingSignIn); XCTAssertNotNil(f.model.signInAttempt)
+            wrapper.completion.release()
+            try await f.processed(attempt)
+            try await f.load("G1")
+            XCTAssertNil(f.model.noticeKey)
+            XCTAssertNotNil(f.store.bytes)
+        }
+    }
+
+    /// A cancelled attempt that could not delete the copy it replaced still applies that result, whatever the
+    /// ticket: the next launch wipes first, and the screen says so.
+    func testCancelledAttemptStillAppliesSessionNotWiped() async throws {
+        try await exercise { f in
+            f.markInstalled(); try await f.start()
+            try await f.seedPersistedGrant()
+            f.store.failNextWipes(2)
+            let (browser, attempt) = try await heldSignIn(f)
+            f.model.cancelSignIn()
+            try await f.processed(try XCTUnwrap(f.model.signInCancelTask))
+            XCTAssertEqual(f.model.noticeKey, "signin.cancelled")
+            browser.release()
+            try await f.processed(attempt)
+            XCTAssertEqual(f.model.phase, .signedOut)
+            XCTAssertEqual(f.model.noticeKey, "session.not_wiped")
+            XCTAssertFalse(f.marked, "the next launch would restore before wiping")
+            XCTAssertEqual(f.channels.terminalStrength, .signedOutNotWiped)
+            XCTAssertFalse(f.store.log.contains("save"))
+            f.model.clearNotice()
+            XCTAssertEqual(f.model.noticeKey, "session.not_wiped", "a new lookup hid the wipe still owed")
+        }
+    }
+
+    /// Starting any new attempt clears the last notice, so "Sign-in cancelled." never shows with "Signing in…".
+    func testNoticeIsClearedWhenANewAttemptStarts() async throws {
+        try await exercise { f in
+            f.markInstalled(); try await f.start()
+            let (browser, attempt) = try await heldSignIn(f)
+            f.model.cancelSignIn()
+            try await f.processed(try XCTUnwrap(f.model.signInCancelTask))
+            browser.release(); try await f.processed(attempt)
+            XCTAssertEqual(f.model.noticeKey, "signin.cancelled")
+            f.model.clearNotice()
+            XCTAssertNil(f.model.noticeKey)
+            f.model.noteLookupCancelled()
+            XCTAssertEqual(f.model.noticeKey, "signin.cancelled")
+            let next = HarnessGate()
+            await f.backend.holdAuthorization(next)
+            f.model.signIn(issuer: AppHarness.issuer)
+            XCTAssertEqual(f.model.phase, .signingIn)
+            XCTAssertNil(f.model.noticeKey, "Sign-in cancelled. shown with Signing in…")
+            try await f.wait(next.entered)
+            next.release()
+            try await f.processed(try XCTUnwrap(f.model.signInTask))
+            try await f.load("G2")
         }
     }
 }

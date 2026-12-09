@@ -70,11 +70,25 @@ public enum SignInFailure: Error, Equatable, Sendable {
     case sessionNotWiped
 }
 
+/// One sign-in attempt, compared by identity and carrying no data. The caller creates one per attempt and
+/// keeps it as its ticket: the same object starts the attempt (`signIn(issuer:prompt:attempt:)`) and cancels
+/// it (`cancelSignIn(_:)`), so a cancel can never reach another attempt.
+public final class SignInAttempt: Sendable {
+    public init() {}
+}
+
 /// What the app asks of sign-in. The AppAuth implementation sits behind it, so the interface and the
 /// tests never touch AppAuth.
 public protocol SignInService: AccessTokenProvider {
     func signIn(issuer: String) async throws(SignInFailure) -> Session
     func signIn(issuer: String, prompt: AuthPrompt?) async throws(SignInFailure) -> Session
+    /// The sign-in `attempt` stands for. The app starts every sign-in with this one, so it can cancel it.
+    func signIn(issuer: String, prompt: AuthPrompt?, attempt: SignInAttempt) async throws(SignInFailure) -> Session
+    /// Stops `attempt`. True when it stores nothing and its browser never opens or is closed: it was
+    /// running and had stored nothing, it already ended without storing, or it has not started yet (it is
+    /// then refused when it starts). False when it had already stored its grant: nothing is marked, and the
+    /// attempt ends signed in.
+    func cancelSignIn(_ attempt: SignInAttempt) async -> Bool
     /// The session left in the Keychain by a previous launch, if it is still admissible. No network.
     func restore() async -> Session?
     /// Launch: `restore()`, then one silent forced refresh. A refused refresh (revoked, member removed,
@@ -123,6 +137,17 @@ public struct SessionEnded: Equatable, Sendable {
 extension SignInService {
     public func signIn(issuer: String, prompt: AuthPrompt?) async throws(SignInFailure) -> Session {
         try await signIn(issuer: issuer)
+    }
+
+    /// For services that cannot cancel: the attempt is not tracked.
+    public func signIn(issuer: String, prompt: AuthPrompt?, attempt: SignInAttempt) async throws(SignInFailure)
+        -> Session {
+        try await signIn(issuer: issuer, prompt: prompt)
+    }
+
+    /// For services that cannot cancel: nothing is marked.
+    public func cancelSignIn(_ attempt: SignInAttempt) async -> Bool {
+        false
     }
 
     public func freshAccessToken() async throws(AccessTokenFailure) -> String {
