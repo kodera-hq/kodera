@@ -41,6 +41,8 @@ jobs:
         run: uv run --no-project --python 3.12 python -m unittest discover -s deploy/community -p test_webrtc_probe.py
       - name: Community partner federation regression tests
         run: uv run --no-project --python 3.12 python -m unittest discover -s deploy/community -p test_partner_federation.py
+      - name: Community native SSO and TURN regression tests
+        run: uv run --no-project --python 3.12 python -m unittest discover -s deploy/community -p test_native_sso_turn.py
       - name: Community allowed-host regression tests
         run: uv run --no-project --python 3.12 python -m unittest discover -s deploy/community -p test_deploy_allowed_hosts.py
       - name: Community media worker startup regression tests
