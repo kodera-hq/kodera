@@ -250,6 +250,9 @@ public protocol ChannelConversationTransport: Sendable {
     func updateChannelSecurity(organisationId: String, channelId: String, isConfidential: Bool?) async
     func bootstrapRoom(organisationId: String, channelId: String) async throws(MatrixClientFailure) -> (roomId: String, initialBatch: MatrixSyncBatch)
     func syncRoom(roomId: String, since: String?) async throws(MatrixClientFailure) -> MatrixSyncBatch
+    /// `allowsSignInPrompt: false` is for background polling: when the session cannot be renewed silently it
+    /// fails with `.unauthorized` instead of opening the sign-in sheet.
+    func syncRoom(roomId: String, since: String?, allowsSignInPrompt: Bool) async throws(MatrixClientFailure) -> MatrixSyncBatch
     func sendMessage(
         roomId: String,
         transactionId: String,
@@ -285,10 +288,21 @@ public protocol ChannelConversationTransport: Sendable {
         fromToken: String,
         limit: Int
     ) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent]
+    /// The backfill of a background poll passes `allowsSignInPrompt: false`, like its `syncRoom`.
+    func backfillRoomMessages(
+        roomId: String,
+        fromToken: String,
+        limit: Int,
+        allowsSignInPrompt: Bool
+    ) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent]
 }
 
 public extension ChannelConversationTransport {
     func updateChannelSecurity(organisationId: String, channelId: String, isConfidential: Bool?) async {}
+
+    func syncRoom(roomId: String, since: String?, allowsSignInPrompt: Bool) async throws(MatrixClientFailure) -> MatrixSyncBatch {
+        try await syncRoom(roomId: roomId, since: since)
+    }
 
     func backfillRoomPage(roomId: String, fromToken: String, toToken: String?, limit: Int) async throws(MatrixClientFailure) -> MatrixTimelinePage {
         MatrixTimelinePage(events: try await self.backfillRoomMessages(roomId: roomId, fromToken: fromToken, limit: limit), endToken: nil)
@@ -300,6 +314,15 @@ public extension ChannelConversationTransport {
         limit: Int
     ) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] {
         []
+    }
+
+    func backfillRoomMessages(
+        roomId: String,
+        fromToken: String,
+        limit: Int,
+        allowsSignInPrompt: Bool
+    ) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] {
+        try await backfillRoomMessages(roomId: roomId, fromToken: fromToken, limit: limit)
     }
 }
 
@@ -1720,7 +1743,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         await roomClient.logout(homeserverOrigin: session.homeserverOrigin, matrixAccessToken: session.accessToken)
     }
 
-    private func resolveAuthenticatedContext() async throws(MatrixClientFailure) -> (origin: String, token: String) {
+    private func resolveAuthenticatedContext(
+        allowsSignInPrompt: Bool = true
+    ) async throws(MatrixClientFailure) -> (origin: String, token: String) {
         switch authStrategy {
         case let .staticToken(accessToken):
             if let cachedHomeserverOrigin { return (cachedHomeserverOrigin, accessToken) }
@@ -1754,6 +1779,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                 onSessionEstablished?(restored)
                 return (restored.homeserverOrigin, restored.accessToken)
             }
+            guard allowsSignInPrompt else { throw .unauthorized }
             let discovered = try await roomClient.discoverHomeserverOrigin(
                 organisationSlug: organisationSlug,
                 matrixDomain: matrixDomain
@@ -1783,9 +1809,10 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     }
 
     private func withAuthenticatedRetry<T: Sendable>(
+        allowsSignInPrompt: Bool = true,
         _ operation: (String, String) async throws -> T
     ) async throws(MatrixClientFailure) -> T {
-        let (origin, token) = try await resolveAuthenticatedContext()
+        let (origin, token) = try await resolveAuthenticatedContext(allowsSignInPrompt: allowsSignInPrompt)
         do {
             return try await operation(origin, token)
         } catch let failure as MatrixClientFailure {
@@ -1819,6 +1846,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                         refreshToken: refreshed.refreshToken ?? refreshToken
                     )
                 } catch let refreshFailure where refreshFailure == .unauthorized || refreshFailure == .forbidden {
+                    guard allowsSignInPrompt else { throw .unauthorized }
                     recovered = try await roomClient.authenticateWithSso(
                         homeserverOrigin: current.homeserverOrigin,
                         serverName: matrixServerName,
@@ -1828,6 +1856,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                     )
                 }
             } else {
+                guard allowsSignInPrompt else { throw .unauthorized }
                 recovered = try await roomClient.authenticateWithSso(
                     homeserverOrigin: current.homeserverOrigin,
                     serverName: matrixServerName,
@@ -1895,7 +1924,11 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     }
 
     public func syncRoom(roomId: String, since: String?) async throws(MatrixClientFailure) -> MatrixSyncBatch {
-        try await withAuthenticatedRetry { origin, token in
+        try await syncRoom(roomId: roomId, since: since, allowsSignInPrompt: true)
+    }
+
+    public func syncRoom(roomId: String, since: String?, allowsSignInPrompt: Bool) async throws(MatrixClientFailure) -> MatrixSyncBatch {
+        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt) { origin, token in
             try await roomClient.sync(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
@@ -1917,7 +1950,16 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         fromToken: String,
         limit: Int
     ) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] {
-        try await withAuthenticatedRetry { origin, token in
+        try await backfillRoomMessages(roomId: roomId, fromToken: fromToken, limit: limit, allowsSignInPrompt: true)
+    }
+
+    public func backfillRoomMessages(
+        roomId: String,
+        fromToken: String,
+        limit: Int,
+        allowsSignInPrompt: Bool
+    ) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] {
+        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt) { origin, token in
             try await roomClient.fetchRoomMessages(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,

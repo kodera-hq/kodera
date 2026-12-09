@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix channels that never loaded for a new member: a system alert or the sign-in sheet over the app no longer cancels the first channel sign-in, and leaving the app while it is open lets it finish. Only moving to the background stops live updates, and coming back resumes them. A channel that cannot be loaded now says "Couldn't load messages." with "Try again" (announced to VoiceOver, which keeps its focus on the loading state after the tap) instead of showing an empty channel, and the composer stays closed until the channel has loaded. Only one load runs at a time, so repeated taps no longer start a second sign-in.
+- When a loaded channel loses its connection, its messages stay on screen under a single "Connection lost. Retrying…" line; updates retry with a growing pause (up to one minute) and never open the sign-in sheet on their own, which now happens only when the member taps refresh or comes back to the app. A message that could not be sent says "Not sent. Tap to retry." on its own row instead of changing the channel status, and the status no longer claims that unsent messages are queued.
+- Filling a gap in a channel's messages during an automatic update no longer opens the sign-in sheet either: when the session cannot be renewed silently, the channel shows "Connection lost. Retrying…". While that line is shown, a message's "Tap to retry" is disabled instead of doing nothing. After "Try again", VoiceOver focus moves to the loading, failed or empty channel state that replaces the button.
+
 - Add one-tap `community.kodera.io` sign-in and OIDC `prompt=create` account registration alongside collapsible workspace discovery, wire Core `#proximity` check-in, peer resolution, nearby discovery, and presence departure with tolerant radio degradation, add the reduced-motion-safe radar check-in view, and organize `SignedInView` into `Salons`, `Proximity`, and `Profil` tabs.
 
 - Add wire-compatible KVKB1 recovery-key and passphrase backup codecs, relay admission validation and cross-client refusal vectors, including UTF-8 BOM header rejection. Preserve the capsule-bounds error for authenticated oversized plaintext.
