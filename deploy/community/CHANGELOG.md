@@ -9,5 +9,3 @@ Status: Active
   ports and needs no relay certificate.
 - Refuse invalid relay certificates and linked certificate paths before upgrade
   maintenance begins; exclude relay material from Docker build contexts.
-- Run the native callback confirmation contract when either client's callback
-  implementation changes.
