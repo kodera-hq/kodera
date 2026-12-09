@@ -49,13 +49,22 @@ final class ChannelConversationModel: ObservableObject {
     private let onTransportFailure: (MatrixClientFailure) -> Void
     private let onSecurityBoundaryChanged: () -> Void
     private var reducer: MatrixTimelineReducer
-    private var roomId: String?
+    @Published private var roomId: String?
     private var requiresFullSync = false
     private var sinceToken: String?
     private var failedOutbounds: [String: FailedOutbound] = [:]
     private var localReactionCounter: Int = 0
     private var syncLoopTask: Task<Void, Never>?
+    private var syncLoopGeneration = 0
+    /// The loop generation whose first load is in flight. A stop aimed at that loop waits for the load to return.
+    private var firstLoadGeneration: Int?
+    private var syncLoopStopRequested = false
+    private var consecutiveRefreshFailures = 0
     private var actionTasks: [UUID: Task<Void, Never>] = [:]
+
+    /// Pause between two live updates; failed updates double it, up to `maxPollIntervalNanoseconds`.
+    var pollIntervalNanoseconds: UInt64 = 4_000_000_000
+    var maxPollIntervalNanoseconds: UInt64 = 60_000_000_000
 
     @Published private(set) var isConfidential: Bool?
     @Published private(set) var isForeground = true
@@ -65,8 +74,43 @@ final class ChannelConversationModel: ObservableObject {
     @Published var activeReplyTarget: MatrixTimelineMessage?
     @Published private(set) var stagedAttachments: [AttachmentUploadPayload] = []
     @Published var expandedReactionMessageKey: String?
-    @Published private(set) var syncStateKey: String = "conversation.status_connecting"
+    /// A first load or a live update is in flight. Only one runs at a time.
     @Published private(set) var isSyncing: Bool = false
+    /// The channel could not be loaded (no conversation service, or the first load failed). Nothing retries it
+    /// until the member asks or the app comes back to the foreground.
+    @Published private(set) var loadFailed = false
+    /// The channel loaded, then a live update failed. Messages stay; updates retry with a growing pause.
+    @Published private(set) var connectionLost = false
+
+    /// What the timeline shows in place of, or above, the messages.
+    enum TimelinePlaceholder: Equatable { case loading, failed, empty }
+
+    var timelinePlaceholder: TimelinePlaceholder? {
+        if roomId == nil { return loadFailed ? .failed : .loading }
+        // A lost connection is not proof that the channel is empty: the status line speaks for it.
+        return messages.isEmpty && !connectionLost ? .empty : nil
+    }
+
+    /// The single channel-level status line, or nil when there is nothing to say. A first load speaks through
+    /// the timeline instead, and a failed send through its own message row.
+    var channelStatusKey: String? {
+        guard roomId != nil else { return nil }
+        if isConfidential != false { return "conversation.status_secure_transport_required" }
+        if connectionLost { return "conversation.status_connection_lost" }
+        return plaintextAllowed ? nil : "conversation.status_secure_transport_required"
+    }
+
+    var isSyncLoopRunning: Bool { syncLoopTask != nil }
+
+    var hasLoaded: Bool { roomId != nil }
+
+    /// The channel is loaded on a conversation service, so the composer can be used.
+    var isComposerAvailable: Bool { transport != nil && roomId != nil && !fence.isInvalidated }
+
+    /// Writing and attaching are allowed right now (content aside).
+    var canCompose: Bool {
+        isComposerAvailable && isForeground && plaintextAllowed && isConfidential == false
+    }
 
     init(
         scope: ChannelConversationScope,
@@ -98,9 +142,14 @@ final class ChannelConversationModel: ObservableObject {
         transport != nil
     }
 
+    /// A failed send can be retried right now. While the channel status line says the connection is lost (or
+    /// not secure), the row's "Tap to retry" is disabled instead of doing nothing.
+    var canRetrySend: Bool {
+        !fence.isInvalidated && isForeground && isConfidential == false && (transport == nil || plaintextAllowed)
+    }
+
     var canSend: Bool {
-        !fence.isInvalidated
-            && isForeground && (transport == nil || plaintextAllowed) && isConfidential == false
+        canCompose
             && (!composerText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !stagedAttachments.isEmpty)
     }
 
@@ -120,7 +169,6 @@ final class ChannelConversationModel: ObservableObject {
         self.isConfidential = isConfidential
         if isConfidential != false { onSecurityBoundaryChanged() }
         plaintextAllowed = false
-        syncStateKey = "conversation.status_secure_transport_required"
         launchFencedTask { [weak self] in
             guard let self else { return }
             await self.transport?.updateChannelSecurity(organisationId: self.scope.organisationId, channelId: self.scope.channelId, isConfidential: isConfidential)
@@ -134,41 +182,95 @@ final class ChannelConversationModel: ObservableObject {
     }
 
     func startSyncLoop() {
-        guard isForeground, syncLoopTask == nil, !fence.isInvalidated else { return }
-        syncLoopTask = Task { [weak self] in await self?.runSyncLoop() }
-    }
-
-    func runSyncLoop(pollIntervalNanoseconds: UInt64 = 4_000_000_000) async {
-        guard !fence.isInvalidated, isForeground else { return }
-        if roomId == nil { await bootstrap() } else { await refreshSync() }
-        guard transport != nil else { return }
-        while !Task.isCancelled && !fence.isInvalidated {
-            try? await Task.sleep(nanoseconds: pollIntervalNanoseconds)
-            guard !Task.isCancelled, !fence.isInvalidated else { break }
-            await refreshSync()
+        guard isForeground, !fence.isInvalidated else { return }
+        // A stop that was waiting for the first load to finish is withdrawn: that loop carries on.
+        syncLoopStopRequested = false
+        guard syncLoopTask == nil else { return }
+        syncLoopGeneration &+= 1
+        let generation = syncLoopGeneration
+        syncLoopTask = Task { [weak self] in
+            await self?.runSyncLoop(generation: generation)
+            guard let self, self.syncLoopGeneration == generation else { return }
+            self.syncLoopTask = nil
         }
     }
 
+    private func runSyncLoop(generation: Int) async {
+        // A loop cancelled before it started must not load anything: its replacement does.
+        guard !Task.isCancelled, syncLoopGeneration == generation, !fence.isInvalidated, isForeground else { return }
+        if roomId == nil {
+            firstLoadGeneration = generation
+            let loaded = await bootstrap()
+            if firstLoadGeneration == generation { firstLoadGeneration = nil }
+            // A channel that could not be loaded waits for "Try again" or the next return to the app:
+            // retrying on its own would reopen the sign-in sheet again and again.
+            guard loaded else { return }
+        } else {
+            // Opening the channel, coming back to the app or "Try again": the sign-in sheet may open here.
+            await refreshSync(allowsSignInPrompt: true)
+        }
+        guard transport != nil else { return }
+        while !isPollingStopped(generation) {
+            try? await Task.sleep(nanoseconds: nextPollDelay)
+            guard !isPollingStopped(generation) else { break }
+            // Polling never opens the sign-in sheet; an expired session shows as a lost connection.
+            await refreshSync(allowsSignInPrompt: false)
+        }
+    }
+
+    private func isPollingStopped(_ generation: Int) -> Bool {
+        Task.isCancelled || fence.isInvalidated || syncLoopStopRequested || syncLoopGeneration != generation
+    }
+
+    /// 4 s, then 8, 16, 32 and at most 60 s while updates keep failing.
+    var nextPollDelay: UInt64 {
+        let doublings = UInt64(min(consecutiveRefreshFailures, 4))
+        return min(pollIntervalNanoseconds << doublings, maxPollIntervalNanoseconds)
+    }
+
+    /// Stops polling. The first load is the exception: it can be waiting on the member in the sign-in sheet,
+    /// and cancelling it closes that sheet. It is one bounded request, so it finishes and the loop then stops
+    /// before polling. Closing the conversation (`clear()`) still cancels it at once.
     func stopSyncLoop() {
+        if let firstLoadGeneration, firstLoadGeneration == syncLoopGeneration, syncLoopTask != nil {
+            syncLoopStopRequested = true
+            return
+        }
         syncLoopTask?.cancel()
         syncLoopTask = nil
     }
 
-    func bootstrap() async {
-        guard !fence.isInvalidated, isForeground else { return }
+    /// "Try again" and the header refresh: the member asks, so the sign-in sheet may open. Never starts a second
+    /// load while one is in flight or about to start.
+    func reload() {
+        guard !fence.isInvalidated, isForeground, !isSyncing else { return }
+        // A first load that is about to start reports by itself.
+        if roomId == nil, syncLoopTask != nil { return }
+        // A loaded channel's loop is only waiting between updates: restart it so it updates now, at the normal pace.
+        syncLoopTask?.cancel()
+        syncLoopTask = nil
+        consecutiveRefreshFailures = 0
+        if roomId == nil { loadFailed = false }
+        startSyncLoop()
+    }
+
+    /// Loads the channel. Returns whether it loaded; a load already in flight is not repeated.
+    @discardableResult
+    func bootstrap() async -> Bool {
+        guard !fence.isInvalidated, isForeground, !isSyncing else { return false }
         guard let transport else {
-            syncStateKey = "conversation.status_offline"
-            return
+            loadFailed = true
+            return false
         }
         isSyncing = true
-        syncStateKey = "conversation.status_connecting"
+        loadFailed = false
         defer { isSyncing = false }
         do {
             let bootstrapped = try await transport.bootstrapRoom(
                 organisationId: scope.organisationId,
                 channelId: scope.channelId
             )
-            guard !fence.isInvalidated, !Task.isCancelled else { return }
+            guard !fence.isInvalidated, !Task.isCancelled else { return false }
             if reducer.ownUserId != transport.ownUserId {
                 reducer = MatrixTimelineReducer(ownUserId: transport.ownUserId)
             }
@@ -183,29 +285,32 @@ final class ChannelConversationModel: ObservableObject {
                 reducer.applyEvents(roomEvents)
                 messages = reducer.messages
             }
-            syncStateKey = plaintextAllowed ? "conversation.status_live" : "conversation.status_secure_transport_required"
+            connectionLost = false
+            consecutiveRefreshFailures = 0
+            return true
         } catch {
-            guard !fence.isInvalidated, !Task.isCancelled else { return }
+            guard !fence.isInvalidated, !Task.isCancelled else { return false }
             onTransportFailure(error)
-            syncStateKey = "conversation.status_offline"
+            loadFailed = true
+            return false
         }
     }
 
-    func refreshSync() async {
-        guard !fence.isInvalidated, isForeground else { return }
-        guard let transport else {
-            syncStateKey = "conversation.status_offline"
-            return
-        }
-        guard let currentRoomId = roomId else {
-            await bootstrap()
-            return
-        }
+    /// One live update of a loaded channel. Returns whether it succeeded; an update or load already in flight
+    /// is not repeated, and a channel that never loaded is left to its loop.
+    @discardableResult
+    func refreshSync(allowsSignInPrompt: Bool = false) async -> Bool {
+        guard !fence.isInvalidated, isForeground, !isSyncing,
+              let transport, let currentRoomId = roomId else { return false }
         isSyncing = true
         defer { isSyncing = false }
-        do {
-            let batch = try await transport.syncRoom(roomId: currentRoomId, since: requiresFullSync ? nil : sinceToken)
-            guard !fence.isInvalidated, !Task.isCancelled else { return }
+        do throws(MatrixClientFailure) {
+            let batch = try await transport.syncRoom(
+                roomId: currentRoomId,
+                since: requiresFullSync ? nil : sinceToken,
+                allowsSignInPrompt: allowsSignInPrompt
+            )
+            guard !fence.isInvalidated, !Task.isCancelled else { return false }
             onAuthenticatedSync(currentRoomId, batch)
             plaintextAllowed = isConfidential == false && batch.plaintextAllowedRooms.contains(currentRoomId)
             requiresFullSync = false
@@ -214,29 +319,38 @@ final class ChannelConversationModel: ObservableObject {
                 var backfilled: [MatrixRawTimelineEvent] = []
                 if delta.limited, let prevBatch = delta.prevBatch, !prevBatch.isEmpty {
                     do {
+                        // Same sign-in policy as the update itself: a poll never opens the sign-in sheet.
                         backfilled = try await transport.backfillRoomMessages(
                             roomId: currentRoomId,
                             fromToken: prevBatch,
-                            limit: MatrixRoomClient.syncTimelineLimit
+                            limit: MatrixRoomClient.syncTimelineLimit,
+                            allowsSignInPrompt: allowsSignInPrompt
                         )
+                    } catch let failure where failure == .unauthorized {
+                        // The session could not be renewed: the update failed, as a refused sync does.
+                        throw failure
                     } catch {
-                        guard !fence.isInvalidated, !Task.isCancelled else { return }
+                        guard !fence.isInvalidated, !Task.isCancelled else { return false }
                         onTransportFailure(error)
                     }
-                    guard !fence.isInvalidated, !Task.isCancelled else { return }
+                    guard !fence.isInvalidated, !Task.isCancelled else { return false }
                 }
                 if delta.limited || !delta.events.isEmpty {
                     reducer.applySyncDelta(delta, backfilledEvents: backfilled)
                     messages = reducer.messages
                 }
             }
-            syncStateKey = plaintextAllowed ? "conversation.status_live" : "conversation.status_secure_transport_required"
+            connectionLost = false
+            consecutiveRefreshFailures = 0
+            return true
         } catch {
-            guard !fence.isInvalidated, !Task.isCancelled else { return }
+            guard !fence.isInvalidated, !Task.isCancelled else { return false }
             onTransportFailure(error)
             plaintextAllowed = false
             requiresFullSync = true
-            syncStateKey = "conversation.status_offline"
+            connectionLost = true
+            consecutiveRefreshFailures = min(consecutiveRefreshFailures + 1, 8)
+            return false
         }
     }
 
@@ -303,7 +417,7 @@ final class ChannelConversationModel: ObservableObject {
     }
 
     func retryFailedMessage(transactionId: String) async {
-        guard isForeground, isConfidential == false, transport == nil || plaintextAllowed else { return }
+        guard canRetrySend else { return }
         guard let failed = failedOutbounds[transactionId] else { return }
         reducer.markOptimisticRetrying(transactionId: transactionId)
         messages = reducer.messages
@@ -367,8 +481,8 @@ final class ChannelConversationModel: ObservableObject {
                 messages = reducer.messages
             } catch {
                 guard !fence.isInvalidated, !Task.isCancelled else { return }
+                // A reaction that did not go through simply does not appear; the channel itself is fine.
                 onTransportFailure(error)
-                syncStateKey = "conversation.status_offline"
             }
             return
         }
@@ -411,6 +525,8 @@ final class ChannelConversationModel: ObservableObject {
         fence.invalidate()
         syncLoopTask?.cancel()
         syncLoopTask = nil
+        syncLoopStopRequested = false
+        firstLoadGeneration = nil
         for (_, task) in actionTasks {
             task.cancel()
         }
@@ -424,6 +540,9 @@ final class ChannelConversationModel: ObservableObject {
         failedOutbounds.removeAll()
         roomId = nil
         sinceToken = nil
+        loadFailed = false
+        connectionLost = false
+        consecutiveRefreshFailures = 0
     }
 
     static func shareableText(for message: MatrixTimelineMessage, channelName: String) -> String {
@@ -455,7 +574,6 @@ final class ChannelConversationModel: ObservableObject {
             )
             reducer.markOptimisticFailed(transactionId: transactionId)
             messages = reducer.messages
-            syncStateKey = "conversation.status_offline"
             return
         }
 
@@ -486,7 +604,6 @@ final class ChannelConversationModel: ObservableObject {
             failedOutbounds.removeValue(forKey: transactionId)
             reducer.acknowledgeOptimisticSend(transactionId: transactionId, eventId: eventId)
             messages = reducer.messages
-            syncStateKey = plaintextAllowed ? "conversation.status_live" : "conversation.status_secure_transport_required"
         } catch {
             guard !fence.isInvalidated, !Task.isCancelled else { return }
             onTransportFailure(error)
@@ -496,9 +613,9 @@ final class ChannelConversationModel: ObservableObject {
                 stagedPayloads: remainingPayloads,
                 uploadedRefs: completedRefs
             )
+            // The failure shows on the message row ("Not sent. Tap to retry."), never as a channel status.
             reducer.markOptimisticFailed(transactionId: transactionId)
             messages = reducer.messages
-            syncStateKey = "conversation.status_offline"
         }
     }
 }
@@ -513,6 +630,10 @@ struct ChannelConversationView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedPhotos: [PhotosPickerItem] = []
+    /// VoiceOver focus on the timeline state, moved there after "Try again" so focus is not lost when the
+    /// button it was on goes away.
+    @AccessibilityFocusState private var focusedTimelineState: ChannelConversationModel.TimelinePlaceholder?
+    @State private var retryRequested = false
 
     static func timelineSpring(reduceMotion: Bool) -> Animation? {
         guard !reduceMotion else { return nil }
@@ -541,6 +662,14 @@ struct ChannelConversationView: View {
         .onAppear { model.startSyncLoop() }
         .onDisappear {
             model.stopSyncLoop()
+        }
+        .onChange(of: model.timelinePlaceholder) { placeholder in
+            announceTimelineState(placeholder)
+        }
+        .onChange(of: model.connectionLost) { lost in
+            guard lost else { return }
+            UIAccessibility.post(notification: .announcement,
+                                 argument: NSLocalizedString("conversation.status_connection_lost", comment: ""))
         }
         .onChange(of: selectedPhotos) { newItems in
             guard !newItems.isEmpty else { return }
@@ -574,24 +703,30 @@ struct ChannelConversationView: View {
                             .lineLimit(1)
                             .accessibilityAddTraits(.isHeader)
                     }
-                    Text(LocalizedStringKey(model.isConfidential == false ? model.syncStateKey : "conversation.status_secure_transport_required"))
-                        .font(NativeTypography.caption)
-                        .foregroundStyle(palette.ink3)
+                    if let statusKey = model.channelStatusKey {
+                        Text(LocalizedStringKey(statusKey))
+                            .font(NativeTypography.caption)
+                            .foregroundStyle(palette.ink3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 Spacer(minLength: KoderaTokens.Space.s2)
 
-                Button {
-                    model.launchFencedTask { await model.refreshSync() }
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                        .foregroundStyle(palette.accentInk)
-                        .frame(minWidth: KoderaTokens.Space.s12, minHeight: KoderaTokens.Space.s12)
-                        .contentShape(Rectangle())
+                // Before the channel has loaded, the timeline carries the one "Try again".
+                if model.hasLoaded {
+                    Button {
+                        model.reload()
+                    } label: {
+                        Image(systemName: "arrow.clockwise")
+                            .foregroundStyle(palette.accentInk)
+                            .frame(minWidth: KoderaTokens.Space.s12, minHeight: KoderaTokens.Space.s12)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.bordered)
+                    .disabled(model.isSyncing)
+                    .accessibilityLabel(Text("conversation.sync_refresh"))
                 }
-                .buttonStyle(.bordered)
-                .disabled(model.isSyncing)
-                .accessibilityLabel(Text("conversation.sync_refresh"))
             }
 
             if model.scope.kind == .audio {
@@ -618,18 +753,15 @@ struct ChannelConversationView: View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: KoderaTokens.Space.s3) {
-                    if model.messages.isEmpty {
-                        Text("conversation.empty_timeline")
-                            .font(NativeTypography.body)
-                            .foregroundStyle(palette.ink3)
-                            .padding(.vertical, KoderaTokens.Space.s8)
-                            .frame(maxWidth: .infinity, alignment: .center)
-                    } else {
-                        ForEach(model.messages, id: \.key) { message in
+                    if let placeholder = model.timelinePlaceholder {
+                        timelinePlaceholder(placeholder)
+                    }
+                    ForEach(model.messages, id: \.key) { message in
                             ConversationMessageRow(
                                 message: message,
                                 channelName: model.scope.channelName,
                                 isReactionBarExpanded: model.expandedReactionMessageKey == message.key,
+                                canRetrySend: model.canRetrySend,
                                 palette: palette,
                                 onReply: {
                                     triggerHapticImpact()
@@ -653,7 +785,6 @@ struct ChannelConversationView: View {
                                 }
                             )
                             .id(message.key)
-                        }
                     }
                 }
                 .padding(.horizontal, KoderaTokens.Space.s4)
@@ -668,6 +799,95 @@ struct ChannelConversationView: View {
                     proxy.scrollTo(latestKey, anchor: .bottom)
                 }
             }
+        }
+    }
+
+    /// Never "no messages" before the channel has loaded: loading says so, and a failed load offers to try again.
+    @ViewBuilder
+    private func timelinePlaceholder(_ placeholder: ChannelConversationModel.TimelinePlaceholder) -> some View {
+        switch placeholder {
+        case .loading:
+            ProgressView()
+                .tint(palette.action)
+                .padding(.vertical, KoderaTokens.Space.s8)
+                .frame(maxWidth: .infinity, alignment: .center)
+                .accessibilityLabel(Text("conversation.status_connecting"))
+                .accessibilityFocused($focusedTimelineState, equals: .loading)
+        case .failed:
+            VStack(spacing: KoderaTokens.Space.s3) {
+                Text("conversation.load_failed")
+                    .font(NativeTypography.body)
+                    .foregroundStyle(palette.ink2)
+                    .multilineTextAlignment(.center)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityFocused($focusedTimelineState, equals: .failed)
+                Button {
+                    retryRequested = true
+                    model.reload()
+                } label: {
+                    // accentInk, not the action tint: action on surface is under 4.5:1 in the dark palettes.
+                    Text("conversation.load_retry")
+                        .font(NativeTypography.emphasis)
+                        .foregroundStyle(palette.accentInk)
+                        .multilineTextAlignment(.center)
+                        .frame(minWidth: KoderaTokens.Space.s12, minHeight: KoderaTokens.Space.s12)
+                        .padding(.horizontal, KoderaTokens.Space.s4)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.bordered)
+                .disabled(model.isSyncing)
+            }
+            .padding(.vertical, KoderaTokens.Space.s8)
+            .frame(maxWidth: .infinity, alignment: .center)
+        case .empty:
+            Text("conversation.empty_timeline")
+                .font(NativeTypography.body)
+                .foregroundStyle(palette.ink3)
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
+                .accessibilityFocused($focusedTimelineState, equals: .empty)
+                .padding(.vertical, KoderaTokens.Space.s8)
+                .frame(maxWidth: .infinity, alignment: .center)
+        }
+    }
+
+    private func announceTimelineState(_ placeholder: ChannelConversationModel.TimelinePlaceholder?) {
+        let update = Self.timelineAccessibilityUpdate(for: placeholder, afterRetry: retryRequested)
+        retryRequested = update.retryStillPending
+        if let focus = update.focus { focusedTimelineState = focus }
+        if update.announcesFailure {
+            UIAccessibility.post(notification: .announcement,
+                                 argument: NSLocalizedString("conversation.load_failed", comment: ""))
+        }
+    }
+
+    struct TimelineAccessibilityUpdate: Equatable {
+        /// The timeline state VoiceOver focus moves to. Each state is its own focus target, so a spinner that
+        /// turns into a failure (or an empty channel) is a real focus move, never a silent no-op.
+        var focus: ChannelConversationModel.TimelinePlaceholder?
+        var announcesFailure: Bool
+        var retryStillPending: Bool
+    }
+
+    /// A failed first load is announced once. After "Try again", VoiceOver focus follows the state that
+    /// replaces the button (the spinner, then the failure or the empty channel) instead of falling back to the
+    /// top of the screen; the focused element reads itself, so nothing is announced on top of it.
+    static func timelineAccessibilityUpdate(
+        for placeholder: ChannelConversationModel.TimelinePlaceholder?,
+        afterRetry: Bool
+    ) -> TimelineAccessibilityUpdate {
+        switch placeholder {
+        case .loading:
+            return TimelineAccessibilityUpdate(focus: afterRetry ? .loading : nil, announcesFailure: false,
+                                               retryStillPending: afterRetry)
+        case .failed:
+            return TimelineAccessibilityUpdate(focus: afterRetry ? .failed : nil, announcesFailure: !afterRetry,
+                                               retryStillPending: false)
+        case .empty:
+            return TimelineAccessibilityUpdate(focus: afterRetry ? .empty : nil, announcesFailure: false,
+                                               retryStillPending: false)
+        case nil:
+            return TimelineAccessibilityUpdate(focus: nil, announcesFailure: false, retryStillPending: false)
         }
     }
 
@@ -739,6 +959,7 @@ struct ChannelConversationView: View {
                         .frame(minWidth: KoderaTokens.Space.s12, minHeight: KoderaTokens.Space.s12)
                         .background(attachPalette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
                 }
+                .disabled(!model.canCompose)
                 .accessibilityLabel(Text("conversation.attach_action"))
 
                 TextField("conversation.composer_placeholder", text: $model.composerText, axis: .vertical)
@@ -752,6 +973,7 @@ struct ChannelConversationView: View {
                         RoundedRectangle(cornerRadius: KoderaTokens.Radius.md)
                             .stroke(palette.borderInput, lineWidth: 1)
                     )
+                    .disabled(!model.isComposerAvailable)
                     .accessibilityLabel(Text("conversation.composer_label"))
 
                 Button {
@@ -821,6 +1043,7 @@ private struct ConversationMessageRow: View {
     let message: MatrixTimelineMessage
     let channelName: String
     let isReactionBarExpanded: Bool
+    let canRetrySend: Bool
     let palette: KoderaTokens.Palette
     let onReply: () -> Void
     let onToggleReactionBar: () -> Void
@@ -978,20 +1201,6 @@ private struct ConversationMessageRow: View {
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-
-                    if message.deliveryStatus == .failed, let txnId = message.transactionId {
-                        Button {
-                            onRetrySend(txnId)
-                        } label: {
-                            Label("conversation.retry_send", systemImage: "arrow.clockwise")
-                                .font(NativeTypography.caption)
-                                .foregroundStyle(palette.badInk)
-                                .frame(minWidth: KoderaTokens.Space.s12, minHeight: KoderaTokens.Space.s12)
-                                .padding(.horizontal, KoderaTokens.Space.s2)
-                                .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.bordered)
-                    }
                 }
             }
         }
@@ -1033,9 +1242,20 @@ private struct ConversationMessageRow: View {
                 .font(NativeTypography.caption)
                 .foregroundStyle(palette.ink3)
         case .failed:
-            Text("conversation.delivery_failed")
-                .font(NativeTypography.caption)
-                .foregroundStyle(palette.badInk)
+            // "Not sent. Tap to retry.": the failure and its retry live on this row only.
+            Button {
+                if let txnId = message.transactionId { onRetrySend(txnId) }
+            } label: {
+                Label("conversation.delivery_failed", systemImage: "arrow.clockwise")
+                    .font(NativeTypography.caption)
+                    .foregroundStyle(palette.badInk)
+                    .multilineTextAlignment(.trailing)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(minWidth: KoderaTokens.Space.s12, minHeight: KoderaTokens.Space.s12)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(message.transactionId == nil || !canRetrySend)
         case .sent:
             EmptyView()
         }

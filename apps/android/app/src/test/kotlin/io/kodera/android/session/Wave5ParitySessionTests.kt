@@ -711,7 +711,8 @@ class Wave5ParitySessionTests {
 
         val controller = ChannelConversationController(scope = textScope, transport = fakeTransport)
         controller.bootstrap()
-        assertEquals(R.string.conversation_status_live, controller.syncStatusRes)
+        assertNull(controller.syncStatusRes)
+        assertNull(controller.headerStatusRes)
         assertEquals(1, controller.messages.size)
         assertEquals("Bienvenue sur Kodera", controller.messages[0].body)
 
@@ -725,6 +726,8 @@ class Wave5ParitySessionTests {
         val stableUiKey = controller.messages[1].key
         val txnId = checkNotNull(controller.messages[1].transactionId)
         assertEquals(MatrixDeliveryStatus.FAILED, controller.messages[1].deliveryStatus)
+        assertNull(controller.syncStatusRes)
+        assertNull(controller.headerStatusRes)
 
         failNextSend = false
         controller.retryFailedMessage(txnId)
@@ -764,21 +767,17 @@ class Wave5ParitySessionTests {
         )
         val scope = checkNotNull(ChannelConversationScope.fromChannel(orgA, channel))
 
-        // Offline/null-transport controller produces a FAILED optimistic message with eventId == null.
+        val reducer = io.kodera.android.client.MatrixTimelineReducer("@member:example.org")
+        reducer.enqueueOptimisticSend("draft", "Draft", null, emptyList(), 100L)
+        assertFalse(ChannelConversationController.canReact(reducer.messages().single()))
+        reducer.markOptimisticFailed("draft")
+        val failed = reducer.messages().single()
+        assertEquals(MatrixDeliveryStatus.FAILED, failed.deliveryStatus)
+        assertNull(failed.eventId)
+        assertFalse(ChannelConversationController.canReact(failed))
         val offline = ChannelConversationController(scope = scope, transport = null)
-        offline.updateComposerText("Brouillon hors ligne")
-        offline.sendComposerMessage()
-
-        assertEquals(1, offline.messages.size)
-        assertEquals(MatrixDeliveryStatus.FAILED, offline.messages[0].deliveryStatus)
-        assertNull(offline.messages[0].eventId)
-        assertFalse(ChannelConversationController.canReact(offline.messages[0]))
-
-        // Tapping react must NEVER transition FAILED -> SENT or fabricate a server eventId.
-        offline.toggleReaction(offline.messages[0], "👍")
-        assertEquals(MatrixDeliveryStatus.FAILED, offline.messages[0].deliveryStatus)
-        assertNull(offline.messages[0].eventId)
-        assertTrue(offline.messages[0].reactions.isEmpty())
+        offline.toggleReaction(failed, "👍")
+        assertTrue(offline.messages.isEmpty())
     }
 
     @Test
@@ -1151,7 +1150,7 @@ class Wave5ParitySessionTests {
             val mismatchedConv = checkNotNull(controller.activeConversation)
             mismatchedConv.bootstrap()
             drainUntil("mismatched user_id refused") {
-                mismatchedConv.syncStatusRes == R.string.conversation_status_offline &&
+                mismatchedConv.syncStatusRes == R.string.conversation_load_error &&
                     matrixLogoutHeaders.size == 1
             }
             assertEquals(listOf("Bearer aaa_bad"), matrixLogoutHeaders.toList())
@@ -1180,7 +1179,7 @@ class Wave5ParitySessionTests {
             // Custom Tab delivers single-use loginToken (ActivityResult arrives in STARTED before onResume):
             callbackA.countDown()
             drainUntil("bootstrap completed post-SSO while still pre-resume") {
-                ssoConvA.isBootstrapped && ssoConvA.syncStatusRes == R.string.conversation_status_live
+                ssoConvA.isBootstrapped && ssoConvA.headerStatusRes == null
             }
             val syncHitsAfterBootA = syncHits.get()
             assertTrue(syncHitsAfterBootA >= 1)
@@ -1229,7 +1228,7 @@ class Wave5ParitySessionTests {
             drainUntil("bootstrap B live & catch-up sync completed") {
                 controller.workspace is WorkspaceViewState.Loaded &&
                     openConv.isBootstrapped && !openConv.isSyncing &&
-                    openConv.syncStatusRes == R.string.conversation_status_live &&
+                    openConv.headerStatusRes == null &&
                     syncHits.get() >= syncHitsBeforeReleaseB + 2 &&
                     !openConv.isSyncing
             }
