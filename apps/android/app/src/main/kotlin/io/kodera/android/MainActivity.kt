@@ -109,19 +109,25 @@ class MainActivity : ComponentActivity() {
                         )
                     }
                     else -> OrganisationEntryScreen(state = model.state, onSlugChanged = model::updateSlug,
-                        onLookup = model::lookup, onClear = model::clear, onCancel = model::cancelLookup,
+                        onLookup = { model.lookup(session::clearEntryNotice) }, onClear = model::clear, onCancel = model::cancelLookup,
                         onSelect = model::select,
                         signIn = SignInPanel(configured = session.signInConfigured, canSignIn = session.canSignIn,
-                            signingIn = session.phase == SessionPhase.SigningIn,
+                            signingIn = session.phase == SessionPhase.SigningIn, cancelling = session.cancellingSignIn,
                             developmentIssuer = session.developmentIssuer, notice = session.notice),
                         onSignIn = { issuer, organisationId, organisationSlug ->
+                            model.clearQuickEntryError()
                             session.signIn(issuer, organisationId, organisationSlug, null)
                         },
-                        onCancelSignIn = session::cancelSignIn,
+                        onCancelSignIn = {
+                            if (model.state.quickEntryBusy) {
+                                model.cancelCommunityAccess()
+                                session.communityAccessCancelled()
+                            } else session.cancelSignIn()
+                        },
                         // One tap into Community: discovery verifies the `community` organisation, then sign-in
                         // starts with the requested prompt (account creation for CREATE).
                         onCommunityAccess = { prompt ->
-                            model.startCommunityAccess(prompt) { organisation, verifiedPrompt ->
+                            model.startCommunityAccess(prompt, session::clearEntryNotice) { organisation, verifiedPrompt ->
                                 session.signIn(organisation.issuer, organisation.organisationId,
                                     organisation.organisationSlug, verifiedPrompt)
                             }

@@ -143,6 +143,152 @@ private class EndedLog(private val store: TokenStore?, private val backend: Fake
 private fun failing(failure: BackendFailure): () -> Nothing = { throw BackendException(failure) }
 
 class KoderaSignInServiceTests {
+    @Test fun cancelImmediatelyBeforeGrantReturnFencesStorage() {
+        val store = InMemoryTokenStore()
+        val attempt = SignInAttempt()
+        lateinit var service: KoderaSignInService
+        var cancelled = false
+        val backend = FakeBackend { cancelled = service.cancelSignIn(attempt); grant }
+        service = KoderaSignInService(configuration(), store, backend)
+        assertEquals(SignInFailure.CANCELLED, signInFailure { service.signInAccepted(issuer, null, attempt) })
+        assertTrue(cancelled)
+        assertEquals(0, store.saves)
+        assertNull(store.load())
+        assertFalse(service.isSignedIn)
+        assertTrue(service.cancelSignIn(attempt))
+        assertTrue(backend.revoked.isEmpty())
+        // A completed cancelled attempt does not poison the next ticket.
+        backend.authorizeResult = { grant }
+        service.signInAccepted(issuer, null, SignInAttempt())
+        assertEquals(1, store.saves)
+    }
+
+    @Test fun cancelAfterStorageKeepsTheGrantAndMarksNothing() {
+        val store = InMemoryTokenStore()
+        val backend = FakeBackend { grant }
+        val service = KoderaSignInService(configuration(), store, backend)
+        val attempt = SignInAttempt()
+        val owner = service.signInAccepted(issuer, null, attempt)
+        assertFalse(service.cancelSignIn(attempt))
+        assertFalse(service.cancelSignIn(attempt))
+        assertTrue(service.isSignedIn)
+        assertEquals(1, store.saves)
+        assertEquals(owner, service.captureAcceptedOwner())
+        assertNotNull(store.load())
+        assertTrue(backend.revoked.isEmpty())
+    }
+
+    @Test fun cancellationAndStoreWriteAreOneAtomicDecision() {
+        val memory = InMemoryTokenStore()
+        val writing = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        val cancelStarted = java.util.concurrent.CountDownLatch(1)
+        val cancelReturned = java.util.concurrent.CountDownLatch(1)
+        val store = object : TokenStore by memory {
+            override fun save(data: ByteArray) {
+                writing.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                memory.save(data)
+            }
+        }
+        val backend = FakeBackend { grant }
+        val service = KoderaSignInService(configuration(), store, backend)
+        val attempt = SignInAttempt()
+        var cancelled: Boolean? = null
+        val signingIn = thread { service.signInAccepted(issuer, null, attempt) }
+        assertTrue(writing.await(5, TimeUnit.SECONDS))
+        val cancelling = thread {
+            cancelStarted.countDown()
+            cancelled = service.cancelSignIn(attempt)
+            cancelReturned.countDown()
+        }
+        try {
+            assertTrue(cancelStarted.await(5, TimeUnit.SECONDS))
+            assertFalse(cancelReturned.await(50, TimeUnit.MILLISECONDS))
+        } finally { release.countDown() }
+        signingIn.join(5000); cancelling.join(5000)
+        assertFalse(signingIn.isAlive); assertFalse(cancelling.isAlive)
+        assertEquals(false, cancelled)
+        assertEquals(1, memory.saves)
+        assertNotNull(memory.load())
+        assertTrue(service.isSignedIn)
+    }
+
+    @Test fun preCancelRunsBeforeAdmissionProgressWipeAndBackend() {
+        var wipes = 0
+        var loads = 0
+        val data = InMemoryTokenStore(byteArrayOf(7))
+        val store = object : TokenStore by data {
+            override fun load(): ByteArray? { loads++; return data.load() }
+            override fun wipe() { wipes++; data.wipe() }
+        }
+        val backend = FakeBackend { grant }
+        val cancelled = mutableListOf<SignInAttempt>()
+        val keyedBackend = object : AuthorizationBackend by backend {
+            override fun cancelAuthorization(attempt: SignInAttempt): Boolean { cancelled += attempt; return true }
+        }
+        val service = KoderaSignInService(configuration(), store, keyedBackend)
+        val attempt = SignInAttempt()
+        assertTrue(service.cancelSignIn(attempt))
+        assertEquals(SignInFailure.CANCELLED, signInFailure { service.signInAccepted("invalid", null, attempt) })
+        assertEquals(listOf(attempt), cancelled)
+        assertEquals(0, wipes)
+        assertEquals(0, loads)
+        assertEquals(0, data.saves)
+        assertTrue(backend.authorized.isEmpty())
+        assertTrue(data.load()!!.contentEquals(byteArrayOf(7)))
+    }
+
+    @Test fun cancellationWhileWipingIsStickyBeforeTheBackend() {
+        val data = InMemoryTokenStore(byteArrayOf(7))
+        val attempt = SignInAttempt()
+        lateinit var service: KoderaSignInService
+        var cancelled = false
+        val store = object : TokenStore by data {
+            override fun wipe() {
+                data.wipe()
+                cancelled = service.cancelSignIn(attempt)
+            }
+        }
+        val backend = FakeBackend { grant }
+        service = KoderaSignInService(configuration(), store, backend)
+        assertEquals(SignInFailure.CANCELLED, signInFailure { service.signInAccepted(issuer, null, attempt) })
+        assertTrue(cancelled)
+        assertTrue(backend.authorized.isEmpty())
+        assertEquals(0, data.saves)
+        assertNull(data.load())
+    }
+
+    @Test fun cancellationDuringRevocationWaitNeverCallsTheBackendAgain() {
+        val store = InMemoryTokenStore()
+        val backend = FakeBackend { grant }
+        val service = signedIn(backend, store)
+        val revoking = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        backend.onRevoke = { revoking.countDown(); check(release.await(5, TimeUnit.SECONDS)) }
+        val signOut = thread(isDaemon = true) { service.signOut() }
+        assertTrue(revoking.await(5, TimeUnit.SECONDS))
+        val attempt = SignInAttempt()
+        var failure: SignInFailure? = null
+        val signingIn = thread(isDaemon = true) {
+            failure = signInFailure { service.signInAccepted(issuer, null, attempt) }
+        }
+        try {
+            awaitTimedWait(signingIn, "sign-in did not wait for revocation")
+            assertTrue(service.cancelSignIn(attempt))
+        } finally { release.countDown() }
+        signingIn.join(5000); signOut.join(5000)
+        assertFalse(signingIn.isAlive)
+        assertFalse(signOut.isAlive)
+        assertEquals(SignInFailure.CANCELLED, failure)
+        assertEquals(1, backend.authorized.size)
+        assertEquals("Only the earlier attempt wrote", 1, store.saves)
+        assertNull(store.load())
+    }
+
+    private fun signInFailure(block: () -> Unit): SignInFailure? =
+        try { block(); null } catch (error: SignInException) { error.failure }
+
     @Test fun acceptedSignInForwardsCreatePromptAndLegacySignInUsesNoPrompt() {
         val backend = FakeBackend { grant }
         val service = KoderaSignInService(configuration(), InMemoryTokenStore(), backend)

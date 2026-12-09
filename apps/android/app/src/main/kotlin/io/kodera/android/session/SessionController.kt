@@ -63,6 +63,7 @@ import io.kodera.android.client.SessionEnded
 import io.kodera.android.client.SessionFence
 import io.kodera.android.client.SignInException
 import io.kodera.android.client.SignInFailure
+import io.kodera.android.client.SignInAttempt
 import io.kodera.android.client.SignInService
 import io.kodera.android.client.TokenStoreException
 import io.kodera.android.client.WorkspaceChannel
@@ -223,6 +224,12 @@ class SessionController internal constructor(
     private var started = false
     /** The sign-in in flight was cancelled because no Activity could receive its result, not by the member. */
     private var stranded = false
+    private var signInTicket: SignInAttempt? = null
+    private var runningSignIn by mutableStateOf<SignInAttempt?>(null)
+    private var signInReturned = false
+    private var pendingSignInCompletion: (() -> Unit)? = null
+    var cancellingSignIn by mutableStateOf(false)
+        private set
     private class ProximityRun(val client: CoreProximityClient, val workspaceId: String, val owner: AcceptedOwner) {
         @Volatile var finished = CompletableFuture<Unit>()
         @Volatile var checkedIn = false
@@ -263,7 +270,7 @@ class SessionController internal constructor(
 
     /** Whether this build can sign in at all; when false, entry says sign-in is not offered yet. */
     val signInConfigured: Boolean get() = service != null
-    val canSignIn: Boolean get() = !closed && service != null && phase == SessionPhase.SignedOut
+    val canSignIn: Boolean get() = !closed && service != null && phase == SessionPhase.SignedOut && runningSignIn == null
     val developmentIssuer: String? get() = deployment.developmentIssuer
     /** The validated Console origin this build names, or null. Held only: no screen opens it. */
     val consoleOrigin: String? get() = deployment.consoleOrigin
@@ -329,7 +336,36 @@ class SessionController internal constructor(
     /** The member's Cancel while signing in: ends the sign-in at whatever step it is, as "cancelled". */
     fun cancelSignIn() {
         requireMain()
-        if (phase == SessionPhase.SigningIn) backend?.cancelAuthorization()
+        val ticket = signInTicket ?: return
+        val owner = service ?: return
+        if (closed || cancellingSignIn || phase != SessionPhase.SigningIn) return
+        cancellingSignIn = true
+        workers.execute {
+            val cancelled = owner.cancelSignIn(ticket)
+            main.execute {
+                if (closed || signInTicket !== ticket) return@execute
+                cancellingSignIn = false
+                if (cancelled) {
+                    signInTicket = null
+                    preferredOrganisationId = null
+                    preferredOrganisationSlug = null
+                    phase = SessionPhase.SignedOut
+                    notice = R.string.signin_cancelled
+                }
+                val completion = pendingSignInCompletion
+                pendingSignInCompletion = null
+                completion?.invoke()
+                if (signInReturned && runningSignIn === ticket) runningSignIn = null
+            }
+        }
+    }
+
+    /** Entry lookup and search start before the service owns a ticket. */
+    fun clearEntryNotice() { requireMain(); if (!closed) notice = null }
+
+    fun communityAccessCancelled() {
+        requireMain()
+        if (!closed && phase == SessionPhase.SignedOut && runningSignIn == null) notice = R.string.signin_cancelled
     }
 
     /**
@@ -397,7 +433,12 @@ class SessionController internal constructor(
     fun signIn(issuer: String, organisationId: String? = null, organisationSlug: String? = null, prompt: AuthPrompt? = null) {
         requireMain()
         val owner = service ?: return
-        if (closed || phase != SessionPhase.SignedOut) return
+        if (!canSignIn) return
+        val ticket = SignInAttempt()
+        signInTicket = ticket
+        runningSignIn = ticket
+        signInReturned = false
+        pendingSignInCompletion = null
         preferredOrganisationId = organisationId
         preferredOrganisationSlug = organisationSlug
         phase = SessionPhase.SigningIn
@@ -406,27 +447,41 @@ class SessionController internal constructor(
         workers.execute {
             if (!ensurePreviousSessionWipedOnWorker()) {
                 main.execute {
-                    if (closed || phase != SessionPhase.SigningIn) return@execute
-                    preferredOrganisationId = null
-                    preferredOrganisationSlug = null
-                    phase = SessionPhase.SignedOut
-                    notice = R.string.session_not_wiped
+                    if (closed || runningSignIn !== ticket) return@execute
+                    signInReturned = true
+                    // Failed storage cleanup must remain visible even after cancellation.
+                    val completion = {
+                        signInTicket = null
+                        runningSignIn = null
+                        preferredOrganisationId = null
+                        preferredOrganisationSlug = null
+                        phase = SessionPhase.SignedOut
+                        notice = R.string.session_not_wiped
+                    }
+                    if (cancellingSignIn) pendingSignInCompletion = completion else completion()
                 }
                 return@execute
             }
-            val outcome = try { Result.success(owner.signInAccepted(issuer, prompt)) } catch (error: SignInException) { Result.failure(error) }
+            val outcome = try { Result.success(owner.signInAccepted(issuer, prompt, ticket)) } catch (error: SignInException) { Result.failure(error) }
             main.execute {
-                if (closed || phase != SessionPhase.SigningIn) return@execute
-                outcome.onSuccess {
-                    if (!enter(it, refreshFirst = false) && !closed && phase == SessionPhase.SigningIn) leaveEndedSession()
-                }.onFailure { error ->
-                    val failure = (error as SignInException).failure
-                    preferredOrganisationId = null
-                    preferredOrganisationSlug = null
-                    phase = SessionPhase.SignedOut
-                    // The member did not cancel a sign-in no Activity could finish: it was interrupted.
-                    notice = if (stranded && failure == SignInFailure.CANCELLED) R.string.signin_interrupted else noticeFor(failure)
+                if (closed || runningSignIn !== ticket) return@execute
+                signInReturned = true
+                val completion: () -> Unit = completion@{
+                    runningSignIn = null
+                    if (signInTicket !== ticket) return@completion
+                    signInTicket = null
+                    outcome.onSuccess {
+                        if (!enter(it, refreshFirst = false) && !closed && phase == SessionPhase.SigningIn) leaveEndedSession()
+                    }.onFailure { error ->
+                        val failure = (error as SignInException).failure
+                        preferredOrganisationId = null
+                        preferredOrganisationSlug = null
+                        phase = SessionPhase.SignedOut
+                        // The member did not cancel a sign-in no Activity could finish: it was interrupted.
+                        notice = if (stranded && failure == SignInFailure.CANCELLED) R.string.signin_interrupted else noticeFor(failure)
+                    }
                 }
+                if (cancellingSignIn) pendingSignInCompletion = completion else completion()
             }
         }
     }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep one sign-in indicator in the starting button, allow cancellation at every step without saving the cancelled attempt, and keep search feedback beside the field above the keyboard.
+
 - Show Try again after an interrupted conversation sign-in during loading, sending or reacting.
 
 - Refuse conversation sign-in before opening the browser when the app cannot safely receive its return. Keep Try again available after message, reaction and incoming-notification sign-in failures.

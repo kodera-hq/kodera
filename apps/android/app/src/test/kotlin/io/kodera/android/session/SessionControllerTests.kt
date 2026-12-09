@@ -39,6 +39,9 @@ import io.kodera.android.client.MeOutcome
 import io.kodera.android.client.MemberOrganisation
 import io.kodera.android.client.MemberProfile
 import io.kodera.android.client.SignInConfiguration
+import io.kodera.android.client.SignInAttempt
+import io.kodera.android.client.SignInException
+import io.kodera.android.client.SignInFailure
 import io.kodera.android.client.SignInService
 import io.kodera.android.client.StoredGrant
 import io.kodera.android.client.TokenStore
@@ -74,15 +77,26 @@ private class FakeBrowser : AuthorizationBackend, BrowserAuthorization {
     private val opened = LinkedBlockingQueue<Unit>()
     /** When set, the sign-in waits on it (bounded) before the browser opens. */
     @Volatile var beforeBrowser: CountDownLatch? = null
+    val discovering = CountDownLatch(1)
+    val exchanging = CountDownLatch(1)
+    @Volatile var exchangeGate: CountDownLatch? = null
+    val openCount = AtomicInteger()
 
-    override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration): StoredGrant {
-        val claim = step.claim() ?: throw BackendException(BackendFailure.UNAVAILABLE)
+    override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration): StoredGrant =
+        authorize(issuer, configuration, null, SignInAttempt())
+
+    override fun authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: io.kodera.android.client.AuthPrompt?, attempt: SignInAttempt): StoredGrant {
+        val claim = step.claim(attempt) ?: throw BackendException(BackendFailure.UNAVAILABLE)
         try {
+            discovering.countDown()
             beforeBrowser?.await(5, TimeUnit.SECONDS)
-            step.presenting(claim)
             step.ensureLive(claim)
-            opened.add(Unit)
-            return StoredGrant(issuer.issuer, step.await(claim))
+            step.presentIfLive(claim) { openCount.incrementAndGet(); opened.add(Unit) }
+            val state = step.await(claim)
+            exchanging.countDown()
+            exchangeGate?.await(5, TimeUnit.SECONDS)
+            step.ensureLive(claim)
+            return StoredGrant(issuer.issuer, state)
         } finally {
             step.release(claim)
         }
@@ -102,6 +116,7 @@ private class FakeBrowser : AuthorizationBackend, BrowserAuthorization {
     override fun detach(presenter: AuthorizationPresenter) {}
     override fun onAuthorizationResult(data: Intent?): Boolean = step.deliver(null)
     override fun cancelAuthorization(): Boolean = step.cancel()
+    override fun cancelAuthorization(attempt: SignInAttempt): Boolean = step.cancel(attempt)
 
     /** The member finished the browser step. */
     fun answer(state: String): Boolean = step.deliver(state)
@@ -180,6 +195,217 @@ class SessionControllerTests {
         assertEquals(SessionPhase.SigningIn, session.phase)
         backend.awaitOpened()
         return session
+    }
+
+    @Test fun cancelDuringDiscoveryBrowserAndExchangeStoresNothingAndDrainsBeforeRetry() {
+        for (stage in listOf("discovery", "browser", "exchange")) {
+            val discoveryGate = CountDownLatch(if (stage == "discovery") 1 else 0)
+            val exchangeGate = CountDownLatch(if (stage == "exchange") 1 else 0)
+            val backend = FakeBrowser().apply { beforeBrowser = discoveryGate; this.exchangeGate = exchangeGate }
+            val store = InMemoryTokenStore()
+            val real = KoderaSignInService(configuration, store, backend)
+            val cancelThread = LinkedBlockingQueue<Boolean>()
+            val service = object : SignInService by real {
+                override fun cancelSignIn(attempt: SignInAttempt): Boolean {
+                    cancelThread.add(Thread.currentThread() !== testThread)
+                    return real.cancelSignIn(attempt)
+                }
+            }
+            val session = controller(backend, store, service = service)
+            session.start(); runMainUntil("restored") { session.phase == SessionPhase.SignedOut }
+            session.signIn(issuer)
+            if (stage == "discovery") assertTrue(backend.discovering.await(5, TimeUnit.SECONDS))
+            else {
+                backend.awaitOpened()
+                if (stage == "exchange") {
+                    assertTrue(backend.answer("cancelled-grant"))
+                    assertTrue(backend.exchanging.await(5, TimeUnit.SECONDS))
+                }
+            }
+            session.cancelSignIn()
+            assertTrue(session.cancellingSignIn)
+            assertFalse(session.canSignIn)
+            assertTrue(checkNotNull(cancelThread.poll(5, TimeUnit.SECONDS)))
+            runMainUntil("cancel answer") { !session.cancellingSignIn }
+            assertEquals(SessionPhase.SignedOut, session.phase)
+            assertEquals(R.string.signin_cancelled, session.notice)
+            if (stage != "browser") assertFalse("worker still held", session.canSignIn)
+            if (stage != "browser") session.signIn(issuer) // Refused until the cancelled worker returns.
+            discoveryGate.countDown(); exchangeGate.countDown()
+            runMainUntil("drained") { session.canSignIn }
+            assertEquals(0, store.saves)
+            assertNull(store.load())
+            assertEquals(if (stage == "discovery") 0 else 1, backend.openCount.get())
+            assertEquals(R.string.signin_cancelled, session.notice)
+            session.signIn(issuer)
+            assertNull(session.notice)
+            backend.awaitOpened(); assertTrue(backend.answer("next-grant"))
+            runMainUntil("next attempt signed in") { session.phase is SessionPhase.SignedIn }
+            assertEquals(1, store.saves)
+            session.close()
+        }
+    }
+
+    @Test fun cancelDuringPreviousRevocationWaitReturnsSignedOutWithoutNewWrites() {
+        val backend = FakeBrowser()
+        val store = InMemoryTokenStore()
+        val revoking = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val revokeBackend = object : AuthorizationBackend by backend {
+            override fun revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) {
+                revoking.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+            }
+        }
+        val service = KoderaSignInService(configuration, store, revokeBackend)
+        val first = workers.submit<io.kodera.android.client.AcceptedOwner> { service.signInAccepted(issuer) }
+        backend.awaitOpened(); assertTrue(backend.answer("previous-grant")); first.get(5, TimeUnit.SECONDS)
+        val signingOut = workers.submit { service.signOut() }
+        assertTrue(revoking.await(5, TimeUnit.SECONDS))
+        val session = controller(backend, store, service = service)
+        try {
+            session.start(); runMainUntil("restored") { session.phase == SessionPhase.SignedOut }
+            session.signIn(issuer)
+            session.cancelSignIn()
+            runMainUntil("cancelled revocation waiter") { !session.cancellingSignIn }
+            assertEquals(SessionPhase.SignedOut, session.phase)
+            assertEquals(R.string.signin_cancelled, session.notice)
+            release.countDown()
+            signingOut.get(5, TimeUnit.SECONDS)
+            runMainUntil("cancelled worker returned") { session.canSignIn }
+            assertEquals(1, backend.openCount.get())
+            assertEquals("Only the previous attempt wrote", 1, store.saves)
+            assertNull(store.load())
+        } finally { release.countDown(); session.close() }
+    }
+
+    @Test fun cancelAfterStorageKeepsTicketAndAppliesCompletionAfterTheAnswer() {
+        val backend = FakeBrowser()
+        val store = InMemoryTokenStore()
+        val real = KoderaSignInService(configuration, store, backend)
+        val returned = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val service = object : SignInService by real {
+            override fun signInAccepted(issuer: String, prompt: io.kodera.android.client.AuthPrompt?, attempt: SignInAttempt): io.kodera.android.client.AcceptedOwner {
+                val accepted = real.signInAccepted(issuer, prompt, attempt)
+                returned.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                return accepted
+            }
+            override fun cancelSignIn(attempt: SignInAttempt): Boolean {
+                assertFalse(Thread.currentThread() === testThread)
+                return real.cancelSignIn(attempt)
+            }
+        }
+        val session = controller(backend, store, service = service)
+        session.start(); runMainUntil("restored") { session.phase == SessionPhase.SignedOut }
+        session.signIn(issuer); backend.awaitOpened(); assertTrue(backend.answer("kept-grant"))
+        assertTrue(returned.await(5, TimeUnit.SECONDS))
+        session.cancelSignIn()
+        runMainUntil("cancel refused") { !session.cancellingSignIn }
+        assertEquals(SessionPhase.SigningIn, session.phase)
+        assertNull(session.notice)
+        release.countDown()
+        runMainUntil("signed in") { session.phase is SessionPhase.SignedIn }
+        assertEquals(1, store.saves)
+        assertTrue(store.load() != null)
+        session.close()
+    }
+
+    @Test fun preCancelWhileControllerWorkerHasNotReachedServicePreventsBrowserAndWrites() {
+        val backend = FakeBrowser()
+        val store = InMemoryTokenStore()
+        val service = KoderaSignInService(configuration, store, backend)
+        val tasks = ArrayDeque<Runnable>()
+        val session = SessionController(Deployment(null, configuration, null, null), backend, service,
+            Executor { mainQueue.add(it) }, { Thread.currentThread() === testThread }, Executor { tasks.add(it) })
+        session.start()
+        workers.submit(tasks.removeFirst()).get(5, TimeUnit.SECONDS)
+        runMainUntil("restored") { session.phase == SessionPhase.SignedOut }
+        session.signIn(issuer)
+        val signInWork = tasks.removeFirst()
+        session.cancelSignIn()
+        val cancelWork = tasks.removeFirst()
+        workers.submit(cancelWork).get(5, TimeUnit.SECONDS)
+        runMainUntil("pre-cancelled") { !session.cancellingSignIn }
+        assertEquals(R.string.signin_cancelled, session.notice)
+        assertFalse(session.canSignIn)
+        workers.submit(signInWork).get(5, TimeUnit.SECONDS)
+        val obsoleteCompletion = checkNotNull(mainQueue.poll(5, TimeUnit.SECONDS))
+        obsoleteCompletion.run()
+        assertTrue(session.canSignIn)
+        assertEquals(0, backend.openCount.get())
+        assertEquals(0, store.saves)
+        assertNull(store.load())
+        session.signIn(issuer)
+        obsoleteCompletion.run()
+        assertEquals(SessionPhase.SigningIn, session.phase)
+        assertNull(session.notice)
+        val next = workers.submit(tasks.removeFirst())
+        backend.awaitOpened(); assertTrue(backend.answer("next-grant"))
+        next.get(5, TimeUnit.SECONDS)
+        runMainUntil("new ticket completed") { session.phase is SessionPhase.SignedIn }
+        assertEquals(1, store.saves)
+        session.close()
+    }
+
+    @Test fun cancelWhilePreviousSessionIsBeingWipedPreCancelsTheService() {
+        previousSessionWipeCancellation(failWipe = false)
+    }
+
+    @Test fun cancelledTicketNeverHidesAFailedPreviousSessionWipe() {
+        previousSessionWipeCancellation(failWipe = true)
+    }
+
+    private fun previousSessionWipeCancellation(failWipe: Boolean) {
+        val directory = java.nio.file.Files.createTempDirectory("entry-wipe").toFile()
+        val wiping = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val keys = object : io.kodera.android.client.SessionKeys {
+            override fun existing(): javax.crypto.SecretKey? = null
+            override fun getOrCreate(): javax.crypto.SecretKey = error("no write expected")
+            override fun destroy() {
+                wiping.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                if (failWipe) throw java.security.GeneralSecurityException("wipe refused")
+            }
+        }
+        val backend = FakeBrowser()
+        val store = InMemoryTokenStore()
+        val real = KoderaSignInService(configuration, store, backend)
+        val session = SessionController(Deployment(null, configuration, null, null), backend, real,
+            Executor { mainQueue.add(it) }, { Thread.currentThread() === testThread }, workers,
+            rustSessionVault = io.kodera.android.client.RustSessionVault(java.io.File(directory, "vault.bin"), keys),
+            sessionStateDir = directory)
+        try {
+            session.start(); runMainUntil("restored") { session.phase == SessionPhase.SignedOut }
+            io.kodera.android.auth.SessionStorage.unwipedMarkerFile(directory).writeText("1")
+            session.signIn(issuer)
+            assertTrue(wiping.await(5, TimeUnit.SECONDS))
+            session.cancelSignIn()
+            runMainUntil("cancelled while wiping") { !session.cancellingSignIn }
+            assertEquals(R.string.signin_cancelled, session.notice)
+            assertFalse(session.canSignIn)
+            release.countDown()
+            runMainUntil("wipe worker drained") { session.canSignIn }
+            assertEquals(if (failWipe) R.string.session_not_wiped else R.string.signin_cancelled, session.notice)
+            assertEquals(0, backend.openCount.get())
+            assertEquals(0, store.saves)
+            assertNull(store.load())
+        } finally {
+            release.countDown()
+            session.close()
+            directory.deleteRecursively()
+        }
+    }
+
+    @Test fun lookupCancelNoticeIsClearedBeforeTheNextLookupStarts() {
+        val session = signedOut(FakeBrowser())
+        session.communityAccessCancelled()
+        assertEquals(R.string.signin_cancelled, session.notice)
+        session.clearEntryNotice()
+        assertNull(session.notice)
+        session.close()
     }
 
     /** The no-organisation state offers the Console only when the build names one, at exactly that origin. */
