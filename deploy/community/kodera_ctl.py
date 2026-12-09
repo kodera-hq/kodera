@@ -227,6 +227,7 @@ class StackContext:
     project_name: str | None
     turn_config: TurnProbeConfig
     secrets: frozenset[str]
+    embedded_turn_enabled: bool = False
 
 
 @dataclass(frozen=True)
@@ -718,6 +719,8 @@ def build_compose_argv(
     argv.extend(["-f", str(ctx.stack_dir / "docker-compose.yml")])
     if ctx.topology == "split":
         argv.extend(["-f", str(ctx.stack_dir / "docker-compose.split.yml")])
+    if ctx.embedded_turn_enabled:
+        argv.extend(["-f", str(ctx.stack_dir / "docker-compose.turn.yml")])
     for extra in extra_compose_files:
         argv.extend(["-f", str(extra)])
     if ctx.governance_enabled:
@@ -910,7 +913,7 @@ def preflight_stack(
     ]
     filtered_env_text = "\n".join(filtered_env_lines) + "\n"
 
-    env_errors = gate.preflight_env(env_example_text, filtered_env_text)
+    env_errors = gate.preflight_env(env_example_text, filtered_env_text, compose_dir=real_stack, shell_environment=os.environ)
     if env_errors:
         scrubbed = redact_secrets("; ".join(env_errors[:6]), secrets_set)
         raise CtlPreflightError(f".env preflight refusal: {scrubbed}")
@@ -949,6 +952,7 @@ def preflight_stack(
 
     ctx = StackContext(
         stack_dir=real_stack,
+        embedded_turn_enabled=env_map.get("LIVEKIT_TURN_ENABLED", "false") == "true",
         env_file=abs_env_file,
         topology=topology,
         domain=domain,
@@ -1406,7 +1410,7 @@ def _stream_pg_dump(
 
 
 RECOVERY_CONFIG_FILES = (
-    "Caddyfile", "Caddyfile.split", "docker-compose.yml", "compose.yaml", "docker-compose.split.yml",
+    "Caddyfile", "Caddyfile.split", "docker-compose.yml", "compose.yaml", "docker-compose.split.yml", "docker-compose.turn.yml",
 )
 
 

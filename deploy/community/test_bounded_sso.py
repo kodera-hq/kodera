@@ -1,6 +1,7 @@
 """SSO callback grants stay exact and revoke removed web origins on every start."""
 
 import copy
+import re
 import unittest
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -17,6 +18,29 @@ OIDC = {
 
 
 class BoundedSsoTests(unittest.TestCase):
+    def test_native_callback_sources_require_confirmation(self):
+        # Both native clients must remain outside Synapse's confirmation-skipping
+        # grants. The CI planner runs this contract when either source changes.
+        clients = (
+            ("apps/ios/packages/KoderaClient/Sources/KoderaClient/MatrixRoomClient.swift",
+             r'defaultSsoCallbackURI = "([^"]+)"'),
+            ("apps/android/domain/src/main/kotlin/io/kodera/android/domain/TrustPolicy.kt",
+             r'REDIRECT_URI\s*= "([^"]+)"'),
+        )
+        android = (ROOT / "apps/android/client/src/main/kotlin/io/kodera/android/client/MatrixRoomClient.kt").read_text()
+        self.assertIn("DEFAULT_SSO_CALLBACK_URI: String = SignInConfiguration.REDIRECT_URI", android)
+        sign_in = (ROOT / "apps/android/client/src/main/kotlin/io/kodera/android/client/SignIn.kt").read_text()
+        self.assertIn("REDIRECT_URI = NativeAuthCallback.REDIRECT_URI", sign_in)
+        grants = tuple(configure({"server_name": "chat.example.org"}, OIDC)["sso"]["client_whitelist"])
+        for path, pattern in clients:
+            with self.subTest(path=path):
+                matches = re.findall(pattern, (ROOT / path).read_text())
+                self.assertEqual(len(matches), 1)
+                callback = matches[0]
+                self.assertEqual(urlsplit(callback).scheme, "io.kodera.app")
+                self.assertEqual(urlsplit(callback).path, "/oauth2redirect")
+                self.assertFalse((callback + "?state=synthetic").startswith(grants))
+
     def test_exact_web_callback_accepts_state(self):
         grants = configure({"server_name": "chat.example.org"}, OIDC)["sso"]["client_whitelist"]
         self.assertEqual(grants, ["https://chat.example.org/espace/callback?"])

@@ -30,6 +30,9 @@ AREAS: dict[str, str] = {
     "server": r"apps/server/|packages/api-contract/|packages/synapse-policy/|deploy/community/|ee/"
     r"|scripts/ci/smoke-community-ingress\.py$|scripts/ci/check-community-deploy\.py$|scripts/ci/check-publish-images-workflow\.py$"
     r"|docs/self-hosting/kodera-ctl-and-webrtc-probe\.md$"
+    r"|apps/ios/[Pp]ackages/KoderaClient/Sources/KoderaClient/MatrixRoomClient\.swift$"
+    r"|apps/android/client/src/main/kotlin/io/kodera/android/client/(MatrixRoomClient|SignIn)\.kt$"
+    r"|apps/android/domain/src/main/kotlin/io/kodera/android/domain/TrustPolicy\.kt$"
     r"|\.github/workflows/(ci-server|publish-images)\.yml$|\.nvmrc$",
     "web": r"\.nvmrc$|package\.json$|package-lock\.json$|apps/web/|apps/server/|packages/design-tokens/"
     r"|packages/api-contract/|packages/create-kodera/|packages/create-kodera-extension/|packages/extension-sdk/|packages/kodera-rs/vectors/"
@@ -251,6 +254,15 @@ def selftest() -> None:
             dict.fromkeys(AREAS, False),
         ),
     ]
+    for path in (
+        "apps/ios/packages/KoderaClient/Sources/KoderaClient/MatrixRoomClient.swift",
+        "apps/ios/Packages/KoderaClient/Sources/KoderaClient/MatrixRoomClient.swift",
+        "apps/android/client/src/main/kotlin/io/kodera/android/client/MatrixRoomClient.kt",
+        "apps/android/client/src/main/kotlin/io/kodera/android/client/SignIn.kt",
+        "apps/android/domain/src/main/kotlin/io/kodera/android/domain/TrustPolicy.kt",
+    ):
+        cases.append((f"callback contract reaches server: {path}", [path],
+                      {"server": True, "web": False, "rust": False, "mobile": True}))
     # These changed paths include deletion-only changes: absent generated inputs
     # still require verification rather than making the qualification disappear.
     for path in [

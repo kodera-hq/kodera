@@ -63,3 +63,6 @@ apps/android/config/local.properties
 # OS
 .DS_Store
 Thumbs.db
+
+# Operator-provisioned relay material, including nonstandard certificate filenames.
+**/turn-certs/

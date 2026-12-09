@@ -1,0 +1,34 @@
+# Opt-in embedded TURN. Requires Compose >= 2.24.4 and two distinct host IPv4 addresses.
+# Apply LAST, after docker-compose.yml and (if used) docker-compose.split.yml.
+services:
+  caddy:
+    ports: !override
+      - "${KODERA_HTTPS_BIND_IP:?Set the web host IPv4 address}:80:80"
+      - "${KODERA_HTTPS_BIND_IP:?Set the web host IPv4 address}:443:443"
+      - "${KODERA_HTTPS_BIND_IP:?Set the web host IPv4 address}:443:443/udp"
+
+  livekit:
+    command:
+      - --config
+      - /etc/livekit.yaml
+      - --turn.enabled=true
+      - --turn.domain=${LIVEKIT_TURN_DOMAIN:?Set the relay DNS hostname}
+      - --turn.tls_port=5349
+      - --turn.udp_port=3478
+      - --turn.external_tls=false
+      - --turn.cert_file=/etc/livekit-turn/fullchain.pem
+      - --turn.key_file=/etc/livekit-turn/privkey.pem
+      - --turn.relay_range_start=51000
+      - --turn.relay_range_end=51200
+    ports:
+      # v1.13.11 advertises turns:<domain>:443, independently of turn.tls_port.
+      - "${LIVEKIT_TURN_BIND_IP:?Set the relay host IPv4 address}:443:5349/tcp"
+      - "3478:3478/udp"
+      - "51000-51200:51000-51200/udp"
+    volumes:
+      - type: bind
+        source: ./turn-certs
+        target: /etc/livekit-turn
+        read_only: true
+        bind:
+          create_host_path: false

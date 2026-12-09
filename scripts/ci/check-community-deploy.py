@@ -24,6 +24,8 @@ import os
 import re
 import runpy
 import stat
+import ssl
+import time
 import subprocess
 import sys
 import tempfile
@@ -68,6 +70,10 @@ ISOLATED_ROOM_ACCESS_SECRETS = (
 )
 
 EXPECTED_PUBLIC_ENV_DEFAULTS = {
+    "LIVEKIT_TURN_ENABLED": "false",
+    "LIVEKIT_TURN_DOMAIN": "",
+    "LIVEKIT_TURN_BIND_IP": "",
+    "KODERA_HTTPS_BIND_IP": "",
     "KODERA_CHANNEL_GOVERNANCE_ENABLED": "false",
     "KODERA_GOVERNANCE_AUTHORITY_CONFIGURED": "false",
     "KODERA_CORE_AUTHORITY_ORIGIN": "",
@@ -2320,7 +2326,7 @@ def check_synapse_config(source: str) -> list[str]:
 SCAFFOLDER_DIR = ROOT / "packages" / "create-kodera"
 SCAFFOLDER_MANIFEST: dict = {
     "source": "deploy/community",
-    "files": [".env.example", "Caddyfile", "configure_synapse.py", "docker-compose.yml", "livekit.yaml"],
+    "files": [".env.example", "Caddyfile", "configure_synapse.py", "docker-compose.yml", "docker-compose.turn.yml", "livekit.yaml"],
     "rewrites": {
         "docker-compose.yml": [["../..", "${KODERA_SOURCE_DIR:?Set the Community source checkout}"]],
     },
@@ -2644,7 +2650,143 @@ def app_origin_errors(settings: dict[str, str], validate: Callable[[str, bool], 
     return []
 
 
-def preflight_env(env_example_text: str, env_text: str, *, shell_environment=None) -> list[str]:
+# Closed opt-in surface: changes require updating its mutation tests as well.
+REVIEWED_TURN_OVERRIDE = """\
+# Opt-in embedded TURN. Requires Compose >= 2.24.4 and two distinct host IPv4 addresses.
+# Apply LAST, after docker-compose.yml and (if used) docker-compose.split.yml.
+services:
+  caddy:
+    ports: !override
+      - "${KODERA_HTTPS_BIND_IP:?Set the web host IPv4 address}:80:80"
+      - "${KODERA_HTTPS_BIND_IP:?Set the web host IPv4 address}:443:443"
+      - "${KODERA_HTTPS_BIND_IP:?Set the web host IPv4 address}:443:443/udp"
+
+  livekit:
+    command:
+      - --config
+      - /etc/livekit.yaml
+      - --turn.enabled=true
+      - --turn.domain=${LIVEKIT_TURN_DOMAIN:?Set the relay DNS hostname}
+      - --turn.tls_port=5349
+      - --turn.udp_port=3478
+      - --turn.external_tls=false
+      - --turn.cert_file=/etc/livekit-turn/fullchain.pem
+      - --turn.key_file=/etc/livekit-turn/privkey.pem
+      - --turn.relay_range_start=51000
+      - --turn.relay_range_end=51200
+    ports:
+      # v1.13.11 advertises turns:<domain>:443, independently of turn.tls_port.
+      - "${LIVEKIT_TURN_BIND_IP:?Set the relay host IPv4 address}:443:5349/tcp"
+      - "3478:3478/udp"
+      - "51000-51200:51000-51200/udp"
+    volumes:
+      - type: bind
+        source: ./turn-certs
+        target: /etc/livekit-turn
+        read_only: true
+        bind:
+          create_host_path: false
+"""
+
+
+def check_turn_override(text: str) -> list[str]:
+    return [] if text == REVIEWED_TURN_OVERRIDE else ["docker-compose.turn.yml differs from its reviewed routing and listener configuration"]
+
+
+TURN_ENV_KEYS = frozenset({
+    "LIVEKIT_TURN_ENABLED", "LIVEKIT_TURN_DOMAIN", "LIVEKIT_TURN_BIND_IP", "KODERA_HTTPS_BIND_IP",
+})
+
+
+def turn_path_errors(path: Path, *, directory: bool = False) -> list[str]:
+    """Reject links at every path component, including the mount root itself."""
+    absolute = Path(os.path.abspath(path))
+    try:
+        for component in (*reversed(absolute.parents), absolute):
+            if stat.S_ISLNK(component.lstat().st_mode):
+                return ["TURN certificate path must not contain symbolic links"]
+        mode = absolute.stat().st_mode
+        if not (stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode)):
+            return ["TURN certificates require a dedicated directory and regular files"]
+    except OSError:
+        return ["TURN certificate directory and both certificate files must exist and be readable"]
+    return []
+
+
+def turn_certificate_errors(directory: Path, hostname: str) -> list[str]:
+    errors = turn_path_errors(directory, directory=True)
+    if errors:
+        return errors
+    cert, key = directory / "fullchain.pem", directory / "privkey.pem"
+    for path in (cert, key):
+        errors.extend(turn_path_errors(path))
+    if errors:
+        return errors
+    key_stat = key.stat()
+    if key_stat.st_mode & 0o077 or key_stat.st_uid not in (0, os.getuid()):
+        return ["TURN private key must be owner-only and owned by the operator or root"]
+    try:
+        # CPython's stdlib decoder reads only the public leaf certificate. Require SAN,
+        # never a legacy CN fallback; DNS wildcards match exactly one label.
+        leaf = ssl._ssl._test_decode_cert(str(cert))
+        now = time.time()
+        if not (ssl.cert_time_to_seconds(leaf["notBefore"]) <= now < ssl.cert_time_to_seconds(leaf["notAfter"])):
+            errors.append("TURN certificate must be currently valid")
+        if not any(kind == "DNS" and ssl._dnsname_match(name, hostname)
+                   for kind, name in leaf.get("subjectAltName", ())):
+            errors.append("TURN certificate SAN must cover LIVEKIT_TURN_DOMAIN")
+        # Also refuse malformed, encrypted or mismatched keys, without prompting or
+        # reporting certificate/key contents. Chain trust remains an operator check.
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        context.load_cert_chain(str(cert), str(key), password=lambda: "")
+    except (OSError, ValueError, KeyError, ssl.SSLError):
+        errors.append("TURN certificate and private key must form a readable unencrypted pair")
+    return errors
+
+
+def turn_preflight(actual: dict[str, str], *, compose_dir: Path | None = None, shell_environment=None) -> list[str]:
+    values = {key: actual.get(key, "").strip("'\"") for key in TURN_ENV_KEYS}
+    # Compose gives exported variables precedence over --env-file. Refuse an
+    # inconsistent opt-in rather than validating a different mount/routing choice.
+    if shell_environment and any(key in shell_environment and shell_environment[key] != value
+                                 for key, value in values.items()):
+        return ["TURN settings must not conflict with exported environment variables"]
+    enabled = values["LIVEKIT_TURN_ENABLED"] or "false"
+    if enabled not in ("true", "false"):
+        return ["LIVEKIT_TURN_ENABLED must be true or false"]
+    if enabled == "false":
+        return []  # No TURN ports, configuration or certificate mount in the base stack.
+    errors = []
+    hostname = values["LIVEKIT_TURN_DOMAIN"]
+    if not re.fullmatch(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}", hostname) or hostname.endswith((".local", ".localhost", ".internal")):
+        errors.append("LIVEKIT_TURN_DOMAIN must be a public DNS hostname")
+    addresses = []
+    for name in ("KODERA_HTTPS_BIND_IP", "LIVEKIT_TURN_BIND_IP"):
+        try:
+            address = ipaddress.IPv4Address(values[name])
+            if address.is_unspecified or address.is_loopback or address.is_multicast or address.is_reserved or address.is_link_local:
+                raise ValueError
+            addresses.append(address)
+        except ValueError:
+            errors.append(name + " must be an explicit unicast host IPv4 address")
+    if len(addresses) == 2 and addresses[0] == addresses[1]:
+        errors.append("KODERA_HTTPS_BIND_IP and LIVEKIT_TURN_BIND_IP must be distinct")
+    if compose_dir is None:
+        errors.append("TURN preflight requires the verified Compose directory")
+        return errors
+    override = compose_dir / "docker-compose.turn.yml"
+    if turn_path_errors(override):
+        errors.append("TURN requires a regular docker-compose.turn.yml without symbolic links")
+    else:
+        try:
+            errors.extend(check_turn_override(override.read_text(encoding="utf-8")))
+        except (OSError, UnicodeError):
+            errors.append("TURN override must be readable UTF-8")
+    errors.extend(turn_certificate_errors(compose_dir / "turn-certs", hostname))
+    return errors
+
+
+def preflight_env(env_example_text: str, env_text: str, *, shell_environment=None, compose_dir: Path | None = None) -> list[str]:
     """Check an operator's .env against .env.example. Names keys, never values."""
     example, _ = parse_env_example(env_example_text)
     actual, parse_errors = parse_env_example(env_text)
@@ -2653,6 +2795,8 @@ def preflight_env(env_example_text: str, env_text: str, *, shell_environment=Non
     synapse_issuer = actual.get(SYNAPSE_OIDC_ISSUER_ENV_NAME, "").strip("'\"")
     synapse_secret = actual.get(SYNAPSE_OIDC_ENV_NAME, "").strip("'\"")
     for key in example:
+        if key in TURN_ENV_KEYS:
+            continue  # Validated together, including the opt-in certificate mount.
         if key in ("KODERA_CORE_AUTHORITY_ORIGIN", "KODERA_CHANNEL_GOVERNANCE_ENABLED", "KODERA_GOVERNANCE_AUTHORITY_CONFIGURED", "KODERA_STAFF_ISSUER", FEDERATION_ENV_NAME, FEDERATION_MODE_ENV_NAME, "KODERA_MATRIX_PARTNER_CHANNELS", SYNAPSE_OIDC_ISSUER_ENV_NAME, TOPOLOGY_ENV_NAME, "KODERA_APP_ORIGIN", "KODERA_COMMUNITY_ORIGIN", "KODERA_CONSOLE_CLIENT_ID", "KODERA_IOS_APP_IDS", "KODERA_ANDROID_ASSETLINKS_SHA256", "KODERA_MEDIA_SECRETS_SOURCE", "KODERA_ATTACHMENT_BASE", "KODERA_API_INGRESS_SUBNET", "KODERA_CADDY_API_ADDRESS", "KODERA_SERVER_API_ADDRESS", "KODERA_ADMISSION_API_ADDRESS") and not actual.get(key, "").strip("'\""):
             continue  # Empty optional configuration retains the reviewed Compose defaults.
         if key in AGENT_ENV_NAMES and actual.get("KODERA_CORE_AUTHORITY_ORIGIN", "").strip("'\""):
@@ -2721,6 +2865,7 @@ def preflight_env(env_example_text: str, env_text: str, *, shell_environment=Non
                 errors.append(
                     "KODERA_MEDIA_SECRETS_SOURCE must be media_secrets or a dedicated normalized colon-free absolute host directory"
                 )
+    errors.extend(turn_preflight(actual, compose_dir=compose_dir, shell_environment=shell_environment))
     errors.extend(console_configuration_errors(actual))
     federation_environment = {key: actual.get(key, "").strip("'\"") for key in (FEDERATION_ENV_NAME, FEDERATION_MODE_ENV_NAME)}
     renderer = runpy.run_path(str(ROOT / "deploy/community/configure_synapse.py"))
@@ -3795,6 +3940,8 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
         else f"{key}=172.30.240.2" if key == "KODERA_CADDY_API_ADDRESS"
         else f"{key}=172.30.240.3" if key == "KODERA_SERVER_API_ADDRESS"
         else f"{key}=172.30.240.4" if key == "KODERA_ADMISSION_API_ADDRESS"
+        else f"{key}=false" if key == "LIVEKIT_TURN_ENABLED"
+        else f"{key}=" if key in TURN_ENV_KEYS
         else f"{key}=single" if key == TOPOLOGY_ENV_NAME
         else f"{key}=" if key in (*COMMUNITY_KEYS, *AGENT_ENV_NAMES, SYNAPSE_OIDC_ENV_NAME)
         else f"{key}={base64.urlsafe_b64encode(bytes([i % 256]) * 32).decode('ascii')}" if "BASE64URL_32" in value
@@ -4949,6 +5096,7 @@ def main() -> int:
         (args.caddyfile, "Caddyfile"),
         (ROOT / "deploy/community/configure_synapse.py", "configure_synapse.py"),
         (ROOT / "deploy/community/livekit.yaml", "livekit.yaml"),
+        (ROOT / "deploy/community/docker-compose.turn.yml", "docker-compose.turn.yml"),
         (ROOT / "deploy/community/kodera_deploy.py", "kodera_deploy.py"),
         (ROOT / "deploy/community/test_deploy_allowed_hosts.py", "test_deploy_allowed_hosts.py"),
         (DEFAULT_SPLIT_COMPOSE, "docker-compose.split.yml"),
@@ -4978,11 +5126,18 @@ def main() -> int:
     caddyfile_text = texts["Caddyfile"]
     policy_source = texts["configure_synapse.py"]
     livekit_text = texts["livekit.yaml"]
-    source_errors = check_synapse_policy_source(policy_source) + check_synapse_config(policy_source) + check_livekit_config(livekit_text)
+    source_errors = check_turn_override(texts["docker-compose.turn.yml"]) + check_synapse_policy_source(policy_source) + check_synapse_config(policy_source) + check_livekit_config(livekit_text)
     if source_errors:
         for error in source_errors:
             print("[FAIL] " + error, file=sys.stderr)
         return 1
+    if args.selftest:
+        result = subprocess.run(
+            [sys.executable, "-m", "unittest", "discover", "-s", str(ROOT / "deploy/community"),
+             "-p", "test_community_turn.py"], check=False,
+        )
+        if result.returncode:
+            return 1
     if args.selftest:
         for guard in ('kodera_synapse_policy.KoderaPolicy', 'room_access_user_id', '0.1.8'):
             if not check_synapse_policy_source(policy_source.replace(guard, "removed")):
@@ -5051,7 +5206,7 @@ def main() -> int:
         except UnicodeDecodeError:
             print("[FAIL] .env is not UTF-8 text", file=sys.stderr)
             return 1
-        errors += [f".env: {err}" for err in preflight_env(env_text, operator_env, shell_environment=os.environ)]
+        errors += [f".env: {err}" for err in preflight_env(env_text, operator_env, shell_environment=os.environ, compose_dir=args.compose.parent)]
     else:
         errors += check_generator_and_allowed_hosts(texts["kodera_deploy.py"], texts["test_deploy_allowed_hosts.py"])
         errors += check_media_worker_startup()

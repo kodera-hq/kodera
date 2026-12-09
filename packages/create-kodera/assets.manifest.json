@@ -5,6 +5,7 @@
     "Caddyfile",
     "configure_synapse.py",
     "docker-compose.yml",
+    "docker-compose.turn.yml",
     "livekit.yaml"
   ],
   "rewrites": {
