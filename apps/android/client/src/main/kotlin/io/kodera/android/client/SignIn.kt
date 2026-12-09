@@ -97,6 +97,9 @@ enum class SignInFailure {
 
 class SignInException(val failure: SignInFailure) : Exception(failure.name)
 
+/** Identity-only ticket shared by the controller, service and browser. */
+class SignInAttempt
+
 /**
  * What the app asks of sign-in. The AppAuth implementation sits behind [AuthorizationBackend], so the
  * interface and the tests never touch AppAuth. Every method blocks: call it off the main thread.
@@ -105,6 +108,10 @@ interface SignInService : AccessTokenProvider {
     /** Atomically returns the owner accepted by this operation, never a later current owner. */
     fun signInAccepted(issuer: String): AcceptedOwner
     fun signInAccepted(issuer: String, prompt: AuthPrompt?): AcceptedOwner = signInAccepted(issuer)
+    fun signInAccepted(issuer: String, prompt: AuthPrompt?, attempt: SignInAttempt): AcceptedOwner =
+        signInAccepted(issuer, prompt)
+    /** True only when this attempt has stored nothing and cannot store anything later. */
+    fun cancelSignIn(attempt: SignInAttempt): Boolean = false
     /** No network. A repeated restore of the same held grant returns the same receipt. */
     fun restoreAccepted(): AcceptedOwner?
     /** Capture once when constructing a legacy requester; absent owners must fail closed. No store I/O. */
