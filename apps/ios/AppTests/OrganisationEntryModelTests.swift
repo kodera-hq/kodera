@@ -1,4 +1,6 @@
 import Foundation
+import SwiftUI
+import UIKit
 import XCTest
 import KoderaAuth
 @testable import Kodera
@@ -272,5 +274,57 @@ final class OrganisationEntryModelTests: XCTestCase {
         XCTAssertTrue(OrganisationEntryView.isNeutralNotice("session.ended"))
         XCTAssertFalse(OrganisationEntryView.isNeutralNotice("signin.refused"))
         XCTAssertFalse(OrganisationEntryView.isNeutralNotice("session.not_wiped"))
+    }
+
+    /// Every start button state, the busy one first, keeps its label and spinner at WCAG AA (4.5:1) over its
+    /// fill in the light and dark palettes; busy and waiting look different.
+    func testStartButtonLabelsMeetAAContrastInEveryStateAndPalette() {
+        let palettes: [(String, KoderaTokens.Palette)] = [("light", KoderaTokens.light), ("dark", KoderaTokens.dark)]
+        let kinds: [StartButtonStyle.Kind] = [.prominent, .secondary]
+        let phases: [StartButtonStyle.Phase] = [.busy, .waiting, .ready]
+        for (name, palette) in palettes {
+            for kind in kinds {
+                for phase in phases {
+                    for pressed in [false, true] {
+                        let colors = StartButtonStyle.colors(kind: kind, phase: phase, pressed: pressed,
+                                                             palette: palette)
+                        let ratio = Self.contrast(colors.label, colors.fill)
+                        XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(name) \(kind) \(phase) pressed=\(pressed): \(ratio)")
+                    }
+                }
+            }
+            let busy = StartButtonStyle.colors(kind: .prominent, phase: .busy, pressed: false, palette: palette)
+            let waiting = StartButtonStyle.colors(kind: .prominent, phase: .waiting, pressed: false, palette: palette)
+            XCTAssertNotEqual(Self.components(busy.fill), Self.components(waiting.fill), name)
+        }
+    }
+
+    /// At the accessibility text sizes the labels get the full width (Search and Clear stack); below, side by side.
+    func testControlsStackOnlyAtTheAccessibilityTextSizes() {
+        for size in DynamicTypeSize.allCases {
+            XCTAssertEqual(OrganisationEntryView.stacksControls(at: size), size.isAccessibilitySize, "\(size)")
+        }
+        XCTAssertTrue(OrganisationEntryView.stacksControls(at: .accessibility3))
+        XCTAssertFalse(OrganisationEntryView.stacksControls(at: .xxxLarge))
+    }
+
+    private static func components(_ color: Color) -> [CGFloat] {
+        var red: CGFloat = 0, green: CGFloat = 0, blue: CGFloat = 0, alpha: CGFloat = 0
+        XCTAssertTrue(UIColor(color).getRed(&red, green: &green, blue: &blue, alpha: &alpha))
+        XCTAssertEqual(alpha, 1, accuracy: 0.001)
+        return [red, green, blue]
+    }
+
+    /// WCAG 2.x relative-luminance contrast ratio.
+    static func contrast(_ first: Color, _ second: Color) -> Double {
+        func luminance(_ color: Color) -> Double {
+            let linear = components(color).map { value -> Double in
+                let channel = Double(value)
+                return channel <= 0.04045 ? channel / 12.92 : pow((channel + 0.055) / 1.055, 2.4)
+            }
+            return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+        }
+        let (a, b) = (luminance(first), luminance(second))
+        return (max(a, b) + 0.05) / (min(a, b) + 0.05)
     }
 }

@@ -11,6 +11,7 @@ struct OrganisationEntryView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @ObservedObject var session: AppSessionModel
     @StateObject private var model: OrganisationEntryModel
     @FocusState private var isOrganisationFocused: Bool
@@ -38,6 +39,12 @@ struct OrganisationEntryView: View {
             dampingFraction: KoderaTokens.Motion.gentle.dampingRatio
         )
     }
+
+    /// At the accessibility text sizes a button's label gets the full width: its icon sits above it, and
+    /// Search and Clear stack, so no word is ever cut in two.
+    static func stacksControls(at size: DynamicTypeSize) -> Bool { size.isAccessibilitySize }
+
+    private var controlsStacked: Bool { Self.stacksControls(at: dynamicTypeSize) }
 
     /// Expanding "Join another workspace"; none at all when the member asked for reduced motion.
     static func disclosureAnimation(reduceMotion: Bool) -> Animation? {
@@ -194,6 +201,7 @@ struct OrganisationEntryView: View {
             HStack(alignment: .top, spacing: KoderaTokens.Space.s3) {
                 Image(systemName: "person.3.sequence")
                     .font(NativeTypography.heading)
+                    .dynamicTypeSize(...DynamicTypeSize.large)
                     .foregroundStyle(palette.accentInk)
                     .frame(width: KoderaTokens.Space.s10, height: KoderaTokens.Space.s10)
                     .background(palette.accentSoft, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.md))
@@ -234,35 +242,48 @@ struct OrganisationEntryView: View {
         let inFlight = isBusy(.community(intent))
         let title: LocalizedStringKey = intent == .enter ? "welcome.community_enter" : "welcome.community_create"
         let hint: LocalizedStringKey = intent == .enter ? "welcome.community_enter_hint" : "welcome.community_create_hint"
-        let button = Button {
+        Button {
             startQuickEntry(intent)
         } label: {
-            HStack(spacing: KoderaTokens.Space.s2) {
-                if inFlight {
-                    // The one progress indicator of the attempt; silent, the label says it.
-                    ProgressView()
-                        .tint(intent == .enter ? palette.onInverse : palette.accentInk)
-                        .accessibilityHidden(true)
-                    Text("signin.in_progress")
-                } else {
-                    Image(systemName: intent == .enter ? "arrow.right.circle" : "person.crop.circle.badge.plus")
-                        .accessibilityHidden(true)
-                    Text(title)
-                }
-            }
-            .font(NativeTypography.emphasis)
-            .foregroundStyle(intent == .enter ? palette.onInverse : palette.accentInk)
-            .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
-            .contentShape(Rectangle())
+            startButtonLabel(inFlight: inFlight, title: title,
+                             systemImage: intent == .enter ? "arrow.right.circle" : "person.crop.circle.badge.plus")
         }
+        .buttonStyle(StartButtonStyle(kind: intent == .enter ? .prominent : .secondary,
+                                      phase: startPhase(inFlight: inFlight), palette: palette))
         .disabled(!canStartAttempt)
         .accessibilityLabel(Text(inFlight ? "signin.in_progress" : title))
         .accessibilityHint(inFlight ? Text(verbatim: "") : Text(hint))
-        if intent == .enter {
-            button.buttonStyle(.borderedProminent)
-        } else {
-            button.buttonStyle(.bordered)
+    }
+
+    private func startPhase(inFlight: Bool) -> StartButtonStyle.Phase {
+        inFlight ? .busy : (canStartAttempt ? .ready : .waiting)
+    }
+
+    /// A start button's content: while busy, the attempt's one progress indicator (silent, the label says it)
+    /// and "Signing in…". Its colours come from `StartButtonStyle`.
+    private func startButtonLabel(inFlight: Bool, title: LocalizedStringKey, systemImage: String?) -> some View {
+        let layout = controlsStacked
+            ? AnyLayout(VStackLayout(spacing: KoderaTokens.Space.s2))
+            : AnyLayout(HStackLayout(spacing: KoderaTokens.Space.s2))
+        return layout {
+            if inFlight {
+                ProgressView()
+                    .progressViewStyle(.circular)
+                    .accessibilityHidden(true)
+                Text("signin.in_progress")
+            } else {
+                if let systemImage {
+                    Image(systemName: systemImage).accessibilityHidden(true)
+                }
+                Text(title)
+            }
         }
+        .font(NativeTypography.emphasis)
+        .multilineTextAlignment(.center)
+        .fixedSize(horizontal: false, vertical: true)
+        .padding(.vertical, KoderaTokens.Space.s2)
+        .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
+        .contentShape(Rectangle())
     }
 
     /// Under the busy button. During the Community lookup it stops the lookup, which never reached sign-in;
@@ -420,7 +441,7 @@ struct OrganisationEntryView: View {
                     .accessibilityElement(children: .combine)
                 }
             }
-            HStack(spacing: KoderaTokens.Space.s2) {
+            searchActionsLayout {
                 if model.isLoading {
                     Button(action: model.cancelLookup) {
                         HStack(spacing: KoderaTokens.Space.s2) {
@@ -441,12 +462,19 @@ struct OrganisationEntryView: View {
                         isOrganisationFocused = false
                         search()
                     } label: {
-                        Label("discovery.action", systemImage: "magnifyingglass")
-                            .font(NativeTypography.emphasis)
-                            .foregroundStyle(palette.accentInk)
-                            .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
-                            .contentShape(Rectangle())
+                        HStack(spacing: KoderaTokens.Space.s2) {
+                            Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                            // One word on one line: it shrinks before it would ever be cut in two.
+                            Text("discovery.action")
+                                .lineLimit(1)
+                                .minimumScaleFactor(0.5)
+                        }
+                        .font(NativeTypography.emphasis)
+                        .foregroundStyle(palette.accentInk)
+                        .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
+                        .contentShape(Rectangle())
                     }
+                    .accessibilityLabel(Text("discovery.action"))
                     .buttonStyle(.bordered)
                     .disabled(!model.canLookup)
                     .accessibilityHint(Text(LocalizedStringKey(model.messageKey)))
@@ -458,7 +486,8 @@ struct OrganisationEntryView: View {
                     Image(systemName: "xmark")
                         .font(NativeTypography.emphasis)
                         .foregroundStyle(palette.ink2)
-                        .frame(width: KoderaTokens.Space.s12, height: KoderaTokens.Space.s12)
+                        .frame(minWidth: KoderaTokens.Space.s12, maxWidth: controlsStacked ? .infinity : nil,
+                               minHeight: KoderaTokens.Space.s12)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
@@ -467,6 +496,13 @@ struct OrganisationEntryView: View {
             }
             .id(ScrollTarget.searchActions)
         }
+    }
+
+    /// Search and Clear side by side; stacked, each the full width, at the accessibility text sizes.
+    private var searchActionsLayout: AnyLayout {
+        controlsStacked
+            ? AnyLayout(VStackLayout(spacing: KoderaTokens.Space.s2))
+            : AnyLayout(HStackLayout(spacing: KoderaTokens.Space.s2))
     }
 
     /// A new manual search is a new attempt: the last notice goes. Never while a sign-in attempt runs.
@@ -578,24 +614,44 @@ struct OrganisationEntryView: View {
         return Button {
             runAttempt(button, action)
         } label: {
-            HStack(spacing: KoderaTokens.Space.s2) {
-                if inFlight {
-                    ProgressView()
-                        .tint(palette.onInverse)
-                        .accessibilityHidden(true)
-                    Text("signin.in_progress")
-                } else {
-                    Text(title)
-                }
-            }
-            .font(NativeTypography.emphasis)
-            .foregroundStyle(palette.onInverse)
-            .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
-            .contentShape(Rectangle())
+            startButtonLabel(inFlight: inFlight, title: title, systemImage: nil)
         }
-        .buttonStyle(.borderedProminent)
+        .buttonStyle(StartButtonStyle(kind: .prominent, phase: startPhase(inFlight: inFlight), palette: palette))
         .disabled(!canStartAttempt)
         .accessibilityLabel(Text(inFlight ? "signin.in_progress" : title))
         .accessibilityHint(inFlight ? Text(verbatim: "") : Text(hint))
+    }
+}
+
+/// The entry screen's start buttons draw their fill and label from the tokens in every state. The system's
+/// disabled look put a white label and spinner on light grey (under 1.5:1) while the busy button is disabled.
+/// Each pair below meets WCAG AA (4.5:1) in the light and dark palettes; `OrganisationEntryModelTests` checks it.
+struct StartButtonStyle: ButtonStyle {
+    enum Kind { case prominent, secondary }
+    /// `busy`: this button's attempt runs. `waiting`: another attempt runs or a cancelled one returns.
+    enum Phase { case ready, busy, waiting }
+
+    let kind: Kind
+    let phase: Phase
+    let palette: KoderaTokens.Palette
+
+    static func colors(kind: Kind, phase: Phase, pressed: Bool,
+                       palette: KoderaTokens.Palette) -> (fill: Color, label: Color) {
+        switch (phase, kind) {
+        case (.busy, _): (palette.muted2, palette.ink)
+        case (.waiting, _): (palette.muted, palette.ink2)
+        case (.ready, .prominent): (pressed ? palette.actionHover : palette.action, palette.onInverse)
+        case (.ready, .secondary): (pressed ? palette.muted2 : palette.accentSoft, palette.accentInk)
+        }
+    }
+
+    func makeBody(configuration: Configuration) -> some View {
+        let colors = Self.colors(kind: kind, phase: phase, pressed: configuration.isPressed, palette: palette)
+        configuration.label
+            .foregroundStyle(colors.label)
+            .tint(colors.label)
+            .padding(.horizontal, KoderaTokens.Space.s4)
+            .background(colors.fill,
+                        in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.xl, style: .continuous))
     }
 }
