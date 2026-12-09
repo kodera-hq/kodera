@@ -4,31 +4,71 @@ import KoderaClient
 
 @MainActor
 final class OrganisationEntryModel: ObservableObject {
+    /// Which one-tap Community action is in flight, so only that button shows progress.
+    enum QuickEntryIntent: Equatable {
+        case enter
+        case create
+
+        var prompt: AuthPrompt? {
+            switch self {
+            case .enter: nil
+            case .create: .create
+            }
+        }
+    }
+
+    /// Every button that starts a sign-in attempt. A workspace attempt keeps the organisation it signs in to,
+    /// so its busy button and Cancel never depend on what the form shows.
+    enum StartButton: Equatable {
+        case community(QuickEntryIntent)
+        case organisation(AnonymousOrganisationMetadata)
+        case development
+
+        /// Started from inside "Join another workspace".
+        var isInOtherWorkspace: Bool {
+            switch self {
+            case .community: false
+            case .organisation, .development: true
+            }
+        }
+    }
+
     @Published private(set) var organisationSlug = ""
     @Published private(set) var state: AnonymousDiscoveryState = .editing
     /// The one-tap Community entry runs beside the manual form: its progress and failure never
     /// overwrite what the member typed under "Join another workspace".
     @Published private(set) var quickEntryBusy = false
     @Published private(set) var quickEntryErrorKey: String? = nil
+    /// The attempt this screen started, from the tap until it has fully returned (a cancelled one included).
+    /// While it is set, the form is locked: no search, no edit, no selection, and the disclosure holding a
+    /// workspace attempt stays open, so its busy button and Cancel stay visible and reachable.
+    @Published private(set) var attempt: StartButton?
+    @Published private(set) var isOtherWorkspaceExpanded = false
     /// The canonical slug of the public Community organisation. A slug, not an origin: discovery
     /// still resolves its realm and issuer, and admits that issuer against the configured origins.
     static let communitySlug = "community"
     private let configuration: AppConfiguration
     private var stateMachine = DiscoveryState()
     private var client: CoreDiscoveryClient?
-    private var lookupTask: Task<Void, Never>?
+    /// The manual search in flight. Readable by tests, which wait for its whole run.
+    private(set) var lookupTask: Task<Void, Never>?
     private var currentTicket: DiscoveryTicket?
     private var closeTask: Task<Void, Never>?
     /// The Community lookup in flight. Readable by tests, which wait for its whole run.
     private(set) var quickEntryTask: Task<Void, Never>?
     private var isActive = false
     typealias CommunityLookup = @Sendable (String) async -> AnonymousDiscoveryOutcome
+    typealias SearchLookup = @Sendable (DiscoveryQuery) async -> AnonymousDiscoveryOutcome
     /// Tests replace the Community lookup; production asks the discovery client.
     private let communityLookup: CommunityLookup?
+    /// Tests replace the manual search; production asks the discovery client.
+    private let searchLookup: SearchLookup?
 
-    init(configuration: AppConfiguration, communityLookup: CommunityLookup? = nil) {
+    init(configuration: AppConfiguration, communityLookup: CommunityLookup? = nil,
+         searchLookup: SearchLookup? = nil) {
         self.configuration = configuration
         self.communityLookup = communityLookup
+        self.searchLookup = searchLookup
         if configuration.discoveryConfiguration == nil { present(.notConfigured) }
     }
 
@@ -39,7 +79,27 @@ final class OrganisationEntryModel: ObservableObject {
 
     var isLoading: Bool { if case .loading = state { true } else { false } }
     var canLookup: Bool {
-        isActive && client != nil && !isLoading && normalizedQuery != nil
+        isActive && client != nil && !isLoading && !isLocked && normalizedQuery != nil
+    }
+    /// An attempt runs or a cancelled one returns: the form takes no input.
+    var isLocked: Bool { attempt != nil }
+    /// The organisation the workspace sign-in button is for: the running attempt's while one runs, whatever
+    /// the form shows (backgrounding resets the form); otherwise the one the search selected.
+    var signInOrganisation: AnonymousOrganisationMetadata? {
+        if case let .organisation(organisation)? = attempt { return organisation }
+        return selected
+    }
+    /// The disclosure binds through this key path, for the same reason as `slugInput`. It does not close while
+    /// it holds the running attempt's busy button and Cancel.
+    var otherWorkspaceExpandedInput: Bool {
+        get { isOtherWorkspaceExpanded }
+        set {
+            if !newValue, attempt?.isInOtherWorkspace == true {
+                objectWillChange.send()
+                return
+            }
+            isOtherWorkspaceExpanded = newValue
+        }
     }
     /// What the typed text resolves to: a pasted workspace address becomes its slug, an email stays an email.
     var normalizedQuery: DiscoveryQuery? { Self.normalizedQuery(from: organisationSlug) }
@@ -195,7 +255,7 @@ final class OrganisationEntryModel: ObservableObject {
     }
 
     func updateSlug(_ value: String) {
-        guard value != organisationSlug else { return }
+        guard value != organisationSlug, !isLocked else { return }
         cancelWork()
         organisationSlug = value
         stateMachine.reset()
@@ -205,14 +265,15 @@ final class OrganisationEntryModel: ObservableObject {
 
     func lookup() {
         guard isActive, let client else { present(.notConfigured); return }
-        guard !isLoading else { return }
+        guard !isLoading, !isLocked else { return }
         guard let query = normalizedQuery else { present(.invalidInput); return }
         cancelWork()
         let ticket = stateMachine.begin()
         currentTicket = ticket
         publish()
-        lookupTask = Task { [weak self, client] in
-            let outcome = await client.discover(query)
+        let search = searchLookup ?? { [client] query in await client.discover(query) }
+        lookupTask = Task { [weak self] in
+            let outcome = await search(query)
             guard let self, !Task.isCancelled, self.isActive, self.currentTicket == ticket else { return }
             self.currentTicket = nil
             self.stateMachine.receive(outcome, for: ticket)
@@ -252,6 +313,21 @@ final class OrganisationEntryModel: ObservableObject {
             case .cancelled: break
             }
         }
+    }
+
+    /// A start button was tapped: the attempt is recorded, a manual search still running is stopped (search
+    /// and sign-in never run together, so the screen shows one indicator and one Cancel), and the last
+    /// Community failure goes.
+    func beginAttempt(_ button: StartButton) {
+        if isLoading { cancelLookup() }
+        quickEntryErrorKey = nil
+        if button.isInOtherWorkspace { isOtherWorkspaceExpanded = true }
+        attempt = button
+    }
+
+    /// The attempt has fully returned, or never started: the form takes input again.
+    func endAttempt() {
+        attempt = nil
     }
 
     func cancelQuickEntry() {
@@ -305,11 +381,13 @@ final class OrganisationEntryModel: ObservableObject {
     }
 
     func select(organisationId: String) {
+        guard !isLocked else { return }
         do { try stateMachine.select(organisationId: organisationId); publish() }
         catch { present(.protocolViolation) }
     }
 
     func reset() {
+        guard !isLocked else { return }
         cancelWork()
         organisationSlug = ""
         stateMachine.reset()

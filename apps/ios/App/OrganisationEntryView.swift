@@ -5,18 +5,8 @@ import KoderaClient
 
 @MainActor
 struct OrganisationEntryView: View {
-    /// Which one-tap Community action is in flight, so only that button shows progress.
-    enum QuickEntryIntent: Equatable {
-        case enter
-        case create
-
-        var prompt: AuthPrompt? {
-            switch self {
-            case .enter: nil
-            case .create: .create
-            }
-        }
-    }
+    typealias QuickEntryIntent = OrganisationEntryModel.QuickEntryIntent
+    typealias StartButton = OrganisationEntryModel.StartButton
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
@@ -25,16 +15,6 @@ struct OrganisationEntryView: View {
     @StateObject private var model: OrganisationEntryModel
     @FocusState private var isOrganisationFocused: Bool
     @State private var heroVisible = false
-    @State private var isOtherWorkspaceExpanded = false
-    /// The start button whose attempt runs, so only that button shows progress and Cancel sits under it.
-    @State private var startedBy: StartButton?
-
-    /// Every button that starts a sign-in attempt.
-    enum StartButton: Equatable {
-        case community(QuickEntryIntent)
-        case organisation
-        case development
-    }
 
     /// Scroll targets: the field and its Search action are kept above the keyboard together.
     private enum ScrollTarget: Hashable {
@@ -114,19 +94,17 @@ struct OrganisationEntryView: View {
             UIAccessibility.post(notification: .announcement,
                 argument: NSLocalizedString(notice, comment: "Sign-in status"))
         }
-        .onChange(of: model.quickEntryBusy) { busy in
-            if !busy && session.phase != .signingIn { startedBy = nil }
-        }
-        .onChange(of: session.phase) { phase in
-            if phase != .signingIn && !model.quickEntryBusy { startedBy = nil }
-        }
-        .onChange(of: isOtherWorkspaceExpanded) { expanded in
-            guard expanded else { return }
+        // The attempt is over once the lookup, the sign-in and a cancelled attempt's return have all ended.
+        .onChange(of: model.quickEntryBusy) { _ in endAttemptIfReturned() }
+        .onChange(of: session.phase) { _ in endAttemptIfReturned() }
+        .onChange(of: session.isCancelledSignInReturning) { _ in endAttemptIfReturned() }
+        .onChange(of: model.isOtherWorkspaceExpanded) { expanded in
+            guard expanded, !model.isLocked else { return }
             // The field exists once the disclosure has laid it out; focusing it brings up the keyboard,
             // and the scroll above keeps the field and Search over it.
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(350))
-                if isOtherWorkspaceExpanded { isOrganisationFocused = true }
+                if model.isOtherWorkspaceExpanded && !model.isLocked { isOrganisationFocused = true }
             }
         }
     }
@@ -204,7 +182,12 @@ struct OrganisationEntryView: View {
     /// Start buttons are disabled, never hidden, while an attempt runs or a cancelled one returns.
     private var canStartAttempt: Bool { session.canSignIn && !isAttemptRunning }
 
-    private func isBusy(_ button: StartButton) -> Bool { startedBy == button && isAttemptRunning }
+    private func isBusy(_ button: StartButton) -> Bool { model.attempt == button && isAttemptRunning }
+
+    private func endAttemptIfReturned() {
+        guard model.attempt != nil, !isAttemptRunning, !session.isCancelledSignInReturning else { return }
+        model.endAttempt()
+    }
 
     private var communityCard: some View {
         VStack(alignment: .leading, spacing: KoderaTokens.Space.s4) {
@@ -301,7 +284,7 @@ struct OrganisationEntryView: View {
     private func cancelAttempt() {
         if model.quickEntryBusy {
             model.cancelQuickEntry()
-            startedBy = nil
+            model.endAttempt()
             session.noteLookupCancelled()
         } else {
             session.cancelSignIn()
@@ -339,33 +322,40 @@ struct OrganisationEntryView: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    /// Any new attempt starts with no notice from the last one.
-    private func beginAttempt(_ button: StartButton) {
+    /// Any new attempt starts with no notice from the last one, and stops a manual search still running.
+    /// "Signing in…" is announced only once the attempt has actually started; one that failed at once
+    /// announces its notice instead.
+    private func runAttempt(_ button: StartButton, _ start: () -> Void) {
         isOrganisationFocused = false
-        model.clearQuickEntryError()
         session.clearNotice()
-        startedBy = button
-        UIAccessibility.post(notification: .announcement,
-            argument: NSLocalizedString("signin.in_progress", comment: "Sign-in status"))
+        model.beginAttempt(button)
+        start()
+        if isAttemptRunning {
+            UIAccessibility.post(notification: .announcement,
+                argument: NSLocalizedString("signin.in_progress", comment: "Sign-in status"))
+        } else {
+            model.endAttempt()
+        }
     }
 
     private func startQuickEntry(_ intent: QuickEntryIntent) {
-        beginAttempt(.community(intent))
         let session = session
-        model.startCommunityAccess(prompt: intent.prompt) { organisation, prompt in
-            session.signIn(
-                issuer: organisation.issuer,
-                organisationId: organisation.organisationId,
-                organisationSlug: organisation.organisationSlug,
-                prompt: prompt
-            )
+        runAttempt(.community(intent)) {
+            model.startCommunityAccess(prompt: intent.prompt) { organisation, prompt in
+                session.signIn(
+                    issuer: organisation.issuer,
+                    organisationId: organisation.organisationId,
+                    organisationSlug: organisation.organisationSlug,
+                    prompt: prompt
+                )
+            }
         }
     }
 
     // MARK: Another workspace
 
     private var otherWorkspaceSection: some View {
-        DisclosureGroup(isExpanded: $isOtherWorkspaceExpanded) {
+        DisclosureGroup(isExpanded: $model.otherWorkspaceExpandedInput) {
             VStack(alignment: .leading, spacing: KoderaTokens.Space.s5) {
                 organisationForm
                 availability
@@ -412,6 +402,7 @@ struct OrganisationEntryView: View {
                         RoundedRectangle(cornerRadius: KoderaTokens.Radius.md)
                             .strokeBorder(isOrganisationFocused ? palette.action : palette.borderInput)
                     )
+                    .disabled(model.isLocked)
                     .accessibilityLabel(Text("organisation.label"))
                     .accessibilityHint(Text("organisation.hint"))
                 searchResult
@@ -471,15 +462,16 @@ struct OrganisationEntryView: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.bordered)
-                .disabled(model.organisationSlug.isEmpty)
+                .disabled(model.organisationSlug.isEmpty || model.isLocked)
                 .accessibilityLabel(Text("input.clear"))
             }
             .id(ScrollTarget.searchActions)
         }
     }
 
-    /// A new manual search is a new attempt: the last notice goes.
+    /// A new manual search is a new attempt: the last notice goes. Never while a sign-in attempt runs.
     private func search() {
+        guard !model.isLocked else { return }
         model.clearQuickEntryError()
         session.clearNotice()
         model.lookup()
@@ -519,9 +511,10 @@ struct OrganisationEntryView: View {
                     organisationRow(organisation, trailingSymbol: "chevron.right")
                 }
                 .buttonStyle(.plain)
+                .disabled(model.isLocked)
                 .accessibilityHint(Text("discovery.choose_hint"))
             }
-        } else if let organisation = model.selected {
+        } else if let organisation = model.signInOrganisation {
             organisationRow(organisation, trailingSymbol: "checkmark.seal")
                 .accessibilityElement(children: .combine)
         }
@@ -556,15 +549,17 @@ struct OrganisationEntryView: View {
     @ViewBuilder
     private var selectedSignIn: some View {
         VStack(alignment: .leading, spacing: KoderaTokens.Space.s3) {
-            if let organisation = model.selected {
-                signInButton(.organisation, title: "signin.action", hint: "signin.hint") {
+            // The running attempt's organisation, not the form's selection: its busy button and Cancel stay
+            // until it returns, whatever happens to the form meanwhile.
+            if let organisation = model.signInOrganisation {
+                signInButton(.organisation(organisation), title: "signin.action", hint: "signin.hint") {
                     session.signIn(
                         issuer: organisation.issuer,
                         organisationId: organisation.organisationId,
                         organisationSlug: organisation.organisationSlug
                     )
                 }
-                if isBusy(.organisation) { cancelSignInButton }
+                if isBusy(.organisation(organisation)) { cancelSignInButton }
             }
             #if DEBUG
             if let issuer = session.configuration.developmentIssuer {
@@ -581,8 +576,7 @@ struct OrganisationEntryView: View {
                               action: @escaping () -> Void) -> some View {
         let inFlight = isBusy(button)
         return Button {
-            beginAttempt(button)
-            action()
+            runAttempt(button, action)
         } label: {
             HStack(spacing: KoderaTokens.Space.s2) {
                 if inFlight {

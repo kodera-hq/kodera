@@ -66,11 +66,121 @@ final class OrganisationEntryModelTests: XCTestCase {
         )
     }
 
-    private func model(_ script: ScriptedLookup) -> OrganisationEntryModel {
+    private func workspace() -> AnonymousOrganisationMetadata {
+        AnonymousOrganisationMetadata(
+            organisationId: "01935800-0000-7000-8000-000000000010",
+            organisationSlug: "atelier",
+            displayName: "Atelier",
+            realm: "atelier",
+            issuer: "https://auth.kodera.test/realms/atelier",
+            openidConfigurationURL: "https://auth.kodera.test/realms/atelier/.well-known/openid-configuration"
+        )
+    }
+
+    private func model(_ script: ScriptedLookup, search: ScriptedLookup? = nil) -> OrganisationEntryModel {
+        var searchLookup: OrganisationEntryModel.SearchLookup?
+        if let search {
+            searchLookup = { @Sendable (query: DiscoveryQuery) async -> AnonymousDiscoveryOutcome in
+                switch query {
+                case let .slug(slug): return await search.lookup(slug)
+                case let .email(email): return await search.lookup(email)
+                }
+            }
+        }
         let model = OrganisationEntryModel(configuration: configuration(),
-                                           communityLookup: { await script.lookup($0) })
+                                           communityLookup: { await script.lookup($0) },
+                                           searchLookup: searchLookup)
         model.activate()
         return model
+    }
+
+    /// Finds `workspace()` through the manual search, as the member does before tapping Sign in.
+    private func select(_ model: OrganisationEntryModel, _ search: ScriptedLookup) async throws {
+        model.updateSlug("atelier")
+        model.lookup()
+        let lookup = try XCTUnwrap(model.lookupTask)
+        search.answer(.result(.single(workspace())))
+        await lookup.value
+        XCTAssertEqual(model.selected, workspace())
+    }
+
+    /// Search and sign-in never run together, so the screen shows one indicator and one Cancel: starting an
+    /// attempt stops a manual search still running, and no search starts while the attempt runs.
+    func testAnAttemptStopsTheRunningSearchAndNoSearchStartsDuringIt() async throws {
+        let script = ScriptedLookup()
+        let search = ScriptedLookup()
+        let model = model(script, search: search)
+        model.updateSlug("atelier")
+        model.lookup()
+        XCTAssertTrue(model.isLoading)
+        let running = try XCTUnwrap(model.lookupTask)
+        await fulfillment(of: [search.entered], timeout: 5)
+        model.beginAttempt(.community(.enter))
+        model.startCommunityAccess { _, _ in }
+        XCTAssertTrue(model.quickEntryBusy)
+        XCTAssertFalse(model.isLoading, "a manual search kept running beside the Community attempt")
+        XCTAssertEqual(model.presentation, .cancelled)
+        XCTAssertFalse(model.canLookup)
+        model.lookup()
+        XCTAssertFalse(model.isLoading, "a manual search started during the attempt")
+        XCTAssertEqual(search.slugs, ["atelier"])
+        search.answer(.result(.single(workspace())))
+        await running.value
+        XCTAssertNil(model.selected, "the stopped search's answer reached the form")
+        let lookup = try XCTUnwrap(model.quickEntryTask)
+        script.answer(.result(.single(community())))
+        await lookup.value
+        model.endAttempt()
+        XCTAssertTrue(model.canLookup)
+    }
+
+    /// A workspace sign-in keeps its busy button and Cancel until it returns, bound to the attempt and not
+    /// to the form: editing, clearing, choosing, collapsing the disclosure and backgrounding change nothing.
+    func testAWorkspaceAttemptKeepsItsButtonWhateverTheFormDoes() async throws {
+        let search = ScriptedLookup()
+        let model = model(ScriptedLookup(), search: search)
+        model.otherWorkspaceExpandedInput = true
+        try await select(model, search)
+        let organisation = workspace()
+        model.beginAttempt(.organisation(organisation))
+        XCTAssertTrue(model.isLocked)
+        model.updateSlug("someone@example.org")
+        model.reset()
+        model.select(organisationId: "01935800-0000-7000-8000-000000000011")
+        XCTAssertEqual(model.organisationSlug, "atelier")
+        XCTAssertEqual(model.selected, organisation)
+        model.otherWorkspaceExpandedInput = false
+        XCTAssertTrue(model.isOtherWorkspaceExpanded, "the disclosure hid the running attempt's Cancel")
+        model.deactivate()
+        model.activate()
+        XCTAssertNil(model.selected)
+        XCTAssertEqual(model.signInOrganisation, organisation, "backgrounding removed the busy button and Cancel")
+        XCTAssertEqual(model.attempt, .organisation(organisation))
+        XCTAssertTrue(model.isOtherWorkspaceExpanded)
+        model.endAttempt()
+        XCTAssertNil(model.signInOrganisation)
+        model.otherWorkspaceExpandedInput = false
+        XCTAssertFalse(model.isOtherWorkspaceExpanded)
+        model.updateSlug("someone@example.org")
+        XCTAssertEqual(model.organisationSlug, "someone@example.org")
+    }
+
+    /// A Community attempt locks the form too, but leaves the disclosure free: its button is not inside it.
+    func testACommunityAttemptLocksTheFormButNotTheDisclosure() async throws {
+        let script = ScriptedLookup()
+        let model = model(script, search: ScriptedLookup())
+        model.otherWorkspaceExpandedInput = true
+        model.beginAttempt(.community(.create))
+        model.startCommunityAccess(prompt: .create) { _, _ in }
+        model.updateSlug("atelier")
+        XCTAssertEqual(model.organisationSlug, "")
+        model.otherWorkspaceExpandedInput = false
+        XCTAssertFalse(model.isOtherWorkspaceExpanded)
+        let lookup = try XCTUnwrap(model.quickEntryTask)
+        script.answer(.result(.single(community())))
+        await lookup.value
+        model.endAttempt()
+        XCTAssertFalse(model.isLocked)
     }
 
     /// Cancel during the Community lookup: the lookup stops at once, and its answer, when it comes, never

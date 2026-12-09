@@ -332,6 +332,11 @@ final class AppSessionModel: ObservableObject {
             do throws(SignInFailure) {
                 result = .success(try await service.signIn(issuer: issuer, prompt: prompt, attempt: attempt))
             } catch { result = .failure(error) }
+            // A Cancel still waiting for the service's answer decides first: a true answer always wins for
+            // its ticket, even when the attempt ended with another failure while the Cancel was in flight.
+            if signInAttempt === attempt, isCancellingSignIn, let pendingCancel = signInCancelTask {
+                await pendingCancel.value
+            }
             let failed: Bool
             let notWiped: Bool
             switch result {
@@ -363,7 +368,7 @@ final class AppSessionModel: ObservableObject {
                 sessionNotWiped()
             } else if current, case .failure(.cancelled) = result, phase == .signedOut {
                 // Also when the coordinator stopped the attempt without applying it.
-                noticeKey = "signin.cancelled"
+                showCancelledNotice()
             }
         }
     }
@@ -383,7 +388,7 @@ final class AppSessionModel: ObservableObject {
             signInAttempt = nil
             isCancelledSignInReturning = true
             phase = .signedOut
-            noticeKey = "signin.cancelled"
+            showCancelledNotice()
         }
     }
 
@@ -397,6 +402,13 @@ final class AppSessionModel: ObservableObject {
     /// A Community lookup cancelled before it reached the service: nothing ran, so nothing is cancelled here.
     func noteLookupCancelled() {
         guard phase == .signedOut else { return }
+        showCancelledNotice()
+    }
+
+    /// "Sign-in cancelled.", unless a copy that could not be deleted is announced: nothing was wiped by the
+    /// cancel, so that notice stays until a sign-in wipes the copy.
+    private func showCancelledNotice() {
+        guard noticeKey != "session.not_wiped" else { return }
         noticeKey = "signin.cancelled"
     }
 

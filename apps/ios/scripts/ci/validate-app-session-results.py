@@ -23,6 +23,7 @@ EXPECTED_METHODS = frozenset(
         "testCancelRightAfterTheTapWritesNothing",
         "testCancelWhileARevocationIsAwaitedEndsSignedOut",
         "testCancelAnsweredFalseKeepsTheTicketAndSignsIn",
+        "testCancelAnsweredTrueWinsOverAFailureThatReturnsFirst",
         "testCancelledAttemptStillAppliesSessionNotWiped",
         "testNoticeIsClearedWhenANewAttemptStarts",
     }

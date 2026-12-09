@@ -366,6 +366,39 @@ private actor StoredFirstService: SignInService {
     }
 }
 
+/// The real service for everything but the attempt under test: that attempt fails as unavailable when the
+/// test says, and its Cancel is answered true when the test says, so the failure can come back first.
+private actor FailsWhileCancellingService: SignInService {
+    let inner: KoderaSignInService
+    let failure = HarnessGate()
+    let cancelAnswer = HarnessGate()
+    let failed = HarnessSignal("the attempt failed while its Cancel was in flight")
+    init(inner: KoderaSignInService) { self.inner = inner }
+    func signIn(issuer: String) async throws(SignInFailure) -> Session { try await inner.signIn(issuer: issuer) }
+    func signIn(issuer: String, prompt: AuthPrompt?, attempt: SignInAttempt) async throws(SignInFailure) -> Session {
+        await failure.wait()
+        failed.finish()
+        throw .identityUnavailable
+    }
+    func cancelSignIn(_ attempt: SignInAttempt) async -> Bool {
+        await cancelAnswer.wait()
+        return true
+    }
+    func restore() async -> Session? { await inner.restore() }
+    func resume() async throws(SessionNotWiped) -> Session? { try await inner.resume() }
+    func accessToken(forceRefresh: Bool) async throws(AccessTokenFailure) -> AccessToken {
+        try await inner.accessToken(forceRefresh: forceRefresh)
+    }
+    func signOut() async throws(SessionNotWiped) { try await inner.signOut() }
+    func endSessionLocally(servedBy session: UInt64) async throws(SessionNotWiped) {
+        try await inner.endSessionLocally(servedBy: session)
+    }
+    func authenticatedSubject() async -> String? { await inner.authenticatedSubject() }
+    func addSessionEndedListener(_ listener: @escaping @Sendable (SessionEnded) -> Void) async {
+        await inner.addSessionEndedListener(listener)
+    }
+}
+
 @MainActor
 private final class AppHarness {
     static let issuer = "https://auth.kodera.test/realms/example"
@@ -798,6 +831,38 @@ final class AppSessionModelTests: XCTestCase {
             try await f.load("G1")
             XCTAssertNil(f.model.noticeKey)
             XCTAssertNotNil(f.store.bytes)
+        }
+    }
+
+    /// The attempt fails while its Cancel waits for the service's answer, and the failure comes back first:
+    /// the busy state stays until the answer, and a true answer wins for its ticket. The screen ends signed
+    /// out with "Sign-in cancelled.", never with the failure's error.
+    func testCancelAnsweredTrueWinsOverAFailureThatReturnsFirst() async throws {
+        try await exercise(wrapService: { FailsWhileCancellingService(inner: $0) }) { f in
+            let wrapper = try XCTUnwrap(f.supplied as? FailsWhileCancellingService)
+            f.markInstalled(); try await f.start()
+            f.model.signIn(issuer: AppHarness.issuer)
+            let attempt = try XCTUnwrap(f.model.signInTask)
+            try await f.wait(wrapper.failure.entered)
+            f.model.cancelSignIn()
+            let cancel = try XCTUnwrap(f.model.signInCancelTask)
+            try await f.wait(wrapper.cancelAnswer.entered)
+            wrapper.failure.release()
+            try await f.wait(wrapper.failed)
+            // Let the failed attempt reach the App model while the Cancel is still unanswered.
+            for _ in 0..<20 { await Task.yield() }
+            try await Task.sleep(for: .milliseconds(50))
+            XCTAssertEqual(f.model.phase, .signingIn, "the failure ended the attempt before the Cancel's answer")
+            XCTAssertNil(f.model.noticeKey)
+            XCTAssertTrue(f.model.isCancellingSignIn)
+            wrapper.cancelAnswer.release()
+            try await f.processed(cancel)
+            try await f.processed(attempt)
+            XCTAssertEqual(f.model.phase, .signedOut)
+            XCTAssertEqual(f.model.noticeKey, "signin.cancelled")
+            XCTAssertNil(f.model.signInAttempt); XCTAssertFalse(f.model.isCancellingSignIn)
+            XCTAssertFalse(f.model.isCancelledSignInReturning); XCTAssertTrue(f.model.canSignIn)
+            XCTAssertFalse(f.store.log.contains("save")); XCTAssertNil(f.store.bytes)
         }
     }
 
