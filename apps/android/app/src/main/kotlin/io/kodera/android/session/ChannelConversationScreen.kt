@@ -29,6 +29,7 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -282,8 +283,11 @@ class ChannelConversationController(
         get() = if (timelineState == ConversationTimelineState.LOADING || timelineState == ConversationTimelineState.FAILED) null
             else if (isConfidential != false) R.string.conversation_status_secure_transport_required else syncStatusRes
 
+    val canRetrySend: Boolean
+        get() = !isCleared && _isForeground.value && isConfidential == false && (transport == null || plaintextAllowed)
+
     val canSend: Boolean
-        get() = composerEnabled && !isCleared && _isForeground.value && isConfidential == false && (transport == null || plaintextAllowed) &&
+        get() = composerEnabled && canRetrySend &&
             (composerText.trim().isNotEmpty() || stagedAttachments.isNotEmpty())
 
     fun updateChannelSecurity(confidential: Boolean?) {
@@ -560,7 +564,7 @@ class ChannelConversationController(
     }
 
     fun retryFailedMessage(transactionId: String) {
-        if (isCleared) return
+        if (!canRetrySend) return
         val failed = synchronized(lock) {
             val f = failedOutbounds[transactionId] ?: return
             reducer.markOptimisticRetrying(transactionId)
@@ -799,6 +803,7 @@ fun ChannelConversationScreen(
     }
 
     val isForeground by controller.isForeground.collectAsState()
+    val canRetrySend = isForeground && controller.canRetrySend
     LaunchedEffect(controller, isForeground) {
         if (!isForeground || controller.isCleared || !controller.hasLiveTransport) return@LaunchedEffect
         if (!controller.isBootstrapped) {
@@ -894,6 +899,7 @@ fun ChannelConversationScreen(
                     ) { message ->
                         ConversationMessageItem(
                             message = message,
+                            canRetrySend = canRetrySend,
                             isReactionBarExpanded = controller.expandedReactionMessageKey == message.key,
                             onReply = {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1021,9 +1027,23 @@ private fun ConversationTopBar(
     }
 }
 
+internal fun Modifier.failedMessageRetry(
+    canRetrySend: Boolean,
+    transactionId: String?,
+    onClickLabel: String,
+    onRetrySend: (String) -> Unit,
+): Modifier = sizeIn(minWidth = KoderaTokens.Space.s12, minHeight = KoderaTokens.Space.s12)
+    .clickable(
+        enabled = canRetrySend && transactionId != null,
+        role = Role.Button,
+        onClickLabel = onClickLabel,
+        interactionSource = null,
+    ) { transactionId?.let(onRetrySend) }
+
 @Composable
 private fun ConversationMessageItem(
     message: MatrixTimelineMessage,
+    canRetrySend: Boolean,
     isReactionBarExpanded: Boolean,
     onReply: () -> Unit,
     onToggleReactionBar: () -> Unit,
@@ -1142,8 +1162,12 @@ private fun ConversationMessageItem(
                     text = stringResource(R.string.conversation_delivery_failed),
                     style = NativeTypography.caption,
                     color = palette.badInk,
-                    modifier = Modifier.heightIn(min = KoderaTokens.Space.s12)
-                        .clickable { message.transactionId?.let(onRetrySend) },
+                    modifier = Modifier.failedMessageRetry(
+                        canRetrySend = canRetrySend,
+                        transactionId = message.transactionId,
+                        onClickLabel = stringResource(R.string.conversation_retry_send),
+                        onRetrySend = onRetrySend,
+                    ),
                 )
                 MatrixDeliveryStatus.SENT -> Unit
             }

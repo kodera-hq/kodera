@@ -1,5 +1,15 @@
 package io.kodera.android.session
 
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.SemanticsModifierNode
+import androidx.compose.ui.platform.InspectableValue
+import androidx.compose.ui.platform.isDebugInspectorInfoEnabled
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsConfiguration
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.unit.dp
 import io.kodera.android.client.AuthenticatedNativeCall
 import io.kodera.android.client.AttachmentUploadPayload
 import io.kodera.android.client.BootstrappedMatrixRoom
@@ -350,6 +360,113 @@ class NativeCallConversationTests {
         controller.clear()
     }
 
+    @Test fun failedMessageRetryExposesAButtonActionAndMinimumTouchTarget() {
+        val previousInspectorSetting = isDebugInspectorInfoEnabled
+        isDebugInspectorInfoEnabled = true
+        try {
+            val modifier = Modifier.failedMessageRetry(true, "failed-send", "Try again") { }
+            val semantics = retrySemantics(modifier)
+            assertEquals(Role.Button, semantics[SemanticsProperties.Role])
+            assertFalse(semantics.contains(SemanticsProperties.Disabled))
+            assertEquals("Try again", semantics[SemanticsActions.OnClick].label)
+            assertNotNull(semantics[SemanticsActions.OnClick].action)
+            val bounds = modifier.foldIn(emptyMap<String, Any?>()) { values, element ->
+                values + ((element as? InspectableValue)?.inspectableElements
+                    ?.map { it.name to it.value }?.toMap() ?: emptyMap())
+            }
+            assertEquals(48.dp, bounds["minWidth"])
+            assertEquals(48.dp, bounds["minHeight"])
+            assertTrue(retrySemantics(Modifier.failedMessageRetry(true, null, "Try again") { })
+                .contains(SemanticsProperties.Disabled))
+        } finally {
+            isDebugInspectorInfoEnabled = previousInspectorSetting
+        }
+    }
+
+    @Test fun retryDuringConnectionLossStaysFailedAndRecoveryEnablesOneSend() {
+        val transport = ConversationCallTransport()
+        val queue = mutableListOf<Runnable>()
+        val controller = ChannelConversationController(scope(), transport, workerExecutor = Executor { queue += it })
+        controller.bootstrap()
+        queue.removeAt(0).run()
+        transport.sendFailure = MatrixClientError.TRANSPORT
+        controller.updateComposerText("Hello")
+        controller.sendComposerMessage()
+        queue.removeAt(0).run()
+        val failedMessage = controller.messages.single()
+        val transactionId = checkNotNull(failedMessage.transactionId)
+        assertEquals(MatrixDeliveryStatus.FAILED, failedMessage.deliveryStatus)
+        assertEquals(listOf(transactionId), transport.sentTransactions)
+
+        transport.failure = MatrixClientError.TRANSPORT
+        controller.refreshSync()
+        queue.removeAt(0).run()
+        assertFalse(controller.canRetrySend)
+        val disabled = retrySemantics(Modifier.failedMessageRetry(controller.canRetrySend, transactionId,
+            "Try again", controller::retryFailedMessage))
+        assertEquals(Role.Button, disabled[SemanticsProperties.Role])
+        assertTrue(disabled.contains(SemanticsProperties.Disabled))
+        controller.retryFailedMessage(transactionId)
+        assertEquals(MatrixDeliveryStatus.FAILED, controller.messages.single().deliveryStatus)
+        assertTrue(queue.isEmpty())
+        assertEquals(listOf(transactionId), transport.sentTransactions)
+
+        transport.failure = null
+        transport.sendFailure = null
+        controller.refreshSync()
+        assertFalse(controller.canRetrySend) // Wait for the channel's security revalidation.
+        controller.retryFailedMessage(transactionId)
+        assertEquals(MatrixDeliveryStatus.FAILED, controller.messages.single().deliveryStatus)
+        assertEquals(1, queue.size)
+        queue.removeAt(0).run()
+        assertTrue(controller.canRetrySend)
+        val enabled = retrySemantics(Modifier.failedMessageRetry(controller.canRetrySend, transactionId,
+            "Try again", controller::retryFailedMessage))
+        assertFalse(enabled.contains(SemanticsProperties.Disabled))
+        controller.retryFailedMessage(transactionId)
+        assertEquals(MatrixDeliveryStatus.SENDING, controller.messages.single().deliveryStatus)
+        assertEquals(1, queue.size)
+        queue.removeAt(0).run()
+        assertEquals(listOf(transactionId, transactionId), transport.sentTransactions)
+        assertEquals(failedMessage.key, controller.messages.single().key)
+        assertEquals(MatrixDeliveryStatus.SENT, controller.messages.single().deliveryStatus)
+        controller.retryFailedMessage(transactionId)
+        assertTrue(queue.isEmpty())
+        controller.clear()
+        assertFalse(controller.canRetrySend)
+    }
+
+    @Test fun retryRequiresAnActiveForegroundPublicChannel() {
+        for (boundary in listOf("background", "confidential", "unknown", "cleared")) {
+            val transport = ConversationCallTransport()
+            val controller = ChannelConversationController(scope(), transport)
+            controller.bootstrap()
+            transport.sendFailure = MatrixClientError.TRANSPORT
+            controller.updateComposerText("Hello")
+            controller.sendComposerMessage()
+            val transactionId = checkNotNull(controller.messages.single().transactionId)
+            assertTrue(controller.canRetrySend)
+            when (boundary) {
+                "background" -> controller.onForegroundChanged(false)
+                "confidential" -> controller.updateChannelSecurity(true)
+                "unknown" -> controller.updateChannelSecurity(null)
+                "cleared" -> controller.clear()
+            }
+            assertFalse(boundary, controller.canRetrySend)
+            controller.retryFailedMessage(transactionId)
+            assertEquals(boundary, listOf(transactionId), transport.sentTransactions)
+            assertTrue(boundary, controller.messages.none { it.deliveryStatus == MatrixDeliveryStatus.SENDING })
+            controller.clear()
+        }
+    }
+
+    private fun retrySemantics(modifier: Modifier): SemanticsConfiguration =
+        modifier.foldIn(SemanticsConfiguration()) { config, element ->
+            val node = (element as? ModifierNodeElement<*>)?.create()
+            if (node is SemanticsModifierNode) with(node) { config.applySemantics() }
+            config
+        }
+
     private fun scope() = ChannelConversationScope(ORG, CHANNEL, "audio", "", ChannelKind.AUDIO, ChannelRoomState.READY, false)
 }
 
@@ -371,6 +488,8 @@ private class ConversationCallTransport : ChannelConversationTransport {
     }
     var failure: MatrixClientError? = null
     var reactionFailure: MatrixClientError? = null
+    var sendFailure: MatrixClientError? = null
+    val sentTransactions = mutableListOf<String>()
     var bootstrapRequests = 0
     var batch = MatrixSyncBatch("s", emptyMap(), plaintextAllowedRooms = setOf(ROOM))
     val syncRequests = mutableListOf<Pair<String, String?>>()
@@ -387,7 +506,11 @@ private class ConversationCallTransport : ChannelConversationTransport {
         failure?.let { throw MatrixClientException(it) }
         return batch
     }
-    override fun sendMessage(roomId: String, transactionId: String, body: String, replyToEventId: String?, attachments: List<AttachmentMetadataRef>) = "\$sent"
+    override fun sendMessage(roomId: String, transactionId: String, body: String, replyToEventId: String?, attachments: List<AttachmentMetadataRef>): String {
+        sentTransactions += transactionId
+        sendFailure?.let { throw MatrixClientException(it) }
+        return "\$sent"
+    }
     override fun editMessage(roomId: String, transactionId: String, targetEventId: String, newBody: String) = "\$edit"
     override fun redactEvent(roomId: String, transactionId: String, targetEventId: String) = "\$redacted"
     override fun sendReaction(roomId: String, transactionId: String, targetEventId: String, emojiKey: String): String {

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Expose failed-message retry as an accessible button and keep it disabled until the channel can send again, so retries during connection loss stay available after recovery.
+
 - Clear the conversation connection notice on recovery, keep sends and reactions from changing it, provide one retry control per failed message, and retry a failed conversation load on returning to the app. Align French conversation apostrophes with the shared copy.
 
 - Align French and English conversation states, keep first-load errors in the timeline, disable the composer after a failed first load, and show send failures only on the affected message.
