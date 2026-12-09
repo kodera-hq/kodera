@@ -5046,13 +5046,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Synchronisation du salon Matrix…"
+            "value": "Chargement des messages…"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Synchronising Matrix room…"
+            "value": "Loading messages…"
           }
         }
       }
@@ -5062,13 +5062,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Salon synchronisé"
+            "value": "Messages à jour"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Room synchronised"
+            "value": "Messages up to date"
           }
         }
       }
@@ -5078,13 +5078,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Synchronisation Matrix en attente. Vos brouillons restent en file locale."
+            "value": "Impossible de joindre ce salon pour le moment."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Matrix sync pending. Draft sends stay queued locally."
+            "value": "Can’t reach this room right now."
           }
         }
       }
@@ -5101,6 +5101,38 @@
           "stringUnit": {
             "state": "translated",
             "value": "No messages in this room yet."
+          }
+        }
+      }
+    },
+    "conversation.load_failed": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible de charger les messages."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Couldn’t load messages."
+          }
+        }
+      }
+    },
+    "conversation.load_retry": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réessayer"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Try again"
           }
         }
       }

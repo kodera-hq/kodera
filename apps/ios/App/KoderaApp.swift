@@ -27,8 +27,8 @@ struct RootView: View {
             case .signedOut, .signingIn: OrganisationEntryView(session: session)
             }
         }
-        .onAppear { session.setForeground(scenePhase == .active) }
-        .onChange(of: scenePhase) { phase in session.setForeground(phase == .active) }
+        .onAppear { session.handleScenePhase(scenePhase) }
+        .onChange(of: scenePhase) { phase in session.handleScenePhase(phase) }
         .onDisappear { session.setForeground(false) }
         .task { await session.start() }
     }

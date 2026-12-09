@@ -49,6 +49,7 @@ final class AppSessionModel: ObservableObject {
     private var proximityExpiresAt: UInt64?
     private var loadedWorkspaceKey: String?
     private var isForegroundActive = false
+    private var isSceneVisible = false
     /// Completion includes the coordinator reducer and synchronous App effects; actions remain Void.
     private static let vaultDeviceIdDefaultsKey = "io.kodera.app.session.vault_device_id"
     private static let pushDeviceIdDefaultsKey = "io.kodera.app.session.push_device_id"
@@ -363,11 +364,33 @@ final class AppSessionModel: ObservableObject {
         channels.selectOrganisation(id: id, slug: slug)
     }
     func setForeground(_ active: Bool) {
-        isForegroundActive = active
-        activeConversation?.setForeground(active)
-        proximityRadioSession.handleSceneForegroundChange(isActive: active)
-        if !active { resetProximity() }
-        channels.setForeground(active)
+        applyScene(visible: active, interactive: active)
+    }
+
+    /// The window's scene phase. `.inactive` is a system alert, the sign-in sheet or Control Center over the app:
+    /// the member is still here, so channel and conversation reads keep running (stopping them cancelled the
+    /// sign-in the alert belonged to). Only `.background` stops them. Proximity radio still needs `.active`.
+    func handleScenePhase(_ phase: ScenePhase) {
+        let activity = Self.sceneActivity(for: phase)
+        applyScene(visible: activity.visible, interactive: activity.interactive)
+    }
+
+    static func sceneActivity(for phase: ScenePhase) -> (visible: Bool, interactive: Bool) {
+        switch phase {
+        case .active: (true, true)
+        case .inactive: (true, false)
+        case .background: (false, false)
+        @unknown default: (false, false)
+        }
+    }
+
+    private func applyScene(visible: Bool, interactive: Bool) {
+        isForegroundActive = interactive
+        isSceneVisible = visible
+        activeConversation?.setForeground(visible)
+        proximityRadioSession.handleSceneForegroundChange(isActive: interactive)
+        if !interactive { resetProximity() }
+        channels.setForeground(visible)
     }
 
     var canActivateProximity: Bool {
@@ -674,7 +697,7 @@ final class AppSessionModel: ObservableObject {
             scope: scope,
             transport: transport,
             fence: conversationFence,
-            initialForeground: isForegroundActive,
+            initialForeground: isSceneVisible,
             onAuthenticatedSync: { [weak self] roomId, batch in
                 guard !conversationFence.isInvalidated else { return }
                 self?.nativeCalls?.coordinator.consumeAuthenticatedSync(batch, roomId: roomId)

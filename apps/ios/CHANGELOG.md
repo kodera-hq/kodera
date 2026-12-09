@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Fix channels that never loaded for a new member: a system alert or the sign-in sheet over the app no longer cancels the first room sign-in, and leaving the app while it is open lets it finish. Only moving to the background stops live updates, and coming back resumes them. A room that cannot be loaded now says "Couldn't load messages." with "Try again" instead of showing an empty room, and the status no longer claims that unsent messages are queued.
+
 - Add one-tap `community.kodera.io` sign-in and OIDC `prompt=create` account registration alongside collapsible workspace discovery, wire Core `#proximity` check-in, peer resolution, nearby discovery, and presence departure with tolerant radio degradation, add the reduced-motion-safe radar check-in view, and organize `SignedInView` into `Salons`, `Proximity`, and `Profil` tabs.
 
 - Add wire-compatible KVKB1 recovery-key and passphrase backup codecs, relay admission validation and cross-client refusal vectors, including UTF-8 BOM header rejection. Preserve the capsule-bounds error for authenticated oversized plaintext.
