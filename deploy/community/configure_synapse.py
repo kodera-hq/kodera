@@ -265,10 +265,12 @@ def configure(document, environment=None):
     # Synapse matches prefixes. Rewrite existing grants too, so disabling the app
     # origin revokes it on a persistent volume, even if OIDC is also deconfigured.
     if issuer or "client_whitelist" in document["sso"]:
-        callbacks = [f"https://{server}/espace/callback"]
+        callbacks = [f"https://{server}/espace/callback?"]
         if app_origin:
-            callbacks.append(app_origin + "/espace/callback")
+            callbacks.append(app_origin + "/espace/callback?")
         # Both native apps append state to this exact custom-scheme callback.
+        # This skips Synapse confirmation. Android schemes are not owner-verified;
+        # interception remains possible until the browserless exchange (ADR 0027).
         # Include the query delimiter: a prefix grant without it also admits
         # look-alike paths such as /oauth2redirect-other.
         callbacks.append("io.kodera.app:/oauth2redirect?")

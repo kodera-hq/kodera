@@ -395,9 +395,10 @@ export async function generate(options: Options) {
       JSON.stringify(intent, null, 2) + '\n',
       { flag: 'wx' },
     )
+    const preflightCommand = `python3 '${join(source, 'scripts/ci/check-community-deploy.py').replaceAll("'", "'\\''")}' --preflight .env --compose-dir .`
     await writeFile(
       join(output, 'README.md'),
-      '# Kodera Community\n\nExternal OIDC issuer and public trust are configured. Runtime images are built from KODERA_SOURCE_DIR.\nThe workspace-template.json is a provisioning intent, not proof that remote channels or connectors exist.\nMatrix sign-in is not configured: set KODERA_SYNAPSE_OIDC_ISSUER and KODERA_SYNAPSE_OIDC_CLIENT_SECRET in .env (see deploy/community/README.md in the source checkout, "Matrix sign-in"). Federation is closed.\n\nStart explicitly from this directory: docker compose --env-file .env up -d --build\n',
+      '# Kodera Community\n\nExternal OIDC issuer and public trust are configured. Runtime images are built from KODERA_SOURCE_DIR.\nThe workspace-template.json is a provisioning intent, not proof that remote channels or connectors exist.\nMatrix sign-in is not configured: set KODERA_SYNAPSE_OIDC_ISSUER and KODERA_SYNAPSE_OIDC_CLIENT_SECRET in .env (see deploy/community/README.md in the source checkout, "Matrix sign-in"). Federation is closed.\n\nTURN is recommended for filtered networks and defaults off (LIVEKIT_TURN_ENABLED=false). Before enabling it, provision turn-certs/fullchain.pem and turn-certs/privkey.pem for KODERA_DOMAIN beside docker-compose.yml. See the source checkout deploy/community/README.md, "Call relay", for permissions, relay range sizing, firewall ports and renewal.\n\nRun from this directory before every start; preflight refuses missing or unreadable relay files when enabled:\n' + preflightCommand + ' && docker compose --env-file .env up -d --build\n',
       { flag: 'wx' },
     )
   } catch (error) {

@@ -134,9 +134,14 @@ TOPOLOGIES = ("single", "split")
 # The media ports LiveKit publishes, and the firewall must open: the reviewed livekit.yaml values.
 LIVEKIT_PUBLISHED_PORTS = (
     '- "7881:7881"', '- "5349:5349/tcp"', '- "3478:3478/udp"',
-    '- "51000-51200:51000-51200/udp"', '- "50000-50200:50000-50200/udp"',
+    '- "${LIVEKIT_TURN_RELAY_RANGE_START:-51000}-${LIVEKIT_TURN_RELAY_RANGE_END:-51200}:${LIVEKIT_TURN_RELAY_RANGE_START:-51000}-${LIVEKIT_TURN_RELAY_RANGE_END:-51200}/udp"', '- "50000-50200:50000-50200/udp"',
 )
 LIVEKIT_TURN_CERT_MOUNT = "./turn-certs:/etc/livekit-turn:ro"
+TURN_DEFAULTS = {
+    "LIVEKIT_TURN_ENABLED": "false",
+    "LIVEKIT_TURN_RELAY_RANGE_START": "51000",
+    "LIVEKIT_TURN_RELAY_RANGE_END": "51200",
+}
 
 # What Caddy may route from the internet, per upstream. Anything else is refused: the agent API
 # (`/agent/*`), staff plane (`/staff/*`) and Matrix federation, key and admin routes are not
@@ -1283,8 +1288,13 @@ def check_community_deploy(
         )
 
     if livekit is not None:
-        if set(livekit.environment) != {"LIVEKIT_KEYS", "LIVEKIT_TURN_DOMAIN"}:
-            errors.append("LiveKit must consume only its API keys and TURN domain; configuration overrides are refused")
+        if set(livekit.environment) != {"LIVEKIT_KEYS", "LIVEKIT_TURN_DOMAIN", *TURN_DEFAULTS}:
+            errors.append("LiveKit must consume only its API keys and reviewed TURN settings")
+        for key, default in TURN_DEFAULTS.items():
+            if livekit.environment.get(key) != "${" + key + ":-" + default + "}":
+                errors.append(f"LiveKit must parameterise {key} with its safe default")
+            if env_map.get(key) != default:
+                errors.append(f".env.example must default {key} to {default}")
         if livekit.environment.get("LIVEKIT_TURN_DOMAIN") != "${KODERA_DOMAIN:-chat.example.org}":
             errors.append("LiveKit TURN must advertise KODERA_DOMAIN in the single topology")
         if section_entries(livekit, "volumes") != ["- ./livekit.yaml:/etc/livekit.yaml:ro", "- " + LIVEKIT_TURN_CERT_MOUNT]:
@@ -1425,7 +1435,7 @@ room:
 logging:
   level: info
 turn:
-  enabled: true
+  enabled: false
   tls_port: 5349
   udp_port: 3478
   external_tls: false
@@ -1557,7 +1567,7 @@ def compose_structure_errors(compose_text: str, file_name: str = "docker-compose
             elif not re.fullmatch(r"[a-z][a-z0-9_]*:/[A-Za-z0-9._/-]+", found.group(1)) and found.group(1) not in REVIEWED_BIND_MOUNTS and (service, found.group(1)) not in REVIEWED_MEDIA_MOUNTS and (service, found.group(1)) != ("livekit", LIVEKIT_TURN_CERT_MOUNT):
                 errors.append(f"service '{service}' has an unreviewed bind mount (only the reviewed read-only mounts are admitted)")
         elif indent == 6 and section == "ports":
-            if not re.fullmatch(r"""- ["']?(?:0\.0\.0\.0:)?[0-9][0-9:/a-z-]*["']?""", stripped):
+            if not (service == "livekit" and stripped == LIVEKIT_PUBLISHED_PORTS[3]) and not re.fullmatch(r"""- ["']?(?:0\.0\.0\.0:)?[0-9][0-9:/a-z-]*["']?""", stripped):
                 errors.append(f"{where(number)}: service '{service}' ports must be short 'host:container' entries")
         elif indent == 6 and section == "networks":
             if stripped not in {"default:", "edge:", "api_ingress:"}:
@@ -2225,7 +2235,7 @@ def check_synapse_config(source: str) -> list[str]:
             # neither claim may ever reach a public display name.
             if "preferred_username" in template or "email" in template:
                 problems.append(f"Synapse OIDC sign-in must never expose the preferred_username or email claim in the public display name ({idp_id})")
-            if (signed.get("sso") or {}).get("client_whitelist") != ["https://chat.example.org/espace/callback", "io.kodera.app:/oauth2redirect?"] or signed.get("public_baseurl") != "https://chat.example.org/":
+            if (signed.get("sso") or {}).get("client_whitelist") != ["https://chat.example.org/espace/callback?", "io.kodera.app:/oauth2redirect?"] or signed.get("public_baseurl") != "https://chat.example.org/":
                 problems.append(f"Synapse OIDC sign-in must return to the web and native callbacks only ({idp_id})")
             if (signed.get("password_config") or {}).get("enabled") is not False or signed.get("enable_registration") is not False:
                 problems.append(f"Synapse OIDC sign-in must keep password sign-in and registration off ({idp_id})")
@@ -2290,10 +2300,10 @@ def check_synapse_config(source: str) -> list[str]:
         signed = configure(_existing_homeserver(), community)
         if signed.get("public_baseurl") != "https://matrix.chat.example.org/":
             problems.append("Synapse split topology must publish its client API at https://matrix.<server_name>/")
-        if (signed.get("sso") or {}).get("client_whitelist") != ["https://chat.example.org/espace/callback", "io.kodera.app:/oauth2redirect?"]:
+        if (signed.get("sso") or {}).get("client_whitelist") != ["https://chat.example.org/espace/callback?", "io.kodera.app:/oauth2redirect?"]:
             problems.append("Synapse split sign-in must return the login token to the web and native callbacks only")
         app = configure(copy.deepcopy(signed), dict(community, KODERA_APP_ORIGIN="https://app.example.org"))
-        if app["sso"]["client_whitelist"] != ["https://chat.example.org/espace/callback", "https://app.example.org/espace/callback", "io.kodera.app:/oauth2redirect?"]:
+        if app["sso"]["client_whitelist"] != ["https://chat.example.org/espace/callback?", "https://app.example.org/espace/callback?", "io.kodera.app:/oauth2redirect?"]:
             problems.append("Synapse split sign-in must grant only the two web and native callback prefixes")
         if (app["user_directory"].get("search_all_users") is not False or app["allow_public_rooms_without_auth"] is not False
                 or app["allow_public_rooms_over_federation"] is not False or app["federation_domain_whitelist"] != []
@@ -2656,16 +2666,79 @@ def app_origin_errors(settings: dict[str, str], validate: Callable[[str, bool], 
     return []
 
 
-def preflight_env(env_example_text: str, env_text: str, *, shell_environment=None) -> list[str]:
+def turn_preflight(actual, *, shell_environment=None, compose_dir=None) -> list[str]:
+    """Check effective Compose TURN settings and file metadata; never read key contents."""
+    shell = shell_environment or {}
+    effective = {}
+    for key, default in TURN_DEFAULTS.items():
+        # Compose gives exported variables precedence, and :- uses the default for empty values.
+        value = shell.get(key, actual.get(key, "")).strip().strip("'\"")
+        effective[key] = value or default
+    errors = []
+    if effective["LIVEKIT_TURN_ENABLED"] not in ("true", "false"):
+        errors.append("LIVEKIT_TURN_ENABLED must be true or false")
+    start, end = (effective[key] for key in ("LIVEKIT_TURN_RELAY_RANGE_START", "LIVEKIT_TURN_RELAY_RANGE_END"))
+    if not (re.fullmatch(r"[0-9]{1,5}", start) and re.fullmatch(r"[0-9]{1,5}", end)
+            and 50201 <= int(start) <= int(end) <= 65535):
+        errors.append("LIVEKIT_TURN_RELAY_RANGE_START and LIVEKIT_TURN_RELAY_RANGE_END must form an inclusive range within 50201..65535")
+    if effective["LIVEKIT_TURN_ENABLED"] == "true" and compose_dir is not None:
+        for name in ("fullchain.pem", "privkey.pem"):
+            path = Path(compose_dir) / "turn-certs" / name
+            try:
+                metadata = path.stat()
+                readable = (stat.S_ISREG(metadata.st_mode) and metadata.st_size > 0
+                            and metadata.st_mode & 0o444 and os.access(path, os.R_OK))
+            except OSError:
+                readable = False
+            if not readable:
+                errors.append(f"LIVEKIT_TURN_ENABLED=true requires a nonempty readable regular file turn-certs/{name} beside docker-compose.yml; provision it or set LIVEKIT_TURN_ENABLED=false before starting")
+    return errors
+
+
+def run_turn_preflight_selftest() -> int:
+    """Prove safe upgrades, opt-in and refusal without reading certificate/key material."""
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        enabled = {"LIVEKIT_TURN_ENABLED": "true"}
+        assert not turn_preflight({}, compose_dir=root)
+        assert len(turn_preflight(enabled, compose_dir=root)) == 2
+        assert len(turn_preflight({}, shell_environment=enabled, compose_dir=root)) == 2
+        certs = root / "turn-certs"
+        certs.mkdir()
+        for name in ("fullchain.pem", "privkey.pem"):
+            (certs / name).write_text("synthetic fixture, not a certificate or private key")
+        assert not turn_preflight(enabled, compose_dir=root)
+        key = certs / "privkey.pem"
+        key.chmod(0)
+        assert len(turn_preflight(enabled, compose_dir=root)) == 1
+        key.chmod(0o600)
+        key.write_text("")
+        assert len(turn_preflight(enabled, compose_dir=root)) == 1
+        key.unlink()
+        key.mkdir()
+        assert len(turn_preflight(enabled, compose_dir=root)) == 1
+        assert not turn_preflight(enabled, shell_environment={"LIVEKIT_TURN_ENABLED": "false"}, compose_dir=root)
+        for changed in ({"LIVEKIT_TURN_ENABLED": "invalid"},
+                        {"LIVEKIT_TURN_RELAY_RANGE_START": "50000"},
+                        {"LIVEKIT_TURN_RELAY_RANGE_END": "50999"},
+                        {"LIVEKIT_TURN_RELAY_RANGE_END": "65536"},
+                        {"LIVEKIT_TURN_RELAY_RANGE_START": "abc"}):
+            assert turn_preflight(changed, compose_dir=root)
+    print("OK: TURN preflight passed 13 default, opt-in, export, file and range cases.")
+    return 0
+
+
+def preflight_env(env_example_text: str, env_text: str, *, shell_environment=None, compose_dir=None) -> list[str]:
     """Check an operator's .env against .env.example. Names keys, never values."""
     example, _ = parse_env_example(env_example_text)
     actual, parse_errors = parse_env_example(env_text)
     community_enabled = bool(actual.get("KODERA_DEFAULT_COMMUNITY_ORG_SLUG", "").strip("'\""))
     errors = [err.replace(".env.example", ".env").split(":", 1)[0] + ": malformed or duplicate" for err in parse_errors]
+    errors += turn_preflight(actual, shell_environment=shell_environment, compose_dir=compose_dir)
     synapse_issuer = actual.get(SYNAPSE_OIDC_ISSUER_ENV_NAME, "").strip("'\"")
     synapse_secret = actual.get(SYNAPSE_OIDC_ENV_NAME, "").strip("'\"")
     for key in example:
-        if key in ("KODERA_CORE_AUTHORITY_ORIGIN", "KODERA_CHANNEL_GOVERNANCE_ENABLED", "KODERA_GOVERNANCE_AUTHORITY_CONFIGURED", "KODERA_STAFF_ISSUER", FEDERATION_ENV_NAME, FEDERATION_MODE_ENV_NAME, "KODERA_MATRIX_PARTNER_CHANNELS", SYNAPSE_OIDC_ISSUER_ENV_NAME, TOPOLOGY_ENV_NAME, "KODERA_APP_ORIGIN", "KODERA_COMMUNITY_ORIGIN", "KODERA_CONSOLE_CLIENT_ID", "KODERA_IOS_APP_IDS", "KODERA_ANDROID_ASSETLINKS_SHA256", "KODERA_MEDIA_SECRETS_SOURCE", "KODERA_ATTACHMENT_BASE", "KODERA_API_INGRESS_SUBNET", "KODERA_CADDY_API_ADDRESS", "KODERA_SERVER_API_ADDRESS", "KODERA_ADMISSION_API_ADDRESS") and not actual.get(key, "").strip("'\""):
+        if key in ("KODERA_CORE_AUTHORITY_ORIGIN", "KODERA_CHANNEL_GOVERNANCE_ENABLED", "KODERA_GOVERNANCE_AUTHORITY_CONFIGURED", "KODERA_STAFF_ISSUER", FEDERATION_ENV_NAME, FEDERATION_MODE_ENV_NAME, "KODERA_MATRIX_PARTNER_CHANNELS", SYNAPSE_OIDC_ISSUER_ENV_NAME, TOPOLOGY_ENV_NAME, "KODERA_APP_ORIGIN", "KODERA_COMMUNITY_ORIGIN", "KODERA_CONSOLE_CLIENT_ID", "KODERA_IOS_APP_IDS", "KODERA_ANDROID_ASSETLINKS_SHA256", "KODERA_MEDIA_SECRETS_SOURCE", "KODERA_ATTACHMENT_BASE", "KODERA_API_INGRESS_SUBNET", "KODERA_CADDY_API_ADDRESS", "KODERA_SERVER_API_ADDRESS", "KODERA_ADMISSION_API_ADDRESS", *TURN_DEFAULTS) and not actual.get(key, "").strip("'\""):
             continue  # Empty optional configuration retains the reviewed Compose defaults.
         if key in AGENT_ENV_NAMES and actual.get("KODERA_CORE_AUTHORITY_ORIGIN", "").strip("'\""):
             pass  # Isolated governed deployments also enroll an organisation agent.
@@ -2975,12 +3048,16 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
          "service 'livekit' must publish exactly the media ports of livekit.yaml"),
         ("TURN UDP port unpublished", lambda c, e, cf: (c.replace('      - "3478:3478/udp"\n', ''), e, cf),
          "service 'livekit' must publish exactly the media ports of livekit.yaml"),
-        ("TURN relay ports unpublished", lambda c, e, cf: (c.replace('      - "51000-51200:51000-51200/udp"\n', ''), e, cf),
+        ("TURN relay ports unpublished", lambda c, e, cf: (c.replace('      - "${LIVEKIT_TURN_RELAY_RANGE_START:-51000}-${LIVEKIT_TURN_RELAY_RANGE_END:-51200}:${LIVEKIT_TURN_RELAY_RANGE_START:-51000}-${LIVEKIT_TURN_RELAY_RANGE_END:-51200}/udp"\n', ''), e, cf),
          "service 'livekit' must publish exactly the media ports of livekit.yaml"),
         ("TURN advertises wrong domain", lambda c, e, cf: (c.replace('LIVEKIT_TURN_DOMAIN: ${KODERA_DOMAIN:-chat.example.org}', 'LIVEKIT_TURN_DOMAIN: wrong.example.org'), e, cf),
          "LiveKit TURN must advertise KODERA_DOMAIN"),
-        ("TURN disabled through environment", lambda c, e, cf: (c.replace('      LIVEKIT_TURN_DOMAIN:', '      LIVEKIT_TURN_ENABLED: false\n      LIVEKIT_TURN_DOMAIN:'), e, cf),
-         "LiveKit must consume only its API keys and TURN domain"),
+        ("TURN enabled unconditionally", lambda c, e, cf: (c.replace('${LIVEKIT_TURN_ENABLED:-false}', 'true'), e, cf),
+         "LiveKit must parameterise LIVEKIT_TURN_ENABLED with its safe default"),
+        ("TURN defaults on in example", lambda c, e, cf: (c, e.replace('LIVEKIT_TURN_ENABLED=false', 'LIVEKIT_TURN_ENABLED=true'), cf),
+         ".env.example must default LIVEKIT_TURN_ENABLED to false"),
+        ("TURN range differs from published ports", lambda c, e, cf: (c.replace('LIVEKIT_TURN_RELAY_RANGE_END: ${LIVEKIT_TURN_RELAY_RANGE_END:-51200}', 'LIVEKIT_TURN_RELAY_RANGE_END: 54000'), e, cf),
+         "LiveKit must parameterise LIVEKIT_TURN_RELAY_RANGE_END with its safe default"),
         ("TURN certificates absent", lambda c, e, cf: (c.replace('      - ' + LIVEKIT_TURN_CERT_MOUNT + '\n', ''), e, cf),
          "LiveKit must mount only its reviewed config and read-only TURN certificates"),
         ("TURN certificates writable", lambda c, e, cf: (c.replace(LIVEKIT_TURN_CERT_MOUNT, LIVEKIT_TURN_CERT_MOUNT.removesuffix(':ro') + ':rw'), e, cf),
@@ -3008,7 +3085,7 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
         (
             "the LiveKit media range is narrower than the firewall range",
             lambda c, e, cf: (c.replace('"50000-50200:50000-50200/udp"', '"50000-50060:50000-50060/udp"', 1), e, cf),
-            "service 'livekit' must publish exactly the media ports of livekit.yaml: 7881:7881, 5349:5349/tcp, 3478:3478/udp, 51000-51200:51000-51200/udp, 50000-50200:50000-50200/udp",
+            "service 'livekit' must publish exactly the media ports of livekit.yaml: 7881:7881, 5349:5349/tcp, 3478:3478/udp, ${LIVEKIT_TURN_RELAY_RANGE_START:-51000}-${LIVEKIT_TURN_RELAY_RANGE_END:-51200}:${LIVEKIT_TURN_RELAY_RANGE_START:-51000}-${LIVEKIT_TURN_RELAY_RANGE_END:-51200}/udp, 50000-50200:50000-50200/udp",
         ),
         (
             "LiveKit publishes its signalling port around Caddy",
@@ -3817,6 +3894,7 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
         else f"{key}=172.30.240.2" if key == "KODERA_CADDY_API_ADDRESS"
         else f"{key}=172.30.240.3" if key == "KODERA_SERVER_API_ADDRESS"
         else f"{key}=172.30.240.4" if key == "KODERA_ADMISSION_API_ADDRESS"
+        else f"{key}={TURN_DEFAULTS[key]}" if key in TURN_DEFAULTS
         else f"{key}=single" if key == TOPOLOGY_ENV_NAME
         else f"{key}=" if key in (*COMMUNITY_KEYS, *AGENT_ENV_NAMES, SYNAPSE_OIDC_ENV_NAME)
         else f"{key}={base64.urlsafe_b64encode(bytes([i % 256]) * 32).decode('ascii')}" if "BASE64URL_32" in value
@@ -4043,6 +4121,10 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
 # Each entry breaks one hardening invariant in configure_synapse.py; the behavioural check must
 # then name that invariant. (label, text to replace, replacement, expected refusal)
 SYNAPSE_CONFIG_MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
+    ("web callback lacks query boundary", 'callbacks = [f"https://{server}/espace/callback?"]', 'callbacks = [f"https://{server}/espace/callback"]',
+     "Synapse OIDC sign-in must return to the web and native callbacks only"),
+    ("optional web callback lacks query boundary", 'callbacks.append(app_origin + "/espace/callback?")', 'callbacks.append(app_origin + "/espace/callback")',
+     "Synapse split sign-in must grant only the two web and native callback prefixes"),
     ("native SSO callback missing", 'callbacks.append("io.kodera.app:/oauth2redirect?")', 'pass',
      "Synapse OIDC sign-in must return to the web and native callbacks only"),
     ("native SSO prefix admits look-alike paths", 'callbacks.append("io.kodera.app:/oauth2redirect?")', 'callbacks.append("io.kodera.app:/oauth2redirect")',
@@ -4150,7 +4232,7 @@ SYNAPSE_CONFIG_MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
      "enable_set_displayname is not true: fresh, kodera, single"),
     ("split topology disables member display-name edits", 'document["enable_set_displayname"] = True', 'document["enable_set_displayname"] = not split',
      "enable_set_displayname is not true: fresh, no OIDC, split"),
-    ("the login token goes to a look-alike origin", 'callbacks = [f"https://{server}/espace/callback"]', 'callbacks = [f"https://{server}"]',
+    ("the login token goes to a look-alike origin", 'callbacks = [f"https://{server}/espace/callback?"]', 'callbacks = [f"https://{server}"]',
      "Synapse OIDC sign-in must return to the web and native callbacks only"),
     ("a plain-http issuer is accepted", 'r"https://" + PUBLIC_DOMAIN + r"(?:/[A-Za-z0-9._~/-]{0,512})?", issuer', 'r"https?://" + PUBLIC_DOMAIN + r"(?:/[A-Za-z0-9._~/-]{0,512})?", issuer',
      "Synapse OIDC sign-in accepts an unsafe issuer or a missing client credential"),
@@ -4158,7 +4240,7 @@ SYNAPSE_CONFIG_MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
      "Synapse OIDC sign-in must not silently replace an unrelated identity provider (kodera)"),
     ("the split client API is published on the web origin", 'split_baseurl = f"https://matrix.{server}/"', 'split_baseurl = f"https://{server}/"',
      "Synapse split topology must publish its client API at https://matrix.<server_name>/"),
-    ("split sign-in returns the login token to the Matrix origin", 'callbacks = [f"https://{server}/espace/callback"]', 'callbacks = [split_baseurl if split else f"https://{server}/espace/callback"]',
+    ("split sign-in returns the login token to the Matrix origin", 'callbacks = [f"https://{server}/espace/callback?"]', 'callbacks = [split_baseurl if split else f"https://{server}/espace/callback?"]',
      "Synapse split sign-in must return the login token to the web and native callbacks only"),
     ("a topology the Compose files do not run is accepted", '    if chosen != running:', '    if False:',
      "Synapse must refuse a topology the Compose files do not run"),
@@ -4953,6 +5035,10 @@ def main() -> int:
         help="Also check an operator's .env against .env.example before `docker compose up`",
     )
     parser.add_argument(
+        "--compose-dir", type=Path,
+        help="Directory holding the running Compose file and turn-certs (defaults to ENV_FILE directory)",
+    )
+    parser.add_argument(
         "--selftest",
         action="store_true",
         help="Run negative mutation self-tests after checking baseline files",
@@ -5006,7 +5092,7 @@ def main() -> int:
                 print("[FAIL] Synapse policy source mutation escaped", file=sys.stderr)
                 return 1
         livekit_mutations = (
-            ("TURN disabled", "  enabled: true", "  enabled: false", "at line 13:"),
+            ("TURN enabled by default", "  enabled: false", "  enabled: true", "at line 13:"),
             ("TURN TLS disabled", "  tls_port: 5349", "  tls_port: 0", "at line 14:"),
             ("TURN UDP disabled", "  udp_port: 3478", "  udp_port: 0", "at line 15:"),
             ("TURN TLS termination bypassed", "  external_tls: false", "  external_tls: true", "at line 16:"),
@@ -5053,6 +5139,7 @@ def main() -> int:
         return (
             run_media_console_selftest(compose_text, env_text, caddyfile_text, texts["docker-compose.split.yml"])
             or run_proximity_selftest(compose_text)
+            or run_turn_preflight_selftest()
             or run_synapse_config_selftest(policy_source)
             or run_scaffolder_selftest()
             or run_split_selftest(texts["docker-compose.split.yml"], texts["Caddyfile.split"], env_text)
@@ -5075,7 +5162,10 @@ def main() -> int:
         except UnicodeDecodeError:
             print("[FAIL] .env is not UTF-8 text", file=sys.stderr)
             return 1
-        errors += [f".env: {err}" for err in preflight_env(env_text, operator_env, shell_environment=os.environ)]
+        errors += [f".env: {err}" for err in preflight_env(
+            env_text, operator_env, shell_environment=os.environ,
+            compose_dir=args.compose_dir or args.preflight.resolve().parent,
+        )]
     else:
         errors += check_generator_and_allowed_hosts(texts["kodera_deploy.py"], texts["test_deploy_allowed_hosts.py"])
         errors += check_media_worker_startup()

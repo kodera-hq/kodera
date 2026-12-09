@@ -6,7 +6,7 @@ import assert from 'node:assert/strict'
 import { execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { generateKeyPairSync } from 'node:crypto'
-import { mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
+import { chmod, mkdtemp, mkdir, readFile, readdir, rename, rm, symlink, unlink, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
@@ -186,6 +186,10 @@ test('a generated directory holds the deploy/community assets and passes its pre
     assert.equal(intent.templateId, 'proximity')
     const env = await readFile(join(output, '.env'), 'utf8')
     assert.match(env, /^KODERA_MATRIX_DOMAIN=example\.org$/mu)
+    assert.match(env, /^LIVEKIT_TURN_ENABLED=false$/mu)
+    const readme = await readFile(join(output, 'README.md'), 'utf8')
+    assert.match(readme, /TURN is recommended.*defaults off/u)
+    assert.ok(readme.includes(`python3 '${join(source, 'scripts/ci/check-community-deploy.py')}' --preflight .env --compose-dir . && docker compose`))
     // Issued credentials are never invented, and federation stays closed.
     for (const key of [
       'KODERA_DEFAULT_COMMUNITY_ORG_SLUG',
@@ -208,6 +212,24 @@ test('a generated directory holds the deploy/community assets and passes its pre
       join(output, '.env'),
     ])
     assert.match(preflight.stdout, /^OK: /u)
+    const checkTurn = () => run('python3', [
+      join(ROOT, 'scripts/ci/check-community-deploy.py'), '--preflight', join(output, '.env'),
+      '--compose-dir', output,
+    ])
+    // The start instructions use this same preflight: enabled TURN refuses to
+    // proceed without files, and checks readability without opening key contents.
+    const turnEnabled = env.replace(/^LIVEKIT_TURN_ENABLED=false$/mu, 'LIVEKIT_TURN_ENABLED=true')
+    await writeFile(join(output, '.env'), turnEnabled)
+    await assert.rejects(checkTurn(), /requires a nonempty readable regular file turn-certs\/fullchain.pem/u)
+    await mkdir(join(output, 'turn-certs'))
+    for (const name of ['fullchain.pem', 'privkey.pem'])
+      await writeFile(join(output, 'turn-certs', name), 'synthetic fixture only', { mode: 0o600 })
+    assert.match((await checkTurn()).stdout, /^OK: /u)
+    await chmod(join(output, 'turn-certs/privkey.pem'), 0)
+    await assert.rejects(checkTurn(), /requires a nonempty readable regular file turn-certs\/privkey.pem/u)
+    await chmod(join(output, 'turn-certs/privkey.pem'), 0o600)
+    await writeFile(join(output, '.env'), env.replace(/^LIVEKIT_TURN_.*\n/gmu, ''))
+    assert.match((await checkTurn()).stdout, /^OK: /u)
     // An older configuration without the explicit mode retains the closed default.
     await writeFile(join(output, '.env'), env.replace(/^KODERA_FEDERATION_MODE=.*\n/mu, ''))
     const legacy = await run('python3', [

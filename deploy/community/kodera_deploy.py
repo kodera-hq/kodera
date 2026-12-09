@@ -62,7 +62,9 @@ def compose_command(target, template_id, topology):
     base = Path(__file__).with_name('docker-compose.yml')
     files = [base] + ([base.with_name('docker-compose.split.yml')] if topology == 'split' else [])
     profile = ' --profile community-governance' if template_id == 'community' else ''
-    return ('docker compose --env-file ' + shlex.quote(str(target)) + ''.join(' -f ' + shlex.quote(str(path)) for path in files)
+    preflight = ('python3 ' + shlex.quote(str(CHECK)) + ' --preflight ' + shlex.quote(str(target))
+                 + ' --compose-dir ' + shlex.quote(str(base.parent)))
+    return (preflight + ' && docker compose --env-file ' + shlex.quote(str(target)) + ''.join(' -f ' + shlex.quote(str(path)) for path in files)
             + profile + ' up -d')
 
 
@@ -176,7 +178,7 @@ def generate(args):
     fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w') as stream:
         stream.write(content)
-    result = subprocess.run([sys.executable, str(CHECK), '--preflight', str(target)], capture_output=True, text=True, check=False)
+    result = subprocess.run([sys.executable, str(CHECK), '--preflight', str(target), '--compose-dir', str(TEMPLATE.parent)], capture_output=True, text=True, check=False)
     if result.returncode:
         target.unlink()
         raise ValueError('Generated configuration failed the Community preflight')
@@ -261,7 +263,7 @@ def selftest():
     assert split_homeserver['public_baseurl'] == 'https://matrix.community.example.org/'
     split_signed = configure({'server_name': 'community.example.org'}, dict(community_environment, KODERA_DEFAULT_COMMUNITY_ISSUER='https://id.example.org/realms/community', **split_environment))
     assert split_signed['public_baseurl'] == 'https://matrix.community.example.org/'
-    assert split_signed['sso']['client_whitelist'] == ['https://community.example.org/espace/callback', 'io.kodera.app:/oauth2redirect?']
+    assert split_signed['sso']['client_whitelist'] == ['https://community.example.org/espace/callback?', 'io.kodera.app:/oauth2redirect?']
     for values in ({'KODERA_TOPOLOGY': 'split'}, {'KODERA_COMPOSE_TOPOLOGY': 'split'}, {'KODERA_TOPOLOGY': 'both', 'KODERA_COMPOSE_TOPOLOGY': 'both'}):
         try:
             configure({'server_name': 'community.example.org'}, values)
@@ -352,8 +354,9 @@ def selftest():
             else:
                 raise AssertionError('Invalid topology accepted')
         base = Path(__file__).with_name('docker-compose.yml')
-        assert compose_command(Path('/srv/kodera.conf'), None, 'single') == 'docker compose --env-file /srv/kodera.conf -f ' + str(base) + ' up -d'
-        assert compose_command(Path('/srv/kodera.conf'), 'community', 'split') == (
+        preflight = 'python3 ' + str(CHECK) + ' --preflight /srv/kodera.conf --compose-dir ' + str(base.parent) + ' && '
+        assert compose_command(Path('/srv/kodera.conf'), None, 'single') == preflight + 'docker compose --env-file /srv/kodera.conf -f ' + str(base) + ' up -d'
+        assert compose_command(Path('/srv/kodera.conf'), 'community', 'split') == preflight + (
             'docker compose --env-file /srv/kodera.conf -f ' + str(base) + ' -f ' + str(base.with_name('docker-compose.split.yml'))
             + ' --profile community-governance up -d')
         assert split_origins('community.example.org', 'example.org') == {
@@ -400,7 +403,7 @@ def main():
             selftest()
             return 0
         if args.preflight_only:
-            return subprocess.run([sys.executable, str(CHECK), '--preflight', args.env_file], check=False).returncode
+            return subprocess.run([sys.executable, str(CHECK), '--preflight', args.env_file, '--compose-dir', str(TEMPLATE.parent)], check=False).returncode
         target = generate(args)
         print('Generated configuration with mode 0600. External OIDC issuer required.')
         if args.template != 'community' and not args.synapse_oidc_secret_file:

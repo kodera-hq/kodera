@@ -28,7 +28,7 @@ The run checked actual liveness/readiness JSON, Matrix versions, the web documen
 
 ## Before you start
 
-- A Linux host with Docker Compose v2, public DNS names for the topology you choose (`KODERA_DOMAIN` for `single`; see "Topologies" for `split`), and ports 80/tcp, 443/tcp and 443/udp, 7881/tcp, 5349/tcp, 3478/udp, 50000–50200/udp and 51000–51200/udp open. A trusted TLS certificate for the call relay is required before starting (see "Call relay").
+- A Linux host with Docker Compose v2, public DNS names for the topology you choose (`KODERA_DOMAIN` for `single`; see "Topologies" for `split`), and ports 80/tcp, 443/tcp and 443/udp, 7881/tcp and 50000–50200/udp open. The recommended, opt-in call relay needs additional ports and a trusted TLS certificate (see "Call relay").
 - An OIDC issuer you operate, reachable over public `https`, whose realm URLs follow the `/realms/<name>/` layout the web client expects (a Keycloak-style layout). It does not run in this stack.
 
 ## Quickstart
@@ -49,7 +49,8 @@ cp .env.example .env
 # 5. Generate 32-byte base64url keys (KODERA_CONTACT_SEAL_KEY, KODERA_OUTBOX_SEAL_KEY,
 #    KODERA_COLLAB_TICKET_KEY):
 #      openssl rand -base64 32 | tr '+/' '-_'
-# 6. Provision turn-certs/fullchain.pem and turn-certs/privkey.pem (see "Call relay").
+# 6. Recommended: provision relay certificates, then set LIVEKIT_TURN_ENABLED=true
+#    (see "Call relay"). Leave it false until the certificates are ready.
 # 7. Check your .env before starting: it names keys only, never prints a value.
 python3 ../../scripts/ci/check-community-deploy.py --preflight .env
 # Start the isolated self-host stack (add --profile community-governance only after
@@ -135,31 +136,50 @@ Two settings connect the stack to your issuer:
 ## Call relay
 
 The embedded LiveKit TURN server provides a TLS fallback when a client's network blocks
-UDP. Caddy keeps 443 for HTTPS; stock Caddy cannot proxy TURN as HTTP, so LiveKit
+UDP. It is **off by default** (`LIVEKIT_TURN_ENABLED=false`) so new and existing
+installations can start without relay certificates. Enabling it is recommended
+for reliable calls on filtered networks; without it those calls may fail.
+
+Caddy keeps 443 for HTTPS; stock Caddy cannot proxy TURN as HTTP, so LiveKit
 terminates TURN/TLS directly on **5349/tcp**, with TURN/UDP on **3478/udp**.
 The existing `KODERA_DOMAIN` supplies `LIVEKIT_TURN_DOMAIN`: the single topology
 advertises `<KODERA_DOMAIN>`, while the split override advertises
 `livekit.<KODERA_DOMAIN>` on the backend host. Use DNS-only records pointing to that
 host, without an HTTP CDN or proxy in front of these ports.
 
-Before the first start, create `turn-certs/` beside `docker-compose.yml` (beside the
+Before enabling TURN, create `turn-certs/` beside `docker-compose.yml` (beside the
 generated Compose file when using `create-kodera`). Have your certificate issuer
 place the trusted full certificate chain in `turn-certs/fullchain.pem` and its
 matching private key in `turn-certs/privkey.pem`, for the advertised hostname above.
 Keep the directory private, the key readable only by the operator/container user,
 and both files outside version control. The directory is mounted read-only into
-LiveKit alone; Caddy's certificate storage is not shared. Missing or invalid files
-prevent LiveKit from starting. After automated certificate renewal replaces these
-files, restart LiveKit to load them (`docker compose restart livekit`, with the same
-Compose files used at startup). Certificate issuance and renewal remain the
+LiveKit alone; Caddy's certificate storage is not shared.
+
+Set `LIVEKIT_TURN_ENABLED=true` only after provisioning both files. Run
+`python3 ../../scripts/ci/check-community-deploy.py --preflight .env` before
+every start or configuration change (from `deploy/community`). For a generated
+workspace, use the preflight command in its README. The preflight refuses
+missing, empty, nonregular or unreadable files before starting services; it checks
+file metadata without reading the private key. LiveKit loads the certificate
+and checks key compatibility when it starts; clients check trust and hostname.
+After automated certificate renewal replaces these files, restart LiveKit to load
+them (`docker compose restart livekit`, with the same Compose files used at startup). Certificate issuance and renewal remain the
 operator's responsibility; the stack does not create a self-signed substitute.
 
 Open 5349/tcp and 3478/udp in the host firewall and forward them unchanged to this
-host, alongside the existing media ports. Also open **51000–51200/udp**, the explicit
-TURN relay socket range, mapped one-to-one through Docker. It is separate from
-LiveKit's 50000–50200/udp media range. Keep public IP detection enabled. LiveKit
-issues authenticated relay credentials to room participants; no static public
-relay password is needed. See [LiveKit deployment guidance](https://docs.livekit.io/transport/self-hosting/deployment/). The pinned server maps nested config fields to environment variables, including `LIVEKIT_TURN_DOMAIN` ([implementation](https://github.com/livekit/livekit/blob/v1.13.11/pkg/config/config.go)).
+host, alongside the existing media ports. Also open the inclusive UDP relay range
+selected by `LIVEKIT_TURN_RELAY_RANGE_START` and `LIVEKIT_TURN_RELAY_RANGE_END`
+(default **51000–51200/udp**). These variables configure both LiveKit and the
+one-to-one Docker port mapping. Keep the range within 50201..65535 to avoid the
+other published listeners, including LiveKit's 50000–50200/udp media range.
+The default provides 201 relay ports, roughly 201 simultaneous allocations,
+shared across participants. A participant may use more than one allocation;
+size for peak relayed participation plus headroom, rather than total call count.
+For example, 52000–54000 provides 2001 ports; widen the host/NAT firewall range
+together with the variables, rerun preflight, and recreate LiveKit.
+
+Keep public IP detection enabled. LiveKit issues authenticated relay credentials to room participants; no static public
+relay password is needed. See [LiveKit deployment guidance](https://docs.livekit.io/transport/self-hosting/deployment/). The pinned server maps nested config fields to environment variables, including `LIVEKIT_TURN_DOMAIN`, `LIVEKIT_TURN_ENABLED` and the relay range settings ([implementation](https://github.com/livekit/livekit/blob/v1.13.11/pkg/config/config.go)).
 
 After deployment, verify the certificate on `<advertised-host>:5349` and make an
 actual call with client UDP blocked, confirming that the selected ICE candidate is
@@ -176,7 +196,7 @@ Members sign in to Synapse through your identity provider, never with a Matrix p
 - the confidential client **`synapse`** of your realm, with the callback `https://<KODERA_DOMAIN>/_synapse/client/oidc/callback` (`https://matrix.<KODERA_DOMAIN>/…` in the split topology), PKCE S256 and back-channel logout;
 - the Matrix localpart with the exact `{{ user.sub }}` template (Core ADR-0018), from the stable `sub` claim;
 - the initial display name from the realm's `given_name` claim only: the community realm sets `registrationEmailAsUsername`, so `preferred_username` is the member's e-mail address and neither it nor the full `name` claim is ever shown; members can change it (`enable_set_displayname`), and later SSO sign-ins never overwrite it (`sso.update_profile_information` stays off);
-- `sso.client_whitelist` holding the `/espace/callback` URL on each configured web origin and `io.kodera.app:/oauth2redirect?` for both native apps. The trailing query delimiter matches the native apps' required `state` query without granting similarly named paths or the whole scheme. Synapse uses a plain prefix check and supports custom schemes ([pinned implementation](https://github.com/element-hq/synapse/blob/v1.165.0/synapse/handlers/auth.py)); these entries skip its extra redirect confirmation only. Existing persisted grants are replaced on every start, including when an optional web origin is removed.
+- `sso.client_whitelist` holding the `/espace/callback` URL on each configured web origin and `io.kodera.app:/oauth2redirect?` for both native apps. Every entry ends with a query delimiter; the native callback matches the apps' required `state` query without granting similarly named paths or the whole scheme. Synapse uses a plain prefix check and supports custom schemes ([pinned implementation](https://github.com/element-hq/synapse/blob/v1.165.0/synapse/handlers/auth.py)); The web client also includes `state` before the redirect, so the `?` boundary covers its actual request. These entries remove Synapse's extra redirect confirmation page. Android custom schemes are not owner-verified: another installed app can register the same scheme and intercept the single-use sign-in credential, which has no PKCE binding. This residual risk remains until the planned browserless Matrix session exchange (ADR 0027). iOS captures the callback within its authentication session. Existing persisted grants are replaced on every start, including when an optional web origin is removed.
 
 Which realm it is:
 

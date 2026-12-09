@@ -481,13 +481,16 @@ services:
     restart: unless-stopped
     command: --config /etc/livekit.yaml
     environment:
+      LIVEKIT_TURN_ENABLED: ${LIVEKIT_TURN_ENABLED:-false}
+      LIVEKIT_TURN_RELAY_RANGE_START: ${LIVEKIT_TURN_RELAY_RANGE_START:-51000}
+      LIVEKIT_TURN_RELAY_RANGE_END: ${LIVEKIT_TURN_RELAY_RANGE_END:-51200}
       LIVEKIT_TURN_DOMAIN: ${KODERA_DOMAIN:-chat.example.org}
       LIVEKIT_KEYS: "${LIVEKIT_API_KEY:?Set LIVEKIT_API_KEY in .env}: ${LIVEKIT_API_SECRET:?Set LIVEKIT_API_SECRET in .env}"
     ports:
       - "7881:7881"
       - "5349:5349/tcp"
       - "3478:3478/udp"
-      - "51000-51200:51000-51200/udp"
+      - "${LIVEKIT_TURN_RELAY_RANGE_START:-51000}-${LIVEKIT_TURN_RELAY_RANGE_END:-51200}:${LIVEKIT_TURN_RELAY_RANGE_START:-51000}-${LIVEKIT_TURN_RELAY_RANGE_END:-51200}/udp"
       - "50000-50200:50000-50200/udp"
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro

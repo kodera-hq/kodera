@@ -10,7 +10,7 @@ room:
 logging:
   level: info
 turn:
-  enabled: true
+  enabled: false
   tls_port: 5349
   udp_port: 3478
   external_tls: false
