@@ -331,7 +331,7 @@ final class Wave5ParitySurfaceTests: XCTestCase {
         let transport = MockConversationTransport()
         let model = ChannelConversationModel(scope: textScope, transport: transport)
         await model.bootstrap()
-        XCTAssertEqual(model.syncStateKey, "conversation.status_live")
+        XCTAssertNil(model.channelStatusKey)
         XCTAssertEqual(model.messages.count, 1)
         XCTAssertEqual(model.messages[0].body, "Bienvenue sur Kodera")
 
@@ -385,23 +385,14 @@ final class Wave5ParitySurfaceTests: XCTestCase {
         )
         let scope = try XCTUnwrap(ChannelConversationScope(organisationId: orgId, channel: channel))
 
-        // Offline/nil-transport model produces a `.failed` optimistic message with `eventId == nil`.
+        // Without a conversation service the composer stays closed: nothing is queued that could never be sent.
         let offlineModel = ChannelConversationModel(scope: scope, transport: nil)
         offlineModel.composerText = "Message hors ligne"
+        XCTAssertFalse(offlineModel.canSend)
         await offlineModel.sendComposerMessage()
+        XCTAssertTrue(offlineModel.messages.isEmpty)
 
-        XCTAssertEqual(offlineModel.messages.count, 1)
-        XCTAssertEqual(offlineModel.messages[0].deliveryStatus, .failed)
-        XCTAssertNil(offlineModel.messages[0].eventId)
-        XCTAssertFalse(ChannelConversationModel.canReact(to: offlineModel.messages[0]))
-
-        // Tapping react must NEVER transition `.failed -> .sent` or fabricate a fake server eventId.
-        await offlineModel.toggleReaction(on: offlineModel.messages[0], emojiKey: "👍")
-        XCTAssertEqual(offlineModel.messages[0].deliveryStatus, .failed)
-        XCTAssertNil(offlineModel.messages[0].eventId)
-        XCTAssertTrue(offlineModel.messages[0].reactions.isEmpty)
-
-        // Same invariant when a live transport send fails, until retry succeeds.
+        // A failed live send must NEVER transition `.failed -> .sent` on react, until retry succeeds.
         let transport = MockConversationTransport()
         let liveModel = ChannelConversationModel(scope: scope, transport: transport)
         await liveModel.bootstrap()
@@ -586,7 +577,8 @@ final class Wave5ParitySurfaceTests: XCTestCase {
         model.openChannel(channel, organisationId: orgId)
         let mismatchedConv = try XCTUnwrap(model.activeConversation)
         await mismatchedConv.bootstrap()
-        XCTAssertEqual(mismatchedConv.syncStateKey, "conversation.status_offline")
+        XCTAssertTrue(mismatchedConv.loadFailed)
+        XCTAssertEqual(mismatchedConv.timelinePlaceholder, .failed)
         XCTAssertEqual(scenario.workspaceFetchCount, 0)
         XCTAssertEqual(scenario.matrixLogoutTokens, ["Bearer aaa_bad"])
         model.closeChannel()
@@ -597,7 +589,7 @@ final class Wave5ParitySurfaceTests: XCTestCase {
         let activeConv = try XCTUnwrap(model.activeConversation)
         XCTAssertTrue(activeConv.hasLiveTransport)
         await activeConv.bootstrap()
-        XCTAssertEqual(activeConv.syncStateKey, "conversation.status_live")
+        XCTAssertNil(activeConv.channelStatusKey)
         XCTAssertEqual(scenario.workspaceFetchCount, 0)
         XCTAssertEqual(scenario.lastMatrixLoginType, "m.login.token")
 

@@ -6,7 +6,8 @@ import KoderaDomain
 @testable import KoderaClient
 
 /// A first channel load can be waiting on the member in the sign-in sheet. Leaving the foreground must not cancel
-/// it, and a load that fails must say so instead of showing an empty room.
+/// it, a load that fails must say so instead of showing an empty channel, and a lost connection must neither
+/// hide the messages nor reopen the sign-in sheet on its own.
 @MainActor
 final class ConversationSceneLifecycleTests: XCTestCase {
     private let orgId = "11111111-1111-4111-8111-111111111111"
@@ -37,7 +38,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         let cancelled = await transport.bootstrapSawCancellation
         XCTAssertFalse(cancelled)
         XCTAssertEqual(model.messages.map(\.body), ["Bienvenue"])
-        XCTAssertEqual(model.syncStateKey, "conversation.status_live")
+        XCTAssertNil(model.channelStatusKey, "a live channel shows no status line")
         XCTAssertNil(model.timelinePlaceholder)
         XCTAssertTrue(model.isSyncLoopRunning, "the live loop keeps running after the first load")
     }
@@ -110,9 +111,12 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         XCTAssertTrue(model.isSyncLoopRunning)
         let resumed = await waitUntil { await transport.syncCalls > syncsBefore }
         XCTAssertTrue(resumed)
+        // Coming back to the app is one of the moments where signing in again may be offered.
+        let prompts = await transport.syncPrompts
+        XCTAssertEqual(prompts.last, true)
     }
 
-    func testFailedFirstLoadShowsAnErrorWithRetryNotAnEmptyRoom() async throws {
+    func testFailedFirstLoadShowsAnErrorWithRetryNotAnEmptyChannel() async throws {
         let transport = GatedConversationTransport()
         await transport.stopHolding()
         await transport.failBootstrap(.serviceUnavailable)
@@ -125,7 +129,10 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         XCTAssertTrue(failed)
         XCTAssertEqual(model.timelinePlaceholder, .failed)
         XCTAssertNotEqual(model.timelinePlaceholder, .empty)
-        XCTAssertEqual(model.syncStateKey, "conversation.status_offline")
+        XCTAssertNil(model.channelStatusKey, "the timeline carries the failure; no second status line")
+        model.composerText = "Bonjour"
+        XCTAssertFalse(model.isComposerAvailable)
+        XCTAssertFalse(model.canSend)
         // A failed load waits for the member: retrying on its own would reopen the sign-in sheet in a loop.
         let stopped = await waitUntil { !model.isSyncLoopRunning }
         XCTAssertTrue(stopped)
@@ -141,39 +148,204 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         XCTAssertTrue(model.isSyncLoopRunning, "a successful retry resumes the live loop")
     }
 
-    func testMissingConversationServiceShowsAnErrorNotAnEmptyRoom() async throws {
+    func testMissingConversationServiceShowsAnErrorNotAnEmptyChannel() async throws {
         let model = ChannelConversationModel(scope: try scope())
         defer { model.clear() }
         model.startSyncLoop()
         let failed = await waitUntil { model.loadFailed }
         XCTAssertTrue(failed)
         XCTAssertEqual(model.timelinePlaceholder, .failed)
+        model.composerText = "Bonjour"
+        XCTAssertFalse(model.isComposerAvailable)
+        XCTAssertFalse(model.canSend, "nothing may be queued that can never be sent")
         let stopped = await waitUntil { !model.isSyncLoopRunning }
         XCTAssertTrue(stopped)
     }
 
-    func testLoadedRoomWithoutMessagesIsEmpty() async throws {
+    func testLoadedChannelWithoutMessagesIsEmpty() async throws {
         let transport = GatedConversationTransport()
         await transport.stopHolding()
         await transport.emptyRoom()
         let model = ChannelConversationModel(scope: try scope(), transport: transport)
         defer { model.clear() }
         model.startSyncLoop()
-        let live = await waitUntil { model.syncStateKey == "conversation.status_live" }
-        XCTAssertTrue(live)
+        let loaded = await waitUntil { model.hasLoaded }
+        XCTAssertTrue(loaded)
         XCTAssertEqual(model.timelinePlaceholder, .empty)
     }
 
-    func testConversationStatusCopyIsPlainAndPromisesNoAutomaticResend() throws {
-        let keys = ["conversation.load_failed", "conversation.load_retry", "conversation.status_offline",
-                    "conversation.status_connecting", "conversation.status_live", "conversation.empty_timeline"]
+    func testLostConnectionKeepsMessagesBacksOffAndPollsNeverPromptSignIn() async throws {
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        let model = fastPollingModel(try scope(), transport)
+        defer { model.clear() }
+        model.startSyncLoop()
+        let loaded = await waitUntil { !model.messages.isEmpty }
+        XCTAssertTrue(loaded)
+
+        // The session expired and cannot be renewed silently: every poll fails.
+        await transport.failSync(.unauthorized)
+        let lost = await waitUntil { model.connectionLost }
+        XCTAssertTrue(lost)
+        XCTAssertEqual(model.channelStatusKey, "conversation.status_connection_lost")
+        XCTAssertEqual(model.messages.map(\.body), ["Bienvenue"], "messages stay visible")
+        XCTAssertNil(model.timelinePlaceholder, "never the empty state, never the first-load error")
+        XCTAssertFalse(model.loadFailed)
+
+        let retried = await waitUntil { await transport.syncCalls >= 4 }
+        XCTAssertTrue(retried, "polling stopped instead of retrying")
+        XCTAssertTrue(model.isSyncLoopRunning)
+        XCTAssertGreaterThan(model.nextPollDelay, model.pollIntervalNanoseconds, "failed updates must back off")
+        XCTAssertLessThanOrEqual(model.nextPollDelay, model.maxPollIntervalNanoseconds)
+        let prompts = await transport.syncPrompts
+        XCTAssertFalse(prompts.contains(true), "a poll opened the sign-in sheet: \(prompts)")
+        let loads = await transport.bootstrapCalls
+        XCTAssertEqual(loads, 1, "a lost connection must not reload the channel from scratch")
+
+        await transport.failSync(nil)
+        let recovered = await waitUntil { !model.connectionLost }
+        XCTAssertTrue(recovered)
+        XCTAssertNil(model.channelStatusKey, "the status line disappears on recovery")
+        XCTAssertEqual(model.nextPollDelay, model.pollIntervalNanoseconds)
+    }
+
+    func testLostConnectionOnAnEmptyChannelIsNotShownAsEmpty() async throws {
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        await transport.emptyRoom()
+        let model = fastPollingModel(try scope(), transport)
+        defer { model.clear() }
+        model.startSyncLoop()
+        let loaded = await waitUntil { model.timelinePlaceholder == .empty }
+        XCTAssertTrue(loaded)
+        await transport.failSync(.serviceUnavailable)
+        let lost = await waitUntil { model.connectionLost }
+        XCTAssertTrue(lost)
+        XCTAssertNil(model.timelinePlaceholder)
+        XCTAssertEqual(model.channelStatusKey, "conversation.status_connection_lost")
+    }
+
+    func testExplicitTryAgainMayOfferSignInWhilePollsDoNot() async throws {
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        let model = fastPollingModel(try scope(), transport)
+        defer { model.clear() }
+        model.startSyncLoop()
+        _ = await waitUntil { !model.messages.isEmpty }
+        await transport.failSync(.unauthorized)
+        _ = await waitUntil { model.connectionLost }
+        // The member taps the header refresh between two polls.
+        var before = 0
+        var tapped = false
+        for _ in 0..<500 where !tapped {
+            before = await transport.syncPrompts.count
+            if !model.isSyncing {
+                model.reload()
+                tapped = true
+            } else {
+                try? await Task.sleep(nanoseconds: 1_000_000)
+            }
+        }
+        XCTAssertTrue(tapped)
+        let asked = await waitUntil { await transport.syncPrompts.count > before }
+        XCTAssertTrue(asked)
+        let prompts = await transport.syncPrompts
+        XCTAssertTrue(prompts[before...].contains(true), "the member's own tap may open the sign-in sheet")
+        XCTAssertTrue(model.isSyncLoopRunning, "only one loop keeps polling after the tap")
+    }
+
+    func testNoSecondLoadWhileTheFirstIsPendingOrInFlight() async throws {
+        let transport = GatedConversationTransport()
+        let model = ChannelConversationModel(scope: try scope(), transport: transport)
+        defer { model.clear() }
+        model.startSyncLoop()
+        // Tapped before the loop task even ran.
+        model.reload()
+        let entered = await waitUntil { await transport.bootstrapCalls == 1 }
+        XCTAssertTrue(entered)
+        // Tapped, pushed and called again while the first load waits on the sign-in sheet.
+        model.reload()
+        let again = await model.bootstrap()
+        XCTAssertFalse(again)
+        let refreshed = await model.refreshSync(allowsSignInPrompt: true)
+        XCTAssertFalse(refreshed)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let loads = await transport.bootstrapCalls
+        XCTAssertEqual(loads, 1, "a second sign-in would collide with the open one")
+        XCTAssertFalse(model.loadFailed, "no false failure behind the open sign-in sheet")
+
+        await transport.releaseBootstrap()
+        let loaded = await waitUntil { !model.messages.isEmpty }
+        XCTAssertTrue(loaded)
+        let finalLoads = await transport.bootstrapCalls
+        XCTAssertEqual(finalLoads, 1)
+    }
+
+    func testLoopCancelledBeforeItRanNeitherLoadsNorDropsTheDeferredStop() async throws {
+        let transport = GatedConversationTransport()
+        let model = ChannelConversationModel(scope: try scope(), transport: transport)
+        defer { model.clear() }
+        // Start, leave and come back before any loop task has run.
+        model.startSyncLoop()
+        model.setForeground(false)
+        model.setForeground(true)
+        let entered = await waitUntil { await transport.bootstrapCalls == 1 }
+        XCTAssertTrue(entered)
+        try? await Task.sleep(nanoseconds: 50_000_000)
+        let loads = await transport.bootstrapCalls
+        XCTAssertEqual(loads, 1, "the cancelled loop started a load of its own")
+
+        // Leaving during the replacement's first load still defers the stop instead of cancelling the sign-in.
+        model.setForeground(false)
+        XCTAssertTrue(model.isSyncLoopRunning)
+        await transport.releaseBootstrap()
+        let finished = await waitUntil { await transport.bootstrapsFinished == 1 }
+        XCTAssertTrue(finished)
+        let cancelled = await transport.bootstrapSawCancellation
+        XCTAssertFalse(cancelled)
+        let stopped = await waitUntil { !model.isSyncLoopRunning }
+        XCTAssertTrue(stopped)
+    }
+
+    func testSendFailureStaysOnTheMessageRow() async throws {
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        let model = ChannelConversationModel(scope: try scope(), transport: transport)
+        defer { model.clear() }
+        await model.bootstrap()
+        await transport.failSends(true)
+        model.composerText = "Bonjour"
+        await model.sendComposerMessage()
+        XCTAssertEqual(model.messages.last?.deliveryStatus, .failed)
+        XCTAssertNil(model.channelStatusKey, "a failed send is not a channel problem")
+        XCTAssertFalse(model.connectionLost)
+        XCTAssertTrue(model.isComposerAvailable)
+    }
+
+    /// The shared conversation-state copy (the same table drives the Android client).
+    func testConversationStateCopyMatchesTheSharedTable() throws {
+        let table: [String: [String: String]] = [
+            "conversation.status_connecting": ["fr": "Chargement des messages…", "en": "Loading messages…"],
+            "conversation.load_failed": ["fr": "Impossible de charger les messages.", "en": "Couldn’t load messages."],
+            "conversation.load_retry": ["fr": "Réessayer", "en": "Try again"],
+            "conversation.status_connection_lost": ["fr": "Connexion perdue. Nouvel essai en cours…",
+                                                    "en": "Connection lost. Retrying…"],
+            "conversation.empty_timeline": ["fr": "Aucun message dans ce salon pour l’instant.",
+                                            "en": "No messages in this channel yet."],
+            "conversation.delivery_failed": ["fr": "Échec de l’envoi. Touchez pour réessayer.",
+                                             "en": "Not sent. Tap to retry."],
+        ]
+        let shown = Array(table.keys) + ["conversation.status_secure_transport_required", "conversation.sync_refresh"]
         for language in ["fr", "en"] {
             let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"), language)
             let bundle = try XCTUnwrap(Bundle(path: path))
-            for key in keys {
+            for (key, values) in table {
+                XCTAssertEqual(bundle.localizedString(forKey: key, value: nil, table: nil), values[language], "\(language) \(key)")
+            }
+            for key in shown {
                 let value = bundle.localizedString(forKey: key, value: nil, table: nil)
                 XCTAssertNotEqual(value, key, "\(language) lacks \(key)")
-                for jargon in ["Matrix", "sync", "Sync", "file locale", "queued"] {
+                for jargon in ["Matrix", "sync", "Sync", "room", "Room", "queued", "file locale"] {
                     XCTAssertFalse(value.contains(jargon), "\(language) \(key): \(value)")
                 }
             }
@@ -181,6 +353,14 @@ final class ConversationSceneLifecycleTests: XCTestCase {
     }
 
     // MARK: Helpers
+
+    private func fastPollingModel(_ scope: ChannelConversationScope,
+                                  _ transport: GatedConversationTransport) -> ChannelConversationModel {
+        let model = ChannelConversationModel(scope: scope, transport: transport)
+        model.pollIntervalNanoseconds = 10_000_000
+        model.maxPollIntervalNanoseconds = 80_000_000
+        return model
+    }
 
     private func scope() throws -> ChannelConversationScope {
         let channel = WorkspaceChannel(id: "22222222-2222-4222-8222-222222222222", kind: .text, name: "general",
@@ -201,13 +381,17 @@ final class ConversationSceneLifecycleTests: XCTestCase {
 
 /// Holds each room load until released, like a sign-in sheet waiting on the member; cancellation ends it, as
 /// cancelling the sheet does.
-private actor GatedConversationTransport: ChannelConversationTransport {
+actor GatedConversationTransport: ChannelConversationTransport {
     nonisolated let ownUserId = "@member:community.kodera.test"
     private let roomId = "!general:community.kodera.test"
     private(set) var bootstrapCalls = 0
     private(set) var bootstrapsFinished = 0
     private(set) var bootstrapSawCancellation = false
     private(set) var syncCalls = 0
+    /// Whether each live update was allowed to open the sign-in sheet.
+    private(set) var syncPrompts: [Bool] = []
+    private var syncFailure: MatrixClientFailure?
+    private var sendsFail = false
     private var releasedBootstraps = 0
     private var holdsBootstrap = true
     private var bootstrapFailure: MatrixClientFailure?
@@ -217,6 +401,8 @@ private actor GatedConversationTransport: ChannelConversationTransport {
     func stopHolding() { holdsBootstrap = false }
     func failBootstrap(_ failure: MatrixClientFailure?) { bootstrapFailure = failure }
     func emptyRoom() { welcomeMessages = false }
+    func failSync(_ failure: MatrixClientFailure?) { syncFailure = failure }
+    func failSends(_ fail: Bool) { sendsFail = fail }
 
     func bootstrapRoom(organisationId: String, channelId: String)
         async throws(MatrixClientFailure) -> (roomId: String, initialBatch: MatrixSyncBatch) {
@@ -243,7 +429,13 @@ private actor GatedConversationTransport: ChannelConversationTransport {
     }
 
     func syncRoom(roomId: String, since: String?) async throws(MatrixClientFailure) -> MatrixSyncBatch {
+        try await syncRoom(roomId: roomId, since: since, allowsSignInPrompt: true)
+    }
+
+    func syncRoom(roomId: String, since: String?, allowsSignInPrompt: Bool) async throws(MatrixClientFailure) -> MatrixSyncBatch {
         syncCalls += 1
+        syncPrompts.append(allowsSignInPrompt)
+        if let syncFailure { throw syncFailure }
         var batch = MatrixSyncBatch(nextBatch: "s\(syncCalls + 1)", roomEvents: [:])
         batch.plaintextAllowedRooms = [roomId]
         return batch
@@ -255,7 +447,10 @@ private actor GatedConversationTransport: ChannelConversationTransport {
         async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] { [] }
 
     func sendMessage(roomId: String, transactionId: String, body: String, replyToEventId: String?,
-                     attachments: [AttachmentMetadataRef]) async throws(MatrixClientFailure) -> String { "$sent" }
+                     attachments: [AttachmentMetadataRef]) async throws(MatrixClientFailure) -> String {
+        if sendsFail { throw .serviceUnavailable }
+        return "$sent"
+    }
 
     func editMessage(roomId: String, transactionId: String, targetEventId: String, newBody: String)
         async throws(MatrixClientFailure) -> String { "$edit" }
