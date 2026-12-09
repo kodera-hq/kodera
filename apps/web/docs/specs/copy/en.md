@@ -183,6 +183,7 @@ translates it key for key. CI fails when a key exists in one file and not the ot
 | `console.login.handoff.action-continue` | Continue |
 | `console.login.handoff.error-blocked` | Your browser blocked the redirect. Select "Continue", or allow redirects for this site. |
 | `console.login.handoff.a11y-redirecting` | Redirecting. |
+| `console.login.handoff.android-return-failed` | Sign-in did not finish in Kodera. Close this tab, return to the Kodera app and tap Retry. If you did not cancel sign-in, check that Kodera can open supported links in your device settings. |
 
 ### 3.4 `mfa`
 

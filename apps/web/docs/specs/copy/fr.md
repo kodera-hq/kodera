@@ -188,6 +188,7 @@ when a key is present here and missing there, or present in one language and not
 | `console.login.handoff.action-continue` | Continuer |
 | `console.login.handoff.error-blocked` | La redirection a été bloquée par votre navigateur. Cliquez sur « Continuer », ou autorisez les redirections pour ce site. |
 | `console.login.handoff.a11y-redirecting` | Redirection en cours. |
+| `console.login.handoff.android-return-failed` | La connexion n’a pas abouti dans Kodera. Fermez cet onglet, revenez dans l’application Kodera et appuyez sur Réessayer. Si vous n’avez pas annulé la connexion, vérifiez que Kodera peut ouvrir les liens compatibles dans les réglages de l’appareil. |
 
 ### 3.4 `mfa`
 

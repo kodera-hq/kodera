@@ -250,7 +250,8 @@ class NativeCallCoordinator(
         when (failure.reason) {
             MatrixClientError.NOT_FOUND, MatrixClientError.FORBIDDEN, MatrixClientError.UNAUTHORIZED,
             MatrixClientError.PLAINTEXT_FORBIDDEN, MatrixClientError.PROTOCOL_VIOLATION,
-            MatrixClientError.SIGNED_OUT, MatrixClientError.IDENTITY_UNAVAILABLE -> revoke()
+            MatrixClientError.SIGNED_OUT, MatrixClientError.IDENTITY_UNAVAILABLE,
+            MatrixClientError.SSO_CALLBACK_UNAVAILABLE -> revoke()
             else -> { companionSince = null; companionCursorRevision += 1 }
         }
     }

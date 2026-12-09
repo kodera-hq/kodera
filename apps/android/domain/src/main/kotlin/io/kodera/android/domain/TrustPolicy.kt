@@ -33,7 +33,7 @@ object NativeAuthCallback {
 
 /** A bearer SSO grant requires a verified HTTPS App Link; it has no PKCE binding. */
 object MatrixSsoCallback {
-    const val APP_LINK_URI = "https://app.kodera.io/espace/callback"
+    const val APP_LINK_URI = "https://app.kodera.io/espace/callback/android"
 }
 
 data class EnvironmentTrust(

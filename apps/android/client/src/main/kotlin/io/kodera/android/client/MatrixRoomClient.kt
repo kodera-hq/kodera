@@ -1383,7 +1383,8 @@ class MatrixRoomClient private constructor(
 
         // A bearer loginToken has no PKCE binding. Release requests use only the exact HTTPS
         // App Link: Android verifies domain ownership against the installed signing certificate.
-        // Missing verification leaves the callback in the browser; never retry via a private scheme.
+        // Android 12+ sends unverified links to the browser; older versions may show a chooser.
+        // Never retry via a private scheme. The dedicated path leaves web sign-in in the browser.
         private fun validatedSsoCallback(value: String, error: MatrixClientError, loopback: LoopbackPolicy): URI {
             if (value.length > 4096) throw MatrixClientException(error)
             try {
@@ -1392,7 +1393,7 @@ class MatrixRoomClient private constructor(
                 val base = value.substringBefore('?')
                 if (loopback.admitsLoopback && base == SignInConfiguration.REDIRECT_URI) return uri
                 if (uri.scheme != "https" || base != DEFAULT_SSO_CALLBACK_URI ||
-                    uri.rawPath != "/espace/callback" || uri.host != "app.kodera.io"
+                    uri.rawPath != "/espace/callback/android" || uri.host != "app.kodera.io"
                 ) throw MatrixClientException(error)
                 IssuerAdmission.validateOrigin("${uri.scheme}://${uri.rawAuthority}", LoopbackPolicy.REFUSE)
                 return uri

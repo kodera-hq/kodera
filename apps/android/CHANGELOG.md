@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep Android conversation sign-in separate from web sign-in, show interrupted sign-in after returning from the browser, and wait for Retry before opening sign-in again. End calls cleanly when sign-in cannot finish. Release conversation callbacks use the verified HTTPS `/espace/callback/android` link; local callbacks remain debug-only.
+
 - Expose failed-message retry as an accessible button and keep it disabled until the channel can send again, so retries during connection loss stay available after recovery.
 
 - Clear the conversation connection notice on recovery, keep sends and reactions from changing it, provide one retry control per failed message, and retry a failed conversation load on returning to the app. Align French conversation apostrophes with the shared copy.
@@ -72,8 +74,6 @@ Status: Kodera for Android is in development; no store release is recorded here.
 ## Unreleased
 
 ### Fixed
-
-- Protect release conversation sign-in with the verified HTTPS App Link at `/espace/callback`. Local callbacks remain debug-only. An interrupted browser return explains how to allow supported links and offers Try again.
 
 - Verify and sign emergency frames on Android 8 to 12, whose platform provider has no Ed25519: the platform provider is used where it has Ed25519 and a bundled BouncyCastle lightweight implementation otherwise, with the same RFC 8032 bytes either way.
 

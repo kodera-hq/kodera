@@ -27,7 +27,7 @@ python3 scripts/ci/check-app-resources.py .
 bash scripts/ci/check-app-resources.selftest.sh
 ```
 
-After the build, CI also runs it with `--merged` on the merged debug manifest and `--merged-release` on the merged release manifest (`app/build/intermediates/merged_manifest/{debug,release}/`). Each refuses any permission or exported component a dependency brings outside an explicit allowlist, and a merged `<application>` that allows backup or cleartext, drops the backup rules, or names a network security configuration other than the debug loopback one (release: none). AppAuth's `RedirectUriReceiverActivity` is allowlisted as an `<activity>` (never an `<activity-alias>`, never with a `targetActivity`) with exactly VIEW, DEFAULT and BROWSABLE: one filter for the PKCE `io.kodera.app` scheme and one auto-verified HTTPS filter for `app.kodera.io/espace/callback`. `--merged-release` also refuses `android:debuggable` and `android:testOnly` unless absent or `"false"`. The step after it prints a summary of both manifests, pass or fail. Adding a component updates that allowlist in the same change.
+After the build, CI also runs it with `--merged` on the merged debug manifest and `--merged-release` on the merged release manifest (`app/build/intermediates/merged_manifest/{debug,release}/`). Each refuses any permission or exported component a dependency brings outside an explicit allowlist, and a merged `<application>` that allows backup or cleartext, drops the backup rules, or names a network security configuration other than the debug loopback one (release: none). AppAuth's `RedirectUriReceiverActivity` is allowlisted as an `<activity>` (never an `<activity-alias>`, never with a `targetActivity`) with exactly VIEW, DEFAULT and BROWSABLE: one filter for the PKCE `io.kodera.app` scheme and one auto-verified HTTPS filter for `app.kodera.io/espace/callback/android`. `--merged-release` also refuses `android:debuggable` and `android:testOnly` unless absent or `"false"`. The step after it prints a summary of both manifests, pass or fail. Adding a component updates that allowlist in the same change.
 
 That a release build admits no plain-HTTP loopback or private-scheme conversation SSO callback and carries no development issuer is a host test, `app/src/testRelease` (`DevelopmentBuildReleaseTests`, run by `testReleaseUnitTest`), not a source-text rule. `SessionStorageTests` ties the sealed store's path to the backup and transfer rules the same way.
 
@@ -91,9 +91,9 @@ Source checks, host tests, unsigned builds, simulators and physical-device tests
 
 ## Conversation sign-in App Link
 
-Release conversation sign-in uses `https://app.kodera.io/espace/callback`,
+Release conversation sign-in uses `https://app.kodera.io/espace/callback/android`,
 which the Community stack admits through its existing HTTPS app-origin grant.
 The operator must configure the release signing fingerprint and serve the
-association on that exact host; see [Community Android sign-in](../../../../deploy/community/README.md#android-conversation-sign-in).
+association on that exact host; see [Community Android sign-in](../../../deploy/community/README.md#android-conversation-sign-in).
 The debug `DevelopmentBuild` alone selects the private-scheme callback for local
 development. Core OIDC sign-in continues to use its PKCE-bound private scheme.

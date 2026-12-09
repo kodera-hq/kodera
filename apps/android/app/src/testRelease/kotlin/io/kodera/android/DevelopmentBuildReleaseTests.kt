@@ -15,6 +15,10 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Test
+import java.io.File
+import java.net.URI
+import javax.xml.parsers.DocumentBuilderFactory
+import org.w3c.dom.Element
 
 /**
  * Runs against the release source set only (`testReleaseUnitTest`): a release build never admits
@@ -46,6 +50,30 @@ class DevelopmentBuildReleaseTests {
             AppAuthChecks.checkMatrixSsoRequest(request.copy(callbackUri =
                 SignInConfiguration.REDIRECT_URI + "?state=$state"), DevelopmentBuild.loopback)
         }
+    }
+
+    @Test fun testTheVerifiedAndroidFilterDoesNotClaimTheWebSignInCallback() {
+        val document = DocumentBuilderFactory.newInstance().apply { isNamespaceAware = true }
+            .newDocumentBuilder().parse(File("src/main/AndroidManifest.xml"))
+        val data = document.getElementsByTagName("data")
+        val android = url("http", "schemas.android.com") + "/apk/res/android"
+        val httpsLinks = (0 until data.length).map { data.item(it) as Element }
+            .filter { it.getAttributeNS(android, "scheme") == "https" }
+        assertEquals(1, httpsLinks.size)
+        val link = httpsLinks.single()
+        val filter = link.parentNode as Element
+        assertEquals("true", filter.getAttributeNS(android, "autoVerify"))
+        assertFalse(link.hasAttributeNS(android, "pathPrefix"))
+        assertFalse(link.hasAttributeNS(android, "pathPattern"))
+        fun matches(value: String): Boolean {
+            val uri = URI(value)
+            return uri.scheme == link.getAttributeNS(android, "scheme") &&
+                uri.host == link.getAttributeNS(android, "host") &&
+                uri.rawPath == link.getAttributeNS(android, "path")
+        }
+        assertEquals("/espace/callback/android", link.getAttributeNS(android, "path"))
+        assertEquals(true, matches(DevelopmentBuild.matrixSsoCallbackUri))
+        assertFalse(matches(url("https", "app.kodera.io") + "/espace/callback?state=web&loginToken=web-grant"))
     }
 
     @Test fun testAReleaseBuildGivenLoopbackValuesIsUnconfigured() {

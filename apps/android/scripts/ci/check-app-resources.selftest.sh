@@ -726,7 +726,7 @@ fresh; replace $M/AndroidManifest.xml 'android:autoVerify="true"' 'android:autoV
 expect_refusal "SSO App Link without verification" 1 "AndroidManifest.xml must declare the exact verified SSO App Link"
 fresh; replace $M/AndroidManifest.xml 'android:host="app.kodera.io"' 'android:host="evil.test"'
 expect_refusal "SSO App Link on another host" 1 "AndroidManifest.xml must declare the exact verified SSO App Link"
-fresh; replace $M/AndroidManifest.xml 'android:path="/espace/callback"' 'android:pathPrefix="/espace/callback"'
+fresh; replace $M/AndroidManifest.xml 'android:path="/espace/callback/android"' 'android:pathPrefix="/espace/callback/android"'
 expect_refusal "SSO App Link with a wider path" 1 "AndroidManifest.xml must declare the exact verified SSO App Link"
 
 # ── --merged: the manifest AGP merged from every dependency ────────────────
@@ -758,7 +758,7 @@ merged_fresh; replace $F 'android:autoVerify="true"' 'android:autoVerify="false"
 expect_merged_refusal "SSO App Link loses verification during merge" 1 "merged manifest must retain the exact verified SSO App Link"
 merged_fresh; replace $F 'android:host="app.kodera.io"' 'android:host="evil.test"'
 expect_merged_refusal "SSO App Link changes host during merge" 2 "merged manifest must retain the exact verified SSO App Link"
-merged_fresh; replace $F 'android:path="/espace/callback"' 'android:pathPrefix="/espace/callback"'
+merged_fresh; replace $F 'android:path="/espace/callback/android"' 'android:pathPrefix="/espace/callback/android"'
 expect_merged_refusal "SSO App Link path widened during merge" 2 "merged manifest must retain the exact verified SSO App Link"
 
 merged_fresh; run_merged

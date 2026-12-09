@@ -194,12 +194,18 @@ to the Apple Team ID prefix and signing certificate fingerprints of your signed
 
 ### Android conversation sign-in
 
-The release Android client returns bearer SSO grants only to
-`https://app.kodera.io/espace/callback`. This uses the existing Synapse
-`<KODERA_APP_ORIGIN>/espace/callback` whitelist entry: set `KODERA_APP_ORIGIN`
-to `https://app.kodera.io` on the stack serving that client. No private-scheme
-Synapse whitelist entry is needed or permitted. The separate Core OIDC
-private-scheme callback carries a PKCE-bound code, not an SSO bearer grant.
+The official release Android client returns bearer SSO grants only to
+`https://app.kodera.io/espace/callback/android`. The manifest claims this exact
+sub-path, leaving the web sign-in return `/espace/callback` in the browser.
+Synapse prefix-matches the existing `<KODERA_APP_ORIGIN>/espace/callback`
+whitelist entry; no additional grant is needed. On the **Kodera-operated split
+topology**, `KODERA_APP_ORIGIN=https://app.kodera.io` admits this return.
+`KODERA_APP_ORIGIN` is valid only with `KODERA_TOPOLOGY=split`. Self-hosters must
+keep their own web origin, never point this value at a host they do not operate.
+Per-deployment hosts in the official Android build are Planned; self-host builds
+must change the registered host and validation pins together as described below.
+No private-scheme Synapse whitelist entry is needed or permitted. The separate
+Core OIDC private-scheme callback carries a PKCE-bound code, not an SSO bearer grant.
 
 The operator of **app.kodera.io** must serve the direct HTTPS
 `/.well-known/assetlinks.json` response from the Community API with no redirect.
@@ -209,7 +215,14 @@ above; never publish debug fingerprints or commit signing material. The empty
 `.env.example` value is intentional. Both Caddy topologies already route the
 association endpoint; when the app web host is separate, proxy that exact
 endpoint to the API there too. Association on the API host alone does not
-verify app.kodera.io. A self-host build using a different app host must change
+verify app.kodera.io. Publish signing-fingerprint rotations before distributing
+builds signed with the new key. The web host must serve the Android sub-path
+through the web client's dedicated fallback route (or an equivalent static page),
+never the web sign-in callback. That page discards the query and asks the member
+to return to the app and tap Retry without exchanging or forwarding the grant.
+Redact query strings for this callback at every access-log and CDN layer: the
+browser fallback necessarily sends the one-use bearer grant to this HTTPS host.
+A self-host build using a different app host must change
 the registered `MatrixSsoCallback.APP_LINK_URI`, manifest host and validation
 pins together, and configure that same HTTPS app origin and association.
 
@@ -217,9 +230,11 @@ After installing a release-signed build, follow the [Android App Links verificat
 `adb shell pm verify-app-links --re-verify io.kodera.app` then
 `adb shell pm get-app-links io.kodera.app` (Android 12+): app.kodera.io must
 report `verified`. Check both successful conversation sign-in and the case
-where supported-link handling is disabled. Without verification the return
-stays in the browser; closing it or returning with Back shows the interrupted
-sign-in message and Try again. If no browser result arrives, the existing
+where supported-link handling is disabled. On Android 12+ an unverified return
+stays in the browser; Android 8–11 may show an app chooser, so verification is
+required and choosing another app carries a residual bearer-grant interception risk.
+Closing the browser tab or returning with Back shows the interrupted sign-in
+message and Try again in Kodera. If no browser result arrives, the existing
 10-minute watchdog ends the wait. There is no custom-scheme fallback in
 release. A host test or unsigned build does not prove device verification.
 

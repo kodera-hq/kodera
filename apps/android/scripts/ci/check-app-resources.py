@@ -193,7 +193,7 @@ PROFILE_ACTIONS = ("INSTALL_PROFILE", "SKIP_FILE", "SAVE_PROFILE", "BENCHMARK_OP
 # elements, each the exact set of its attributes: one allowed scheme per
 # filter, never a blanket pass for any <data>.
 SSO_RECEIVER = "net.openid.appauth.RedirectUriReceiverActivity"
-APP_LINK_DATA = frozenset({frozenset({("scheme", "https"), ("host", "app.kodera.io"), ("path", "/espace/callback")})})
+APP_LINK_DATA = frozenset({frozenset({("scheme", "https"), ("host", "app.kodera.io"), ("path", "/espace/callback/android")})})
 VIEW_ACTIONS = {"android.intent.action.VIEW"}
 VIEW_CATEGORIES = {"android.intent.category.DEFAULT", "android.intent.category.BROWSABLE"}
 REDIRECT_DATA = frozenset({frozenset({("scheme", "io.kodera.app")})})

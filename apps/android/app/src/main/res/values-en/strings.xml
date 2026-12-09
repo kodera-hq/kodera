@@ -346,7 +346,7 @@
     <string name="conversation_companion_audio_badge">Companion text chat for audio channel</string>
     <string name="conversation_status_connecting">Loading messages…</string>
     <string name="conversation_status_refresh_failed">Connection lost. Retrying…</string>
-    <string name="conversation_signin_return_failed">Sign-in did not return to Kodera. Check that Kodera can open supported links in your phone settings, then try again.</string>
+    <string name="conversation_signin_return_failed">Sign-in did not finish in Kodera. If you did not cancel it, check that Kodera can open supported links in your device settings, then try again.</string>
     <string name="conversation_load_error">Couldn\'t load messages.</string>
     <string name="conversation_empty_timeline">No messages in this channel yet.</string>
     <string name="conversation_composer_placeholder">Write a message…</string>
