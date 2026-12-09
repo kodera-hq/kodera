@@ -8,8 +8,8 @@
 # count keeps each mutation surgical, so a case cannot pass on a message some
 # other guard happened to print.
 #
-# Each case mutates a COPY of App/, Config/, project.yml and the Swift package
-# manifests and sources in a scratch directory, never the tree.
+# Each case mutates a COPY of App/, AppTests/, Config/, project.yml and the Swift
+# package manifests and sources in a scratch directory, never the tree.
 
 set -euo pipefail
 
@@ -103,7 +103,9 @@ run() {
 fresh() {
   if [ -d "$work/App" ]; then rm -r -- "$work/App"; fi
   if [ -d "$work/Config" ]; then rm -r -- "$work/Config"; fi
+  if [ -d "$work/AppTests" ]; then rm -r -- "$work/AppTests"; fi
   cp -R "$root/App" "$work/App"
+  cp -R "$root/AppTests" "$work/AppTests"
   mkdir "$work/Config"
   # Tracked files only: a developer's untracked Local.xcconfig is not under test.
   cp "$root/Config/Kodera.xcconfig" "$root/Config/Local.xcconfig.example" "$root/Config/ExportOptions.plist" "$work/Config/"
@@ -735,6 +737,69 @@ PY
 expect_refusal "foreign teamID in Config/ExportOptions.plist" 1 \
   "Config/ExportOptions.plist must bind method = app-store-connect and teamID = UF5852SF57"
 
+# ── snapshot references and the snapshot library ────────────────────────────
+# A synthetic reference keeps these cases independent of the recorded ones.
+reference="AppTests/Snapshots/__Snapshots__/SelfTest/testReference.dark.png"
+# write_reference [CHUNK_TYPE|truncated] — a clean 2x2 RGB PNG, optionally with
+# one ancillary chunk after IHDR (valid CRC), or cut short.
+write_reference() {
+  python3 - "$work/$reference" "${1:-}" <<'PY'
+import pathlib, struct, sys, zlib
+path, extra = pathlib.Path(sys.argv[1]), sys.argv[2]
+def chunk(ctype, data):
+    return struct.pack(">I", len(data)) + ctype + data + struct.pack(">I", zlib.crc32(ctype + data))
+ihdr = chunk(b"IHDR", struct.pack(">IIBBBBB", 2, 2, 8, 2, 0, 0, 0))
+pixels = chunk(b"IDAT", zlib.compress((b"\x00" + b"\x08\x09\x0a" * 2) * 2)) + chunk(b"IEND", b"")
+middle = chunk(extra.encode(), b"Software\x00recorder") if extra and extra != "truncated" else b""
+raw = b"\x89PNG\r\n\x1a\n" + ihdr + middle + pixels
+path.parent.mkdir(parents=True, exist_ok=True)
+path.write_bytes(raw[:-6] if extra == "truncated" else raw)
+PY
+}
+
+fresh; write_reference
+expect_clean "a clean snapshot reference passes"
+
+for chunk_type in tEXt iTXt zTXt eXIf caBX dSIG; do
+  fresh; write_reference "$chunk_type"
+  expect_refusal "a snapshot reference carrying the $chunk_type chunk" 1 \
+    "$reference carries a $chunk_type chunk, which the repository refuses; re-record it through KoderaSnapshot, which strips it"
+done
+
+fresh; write_reference truncated
+expect_refusal "a truncated snapshot reference" 1 "$reference is not a well-formed PNG; re-record it"
+
+# edit_project OLD NEW — replaces exactly one occurrence in the copied project.yml.
+edit_project() {
+  python3 - "$work/project.yml" "$1" "$2" <<'PY'
+import sys
+path, old, new = sys.argv[1:]
+text = open(path, encoding="utf-8").read()
+if text.count(old) != 1:
+    sys.exit(f"edit_project: {old!r} occurs {text.count(old)} times in project.yml")
+open(path, "w", encoding="utf-8").write(text.replace(old, new))
+PY
+}
+
+fresh; edit_project $'      - package: KoderaAuth\n  KoderaAppTests:' $'      - package: KoderaAuth\n      - package: SnapshotTesting\n  KoderaAppTests:'
+expect_refusal "the snapshot library linked into the app target" 1 \
+  "project.yml links SnapshotTesting into the Kodera app target; it is a KoderaAppTests-only dependency"
+
+fresh; edit_project "    exactVersion: 1.19.7" "    from: 1.19.7"
+expect_refusal "a remote package pinned by a range" 1 \
+  "project.yml package SnapshotTesting must be pinned with exactVersion only"
+
+fresh; edit_project "        product: SnapshotTesting" "        product: InlineSnapshotTesting"
+expect_refusal "the inline snapshot product" 1 \
+  "project.yml names InlineSnapshotTesting; only the SnapshotTesting product is approved"
+
+fresh; printf '\n# InlineSnapshotTesting is not used.\n' >> "$work/project.yml"
+expect_clean "project.yml may name an unused product in a comment"
+
+fresh; edit_project $'        excludes:\n          - "**/__Snapshots__/**"\n' ""
+expect_refusal "snapshot references copied into the test bundle" 1 \
+  "project.yml KoderaAppTests sources must exclude \"**/__Snapshots__/**\", or two suites recording the same file name fail the build"
+
 # ── could not look ─────────────────────────────────────────────────────────
 # expect_unreadable LABEL — after the mutation was applied.
 expect_unreadable() {
@@ -775,6 +840,6 @@ fresh
 expect_clean "the copy passes again once restored"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=136
+expected_cases=149
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

@@ -35,7 +35,15 @@ Xcode does not fail a build on any of these, and each ships silently:
   billing address in App/**/*.swift, project.yml or the Swift packages; and
   any call in App/ that opens a page outside the app (openURL, Link, a web
   view). The app is a companion: it sells nothing, and sign-in, inside
-  KoderaAuth, is the only page it opens in a browser.
+  KoderaAuth, is the only page it opens in a browser;
+- a snapshot reference PNG under AppTests/**/__Snapshots__/ that is not a
+  well-formed PNG, or that carries a text, EXIF, provenance or signature chunk
+  (the chunks the repository's vendor-attribution check refuses);
+- a remote Swift package in project.yml not pinned with exactVersion, the
+  snapshot library linked into the Kodera app target, its
+  InlineSnapshotTesting or SnapshotTestingCustomDump products, or a
+  KoderaAppTests source entry that copies __Snapshots__ references into the
+  test bundle.
 
 Usage: check-app-resources.py [REPOSITORY_ROOT]   (default: .)
 Exit 0: clean. Exit 1: findings, one `::error::` line each. Exit 2: an input
@@ -102,6 +110,14 @@ RELEASE_OVERRIDE_LINE = re.compile(r"^KODERA_DEV_ISSUER\[config=Release\][ \t]*=
 # Deployment settings live in these two files, and in the untracked Config/Local.xcconfig.
 ALLOWED_XCCONFIG = {"Config/Kodera.xcconfig", "Config/Local.xcconfig"}
 SKIPPED_DIRECTORIES = {".git", ".build", ".swiftpm", "DerivedData"}
+# The ancillary PNG chunks .github/scripts/check-vendor-attribution.py refuses
+# (FORBIDDEN_CHUNKS). Refusing them here too fails a recording locally, before
+# the repository check sees it.
+FORBIDDEN_PNG_CHUNKS = (b"tEXt", b"iTXt", b"zTXt", b"eXIf", b"caBX", b"dSIG")
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+SNAPSHOT_PACKAGE = "SnapshotTesting"
+SNAPSHOT_EXCLUDE = re.compile(r"""^ {10}- ["']?\*\*/__Snapshots__/\*\*["']?[ \t]*$""", re.MULTILINE)
+UNUSED_SNAPSHOT_PRODUCTS = re.compile(r"\b(?:InlineSnapshotTesting|SnapshotTestingCustomDump)\b")
 
 # Deployment values written into app code. Each is matched on the whole file,
 # so a call split over several lines is still read.
@@ -332,6 +348,68 @@ def association_findings(root):
     return errors
 
 
+def png_chunk_types(raw):
+    """Chunk types in file order, or None when the bytes are not a well-formed PNG."""
+    if raw[:8] != PNG_SIGNATURE:
+        return None
+    types, pos = [], 8
+    while pos + 12 <= len(raw):
+        length, ctype = struct.unpack(">I4s", raw[pos : pos + 8])
+        end = pos + 12 + length
+        if end > len(raw) or zlib.crc32(raw[pos + 4 : pos + 8 + length]) != struct.unpack(">I", raw[end - 4 : end])[0]:
+            return None
+        types.append(ctype)
+        pos = end
+        if ctype == b"IEND":
+            return types if pos == len(raw) else None
+    return None
+
+
+def snapshot_reference_findings(root):
+    """Snapshot references are well-formed PNGs without metadata chunks."""
+    errors = []
+    tests = root / "AppTests"
+    for path in sorted(tests.glob("**/__Snapshots__/**/*.png")):
+        relative = path.relative_to(root).as_posix()
+        types = png_chunk_types(read_bytes(path))
+        if types is None:
+            errors.append(f"{relative} is not a well-formed PNG; re-record it")
+            continue
+        for ctype in FORBIDDEN_PNG_CHUNKS:
+            if ctype in types:
+                errors.append(f"{relative} carries a {ctype.decode()} chunk, which the repository refuses; "
+                              "re-record it through KoderaSnapshot, which strips it")
+    return errors
+
+
+def snapshot_dependency_findings(root):
+    """The snapshot library is pinned, test-only, and its references stay out of the bundle."""
+    errors = []
+    project = read_bytes(root / "project.yml").decode("utf-8", "replace")
+    active = "\n".join(line.split("#", 1)[0].rstrip() for line in project.splitlines()) + "\n"
+    packages = re.search(r"^packages:\n(.*?)(?=^\S|\Z)", active, re.MULTILINE | re.DOTALL)
+    for name, body in re.findall(r"^  (\w+):\n((?:(?: {4,}.*)?\n)*)", packages.group(1) if packages else "", re.MULTILINE):
+        if "url:" not in body:
+            continue
+        versions = re.findall(r"^    (exactVersion|version|from|minorVersion|majorVersion|minVersion|maxVersion|branch|revision):",
+                              body, re.MULTILINE)
+        if versions != ["exactVersion"]:
+            errors.append(f"project.yml package {name} must be pinned with exactVersion only")
+    app = re.search(r"^  Kodera:\n(.*?)(?=^  \S|\Z)", active, re.MULTILINE | re.DOTALL)
+    if app and re.search(rf"\b{SNAPSHOT_PACKAGE}\b", app.group(1)):
+        errors.append(f"project.yml links {SNAPSHOT_PACKAGE} into the Kodera app target; it is a KoderaAppTests-only dependency")
+    unused = UNUSED_SNAPSHOT_PRODUCTS.search(active)
+    if unused:
+        errors.append(f"project.yml names {unused.group(0)}; only the SnapshotTesting product is approved")
+    tests = re.search(r"^  KoderaAppTests:\n(.*?)(?=^  \S|\Z)", active, re.MULTILINE | re.DOTALL)
+    entry = re.search(r"^      - path: AppTests\n((?: {8,}.*\n)*)", tests.group(1) if tests else "", re.MULTILINE)
+    if not entry or not re.search(r"^        excludes:\n(?: {10}- .*\n)*", entry.group(1), re.MULTILINE) \
+            or not SNAPSHOT_EXCLUDE.search(entry.group(1)):
+        errors.append('project.yml KoderaAppTests sources must exclude "**/__Snapshots__/**", '
+                      "or two suites recording the same file name fail the build")
+    return errors
+
+
 def _paeth(a, b, c):
     p = a + b - c
     pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
@@ -534,6 +612,8 @@ def findings(root):
     errors += stray_setting_findings(root)
     errors += association_findings(root)
     errors += app_icon_findings(root)
+    errors += snapshot_reference_findings(root)
+    errors += snapshot_dependency_findings(root)
 
     pin = read_json(app / "Generated/TokenProvenance.json")
     tokens = app / "Generated/KoderaTokens.swift"

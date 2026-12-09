@@ -10,6 +10,12 @@ packages:
     path: packages/KoderaClient
   KoderaAuth:
     path: packages/KoderaAuth
+  # Test-only: linked by KoderaAppTests alone, never by the Kodera app target.
+  # Approved test dependency; version, licence and resolved graph are recorded
+  # in docs/DEVELOPMENT.md.
+  SnapshotTesting:
+    url: https://github.com/pointfreeco/swift-snapshot-testing
+    exactVersion: 1.19.7
 settings:
   base:
     SWIFT_VERSION: "6.0"
@@ -70,6 +76,8 @@ targets:
     platform: iOS
     sources:
       - path: AppTests
+        excludes:
+          - "**/__Snapshots__/**"
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.kodera.app.tests
@@ -84,6 +92,8 @@ targets:
       - package: KoderaDomain
       - package: KoderaClient
       - package: KoderaAuth
+      - package: SnapshotTesting
+        product: SnapshotTesting
 schemes:
   Kodera:
     build:
