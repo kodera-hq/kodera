@@ -261,7 +261,15 @@ def selftest():
     assert split_homeserver['public_baseurl'] == 'https://matrix.community.example.org/'
     split_signed = configure({'server_name': 'community.example.org'}, dict(community_environment, KODERA_DEFAULT_COMMUNITY_ISSUER='https://id.example.org/realms/community', **split_environment))
     assert split_signed['public_baseurl'] == 'https://matrix.community.example.org/'
-    assert split_signed['sso']['client_whitelist'] == ['https://community.example.org/espace/callback']
+    assert oidc['sso']['client_whitelist'] == ['https://chat.example.org/espace/callback?']
+    assert split_signed['sso']['client_whitelist'] == ['https://community.example.org/espace/callback?']
+    app_environment = dict(community_environment, **split_environment, KODERA_APP_ORIGIN='https://app.example.org')
+    assert configure({'server_name': 'community.example.org'}, app_environment)['sso']['client_whitelist'] == [
+        'https://community.example.org/espace/callback?', 'https://app.example.org/espace/callback?',
+    ]
+    for environment in ({}, community_environment):
+        persisted = {'server_name': 'chat.example.org', 'sso': {'client_whitelist': ['io.kodera.app:/oauth2redirect?']}}
+        assert configure(persisted, environment)['sso']['client_whitelist'] == ['https://chat.example.org/espace/callback?']
     for values in ({'KODERA_TOPOLOGY': 'split'}, {'KODERA_COMPOSE_TOPOLOGY': 'split'}, {'KODERA_TOPOLOGY': 'both', 'KODERA_COMPOSE_TOPOLOGY': 'both'}):
         try:
             configure({'server_name': 'community.example.org'}, values)
