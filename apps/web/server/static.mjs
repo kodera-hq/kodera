@@ -436,11 +436,15 @@ async function dispatch(config, request, response) {
     empty(response, config, undefined, 404)
     return
   }
-  const local = androidAssociation || config.prefix === '/' ? path : path.slice(config.prefix.length) || '/'
+  const local =
+    androidAssociation || config.prefix === '/' ? path : path.slice(config.prefix.length) || '/'
   const name = local.slice(1)
   // Operators may publish the public Android association document copied from Core.
   // This exact file is the only dot-path exception; it never falls back to SPA HTML.
-  if (within(local, '/api') || (!androidAssociation && name.split('/').some((part) => part.startsWith('.')))) {
+  if (
+    within(local, '/api') ||
+    (!androidAssociation && name.split('/').some((part) => part.startsWith('.')))
+  ) {
     empty(response, config, local, 404)
     return
   }
