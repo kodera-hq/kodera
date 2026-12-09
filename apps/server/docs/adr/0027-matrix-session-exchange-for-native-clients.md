@@ -19,15 +19,15 @@ Facts this record relies on:
 
 - **Realms and homeservers.** A homeserver admits exactly one realm; its `server_name` is `{slug}.{matrix domain}` (ADR-0023). One realm can serve several homeservers: an organisation's second tenant reuses its realm (ADR-0006) and has its own homeserver. Shared-realm organisations (`Organisation.shared_realm`) and the default community share one realm and one homeserver across organisations. Core records each tenant's `realm` (`Tenant` in the Core contract).
 - **Clients learn the homeserver from Core.** The Core contract derives `server_name` from the tenant's `slug`, which `getTenant` and `listTenants` return to every member (`org_member` included).
-- **ADR-0003:** the internet-facing API holds no infrastructure credential. A key that can open a Synapse session for any member is such a credential; it stays on the tenant VM.
-- **The tenant agent** holds the homeserver's administrator token and the member set in force (ADR-0016). `released_subjects` is a subset of `active_subjects`: Core computes it as the subjects that were inactive and are active again (`released = was_inactive & active`, `apps/engine_intents/services.py`), and the agent reactivates their accounts. The agent manages exactly one Matrix account per subject, `@{subject lowercased}:{server_name}` (`Synapse.user_id`); it creates, deactivates, reactivates and erases that account only (`Synapse.converge`, `tenant_agent/synapse.py`). It creates the account, bound to the subject through `external_ids`, for an active member it joins to a channel. A join records no member set (ADR-0016): a newcomer is listed active only by the next set.
+- **ADR-0003:** the internet-facing API holds no infrastructure credential. A key that can open a Synapse session for any member is such a credential; it stays on the tenant VM, with the tenant agent, which already holds the homeserver's administrator token.
+- **The tenant agent** holds the homeserver's administrator token and the member set in force (ADR-0016). `released_subjects` is a subset of `active_subjects`: Core computes it as the subjects that were inactive and are active again (`released = was_inactive & active`, `apps/engine_intents/services.py`), and the agent reactivates their accounts. The agent manages exactly one Matrix account per subject, `@{subject lowercased}:{server_name}` (`Synapse.user_id`); it creates, deactivates, reactivates and erases that account only (`Synapse.converge`, `tenant_agent/synapse.py`). It creates the account, bound to the subject through `external_ids`, for an active member it joins to a channel. An invited join already records a member set (`acceptInvitation`, `apps/orgs/invitations.py`; `redeem_link`, `apps/workspaces/moderation.py`). A first owner's claim does not (`consumeOwnerClaim`, `apps/orgs/claim_consumption.py`), and Core sends an agent no member set while the organisation's head revision is 0 (`_ensure_latest`, `apps/engine_intents/services.py`): the founding owner of a dedicated-realm workspace is listed in no set until a second member joins.
 - **Core accepts only access tokens:** the payload `typ` must be `Bearer` and `aud` must contain `kodera-server` (`verify_access_token`, `services/identity/access_tokens.py`).
 - **The realm's native clients are public clients** (`kodera-ios`, `kodera-android`, `kodera-desktop` in `worker/vendor/keycloak/org-realm-template.json`). Keycloak's standard token exchange accepts requests only from confidential clients ([Keycloak, "Configuring and using token exchange"](https://www.keycloak.org/securing-apps/token-exchange)), so a native app cannot obtain a token for a narrower audience without a second interactive grant. The realm's token lifespan is 300 s (`accessTokenLifespan`); a Keycloak ID token lives as long.
 - **Synapse lifetimes:** `refreshable_access_token_lifetime: 5m`, `refresh_token_lifetime: 24h`, and `rc_login.account` a burst of 5 refilled at 0.003 per second (`configure_synapse.py`, `RATE_LIMITS`).
 
 ## Decision
 
-A native client exchanges a **fresh realm ID token** for a Matrix session on one homeserver, **without any browser step**, at a new service on that homeserver's tenant VM. The service asks the tenant agent whether the subject is an active member with an existing bound account, signs a short-lived login assertion with a key that never leaves the VM, and logs the member in through Synapse's stock JSON Web Token login (`jwt_config`, login type `org.matrix.login.jwt`). The member's realm sign-in is the only interactive step.
+A native client exchanges a **fresh realm ID token** for a Matrix session on one homeserver, **without any browser step**, at a new service on that homeserver's tenant VM. The service asks the tenant agent whether the subject is an active member with an existing bound account; only then does the agent sign a short-lived login assertion for that one account, with a key that only the agent holds, and the service logs the member in with it through Synapse's stock JSON Web Token login (`jwt_config`, login type `org.matrix.login.jwt`). The member's realm sign-in is the only interactive step.
 
 ### Scope of v1
 
@@ -42,7 +42,7 @@ Everything this record does not decide is listed under "Out of scope for v1".
 
 ### The credential: the realm ID token, never an access token
 
-The client sends the ID token its realm returned on its latest code exchange or refresh, obtained for this one request. It never sends an access token.
+The client sends the ID token returned by a refresh it forces for this one request (or by the code exchange it has just made), and sends each ID token once. The platform's grant store may keep the latest ID token inside its serialised grant (Android's `AppAuthBackend` does); it is never reused for a second exchange. It never sends an access token.
 
 - **It is not valid at Core.** Its payload `typ` is `ID` and its `aud` is the native client, so Core's verifier refuses it on two counts. A negative test fixes this.
 - **It needs no realm change and no new grant.** Keycloak returns an ID token on every refresh while the grant's scope holds `openid`, which every native grant does. An app upgraded over an existing grant exchanges at once.
@@ -52,7 +52,7 @@ The client sends the ID token its realm returned on its latest code exchange or 
 
 ### Where the client sends it: only where Core says
 
-- **Core advertises the URL.** The `Tenant` resource gains a read-only `matrix_session_exchange_url`, `null` unless the exchange is on for that tenant and the tenant meets the scope above. Its value is `https://{the tenant's Matrix client-API host}/_kodera/matrix/session`, written by Core from the host recorded when the tenant was provisioned, never from `.well-known` or from `server_name` alone.
+- **Core advertises the URL.** The `Tenant` resource gains a read-only `matrix_session_exchange_url`, `null` unless the exchange is on for that tenant, the tenant meets the scope above, and Core has recorded a member set for its organisation. Its value is `https://{the tenant's Matrix client-API host}/_kodera/matrix/session`, written by Core from the host recorded when the tenant was provisioned, never from `.well-known` or from `server_name` alone. The sign-out endpoint is that URL followed by `/sign-out`.
 - **The client uses that URL and nothing else.** It reads it from its authenticated `getTenant` or `listTenants` answer and also checks it: `https`, the default port, no user information, query or fragment, on `server_name` or a host under it. **When the field is `null` or absent, or fails that check, the client sends no credential anywhere** and uses the interactive path where it works ("Availability and fallback").
 - **The request follows no redirect and uses no proxy.** An advertised endpoint that answers outside this contract (a `3xx`, a `404` or `405`, or a `502`, `503` or `504` that persists after back-off) is treated as unavailable. The credential then reached only the tenant's own edge, where it is valid nowhere else.
 
@@ -68,7 +68,8 @@ Binding the credential to one tenant, so that a realm with several homeservers c
 ### The service
 
 - **`matrix-session`**, one process per tenant VM, a sibling of room-access. It ships in Core's image and imports nothing from Django or `apps/`. The tenant's edge publishes it on the **homeserver's client-API origin**, the one that serves `/_matrix/*` and `/_kodera/rooms/token`, at `POST /_kodera/matrix/session` and `POST /_kodera/matrix/session/sign-out`, only while the flag is on. Its listener binds to the VM's internal network.
-- **Its credential:** the private half of one ES256 signing key, generated on the VM, readable only by this process, never sent to Core and never backed up; a restore generates a new key. It holds no Synapse administrator token, no Matrix account, no Core credential and no LiveKit key.
+- **It holds no credential.** No signing key, no Synapse administrator token, no Matrix account, no Core credential and no LiveKit key. It parses attacker-supplied tokens, so it is given nothing that could sign a login on its own.
+- **The signing key belongs to the tenant agent:** the private half of one ES256 key, generated on the VM, readable only by the agent's process, never sent to Core and never backed up; a restore generates a new key. The agent already holds the administrator token, which can open a session for any account; the key gives it no power it lacks.
 - **Its one dependency on the VM:** the tenant agent's local socket.
 
 ### The tenant agent's local socket
@@ -77,19 +78,23 @@ The agent gains a Unix socket on a volume shared only with `matrix-session`. It 
 
 | Operation | What the agent does | Answer |
 |---|---|---|
-| `admit(sub, jti, exp, iat, device_id)` | Consumes `jti` (refused if already seen; kept until `exp` plus 60 s). Refuses when `iat` is not later than the sign-out watermark of `device_id` plus 30 s. Then resolves the account (next section). | `ready` with the user ID; or `not-ready`, `ended`, `replayed`, `signed-out` |
-| `sign_out(sub, jti, exp, device_ids)` | Consumes `jti` as above. Writes a watermark, the current time, for each device ID (kept 15 minutes, longer than any admissible ID token). Then deletes each device of the subject's bound account through the administrator API; a missing device or account is success. | `done`, or `unavailable` if Synapse did not answer (the watermarks stay) |
+| `admit(sub, jti, exp, iat, device_id)` | Consumes `jti` (refused if already seen; kept until `exp` plus 60 s). Refuses when `iat` is not later than the sign-out watermark of `device_id` plus 30 s. Then resolves the account (next section), signs the login assertion for it under the signing rule below, and records `device_id` with its user ID and the time of this `admit` in the exchanged-device ledger. | `ready` with the user ID and the assertion; or `not-ready`, `ended`, `replayed`, `signed-out`, `unavailable` (Synapse did not answer a lookup) |
+| `sign_out(sub, jti, exp, device_ids)` | Consumes `jti` as above. Writes a watermark, the current time, for each device ID (kept 15 minutes, longer than any admissible ID token). Then deletes each device of the subject's bound account through the administrator API, and confirms through the same API that neither the device nor a pusher it registered remains; a device or account that is already absent is success. | `done` only once every listed device and its pushers are confirmed absent; otherwise `unavailable` (the watermarks stay) |
+
+**The signing rule.** The agent signs an assertion only inside a `ready` answer, for the localpart of the user ID it has just resolved, and only when that localpart is a canonical lowercase UUID (every subject of a Kodera-operated Keycloak realm is one), equals the lowercased `sub` passed to `admit`, and is neither the agent's own account (`kodera-agent`) nor room-access's (`kodera-rooms`). Any other localpart is `not-ready`, logged for an operator, and no assertion is produced. No other operation signs anything.
+
+**The exchanged-device ledger** is durable agent state: one entry per `KDR…` device the agent has admitted, with its user ID and the time of its last successful `admit`. It drives the two sweeps under "Revocation in v1". An entry is removed only once its device is confirmed absent.
 
 ### Eligibility and the account: current membership, the agent's one account
 
 `admit` answers `ready` only for the account the agent's own lifecycle manages, so that deactivation and erasure always reach the account the exchange opened.
 
-1. **Eligibility is the member set in force.** The subject must be in `active_subjects`. `released_subjects` is never consulted: every released subject is also active, so a reinstated member is eligible. A subject in `inactive_subjects`, or whose account is in the erasure ledger, is `ended`. A subject in no list, or any subject while no member set is stored, is `not-ready`.
+1. **Eligibility is the member set in force.** The subject must be in `active_subjects`. When the agent's last successful pull from Core is older than 10 minutes (twenty ordinary polls), `admit` answers `unavailable` instead of trusting a set it can no longer refresh. `released_subjects` is never consulted: every released subject is also active, so a reinstated member is eligible. A subject in `inactive_subjects`, or whose account is in the erasure ledger, is `ended`. A subject in no list, or any subject while no member set is stored, is `not-ready`.
 2. **The account is `Synapse.user_id(sub)`,** the one the agent creates, deactivates, reactivates and erases. A subject with no such user ID is `not-ready`.
 3. **It must already exist and be bound to the subject.** The agent looks up `GET /_synapse/admin/v1/auth_providers/{provider}/users/{sub}` under the homeserver's one SSO provider. If it returns exactly that user ID, the account is the member's. If it returns nothing, the account does not exist yet: `not-ready`. If it returns another user ID, the outcome is `not-ready` and the mismatch is logged for an operator: v1 never opens an account the lifecycle does not manage.
 4. **The account must be active.** A deactivated account of an active member is about to be reactivated: `not-ready`.
 
-The service signs the assertion for the localpart of the user ID `admit` returned, never one it derives. The exchange creates no account, sets no display name and writes nothing to Synapse except the login itself. A member without an account gets one the existing ways: the agent creates it when it joins them to a channel, or their first interactive sign-in does.
+The service uses the assertion `admit` returned, as it is; it can neither sign nor alter one. The exchange creates no account, sets no display name and writes nothing to Synapse except the login itself. A member without an account gets one the existing ways: the agent creates it when it joins them to a channel, or their first interactive sign-in does.
 
 ### What the service does, in order
 
@@ -97,20 +102,20 @@ The service signs the assertion for the localpart of the user ID `admit` returne
 2. **The ID token,** checked as above.
 3. **The per-device lock.** The service derives the `device_id` and holds an in-process lock on it until it answers; the sign-out takes the locks of both devices it ends, in a fixed order. The exchange and the sign-out of one device never interleave.
 4. **`admit`** at the agent.
-5. **The login.** The per-subject limit is charged here, only now that a login will be attempted. The service signs the assertion and calls Synapse, with a 20 s timeout.
+5. **The login.** The per-subject limit is charged here, only now that a login will be attempted. The service presents the agent's assertion to Synapse, with a 20 s timeout.
 
-The sign-out runs steps 1 to 3, then `sign_out` for the installation's `app` and `notifications` devices, and answers `204`.
+The sign-out runs steps 1 to 3, then `sign_out` for the installation's `app` and `notifications` devices. It answers `204` only on `done`, and `503` otherwise: it never answers `204` while a device it owns, or a pusher of one, survives.
 
-The agent's outcomes map to answers: `ready` to the login; `not-ready` and `signed-out` to `409 account-not-ready`, the latter with `Retry-After` set to the rest of its 30 s margin, so that a member signing straight back in waits at most that long; `ended` to `403 access-ended`; `replayed` to `401`.
+The agent's outcomes map to answers: `ready` to the login; `not-ready` and `signed-out` to `409 account-not-ready`; `ended` to `403 access-ended`; `replayed` to `401`; `unavailable` to `503 exchange-unavailable`. For `signed-out`, `Retry-After` is `max(1, watermark + 31 − min(now, iat))` seconds, measured on the VM's clock against the refused token's `iat`, so that the fresh ID token the client fetches after waiting clears the margin even when the realm's clock lags the VM's by up to the admitted 30 s.
 
 ### How it signs in
 
-- **The assertion:** ES256, `iss` = `kodera-matrix-session`, `aud` = `synapse:{server_name}`, `sub` = the resolved localpart, `iat`, `nbf`, `exp` = `iat` + 30 s, and a random `jti`. The pinned Synapse validates with 120 s of leeway and does not consume `jti`, so an assertion is accepted for up to about **150 s**. The test plan pins both edges of that window.
+- **The assertion,** signed by the agent: ES256, `iss` = `kodera-matrix-session`, `aud` = `synapse:{server_name}`, `sub` = the resolved localpart, `iat`, `nbf`, `exp` = `iat` + 30 s, and a random `jti`. The pinned Synapse validates with 120 s of leeway and does not consume `jti`, so an assertion is accepted for up to about **150 s**. The test plan pins both edges of that window.
 - **The call:** `POST /_matrix/client/v3/login` on the VM's internal network (`http://synapse:8008`), with `type: org.matrix.login.jwt`, the assertion, `refresh_token: true`, the derived `device_id` and the requested device display name. **The assertion never leaves the VM** and is never returned.
-- **The client's address:** the service forwards the address the edge gave it in `X-Forwarded-For`, on the listener that trusts it (`x_forwarded` on port 8008), so Synapse's per-address limit counts members separately.
+- **The client's address:** the edge overwrites `X-Forwarded-For` with the peer address it accepted, as it does for Synapse; the service takes the address from that header only, uses it for its own per-address limit, and forwards it on the listener that trusts it (`x_forwarded` on port 8008), so Synapse's per-address limit counts members separately.
 - **The answer:** Synapse's answer reduced to the contract's fields, with `Cache-Control: no-store`. A Synapse `429` is passed on, its `retry_after_ms` rounded up to seconds as `Retry-After`.
 - **Synapse's configuration:** the tenant profile's generator writes `jwt_config: {enabled: true, algorithm: ES256, secret: <the public key, PEM>, subject_claim: sub, issuer: kodera-matrix-session, audiences: ["synapse:{server_name}"]}` only while the flag is on. It refuses another algorithm, a symmetric secret, a private key in `secret`, a missing `issuer` or `audiences`, and an issuer outside the Kodera-operated Keycloak.
-- **An unknown outcome.** If the login times out, the service answers `503` and delivers nothing. Should Synapse complete the login later, the device holds tokens that nobody has received; it is inert, and it ends with the account's deactivation or the installation's next sign-out.
+- **An unknown outcome.** If the login times out, the service answers `503` and delivers nothing. Should Synapse complete the login later, the device holds tokens that nobody has received; it is inert, and the staleness sweep deletes it at the latest 24 hours after its `admit`.
 
 ### `device_id`
 
@@ -120,26 +125,36 @@ The agent's outcomes map to answers: `ready` to the login; `not-ready` and `sign
 
 ### Refresh, re-exchange and processes
 
-- **Lifetimes are Synapse's, unchanged:** an access token lives 5 minutes; a refresh token lapses after 24 hours unused and is rotated on use. The exchange issues nothing longer-lived than the interactive path does.
+- **Lifetimes are Synapse's, unchanged:** an access token lives 5 minutes; a refresh token lapses after 24 hours unused and is rotated on use. The exchange issues nothing longer-lived than the interactive path does, and the staleness sweep ends an exchanged device 24 hours after its last `admit` however it is used ("Revocation in v1").
+- **Re-exchange before the sweep:** the app re-exchanges each of its sessions, silently and onto the same `device_id`, once that session's last exchange is 20 hours old: at app start, on return to the foreground, and from the platform's background work (iOS background refresh, Android periodic work, the desktop host's timer). Each re-exchange is a new `admit`, so the membership is re-checked at least daily.
 - **Each refresh chain has one owner process.** A refresh token is single-use, and a lock held across iOS processes is unsafe (the system terminates a suspended process that holds one). The iOS **app** owns the `app` session, the realm grant and the pushers. The **extension** owns a separate `notifications` session: the app exchanges it on the extension's behalf, with its own fresh ID token, and writes it to the shared keychain access group; from then on only the extension refreshes it, and it holds no realm credential. If it finds its session lapsed, it shows B2's generic notice and marks the session for the app to re-exchange. Android handles pushes in the app's process and the desktop host has one process; each serialises its refreshes in process.
 - **Matrix `401` with `soft_logout`:** the owner calls `POST /_matrix/client/v3/refresh`.
-- **A refused Matrix refresh:** the app refreshes its realm grant for a fresh ID token and re-exchanges silently. **Every re-exchange re-checks current membership at the agent.** A `401` from the exchange never counts toward Core's rule that ends the realm session after repeated `401`s.
+- **A refused Matrix refresh, or a token refused without `soft_logout`** (a swept or deleted device): the app refreshes its realm grant for a fresh ID token and re-exchanges silently. **Every re-exchange re-checks current membership at the agent.** A `401` from the exchange never counts toward Core's rule that ends the realm session after repeated `401`s.
 - **The realm grant refused:** the member signs in again, once, to the realm.
 
 ### Revocation in v1
 
-V1 adds no revocation channel. It relies on two mechanisms, both ordered by the agent.
+V1 adds no revocation channel from the realm. Exchanged sessions end through the membership, through the device's own sign-out, and through a 24-hour bound, all three enforced by the agent.
 
 | Event | What ends the Matrix sessions |
 |---|---|
-| **Membership ends:** removal, suspension, departure, account deletion | The next member set holds the subject inactive. The agent deactivates `user_id(sub)`, which ends every token and device of that account at once; erasure also erases it (ADR-0018). Because v1 opens only that account, this reaches every exchanged session. From then on the exchange answers `403 access-ended`. |
-| **Workspace sign-out on the device** | The client calls `/_kodera/matrix/session/sign-out` with a fresh ID token and its `installation_id`. The agent writes the watermarks, then deletes the installation's `app` and `notifications` devices, which removes their tokens and pushers. An exchange already holding the device lock finishes first and its device is then deleted; one that arrives later carries an ID token issued before the watermark and is refused (`409`, nothing issued). Only this device on this homeserver ends: another device of the member, and the member's other workspaces, stay signed in. The client calls it only when no other signed-in workspace on the same device uses this homeserver. |
-| **Sign-out without a realm grant** | If the realm grant is already gone, the client cannot obtain an ID token. It then calls `POST /_matrix/client/v3/logout` with each device's own access token, refreshing first if it has expired; on iOS the app first claims the extension's keychain entry, so the extension cannot rotate the chain in between. |
-| **Realm-level events:** a logout elsewhere, a lost phone, "sign out everywhere" | **Out of scope for v1.** As with today's interactive path, an exchanged session ends with its refresh token (24 h unused), the membership, or a sign-out on the device. No new exchange succeeds once the realm session yields no fresh ID token. |
+| **Membership ends:** removal, suspension, departure, account deletion | The next member set holds the subject inactive. From the moment the agent stores it, `admit` answers `ended` and signs nothing for the account. The agent deactivates `user_id(sub)`, which ends every token and device of that account; the deactivation re-sweep below removes any device a login already in flight created; erasure also erases the account (ADR-0018). Because v1 opens only that account, this reaches every exchanged session. From then on the exchange answers `403 access-ended`. |
+| **Workspace sign-out on the device** | The sign-out rule below. For an exchanged session: the agent writes the watermarks, then deletes the installation's `app` and `notifications` devices, which removes their tokens and pushers. An exchange already holding the device lock finishes first and its device is then deleted; one that arrives later carries an ID token issued before the watermark and is refused (`409`, nothing issued). Only this device on this homeserver ends: another device of the member, and the member's other workspaces, stay signed in. The client signs out of a homeserver only when no other signed-in workspace on the same device uses it. |
+| **Realm-level events:** a logout elsewhere, a lost phone, "sign out everywhere", a revoked grant | **Not propagated in v1.** No new exchange succeeds once the realm yields no fresh ID token, and the staleness sweep removes every exchanged device at the latest 24 hours after its last `admit`. This is weaker than the interactive path in its first hours: a realm logout reaches an SSO device through back-channel logout (`backchannel_logout_enabled`, `configure_synapse.py`) while the browser's realm session lives (1800 s idle, 10 h at most, `org-realm-template.json`), and reaches it no more after that. The residual, a session that outlives a realm-level revocation by up to 24 hours, is accepted by the security seat with this record; propagation is a follow-up. |
+
+**The staleness sweep (guarantee).** On every pass of its loop, flag on or off, the agent deletes each device in the exchanged-device ledger whose last successful `admit` is older than 24 hours, and drops the entry once the device is confirmed absent. It holds the device's entry while it deletes it, so an `admit` for the same device waits for the deletion to finish and its login lands after it; a fresh `admit` resets the clock, so the sweep never deletes a device admitted in the last 24 hours. **An exchanged device, with its tokens and pushers, therefore outlives its last successful `admit` by at most 24 hours plus one pass.** This bounds a realm-level revocation, a session opened with a stolen ID token on an installation the thief chose, an inert device left by an unknown login outcome, and every exchanged session left behind when the flag is turned off. Should the ledger ever be lost (a restore), the agent's first pass deletes every `KDR…` device of every account it manages, found through the administrator API, before `admit` answers `ready` again. The client's re-exchange at 20 hours keeps a session in use from being swept.
+
+**The deactivation re-sweep (guarantee).** Deactivation alone can miss a login in flight: Synapse deletes the account's devices before it sets the deactivated flag, and `Synapse.converge` skips an account that is already deactivated. So, for each account it deactivates, the agent records the time the deactivation completed and, on its first pass at least 170 s later (the assertion's 150 s acceptance window plus the service's 20 s login timeout), deletes every device of that account again, without skipping it for being deactivated, and drops its ledger entries. **Ordering:** (a) the agent stores the member set that holds the subject inactive before it starts the deactivation, and `admit` signs nothing for the account from then on, so every assertion for it was signed before the deactivation started; (b) Synapse checks the deactivated flag before it registers a device, so a login that registers one after Synapse's own device sweep passed that check before the flag was set, at the latest when the deactivation completed; (c) the re-sweep runs at least 170 s after that completion, longer than the assertion's whole acceptance window plus the service's timeout. A device the exchange created therefore survives a membership's end by at most 170 s plus one pass; the real-Synapse test pins (b) and the overlap.
+
+**The sign-out rule.** To sign a workspace out on this device, the client ends every Matrix session it stores for that homeserver, each by the route that owns it, before it signs out of the realm:
+
+1. **A session the exchange issued** (a `KDR…` device), while Core advertises the URL and the realm grant yields a fresh ID token: `POST …/sign-out` with the installation's `installation_id`. Only `204` counts as done; `204` means that each of the installation's derived devices, and every pusher it registered, is confirmed absent.
+2. **Every other session, and any session that route cannot reach:** an interactive SSO session from the fallback; any session when Core advertises no URL (the flag is off, or was rolled back), the endpoint is unavailable, `/sign-out` still answers `503` after one retry, or the realm grant is gone. The client removes the session's pusher (`POST /_matrix/client/v3/pushers/set` with `kind: null`), then calls `POST /_matrix/client/v3/logout` with that session's own access token, refreshing it first if it has expired. Only `200`, or `401` `M_UNKNOWN_TOKEN` (the device is already gone), counts as done. On iOS the app first claims the extension's keychain entry, so the extension cannot rotate the chain in between.
+3. **Until each session is done,** the client keeps a sealed sign-out intent that holds only what the outstanding call needs (the `installation_id`, or that session's tokens), retries it at each start and when the network returns, and drops it once done. Everything else is wiped at once, and the member sees the workspace signed out. A new sign-in to the same workspace on this device drops a pending `/sign-out` intent, whose devices its own re-exchange replaces; it never drops a pending `/logout`.
 
 ### Rate limits
 
-- **Per client address, before verification:** 30 requests per rolling minute.
+- **Per client address, before verification:** sized so that one office address can start the day (at least 40 requests a minute, IC-7), on the address the edge set.
 - **Per subject, after verification, before `admit`:** 30 per rolling minute.
 - **Per subject, charged only when a login is attempted:** a burst of 4, then one every 10 minutes. Synapse's per-account bucket is a burst of 5 refilled at 0.003 per second, so the exchange never takes more than 4 of its 5 slots, nor more than about 56 % of its refill. A `not-ready` answer costs nothing here. A first iOS launch uses 2: `app` and `notifications`.
 - **Beyond any limit:** `429` with `Retry-After`. The limits cannot be turned off.
@@ -152,7 +167,7 @@ V1 adds no revocation channel. It relies on two mechanisms, both ordered by the 
 
 ### Availability and fallback
 
-- **The flag** is Core's per-tenant desired state, converged by Fleet onto the VM: when it is off, the service is not started, Synapse has no `jwt_config`, the edge has no route and Core advertises no URL. Turning it off takes effect at Core immediately; a client that still calls the URL meets an unavailable endpoint and falls back.
+- **The flag** is Core's per-tenant desired state, converged by Fleet onto the VM: when it is off, the service is not started, Synapse has no `jwt_config`, the edge has no route and Core advertises no URL. Turning it off takes effect at Core immediately; a client that still calls the URL meets an unavailable endpoint and falls back. The agent keeps its ledger and sweeps with the flag off: an exchanged session left on a device ends by the sign-out rule's step 2, or by the staleness sweep within 24 hours.
 - **The client tries the exchange only when Core advertises it.** It falls back when there is no URL, when the endpoint is unavailable as defined above, and on `409 account-not-ready`. It never falls back on `401`, `403` or `429`, which an interactive sign-in would not cure.
 - **The fallback is interactive SSO, and only where it works.** It is offered only behind a visible "Open messages" action, never at app start or in the background, and only on a platform where all of the following have merged: B13, the native callbacks in `sso.client_whitelist` (branch `fix/community-native-sso-whitelist-and-turn`); on iOS, the scene-lifecycle fix that stops the sign-in sheet from cancelling the first load (branch `fix/ios-matrix-sso-scene-inactive`); on Android, the Matrix callback fix (branch `fix/android-matrix-callback-and-back`). A platform without its fix shows "Messages are not available yet" with Retry, never a broken sheet.
 
@@ -163,8 +178,8 @@ Each item keeps the interactive path, or the behaviour of today, until a follow-
 - **Third-party and self-hosted identity providers,** including the Community stack. Their token profiles (no payload `typ`, optional `jti`, longer ID tokens, logout tokens signed with the same keys) need their own checks.
 - **Realms with several exchange-enabled homeservers,** shared-realm organisations and the default community. They need the credential bound to one tenant.
 - **Account creation by the exchange.** It needs create-only semantics in Synapse's admin API and one durable binding across the account's lifecycle.
-- **Realm-initiated revocation:** back-channel logout fan-out from Core, "sign out everywhere", administrator-initiated device revocation, and offline-grant revocation.
-- **An absolute session cap** (Synapse's `session_lifetime`, which would also bound the agent's and room-access's sessions).
+- **Realm-initiated revocation:** back-channel logout fan-out from Core, "sign out everywhere", administrator-initiated device revocation, and offline-grant revocation. Until then the staleness sweep bounds them at 24 hours.
+- **An absolute session cap** on every session (Synapse's `session_lifetime`, which would also bound the agent's and room-access's sessions), beyond the 24-hour staleness bound on exchanged devices.
 - **Sender-constrained tokens (DPoP)** to close the stolen-token window.
 - **The web console,** which would need `console` admitted and an exact-origin CORS rule like room-access's.
 
@@ -185,11 +200,12 @@ info:
     Native clients only; the URL comes only from Core's Tenant.matrix_session_exchange_url;
     no CORS; no redirect is ever followed.
 servers:
-  - url: '{exchange_url}'
+  - url: 'https://{client_api_host}'
+    description: The tenant homeserver's client-API origin, taken from Core's matrix_session_exchange_url.
     variables:
-      exchange_url: {default: 'https://example.kodera.io/_kodera/matrix/session'}
+      client_api_host: {default: example.kodera.io}
 paths:
-  /:
+  /_kodera/matrix/session:
     post:
       operationId: exchangeMatrixSession
       security: [{realmIdToken: []}]
@@ -233,8 +249,8 @@ paths:
         '415': {$ref: '#/components/responses/Problem'}   # unsupported-media-type
         '429': {$ref: '#/components/responses/Retryable'} # rate-limited, or Synapse's own limit
         '431': {$ref: '#/components/responses/Problem'}   # Authorization header over 8 KiB
-        '503': {$ref: '#/components/responses/Retryable'} # exchange-unavailable: agent, Synapse or issuer keys unreachable, or an unknown login outcome
-  /sign-out:
+        '503': {$ref: '#/components/responses/Retryable'} # exchange-unavailable: agent, Synapse or issuer keys unreachable, the agent's member set stale, or an unknown login outcome
+  /_kodera/matrix/session/sign-out:
     post:
       operationId: signOutMatrixDevices
       security: [{realmIdToken: []}]
@@ -252,7 +268,10 @@ paths:
                 installation_id: {$ref: '#/components/schemas/InstallationId'}
       responses:
         '204':
-          description: The installation's app and notifications devices on this homeserver are gone, or never existed.
+          description: >-
+            Each of the installation's app and notifications devices on this homeserver, and every pusher
+            it registered, is confirmed absent (deleted now, or never existed). Never sent while one survives.
+            Sessions not issued by the exchange are not covered: the client ends them with Matrix logout.
           headers:
             X-Request-Id: {$ref: '#/components/headers/XRequestId'}
         '400': {$ref: '#/components/responses/Problem'}
@@ -261,7 +280,7 @@ paths:
         '415': {$ref: '#/components/responses/Problem'}
         '429': {$ref: '#/components/responses/Retryable'}
         '431': {$ref: '#/components/responses/Problem'}
-        '503': {$ref: '#/components/responses/Retryable'} # the watermarks hold; retry with a fresh ID token
+        '503': {$ref: '#/components/responses/Retryable'} # a device or pusher not confirmed gone; the watermarks hold; retry with a fresh ID token, then Matrix logout
 components:
   securitySchemes:
     realmIdToken:
@@ -336,7 +355,7 @@ components:
 
 | Option | Why not chosen |
 |---|---|
-| **Exchange service on the tenant VM, Synapse `jwt_config`, the realm ID token, the agent deciding eligibility** (chosen) | Synapse runs unmodified with an upstream-maintained login type. The signing key stays on the VM (ADR-0003). The credential that reaches the VM is useless at Core. Eligibility and the account come from the agent, which already manages them. Costs: one small process per tenant and a two-operation local socket on the agent. |
+| **Exchange service on the tenant VM, Synapse `jwt_config`, the realm ID token, the agent deciding eligibility** (chosen) | Synapse runs unmodified with an upstream-maintained login type. The signing key stays on the VM, with the agent (ADR-0003). The credential that reaches the VM is useless at Core. Eligibility, the account and the signature come from the agent, which already manages them. Costs: one small process per tenant and a two-operation local socket on the agent. |
 | The realm **access token**, with a Matrix audience added by an optional client scope | It would still carry `kodera-server` (the native audience mapper is unconditional), so every tenant VM would receive tokens valid at Core. An existing grant cannot widen its scope at refresh. |
 | **Keycloak standard token exchange (RFC 8693)** to a per-tenant audience | Keycloak admits it only from confidential clients; the native clients are public. |
 | A second, Matrix-only OIDC client per platform | A second authorization grant is a second interactive sheet: the defect itself. |
@@ -356,16 +375,20 @@ components:
 | A logout, refresh or access token presented as an ID token | Payload `typ` exactly `ID`; `events` refused; Keycloak sets a distinct payload `typ` on each. | Third-party issuers are out of scope. |
 | A token of another realm, the staff realm or a non-native client | One pinned Kodera-operated issuer per homeserver; `aud` and `azp` allowlist. The assertion's `aud` is `synapse:{server_name}` and each VM has its own key. | — |
 | The wrong account is opened | Only `user_id(sub)`, and only when the provider binding returns exactly it. The exchange never lets Synapse register or choose. | — |
-| A removed member, or one whose sessions outlive removal | Eligibility is `active_subjects`. Removal deactivates `user_id(sub)`, the only account the exchange opens. | The agent's poll interval, as for every engine (ADR-0016). |
-| A stolen ID token | Single-use `jti` at the agent, durable; `iat` at most 300 s old; rate limits. | A thief who uses it first, within 300 s, gets one session. DPoP is a follow-up. |
-| A sign-out racing an exchange | The per-device lock in the service, and the agent's watermark against ID tokens issued before the sign-out. | An unknown login outcome can leave an inert device whose tokens nobody received. |
+| A removed member, or one whose sessions outlive removal | Eligibility is `active_subjects`. Removal deactivates `user_id(sub)`, the only account the exchange opens; the deactivation re-sweep removes a device a login in flight created. `admit` answers `unavailable` once the agent's member set is more than 10 minutes old. | The agent's poll interval, as for every engine (ADR-0016), plus at most 170 s and one pass for a login in flight. |
+| A stolen ID token | Single-use `jti` at the agent, durable; `iat` at most 300 s old; rate limits; the staleness sweep. | A thief who uses it first, within 300 s, gets a session on a device of their choosing that the member's own sign-out does not reach. Ordinary rooms are not encrypted, so it reads every channel the member can, for at most 24 hours plus one pass after that `admit`; it cannot be renewed without a fresh ID token. DPoP is a follow-up. |
+| A sign-out racing an exchange | The per-device lock in the service, and the agent's watermark against ID tokens issued before the sign-out. | An unknown login outcome can leave an inert device whose tokens nobody received, until the staleness sweep. A deletion that completes after a later sign-in ends that sign-in; the client recovers by re-exchange (acceptance criteria). |
+| A realm-level revocation (logout elsewhere, lost phone, revoked grant) while the membership holds | No new `admit` without a fresh ID token; the staleness sweep. | The exchanged session lasts up to 24 hours plus one pass after its last `admit`; accepted by the security seat with this record. |
+| A sign-out that leaves a session behind | The sign-out rule: each stored session ended by the route that owns it; `/sign-out` answers `204` only once its devices and their pushers are confirmed gone; a sealed sign-out intent until each call succeeds. | A device that never comes back online: its exchanged sessions end with the staleness sweep; a fallback SSO session stays until it is used again or the membership ends. |
 | Replay of the login assertion | 30 s plus 120 s leeway, internal network only, never returned or logged. | A process already on the VM, which can read Synapse's secrets anyway. |
-| Signing-key disclosure | Readable only by the service; never backed up; Synapse holds the public half. Rotation rewrites `jwt_config` and restarts Synapse, then the service; no overlap needed. | Logins on that one homeserver, as the agent's administrator token already allows. |
+| Signing-key disclosure | Held by the agent only, readable by its process alone; never backed up; Synapse holds the public half. Rotation rewrites `jwt_config` and restarts Synapse, then the agent reloads the key; no overlap needed. | Logins on that one homeserver, which the agent's administrator token already allows. |
+| A compromised `matrix-session` (it parses attacker-supplied tokens) | It holds no key and no administrator token. It can obtain an assertion only through `admit`, which signs only for an active member's own bound, UUID-shaped account, never `kodera-agent` or `kodera-rooms`, and records every device it admits for the sweeps. | Sessions for active members of that one homeserver, each logged by the agent and swept 24 hours after its `admit`; never an administrator, room-access or inactive account. |
 | A chosen `device_id` | Derived by the service from `(server_name, issuer, sub, installation, role)`. | — |
-| Login floods and lock-outs | Per-address and per-subject limits inside Synapse's account bucket; the client address forwarded; Synapse's `429` passed on. | — |
+| Login floods and lock-outs | Per-address and per-subject limits inside Synapse's account bucket; the client address taken only from the header the edge overwrites, then forwarded; Synapse's `429` passed on. | A shared office address at the start of the day: sizing is an acceptance criterion. |
 | Secrets in logs | The logging rule; a test captures every log line and asserts that no token, assertion or `installation_id` appears. | — |
 | Use from a browser | No CORS header; `no-store`. | — |
 | The local socket used by another process | A dedicated volume; the peer's user ID checked; two operations; unreachable from the edge. | — |
+| A session copied to another phone through a device backup | Session and `installation_id` stored this-device-only on every platform (acceptance criteria). | — |
 
 **Multiple realms per workspace.** A homeserver admits exactly one issuer; a configuration with zero or several stops the process. The staff realm is never admitted. Partner members (ADR-0025) and single-channel guests from another realm keep the interactive path.
 
@@ -374,25 +397,27 @@ components:
 ### Native clients
 
 - **Vault: one entry per issuer, Matrix sessions keyed inside it** by `(server_name, user_id)`: the `app` session and its pusher IDs, and on iOS the `notifications` session in the extension's keychain access group. Each session is sealed with additional authenticated data binding the issuer, the server name and the user ID. The current `KDV1` codec binds `(organisationId, deviceId)` and refuses a non-UUID, so this needs a new codec version, migrated once on first open. Switching workspace no longer wipes the vault.
+- **This-device-only storage.** The `installation_id`, every Matrix session and the sealed sign-out intent are stored so that no backup or device transfer carries them: otherwise two phones would share one `device_id`.
+- **Background re-exchange and sign-out.** The app schedules the 20-hour re-exchange as platform background work and follows the sign-out rule, including its sealed intent, on every platform.
 - **The authentication layer returns the ID token.** Today `AppAuthBackend` on iOS and on Android discards the ID token of a fresh-token action. It must return the ID token of a forced refresh, one per exchange or sign-out; the desktop host's OIDC client likewise.
 - **At app start,** after restoring each realm grant, the client exchanges or refreshes for the active workspace's homeserver first and for the others lazily, giving workspace-wide sync before any room opens.
 - **iOS:** the exchange replaces `MatrixSsoAuthorizerBackend` where Core advertises it, which removes the sheet behind SI-03. **Android:** it replaces the Matrix SSO path and its refused callback. **Desktop:** the Rust host performs the exchange over IPC and keeps the sessions in its keychain backend. **Web:** unchanged.
 
 ### Server and other contracts
 
-- **Core:** the `Tenant` field, the per-tenant flag with its eligibility checks and constraint, and **a member set recorded on join**, through the existing emitter. Without it a newcomer stays `not-ready` until an unrelated change; with it, the agent lists them active within one poll. This is a prerequisite for turning the flag on.
-- **The tenant agent:** the local socket, its two operations, the `jti` ledger and the watermarks. These are Agent API changes.
+- **Core:** the `Tenant` field, the per-tenant flag with its eligibility checks and constraint, and **a member set recorded on a first owner's claim and when the flag is turned on**, through the existing emitter. Invited joins already record one; a first owner's claim does not, and while the organisation's head revision is 0 the agent receives no set, so a single-owner dedicated-realm workspace would answer `not-ready` forever. Core advertises no URL for a tenant whose organisation has no recorded member set. This is a prerequisite for turning the flag on.
+- **The tenant agent:** the local socket, its two operations, the signing key and its signing rule, the `jti` ledger, the watermarks, the exchanged-device ledger and its two sweeps. These are Agent API changes.
 - **Room-access and LiveKit:** no change. Room-access calls `whoami` with the member's Matrix token, and the stable `device_id` keeps the LiveKit identity stable.
-- **Push (B2):** the `app` session registers the pusher on each homeserver. The client re-sets it, idempotently, after every re-exchange; sign-out and deactivation remove it with the device. The `notifications` device has no pusher.
+- **Push (B2):** the `app` session registers the pusher on each homeserver. The client re-sets it, idempotently, after every re-exchange; sign-out, deactivation and the staleness sweep remove it with the device. The `notifications` device has no pusher. **Cost of the 24-hour bound:** where the platform does not run the app's background re-exchange for more than 24 hours, the device and its pusher are swept, and pushes from that homeserver pause until the app is next opened.
 - **Deployment:** the service in the tenant profile of Kodera-operated homeservers; the edge route on the Matrix client-API origin, present only with the flag; `jwt_config` behind the flag, with its mutation tests; a key-pair step in provisioning and rotation. No realm change. The Community stack is unchanged.
 - **Easier:** everything on the mobile V1 critical path that needs a Matrix token at start. **Harder:** one more process per tenant, and an agent that answers a local socket.
 
 ## Rollout
 
 1. **This record accepted** by the API and security seats, with Fleet's confirmation.
-2. **Core** (the `Tenant` field, the flag and its constraint, the member set on join), **the agent socket, the service, the generator and the edge** land with the flag off, with the tests below green in CI.
+2. **Core** (the `Tenant` field, the flag and its constraint, the member set on a first owner's claim and on flag enablement), **the agent socket, the service, the generator and the edge** land with the flag off, with the tests below green in CI.
 3. **Lab:** the flag on; native debug builds exchange against it.
-4. **Staging cell first:** one dedicated-realm staging tenant on `staging.kodera.io` with the flag on. Observed there: success rate, p95 latency, counts of `409`, `429` and `503`, every revocation row exercised by hand including a sign-out during an exchange, and a build upgraded over an existing grant exchanging without a new sign-in.
+4. **Staging cell first:** one dedicated-realm staging tenant on `staging.kodera.io` with the flag on. Observed there: success rate, p95 latency, counts of `409`, `429` and `503`, every revocation row exercised by hand including a sign-out during an exchange, a sign-out in the fallback state and after a flag rollback, the staleness sweep removing a device left unused for 24 hours, the rate at which background re-exchange runs on each platform, and a build upgraded over an existing grant exchanging without a new sign-in.
 5. **Production,** tenant by tenant, eligible tenants only. Turning a tenant's flag off removes the URL from Core at once.
 6. **Native SSO code** stays until the follow-up record covers the out-of-scope cases.
 
@@ -403,7 +428,10 @@ Each test must be able to fail; each refusal has a mutation that proves it.
 - **Service, with fakes for Synapse, the issuer and the agent:**
   - every `401` reason gives the same answer: wrong `iss`, `aud` or `azp`; a missing `azp`; payload `typ` `Bearer`, `Refresh`, `Logout` or absent; a JOSE `typ` other than `JWT`; an `events` claim; expired; `iat` too old or in the future; `exp − iat` too long; `alg: none`; `HS256` with the public key; an unknown `kid`; a forbidden header; a replayed `jti`;
   - a real Keycloak logout token and a real refresh token, each refused;
-  - `409` (including an ID token issued before the device's sign-out, with its `Retry-After`) and `403` mapped from the agent's outcomes, with `request_id` and `X-Request-Id`;
+  - `409` (including an ID token issued before the device's sign-out, with its `Retry-After`), `403` and `503` mapped from the agent's outcomes, with `request_id` and `X-Request-Id`;
+  - the `signed-out` `Retry-After` with the realm's clock 0, 10 and 30 s behind the VM's: the fresh ID token fetched after the wait is admitted;
+  - `/sign-out` answers `204` only on `done`, and `503` when the agent reports a device or pusher not confirmed gone;
+  - the service process can read no signing key and no administrator token;
   - the per-subject login bucket untouched by `not-ready`;
   - an exchange and a sign-out of the same device serialised by the lock, in both orders;
   - a login timeout answers `503` and returns no token;
@@ -416,13 +444,17 @@ Each test must be able to fail; each refusal has a mutation that proves it.
   - no member set, or a subject in no list → `not-ready`;
   - no bound account, a binding to another user ID, or a subject with no valid user ID → `not-ready`, nothing written;
   - a `jti` refused after a restart; a watermark held after a restart;
-  - `sign_out` deletes both devices, succeeds on a missing account, and keeps the watermark when Synapse fails;
+  - `sign_out` deletes both devices, succeeds on a missing account, answers `done` only once devices and pushers are confirmed absent, and keeps the watermark when Synapse fails;
+  - the signing rule: no assertion through the socket for `kodera-agent`, `kodera-rooms`, a localpart that is not a canonical lowercase UUID, a localpart other than the lowercased `sub`, or any outcome but `ready`;
+  - a Synapse lookup that fails → `unavailable`; a member set whose last successful pull is older than 10 minutes → `unavailable`;
+  - the staleness sweep: a device whose last `admit` is 24 hours old is deleted with its pusher, flag on and off; one re-admitted at 23 hours is kept; an `admit` arriving during its deletion waits and its login survives; after a ledger loss every `KDR…` device is deleted before the next `ready`;
+  - the deactivation re-sweep: an account deactivated, then a device registered on it, is swept again at least 170 s later although it is already deactivated;
   - the peer-credential check on the socket.
 - **Core:**
   - `verify_access_token` refuses an ID token;
   - the flag refused for a shared-realm organisation, the default community and a second tenant of the same realm, including two concurrent requests;
-  - `matrix_session_exchange_url` is `null` unless the flag is on and eligible;
-  - a join records a member set that lists the newcomer active.
+  - `matrix_session_exchange_url` is `null` unless the flag is on and eligible, and `null` while the organisation has no recorded member set;
+  - a first owner's claim on a dedicated-realm organisation records a member set that lists the owner active, and so does turning the flag on; a single-owner workspace reaches `ready` with no second member.
 - **Generator:** `jwt_config` only with the flag; ES256 and a public key only; `issuer` and `audiences` set; a non-Kodera issuer refused; the route only with the flag; each refusal with its mutation.
 - **Real Synapse at the pinned version:**
   - the JWT login works with refresh tokens, onto an existing account and a given `device_id`;
@@ -430,6 +462,7 @@ Each test must be able to fail; each refusal has a mutation that proves it.
   - an exchanged member can still sign in by SSO on the web to the same account;
   - `GET /_synapse/admin/v1/auth_providers/{provider}/users/{sub}` returns the binding the agent's `create_account` wrote;
   - the administrator device deletion ends the device's tokens and removes its pusher; deactivation does the same for every device;
+  - deactivation deletes devices before it sets the deactivated flag, and a login is refused once the flag is set; a JWT login overlapping a deactivation leaves no access or refresh token alive after the re-sweep;
   - `X-Forwarded-For` reaches the per-address limit.
 - **Real Keycloak at the pinned version:** a refresh returns an ID token, for an online and an offline grant, with payload `typ` `ID`, a `jti` and an `azp`; a logout token carries payload `typ` `Logout`.
 - **Room-access:** a token minted for an exchanged session, and the guard removing it after deactivation.
@@ -441,8 +474,27 @@ Each test must be able to fail; each refusal has a mutation that proves it.
   - a refused Matrix refresh leads to a silent re-exchange with a fresh ID token;
   - `409` keeps everything; `403` ends that homeserver only;
   - sign-out of one workspace leaves the others; sign-out without a realm grant logs both iOS devices out;
+  - sign-out in the fallback state (an SSO session) and after a flag rollback (an exchanged session, no URL): afterwards Synapse holds no device and no pusher of this installation;
+  - sign-out while offline keeps a sealed intent and completes it at the next start; a new sign-in drops a pending `/sign-out` intent;
+  - a swept device's refused token leads to a silent re-exchange and a re-set pusher; the 20-hour re-exchange runs from background work;
   - on iOS, the extension and the app refresh their own sessions with no lost refresh token.
 - **Staging:** each revocation row, by hand.
+
+## Implementation acceptance criteria
+
+The implementation lanes meet each criterion, with its test, before the flag is turned on anywhere outside the lab. They come from the security review of this record; none changes the decision.
+
+1. **A late sign-out never outlives a later sign-in (IC-1).** Each administrator call in `sign_out` has a 10 s timeout and the operation answers within 20 s, under the 30 s watermark margin. A client drops a pending `/sign-out` retry when the member signs in to that workspace again. Test: a device deletion that completes after a new sign-in ends with a recovered session and a re-set pusher after one silent re-exchange.
+2. **No replay across a tenant handoff (IC-2).** Core refuses the flag on a realm whose previous exchange-enabled tenant has not been confirmed stopped for at least 15 minutes: longer than any admissible ID token (300 s plus 30 s of skew) and its `jti` retention. Test: the flag refused 14 minutes after a confirmed stop, accepted after 15, and refused with no confirmed stop.
+3. **The contract matches the route (IC-3).** The contract file under `packages/api-contract/` uses the client-API origin as its server and the full paths, as the fragment above does. A contract test posts to the exact URL Core advertises and to that URL followed by `/sign-out`, and receives no redirect.
+4. **Every eligible workspace has a member set (IC-4).** Core records a member set on a first owner's claim and when the flag is turned on, and advertises no URL for a tenant whose organisation has none. Test: a single-owner dedicated-realm workspace, claimed and never joined, reaches `ready`.
+5. **A stolen ID token gives bounded access (IC-5).** Test: a session opened with a victim's ID token on an attacker-chosen `installation_id` is deleted, with its pusher, within 24 hours plus one pass of its `admit` while the membership holds; the member's own sign-out does not reach it, as stated in the security analysis.
+6. **No admission on a stale member set (IC-6).** `admit` answers `unavailable` when the agent's last successful pull from Core is older than 10 minutes. Tests: Core unreachable, the agent's credential revoked, and egress blocked each lead to `503` within 10 minutes. The implementation records whether the realm also disables a user whose membership ends.
+7. **The client address cannot be chosen by the client (IC-7).** The service takes the address only from the `X-Forwarded-For` the edge overwrites. Tests: a client-supplied `X-Forwarded-For` changes neither the service's per-address count nor Synapse's. The per-address limit before verification admits at least 40 requests from one address in one minute (twenty iOS devices of one office starting together, two exchanges each); a test from one address with forty subjects meets no `429` from the service.
+8. **Issuer keys are discovered safely (IC-8).** The JWKS comes from the pinned issuer's metadata and is cached for 10 minutes. An unknown `kid` causes at most one refetch per issuer per 60 s, single-flight, and is `401` if still unknown. Only keys whose `use` is `sig` or absent are used, with `kty` and `crv` bound to `alg` (RSA of at least 2048 bits for `RS256`, P-256 for `ES256`); the realm's encryption key is never used. Cached keys serve for up to 24 hours while the issuer is unreachable, then the answer is `503`. Tests: a flood of unknown `kid` values causes at most one outbound fetch a minute; an encryption key and a mismatched `kty` are refused.
+9. **Nothing is restored onto a second phone (IC-9).** The `installation_id`, every Matrix session and the sealed sign-out intent are this-device-only: on iOS, keychain items with an accessibility class ending in `ThisDeviceOnly` (after first unlock, for the extension); on Android, storage excluded from Auto Backup and device transfer, with keys in the Android Keystore; on desktop, local keychain items that do not synchronise. Tests: the platform's backup rules exclude each item, and a restored backup holds no session and no `installation_id`.
+10. **Sign-out completes even offline (IC-10).** The sealed sign-out intent of the sign-out rule. Test: a sign-out with the network off shows the workspace signed out at once, and at the next start with a network Synapse holds no device and no pusher of this installation.
+11. **The edge logs no credential (IC-11).** The edge's access log redacts `Authorization` on both routes; the log-leak test captures the edge's log as well as the service's and the agent's.
 
 ## Open questions
 
@@ -451,3 +503,4 @@ Each has the test that decides it; the design is safe under either answer.
 1. **Is the pinned Synapse image built with the JWT login's optional dependency?** Decided by the real-Synapse test. If not, the image gains it before the flag can be turned on.
 2. **Does a JWT login onto an existing `device_id` keep that device's pushers?** Either way the client re-sets its pusher after every re-exchange.
 3. **Is a new member always in a channel at first launch,** so that the agent has made their account? If the first-launch `409` rate measured on staging is high, the follow-up record on account creation is brought forward.
+4. **How often do the platforms run the background re-exchange?** Measured on staging. Security holds either way, since the sweep is enforced by the agent; if a dormant device loses its pusher too often, the bound is revisited by the security seat, never removed.
