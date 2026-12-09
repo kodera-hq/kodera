@@ -119,6 +119,18 @@ def isolate(config, scratch, project):
     """Keep source services and fresh named volumes; change only private test ingress/TLS."""
     if config.get("name") != project:
         raise Refused("project identity differs")
+    # This HTTP boot qualification must never mount operator TLS private keys.
+    # TURN connectivity is qualified separately with real clients and a trusted cert.
+    livekit = config["services"]["livekit"]
+    mounts = livekit.get("volumes", [])
+    for mount in mounts:
+        if mount.get("target") == "/etc/livekit-turn" and (
+            mount.get("type") != "bind" or mount.get("read_only") is not True
+            or mount.get("source") != str(ROOT / "deploy/community/turn-certs")
+        ):
+            raise Refused("TURN certificate mount differs")
+    livekit["volumes"] = [mount for mount in mounts if mount.get("target") != "/etc/livekit-turn"]
+    livekit.setdefault("environment", {})["LIVEKIT_TURN_ENABLED"] = "false"
     for name, service in config["services"].items():
         if service.get("ports") and name not in {"caddy", "livekit"}:
             raise Refused("unreviewed service publishes ports")

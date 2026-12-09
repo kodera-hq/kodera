@@ -268,6 +268,10 @@ def configure(document, environment=None):
         callbacks = [f"https://{server}/espace/callback"]
         if app_origin:
             callbacks.append(app_origin + "/espace/callback")
+        # Both native apps append state to this exact custom-scheme callback.
+        # Include the query delimiter: a prefix grant without it also admits
+        # look-alike paths such as /oauth2redirect-other.
+        callbacks.append("io.kodera.app:/oauth2redirect?")
         document["sso"]["client_whitelist"] = callbacks
     return document
 

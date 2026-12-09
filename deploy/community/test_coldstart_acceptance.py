@@ -62,7 +62,9 @@ class QualificationBoundaryTests(unittest.TestCase):
             "caddy": {"ports": ["443:443"], "volumes": [{"type": "bind",
                 "source": str(acceptance.ROOT / "deploy/community/Caddyfile"),
                 "target": "/etc/caddy/Caddyfile", "read_only": True}]},
-            "livekit": {"ports": ["7881:7881"]},
+            "livekit": {"ports": ["7881:7881"], "volumes": [{"type": "bind",
+                "source": str(acceptance.ROOT / "deploy/community/turn-certs"),
+                "target": "/etc/livekit-turn", "read_only": True}]},
             "server": {"volumes": []}},
             "volumes": {"database": {"name": "owned-test_database"}},
             "networks": {"default": {"name": "owned-test_default"}}}
@@ -116,6 +118,17 @@ class QualificationBoundaryTests(unittest.TestCase):
             for case in cases:
                 with self.subTest(case=case), self.assertRaises(acceptance.Refused):
                     acceptance.isolate(copy.deepcopy(case), Path(directory), "owned-test")
+
+    def test_http_qualification_never_mounts_operator_turn_certificates(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = acceptance.isolate(self.config(), Path(directory), "owned-test")
+            self.assertEqual(config["services"]["livekit"]["environment"]["LIVEKIT_TURN_ENABLED"], "false")
+            self.assertEqual(config["services"]["livekit"]["volumes"], [])
+            for field, value in (("read_only", False), ("source", "/unowned/certs"), ("type", "volume")):
+                changed = self.config()
+                changed["services"]["livekit"]["volumes"][0][field] = value
+                with self.subTest(field=field), self.assertRaises(acceptance.Refused):
+                    acceptance.isolate(changed, Path(directory), "owned-test")
 
     def test_overall_deadline_refuses_new_work_and_keeps_cleanup_available(self):
         controller = acceptance.Qualification()

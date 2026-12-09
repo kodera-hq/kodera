@@ -55,6 +55,15 @@ self-host. Matrix sign-in therefore stays off until you set
 `KODERA_SYNAPSE_OIDC_ISSUER` and `KODERA_SYNAPSE_OIDC_CLIENT_SECRET` (see
 `deploy/community/README.md`, "Matrix sign-in").
 
+Before starting the generated stack, provision a trusted certificate for
+`KODERA_DOMAIN` as `turn-certs/fullchain.pem` and its matching key as
+`turn-certs/privkey.pem` beside the generated Compose file. Embedded TURN terminates
+TLS on 5349/tcp and also uses 3478/udp and 51000–51200/udp; open these alongside the
+media ports. The generator does not issue or renew certificates. See
+[`deploy/community/README.md`, "Call relay"](../../deploy/community/README.md#call-relay)
+for permissions, renewal and filtered-network verification. Without these files,
+LiveKit refuses to start.
+
 ## Templates
 
 `audiovisual-production`, `tech-studio`, `b2b-advisory`, `public-sector`,

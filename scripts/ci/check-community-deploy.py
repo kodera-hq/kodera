@@ -132,7 +132,11 @@ TOPOLOGY_ENV_NAME = "KODERA_TOPOLOGY"
 COMPOSE_TOPOLOGY_ENV_NAME = "KODERA_COMPOSE_TOPOLOGY"
 TOPOLOGIES = ("single", "split")
 # The media ports LiveKit publishes, and the firewall must open: the reviewed livekit.yaml values.
-LIVEKIT_PUBLISHED_PORTS = ('- "7881:7881"', '- "50000-50200:50000-50200/udp"')
+LIVEKIT_PUBLISHED_PORTS = (
+    '- "7881:7881"', '- "5349:5349/tcp"', '- "3478:3478/udp"',
+    '- "51000-51200:51000-51200/udp"', '- "50000-50200:50000-50200/udp"',
+)
+LIVEKIT_TURN_CERT_MOUNT = "./turn-certs:/etc/livekit-turn:ro"
 
 # What Caddy may route from the internet, per upstream. Anything else is refused: the agent API
 # (`/agent/*`), staff plane (`/staff/*`) and Matrix federation, key and admin routes are not
@@ -1278,6 +1282,17 @@ def check_community_deploy(
             + ", ".join(entry[2:].strip('"') for entry in LIVEKIT_PUBLISHED_PORTS)
         )
 
+    if livekit is not None:
+        if set(livekit.environment) != {"LIVEKIT_KEYS", "LIVEKIT_TURN_DOMAIN"}:
+            errors.append("LiveKit must consume only its API keys and TURN domain; configuration overrides are refused")
+        if livekit.environment.get("LIVEKIT_TURN_DOMAIN") != "${KODERA_DOMAIN:-chat.example.org}":
+            errors.append("LiveKit TURN must advertise KODERA_DOMAIN in the single topology")
+        if section_entries(livekit, "volumes") != ["- ./livekit.yaml:/etc/livekit.yaml:ro", "- " + LIVEKIT_TURN_CERT_MOUNT]:
+            errors.append("LiveKit must mount only its reviewed config and read-only TURN certificates")
+    for service in services.values():
+        if service.name != "livekit" and any("turn-certs" in mount or "/etc/livekit-turn" in mount for mount in section_entries(service, "volumes")):
+            errors.append("TURN certificates may mount only into LiveKit")
+
     return errors
 
 
@@ -1292,8 +1307,10 @@ SPLIT_OVERRIDE_KEYS: dict[str, frozenset[str]] = {
     "yjs-collab": frozenset({"environment"}),
     "room-access": frozenset({"environment"}),
     "synapse": frozenset({"environment"}),
+    "livekit": frozenset({"environment"}),
 }
 SPLIT_OVERRIDE_ENVIRONMENT: dict[str, dict[str, str]] = {
+    "livekit": {"LIVEKIT_TURN_DOMAIN": "livekit.${KODERA_DOMAIN:?Set KODERA_DOMAIN to the web client host}"},
     "caddy": {
         "KODERA_MATRIX_DOMAIN": "${KODERA_MATRIX_DOMAIN:?Set KODERA_MATRIX_DOMAIN to the tenant base domain}",
         "KODERA_APP_ORIGIN": "${KODERA_APP_ORIGIN:-}",
@@ -1407,6 +1424,15 @@ room:
   empty_timeout: 30
 logging:
   level: info
+turn:
+  enabled: true
+  tls_port: 5349
+  udp_port: 3478
+  external_tls: false
+  cert_file: /etc/livekit-turn/fullchain.pem
+  key_file: /etc/livekit-turn/privkey.pem
+  relay_range_start: 51000
+  relay_range_end: 51200
 """
 YAML_INDIRECTION_RE = re.compile(r"(?:^|[\s\[{,])[&*][A-Za-z_][\w.-]*(?=$|[\s,\]}])|(?:^|[\s{,-])[\"']?<<[\"']?\s*:")
 YAML_BLOCK_SCALAR_RE = re.compile(r"(?::|-)\s*[|>][+-]?\d?$")
@@ -1528,7 +1554,7 @@ def compose_structure_errors(compose_text: str, file_name: str = "docker-compose
             found = re.fullmatch(r"- (\S+)", stripped)
             if not found:
                 errors.append(f"{where(number)}: service '{service}' volumes must be short 'source:target' entries")
-            elif not re.fullmatch(r"[a-z][a-z0-9_]*:/[A-Za-z0-9._/-]+", found.group(1)) and found.group(1) not in REVIEWED_BIND_MOUNTS and (service, found.group(1)) not in REVIEWED_MEDIA_MOUNTS:
+            elif not re.fullmatch(r"[a-z][a-z0-9_]*:/[A-Za-z0-9._/-]+", found.group(1)) and found.group(1) not in REVIEWED_BIND_MOUNTS and (service, found.group(1)) not in REVIEWED_MEDIA_MOUNTS and (service, found.group(1)) != ("livekit", LIVEKIT_TURN_CERT_MOUNT):
                 errors.append(f"service '{service}' has an unreviewed bind mount (only the reviewed read-only mounts are admitted)")
         elif indent == 6 and section == "ports":
             if not re.fullmatch(r"""- ["']?(?:0\.0\.0\.0:)?[0-9][0-9:/a-z-]*["']?""", stripped):
@@ -2199,8 +2225,8 @@ def check_synapse_config(source: str) -> list[str]:
             # neither claim may ever reach a public display name.
             if "preferred_username" in template or "email" in template:
                 problems.append(f"Synapse OIDC sign-in must never expose the preferred_username or email claim in the public display name ({idp_id})")
-            if (signed.get("sso") or {}).get("client_whitelist") != ["https://chat.example.org/espace/callback"] or signed.get("public_baseurl") != "https://chat.example.org/":
-                problems.append(f"Synapse OIDC sign-in must return to the web callback only ({idp_id})")
+            if (signed.get("sso") or {}).get("client_whitelist") != ["https://chat.example.org/espace/callback", "io.kodera.app:/oauth2redirect?"] or signed.get("public_baseurl") != "https://chat.example.org/":
+                problems.append(f"Synapse OIDC sign-in must return to the web and native callbacks only ({idp_id})")
             if (signed.get("password_config") or {}).get("enabled") is not False or signed.get("enable_registration") is not False:
                 problems.append(f"Synapse OIDC sign-in must keep password sign-in and registration off ({idp_id})")
             if configure(copy.deepcopy(signed), environment) != signed:
@@ -2264,11 +2290,11 @@ def check_synapse_config(source: str) -> list[str]:
         signed = configure(_existing_homeserver(), community)
         if signed.get("public_baseurl") != "https://matrix.chat.example.org/":
             problems.append("Synapse split topology must publish its client API at https://matrix.<server_name>/")
-        if (signed.get("sso") or {}).get("client_whitelist") != ["https://chat.example.org/espace/callback"]:
-            problems.append("Synapse split sign-in must return the login token to the web callback only")
+        if (signed.get("sso") or {}).get("client_whitelist") != ["https://chat.example.org/espace/callback", "io.kodera.app:/oauth2redirect?"]:
+            problems.append("Synapse split sign-in must return the login token to the web and native callbacks only")
         app = configure(copy.deepcopy(signed), dict(community, KODERA_APP_ORIGIN="https://app.example.org"))
-        if app["sso"]["client_whitelist"] != ["https://chat.example.org/espace/callback", "https://app.example.org/espace/callback"]:
-            problems.append("Synapse split sign-in must grant only the two web callback prefixes")
+        if app["sso"]["client_whitelist"] != ["https://chat.example.org/espace/callback", "https://app.example.org/espace/callback", "io.kodera.app:/oauth2redirect?"]:
+            problems.append("Synapse split sign-in must grant only the two web and native callback prefixes")
         if (app["user_directory"].get("search_all_users") is not False or app["allow_public_rooms_without_auth"] is not False
                 or app["allow_public_rooms_over_federation"] is not False or app["federation_domain_whitelist"] != []
                 or "federation" in listener_names(app)):
@@ -2945,6 +2971,22 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
         return 1
 
     mutations: list[tuple[str, MutationFn, str]] = [
+        ("TURN TLS port unpublished", lambda c, e, cf: (c.replace('      - "5349:5349/tcp"\n', ''), e, cf),
+         "service 'livekit' must publish exactly the media ports of livekit.yaml"),
+        ("TURN UDP port unpublished", lambda c, e, cf: (c.replace('      - "3478:3478/udp"\n', ''), e, cf),
+         "service 'livekit' must publish exactly the media ports of livekit.yaml"),
+        ("TURN relay ports unpublished", lambda c, e, cf: (c.replace('      - "51000-51200:51000-51200/udp"\n', ''), e, cf),
+         "service 'livekit' must publish exactly the media ports of livekit.yaml"),
+        ("TURN advertises wrong domain", lambda c, e, cf: (c.replace('LIVEKIT_TURN_DOMAIN: ${KODERA_DOMAIN:-chat.example.org}', 'LIVEKIT_TURN_DOMAIN: wrong.example.org'), e, cf),
+         "LiveKit TURN must advertise KODERA_DOMAIN"),
+        ("TURN disabled through environment", lambda c, e, cf: (c.replace('      LIVEKIT_TURN_DOMAIN:', '      LIVEKIT_TURN_ENABLED: false\n      LIVEKIT_TURN_DOMAIN:'), e, cf),
+         "LiveKit must consume only its API keys and TURN domain"),
+        ("TURN certificates absent", lambda c, e, cf: (c.replace('      - ' + LIVEKIT_TURN_CERT_MOUNT + '\n', ''), e, cf),
+         "LiveKit must mount only its reviewed config and read-only TURN certificates"),
+        ("TURN certificates writable", lambda c, e, cf: (c.replace(LIVEKIT_TURN_CERT_MOUNT, LIVEKIT_TURN_CERT_MOUNT.removesuffix(':ro') + ':rw'), e, cf),
+         "LiveKit must mount only its reviewed config and read-only TURN certificates"),
+        ("TURN certificates shared with Caddy", lambda c, e, cf: (c.replace('      - ./Caddyfile:/etc/caddy/Caddyfile:ro', '      - ./Caddyfile:/etc/caddy/Caddyfile:ro\n      - ' + LIVEKIT_TURN_CERT_MOUNT), e, cf),
+         "TURN certificates may mount only into LiveKit"),
         ("Caddy implicit IPv6 publish", lambda c, e, cf: (c.replace('"0.0.0.0:80:80"', '"80:80"'), e, cf), "Caddy published ports must bind explicitly to IPv4"),
         ("Caddy explicit IPv6 publish", lambda c, e, cf: (c.replace('"0.0.0.0:443:443"', '"[::]:443:443"'), e, cf), "Caddy published ports must bind explicitly to IPv4"),
         ("Caddy implicit UDP publish", lambda c, e, cf: (c.replace('"0.0.0.0:443:443/udp"', '"443:443/udp"'), e, cf), "Caddy published ports must bind explicitly to IPv4"),
@@ -2966,7 +3008,7 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
         (
             "the LiveKit media range is narrower than the firewall range",
             lambda c, e, cf: (c.replace('"50000-50200:50000-50200/udp"', '"50000-50060:50000-50060/udp"', 1), e, cf),
-            "service 'livekit' must publish exactly the media ports of livekit.yaml: 7881:7881, 50000-50200:50000-50200/udp",
+            "service 'livekit' must publish exactly the media ports of livekit.yaml: 7881:7881, 5349:5349/tcp, 3478:3478/udp, 51000-51200:51000-51200/udp, 50000-50200:50000-50200/udp",
         ),
         (
             "LiveKit publishes its signalling port around Caddy",
@@ -4001,6 +4043,10 @@ def run_selftest(compose_text: str, env_text: str, caddyfile_text: str) -> int:
 # Each entry breaks one hardening invariant in configure_synapse.py; the behavioural check must
 # then name that invariant. (label, text to replace, replacement, expected refusal)
 SYNAPSE_CONFIG_MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
+    ("native SSO callback missing", 'callbacks.append("io.kodera.app:/oauth2redirect?")', 'pass',
+     "Synapse OIDC sign-in must return to the web and native callbacks only"),
+    ("native SSO prefix admits look-alike paths", 'callbacks.append("io.kodera.app:/oauth2redirect?")', 'callbacks.append("io.kodera.app:/oauth2redirect")',
+     "Synapse OIDC sign-in must return to the web and native callbacks only"),
     ("persisted OIDC providers retained", 'document.pop("oidc_providers", None)', 'pass',
      "Synapse must revoke persisted OIDC providers when its issuer is removed"),
     ("open federation loses rate control", 'document["rc_federation"] = copy.deepcopy(FEDERATION_RATE_LIMITS)', 'document["rc_federation"] = {"concurrent": 10000}',
@@ -4105,7 +4151,7 @@ SYNAPSE_CONFIG_MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
     ("split topology disables member display-name edits", 'document["enable_set_displayname"] = True', 'document["enable_set_displayname"] = not split',
      "enable_set_displayname is not true: fresh, no OIDC, split"),
     ("the login token goes to a look-alike origin", 'callbacks = [f"https://{server}/espace/callback"]', 'callbacks = [f"https://{server}"]',
-     "Synapse OIDC sign-in must return to the web callback only"),
+     "Synapse OIDC sign-in must return to the web and native callbacks only"),
     ("a plain-http issuer is accepted", 'r"https://" + PUBLIC_DOMAIN + r"(?:/[A-Za-z0-9._~/-]{0,512})?", issuer', 'r"https?://" + PUBLIC_DOMAIN + r"(?:/[A-Za-z0-9._~/-]{0,512})?", issuer',
      "Synapse OIDC sign-in accepts an unsafe issuer or a missing client credential"),
     ("an unrelated identity provider is replaced", 'raise ValueError("Synapse sign-in refuses to replace an unrelated identity provider")', 'pass',
@@ -4113,7 +4159,7 @@ SYNAPSE_CONFIG_MUTATIONS: tuple[tuple[str, str, str, str], ...] = (
     ("the split client API is published on the web origin", 'split_baseurl = f"https://matrix.{server}/"', 'split_baseurl = f"https://{server}/"',
      "Synapse split topology must publish its client API at https://matrix.<server_name>/"),
     ("split sign-in returns the login token to the Matrix origin", 'callbacks = [f"https://{server}/espace/callback"]', 'callbacks = [split_baseurl if split else f"https://{server}/espace/callback"]',
-     "Synapse split sign-in must return the login token to the web callback only"),
+     "Synapse split sign-in must return the login token to the web and native callbacks only"),
     ("a topology the Compose files do not run is accepted", '    if chosen != running:', '    if False:',
      "Synapse must refuse a topology the Compose files do not run"),
     ("an unknown topology is accepted", '    if chosen not in TOPOLOGIES or running not in TOPOLOGIES:', '    if False:',
@@ -4136,6 +4182,10 @@ def _last(old: str, new: str) -> Callable[[str], str]:
 
 # (label, file mutated: "override" or "caddy", mutation, expected refusal)
 SPLIT_MUTATIONS: tuple[SplitMutation, ...] = (
+    ("TURN advertises the separately hosted web origin", "override", _first(
+        'LIVEKIT_TURN_DOMAIN: livekit.${KODERA_DOMAIN:?Set KODERA_DOMAIN to the web client host}',
+        'LIVEKIT_TURN_DOMAIN: ${KODERA_DOMAIN:?Set KODERA_DOMAIN to the web client host}'),
+     "LIVEKIT_TURN_DOMAIN"),
     ("global timeouts removed", "caddy", lambda cf: cf[cf.index("\n# Split topology"):], "must set reviewed request timeouts"),
     ("idle timeout removed", "caddy", _first("idle 120s", ""), "global options differ"),
     ("slow header timeout removed", "caddy", _first("read_header 10s", ""), "global options differ"),
@@ -4956,6 +5006,13 @@ def main() -> int:
                 print("[FAIL] Synapse policy source mutation escaped", file=sys.stderr)
                 return 1
         livekit_mutations = (
+            ("TURN disabled", "  enabled: true", "  enabled: false", "at line 13:"),
+            ("TURN TLS disabled", "  tls_port: 5349", "  tls_port: 0", "at line 14:"),
+            ("TURN UDP disabled", "  udp_port: 3478", "  udp_port: 0", "at line 15:"),
+            ("TURN TLS termination bypassed", "  external_tls: false", "  external_tls: true", "at line 16:"),
+            ("TURN certificate absent", "  cert_file: /etc/livekit-turn/fullchain.pem\n", "", "at line 17:"),
+            ("TURN private key absent", "  key_file: /etc/livekit-turn/privkey.pem\n", "", "at line 18:"),
+            ("TURN relay range widened", "  relay_range_end: 51200", "  relay_range_end: 65535", "at line 20:"),
             ("an API key written into the file", "port: 7880\n", "port: 7880\nkeys:\n  devkey: devsecret\n",
              "livekit.yaml differs from its reviewed text at line 2: found 'keys' indented by 0, the reviewed file holds 'rtc' indented by 0"),
             ("rooms created on demand", "auto_create: false", "auto_create: true",
@@ -4971,7 +5028,7 @@ def main() -> int:
             ("a reviewed setting moved under another parent", "  use_external_ip: true\nroom:\n  auto_create: false\n", "  use_external_ip: true\n  auto_create: false\nroom:\n",
              "at line 7: found 'auto_create' indented by 2, the reviewed file holds 'room' indented by 0"),
             ("a reviewed child placed under the wrong parent", "logging:\n  level: info\n", "logging:\n  level: info\n  tcp_port: 7881\n",
-             "at line 12: found 'tcp_port' indented by 2, the reviewed file holds '' indented by 0"),
+             "at line 12: found 'tcp_port' indented by 2, the reviewed file holds 'turn' indented by 0"),
             ("a reviewed key duplicated in place", "  auto_create: false\n", "  auto_create: false\n  auto_create: false\n",
              "at line 9: found 'auto_create' indented by 2, the reviewed file holds 'empty_timeout' indented by 2"),
             ("a reviewed line at the wrong indentation", "  auto_create: false\n", "auto_create: false\n",

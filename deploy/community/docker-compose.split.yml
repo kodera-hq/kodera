@@ -40,3 +40,7 @@ services:
     environment:
       KODERA_APP_ORIGIN: ${KODERA_APP_ORIGIN:-}
       KODERA_COMPOSE_TOPOLOGY: split
+
+  livekit:
+    environment:
+      LIVEKIT_TURN_DOMAIN: livekit.${KODERA_DOMAIN:?Set KODERA_DOMAIN to the web client host}

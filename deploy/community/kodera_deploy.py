@@ -261,7 +261,7 @@ def selftest():
     assert split_homeserver['public_baseurl'] == 'https://matrix.community.example.org/'
     split_signed = configure({'server_name': 'community.example.org'}, dict(community_environment, KODERA_DEFAULT_COMMUNITY_ISSUER='https://id.example.org/realms/community', **split_environment))
     assert split_signed['public_baseurl'] == 'https://matrix.community.example.org/'
-    assert split_signed['sso']['client_whitelist'] == ['https://community.example.org/espace/callback']
+    assert split_signed['sso']['client_whitelist'] == ['https://community.example.org/espace/callback', 'io.kodera.app:/oauth2redirect?']
     for values in ({'KODERA_TOPOLOGY': 'split'}, {'KODERA_COMPOSE_TOPOLOGY': 'split'}, {'KODERA_TOPOLOGY': 'both', 'KODERA_COMPOSE_TOPOLOGY': 'both'}):
         try:
             configure({'server_name': 'community.example.org'}, values)

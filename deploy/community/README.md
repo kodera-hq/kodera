@@ -28,7 +28,7 @@ The run checked actual liveness/readiness JSON, Matrix versions, the web documen
 
 ## Before you start
 
-- A Linux host with Docker Compose v2, public DNS names for the topology you choose (`KODERA_DOMAIN` for `single`; see "Topologies" for `split`), and ports 80/tcp, 443/tcp and 443/udp, 7881/tcp and 50000–50200/udp open.
+- A Linux host with Docker Compose v2, public DNS names for the topology you choose (`KODERA_DOMAIN` for `single`; see "Topologies" for `split`), and ports 80/tcp, 443/tcp and 443/udp, 7881/tcp, 5349/tcp, 3478/udp, 50000–50200/udp and 51000–51200/udp open. A trusted TLS certificate for the call relay is required before starting (see "Call relay").
 - An OIDC issuer you operate, reachable over public `https`, whose realm URLs follow the `/realms/<name>/` layout the web client expects (a Keycloak-style layout). It does not run in this stack.
 
 ## Quickstart
@@ -49,7 +49,8 @@ cp .env.example .env
 # 5. Generate 32-byte base64url keys (KODERA_CONTACT_SEAL_KEY, KODERA_OUTBOX_SEAL_KEY,
 #    KODERA_COLLAB_TICKET_KEY):
 #      openssl rand -base64 32 | tr '+/' '-_'
-# 6. Check your .env before starting: it names keys only, never prints a value.
+# 6. Provision turn-certs/fullchain.pem and turn-certs/privkey.pem (see "Call relay").
+# 7. Check your .env before starting: it names keys only, never prints a value.
 python3 ../../scripts/ci/check-community-deploy.py --preflight .env
 # Start the isolated self-host stack (add --profile community-governance only after
 # completing "Canonical Community" agent enrollment below):
@@ -68,6 +69,7 @@ The preflight refuses to pass while any key of `.env.example` is missing or empt
 | Core API | `https://<KODERA_DOMAIN>/api/*` | `https://api.<KODERA_MATRIX_DOMAIN>/api/*` |
 | Matrix client API, `room-access` | `https://<KODERA_DOMAIN>/_matrix/*`, `/_kodera/rooms/token` | `https://matrix.<KODERA_DOMAIN>/_matrix/*`, `/_kodera/rooms/token` |
 | LiveKit signalling | `wss://<KODERA_DOMAIN>/rtc` | `wss://livekit.<KODERA_DOMAIN>/rtc` |
+| Call relay TLS hostname | `<KODERA_DOMAIN>:5349` | `livekit.<KODERA_DOMAIN>:5349` |
 | Compose files | `docker-compose.yml` | `docker-compose.yml` and `docker-compose.split.yml` |
 | Caddy configuration | `Caddyfile` | `Caddyfile.split` |
 
@@ -80,7 +82,7 @@ Use it when the web client is a static site hosted elsewhere (for example `https
 - **DNS:** `api.example.org`, `matrix.community.example.org` and `livekit.community.example.org` point at this host. `community.example.org` points at the static host, not here.
 - **`.env`:** `KODERA_TOPOLOGY=split` and `DJANGO_ALLOWED_HOSTS=api.example.org,127.0.0.1,server` (admitting internal `http://server:8000/agent/v1/commands` polling from `tenant-agent` while Caddy answers `404` on `/agent/*` and `/staff/*` publicly). The generator writes both with `--topology split`; the preflight refuses a split `.env` whose allowed hosts are not `api.<KODERA_MATRIX_DOMAIN>,127.0.0.1,server`, or whose `KODERA_DOMAIN` is not below `KODERA_MATRIX_DOMAIN`.
 - **Start:** `docker compose -f docker-compose.yml -f docker-compose.split.yml up -d` (add `--profile community-governance` for the canonical workspace). Synapse refuses to start when `KODERA_TOPOLOGY` and the Compose files disagree, so a split `.env` started without the override, or the reverse, fails visibly.
-- **Firewall:** 80/tcp, 443/tcp and 443/udp for Caddy; 7881/tcp and 50000–50200/udp for LiveKit media (its `use_external_ip` setting advertises the host's public address). Nothing else.
+- **Firewall:** 80/tcp, 443/tcp and 443/udp for Caddy; 7881/tcp and 50000–50200/udp for LiveKit media; 5349/tcp and 3478/udp for TURN, plus 51000–51200/udp for its relay sockets (its `use_external_ip` setting advertises the host's public address). Nothing else.
 
 What `docker-compose.split.yml` changes, and nothing more:
 
@@ -130,6 +132,43 @@ Two settings connect the stack to your issuer:
 
   `lane` is `customer` for your members (`staff` is for operators). `issuer` must be a public `https` URL: a plain-`http` or loopback issuer is refused. `expires_at` is in Unix seconds and is checked on every request, so renew the entry before it lapses. `public_jwks` holds the issuer's public keys only. The server never fetches keys from the issuer: when the issuer rotates its keys, update this value and restart `server`. At most 8 entries. If the value does not parse, the server refuses to start.
 
+## Call relay
+
+The embedded LiveKit TURN server provides a TLS fallback when a client's network blocks
+UDP. Caddy keeps 443 for HTTPS; stock Caddy cannot proxy TURN as HTTP, so LiveKit
+terminates TURN/TLS directly on **5349/tcp**, with TURN/UDP on **3478/udp**.
+The existing `KODERA_DOMAIN` supplies `LIVEKIT_TURN_DOMAIN`: the single topology
+advertises `<KODERA_DOMAIN>`, while the split override advertises
+`livekit.<KODERA_DOMAIN>` on the backend host. Use DNS-only records pointing to that
+host, without an HTTP CDN or proxy in front of these ports.
+
+Before the first start, create `turn-certs/` beside `docker-compose.yml` (beside the
+generated Compose file when using `create-kodera`). Have your certificate issuer
+place the trusted full certificate chain in `turn-certs/fullchain.pem` and its
+matching private key in `turn-certs/privkey.pem`, for the advertised hostname above.
+Keep the directory private, the key readable only by the operator/container user,
+and both files outside version control. The directory is mounted read-only into
+LiveKit alone; Caddy's certificate storage is not shared. Missing or invalid files
+prevent LiveKit from starting. After automated certificate renewal replaces these
+files, restart LiveKit to load them (`docker compose restart livekit`, with the same
+Compose files used at startup). Certificate issuance and renewal remain the
+operator's responsibility; the stack does not create a self-signed substitute.
+
+Open 5349/tcp and 3478/udp in the host firewall and forward them unchanged to this
+host, alongside the existing media ports. Also open **51000–51200/udp**, the explicit
+TURN relay socket range, mapped one-to-one through Docker. It is separate from
+LiveKit's 50000–50200/udp media range. Keep public IP detection enabled. LiveKit
+issues authenticated relay credentials to room participants; no static public
+relay password is needed. See [LiveKit deployment guidance](https://docs.livekit.io/transport/self-hosting/deployment/). The pinned server maps nested config fields to environment variables, including `LIVEKIT_TURN_DOMAIN` ([implementation](https://github.com/livekit/livekit/blob/v1.13.11/pkg/config/config.go)).
+
+After deployment, verify the certificate on `<advertised-host>:5349` and make an
+actual call with client UDP blocked, confirming that the selected ICE candidate is
+a TLS relay and that audio works in both directions. Repeat on iOS, Android and web.
+Static checks and the isolated HTTP cold-start test do not establish this; the
+cold-start test disables TURN and removes the operator certificate mount. Networks
+that permit only port 443 still need a separately reviewed TLS layer-4 proxy or a
+separate public IP on 443; this stack's 5349 fallback does not cover that case.
+
 ## Matrix sign-in
 
 Members sign in to Synapse through your identity provider, never with a Matrix password: the web client sends the browser to Synapse's single sign-on, Synapse to your realm, and Synapse returns a single-use login token to the web origin. On every start `configure_synapse.py` therefore keeps password sign-in and open registration off, issues refreshable access tokens (the web client refuses a token that never expires) and, when a realm is configured, writes one OIDC provider:
@@ -137,7 +176,7 @@ Members sign in to Synapse through your identity provider, never with a Matrix p
 - the confidential client **`synapse`** of your realm, with the callback `https://<KODERA_DOMAIN>/_synapse/client/oidc/callback` (`https://matrix.<KODERA_DOMAIN>/…` in the split topology), PKCE S256 and back-channel logout;
 - the Matrix localpart with the exact `{{ user.sub }}` template (Core ADR-0018), from the stable `sub` claim;
 - the initial display name from the realm's `given_name` claim only: the community realm sets `registrationEmailAsUsername`, so `preferred_username` is the member's e-mail address and neither it nor the full `name` claim is ever shown; members can change it (`enable_set_displayname`), and later SSO sign-ins never overwrite it (`sso.update_profile_information` stays off);
-- `sso.client_whitelist` holding the `/espace/callback` URL on each configured web origin. Synapse matches these prefixes when the client appends its sign-in state.
+- `sso.client_whitelist` holding the `/espace/callback` URL on each configured web origin and `io.kodera.app:/oauth2redirect?` for both native apps. The trailing query delimiter matches the native apps' required `state` query without granting similarly named paths or the whole scheme. Synapse uses a plain prefix check and supports custom schemes ([pinned implementation](https://github.com/element-hq/synapse/blob/v1.165.0/synapse/handlers/auth.py)); these entries skip its extra redirect confirmation only. Existing persisted grants are replaced on every start, including when an optional web origin is removed.
 
 Which realm it is:
 
@@ -162,7 +201,7 @@ Caddy is the only service that publishes HTTP ports. In the `single` topology it
 
 **Caddy alone names the client.** For every upstream it overwrites `X-Forwarded-For` with the address of the peer it accepted, and drops `X-Real-IP` and `Forwarded`: a value a client sends in those headers never reaches Synapse or the API. Caddy, `api-admission` and `server` share a dedicated three-member `api_ingress` bridge (`KODERA_API_INGRESS_SUBNET`, with Caddy pinned to `KODERA_CADDY_API_ADDRESS`, `api-admission` pinned to `KODERA_ADMISSION_API_ADDRESS` and trusting only `KODERA_CADDY_API_ADDRESS/32`, and `server` pinned to `KODERA_SERVER_API_ADDRESS` and trusting only `KODERA_ADMISSION_API_ADDRESS/32` so Docker IPAM cannot collide regardless of start order), while Caddy reaches the other fronted upstreams over `edge`. `api-admission` (`python -m config.edge_admission` inside a read-only `128m` container) buffers complete `<= 1 MiB` request bodies under a 10-second deadline and enforces fair shared-NAT per-client write admission before opening a connection to Gunicorn on `server:8000`, so trickling writers hold zero Gunicorn body-reader slots while per-client discovery and Passport quotas trust `X-Forwarded-For` exclusively across the static `api_ingress` chain and no sibling container can spoof that peer address. The `Caddyfile` declares no `trusted_proxies`, because nothing sits in front of Caddy in this profile; if you put your own proxy or load balancer in front, that is a change to review, since Caddy would then see the proxy's address as every client's. Only Caddy and LiveKit publish ports on the host. Synapse, the API and the databases are reachable on the stack's internal networks only, so the listener that believes the forwarded address cannot be called around Caddy.
 
-It answers `404` on `/agent/*`, `/staff/*` and on every other `/_matrix/*` and `/_synapse/*` path. The agent API (`/agent/v1/...`) is for the tenant agent, which calls `http://server:8000` on the stack's internal network; Synapse's admin API (`/_synapse/admin/*`) is likewise reached by the agent only. LiveKit also publishes its media ports (7881/tcp, 50000–50200/udp), exactly those of `livekit.yaml`.
+It answers `404` on `/agent/*`, `/staff/*` and on every other `/_matrix/*` and `/_synapse/*` path. The agent API (`/agent/v1/...`) is for the tenant agent, which calls `http://server:8000` on the stack's internal network; Synapse's admin API (`/_synapse/admin/*`) is likewise reached by the agent only. LiveKit also publishes its media and call relay ports (7881/tcp, 5349/tcp, 3478/udp, 50000–50200/udp and 51000–51200/udp), exactly those of `livekit.yaml`.
 
 ### Mobile app association
 
