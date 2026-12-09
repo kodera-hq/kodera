@@ -102,7 +102,9 @@ development. Core OIDC sign-in continues to use its PKCE-bound private scheme.
 
 ## Snapshot and Compose test harness
 
-Status: Implemented and qualified locally; remote CI qualification is separate.
+Status: Harness qualified locally before the scaled-metric revision. Re-recording
+the large reference and qualifying that revision are blocked by the local 20 GiB
+disk floor; the current large reference is stale. Remote CI qualification is separate.
 
 The app's test dependencies are pinned to Robolectric **4.16.1** (MIT, with
 Apache-2.0 Android-derived sources) and Roborazzi **1.79.0** (Apache-2.0), including
@@ -117,9 +119,12 @@ No repository beyond `google()` and `mavenCentral()` is needed.
 Use JDK 21. Witnesses pin SDK **36**, because Robolectric 4.16.1 supports Android
 through API 36; the app still compiles against API 37 and targets API 36. They use
 native graphics, `w393dp-h852dp-xxhdpi`, explicit night/notnight, and font scale
-2.0 for large text. The monogram is the production token-driven tile on a fixed
-64 dp canvas, with 1% changed-pixel tolerance. The large variant asserts the
-actual Compose font scale even though the tile itself contains no text.
+2.0 for large text, configured before the test activity is created. The monogram
+is the production token-driven tile, with 1% changed-pixel tolerance. The witness
+passes Compose's font scale into its tile metric: 48 dp at default size, 96 dp at
+scale 2.0, with a constant token-driven padding. The default canvas is 64 dp;
+the large canvas is 112 dp. `largeReferenceDiffersFromDefault` rejects identical
+reference bytes and requires the larger canvas dimensions.
 
 ```sh
 ./gradlew --offline test                    # verifies; missing references fail
@@ -130,7 +135,10 @@ References live in `app/src/test/snapshots/`. `SnapshotReference` captures a
 local temporary image, removes `tEXt`, `iTXt`, `zTXt`, `eXIf`, `caBX` and `dSIG`,
 then writes the reference. Recording is refused when `CI` is set (except `false`).
 Comparison images and reports stay under `app/build/`; verification never
-creates a missing reference. Review all reference changes before committing.
+creates a missing reference. Disabled comparison fails before capture, including
+plain JUnit launches without the plugin's verification properties. Mixed
+verify/record modes compare a temporary copy of the real baseline; pure recording
+starts with a nonexistent image path. Review all reference changes before committing.
 Run the resource checker and its self-test after recording.
 
 `WitnessSnapshotTests` covers dark, light and large text. `ComposeHarnessTests`
@@ -138,9 +146,15 @@ asserts a semantics node and drives the activity's back dispatcher through a
 test host wired to `WorkspaceNavigationState` and `BackHandler`. The host proves
 that back closes a fake conversation, displays the channel-list placeholder,
 and keeps the activity alive. It does not qualify production conversation
-navigation. These two suites run in debug only: the Compose host activity is
-provided by `debugImplementation`, so release unit tests explicitly exclude
-those suites while retaining the existing release tests and the PNG helper test.
+navigation. Every suite using the debug Compose host must extend
+`io.kodera.android.snapshots.DebugComposeTest`, from any package, or carry
+`@Category(DebugManifestTest::class)` if it owns a different Compose rule.
+`DebugComposeTest` supplies the v2 Compose rule and an inherited JUnit category.
+Release unit tests exclude that category, including new suites, without build
+file edits; ordinary helper and existing release tests still run. The Roborazzi
+plugin is applied for aggregate/debug runs, but skipped when every requested
+task names a release variant (for example `assembleRelease bundleRelease`).
+Its root `apply false` declaration still resolves its buildscript classpath.
 The debug merged manifest admits exactly `androidx.activity.ComponentActivity`
 as an exported activity with no intent filter; the release checker refuses it.
 
@@ -153,6 +167,10 @@ an offline qualification must also have this framework cached. This project has
 no Gradle dependency lockfiles or dependency-verification metadata. Qualification
 records the resolved graph and measures both caches, including the framework
 jar, rather than counting only the declared dependencies.
+CI currently caches Gradle's home, not this Maven framework cache, so each fresh
+Android CI worker also fetches the approximately 204 MiB framework jar at test
+time. Gradle dependency checksums/lockfiles and caching or verifying this runtime
+download remain follow-up work; the documented checksum is not enforced by CI.
 
 To prohibit Robolectric network resolution as well as Gradle resolution after
 that first fetch, point its offline resolver at the cached framework directory:

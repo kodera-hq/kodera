@@ -1,10 +1,24 @@
 import java.util.Properties
+import io.github.takahirom.roborazzi.RoborazziExtension
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
-    id("io.github.takahirom.roborazzi")
+    id("io.github.takahirom.roborazzi") apply false
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// Aggregate tasks (including `test`) need verification. Release-only requests do
+// not need the snapshot plugin's tasks or hooks; keep its version at the root.
+val releaseOnly = gradle.startParameter.taskNames.let { names ->
+    names.isNotEmpty() && names.all { it.substringAfterLast(':').contains("Release", ignoreCase = true) }
+}
+if (!releaseOnly) {
+    pluginManager.apply("io.github.takahirom.roborazzi")
+    extensions.configure<RoborazziExtension> {
+        outputDir.set(file("src/test/snapshots"))
+        compare { outputDir.set(file("build/outputs/snapshot-comparisons")) }
+    }
 }
 
 // Deployment values (Core origin, issuer origins, client ID, offline access, development issuer, Console origin) come only from
@@ -60,9 +74,11 @@ android {
         unitTests {
             isIncludeAndroidResources = true
             all { test ->
-                // The exported Compose host is debug-only; release keeps its existing host tests.
+                // Inherited category covers future suites in any package without build edits.
                 if (test.name == "testReleaseUnitTest") {
-                    test.exclude("io/kodera/android/snapshots/WitnessSnapshotTests*", "io/kodera/android/snapshots/ComposeHarnessTests*")
+                    test.useJUnit {
+                        excludeCategories("io.kodera.android.snapshots.DebugManifestTest")
+                    }
                 }
             }
         }
@@ -75,11 +91,6 @@ android {
 
 kotlin {
     compilerOptions { jvmTarget.set(JvmTarget.JVM_17) }
-}
-
-roborazzi {
-    outputDir.set(file("src/test/snapshots"))
-    compare { outputDir.set(file("build/outputs/snapshot-comparisons")) }
 }
 
 dependencies {

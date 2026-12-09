@@ -9,12 +9,10 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.onNodeWithText
 import io.kodera.android.session.WorkspaceNavigationState
 import io.kodera.android.ui.theme.KoderaTheme
 import org.junit.Assert.assertFalse
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
@@ -24,9 +22,7 @@ import org.robolectric.annotation.GraphicsMode
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [36], qualifiers = "w393dp-h852dp-notnight-xxhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
-class ComposeHarnessTests {
-    @get:Rule val compose = createComposeRule()
-
+class ComposeHarnessTests : DebugComposeTest() {
     @Test fun semanticsNodeIsDisplayed() {
         compose.setContent { KoderaTheme { Text("Harness ready") } }
         compose.onNodeWithText("Harness ready").assertIsDisplayed()

@@ -345,7 +345,12 @@ FORBIDDEN_PNG_CHUNKS = {b"tEXt", b"iTXt", b"zTXt", b"eXIf", b"caBX", b"dSIG"}
 
 def snapshot_findings(root):
     errors = []
-    for path in sorted((root / "app/src/test/snapshots").rglob("*.png")):
+    for path in sorted((root / "app/src/test/snapshots").rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() != ".png":
+            errors.append(f"{path.relative_to(root)}: snapshot reference must be a PNG")
+            continue
         try:
             raw = path.read_bytes()
             if raw[:8] != b"\x89PNG\r\n\x1a\n":

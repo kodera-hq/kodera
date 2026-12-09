@@ -133,9 +133,12 @@ fresh
 expect_clean "the real app/src passes"
 
 # Each forbidden metadata chunk is independently refused, with a valid CRC.
-for chunk in tEXt iTXt zTXt eXIf caBX dSIG; do
+for case in tEXt iTXt zTXt eXIf caBX dSIG uppercase; do
+  chunk="$case"
+  extension=png
+  if [ "$case" = uppercase ]; then chunk=eXIf; extension=PNG; fi
   fresh
-  python3 - "$work/app/src/test/snapshots/metadata.png" "$chunk" <<'PYCODE'
+  python3 - "$work/app/src/test/snapshots/metadata.$extension" "$chunk" <<'PYCODE'
 from pathlib import Path
 import struct, sys, zlib
 path = Path(sys.argv[1])
@@ -145,8 +148,12 @@ def chunk(kind, payload):
 path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
                  + chunk(sys.argv[2].encode(), b"metadata") + chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00\xff")) + chunk(b"IEND", b""))
 PYCODE
-  expect_refusal "snapshot metadata $chunk" 1 "app/src/test/snapshots/metadata.png: forbidden PNG chunk $chunk"
+  expect_refusal "snapshot metadata $case" 1 "app/src/test/snapshots/metadata.$extension: forbidden PNG chunk $chunk"
 done
+
+fresh
+touch "$work/app/src/test/snapshots/sidecar.txt"
+expect_refusal "snapshot sidecar" 1 "app/src/test/snapshots/sidecar.txt: snapshot reference must be a PNG"
 
 # Every canonical conversation string must reject drift independently.
 while IFS=$'\t' read -r folder key copy; do
@@ -1053,6 +1060,6 @@ call_merged; replace $F 'phoneCall|microphone' 'location'
 expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=223
+expected_cases=225
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

@@ -1,31 +1,44 @@
 package io.kodera.android.snapshots
 
+import com.github.takahirom.roborazzi.RoborazziOptions
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.ByteBuffer
+import java.nio.file.Files
 
 /** Recording is explicit and local; verification never creates a missing baseline. */
 internal object SnapshotReference {
     private val forbidden = setOf("tEXt", "iTXt", "zTXt", "eXIf", "caBX", "dSIG")
 
-    fun capture(name: String, captureImage: (File) -> Unit) {
+    fun capture(
+        name: String,
+        options: RoborazziOptions = RoborazziOptions(),
+        captureImage: (File, RoborazziOptions) -> Unit,
+    ) {
         val reference = File("src/test/snapshots/$name.png")
-        val recording = System.getProperty("roborazzi.test.record") == "true"
-        if (!recording) {
+        val recording = options.taskType.isRecording()
+        val comparing = options.taskType.isComparing() || options.taskType.isVerifying()
+        check(recording || comparing) { "Snapshot comparison is disabled; enable roborazzi.test.verify" }
+        if (comparing) {
             check(reference.isFile) { "Missing snapshot $reference; record it locally with recordRoborazziDebug" }
-            captureImage(reference.absoluteFile)
+        }
+        if (!recording) {
+            captureImage(reference.absoluteFile, options)
             return
         }
         check(System.getenv("CI").isNullOrEmpty() || System.getenv("CI") == "false") {
             "Snapshot recording is local only"
         }
-        val temporary = File.createTempFile("snapshot-", ".png", File("build").apply { mkdirs() })
+        val temporaryDirectory = Files.createTempDirectory(File("build").apply { mkdirs() }.toPath(), "snapshot-").toFile()
+        val temporary = File(temporaryDirectory, "$name.png")
         try {
-            captureImage(temporary.absoluteFile)
+            // Mixed compare/record modes need an actual baseline, never an empty PNG.
+            if (comparing) reference.copyTo(temporary)
+            captureImage(temporary.absoluteFile, options)
             reference.parentFile?.mkdirs()
             reference.writeBytes(withoutMetadata(temporary.readBytes()))
         } finally {
-            temporary.delete()
+            temporaryDirectory.deleteRecursively()
         }
     }
 
