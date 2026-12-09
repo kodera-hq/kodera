@@ -1321,8 +1321,8 @@ class MatrixRoomClient private constructor(
     companion object {
         const val SYNC_TIMELINE_LIMIT: Int = 25
         const val JSON_BYTE_LIMIT: Int = 65_536
-        const val DEFAULT_SSO_CALLBACK_URI: String = "https://app.kodera.io/oauth2redirect"
-        const val SSO_CALLBACK_SCHEME: String = "https"
+        const val DEFAULT_SSO_CALLBACK_URI: String = SignInConfiguration.REDIRECT_URI
+        const val SSO_CALLBACK_SCHEME: String = "io.kodera.app"
         const val SYNC_RESPONSE_BYTE_LIMIT = 262_144
         fun boundedSyncFilterJson(roomId: String): String = JsonObject().apply {
             add("room", JsonObject().apply {
@@ -1365,7 +1365,7 @@ class MatrixRoomClient private constructor(
             val callbackQuery = keptPairs.joinToString("&") { (k, v) ->
                 "${percentEncodeSegment(k)}=${percentEncodeSegment(v)}"
             }
-            val callbackUri = "${parsedCallback.scheme}://${parsedCallback.rawAuthority}${parsedCallback.rawPath}?$callbackQuery"
+            val callbackUri = "${parsedCallback.scheme}:${parsedCallback.rawPath}?$callbackQuery"
             val ssoRedirectUrl =
                 "$homeserverOrigin/_matrix/client/v3/login/sso/redirect?redirectUrl=${percentEncodeSegment(callbackUri)}"
             return MatrixSsoRedirectRequest(
@@ -1376,17 +1376,17 @@ class MatrixRoomClient private constructor(
             )
         }
 
-        // The platform must verify the HTTPS App Link for the configured callback host.
-        // Matrix login tokens are bearer credentials and have no PKCE interception protection.
+        // State binds this response to the request but does not prevent another Android app
+        // registering io.kodera.app from receiving and redeeming the bearer loginToken.
+        // ADR 0027 tracks the browserless session exchange that mitigates this interception risk.
         private fun validatedSsoCallback(value: String, error: MatrixClientError): URI {
             if (value.length > 4096) throw MatrixClientException(error)
             try {
                 val uri = URI(value)
                 if (uri.scheme != SSO_CALLBACK_SCHEME ||
-                    uri.rawUserInfo != null || uri.rawFragment != null ||
-                    uri.rawPath !in setOf("/oauth2redirect", "/espace/callback")
+                    uri.rawAuthority != null || uri.rawFragment != null ||
+                    value.substringBefore('?') != DEFAULT_SSO_CALLBACK_URI
                 ) throw MatrixClientException(error)
-                IssuerAdmission.validateOrigin("${uri.scheme}://${uri.rawAuthority}", LoopbackPolicy.REFUSE)
                 return uri
             } catch (_: Exception) {
                 throw MatrixClientException(error)
@@ -1411,7 +1411,7 @@ class MatrixRoomClient private constructor(
 
             // Immediately strip both `loginToken` and `state` before any further validation.
             val remaining = pairs.filter { it.first != "loginToken" && it.first != "state" }
-            val callbackBase = "${parsed.scheme}://${parsed.rawAuthority}${parsed.rawPath}"
+            val callbackBase = "${parsed.scheme}:${parsed.rawPath}"
             val redactedUri = if (remaining.isEmpty()) {
                 callbackBase
             } else {

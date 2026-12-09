@@ -28,6 +28,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
@@ -38,6 +40,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -49,9 +52,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -61,13 +66,16 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.role
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.stateDescription
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.IntOffset
 import io.kodera.android.R
 import io.kodera.android.client.AttachmentUploadPayload
@@ -99,6 +107,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.Executor
 import kotlin.math.roundToInt
@@ -134,6 +143,8 @@ data class ChannelConversationScope(
         }
     }
 }
+
+enum class ConversationTimelineState { LOADING, FAILED, EMPTY, MESSAGES }
 
 /**
  * Session-fenced conversation controller managing a channel's live Matrix timeline,
@@ -194,10 +205,11 @@ class ChannelConversationController(
      * Updates foreground activity:
      * - On `false`, immediately invalidates `syncCycleFence` to cancel in-flight periodic `/sync`
      *   calls without aborting an in-flight SSO/room `bootstrap()` (which is bound to `fence`).
-     * - On `true`, if already bootstrapped, triggers an immediate catch-up `refreshSync()` under
-     *   the fresh `syncCycleFence`.
+     * - On return to `true`, triggers an immediate catch-up `refreshSync()` under the fresh
+     *   `syncCycleFence`, or retries a failed first load.
      */
     fun onForegroundChanged(foreground: Boolean) {
+        if (_isForeground.value == foreground) return
         _isForeground.value = foreground
         if (!foreground) {
             val (cancelledFence, bootstrapRunning) = synchronized(lock) {
@@ -215,7 +227,7 @@ class ChannelConversationController(
             }
         } else {
             val shouldCatchUp = synchronized(lock) {
-                roomId != null && !bootstrapInFlight && !syncInFlight
+                (roomId != null || bootstrapAttempted) && !bootstrapInFlight && !syncInFlight
             }
             if (shouldCatchUp && !isCleared && transport != null) {
                 refreshSync()
@@ -234,10 +246,28 @@ class ChannelConversationController(
     var expandedReactionMessageKey by mutableStateOf<String?>(null)
         private set
     @get:StringRes
-    var syncStatusRes by mutableStateOf(R.string.conversation_status_connecting)
+    var syncStatusRes by mutableStateOf<Int?>(if (transport == null) R.string.conversation_load_error else R.string.conversation_status_connecting)
         private set
     var isSyncing by mutableStateOf(false)
         private set
+    private var timelineLoadFailed by mutableStateOf(transport == null)
+    private var hasLoadedTimeline by mutableStateOf(false)
+    private var refreshFailures by mutableIntStateOf(0)
+
+    val hasRefreshFailure: Boolean
+        get() = refreshFailures > 0
+
+    /** Wait after a completed poll; failures back off from 8 seconds to at most one minute. */
+    internal val nextRefreshDelayMillis: Long
+        get() = (SYNC_POLL_INTERVAL_MS * (1L shl refreshFailures)).coerceAtMost(60_000L)
+
+    val timelineState: ConversationTimelineState
+        get() = when {
+            !hasLoadedTimeline && timelineLoadFailed -> ConversationTimelineState.FAILED
+            messages.isNotEmpty() -> ConversationTimelineState.MESSAGES
+            hasLoadedTimeline -> ConversationTimelineState.EMPTY
+            else -> ConversationTimelineState.LOADING
+        }
 
     var isConfidential by mutableStateOf(scope.isConfidential)
         private set
@@ -245,8 +275,19 @@ class ChannelConversationController(
     var plaintextAllowed by mutableStateOf(false)
         private set
 
+    val composerEnabled: Boolean
+        get() = timelineState != ConversationTimelineState.FAILED
+
+    @get:StringRes
+    val headerStatusRes: Int?
+        get() = if (timelineState == ConversationTimelineState.LOADING || timelineState == ConversationTimelineState.FAILED) null
+            else if (isConfidential != false) R.string.conversation_status_secure_transport_required else syncStatusRes
+
+    val canRetrySend: Boolean
+        get() = !isCleared && _isForeground.value && isConfidential == false && (transport == null || plaintextAllowed)
+
     val canSend: Boolean
-        get() = !isCleared && _isForeground.value && isConfidential == false && (transport == null || plaintextAllowed) &&
+        get() = composerEnabled && canRetrySend &&
             (composerText.trim().isNotEmpty() || stagedAttachments.isNotEmpty())
 
     fun updateChannelSecurity(confidential: Boolean?) {
@@ -316,7 +357,8 @@ class ChannelConversationController(
         if (isCleared || !_isForeground.value) return
         val activeTransport = transport
         if (activeTransport == null) {
-            syncStatusRes = R.string.conversation_status_offline
+            timelineLoadFailed = true
+            syncStatusRes = R.string.conversation_load_error
             return
         }
         synchronized(lock) {
@@ -325,6 +367,7 @@ class ChannelConversationController(
             bootstrapAttempted = true
             backgroundedDuringBootstrap = false
         }
+        timelineLoadFailed = false
         isSyncing = true
         syncStatusRes = R.string.conversation_status_connecting
         workerExecutor.execute {
@@ -359,14 +402,18 @@ class ChannelConversationController(
                         reducer.messages()
                     }
                     messages = snapshot
+                    hasLoadedTimeline = true
+                    timelineLoadFailed = false
+                    refreshFailures = 0
                     plaintextAllowed = isConfidential == false && boot.initialBatch.plaintextAllowedRooms.contains(boot.roomId)
-                    syncStatusRes = if (plaintextAllowed) R.string.conversation_status_live else R.string.conversation_status_secure_transport_required
+                    syncStatusRes = if (plaintextAllowed) null else R.string.conversation_status_secure_transport_required
                     if (shouldCatchUpAfterSso) {
                         refreshSync()
                     }
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
-                    syncStatusRes = R.string.conversation_status_offline
+                    timelineLoadFailed = true
+                    syncStatusRes = R.string.conversation_load_error
                 }
             }
         }
@@ -376,7 +423,8 @@ class ChannelConversationController(
         if (isCleared || !_isForeground.value) return
         val activeTransport = transport
         if (activeTransport == null) {
-            syncStatusRes = R.string.conversation_status_offline
+            timelineLoadFailed = true
+            syncStatusRes = R.string.conversation_load_error
             return
         }
         val (currentRoom, currentSince, cycleFence) = synchronized(lock) {
@@ -392,6 +440,7 @@ class ChannelConversationController(
             bootstrap()
             return
         }
+        timelineLoadFailed = false
         isSyncing = true
         workerExecutor.execute {
             if (isCleared || cycleFence.isInvalidated || !_isForeground.value) {
@@ -452,13 +501,20 @@ class ChannelConversationController(
                         reducer.messages()
                     }
                     messages = snapshot
+                    hasLoadedTimeline = true
+                    timelineLoadFailed = false
+                    refreshFailures = 0
                     plaintextAllowed = isConfidential == false && batch.plaintextAllowedRooms.contains(currentRoom)
-                    syncStatusRes = if (plaintextAllowed) R.string.conversation_status_live else R.string.conversation_status_secure_transport_required
+                    syncStatusRes = if (plaintextAllowed) null else R.string.conversation_status_secure_transport_required
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
                     plaintextAllowed = false
                     requiresFullSync = true
-                    syncStatusRes = R.string.conversation_status_offline
+                    timelineLoadFailed = !hasLoadedTimeline
+                    refreshFailures = (refreshFailures + 1).coerceAtMost(4)
+                    // Keep the same status through subsequent attempts so the header and its
+                    // polite announcement do not flicker while the last loaded messages remain.
+                    syncStatusRes = R.string.conversation_status_refresh_failed
                 }
             }
         }
@@ -508,7 +564,7 @@ class ChannelConversationController(
     }
 
     fun retryFailedMessage(transactionId: String) {
-        if (isCleared) return
+        if (!canRetrySend) return
         val failed = synchronized(lock) {
             val f = failedOutbounds[transactionId] ?: return
             reducer.markOptimisticRetrying(transactionId)
@@ -571,7 +627,6 @@ class ChannelConversationController(
                         }
                     }.onFailure { failure ->
                         if (failure is MatrixClientException) onTransportFailure(failure)
-                        syncStatusRes = R.string.conversation_status_offline
                     }
                 }
             }
@@ -650,7 +705,6 @@ class ChannelConversationController(
                 reducer.messages()
             }
             messages = snapshot
-            syncStatusRes = R.string.conversation_status_offline
             return
         }
 
@@ -683,7 +737,6 @@ class ChannelConversationController(
                         reducer.acknowledgeOptimisticSend(transactionId, eventId)
                         reducer.messages()
                     }
-                    syncStatusRes = R.string.conversation_status_live
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
                     messages = synchronized(lock) {
@@ -691,7 +744,6 @@ class ChannelConversationController(
                         reducer.markOptimisticFailed(transactionId)
                         reducer.messages()
                     }
-                    syncStatusRes = R.string.conversation_status_offline
                 }
             }
         }
@@ -736,6 +788,7 @@ fun ChannelConversationScreen(
     val haptics = LocalHapticFeedback.current
     val listState = rememberLazyListState()
     val shareTitle = stringResource(R.string.conversation_share_action)
+    val loadingDescription = stringResource(R.string.conversation_status_connecting)
 
     val shareLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
@@ -750,6 +803,7 @@ fun ChannelConversationScreen(
     }
 
     val isForeground by controller.isForeground.collectAsState()
+    val canRetrySend = isForeground && controller.canRetrySend
     LaunchedEffect(controller, isForeground) {
         if (!isForeground || controller.isCleared || !controller.hasLiveTransport) return@LaunchedEffect
         if (!controller.isBootstrapped) {
@@ -760,7 +814,8 @@ fun ChannelConversationScreen(
             controller.refreshSync()
         }
         while (isForeground && !controller.isCleared && controller.hasLiveTransport) {
-            delay(ChannelConversationController.SYNC_POLL_INTERVAL_MS)
+            snapshotFlow { controller.isSyncing }.first { !it }
+            delay(controller.nextRefreshDelayMillis)
             if (isForeground && !controller.isCleared && controller.hasLiveTransport && controller.isBootstrapped) {
                 controller.refreshSync()
             }
@@ -791,33 +846,60 @@ fun ChannelConversationScreen(
                     .weight(1f)
                     .fillMaxWidth()
                     .padding(horizontal = KoderaTokens.Space.s4),
-                verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
+                verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3,
+                    if (controller.messages.isEmpty()) Alignment.CenterVertically else Alignment.Top),
             ) {
                 item(key = "header-spacer") {
                     Spacer(modifier = Modifier.heightIn(min = KoderaTokens.Space.s2))
                 }
-                if (controller.messages.isEmpty()) {
-                    item(key = "empty-state") {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(vertical = KoderaTokens.Space.s8),
-                            contentAlignment = Alignment.Center,
+                if (controller.timelineState == ConversationTimelineState.FAILED) {
+                    item(key = "load-error") {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = KoderaTokens.Space.s8),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s3),
                         ) {
-                            Text(
-                                text = stringResource(R.string.conversation_empty_timeline),
-                                style = NativeTypography.body,
-                                color = palette.ink3,
-                            )
+                            Text(stringResource(R.string.conversation_load_error), style = NativeTypography.body,
+                                color = palette.ink2, textAlign = TextAlign.Center,
+                                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                            OutlinedButton(onClick = controller::refreshSync, enabled = !controller.isSyncing,
+                                modifier = Modifier.heightIn(min = KoderaTokens.Space.s12)) {
+                                Text(stringResource(R.string.conversation_retry_send), color = palette.accentInk)
+                            }
                         }
                     }
-                } else {
+                } else if (controller.messages.isEmpty()) {
+                    item(key = "empty-state") {
+                        Box(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = KoderaTokens.Space.s8),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            if (controller.timelineState == ConversationTimelineState.EMPTY) {
+                                Text(
+                                    text = stringResource(R.string.conversation_empty_timeline),
+                                    style = NativeTypography.body,
+                                    color = palette.ink3,
+                                    textAlign = TextAlign.Center,
+                                )
+                            } else {
+                                // Keep the loading announcement in the timeline.
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(KoderaTokens.Space.s6)
+                                        .semantics { contentDescription = loadingDescription },
+                                    color = palette.accentInk,
+                                )
+                            }
+                        }
+                    }
+                }
+                if (controller.messages.isNotEmpty()) {
                     items(
                         items = controller.messages,
                         key = { it.key },
                     ) { message ->
                         ConversationMessageItem(
                             message = message,
+                            canRetrySend = canRetrySend,
                             isReactionBarExpanded = controller.expandedReactionMessageKey == message.key,
                             onReply = {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -891,7 +973,7 @@ private fun ConversationTopBar(
                 modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
             ) {
                 Text(
-                    text = stringResource(R.string.conversation_back_to_channels),
+                    text = stringResource(R.string.conversation_back),
                     style = NativeTypography.emphasis,
                     color = palette.accentInk,
                 )
@@ -906,19 +988,23 @@ private fun ConversationTopBar(
                     color = palette.ink,
                     modifier = Modifier.semantics { heading() },
                 )
-                Text(
-                    text = stringResource(if (controller.isConfidential == false) controller.syncStatusRes else R.string.conversation_status_secure_transport_required),
-                    style = NativeTypography.caption,
-                    color = palette.ink3,
-                )
+                controller.headerStatusRes?.let { statusRes ->
+                    Text(
+                        text = stringResource(statusRes),
+                        style = NativeTypography.caption,
+                        color = palette.ink3,
+                        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
             }
-            OutlinedButton(
+            if (controller.headerStatusRes != null) OutlinedButton(
                 onClick = controller::refreshSync,
                 enabled = !controller.isSyncing,
                 modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
             ) {
                 Text(
-                    text = stringResource(R.string.conversation_sync_refresh),
+                    text = stringResource(if (controller.hasRefreshFailure) R.string.conversation_retry_send
+                        else R.string.conversation_sync_refresh),
                     style = NativeTypography.caption,
                     color = palette.accentInk,
                 )
@@ -941,9 +1027,23 @@ private fun ConversationTopBar(
     }
 }
 
+internal fun Modifier.failedMessageRetry(
+    canRetrySend: Boolean,
+    transactionId: String?,
+    onClickLabel: String,
+    onRetrySend: (String) -> Unit,
+): Modifier = sizeIn(minWidth = KoderaTokens.Space.s12, minHeight = KoderaTokens.Space.s12)
+    .clickable(
+        enabled = canRetrySend && transactionId != null,
+        role = Role.Button,
+        onClickLabel = onClickLabel,
+        interactionSource = null,
+    ) { transactionId?.let(onRetrySend) }
+
 @Composable
 private fun ConversationMessageItem(
     message: MatrixTimelineMessage,
+    canRetrySend: Boolean,
     isReactionBarExpanded: Boolean,
     onReply: () -> Unit,
     onToggleReactionBar: () -> Unit,
@@ -1062,6 +1162,12 @@ private fun ConversationMessageItem(
                     text = stringResource(R.string.conversation_delivery_failed),
                     style = NativeTypography.caption,
                     color = palette.badInk,
+                    modifier = Modifier.failedMessageRetry(
+                        canRetrySend = canRetrySend,
+                        transactionId = message.transactionId,
+                        onClickLabel = stringResource(R.string.conversation_retry_send),
+                        onRetrySend = onRetrySend,
+                    ),
                 )
                 MatrixDeliveryStatus.SENT -> Unit
             }
@@ -1205,19 +1311,6 @@ private fun ConversationMessageItem(
                         color = palette.ink2,
                     )
                 }
-                val retryTxnId = message.transactionId
-                if (message.deliveryStatus == MatrixDeliveryStatus.FAILED && retryTxnId != null) {
-                    OutlinedButton(
-                        onClick = { onRetrySend(retryTxnId) },
-                        modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
-                    ) {
-                        Text(
-                            text = stringResource(R.string.conversation_retry_send),
-                            style = NativeTypography.caption,
-                            color = palette.badInk,
-                        )
-                    }
-                }
             }
         }
     }
@@ -1313,6 +1406,7 @@ private fun ConversationComposerBar(
         ) {
             OutlinedButton(
                 onClick = onPickAttachment,
+                enabled = controller.composerEnabled,
                 modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
             ) {
                 Text(
@@ -1323,6 +1417,7 @@ private fun ConversationComposerBar(
             }
             OutlinedTextField(
                 value = controller.composerText,
+                enabled = controller.composerEnabled,
                 onValueChange = controller::updateComposerText,
                 modifier = Modifier
                     .weight(1f)

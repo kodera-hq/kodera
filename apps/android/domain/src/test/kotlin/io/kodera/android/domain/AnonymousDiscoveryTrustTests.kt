@@ -96,16 +96,13 @@ class AnonymousDiscoveryTrustTests {
         }.selection)
     }
 
-    @Test fun coreAndMatrixEmptyOrMergedCallbacksStillRefuse() {
+    @Test fun emptyOrUnregisteredCallbacksStillRefuseForBothHops() {
         val absent = Fixtures.environment.copy(nativeClientId = "", redirectUri = "", matrixRedirectUri = "")
         val sharedCallback = "io.kodera.app:/shared/oauth2redirect"
         val merged = Fixtures.environment.copy(redirectUri = sharedCallback, matrixRedirectUri = sharedCallback)
         for (hop in CallbackHop.entries) {
             refuses(DomainError.CALLBACK_MISMATCH) { TrustPolicy.validateCallback("", hop, absent) }
             refuses(DomainError.CALLBACK_MISMATCH) { TrustPolicy.validateCallback(sharedCallback, hop, merged) }
-        }
-        refuses(DomainError.CALLBACK_MISMATCH) {
-            TrustPolicy.validateCallback(Fixtures.environment.matrixRedirectUri, CallbackHop.CORE, Fixtures.environment)
         }
         succeeds { TrustPolicy.validateCallback(Fixtures.environment.redirectUri, CallbackHop.CORE, Fixtures.environment) }
         succeeds { TrustPolicy.validateCallback(Fixtures.environment.matrixRedirectUri, CallbackHop.MATRIX, Fixtures.environment) }

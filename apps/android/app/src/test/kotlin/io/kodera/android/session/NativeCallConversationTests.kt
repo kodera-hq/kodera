@@ -1,5 +1,15 @@
 package io.kodera.android.session
 
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.SemanticsModifierNode
+import androidx.compose.ui.platform.InspectableValue
+import androidx.compose.ui.platform.isDebugInspectorInfoEnabled
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsConfiguration
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.unit.dp
 import io.kodera.android.client.AuthenticatedNativeCall
 import io.kodera.android.client.AttachmentUploadPayload
 import io.kodera.android.client.BootstrappedMatrixRoom
@@ -7,6 +17,7 @@ import io.kodera.android.client.ChannelConversationTransport
 import io.kodera.android.client.LiveKitWebRTCSession
 import io.kodera.android.client.MatrixClientError
 import io.kodera.android.client.MatrixClientException
+import io.kodera.android.client.MatrixDeliveryStatus
 import io.kodera.android.client.MatrixRawTimelineEvent
 import io.kodera.android.client.MatrixRoomSyncDelta
 import io.kodera.android.client.MatrixSyncBatch
@@ -17,6 +28,8 @@ import io.kodera.android.domain.ChannelKind
 import io.kodera.android.domain.ChannelRoomState
 import io.kodera.android.domain.NativeCallWake
 import io.kodera.android.domain.NativeRingPhase
+import io.kodera.android.R
+import java.util.concurrent.Executor
 import org.junit.Assert.*
 import org.junit.Test
 
@@ -133,6 +146,327 @@ class NativeCallConversationTests {
         assertEquals(1, syncs); assertEquals(0, securityChanges)
     }
 
+    @Test fun failedInitialLoadShowsErrorAndRetryCanConfirmAnEmptyConversation() {
+        val transport = ConversationCallTransport().apply { failure = MatrixClientError.IDENTITY_UNAVAILABLE }
+        val queue = mutableListOf<Runnable>()
+        val controller = ChannelConversationController(scope(), transport, workerExecutor = Executor { queue += it })
+        assertEquals(ConversationTimelineState.LOADING, controller.timelineState)
+        assertNull(controller.headerStatusRes)
+        controller.bootstrap()
+        assertTrue(controller.isSyncing)
+        assertEquals(ConversationTimelineState.LOADING, controller.timelineState)
+        queue.removeAt(0).run()
+        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
+        assertEquals(R.string.conversation_load_error, controller.syncStatusRes)
+        assertFalse(controller.isSyncing)
+        assertFalse(controller.composerEnabled)
+        assertNull(controller.headerStatusRes)
+        controller.updateComposerText("Draft")
+        assertFalse(controller.canSend)
+        controller.sendComposerMessage()
+        assertTrue(controller.messages.isEmpty())
+        transport.failure = null
+        controller.refreshSync()
+        assertEquals(ConversationTimelineState.LOADING, controller.timelineState)
+        queue.removeAt(0).run()
+        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        assertTrue(controller.composerEnabled)
+        assertTrue(controller.canSend)
+        assertNull(controller.syncStatusRes)
+        assertNull(controller.headerStatusRes)
+        controller.clear()
+    }
+
+    @Test fun refreshFailureAfterAnEmptyLoadKeepsTheLoadedStateDuringRetry() {
+        val transport = ConversationCallTransport()
+        val queue = mutableListOf<Runnable>()
+        val controller = ChannelConversationController(scope(), transport, workerExecutor = Executor { queue += it })
+        controller.bootstrap()
+        queue.removeAt(0).run()
+        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        transport.failure = MatrixClientError.TRANSPORT
+        controller.refreshSync()
+        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        queue.removeAt(0).run()
+        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        assertTrue(controller.hasRefreshFailure)
+        assertEquals(R.string.conversation_status_refresh_failed, controller.syncStatusRes)
+        controller.refreshSync()
+        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        assertTrue(controller.hasRefreshFailure)
+        assertEquals(R.string.conversation_status_refresh_failed, controller.syncStatusRes)
+        transport.failure = null
+        queue.removeAt(0).run()
+        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        assertFalse(controller.hasRefreshFailure)
+        assertNull(controller.syncStatusRes)
+        assertNull(controller.headerStatusRes)
+        assertEquals(4_000L, controller.nextRefreshDelayMillis)
+        controller.clear()
+    }
+
+    @Test fun repeatedOfflinePollsKeepMessagesAndOneStableStatusUntilRecovery() {
+        val transport = ConversationCallTransport().apply {
+            batch = MatrixSyncBatch("s", mapOf(ROOM to listOf(MatrixRawTimelineEvent(
+                "m.room.message", "\$message", ownUserId, 100, msgtype = "m.text", body = "Hello",
+            ))), plaintextAllowedRooms = setOf(ROOM))
+        }
+        val queue = mutableListOf<Runnable>()
+        val controller = ChannelConversationController(scope(), transport, workerExecutor = Executor { queue += it })
+        controller.bootstrap()
+        queue.removeAt(0).run()
+        assertEquals(ConversationTimelineState.MESSAGES, controller.timelineState)
+        assertFalse(controller.hasRefreshFailure)
+        assertEquals(4_000L, controller.nextRefreshDelayMillis)
+        transport.failure = MatrixClientError.TRANSPORT
+        for ((index, delay) in listOf(8_000L, 16_000L, 32_000L, 60_000L, 60_000L).withIndex()) {
+            controller.refreshSync()
+            assertTrue(controller.isSyncing)
+            assertEquals(ConversationTimelineState.MESSAGES, controller.timelineState)
+            assertEquals("Hello", controller.messages.single().body)
+            if (index > 0) {
+                // No reset while a later request is in flight: the live region and Retry stay put.
+                assertTrue(controller.hasRefreshFailure)
+                assertEquals(R.string.conversation_status_refresh_failed, controller.syncStatusRes)
+            }
+            queue.removeAt(0).run()
+            assertFalse(controller.isSyncing)
+            assertTrue(controller.hasRefreshFailure)
+            assertEquals(ConversationTimelineState.MESSAGES, controller.timelineState)
+            assertEquals("Hello", controller.messages.single().body)
+            assertEquals(R.string.conversation_status_refresh_failed, controller.syncStatusRes)
+            assertEquals(R.string.conversation_status_refresh_failed, controller.headerStatusRes)
+            assertTrue(controller.composerEnabled)
+            assertEquals(delay, controller.nextRefreshDelayMillis)
+        }
+        transport.failure = null
+        controller.refreshSync()
+        assertTrue(controller.hasRefreshFailure)
+        assertEquals(R.string.conversation_status_refresh_failed, controller.syncStatusRes)
+        queue.removeAt(0).run()
+        assertEquals(ConversationTimelineState.MESSAGES, controller.timelineState)
+        assertFalse(controller.hasRefreshFailure)
+        assertNull(controller.syncStatusRes)
+        assertNull(controller.headerStatusRes)
+        assertEquals(4_000L, controller.nextRefreshDelayMillis)
+        assertEquals(null, transport.syncRequests.last().second) // Recovery still revalidates room security.
+        controller.clear()
+    }
+
+    @Test fun anUnavailableConversationHasAnErrorWithoutClaimingAnEmptyHistory() {
+        val controller = ChannelConversationController(scope())
+        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
+        assertEquals(R.string.conversation_load_error, controller.syncStatusRes)
+        assertFalse(controller.composerEnabled)
+        assertNull(controller.headerStatusRes)
+        controller.updateComposerText("Draft")
+        assertFalse(controller.canSend)
+        controller.sendComposerMessage()
+        assertTrue(controller.messages.isEmpty())
+        controller.bootstrap()
+        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
+        controller.refreshSync()
+        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
+        controller.clear()
+    }
+
+    @Test fun successfulSendCannotClearAConnectionNoticeFromAnOverlappingRefresh() {
+        val transport = ConversationCallTransport()
+        val queue = mutableListOf<Runnable>()
+        val controller = ChannelConversationController(scope(), transport, workerExecutor = Executor { queue += it })
+        controller.bootstrap()
+        queue.removeAt(0).run()
+        controller.updateComposerText("Hello")
+        controller.sendComposerMessage()
+        transport.failure = MatrixClientError.TRANSPORT
+        controller.refreshSync()
+        queue.removeAt(1).run() // The refresh fails before the already-admitted send completes.
+        assertEquals(R.string.conversation_status_refresh_failed, controller.headerStatusRes)
+        queue.removeAt(0).run()
+        assertEquals(MatrixDeliveryStatus.SENT, controller.messages.single().deliveryStatus)
+        assertTrue(controller.hasRefreshFailure)
+        assertEquals(8_000L, controller.nextRefreshDelayMillis)
+        assertEquals(R.string.conversation_status_refresh_failed, controller.syncStatusRes)
+        assertEquals(R.string.conversation_status_refresh_failed, controller.headerStatusRes)
+        transport.failure = null
+        controller.refreshSync()
+        queue.removeAt(0).run()
+        assertFalse(controller.hasRefreshFailure)
+        assertNull(controller.headerStatusRes)
+        controller.clear()
+    }
+
+    @Test fun failedReactionLeavesHealthyAndInterruptedChannelStatusUnchanged() {
+        for (connectionLost in listOf(false, true)) {
+            val transport = ConversationCallTransport().apply {
+                batch = MatrixSyncBatch("s", mapOf(ROOM to listOf(MatrixRawTimelineEvent(
+                    "m.room.message", "\$message", ownUserId, 100, msgtype = "m.text", body = "Hello",
+                ))), plaintextAllowedRooms = setOf(ROOM))
+                reactionFailure = MatrixClientError.TRANSPORT
+            }
+            val queue = mutableListOf<Runnable>()
+            val controller = ChannelConversationController(scope(), transport, workerExecutor = Executor { queue += it })
+            controller.bootstrap()
+            queue.removeAt(0).run()
+            controller.toggleReaction(controller.messages.single(), "🎉")
+            if (connectionLost) {
+                transport.failure = MatrixClientError.TRANSPORT
+                controller.refreshSync()
+                queue.removeAt(1).run()
+            }
+            val statusBeforeReaction = controller.headerStatusRes
+            queue.removeAt(0).run()
+            assertTrue(controller.messages.single().reactions.isEmpty())
+            assertEquals(statusBeforeReaction, controller.headerStatusRes)
+            assertEquals(connectionLost, controller.hasRefreshFailure)
+            assertEquals(if (connectionLost) R.string.conversation_status_refresh_failed else null, controller.syncStatusRes)
+            controller.clear()
+        }
+    }
+
+    @Test fun returningToForegroundRetriesAFailedFirstLoadOnceWithoutOverlappingRequests() {
+        val transport = ConversationCallTransport().apply { failure = MatrixClientError.TRANSPORT }
+        val queue = mutableListOf<Runnable>()
+        val controller = ChannelConversationController(scope(), transport, workerExecutor = Executor { queue += it })
+        controller.bootstrap()
+        queue.removeAt(0).run()
+        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
+        assertEquals(1, transport.bootstrapRequests)
+        assertTrue(queue.isEmpty())
+        controller.onForegroundChanged(true)
+        assertTrue(queue.isEmpty()) // Repeated foreground notifications do not restart a failed load.
+
+        controller.onForegroundChanged(false)
+        controller.onForegroundChanged(true)
+        assertEquals(ConversationTimelineState.LOADING, controller.timelineState)
+        controller.onForegroundChanged(true)
+        controller.bootstrap()
+        controller.refreshSync()
+        assertEquals(1, queue.size)
+        queue.removeAt(0).run()
+        assertEquals(ConversationTimelineState.FAILED, controller.timelineState)
+        assertEquals(2, transport.bootstrapRequests)
+        assertTrue(queue.isEmpty()) // A second failure still waits for Retry or another foreground entry.
+
+        transport.failure = null
+        controller.onForegroundChanged(false)
+        controller.onForegroundChanged(true)
+        queue.removeAt(0).run()
+        assertEquals(3, transport.bootstrapRequests)
+        assertEquals(ConversationTimelineState.EMPTY, controller.timelineState)
+        assertTrue(controller.composerEnabled)
+        assertNull(controller.headerStatusRes)
+        assertTrue(queue.isEmpty())
+        controller.clear()
+    }
+
+    @Test fun failedMessageRetryExposesAButtonActionAndMinimumTouchTarget() {
+        val previousInspectorSetting = isDebugInspectorInfoEnabled
+        isDebugInspectorInfoEnabled = true
+        try {
+            val modifier = Modifier.failedMessageRetry(true, "failed-send", "Try again") { }
+            val semantics = retrySemantics(modifier)
+            assertEquals(Role.Button, semantics[SemanticsProperties.Role])
+            assertFalse(semantics.contains(SemanticsProperties.Disabled))
+            assertEquals("Try again", semantics[SemanticsActions.OnClick].label)
+            assertNotNull(semantics[SemanticsActions.OnClick].action)
+            val bounds = modifier.foldIn(emptyMap<String, Any?>()) { values, element ->
+                values + ((element as? InspectableValue)?.inspectableElements
+                    ?.map { it.name to it.value }?.toMap() ?: emptyMap())
+            }
+            assertEquals(48.dp, bounds["minWidth"])
+            assertEquals(48.dp, bounds["minHeight"])
+            assertTrue(retrySemantics(Modifier.failedMessageRetry(true, null, "Try again") { })
+                .contains(SemanticsProperties.Disabled))
+        } finally {
+            isDebugInspectorInfoEnabled = previousInspectorSetting
+        }
+    }
+
+    @Test fun retryDuringConnectionLossStaysFailedAndRecoveryEnablesOneSend() {
+        val transport = ConversationCallTransport()
+        val queue = mutableListOf<Runnable>()
+        val controller = ChannelConversationController(scope(), transport, workerExecutor = Executor { queue += it })
+        controller.bootstrap()
+        queue.removeAt(0).run()
+        transport.sendFailure = MatrixClientError.TRANSPORT
+        controller.updateComposerText("Hello")
+        controller.sendComposerMessage()
+        queue.removeAt(0).run()
+        val failedMessage = controller.messages.single()
+        val transactionId = checkNotNull(failedMessage.transactionId)
+        assertEquals(MatrixDeliveryStatus.FAILED, failedMessage.deliveryStatus)
+        assertEquals(listOf(transactionId), transport.sentTransactions)
+
+        transport.failure = MatrixClientError.TRANSPORT
+        controller.refreshSync()
+        queue.removeAt(0).run()
+        assertFalse(controller.canRetrySend)
+        val disabled = retrySemantics(Modifier.failedMessageRetry(controller.canRetrySend, transactionId,
+            "Try again", controller::retryFailedMessage))
+        assertEquals(Role.Button, disabled[SemanticsProperties.Role])
+        assertTrue(disabled.contains(SemanticsProperties.Disabled))
+        controller.retryFailedMessage(transactionId)
+        assertEquals(MatrixDeliveryStatus.FAILED, controller.messages.single().deliveryStatus)
+        assertTrue(queue.isEmpty())
+        assertEquals(listOf(transactionId), transport.sentTransactions)
+
+        transport.failure = null
+        transport.sendFailure = null
+        controller.refreshSync()
+        assertFalse(controller.canRetrySend) // Wait for the channel's security revalidation.
+        controller.retryFailedMessage(transactionId)
+        assertEquals(MatrixDeliveryStatus.FAILED, controller.messages.single().deliveryStatus)
+        assertEquals(1, queue.size)
+        queue.removeAt(0).run()
+        assertTrue(controller.canRetrySend)
+        val enabled = retrySemantics(Modifier.failedMessageRetry(controller.canRetrySend, transactionId,
+            "Try again", controller::retryFailedMessage))
+        assertFalse(enabled.contains(SemanticsProperties.Disabled))
+        controller.retryFailedMessage(transactionId)
+        assertEquals(MatrixDeliveryStatus.SENDING, controller.messages.single().deliveryStatus)
+        assertEquals(1, queue.size)
+        queue.removeAt(0).run()
+        assertEquals(listOf(transactionId, transactionId), transport.sentTransactions)
+        assertEquals(failedMessage.key, controller.messages.single().key)
+        assertEquals(MatrixDeliveryStatus.SENT, controller.messages.single().deliveryStatus)
+        controller.retryFailedMessage(transactionId)
+        assertTrue(queue.isEmpty())
+        controller.clear()
+        assertFalse(controller.canRetrySend)
+    }
+
+    @Test fun retryRequiresAnActiveForegroundPublicChannel() {
+        for (boundary in listOf("background", "confidential", "unknown", "cleared")) {
+            val transport = ConversationCallTransport()
+            val controller = ChannelConversationController(scope(), transport)
+            controller.bootstrap()
+            transport.sendFailure = MatrixClientError.TRANSPORT
+            controller.updateComposerText("Hello")
+            controller.sendComposerMessage()
+            val transactionId = checkNotNull(controller.messages.single().transactionId)
+            assertTrue(controller.canRetrySend)
+            when (boundary) {
+                "background" -> controller.onForegroundChanged(false)
+                "confidential" -> controller.updateChannelSecurity(true)
+                "unknown" -> controller.updateChannelSecurity(null)
+                "cleared" -> controller.clear()
+            }
+            assertFalse(boundary, controller.canRetrySend)
+            controller.retryFailedMessage(transactionId)
+            assertEquals(boundary, listOf(transactionId), transport.sentTransactions)
+            assertTrue(boundary, controller.messages.none { it.deliveryStatus == MatrixDeliveryStatus.SENDING })
+            controller.clear()
+        }
+    }
+
+    private fun retrySemantics(modifier: Modifier): SemanticsConfiguration =
+        modifier.foldIn(SemanticsConfiguration()) { config, element ->
+            val node = (element as? ModifierNodeElement<*>)?.create()
+            if (node is SemanticsModifierNode) with(node) { config.applySemantics() }
+            config
+        }
+
     private fun scope() = ChannelConversationScope(ORG, CHANNEL, "audio", "", ChannelKind.AUDIO, ChannelRoomState.READY, false)
 }
 
@@ -153,9 +487,14 @@ private class ConversationCallTransport : ChannelConversationTransport {
         return emptyList()
     }
     var failure: MatrixClientError? = null
+    var reactionFailure: MatrixClientError? = null
+    var sendFailure: MatrixClientError? = null
+    val sentTransactions = mutableListOf<String>()
+    var bootstrapRequests = 0
     var batch = MatrixSyncBatch("s", emptyMap(), plaintextAllowedRooms = setOf(ROOM))
     val syncRequests = mutableListOf<Pair<String, String?>>()
     override fun bootstrapRoom(organisationId: String, channelId: String): BootstrappedMatrixRoom {
+        bootstrapRequests++
         if (channelId == OTHER_CHANNEL) return BootstrappedMatrixRoom(OTHER_ROOM,
             MatrixSyncBatch("other", emptyMap(), plaintextAllowedRooms = setOf(OTHER_ROOM)))
         failure?.let { throw MatrixClientException(it) }
@@ -167,9 +506,16 @@ private class ConversationCallTransport : ChannelConversationTransport {
         failure?.let { throw MatrixClientException(it) }
         return batch
     }
-    override fun sendMessage(roomId: String, transactionId: String, body: String, replyToEventId: String?, attachments: List<AttachmentMetadataRef>) = "\$sent"
+    override fun sendMessage(roomId: String, transactionId: String, body: String, replyToEventId: String?, attachments: List<AttachmentMetadataRef>): String {
+        sentTransactions += transactionId
+        sendFailure?.let { throw MatrixClientException(it) }
+        return "\$sent"
+    }
     override fun editMessage(roomId: String, transactionId: String, targetEventId: String, newBody: String) = "\$edit"
     override fun redactEvent(roomId: String, transactionId: String, targetEventId: String) = "\$redacted"
-    override fun sendReaction(roomId: String, transactionId: String, targetEventId: String, emojiKey: String) = "\$reaction"
+    override fun sendReaction(roomId: String, transactionId: String, targetEventId: String, emojiKey: String): String {
+        reactionFailure?.let { throw MatrixClientException(it) }
+        return "\$reaction"
+    }
     override fun uploadAttachment(organisationId: String, channelId: String, payload: AttachmentUploadPayload): AttachmentMetadataRef = error("unused")
 }
