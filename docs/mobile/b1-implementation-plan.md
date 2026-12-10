@@ -385,13 +385,13 @@ Fleet slices land in Fleet's private repository and follow its own review rules,
 **FL3. Edge routes and log redaction.** About 300 lines.
 - Contract: `POST /_kodera/matrix/session` and `POST /_kodera/matrix/session/sign-out` on the client-API origin, exact paths (no prefix match), only while the flag is on. `X-Forwarded-For` is overwritten with the peer address the edge accepted. The access log records no `Authorization` and no body on these two paths, with or without the route, so a request that arrives after the route is removed is redacted too. No CORS headers. It requires the edge to serve the client-API origin (§1).
 - IC: IC-7 (edge half), IC-11 (edge half: the self-test sends a request with a marker bearer and asserts the marker is in no edge log line).
-- Tests: a golden render with and without the flag; a look-alike path gets no route; the edge log-leak capture, with and without the flag.
+- Tests: a golden render with and without the flag; a look-alike path gets no route; the edge log-leak capture, with and without the flag; with no route, a request to either path is answered by the edge itself and its bearer is forwarded to no upstream.
 - Depends on: the client-API origin interface. Flag: dark (no route without the flag). Reviews: 3 + Fleet owner + audit (bearer redaction).
 
 **FL4. Enablement on the lab.** About 200 lines.
 - Contract:
   - Core's per-tenant flag, read from `Tenant.matrix_session_exchange` (C4) and never inferred from the URL, is delivered to the VM and turns FL1, FL2's socket configuration and FL3 on or off together.
-  - **Order inside the switch:** on enable, FL1 and FL3 first and the socket configuration last; on disable, the socket configuration first. A converge that fails part-way leaves no socket serving without the route and its redaction, so Core, when it answers, never advertises a URL with no route behind it.
+  - **Order inside the switch:** on enable, FL1 and FL3 first and the socket configuration last; on disable, the socket configuration first. A converge that fails part-way leaves no socket serving without the route and its redaction. Core advertises the URL only while the agent's latest report is serving and fresh; that bounds, but does not eliminate, a window in which the edge has lost its route, and FL3's redaction with or without the route covers it.
   - **Release floor:** delivery is refused to a VM whose **running** agent or `matrix-session` image, checked by the digest actually running on it, is below the gate's floor (§3). Such a VM is converged to the floor first.
   - Delivery is limited to an explicit lab allowlist: a record outside it is refused, whatever Core says. The flag is also refused for a shared-realm or community tenant (defence in depth beside C1).
 - Tests: a non-lab record with Core's flag on gets nothing; a lab record gets all three items together; turning it off removes all three; the order on enable and on disable, with a converge stopped between steps; a VM running an image below the floor gets nothing.
@@ -419,7 +419,7 @@ Fleet slices land in Fleet's private repository and follow its own review rules,
   - `X-Forwarded-For` reaches the per-address limit (IC-7);
   - a JWT login onto an existing `device_id` keeps or drops that device's pushers (ADR open question 2, recorded either way);
   - whether the pinned Synapse accepts the `jwt_config` public key in a file form (decision 6: FL1's render follows the result), and whether the image carries the JWT login's optional dependency (ADR open question 1);
-  - IC-17, in order, with the same derivation inputs: (a) a re-exchange at 20 hours on the live chain returns the same `device_id`, and Synapse lists one device for it (the run records whether the first session's tokens still work); (b) the device deleted by the administrator call the staleness sweep makes, then confirmed absent (no device, access or refresh token, to-device message or pusher for that `device_id`); a re-exchange returns the same `device_id`, and a peer that synced the device before the deletion still exchanges messages with it under that `device_id`. IC-16's case stays separate.
+  - IC-17, in order, with the same derivation inputs: (a) a re-exchange at 20 hours on the live chain returns the same `device_id`, and Synapse lists one device for it (the run records whether the first session's tokens still work); (b) the device deleted by the administrator call the staleness sweep makes, then confirmed absent (no device, access or refresh token, device key or one-time key, to-device message or pusher for that `device_id`); a re-exchange returns the same `device_id`, and a peer that synced the device before the deletion still delivers a to-device message to it under that `device_id`. IC-16's case stays separate.
 - Keycloak tests: refresh returns an ID token with `typ: ID`, `jti` and `azp` for online and offline grants; a logout token is `typ: Logout`. The captured tokens become M1's fixtures (tokens only; no private key).
 - Fixture rule: tokens are captured only from this disposable local stack, never from a shared, staging or production realm. Each is committed with that stack's public JWKS beside it, and `.gitleaksignore` gains one reviewed exemption per finding in those fixture files (its format binds commit, path, rule and line; no path is exempted globally).
 - Files: new `apps/server/dev/exchange_live/` (compose file, fixtures, harness), a `Makefile` target, and `.gitleaksignore`.
@@ -444,7 +444,7 @@ Fleet slices land in Fleet's private repository and follow its own review rules,
   - IC-4: a single-owner dedicated-realm workspace, claimed and never joined, reaches `ready`.
   - IC-11: the full log-leak capture (edge + service + agent) under one marker token.
   - IC-7: a client-supplied `X-Forwarded-For` moves neither the service's per-address count nor Synapse's.
-  - IC-1: a device deletion delayed past a new sign-in ends with a recovered session and a re-set pusher after one silent re-exchange.
+  - IC-1: a device deletion delayed past a new sign-in ends with a recovered session after one silent re-exchange, and a re-set pusher where the session carries one.
   - Room-access mints a token for an exchanged session, and the guard removes it after deactivation.
 - Files: `apps/server/dev/exchange_live/` (end-to-end cases), and a lab check on the Fleet side.
 - Depends on: M3, A4, FL4 (the lab flag). Reviews: 3 + audit.
@@ -463,13 +463,13 @@ User-facing copy ("Open messages", "Messages are not available yet", "You no lon
 - Depends on: nothing. Flag: dark (no app reads it). Reviews: 3 + audit (vault codec).
 
 **IO1. iOS: `KDV2`, the `installation_id` and the ID token.** About 700 lines.
-- Scope: the Swift `KDV2` port; the one-time migration at first open; the `installation_id` (16 to 32 random bytes, per issuer, in that issuer's entry); a forced refresh returns its ID token, once per exchange or sign-out. Every item is stored `…ThisDeviceOnly`, and so is the encryption store (or the key that seals it).
+- Scope: the Swift `KDV2` port; the one-time migration at first open; the `installation_id` (16 to 32 random bytes, per issuer, in that issuer's entry); a forced refresh returns its ID token, once per exchange or sign-out. Every item is stored `…ThisDeviceOnly`. The encryption store (or the key that seals it) follows the same rule when the slice that creates it lands; its proof is at the native confidential gate (§3).
 - Files: `KoderaDomain/Sources/KoderaDomain/KoderaMobileFfi.swift`, `KoderaDomain/Tests/KoderaDomainTests/MobileFfiVectorTests.swift`, `KoderaAuth/Sources/KoderaAuth/KeychainSessionVault.swift`, `TokenStore.swift`, `AppAuthBackend.swift`, `KoderaAuth/Tests/KoderaAuthTests/KeychainSessionVaultTests.swift`, `AppAuthBackendTests.swift`, `apps/ios/docs/key-backup.md`.
 - IC: IC-9.
 - Tests:
   - the `KDV2` vectors;
   - the migration runs once, is idempotent, and a failure leaves the `KDV1` entry readable;
-  - the keychain attributes of the `installation_id`, every session and the encryption store (or its sealing key) end in `ThisDeviceOnly` (IC-9: the backup rules exclude each item);
+  - the keychain attributes of the `installation_id` and every session end in `ThisDeviceOnly` (IC-9: the backup rules exclude each item);
   - an ID token is returned once and never reused for a second call;
   - switching workspace no longer wipes the vault.
 - Depends on: R1. Flag: **live**. The migration runs at first open on every installation (ADR wording). Reviews: 3 + audit.
@@ -502,9 +502,9 @@ User-facing copy ("Open messages", "Messages are not available yet", "You no lon
 - Tests:
   - IC-10: a sign-out with the network off shows the workspace signed out at once; at the next start with a network, the fake server sees each device and pusher ended;
   - IC-15: a sign-out made offline and replayed 25 hours later calls `/logout` with the expired token; `200`, or `401 M_UNKNOWN_TOKEN` without `soft_logout`, counts as done;
-  - IC-16: a pending `/sign-out` intent is dropped exactly when a sign-in lands on its `device_id`; a pending `/logout` is never dropped; a replay touches only its own device; the pusher is set again at every start;
-  - IC-1: a late deletion after a new sign-in leads to one silent re-exchange, a recovered session and a re-set pusher;
-  - IC-17: the vault keeps the `installation_id` across re-exchange; after a sweep the re-exchanged session keeps the encryption identity from the encryption store; without that store the client creates a new `installation_id` before it exchanges; the pusher is set again after every re-exchange, before the session is reported ready;
+  - IC-16: a pending `/sign-out` intent is dropped exactly when a sign-in lands on its `device_id`: with the same `installation_id` it is dropped; with a rotated one, device A's intent is kept and replayed, A is gone and the new device B survives; a pending `/logout` is never dropped; a replay touches only its own device; a session that carries a pusher has it set again at every start;
+  - IC-1: a late deletion after a new sign-in leads to one silent re-exchange, a recovered session and, where the session carries one, a re-set pusher;
+  - IC-17: the vault keeps the `installation_id` across re-exchange; a session that carries a pusher has it set again after every re-exchange, before it is reported ready; a session with no applicable pusher (no pushkey in B1) is reported ready without registration. The encryption-store tests are at the native confidential gate (§3);
   - the sealed intent's keychain class ends in `ThisDeviceOnly`;
   - sign-out of one workspace leaves the others; sign-out without a realm grant logs the app's device out (both iOS devices with B2, IO4); sign-out in the fallback state and after a flag rollback;
   - `/sign-out` `503` gets one retry, then step 2;
@@ -527,10 +527,10 @@ User-facing copy ("Open messages", "Messages are not available yet", "You no lon
 - Gate: B2's, not B1's staging gate (ruling 2, §5). Its proofs (IC-9's extension items, IC-10's claim before sign-out) are checked at B2's gate.
 
 **AN1. Android: `KDV2`, the `installation_id` and the ID token.** About 700 lines.
-- Scope: the Kotlin `KDV2` port and the one-time migration; the `installation_id`; a forced refresh returns its ID token once. Storage is excluded from Auto Backup and device transfer, with keys in the Android Keystore.
+- Scope: the Kotlin `KDV2` port and the one-time migration; the `installation_id`; a forced refresh returns its ID token once. Storage is excluded from Auto Backup and device transfer, with keys in the Android Keystore; the encryption store follows the same rule when the slice that creates it lands.
 - Files: `domain/src/main/kotlin/io/kodera/android/domain/KoderaMobileFfi.kt`, `domain/src/test/.../MobileFfiVectorTests.kt`, `client/src/main/kotlin/io/kodera/android/client/RustSessionVault.kt`, `app/src/main/kotlin/io/kodera/android/auth/SessionStorage.kt`, `AppAuthBackend.kt`, `app/src/main/res/xml/backup_rules.xml`, `data_extraction_rules.xml`, `app/src/test/.../auth/SessionStorageTests.kt`, a new `AppAuthBackendTests.kt`, `apps/android/docs/key-backup.md`.
 - IC: IC-9.
-- Tests: the vectors; the migration (once, idempotent, failure keeps `KDV1`); a unit test parses both backup rule files and fails if any new store, the encryption store included, is included; the key is Keystore-backed; an emulator backup-and-restore run holds no session, no encryption store and no `installation_id` (local, with evidence); an ID token returned once.
+- Tests: the vectors; the migration (once, idempotent, failure keeps `KDV1`); a unit test parses both backup rule files and fails if any new store is included; the key is Keystore-backed; an emulator backup-and-restore run holds no session and no `installation_id` (local, with evidence); an ID token returned once.
 - Depends on: R1. Flag: **live** (the migration at first open). Reviews: 3 + audit.
 
 **AN2. Android: exchange client and fallback.** About 750 lines.
@@ -551,7 +551,7 @@ User-facing copy ("Open messages", "Messages are not available yet", "You no lon
 - Scope: issuer-keyed entries and Matrix sessions keyed by `(server_name, user_id)` in the host's keychain backend; the `installation_id`; `desktop_oidc.rs` returns the ID token of a forced refresh once. Items must not synchronise or roam: macOS items are not synchronisable; on Windows, the Credential Locker can roam with a Microsoft account, so DK1 proves the items do not roam or stores them elsewhere; Linux Secret Service items are local.
 - Files: `apps/desktop/src-tauri/src/keychain.rs`, `keychain/tests.rs`, `gui/desktop_oidc.rs`, and tests.
 - IC: IC-9.
-- Tests: each item's non-synchronising attribute per platform backend, the encryption store included; the Windows no-roaming proof; an ID token returned once; existing keychain tests pass.
+- Tests: each item's non-synchronising attribute per platform backend; the Windows no-roaming proof; an ID token returned once; existing keychain tests pass.
 - Depends on: nothing (desktop does not use `KDV1`). Flag: dark (nothing stores an exchanged session yet). Reviews: 3 + audit.
 
 **DK2. Desktop: the exchange in the host, over IPC.** About 750 lines.
@@ -613,11 +613,11 @@ ADR-0027 `Accepted`; K1, C1 to C4, A1 to A4, M0 to M3, FL1 to FL3, I1 and I1b me
 
 ### Staging gate (before FL5 delivers the flag to any VM outside the lab)
 
-The flag reaches no VM outside the lab until **I1, I1b, I2 and every client slice** (R1, IO1 to IO3, AN1 to AN3, DK1 to DK3; IO4 is gated with B2, §5) are merged and green, **I1-CI is merged and its job green in CI**, **the Fleet-side Synapse pin parity check passes**, each receiving VM runs images at or above the staging floor, and **every IC-1 to IC-17 has each of its proofs below passing**. The manual staging rows (§4) then run on the staging cell before any production tenant.
+The flag reaches no VM outside the lab until **I1, I1b, I2 and every client slice** (R1, IO1 to IO3, AN1 to AN3, DK1 to DK3; IO4 is gated with B2, §5) are merged and green, **I1-CI is merged and its job green in CI**, **the Fleet-side Synapse pin parity check passes**, each receiving VM runs images at or above the staging floor, and **every proof of IC-1 to IC-17 that the table below gates at B1 staging (or at the lab) passes**. Proofs gated at B2 run at B2's gate; proofs gated at the native confidential gate run before confidential rooms are enabled on a native client, in the slice that creates the native encryption store. The manual staging rows (§4) then run on the staging cell before any production tenant.
 
 | IC | Proofs | Gate |
 |---|---|---|
-| IC-1 | A2b (10 s / 20 s bounds); M3 (`204` only on `done`); IO3, AN3, DK3 (late deletion recovered, pending `/sign-out` dropped on re-sign-in); I2 (end to end) | agent and service halves: lab; the rest: staging |
+| IC-1 | A2b (10 s / 20 s bounds); M3 (`204` only on `done`); IO3, AN3, DK3 (late deletion recovered, pending `/sign-out` dropped on a re-sign-in with the same `installation_id`); I2 (end to end) | agent and service halves: lab; the rest: staging |
 | IC-2 | C1 (14 / 15 minutes after Core's receipt of the first not-serving report, no stop, stale report, later serving report, never-enabled and deleted tenants, Core's clock); C3 (stop-time transitions); E1 (through the command, the audited override and its floor) | lab |
 | IC-3 | K1 (file); I2 (exact URL and `/sign-out`, no redirect) | staging |
 | IC-4 | C2 (claim records a set); E1 (enabling records a set); C4 (no URL without a set); I2 (single owner reaches `ready`) | staging |
@@ -625,15 +625,15 @@ The flag reaches no VM outside the lab until **I1, I1b, I2 and every client slic
 | IC-6 | A2a (three causes → `unavailable` within 10 minutes; realm-disable finding recorded) | lab |
 | IC-7 | M2 (service); M3 (edge-set address forwarded to Synapse); FL3 (edge); I1 (Synapse's count); I2 (a client-supplied header moves neither count) | I2: staging; the rest: lab |
 | IC-8 | M1 (including 24 hours stale, then `503`) | lab |
-| IC-9 | R1 (binding); IO1, AN1, DK1 (backup and sync exclusion of the `installation_id`, the sessions and the encryption store; restore check); IO3, AN3, DK3 (the intent); IO4 (extension items, at B2's gate); the manual restore row (§4) | staging; the manual restore row: production (it runs on the staging cell before any production tenant) |
-| IC-10 | IO3, AN3, DK3 (offline sign-out completed at next start); IO4 (claim before sign-out, at B2's gate) | staging |
+| IC-9 | R1 (binding); IO1, AN1, DK1 (backup and sync exclusion of the `installation_id` and the sessions; restore check); IO3, AN3, DK3 (the intent); IO4 (extension items); the encryption store's exclusion; the manual restore row (§4) | R1, IO1, AN1, DK1, IO3, AN3, DK3: B1 staging; IO4: B2's gate; the encryption store: native confidential gate; the manual restore row: production (it runs on the staging cell before any production tenant) |
+| IC-10 | IO3, AN3, DK3 (offline sign-out completed at next start, including after a rotated `installation_id`); IO4 (claim before sign-out) | IO3, AN3, DK3: B1 staging; IO4: B2's gate |
 | IC-11 | M2, M3, A2a, A2b, A3 (per-process captures); FL3 (edge marker, with and without the route); I2 (all three under one marker) | per-process: lab; I2: staging |
 | IC-12 | A1 (localpart rule); A2a, A2b (`KDR` pattern, `sign_out` resolves as `admit`); A3 (full pattern in ledger-loss recovery) | lab |
 | IC-13 | A3 (unavailable while failing; the 24-hour case with the chain refreshing); A4 (reported within one pass); C3 (recorded and surfaced) | lab |
 | IC-14 | A3 (logic); I1b (kill before the answer, restart, re-sweep) | lab |
 | IC-15 | I1 (real `/logout` past the refresh lapse); IO3, AN3, DK3 (offline replay 25 hours later). If I1's case fails at the pinned version, the push gateway rejecting the pushkey (B2) is the fallback, and the staging gate waits for it | staging |
-| IC-16 | I1 (shared pushkey, old call last); IO3, AN3, DK3 (drop rule, replay scope, pusher re-set at start) | staging |
-| IC-17 | I1 (Synapse's device semantics: (a) re-exchange at 20 hours on the live chain, one `device_id` and one device; (b) after a confirmed sweep, the same `device_id`, and a peer that knew the device still exchanges messages with it); IO3, AN3, DK3 (the `installation_id` kept; the encryption identity kept after a sweep; a new `installation_id` without the encryption store; the pusher re-set before the session is ready). The confidential-room crypto side is proven by the native confidential-messaging interop tests, before confidential rooms are enabled on a native client | staging |
+| IC-16 | I1 (shared pushkey, old call last); IO3, AN3, DK3 (drop rule with the same and a rotated `installation_id`, replay scope, pusher re-set at start) | staging |
+| IC-17 | I1 (Synapse's device semantics: (a) re-exchange at 20 hours on the live chain, one `device_id` and one device; (b) after a confirmed sweep, with no device, token, device or one-time key, to-device message or pusher left, the same `device_id`, and a peer that knew the device still delivers a to-device message to it); IO3, AN3, DK3 (the `installation_id` kept; a pusher-bearing session's pusher re-set before it is ready; a session with no applicable pusher ready without registration); the encryption-store tests (identity kept after a sweep; a new `installation_id` without the store; a store-wiping sign-out retires the `installation_id`) and the confidential crypto interop (a peer that knew the device still exchanges confidential messages with it after the sweep) | I1, IO3, AN3, DK3: B1 staging; the encryption-store tests and the crypto interop: native confidential gate (before confidential rooms are enabled on a native client) |
 
 ## 4. Needs a human
 
@@ -676,7 +676,7 @@ Accepted with the ADR on 2026-12-10 and folded into its text.
 
 - **The host's origin** (decision 3): the ADR says the host is "recorded when the tenant was provisioned". This plan has the operator record it at enablement, validated against `server_name`.
 - **The problem-type registry** (K1): the ADR says the four types go in CONVENTIONS §6. §6 is Core's registry and must equal Core's enum, so they get their own section, as the Agent API's do.
-- **The advertised URL** (C4): `null` also while the agent's latest report is not serving or is stale. This is stricter than the ADR: at the time Core answers, it advertises no URL for an edge with no route. A request that still arrives after the route is removed is redacted by the edge (FL3). Fleet reads the desired state from a separate read-only `Tenant.matrix_session_exchange`, so withholding the URL never withholds delivery.
+- **The advertised URL** (C4): `null` also while the agent's latest report is not serving or is stale. This is stricter than the ADR: Core advertises the URL only while the agent's latest report is serving and fresh, which bounds, but does not eliminate, a window in which the edge has lost its route. The edge redacts a request on either path with or without the route (FL3). Fleet reads the desired state from a separate read-only `Tenant.matrix_session_exchange`, so withholding the URL never withholds delivery.
 - **Confirmed stopped** (C1, C3): defined as a first not-serving report received at least 15 minutes ago, with a latest report that is not serving and at most 5 minutes old and no serving one since, all timed on Core's clock at receipt, plus an audited override for a VM that is gone, which keeps the floor from the later of the flag going off and the override. The rule covers deleted tenants of the realm.
 
 ### Rulings on acceptance (2026-12-10)
@@ -685,7 +685,7 @@ Accepted with the ADR on 2026-12-10 and folded into its text.
 2. **IO4 joins B2's gate.** iOS exchanges no `notifications` session until the notification service extension ships. IO4 leaves B1's staging gate and joins the gate of the release that adds the extension (B2).
 3. **IO1 and AN1 migrate the vault at first open,** as the ADR says. They are live slices.
 4. **Decisions 5 and 6** are closed above.
-5. **A stable `device_id` that never reappears with another encryption identity (ADR IC-17).** Native clients encrypt end to end in v1, in confidential rooms, so a re-exchange must keep the installation's Matrix device, and a device that returns after the sweep keeps its encryption identity. I1 proves Synapse's device semantics in two ordered cases, beside IC-16's separate case. IO3, AN3 and DK3 prove the client side; the confidential-room crypto side is proven by the native confidential-messaging interop tests.
+5. **A stable `device_id` that never reappears with another encryption identity (ADR IC-17).** Native clients encrypt end to end in v1, in confidential rooms, so a re-exchange must keep the installation's Matrix device, and a device that returns after the sweep keeps its encryption identity. I1 proves Synapse's device semantics in two ordered cases, beside IC-16's separate case, and IO3, AN3 and DK3 the client side, at B1 staging. The encryption-store and confidential crypto proofs are gated at the native confidential gate, since no B1 slice creates that store.
 
 ### Still open
 
