@@ -1,5 +1,3 @@
-import KoderaAuth
-import KoderaClient
 import SwiftUI
 import UIKit
 import XCTest
@@ -9,44 +7,62 @@ import XCTest
 /// a dark environment in the test. No account, persisted session or network is used.
 @MainActor
 final class RootAppearanceSnapshotTests: XCTestCase {
-    func testEntry() async throws {
-        let variants: [(name: String, style: UIUserInterfaceStyle, size: UIContentSizeCategory)] = [
-            ("dark", .dark, .large),
-            ("light", .light, .large),
-            ("large", .light, .accessibilityExtraLarge),
-        ]
-        for variant in variants {
-            let suite = "io.kodera.root-appearance.tests." + UUID().uuidString
-            let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
-            defer { defaults.removePersistentDomain(forName: suite) }
-            let session = AppSessionModel(
-                configuration: .unconfigured,
-                service: nil,
-                store: InMemoryTokenStore(),
-                defaults: defaults,
-                channels: OrganisationChannelsLoader(),
-                requesterFactory: { _, _, _ in
-                    XCTFail("The signed-out appearance fixture must not create a requester")
-                    throw FixtureFailure.unexpectedRequest
-                }
-            )
-            await session.start()
-            XCTAssertEqual(session.phase, .signedOut)
-            defer { session.setForeground(false) }
+    func testChannels() async throws {
+        let fixture = try RootAppearanceFixture(signedIn: true)
+        defer { fixture.cleanUp() }
+        await fixture.start()
+        try await assertVariants(fixture)
+    }
 
+    func testConversation() async throws {
+        let fixture = try RootAppearanceFixture(signedIn: true)
+        defer { fixture.cleanUp() }
+        await fixture.start()
+        try await fixture.openConversation()
+        try await assertVariants(fixture)
+    }
+
+    private func assertVariants(_ fixture: RootAppearanceFixture, testName: String = #function) async throws {
+        for variant in [("dark", UIUserInterfaceStyle.dark, UIContentSizeCategory.large),
+                        ("light", .light, .large), ("large", .light, .accessibilityExtraLarge)] {
+            let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let previous = scene.windows.first(where: \.isKeyWindow)
+            let window = UIWindow(windowScene: scene)
+            window.overrideUserInterfaceStyle = variant.1
+            let controller = UIHostingController(rootView: RootView(session: fixture.session)
+                .environment(\.locale, Locale(identifier: "en"))
+                .environment(\.dynamicTypeSize, variant.2 == .accessibilityExtraLarge ? .accessibility3 : .large))
+            window.rootViewController = controller
+            window.makeKeyAndVisible()
+            defer {
+                window.isHidden = true
+                window.rootViewController = nil
+                previous?.makeKeyAndVisible()
+            }
+            // A preferred scheme is a presentation preference: it needs a real window and
+            // a run-loop turn. The synchronous SwiftUI strategy otherwise snapshots the parent trait.
+            try await Task.sleep(for: .milliseconds(700))
+            fixture.publishWorkspace()
+            try await Task.sleep(for: .milliseconds(200))
+            XCTAssertEqual(controller.traitCollection.userInterfaceStyle, .dark)
+            let format = UIGraphicsImageRendererFormat()
+            format.scale = KoderaSnapshot.displayScale
+            let image = UIGraphicsImageRenderer(bounds: controller.view.bounds, format: format).image { _ in
+                controller.view.drawHierarchy(in: controller.view.bounds, afterScreenUpdates: true)
+            }
             KoderaSnapshot.assert(
-                RootView(session: session)
-                    .environment(\.accessibilityReduceMotion, true)
-                    .environment(\.locale, Locale(identifier: "en")),
-                canvas: CGSize(width: 402, height: 874),
-                style: variant.style,
-                contentSize: variant.size,
-                named: variant.name
+                Image(uiImage: image),
+                canvas: controller.view.bounds.size, style: variant.1,
+                contentSize: variant.2, named: variant.0, testName: testName
             )
         }
     }
 
-    private enum FixtureFailure: Error {
-        case unexpectedRequest
+    func testEntry() async throws {
+        let fixture = try RootAppearanceFixture(signedIn: false)
+        defer { fixture.cleanUp() }
+        await fixture.start()
+        XCTAssertEqual(fixture.session.phase, .signedOut)
+        try await assertVariants(fixture)
     }
 }
