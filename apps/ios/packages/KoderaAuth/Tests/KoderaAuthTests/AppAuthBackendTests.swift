@@ -219,4 +219,93 @@ final class AppAuthBackendTests: XCTestCase {
                 issuer: issuer), elsewhere)
         }
     }
+
+    // MARK: cancel (p0-entry R3)
+
+    /// A cancel that came before the attempt reached the backend refuses it before discovery: no request
+    /// leaves, no sheet opens.
+    @MainActor
+    func testAPreCancelledAttemptNeverReachesDiscovery() async throws {
+        #if os(iOS)
+        let backend = AppAuthBackend(presenter: { nil })
+        #else
+        let backend = AppAuthBackend()
+        #endif
+        let attempt = SignInAttempt()
+        let remembered = await backend.cancelAuthorization(attempt)
+        XCTAssertTrue(remembered)
+        let configuration = try SignInConfiguration(clientID: "kodera-ios",
+            admittedIssuerOrigins: ["https://auth.kodera.test"], loopback: .refuse)
+        let issuer = try admitted()
+        do {
+            _ = try await backend.authorize(issuer: issuer, configuration: configuration, prompt: nil,
+                                            attempt: attempt)
+            XCTFail("a pre-cancelled attempt was authorized")
+        } catch {
+            XCTAssertEqual(error, .cancelled)
+        }
+    }
+
+    /// Discovery runs while no sheet is open: a cancel then is remembered, and the sheet never opens.
+    @MainActor
+    func testACancelDuringDiscoveryKeepsTheSheetClosed() throws {
+        let gate = BrowserAttemptGate()
+        let attempt = SignInAttempt()
+        try gate.begin(attempt)
+        XCTAssertTrue(gate.cancel(attempt))
+        var opens = 0
+        XCTAssertFalse(gate.open(attempt) { opens += 1; return {} })
+        XCTAssertEqual(opens, 0, "the sheet opened after the cancel")
+        XCTAssertThrowsError(try gate.check(attempt)) { XCTAssertEqual($0 as? BackendFailure, .cancelled) }
+    }
+
+    /// A cancel while the sheet is open closes it, once.
+    @MainActor
+    func testACancelWhileTheSheetIsOpenClosesItOnce() throws {
+        let gate = BrowserAttemptGate()
+        let attempt = SignInAttempt()
+        try gate.begin(attempt)
+        var closes = 0
+        XCTAssertTrue(gate.open(attempt) { { closes += 1 } })
+        gate.cancel(attempt)
+        XCTAssertEqual(closes, 1)
+        gate.cancel(attempt)
+        XCTAssertEqual(closes, 1, "the sheet was closed twice")
+        XCTAssertThrowsError(try gate.check(attempt))
+    }
+
+    /// Once the sheet answered, a cancel closes nothing, and the exchange's check refuses the attempt.
+    @MainActor
+    func testACancelAfterTheSheetAnsweredStopsTheExchange() throws {
+        let gate = BrowserAttemptGate()
+        let attempt = SignInAttempt()
+        try gate.begin(attempt)
+        var closes = 0
+        XCTAssertTrue(gate.open(attempt) { { closes += 1 } })
+        gate.closed(attempt)
+        XCTAssertNoThrow(try gate.check(attempt))
+        gate.cancel(attempt)
+        XCTAssertEqual(closes, 0)
+        XCTAssertThrowsError(try gate.check(attempt)) { XCTAssertEqual($0 as? BackendFailure, .cancelled) }
+    }
+
+    /// A cancel reaches only its own attempt, and an ended attempt frees the slot for the next one.
+    @MainActor
+    func testACancelReachesOnlyItsOwnAttempt() throws {
+        let gate = BrowserAttemptGate()
+        let first = SignInAttempt(), second = SignInAttempt()
+        XCTAssertTrue(gate.cancel(first))
+        XCTAssertThrowsError(try gate.begin(first))
+        try gate.begin(second)
+        var closes = 0
+        XCTAssertTrue(gate.open(second) { { closes += 1 } })
+        gate.cancel(first)
+        XCTAssertEqual(closes, 0, "another attempt's cancel closed this sheet")
+        XCTAssertNoThrow(try gate.check(second))
+        gate.end(second)
+        XCTAssertFalse(gate.open(second) { XCTFail("an ended attempt opened a sheet"); return {} })
+        let third = SignInAttempt()
+        try gate.begin(third)
+        XCTAssertTrue(gate.open(third) { {} })
+    }
 }

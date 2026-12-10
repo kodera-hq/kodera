@@ -54,6 +54,23 @@ public actor KoderaSignInService: SignInService {
     /// Told once for each session this service ends; see `addSessionEndedListener(_:)`.
     private var sessionEndedListeners: [@Sendable (SessionEnded) -> Void] = []
 
+    /// A sign-in attempt as this service tracks it, for `cancelSignIn(_:)`.
+    private struct AttemptState {
+        let attempt: SignInAttempt
+        /// A cancel accepted for it: it stores nothing and its browser never opens.
+        var cancelled = false
+        /// Its grant is in the store. Recorded in the same actor turn as the write.
+        var stored = false
+    }
+    /// The attempt this service is running, from the moment it holds the sign-in slot.
+    private var running: AttemptState?
+    /// The last attempt that ended, and whether it stored its grant (one slot).
+    private var lastEnded: AttemptState?
+    /// An attempt cancelled before it reached this service (one slot): refused when it starts.
+    private var preCancelled: SignInAttempt?
+    /// Opened by a cancel, so a cancelled attempt stops waiting for a revocation at once.
+    private var revocationWaitLatch: Latch?
+
     public init(configuration: SignInConfiguration, store: any TokenStore, backend: any AuthorizationBackend,
                 signOutWait: Duration = .seconds(5), revocationWait: Duration = KoderaSignInService.revocationWaitLimit) {
         self.configuration = configuration
@@ -97,29 +114,81 @@ public actor KoderaSignInService: SignInService {
     }
 
     public func signIn(issuer: String, prompt: AuthPrompt?) async throws(SignInFailure) -> Session {
-        let admitted = try configuration.admit(issuer)
-        guard !signingIn else { throw .inProgress }
+        try await signIn(issuer: issuer, prompt: prompt, attempt: SignInAttempt())
+    }
+
+    /// A cancel that came first refuses the attempt here, before anything else: before the issuer and
+    /// `inProgress` checks, before a held session is wiped, before a revocation is awaited and before the
+    /// backend is called. It writes nothing.
+    public func signIn(issuer: String, prompt: AuthPrompt?, attempt: SignInAttempt) async throws(SignInFailure)
+        -> Session {
+        if preCancelled === attempt {
+            preCancelled = nil
+            lastEnded = AttemptState(attempt: attempt, cancelled: true)
+            throw .cancelled
+        }
+        let admitted: AdmittedIssuer
+        do { admitted = try configuration.admit(issuer) } catch {
+            lastEnded = AttemptState(attempt: attempt)
+            throw error
+        }
+        guard !signingIn else {
+            lastEnded = AttemptState(attempt: attempt)
+            throw .inProgress
+        }
         signingIn = true
-        defer { signingIn = false }
+        running = AttemptState(attempt: attempt)
+        defer {
+            signingIn = false
+            lastEnded = running
+            running = nil
+        }
         if let (held, heldIssuer) = dropHeld() { revoke(held, heldIssuer) }
         if let revocation {
             awaitingRevocation += 1
-            await Self.awaitRevocation(revocation, within: revocationWait)
+            let latch = Latch()
+            revocationWaitLatch = latch
+            await Self.awaitRevocation(revocation, within: revocationWait, latch: latch)
+            revocationWaitLatch = nil
             awaitingRevocation -= 1
         }
-        do throws(SignInFailure) { return try await authorizeAndKeep(admitted, prompt: prompt) }
+        do throws(SignInFailure) { return try await authorizeAndKeep(admitted, prompt: prompt, attempt: attempt) }
         catch {
             // The copy of the grant this sign-in replaced could not be deleted, and no new grant overwrote
-            // it: the caller must make the next launch wipe it before anything is restored.
+            // it: the caller must make the next launch wipe it before anything is restored. A cancelled
+            // attempt reports it too.
             if unwiped, !wipeLocal(.replaced) { throw .sessionNotWiped }
             throw error
         }
     }
 
-    private func authorizeAndKeep(_ admitted: AdmittedIssuer, prompt: AuthPrompt?) async throws(SignInFailure) -> Session {
+    /// Stops `attempt`, atomically with the store write: see `SignInService.cancelSignIn(_:)`.
+    public func cancelSignIn(_ attempt: SignInAttempt) async -> Bool {
+        if let running, running.attempt === attempt {
+            if running.stored { return false }
+            self.running?.cancelled = true
+            // Nothing the attempt does after this mark can store: the fence reads it before the write.
+            revocationWaitLatch?.open()
+            _ = await backend.cancelAuthorization(attempt)
+            return true
+        }
+        if let lastEnded, lastEnded.attempt === attempt { return !lastEnded.stored }
+        // Not here yet: refused when it starts, and the backend refuses it too.
+        preCancelled = attempt
+        _ = await backend.cancelAuthorization(attempt)
+        return true
+    }
+
+    private func authorizeAndKeep(_ admitted: AdmittedIssuer, prompt: AuthPrompt?,
+                                  attempt: SignInAttempt) async throws(SignInFailure) -> Session {
+        // Sticky until the browser step: a cancel accepted while a held session was wiped or a revocation
+        // was awaited stops the attempt before the backend is called.
+        guard running?.cancelled != true else { throw .cancelled }
         let grant: StoredGrant
-        do { grant = try await backend.authorize(issuer: admitted, configuration: configuration, prompt: prompt) }
-        catch {
+        do {
+            grant = try await backend.authorize(issuer: admitted, configuration: configuration, prompt: prompt,
+                                                attempt: attempt)
+        } catch {
             switch error {
             case .cancelled: throw .cancelled
             case .unavailable: throw .identityUnavailable
@@ -128,6 +197,10 @@ public actor KoderaSignInService: SignInService {
         }
         // A grant for another issuer is never kept, and never revoked: it is dropped with the refusal.
         guard grant.issuer == admitted.issuer else { throw .refused }
+        // The fence: the cancel mark is read immediately before the write, with no suspension point between
+        // the two, and "stored" is recorded in the same turn. A cancelled attempt drops its grant without
+        // revoking it, like a refused or late exchange.
+        guard running?.cancelled != true else { throw .cancelled }
         generation &+= 1
         do { try persist(grant) }
         catch {
@@ -136,6 +209,7 @@ public actor KoderaSignInService: SignInService {
             wipeLocal(.other)
             throw .storage
         }
+        running?.stored = true
         self.grant = grant
         self.admitted = admitted
         unwiped = false // the stored copy is now this session's
@@ -271,11 +345,11 @@ public actor KoderaSignInService: SignInService {
         guard wiped else { throw SessionNotWiped() }
     }
 
-    /// The revocation's end or `limit`, whichever comes first. The revocation is not cancelled: past the limit
-    /// it keeps running on its own bounded session, and one that lands after the browser opened can still end
-    /// the new session, as on Android.
-    private static func awaitRevocation(_ revocation: Task<Void, Never>, within limit: Duration) async {
-        let latch = Latch()
+    /// The revocation's end, `limit` or `latch` opened by a cancel, whichever comes first. The revocation is
+    /// not cancelled: past the limit it keeps running on its own bounded session, and one that lands after the
+    /// browser opened can still end the new session, as on Android.
+    private static func awaitRevocation(_ revocation: Task<Void, Never>, within limit: Duration,
+                                        latch: Latch) async {
         Task { await revocation.value; latch.open() }
         let deadline = Task { try? await Task.sleep(for: limit); latch.open() }
         await withCheckedContinuation { latch.set($0) }
