@@ -74,6 +74,11 @@ final class ChannelConversationModel: ObservableObject {
     private var syncLoopStopRequested = false
     private var consecutiveRefreshFailures = 0
     private var actionTasks: [UUID: Task<Void, Never>] = [:]
+    /// Every task this conversation started that has not returned yet, cancelled ones included: the actions and the
+    /// live loop. `waitUntilIdle()` waits for them.
+    private var runningTasks: [UUID: Task<Void, Never>] = [:]
+    /// Told when the server accepted a send of this channel that a conversation closed earlier was waiting on.
+    private var acceptedObservation: UUID?
 
     /// Pause between two live updates; failed updates double it, up to `maxPollIntervalNanoseconds`.
     var pollIntervalNanoseconds: UInt64 = 4_000_000_000
@@ -158,6 +163,22 @@ final class ChannelConversationModel: ObservableObject {
             putBack(send, as: .failed)
         }
         messages = reducer.messages
+        if !fence.isInvalidated {
+            acceptedObservation = failedSends.observeAccepted(organisationId: scope.organisationId,
+                                                              channelId: scope.channelId) { [weak self] in
+                self?.serverAccepted(transactionId: $0, eventId: $1)
+            }
+        }
+    }
+
+    /// The server accepted a send of this channel that a conversation closed in the meantime was waiting on, while
+    /// this one shows it as unsent (copied from the store when it opened). It becomes a sent message here too, and
+    /// Try again and Delete no longer apply to it.
+    private func serverAccepted(transactionId: String, eventId: String) {
+        guard !fence.isInvalidated, outbounds.removeValue(forKey: transactionId) != nil else { return }
+        reducer.acknowledgeOptimisticSend(transactionId: transactionId, eventId: eventId)
+        // Sent, it joins the channel's history; messages still unsent stay after it.
+        applyFromServer([]) {}
     }
 
     /// Speaks a short confirmation once the timeline has changed: on the next turn of the main queue, so the row
@@ -232,11 +253,24 @@ final class ChannelConversationModel: ObservableObject {
         guard !fence.isInvalidated else { return }
         let id = UUID()
         let task = Task { @MainActor [weak self] in
-            defer { self?.actionTasks.removeValue(forKey: id) }
+            defer {
+                self?.actionTasks.removeValue(forKey: id)
+                self?.runningTasks.removeValue(forKey: id)
+            }
             guard let self, !self.fence.isInvalidated, !Task.isCancelled else { return }
             await operation()
         }
         actionTasks[id] = task
+        runningTasks[id] = task
+    }
+
+    /// Waits until every task this conversation started has returned, cancelled ones included. After `clear()`,
+    /// which cancels them, this is how a caller knows none of them is still running.
+    func waitUntilIdle() async {
+        while let running = runningTasks.first {
+            await running.value.value
+            runningTasks.removeValue(forKey: running.key)
+        }
     }
 
     func updateChannelSecurity(isConfidential: Bool?) {
@@ -263,11 +297,15 @@ final class ChannelConversationModel: ObservableObject {
         guard syncLoopTask == nil else { return }
         syncLoopGeneration &+= 1
         let generation = syncLoopGeneration
-        syncLoopTask = Task { [weak self] in
+        let id = UUID()
+        let task = Task { [weak self] in
             await self?.runSyncLoop(generation: generation)
+            self?.runningTasks.removeValue(forKey: id)
             guard let self, self.syncLoopGeneration == generation else { return }
             self.syncLoopTask = nil
         }
+        syncLoopTask = task
+        runningTasks[id] = task
     }
 
     private func runSyncLoop(generation: Int) async {
@@ -651,6 +689,8 @@ final class ChannelConversationModel: ObservableObject {
             }
         }
         fence.invalidate()
+        failedSends.stopObserving(acceptedObservation)
+        acceptedObservation = nil
         syncLoopTask?.cancel()
         syncLoopTask = nil
         syncLoopStopRequested = false
@@ -726,9 +766,11 @@ final class ChannelConversationModel: ObservableObject {
                 attachments: completedRefs
             )
             // The server has it. This comes before the check below: closing the channel while the answer was on
-            // its way kept the send as failed, and that entry must go even though this conversation is closed.
-            // The store belongs to the session, and is already empty and closed if the session ended.
-            failedSends.remove(transactionId: transactionId, organisationId: scope.organisationId, channelId: scope.channelId)
+            // its way kept the send as failed, and that entry must go even though this conversation is closed; a
+            // conversation reopened on the channel meanwhile is told, and shows it as sent. The store belongs to
+            // the session, and is already empty and closed if the session ended.
+            failedSends.accepted(transactionId: transactionId, eventId: eventId,
+                                 organisationId: scope.organisationId, channelId: scope.channelId)
             guard !fence.isInvalidated, !Task.isCancelled else { return }
             outbounds.removeValue(forKey: transactionId)
             reducer.acknowledgeOptimisticSend(transactionId: transactionId, eventId: eventId)

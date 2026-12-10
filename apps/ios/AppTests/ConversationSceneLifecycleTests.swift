@@ -25,7 +25,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
     func testInactiveSceneDuringFirstLoadKeepsTheLoadAndTheLoop() async throws {
         let transport = GatedConversationTransport()
         let model = ChannelConversationModel(scope: try scope(), transport: transport)
-        defer { model.clear() }
+        closeAtTearDown(model, transport)
         model.startSyncLoop()
         let entered = await waitUntil { await transport.bootstrapCalls == 1 }
         XCTAssertTrue(entered, "the first load never started")
@@ -49,7 +49,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
     func testLeavingForegroundDuringFirstLoadDoesNotCancelIt() async throws {
         let transport = GatedConversationTransport()
         let model = ChannelConversationModel(scope: try scope(), transport: transport)
-        defer { model.clear() }
+        closeAtTearDown(model, transport)
         model.startSyncLoop()
         let entered = await waitUntil { await transport.bootstrapCalls == 1 }
         XCTAssertTrue(entered, "the first load never started")
@@ -82,7 +82,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
     func testReturningDuringFirstLoadKeepsOneLoop() async throws {
         let transport = GatedConversationTransport()
         let model = ChannelConversationModel(scope: try scope(), transport: transport)
-        defer { model.clear() }
+        closeAtTearDown(model, transport)
         model.startSyncLoop()
         let entered = await waitUntil { await transport.bootstrapCalls == 1 }
         XCTAssertTrue(entered)
@@ -100,7 +100,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         let transport = GatedConversationTransport()
         await transport.stopHolding()
         let model = ChannelConversationModel(scope: try scope(), transport: transport)
-        defer { model.clear() }
+        closeAtTearDown(model, transport)
         model.startSyncLoop()
         let loaded = await waitUntil { !model.messages.isEmpty }
         XCTAssertTrue(loaded)
@@ -124,7 +124,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         await transport.stopHolding()
         await transport.failBootstrap(.serviceUnavailable)
         let model = ChannelConversationModel(scope: try scope(), transport: transport)
-        defer { model.clear() }
+        closeAtTearDown(model, transport)
         XCTAssertEqual(model.timelinePlaceholder, .loading, "nothing has loaded yet: never an empty room")
 
         model.startSyncLoop()
@@ -153,7 +153,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
 
     func testMissingConversationServiceShowsAnErrorNotAnEmptyChannel() async throws {
         let model = ChannelConversationModel(scope: try scope())
-        defer { model.clear() }
+        closeAtTearDown(model)
         model.startSyncLoop()
         let failed = await waitUntil { model.loadFailed }
         XCTAssertTrue(failed)
@@ -170,7 +170,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         await transport.stopHolding()
         await transport.emptyRoom()
         let model = ChannelConversationModel(scope: try scope(), transport: transport)
-        defer { model.clear() }
+        closeAtTearDown(model, transport)
         model.startSyncLoop()
         let loaded = await waitUntil { model.hasLoaded }
         XCTAssertTrue(loaded)
@@ -181,7 +181,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         let transport = GatedConversationTransport()
         await transport.stopHolding()
         let model = fastPollingModel(try scope(), transport)
-        defer { model.clear() }
+        closeAtTearDown(model, transport)
         model.startSyncLoop()
         let loaded = await waitUntil { !model.messages.isEmpty }
         XCTAssertTrue(loaded)
@@ -217,7 +217,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         await transport.stopHolding()
         await transport.emptyRoom()
         let model = fastPollingModel(try scope(), transport)
-        defer { model.clear() }
+        closeAtTearDown(model, transport)
         model.startSyncLoop()
         let loaded = await waitUntil { model.timelinePlaceholder == .empty }
         XCTAssertTrue(loaded)
@@ -232,7 +232,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         let transport = GatedConversationTransport()
         await transport.stopHolding()
         let model = fastPollingModel(try scope(), transport)
-        defer { model.clear() }
+        closeAtTearDown(model, transport)
         model.startSyncLoop()
         _ = await waitUntil { !model.messages.isEmpty }
         await transport.failSync(.unauthorized)
@@ -260,7 +260,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
     func testNoSecondLoadWhileTheFirstIsPendingOrInFlight() async throws {
         let transport = GatedConversationTransport()
         let model = ChannelConversationModel(scope: try scope(), transport: transport)
-        defer { model.clear() }
+        closeAtTearDown(model, transport)
         model.startSyncLoop()
         // Tapped before the loop task even ran.
         model.reload()
@@ -287,7 +287,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
     func testLoopCancelledBeforeItRanNeitherLoadsNorDropsTheDeferredStop() async throws {
         let transport = GatedConversationTransport()
         let model = ChannelConversationModel(scope: try scope(), transport: transport)
-        defer { model.clear() }
+        closeAtTearDown(model, transport)
         // Start, leave and come back before any loop task has run.
         model.startSyncLoop()
         model.setForeground(false)
@@ -317,7 +317,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         await transport.limitSyncs()
         await transport.expireSessionForBackfill()
         let model = fastPollingModel(try scope(), transport)
-        defer { model.clear() }
+        closeAtTearDown(model, transport)
         model.startSyncLoop()
 
         let lost = await waitUntil { model.connectionLost }
@@ -337,7 +337,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         let transport = GatedConversationTransport()
         await transport.stopHolding()
         let model = ChannelConversationModel(scope: try scope(), transport: transport)
-        defer { model.clear() }
+        closeAtTearDown(model, transport)
         await model.bootstrap()
         await transport.failSends(true)
         model.composerText = "Bonjour"
@@ -352,7 +352,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         let transport = GatedConversationTransport()
         await transport.stopHolding()
         let model = ChannelConversationModel(scope: try scope(), transport: transport)
-        defer { model.clear() }
+        closeAtTearDown(model, transport)
         await model.bootstrap()
         await transport.failSends(true)
         model.composerText = "Bonjour"
@@ -423,12 +423,15 @@ final class ConversationSceneLifecycleTests: XCTestCase {
 
     // MARK: Failed sends (p0-conv)
 
-    /// A channel of the given store, whose announcements are recorded instead of spoken.
+    /// A channel of the given store, whose announcements are recorded instead of spoken. It is closed, and its tasks
+    /// joined, when the test ends.
     private func failedSendModel(_ store: FailedSendStore, _ transport: GatedConversationTransport,
                                  scope: ChannelConversationScope? = nil,
                                  announced: AnnouncementLog = AnnouncementLog()) throws -> ChannelConversationModel {
-        ChannelConversationModel(scope: try scope ?? self.scope(), transport: transport, failedSends: store,
-                                 announce: { announced.keys.append($0) })
+        let model = ChannelConversationModel(scope: try scope ?? self.scope(), transport: transport, failedSends: store,
+                                             announce: { announced.keys.append($0) })
+        closeAtTearDown(model, transport)
+        return model
     }
 
     /// Loads a channel and fails one send in it; returns the failed message.
@@ -464,7 +467,6 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         XCTAssertEqual(store.count, 2, "closing the channel only detaches")
 
         let reopened = try failedSendModel(store, transport)
-        defer { reopened.clear() }
         // Shown at once, before the channel has loaded, so Delete works while it loads.
         XCTAssertEqual(reopened.messages.map(\.body), ["Bonjour", "Avec une photo"])
         XCTAssertEqual(reopened.messages.map(\.deliveryStatus), [.failed, .failed])
@@ -508,7 +510,6 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         XCTAssertEqual(store.count, 1)
 
         let back = try failedSendModel(store, transport)
-        defer { back.clear() }
         await back.bootstrap()
         XCTAssertEqual(back.messages.map(\.body), ["Bienvenue", "Pas encore parti"])
         back.setForeground(false)
@@ -545,7 +546,6 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         reopened.clear()
 
         let again = try failedSendModel(store, transport)
-        defer { again.clear() }
         XCTAssertTrue(again.messages.isEmpty)
     }
 
@@ -575,7 +575,6 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         model.clear()
 
         let reopened = try failedSendModel(store, transport)
-        defer { reopened.clear() }
         await reopened.bootstrap()
         XCTAssertEqual(reopened.messages.map(\.body), ["Bienvenue"])
     }
@@ -588,7 +587,6 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         await transport.stopHolding()
         let announced = AnnouncementLog()
         let model = try failedSendModel(store, transport, announced: announced)
-        defer { model.clear() }
         let failed = try await failOneSend(model, transport, body: "Hors ligne")
         await transport.failSync(.serviceUnavailable)
         await model.refreshSync()
@@ -659,7 +657,6 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         let transport = GatedConversationTransport() // holds the first load, like a sign-in sheet
         let announced = AnnouncementLog()
         let reopened = try failedSendModel(store, transport, announced: announced)
-        defer { reopened.clear() }
         reopened.startSyncLoop()
         let entered = await waitUntil { await transport.bootstrapCalls == 1 }
         XCTAssertTrue(entered)
@@ -703,7 +700,6 @@ final class ConversationSceneLifecycleTests: XCTestCase {
 
         await transport.releaseSends()
         let reopened = try failedSendModel(store, transport)
-        defer { reopened.clear() }
         await reopened.bootstrap()
         XCTAssertEqual(reopened.messages.map(\.body), ["Bienvenue", "En route"])
         XCTAssertEqual(reopened.messages.last?.deliveryStatus, .failed)
@@ -730,7 +726,6 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         )])
 
         let reopened = try failedSendModel(store, transport)
-        defer { reopened.clear() }
         XCTAssertEqual(reopened.messages.map(\.deliveryStatus), [.failed])
         await reopened.bootstrap()
         XCTAssertEqual(reopened.messages.map(\.body), ["Bienvenue", "Arrivé quand même"])
@@ -769,8 +764,53 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         let settled = await waitUntil { store.count == 0 }
         XCTAssertTrue(settled, "the server accepted it: it is no longer kept as failed")
         let reopened = try failedSendModel(store, transport)
-        defer { reopened.clear() }
         XCTAssertTrue(reopened.messages.isEmpty, "never offered again as not sent")
+    }
+
+    /// R3: the server accepts a send after the channel closed, while the channel was already reopened and loaded
+    /// without its echo. The reopened channel shows it as sent at once, with neither Try again nor Delete, and a
+    /// later live update never brings "Not sent" back.
+    func testASendTheServerAcceptsAfterTheChannelClosedIsShownSentInTheReopenedChannel() async throws {
+        let store = FailedSendStore()
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        await transport.holdSends(true)
+        await transport.answerHeldSendsEvenIfCancelled()
+        let announced = AnnouncementLog()
+        let model = try failedSendModel(store, transport)
+        await model.bootstrap()
+        model.composerText = "Parti juste à temps"
+        model.launchFencedTask { await model.sendComposerMessage() }
+        let sending = await waitUntil { await transport.sendTransactions.count == 1 }
+        XCTAssertTrue(sending)
+        let txnId = try XCTUnwrap(model.messages.last?.transactionId)
+        let key = try XCTUnwrap(model.messages.last?.key)
+        model.clear()
+
+        let reopened = try failedSendModel(store, transport, announced: announced)
+        await reopened.bootstrap()
+        XCTAssertEqual(reopened.messages.map(\.body), ["Bienvenue", "Parti juste à temps"])
+        XCTAssertEqual(reopened.messages.last?.deliveryStatus, .failed, "its outcome is not known yet")
+
+        await transport.releaseSends()
+        await model.waitUntilIdle()
+        XCTAssertEqual(store.count, 0)
+        XCTAssertEqual(reopened.messages.map(\.body), ["Bienvenue", "Parti juste à temps"])
+        XCTAssertEqual(reopened.messages.map(\.deliveryStatus), [.sent, .sent], "the server has it: never Not sent")
+        XCTAssertEqual(reopened.messages.last?.key, key)
+        XCTAssertEqual(reopened.messages.last?.eventId, "$sent-\(txnId)")
+        XCTAssertFalse(reopened.canRetrySend(transactionId: txnId))
+        reopened.deleteFailedMessage(transactionId: txnId)
+        XCTAssertEqual(reopened.messages.count, 2, "a sent message is never deleted this way")
+        XCTAssertTrue(announced.keys.isEmpty)
+
+        // An unrelated message arrives later: the accepted one stays sent, above it.
+        await transport.queueSyncEvents([roomMessage("$m2", "Deux", at: 1)])
+        await reopened.refreshSync()
+        XCTAssertEqual(reopened.messages.map(\.body), ["Bienvenue", "Parti juste à temps", "Deux"])
+        XCTAssertEqual(reopened.messages.map(\.deliveryStatus), [.sent, .sent, .sent])
+        let attempts = await transport.sendTransactions
+        XCTAssertEqual(attempts, [txnId], "sent once, never again")
     }
 
     /// R3: a failed send the server did receive comes back on a live update (same transaction id, sent by this
@@ -793,20 +833,18 @@ final class ConversationSceneLifecycleTests: XCTestCase {
 
         // The next first load no longer carries the echo (it is too far back): nothing comes back as not sent.
         let reopened = try failedSendModel(store, transport)
-        defer { reopened.clear() }
         XCTAssertTrue(reopened.messages.isEmpty)
         await reopened.bootstrap()
         XCTAssertEqual(reopened.messages.map(\.body), ["Bienvenue"])
     }
 
-    /// Audit N2: the same transaction id on another member's message settles nothing. The failed message stays
+    /// Security, sender binding: the same transaction id on another member's message settles nothing. The failed message stays
     /// failed, in the store, and the other message shows as theirs.
     func testTheSameTransactionIdFromAnotherMemberSettlesNothing() async throws {
         let store = FailedSendStore()
         let transport = GatedConversationTransport()
         await transport.stopHolding()
         let model = try failedSendModel(store, transport)
-        defer { model.clear() }
         let failed = try await failOneSend(model, transport, body: "Le mien")
 
         await transport.queueSyncEvents([roomMessage("$theirs", "Le leur", transactionId: failed.transactionId)])
@@ -834,7 +872,6 @@ final class ConversationSceneLifecycleTests: XCTestCase {
 
         let announced = AnnouncementLog()
         let reopened = try failedSendModel(store, transport, announced: announced)
-        defer { reopened.clear() }
         await reopened.bootstrap()
         XCTAssertEqual(reopened.messages.map(\.body), ["Bienvenue", "Pour l’ancien salon"])
         XCTAssertEqual(reopened.messages.last?.deliveryStatus, .failed)
@@ -872,7 +909,6 @@ final class ConversationSceneLifecycleTests: XCTestCase {
                                 shownAttachments: [], stagedPayloads: [], uploadedRefs: [], writtenAtMs: 1_000),
                      organisationId: scope.organisationId, channelId: scope.channelId)
         let model = try failedSendModel(store, transport, scope: scope)
-        defer { model.clear() }
         await model.bootstrap()
         XCTAssertEqual(model.messages.map(\.body), ["Bienvenue"])
         XCTAssertEqual(store.count, 0)
@@ -889,7 +925,6 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         let transport = GatedConversationTransport()
         await transport.stopHolding()
         let model = try failedSendModel(store, transport)
-        defer { model.clear() }
         let failed = try await failOneSend(model, transport, body: "Pas parti")
 
         await transport.queueSyncEvents([roomMessage("$m2", "Deux", at: 1), roomMessage("$m3", "Trois", at: 2)])
@@ -919,7 +954,6 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         let transport = GatedConversationTransport()
         await transport.stopHolding()
         let model = try failedSendModel(store, transport)
-        defer { model.clear() }
         let one = try await failOneSend(model, transport, body: "Un")
         let two = try await failOneSend(model, transport, body: "Deux")
         await transport.failSends(false)
@@ -954,7 +988,6 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         let transport = GatedConversationTransport()
         await transport.stopHolding()
         let model = try failedSendModel(store, transport)
-        defer { model.clear() }
         let failed = try await failOneSend(model, transport, body: "Pas parti")
         await transport.failSends(false)
         await transport.holdSends(true)
@@ -974,7 +1007,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         XCTAssertEqual(model.messages.last?.key, failed.key)
     }
 
-    /// Audit N1: attachments uploaded before the channel closed are kept with the failed send, so Try again does
+    /// Attachments uploaded before the channel closed are kept with the failed send, so Try again does
     /// not upload them again.
     func testTryAgainDoesNotUploadAgainWhatWasUploadedBeforeTheChannelClosed() async throws {
         let store = FailedSendStore()
@@ -1001,7 +1034,6 @@ final class ConversationSceneLifecycleTests: XCTestCase {
 
         await transport.releaseSends()
         let reopened = try failedSendModel(store, transport)
-        defer { reopened.clear() }
         await reopened.bootstrap()
         await reopened.retryFailedMessage(transactionId: txnId)
         XCTAssertEqual(reopened.messages.last?.deliveryStatus, .sent)
@@ -1012,13 +1044,12 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         XCTAssertEqual(store.count, 0)
     }
 
-    /// Gemini P2: VoiceOver reads the quoted message a failed reply shows, as the row draws it.
+    /// Accessibility: VoiceOver reads the quoted message a failed reply shows, as the row draws it.
     func testTheFailedRowReadsTheMessageItRepliesTo() async throws {
         let store = FailedSendStore()
         let transport = GatedConversationTransport()
         await transport.stopHolding()
         let model = try failedSendModel(store, transport)
-        defer { model.clear() }
         await model.bootstrap()
         model.selectReplyTarget(try XCTUnwrap(model.messages.first))
         let reply = try await failOneSend(model, transport, body: "Bonjour")
@@ -1028,7 +1059,7 @@ final class ConversationSceneLifecycleTests: XCTestCase {
                        "\(reply.senderDisplayName), \(preview.sender): Bienvenue, Bonjour")
     }
 
-    /// Gemini P2: "Unsent message deleted." waits for VoiceOver's current speech (the focus leaving the deleted row)
+    /// Accessibility: "Unsent message deleted." waits for VoiceOver's current speech (the focus leaving the deleted row)
     /// instead of being cut off by it.
     func testTheDeletionAnnouncementWaitsForVoiceOver() {
         let announcement = ChannelConversationModel.announcement(for: "conversation.failed.deleted")
@@ -1074,6 +1105,17 @@ final class ConversationSceneLifecycleTests: XCTestCase {
     }
 
     // MARK: Helpers
+
+    /// Closes the conversation when the test ends, on every exit path (a failed assertion or a thrown error
+    /// included), then waits until every task it started has returned, cancelled ones included. Held sends are
+    /// released first, so none of them waits for a release that will never come. No task outlives the test.
+    private func closeAtTearDown(_ model: ChannelConversationModel, _ transport: GatedConversationTransport? = nil) {
+        addTeardownBlock { @MainActor in
+            model.clear()
+            await transport?.releaseSends()
+            await model.waitUntilIdle()
+        }
+    }
 
     private func fastPollingModel(_ scope: ChannelConversationScope,
                                   _ transport: GatedConversationTransport) -> ChannelConversationModel {
@@ -1235,7 +1277,10 @@ actor GatedConversationTransport: ChannelConversationTransport {
         sendTransactions.append(transactionId)
         sendRooms.append(roomId)
         sendAttachmentCounts.append(attachments.count)
-        while holdsSends && (answersHeldSendsAfterCancellation || !Task.isCancelled) {
+        // A cancelled send that still waits for its answer is bounded: it never outlives a test that forgot to
+        // release it by more than this.
+        let deadline = Date().addingTimeInterval(10)
+        while holdsSends && (answersHeldSendsAfterCancellation || !Task.isCancelled) && Date() < deadline {
             if Task.isCancelled { await Task.yield() } else { try? await Task.sleep(nanoseconds: 1_000_000) }
         }
         if Task.isCancelled && !answersHeldSendsAfterCancellation { throw .signedOut }

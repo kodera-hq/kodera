@@ -72,6 +72,54 @@ final class FailedSendStoreTests: XCTestCase {
         XCTAssertTrue(store.sends(organisationId: orgA, channelId: general).isEmpty)
     }
 
+    /// Releasing is terminal, whatever the fence: a store its session let go of refuses every write and every
+    /// observer, so a conversation that still holds it can keep nothing in it.
+    func testReleasingIsTerminalEvenWhileItsFenceIsValid() throws {
+        let fence = SessionFence()
+        let store = FailedSendStore(fence: fence)
+        store.record(try send("a"), organisationId: orgA, channelId: general)
+        store.releaseAll()
+        XCTAssertFalse(fence.isInvalidated)
+        XCTAssertTrue(store.isReleased)
+        XCTAssertEqual(store.count, 0)
+        store.record(try send("late"), organisationId: orgA, channelId: general)
+        XCTAssertEqual(store.count, 0)
+        XCTAssertTrue(store.sends(organisationId: orgA, channelId: general).isEmpty)
+        XCTAssertNil(store.observeAccepted(organisationId: orgA, channelId: general) { _, _ in
+            XCTFail("a released store tells nobody anything")
+        })
+    }
+
+    /// The server accepted a send: the store forgets it and tells the conversations open on that channel (and only
+    /// that channel), until they stop listening or the store is released.
+    func testAnAcceptedSendIsForgottenAndTheChannelIsTold() throws {
+        let store = FailedSendStore()
+        store.record(try send("a"), organisationId: orgA, channelId: general)
+        store.record(try send("b"), organisationId: orgA, channelId: general)
+        var told: [String] = []
+        let generalToken = store.observeAccepted(organisationId: orgA, channelId: general) { txn, eventId in
+            told.append("\(txn) \(eventId)")
+        }
+        let otherToken = store.observeAccepted(organisationId: orgB, channelId: general) { txn, _ in
+            told.append("other organisation \(txn)")
+        }
+        XCTAssertNotNil(generalToken)
+        XCTAssertNotNil(otherToken)
+
+        store.accepted(transactionId: "a", eventId: "$a", organisationId: orgA, channelId: general)
+        XCTAssertEqual(told, ["a $a"])
+        XCTAssertEqual(store.sends(organisationId: orgA, channelId: general).map(\.transactionId), ["b"])
+
+        store.stopObserving(generalToken)
+        store.accepted(transactionId: "b", eventId: "$b", organisationId: orgA, channelId: general)
+        XCTAssertEqual(told, ["a $a"], "a conversation that stopped listening is not told")
+        XCTAssertEqual(store.count, 0)
+
+        store.releaseAll()
+        store.accepted(transactionId: "c", eventId: "$c", organisationId: orgB, channelId: general)
+        XCTAssertEqual(told, ["a $a"], "a released store tells nobody anything")
+    }
+
     func testTheStoreOfAnEndedSessionIsEmptyAndRefusesWrites() async throws {
         let fence = SessionFence()
         let store = FailedSendStore(fence: fence)
@@ -124,21 +172,24 @@ final class FailedSendStoreTests: XCTestCase {
             XCTAssertFalse(printed.contains(secret), printed)
             XCTAssertFalse(printed.contains("photo.png"), printed)
         }
-        // Reflection shows nothing of it either (audit N3).
+        // Reflection shows nothing of it either.
         XCTAssertTrue(Mirror(reflecting: failed).children.isEmpty)
 
         let store = FailedSendStore()
         store.record(failed, organisationId: orgA, channelId: general)
         XCTAssertFalse((store as Any) is any Encodable)
-        // Its only state: the session fence and an in-memory dictionary.
+        // Its only state: the session fence, an in-memory dictionary, whether it was released, and the in-memory
+        // observers of open conversations.
         let children = Mirror(reflecting: store).children.map { ($0.label ?? "", String(describing: type(of: $0.value))) }
-        XCTAssertEqual(children.map(\.0), ["fence", "sends"])
+        XCTAssertEqual(children.map(\.0), ["fence", "sends", "released", "acceptedObservers"])
         XCTAssertEqual(children[0].1, "SessionFence")
         XCTAssertTrue(children[1].1.hasPrefix("Dictionary<"), children[1].1)
         XCTAssertTrue(children[1].1.hasSuffix("Array<FailedSend>>"), children[1].1)
+        XCTAssertEqual(children[2].1, "Bool")
+        XCTAssertTrue(children[3].1.hasPrefix("Dictionary<"), children[3].1)
 
         // No persistence, logging or network API in the code that holds unsent bodies (comments aside): the store,
-        // and the conversation, which keeps them while they are sent (audit N4).
+        // and the conversation, which keeps them while they are sent.
         let sources = [("App/FailedSendStore.swift", "final class FailedSendStore"),
                        ("App/ChannelConversationView.swift", "final class ChannelConversationModel")]
         for (file, marker) in sources {

@@ -30,6 +30,8 @@ EXPECTED_METHODS = frozenset(
         "testEndedSessionReleasesFailedSends",
         "testOrganisationChangeReleasesFailedSends",
         "testASessionTheSignInServiceEndsReleasesFailedSends",
+        "testASendHeldAcrossTheSessionEndNeverWritesIntoTheNextSession",
+        "testSigningInReleasesTheStoreItReplacesForGood",
     }
 )
 SENSITIVITY_METHOD = "testCurrentLateFailedWipeRearmsNextLaunch"

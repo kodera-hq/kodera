@@ -81,6 +81,13 @@ final class AppSessionModel: ObservableObject {
     /// Which signed-in session the App is on. The sign-in service's session-ended listener reads it off the main
     /// actor, so an end it reports late can never close a session entered after it.
     private let sessionEpoch = SessionEpoch()
+    /// Session ends the sign-in service reports, as the epoch each one ended. The listener only queues them here;
+    /// `sessionEndObservation` applies them on the main actor, one after the other.
+    private let sessionEnds: AsyncStream<UInt64>.Continuation
+    /// The one task that applies the session ends the service reports. The App model owns it: it returns once
+    /// `stopObservingSessionEnds()` ends the queue, or the model goes away. No other task is started for them.
+    private(set) var sessionEndObservation: Task<Void, Never>?
+    private var sessionEndListenerRegistered = false
     private var activeVaultOrganisationId: String?
     private var registeredPushDeviceId: String?
     private(set) var nativeCalls: NativeVoIPRuntime?
@@ -159,6 +166,8 @@ final class AppSessionModel: ObservableObject {
         let sessionFence = SessionFence()
         self.activeSessionFence = sessionFence
         self.failedSends = FailedSendStore(fence: sessionFence)
+        let (reportedEnds, sessionEnds) = AsyncStream.makeStream(of: UInt64.self)
+        self.sessionEnds = sessionEnds
         self.vaultUnwiped = defaults.bool(forKey: Self.vaultUnwipedDefaultsKey)
         self.proximityRadioSession.onAuthenticatedRebootstrapRequired = { [weak self] deadline in
             self?.prepareProximity(renewUntil: deadline)
@@ -235,18 +244,45 @@ final class AppSessionModel: ObservableObject {
                 self.phase = .signedOut
             }
         }
-        if let service {
-            // Every session end the service decides, whichever request met it: a refused renewal or Core's second
-            // refusal during a channel's own load, as much as the paths the coordinator hears of. The listener runs
-            // on the service, synchronously, before any later sign-in can complete, so the epoch it reads is the
-            // ended session's.
-            let epoch = sessionEpoch
-            let listener: @Sendable (SessionEnded) -> Void = { [weak self] _ in
-                let ended = epoch.current
-                Task { @MainActor in self?.signInServiceEndedSession(epoch: ended) }
-            }
-            Task { await service.addSessionEndedListener(listener) }
+        if service != nil {
+            sessionEndObservation = Self.applySessionEnds(reportedEnds, to: self)
         }
+    }
+
+    /// The task that applies each reported session end to the model, on the main actor, one after the other.
+    /// Detached, so it inherits nothing from whoever created the model; it holds the model weakly and returns when
+    /// the queue ends.
+    private nonisolated static func applySessionEnds(_ ends: AsyncStream<UInt64>,
+                                                     to model: AppSessionModel) -> Task<Void, Never> {
+        Task.detached { [weak model] in
+            for await ended in ends {
+                await model?.signInServiceEndedSession(epoch: ended)
+            }
+        }
+    }
+
+    deinit {
+        sessionEnds.finish()
+    }
+
+    /// Ends the queue of reported session ends and waits until the task applying them has returned. Nothing the
+    /// App model started for them is still running after this; session ends reported later are not applied.
+    func stopObservingSessionEnds() async {
+        sessionEnds.finish()
+        await sessionEndObservation?.value
+    }
+
+    /// Listens, once, to every session end the service decides, whichever request met it: a refused renewal or
+    /// Core's second refusal during a channel's own load, as much as the paths the coordinator hears of. Awaited
+    /// before anything is restored or signed in, so no session can end unheard. The listener runs on the service,
+    /// synchronously, before any later sign-in can complete, so the epoch it reads is the ended session's; it only
+    /// queues that epoch, and starts no task.
+    private func listenToSessionEnds(of service: any SignInService) async {
+        guard !sessionEndListenerRegistered else { return }
+        sessionEndListenerRegistered = true
+        let epoch = sessionEpoch
+        let reported = sessionEnds
+        await service.addSessionEndedListener { _ in reported.yield(epoch.current) }
     }
 
     /// The sign-in service ended the session the App is on. What belongs to it goes now: its fence rotates, which
@@ -273,7 +309,8 @@ final class AppSessionModel: ObservableObject {
     func start() async {
         guard phase == .restoring else { return }
         guard let service else { phase = .signedOut; return }
-        guard let context = channels.beginAuthentication() else { return }
+        await listenToSessionEnds(of: service)
+        guard phase == .restoring, let context = channels.beginAuthentication() else { return }
         let isNewInstall = !defaults.bool(forKey: FirstLaunch.markerKey)
         do throws(TokenStoreFailure) {
             try FirstLaunch.wipeIfNewInstall(store: store, defaults: defaults)
@@ -979,8 +1016,10 @@ final class AppSessionModel: ObservableObject {
 
     private func enter(_ session: Session) {
         sessionEpoch.advance()
-        // A new session never starts with failed sends, whatever path ended the previous one.
-        replaceFailedSends()
+        // A new session never starts with failed sends, whatever path ended the previous one, and nothing of the
+        // previous one can write into it: its fence rotates, which releases the previous store for good and
+        // invalidates every conversation opened under it.
+        rotateSessionFence()
         let clients = coreClients(for: session)
         let selection = pendingOrganisationSelection
         core = clients

@@ -505,6 +505,7 @@ final class Wave5ParitySurfaceTests: XCTestCase {
             fetchWorkspace: { _ in .loaded(injectedWorkspace) }
         )
 
+        addTeardownBlock { await model.stopObservingSessionEnds() }
         model.setForeground(true)
         await model.start()
         guard case .signedOut = model.phase else {

@@ -34,9 +34,9 @@ struct FailedSend: CustomStringConvertible, CustomDebugStringConvertible, Custom
 /// Failed sends of the signed-in session, in memory only, keyed by organisation and channel.
 ///
 /// `AppSessionModel` owns one store per session fence: a new session (sign-out, an ended session, another account
-/// or organisation) releases this one and starts an empty one. Once its fence is invalidated, the store is empty
-/// and refuses every write, so a conversation left over from the old session cannot add anything to it.
-/// Nothing here touches the disk, the Keychain, `UserDefaults` or a saved state.
+/// or organisation) releases this one and starts an empty one. Once released (`releaseAll()`, or its fence
+/// invalidated), the store is empty for good and refuses every write, so a conversation left over from the old
+/// session cannot add anything to it. Nothing here touches the disk, the Keychain, `UserDefaults` or a saved state.
 @MainActor
 final class FailedSendStore {
     struct Key: Hashable {
@@ -46,13 +46,16 @@ final class FailedSendStore {
 
     let fence: SessionFence
     private var sends: [Key: [FailedSend]] = [:]
+    private var released = false
+    /// Conversations open on a channel, told when the server accepted one of its failed sends.
+    private var acceptedObservers: [Key: [UUID: @MainActor (_ transactionId: String, _ eventId: String) -> Void]] = [:]
 
     init(fence: SessionFence = SessionFence()) {
         self.fence = fence
     }
 
-    /// Whether the store belongs to a session that has ended.
-    var isReleased: Bool { fence.isInvalidated }
+    /// Whether the store belongs to a session that has ended. Once true, it stays true.
+    var isReleased: Bool { released || fence.isInvalidated }
 
     /// How many failed sends the store holds, all channels together.
     var count: Int { isReleased ? 0 : sends.values.reduce(0) { $0 + $1.count } }
@@ -86,8 +89,39 @@ final class FailedSendStore {
         sends[key] = channelSends.isEmpty ? nil : channelSends
     }
 
-    /// Drops every failed send. Called when the session that owns the store ends.
+    /// The server accepted this send. It is forgotten, and every conversation open on its channel is told, so one
+    /// reopened while the answer was on its way shows it as sent instead of "Not sent".
+    func accepted(transactionId: String, eventId: String, organisationId: String, channelId: String) {
+        guard !isReleased else { return }
+        remove(transactionId: transactionId, organisationId: organisationId, channelId: channelId)
+        let observers = acceptedObservers[Key(organisationId: organisationId, channelId: channelId)] ?? [:]
+        for observer in observers.values { observer(transactionId, eventId) }
+    }
+
+    /// Tells `observer` each time the server accepts a send of this channel (see `accepted`). Returns nil, and
+    /// never tells anything, once the store is released.
+    func observeAccepted(organisationId: String, channelId: String,
+                         _ observer: @escaping @MainActor (_ transactionId: String, _ eventId: String) -> Void) -> UUID? {
+        guard !isReleased else { return nil }
+        let token = UUID()
+        acceptedObservers[Key(organisationId: organisationId, channelId: channelId), default: [:]][token] = observer
+        return token
+    }
+
+    /// Stops telling the observer `observeAccepted` returned this token for.
+    func stopObserving(_ token: UUID?) {
+        guard let token else { return }
+        for key in Array(acceptedObservers.keys) {
+            acceptedObservers[key]?.removeValue(forKey: token)
+            if acceptedObservers[key]?.isEmpty == true { acceptedObservers.removeValue(forKey: key) }
+        }
+    }
+
+    /// Drops every failed send and every observer, for good: the store refuses every write after this. Called when
+    /// the session that owns the store ends.
     func releaseAll() {
+        released = true
         sends.removeAll()
+        acceptedObservers.removeAll()
     }
 }
