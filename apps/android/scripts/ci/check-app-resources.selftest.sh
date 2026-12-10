@@ -469,7 +469,8 @@ with tempfile.TemporaryDirectory(prefix="jargon-selftest-") as temporary:
         reset()
         shutil.copytree(source / "app/src/main/res", root / "app/src/main/res", dirs_exist_ok=True)
         color_path = root / "app/src/main/res/values/colors.xml"
-        original = color_path.read_text()
+        # Start from the launcher pair alone, whether or not the app already declares its window colour.
+        original = __import__("re").sub(r'\s*<color name="window_background">[^<]*</color>', "", color_path.read_text())
         for label, extra, count in [
             ("two launcher colours", "", 0),
             ("window colour admitted", '<color name="window_background">#08090A</color>', 0),
@@ -903,7 +904,7 @@ expect_refusal "full backup that carries the session" 1 \
   "backup_rules.xml does not exclude the session directory from full backup"
 
 # ── adaptive launcher icons ────────────────────────────────────────────────
-fresh; replace $M/res/values/colors.xml '#08090A' '#2B4BDB'
+fresh; replace $M/res/values/colors.xml '"ic_launcher_background">#08090A' '"ic_launcher_background">#2B4BDB'
 expect_refusal "an unapproved launcher background hex" 1 \
   "res/values/colors.xml must define only the approved Cobalt x Givre launcher palette"
 
