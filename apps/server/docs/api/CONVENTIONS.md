@@ -354,6 +354,19 @@ The namespace is deliberate, not an oversight. The two APIs have different clien
 
 Where the two name the same condition they use the same word, with one exception: `agent/validation-failed` sits at `400` and covers what §6 splits into `malformed-request` (400) and `validation-error` (422). That split exists because the Core API has business rules that reject a well-formed body; the agent has one body shape per endpoint and no business rules, so one code is the whole truth there. Both registries are closed, and adding a member to either is a pull request against that registry's own table.
 
+### Matrix session exchange problem types
+
+The Matrix session exchange (`contracts/matrix-session.openapi.yaml`, [SRV-ADR-0027](../adr/0027-matrix-session-exchange-for-native-clients.md)) is a third contract, served on a tenant homeserver's client-API origin to native clients only. It shares the RFC 9457 shape of §6, with `request_id` and `X-Request-Id`, and has its own closed registry: the `type` enum of its `Problem` schema. Five of its members are §6 types with §6's meaning, `malformed-request` (400), `unauthenticated` (401), `payload-too-large` (413), `unsupported-media-type` (415) and `rate-limited` (429), without §6's extension members. The other four are the exchange's own, listed below. They sit under `https://kodera.io/problems/` as the ADR names them, are not members of Core's `ProblemType` and are not added to §6, which must equal Core's enum. Core does not reuse these four suffixes for another condition.
+
+| Exchange `type` suffix | Status | When | `Retry-After` |
+|---|---|---|---|
+| `account-not-ready` | 409 | The member has no account on this homeserver yet, or the ID token was issued before this device's sign-out | 30, or the sign-out margin |
+| `access-ended` | 403 | The member's access to this homeserver ended; terminal for this homeserver | — |
+| `exchange-unavailable` | 503 | The exchange cannot answer now: the agent, the homeserver or the issuer's keys unreachable, a stale member set, an unknown login outcome; on `/sign-out`, a device or pusher not confirmed gone | 15 |
+| `header-too-large` | 431 | The `Authorization` header is over 8 KiB | — |
+
+Every `409`, `429` and `503` of the exchange carries `Retry-After` in whole seconds, at least 1. The contract lint refuses one without it (`contracts/lint/redocly.yaml`, the `rule/exchange-*` rules), and `tests/test_matrix_session_contract.py` holds this table to the contract's enum. Adding a member is a pull request against this table and that enum.
+
 ## 15. OpenAPI-first workflow
 
 1. `contracts/core-api.openapi.yaml` is **hand-authored and committed**. It is the contract, not an artefact.
@@ -430,6 +443,7 @@ Checklist a reviewer applies to any endpoint pull request:
 - Follows contract 0.37.2: the normative Espace table names the tenant's `slug` (`Tenant.slug`), not the organisation's, as the homeserver's `server_name`, as `TenantCreation.slug` says and the console derives it (ADR-0023). No path, schema, parameter or response changes.
 - Follows contract 0.38.0: the reserved tenant slugs gain the platform labels of `kodera.io` that organisation slugs already reserve, and the platform hosts `errors` and `ops-admin`, since a tenant's slug names its Matrix homeserver (ADR-0023). They are refused `422` at the slug by `placeOrder` and `createTenant`, and answered `reserved` by `checkSlugAvailability`. No problem type changes.
 - Follows contract 0.39.0: the reserved organisation slugs gain `errors` and `ops-admin`, platform-prod hosts of `kodera.io` the 0.22.0 list missed. `createOrganisation` refuses them `422 reserved`. No problem type changes.
+- Adds §14's registry of the Matrix session exchange (`contracts/matrix-session.openapi.yaml` 1.0.0, SRV-ADR-0027): its four own problem types, `account-not-ready`, `access-ended`, `exchange-unavailable` and `header-too-large`, in their own table, not in §6. Core's API and §6 do not change.
 
 ## Voluntary proximity protocol exception (0.46.0)
 

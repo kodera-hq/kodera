@@ -8,7 +8,9 @@
 # the decoration it exists to replace. So this runs the probe against
 # `recommended` alone and expects the exit-code complaint; against
 # `recommended` plus an unrelated error-severity rule and expects the
-# rule-name complaint; against the repository ruleset and expects the success
+# rule-name complaint; against the repository ruleset without the session
+# exchange's Retry-After rules and expects the probe to stop at the first
+# Retry-After case; against the repository ruleset and expects the success
 # line; and against the repository ruleset under the variables the GitHub
 # runner sets, where redocly colours its output even into a pipe, and expects
 # the same success line. The last case is the runner's environment, not the
@@ -59,13 +61,27 @@ printf 'extends:\n  - recommended\nrules:\n  no-server-example.com: error\n' > "
 expect 1 "different rule" "$work/other-rule.yaml" \
   "probe FAILED: 'stripped-400-on-list' exited 1, but not from the rule/operation-with-parameters-declares-400 rule"
 
+# The session exchange's Retry-After rules removed, every other rule kept: the
+# 400 cases still pass, and the probe must stop at the first Retry-After case.
+python3 - "$repo_ruleset" "$work/no-retry-after.yaml" <<'PY'
+import sys
+
+text = open(sys.argv[1], encoding="utf-8").read()
+marker = "\n  rule/exchange-"
+if marker not in text:
+    sys.exit("self-test: the ruleset has no rule/exchange-* rule to remove")
+open(sys.argv[2], "w", encoding="utf-8").write(text[: text.index(marker)] + "\n")
+PY
+expect 1 "no Retry-After rule" "$work/no-retry-after.yaml" \
+  "probe FAILED: 'dropped-retry-after' expected exit 1 from redocly, got 0"
+
 expect 0 "repository ruleset" "$repo_ruleset" \
-  "contract lint probe: 4/4 mutations caught, each by the rule that names it"
+  "contract lint probe: 9/9 mutations caught, each by the rule that names it"
 
 # The GitHub runner sets both variables and redocly then colours its output
 # even when captured; the rule name must still be matched.
 expect 0 "runner environment" "$repo_ruleset" \
-  "contract lint probe: 4/4 mutations caught, each by the rule that names it" \
+  "contract lint probe: 9/9 mutations caught, each by the rule that names it" \
   CI=true GITHUB_ACTIONS=true
 
-echo "prove-contract-lint-fails self-test: 4/4 passed"
+echo "prove-contract-lint-fails self-test: 5/5 passed"

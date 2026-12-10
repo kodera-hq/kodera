@@ -10,7 +10,11 @@
 #
 # The cases that matter are the stripped 400s. Before the ruleset existed,
 # deleting the '400' of a list operation lint-checked green, which is the
-# gap the ruleset closes and the one this probe keeps closed.
+# gap the ruleset closes and the one this probe keeps closed. The session
+# exchange's cases (matrix-session.openapi.yaml) take Retry-After away from a
+# 409, 429 or 503 in each way a hand edit could: the header deleted, made
+# optional, the answer pointed at a response without it, or written inline
+# with no headers at all.
 #
 # The rule name is matched on plain text. Redocly's colour library turns
 # colour on whenever CI and GITHUB_ACTIONS are both set, captured pipe or
@@ -31,10 +35,12 @@ lint_dir="$root/contracts/lint"
 redocly="$lint_dir/node_modules/.bin/redocly"
 config="${CONTRACT_LINT_CONFIG:-$lint_dir/redocly.yaml}"
 contract="$root/contracts/core-api.openapi.yaml"
+exchange="$root/contracts/matrix-session.openapi.yaml"
 
 [ -x "$redocly" ] || { echo "probe FAILED: $redocly is missing; run 'npm ci --ignore-scripts' in contracts/lint" >&2; exit 1; }
 [ -f "$config" ] || { echo "probe FAILED: ruleset $config is missing" >&2; exit 1; }
 [ -f "$contract" ] || { echo "probe FAILED: $contract is missing" >&2; exit 1; }
+[ -f "$exchange" ] || { echo "probe FAILED: $exchange is missing" >&2; exit 1; }
 
 # The binary that runs is the one the lockfile names, not whatever npx found.
 locked="$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["packages"]["node_modules/@redocly/cli"]["version"])' "$lint_dir/package-lock.json")"
@@ -48,11 +54,11 @@ echo "contract lint probe: redocly $installed, the version contracts/lint/packag
 work="$(mktemp -d "${TMPDIR:-/tmp}/contract-lint-probe.XXXXXX")"
 trap 'rm -rf "$work"' EXIT
 
-# mutate <case> <mode> [operationId]: writes $work/<case>.openapi.yaml, a copy
-# of the contract with one thing broken or removed. Refuses to write a copy
-# that is identical to the original.
+# mutate <case> <mode> [operationId [status]]: writes $work/<case>.openapi.yaml,
+# a copy of the contract (of $source when it is set) with one thing broken or
+# removed. Refuses to write a copy that is identical to the original.
 mutate() {
-  python3 - "$contract" "$work/$1.openapi.yaml" "$@" <<'PY'
+  python3 - "${source:-$contract}" "$work/$1.openapi.yaml" "$@" <<'PY'
 import re
 import sys
 
@@ -65,6 +71,35 @@ if mode == "dangling-ref":
         sys.exit(f"probe: {src} no longer references the Problem schema; pick another needle")
     broken = text.replace(needle, "'#/components/schemas/DoesNotExist'", 1)
     what = "the first $ref to Problem now points at DoesNotExist"
+elif mode in ("drop-retry-after", "optional-retry-after"):
+    header = re.compile(r"^( +)Retry-After: \{required: true, (.*)$", re.M)
+    found = header.findall(text)
+    if len(found) != 1:
+        sys.exit(f"probe: {src} declares Retry-After {len(found)} times, not once; pick another needle")
+    if mode == "drop-retry-after":
+        broken = re.sub(r"^ +Retry-After: \{required: true, .*\n", "", text, flags=re.M)
+        what = "the Retryable answer lost its Retry-After header"
+    else:
+        broken = header.sub(r"\1Retry-After: {required: false, \2", text)
+        what = "the Retryable answer's Retry-After is optional"
+elif mode in ("retryable-as-problem", "retryable-inline"):
+    opid, status = sys.argv[5], sys.argv[6]
+    lines = text.split("\n")
+    starts = [i for i, line in enumerate(lines) if line == f"      operationId: {opid}"]
+    if not starts:
+        sys.exit(f"probe: {src} has no operation {opid}; pick another")
+    end = next((i for i in range(starts[0] + 1, len(lines)) if lines[i] and not lines[i].startswith("      ")), len(lines))
+    needle = f"        '{status}': {{$ref: '#/components/responses/Retryable'}}"
+    hits = [i for i in range(starts[0], end) if lines[i].startswith(needle)]
+    if len(hits) != 1:
+        sys.exit(f"probe: {opid} does not answer {status} with Retryable; pick another")
+    if mode == "retryable-as-problem":
+        lines[hits[0]] = lines[hits[0]].replace("responses/Retryable", "responses/Problem", 1)
+        what = f"{opid} answers {status} with Problem, which has no Retry-After"
+    else:
+        lines[hits[0]] = f"        '{status}': {{description: Retry later.}}"
+        what = f"{opid} answers {status} inline, with no headers"
+    broken = "\n".join(lines)
 else:
     opid = sys.argv[5]
     lines = text.split("\n")
@@ -134,4 +169,21 @@ expect_caught stripped-400-on-body rule/operation-with-request-body-declares-400
 mutate stripped-every-4xx strip-4xx getMe
 expect_caught stripped-every-4xx operation-4xx-response
 
-echo "contract lint probe: 4/4 mutations caught, each by the rule that names it"
+source="$exchange"
+mutate dropped-retry-after drop-retry-after
+expect_caught dropped-retry-after rule/exchange-retryable-answer-declares-retry-after
+
+mutate optional-retry-after optional-retry-after
+expect_caught optional-retry-after rule/exchange-retry-after-is-required
+
+mutate exchange-409-without-retry-after retryable-as-problem exchangeMatrixSession 409
+expect_caught exchange-409-without-retry-after rule/exchange-retryable-answer-declares-retry-after
+
+mutate sign-out-503-without-retry-after retryable-as-problem signOutMatrixDevices 503
+expect_caught sign-out-503-without-retry-after rule/exchange-retryable-answer-declares-retry-after
+
+mutate exchange-429-without-headers retryable-inline exchangeMatrixSession 429
+expect_caught exchange-429-without-headers rule/exchange-retryable-answer-declares-headers
+unset source
+
+echo "contract lint probe: 9/9 mutations caught, each by the rule that names it"

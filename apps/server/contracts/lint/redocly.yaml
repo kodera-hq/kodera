@@ -3,9 +3,10 @@
 # `recommended` alone proves only that the document is well-formed: it reports
 # an operation with no client-error response as a warning, and the lint step
 # passes on warnings, so a contract that lost its 400s stayed green. The rules
-# below make the two properties this repository actually relies on into
-# errors. .github/scripts/prove-contract-lint-fails.sh strips a 400 from a
-# copy of the contract on every run and expects each rule below by name.
+# below make the properties this repository actually relies on into
+# errors. scripts/ci/prove-contract-lint-fails.sh strips a 400 from a copy
+# of the Core contract, and a Retry-After from a copy of the session
+# exchange's, on every run and expects each rule below by name.
 # Keep lint local: vendor telemetry stays off.
 telemetry: off
 
@@ -50,3 +51,65 @@ rules:
           defined: true
     severity: error
     message: An operation that declares a request body must declare a '400' response.
+
+  # Every 409, 429 and 503 of the Matrix session exchange carries a required
+  # Retry-After (SRV-ADR-0027, "Retry-After on every retryable answer"): the
+  # native client's back-off and fallback are timed from it. Scoped to the
+  # exchange's paths by the `where` on the path item: Core's 409s and 503s do
+  # not all carry the header, and this rule does not claim that they should.
+  # Three rules, because an assertion reads one level: the answer has headers,
+  # the headers name Retry-After, and Retry-After is required.
+  rule/exchange-retryable-answer-declares-headers:
+    subject:
+      type: Response
+      filterInParentKeys: ['409', '429', '503']
+      property: headers
+    assertions:
+      defined: true
+    where:
+      - subject:
+          type: PathItem
+          matchParentKeys: '^/_kodera/matrix/session(/|$)'
+        assertions:
+          defined: true
+    severity: error
+    message: A 409, 429 or 503 of the session exchange must declare its headers, Retry-After among them.
+  rule/exchange-retryable-answer-declares-retry-after:
+    subject:
+      type: HeadersMap
+    assertions:
+      required: ['Retry-After']
+    where:
+      - subject:
+          type: PathItem
+          matchParentKeys: '^/_kodera/matrix/session(/|$)'
+        assertions:
+          defined: true
+      - subject:
+          type: Response
+          filterInParentKeys: ['409', '429', '503']
+        assertions:
+          defined: true
+    severity: error
+    message: A 409, 429 or 503 of the session exchange must declare a Retry-After header.
+  rule/exchange-retry-after-is-required:
+    subject:
+      type: Header
+      filterInParentKeys: ['Retry-After']
+      property: required
+    assertions:
+      defined: true
+      const: true
+    where:
+      - subject:
+          type: PathItem
+          matchParentKeys: '^/_kodera/matrix/session(/|$)'
+        assertions:
+          defined: true
+      - subject:
+          type: Response
+          filterInParentKeys: ['409', '429', '503']
+        assertions:
+          defined: true
+    severity: error
+    message: The Retry-After of a 409, 429 or 503 of the session exchange must be required.

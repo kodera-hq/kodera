@@ -2,12 +2,25 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.73.0` and `agent-api.openapi.yaml` at `0.13.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.73.0`, `agent-api.openapi.yaml` at `0.13.0` and `matrix-session.openapi.yaml` at `1.0.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
+- `matrix-session.openapi.yaml`: the Matrix session exchange native clients call on a tenant homeserver's client-API origin ([SRV-ADR-0027](../../apps/server/docs/adr/0027-matrix-session-exchange-for-native-clients.md)). It has one copy, `apps/server/contracts/`, and none under `apps/web/contracts/`: the console never calls it.
 
 Licensed under `Apache-2.0`.
+
+## Matrix session exchange 1.0.0
+
+Status: Planned. The contract is written; the service is not built (B1 implementation plan, slice
+K1). `matrix-session.openapi.yaml` is SRV-ADR-0027's fragment: `exchangeMatrixSession`
+(`POST /_kodera/matrix/session`) and `signOutMatrixDevices` (`POST /_kodera/matrix/session/sign-out`)
+on the server `https://{client_api_host}`, the origin Core will advertise in
+`Tenant.matrix_session_exchange_url`. It adds the operation summaries and the licence the
+contract lint requires. Every `409`, `429` and `503` carries a required `Retry-After`. Its four
+problem types, `account-not-ready`, `access-ended`, `exchange-unavailable` and `header-too-large`,
+are registered in their own table of `apps/server/docs/api/CONVENTIONS.md` §14, not in §6. Neither
+the Core nor the Agent API changes.
 
 ## Confidential relay operation outcomes 0.73.0
 

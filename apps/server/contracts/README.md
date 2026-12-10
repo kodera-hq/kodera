@@ -9,6 +9,7 @@ are the only place where the shape of a request is decided. A feature starts her
 |---|---|---|
 | [`core-api.openapi.yaml`](core-api.openapi.yaml) | Core API, `/api/v1`, the control plane | `kodera-console`, Kodera staff |
 | [`agent-api.openapi.yaml`](agent-api.openapi.yaml) | Agent API, `/agent/v1`, contract 2 of the strategy | the agent on every tenant VM |
+| [`matrix-session.openapi.yaml`](matrix-session.openapi.yaml) | Matrix session exchange, `/_kodera/matrix/session` on a tenant homeserver's client-API origin ([SRV-ADR-0027](../docs/adr/0027-matrix-session-exchange-for-native-clients.md)); Planned, not served yet | native clients |
 | [`examples/`](examples/) | Hand-written request and response bodies used in tests and in the console mocks | both |
 | [`CONSOLE_RECONCILIATION.md`](CONSOLE_RECONCILIATION.md) | Endpoint-by-endpoint mapping between the console's screen-flow specifications and this contract, the decisions taken, and the questions still open | both |
 | [`served-operations.json`](served-operations.json) | The operations of `core-api.openapi.yaml` a view of the deployed API declares, generated from its urlconf | `kodera-console`, read before it calls an operation |
@@ -25,7 +26,7 @@ never going to hold is a row that can only ever be red.
 
 ## Ownership
 
-- **Both files**: governed as **Ring 0** contracts in [`.github/CODEOWNERS`](../../../.github/CODEOWNERS)
+- **Every contract file**: governed as **Ring 0** contracts in [`.github/CODEOWNERS`](../../../.github/CODEOWNERS)
   (`/apps/server/` and `/packages/api-contract/`) and [`GOVERNANCE.md`](../../../GOVERNANCE.md),
   requiring Ring 0 Core Architect review plus green `contract-change` and `ci-ok` gates under the
   version policy below.
@@ -301,6 +302,15 @@ secrets and CA key, and green CI in its own repository (ADR-0001).
   not decoration: they become the MSW mocks.
 
 ## Changelog
+
+- `matrix-session.openapi.yaml` 1.0.0, added: SRV-ADR-0027's fragment, with operation summaries
+  and a licence for the lint, copied byte for byte from `packages/api-contract/`. The service is
+  not built. `check-contract-parity.sh` gains a list of copies per contract: this one has a
+  server copy and no console copy, a copy outside a contract's list is refused, and so is a
+  published contract with no list. The lint ruleset gains three `rule/exchange-*` rules that
+  refuse a `409`, `429` or `503` of the exchange without a required `Retry-After`, and the lint
+  probe proves five such mutations caught by name. The exchange's four problem types get their
+  own table in `docs/api/CONVENTIONS.md` §14. Neither the Core nor the Agent API changes.
 
 - `core-api.openapi.yaml` 0.69.0 → 0.70.0, breaking (`contract:breaking`): `WorkspaceImportSource` adds `google_drive` and `microsoft_teams`; `CoexistenceBridgeSource` adds `microsoft_teams`.
 
