@@ -26,6 +26,12 @@ EXPECTED_METHODS = frozenset(
         "testCancelAnsweredTrueWinsOverAFailureThatReturnsFirst",
         "testCancelledAttemptStillAppliesSessionNotWiped",
         "testNoticeIsClearedWhenANewAttemptStarts",
+        "testSignOutReleasesFailedSendsAndTheNextSignInStartsEmpty",
+        "testEndedSessionReleasesFailedSends",
+        "testOrganisationChangeReleasesFailedSends",
+        "testASessionTheSignInServiceEndsReleasesFailedSends",
+        "testASendHeldAcrossTheSessionEndNeverWritesIntoTheNextSession",
+        "testSigningInReleasesTheStoreItReplacesForGood",
     }
 )
 SENSITIVITY_METHOD = "testCurrentLateFailedWipeRearmsNextLaunch"

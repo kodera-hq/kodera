@@ -277,6 +277,20 @@ public struct MatrixTimelineReducer: Sendable {
         entries[idx].deliveryStatus = .sending
     }
 
+    /// Removes one optimistic message whose send failed, when the member deletes it. A message that is sending, or
+    /// that the server has confirmed, is never removed this way. Returns whether a message was removed.
+    @discardableResult
+    public mutating func removeFailedOptimistic(transactionId: String) -> Bool {
+        guard let uiKey = keyByTransactionId[transactionId],
+              let idx = entries.firstIndex(where: { $0.key == uiKey }),
+              entries[idx].deliveryStatus == .failed,
+              entries[idx].eventId == nil else { return false }
+        entries.remove(at: idx)
+        keyByTransactionId.removeValue(forKey: transactionId)
+        originalBodyByKey.removeValue(forKey: uiKey)
+        return true
+    }
+
     public mutating func acknowledgeOptimisticSend(transactionId: String, eventId: String) {
         guard !eventId.isEmpty,
               let uiKey = keyByTransactionId[transactionId],
