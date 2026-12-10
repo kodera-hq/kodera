@@ -826,6 +826,31 @@ final class AppSessionModelTests: XCTestCase {
         }
     }
 
+    /// Criterion 5 and R3, a session the sign-in service ends on a path the coordinator never hears of: a channel's
+    /// own load meets Core's second refusal (or a refused renewal), so the service ends the session there. The
+    /// session's failed sends and its open channel go with it all the same.
+    func testASessionTheSignInServiceEndsReleasesFailedSends() async throws {
+        try await exerciseConversation { f, transport in
+            f.markInstalled(); try await f.start(); try await f.signIn(); try await f.load("G1")
+            let old = try await failSendInGeneral(f, transport, body: "Unsent when the session ended")
+            let open = try XCTUnwrap(f.model.activeConversation)
+            XCTAssertEqual(open.messages.last?.body, "Unsent when the session ended")
+
+            let served = try await f.service.accessToken(forceRefresh: false).session
+            try await f.service.endSessionLocally(servedBy: served)
+            let deadline = Date().addingTimeInterval(5)
+            while !old.isReleased && Date() < deadline { try await Task.sleep(nanoseconds: 5_000_000) }
+
+            XCTAssertTrue(old.isReleased, "the store of an ended session is released")
+            XCTAssertEqual(old.count, 0)
+            XCTAssertNil(f.model.activeConversation)
+            XCTAssertTrue(open.fence.isInvalidated)
+            XCTAssertTrue(open.messages.isEmpty, "the unsent body is no longer on screen")
+            XCTAssertFalse(f.model.failedSends === old)
+            XCTAssertEqual(f.model.failedSends.count, 0)
+        }
+    }
+
     /// Criterion 5, organisation change: the loaded workspace now belongs to another organisation. The session's
     /// failed sends are released in the same update that brings that workspace, so it is never shown with them.
     func testOrganisationChangeReleasesFailedSends() async throws {

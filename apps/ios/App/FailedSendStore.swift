@@ -5,12 +5,16 @@ import KoderaDomain
 /// One message whose send failed, kept so it can be shown again with Try again and Delete.
 ///
 /// It holds an unsent body and, for attachments not uploaded yet, their bytes. It is a plain in-memory value: it
-/// is not `Codable`, and its descriptions never print the body, so it cannot end up in a file, a log or a crash
-/// report by accident.
-struct FailedSend: CustomStringConvertible, CustomDebugStringConvertible {
+/// is not `Codable`, and neither its descriptions nor its reflection (`dump`, `Mirror`) show the body, so it
+/// cannot end up in a file, a log or a crash report by accident.
+struct FailedSend: CustomStringConvertible, CustomDebugStringConvertible, CustomReflectable {
     let transactionId: String
-    /// The member who wrote it, so a channel reopened before it loads shows the right author.
+    /// The member who wrote it. A channel reopened before it loads shows it under this author; once loaded, an
+    /// entry written by anyone but the loaded account is dropped, never shown or sent.
     let senderUserId: String
+    /// The room it was written for. Try again sends it there or nowhere: if the channel now opens on another room
+    /// (its address was given to another room, or the member left and joined another), it can only be deleted.
+    let roomId: String?
     let body: String
     let replyToEventId: String?
     /// The attachments the row shows.
@@ -24,6 +28,7 @@ struct FailedSend: CustomStringConvertible, CustomDebugStringConvertible {
 
     var description: String { "FailedSend(<redacted>)" }
     var debugDescription: String { description }
+    var customMirror: Mirror { Mirror(self, children: [], displayStyle: .struct) }
 }
 
 /// Failed sends of the signed-in session, in memory only, keyed by organisation and channel.

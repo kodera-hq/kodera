@@ -78,6 +78,9 @@ final class AppSessionModel: ObservableObject {
     /// fence (sign-out, an ended or replaced session, another organisation) releases it and starts an empty one,
     /// before anything of the new session is shown.
     private(set) var failedSends: FailedSendStore
+    /// Which signed-in session the App is on. The sign-in service's session-ended listener reads it off the main
+    /// actor, so an end it reports late can never close a session entered after it.
+    private let sessionEpoch = SessionEpoch()
     private var activeVaultOrganisationId: String?
     private var registeredPushDeviceId: String?
     private(set) var nativeCalls: NativeVoIPRuntime?
@@ -232,6 +235,27 @@ final class AppSessionModel: ObservableObject {
                 self.phase = .signedOut
             }
         }
+        if let service {
+            // Every session end the service decides, whichever request met it: a refused renewal or Core's second
+            // refusal during a channel's own load, as much as the paths the coordinator hears of. The listener runs
+            // on the service, synchronously, before any later sign-in can complete, so the epoch it reads is the
+            // ended session's.
+            let epoch = sessionEpoch
+            let listener: @Sendable (SessionEnded) -> Void = { [weak self] _ in
+                let ended = epoch.current
+                Task { @MainActor in self?.signInServiceEndedSession(epoch: ended) }
+            }
+            Task { await service.addSessionEndedListener(listener) }
+        }
+    }
+
+    /// The sign-in service ended the session the App is on. What belongs to it goes now: its fence rotates, which
+    /// releases its failed sends (unsent message bodies included) and closes the open channel. Moving to the
+    /// sign-in screen stays the coordinator's decision, on its own paths.
+    private func signInServiceEndedSession(epoch ended: UInt64) {
+        guard sessionEpoch.current == ended, case .signedIn = phase else { return }
+        rotateSessionFence()
+        closeChannel()
     }
 
     var canSignIn: Bool {
@@ -954,6 +978,7 @@ final class AppSessionModel: ObservableObject {
     }
 
     private func enter(_ session: Session) {
+        sessionEpoch.advance()
         // A new session never starts with failed sends, whatever path ended the previous one.
         replaceFailedSends()
         let clients = coreClients(for: session)
@@ -993,5 +1018,23 @@ final class AppSessionModel: ObservableObject {
         var top = window?.rootViewController
         while let presented = top?.presentedViewController { top = presented }
         return top
+    }
+}
+
+/// A count of the App's signed-in sessions, shared with listeners that run off the main actor.
+private final class SessionEpoch: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: UInt64 = 0
+
+    var current: UInt64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func advance() {
+        lock.lock()
+        defer { lock.unlock() }
+        value &+= 1
     }
 }

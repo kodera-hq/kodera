@@ -17,6 +17,7 @@ final class FailedSendStoreTests: XCTestCase {
         FailedSend(
             transactionId: txn,
             senderUserId: "@member:community.kodera.test",
+            roomId: "!general:community.kodera.test",
             body: body,
             replyToEventId: nil,
             shownAttachments: [],
@@ -51,7 +52,8 @@ final class FailedSendStoreTests: XCTestCase {
         // Failed again after the photo was uploaded: only what remains to upload is kept.
         let ref = try AttachmentMetadataRef(id: "0192f3a4-5b6c-7d8e-9f01-23456789ab01", filename: "photo.png",
                                             contentType: .png, sizeBytes: 3)
-        let again = FailedSend(transactionId: "a", senderUserId: "@member:community.kodera.test", body: "First",
+        let again = FailedSend(transactionId: "a", senderUserId: "@member:community.kodera.test",
+                               roomId: "!general:community.kodera.test", body: "First",
                                replyToEventId: nil, shownAttachments: [ref], stagedPayloads: [], uploadedRefs: [ref],
                                writtenAtMs: 1_000)
         store.record(again, organisationId: orgA, channelId: general)
@@ -113,10 +115,17 @@ final class FailedSendStoreTests: XCTestCase {
         let failed = try send("a", secret)
         XCTAssertFalse((failed as Any) is any Encodable, "a failed send must not be encodable")
         XCTAssertFalse((failed as Any) is any Decodable)
-        for printed in [String(describing: failed), String(reflecting: failed), "\(failed)", "\([failed])"] {
+        var dumped = ""
+        dump(failed, to: &dumped)
+        var dumpedList = ""
+        dump([failed], to: &dumpedList)
+        for printed in [String(describing: failed), String(reflecting: failed), "\(failed)", "\([failed])",
+                        dumped, dumpedList] {
             XCTAssertFalse(printed.contains(secret), printed)
             XCTAssertFalse(printed.contains("photo.png"), printed)
         }
+        // Reflection shows nothing of it either (audit N3).
+        XCTAssertTrue(Mirror(reflecting: failed).children.isEmpty)
 
         let store = FailedSendStore()
         store.record(failed, organisationId: orgA, channelId: general)
@@ -128,18 +137,23 @@ final class FailedSendStoreTests: XCTestCase {
         XCTAssertTrue(children[1].1.hasPrefix("Dictionary<"), children[1].1)
         XCTAssertTrue(children[1].1.hasSuffix("Array<FailedSend>>"), children[1].1)
 
-        // No persistence, logging or network API in the store's code (comments aside).
-        let path = ConversationSceneLifecycleTests.sourcePath("App/FailedSendStore.swift")
-        let code = try String(contentsOfFile: path, encoding: .utf8)
-            .split(separator: "\n", omittingEmptySubsequences: false)
-            .map { line in line.range(of: "//").map { String(line[..<$0.lowerBound]) } ?? String(line) }
-            .joined(separator: "\n")
-        XCTAssertTrue(code.contains("final class FailedSendStore"), "the scan must read the real source")
-        for forbidden in ["UserDefaults", "FileManager", "Keychain", "SecItem", "NSKeyedArchiver", "Codable",
-                          "Encodable", "Decodable", "JSONEncoder", "PropertyListEncoder", "write(to", "AppStorage",
-                          "SceneStorage", "NSUbiquitous", "os_log", "Logger", "print(", "NSLog", "URLSession",
-                          "CoreData", "SwiftData", "sqlite"] {
-            XCTAssertFalse(code.contains(forbidden), "FailedSendStore.swift uses \(forbidden)")
+        // No persistence, logging or network API in the code that holds unsent bodies (comments aside): the store,
+        // and the conversation, which keeps them while they are sent (audit N4).
+        let sources = [("App/FailedSendStore.swift", "final class FailedSendStore"),
+                       ("App/ChannelConversationView.swift", "final class ChannelConversationModel")]
+        for (file, marker) in sources {
+            let path = ConversationSceneLifecycleTests.sourcePath(file)
+            let code = try String(contentsOfFile: path, encoding: .utf8)
+                .split(separator: "\n", omittingEmptySubsequences: false)
+                .map { line in line.range(of: "//").map { String(line[..<$0.lowerBound]) } ?? String(line) }
+                .joined(separator: "\n")
+            XCTAssertTrue(code.contains(marker), "the scan must read the real source of \(file)")
+            for forbidden in ["UserDefaults", "FileManager", "Keychain", "SecItem", "NSKeyedArchiver", "Codable",
+                              "Encodable", "Decodable", "JSONEncoder", "PropertyListEncoder", "write(to", "AppStorage",
+                              "SceneStorage", "NSUbiquitous", "NSUserActivity", "UIPasteboard", "os_log", "Logger",
+                              "print(", "NSLog", "dump(", "URLSession", "CoreData", "SwiftData", "sqlite"] {
+                XCTAssertFalse(code.contains(forbidden), "\(file) uses \(forbidden)")
+            }
         }
     }
 }

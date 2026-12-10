@@ -29,6 +29,7 @@ EXPECTED_METHODS = frozenset(
         "testSignOutReleasesFailedSendsAndTheNextSignInStartsEmpty",
         "testEndedSessionReleasesFailedSends",
         "testOrganisationChangeReleasesFailedSends",
+        "testASessionTheSignInServiceEndsReleasesFailedSends",
     }
 )
 SENSITIVITY_METHOD = "testCurrentLateFailedWipeRearmsNextLaunch"

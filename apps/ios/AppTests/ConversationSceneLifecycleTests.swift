@@ -738,6 +738,306 @@ final class ConversationSceneLifecycleTests: XCTestCase {
         XCTAssertEqual(store.count, 0)
     }
 
+    // MARK: Failed sends, round 2 (sent never shown as failed, room and account, order, accessibility)
+
+    /// A message of the channel, from another member unless said otherwise.
+    private func roomMessage(_ eventId: String, _ body: String, sender: String = "@guide:community.kodera.test",
+                             at offset: Int64 = 0, transactionId: String? = nil) -> MatrixRawTimelineEvent {
+        MatrixRawTimelineEvent(type: "m.room.message", eventId: eventId, sender: sender,
+                               originServerTs: 1_700_000_001_000 + offset, msgtype: "m.text", body: body,
+                               transactionId: transactionId)
+    }
+
+    /// R3: the server accepts a send after the channel closed (its answer was on its way). Closing kept the send as
+    /// failed; the answer takes it out of the session's store even though that conversation is closed.
+    func testASendTheServerAcceptsAfterTheChannelClosedLeavesTheStore() async throws {
+        let store = FailedSendStore()
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        await transport.holdSends(true)
+        await transport.answerHeldSendsEvenIfCancelled()
+        let model = try failedSendModel(store, transport)
+        await model.bootstrap()
+        model.composerText = "Parti juste à temps"
+        model.launchFencedTask { await model.sendComposerMessage() }
+        let sending = await waitUntil { await transport.sendTransactions.count == 1 }
+        XCTAssertTrue(sending)
+        model.clear()
+        XCTAssertEqual(store.count, 1, "its outcome is not known when the channel closes")
+
+        await transport.releaseSends()
+        let settled = await waitUntil { store.count == 0 }
+        XCTAssertTrue(settled, "the server accepted it: it is no longer kept as failed")
+        let reopened = try failedSendModel(store, transport)
+        defer { reopened.clear() }
+        XCTAssertTrue(reopened.messages.isEmpty, "never offered again as not sent")
+    }
+
+    /// R3: a failed send the server did receive comes back on a live update (same transaction id, sent by this
+    /// account). It becomes a sent message and leaves the store at once, not only at the next first load.
+    func testAnEchoOnALiveUpdateSettlesAFailedSend() async throws {
+        let store = FailedSendStore()
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        let model = try failedSendModel(store, transport)
+        let failed = try await failOneSend(model, transport, body: "Arrivé malgré l’erreur")
+        XCTAssertEqual(store.count, 1)
+
+        await transport.queueSyncEvents([roomMessage("$arrived", "Arrivé malgré l’erreur", sender: transport.ownUserId,
+                                                     transactionId: failed.transactionId)])
+        await model.refreshSync()
+        XCTAssertEqual(model.messages.map(\.body), ["Bienvenue", "Arrivé malgré l’erreur"])
+        XCTAssertEqual(model.messages.map(\.deliveryStatus), [.sent, .sent])
+        XCTAssertEqual(store.count, 0)
+        model.clear()
+
+        // The next first load no longer carries the echo (it is too far back): nothing comes back as not sent.
+        let reopened = try failedSendModel(store, transport)
+        defer { reopened.clear() }
+        XCTAssertTrue(reopened.messages.isEmpty)
+        await reopened.bootstrap()
+        XCTAssertEqual(reopened.messages.map(\.body), ["Bienvenue"])
+    }
+
+    /// Audit N2: the same transaction id on another member's message settles nothing. The failed message stays
+    /// failed, in the store, and the other message shows as theirs.
+    func testTheSameTransactionIdFromAnotherMemberSettlesNothing() async throws {
+        let store = FailedSendStore()
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        let model = try failedSendModel(store, transport)
+        defer { model.clear() }
+        let failed = try await failOneSend(model, transport, body: "Le mien")
+
+        await transport.queueSyncEvents([roomMessage("$theirs", "Le leur", transactionId: failed.transactionId)])
+        await model.refreshSync()
+        XCTAssertEqual(model.messages.map(\.body), ["Bienvenue", "Le leur", "Le mien"])
+        XCTAssertEqual(model.messages.map(\.deliveryStatus), [.sent, .sent, .failed])
+        XCTAssertEqual(model.messages.last?.key, failed.key)
+        XCTAssertEqual(model.messages[1].sender, "@guide:community.kodera.test")
+        XCTAssertEqual(store.count, 1)
+    }
+
+    /// Security, room binding: the channel's address now leads to another room (given to another room, or the
+    /// member left and joined another). A failed message written for the first room is never sent to the second:
+    /// Try again is refused, the row shows the blocked hint, and Delete works.
+    func testTryAgainNeverSendsAFailedMessageToAnotherRoom() async throws {
+        let store = FailedSendStore()
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        let first = try failedSendModel(store, transport)
+        let failed = try await failOneSend(first, transport, body: "Pour l’ancien salon")
+        let txnId = try XCTUnwrap(failed.transactionId)
+        first.clear()
+        await transport.failSends(false)
+        await transport.moveToRoom("!elsewhere:community.kodera.test")
+
+        let announced = AnnouncementLog()
+        let reopened = try failedSendModel(store, transport, announced: announced)
+        defer { reopened.clear() }
+        await reopened.bootstrap()
+        XCTAssertEqual(reopened.messages.map(\.body), ["Bienvenue", "Pour l’ancien salon"])
+        XCTAssertEqual(reopened.messages.last?.deliveryStatus, .failed)
+        XCTAssertTrue(reopened.canRetrySend, "the channel itself accepts messages")
+        XCTAssertFalse(reopened.canRetrySend(transactionId: txnId))
+        XCTAssertEqual(reopened.failedSendHint(transactionId: txnId), .blocked)
+        XCTAssertNil(reopened.failedSendHint, "the channel has nothing to say")
+
+        await reopened.retryFailedMessage(transactionId: txnId)
+        let rooms = await transport.sendRooms
+        XCTAssertEqual(rooms, ["!general:community.kodera.test"], "only the first attempt, in its own room")
+        XCTAssertEqual(reopened.messages.last?.deliveryStatus, .failed)
+        XCTAssertEqual(store.count, 1)
+
+        // A message written in the room the channel now opens on is sent there, as usual.
+        reopened.composerText = "Pour le nouveau salon"
+        await reopened.sendComposerMessage()
+        let roomsAfter = await transport.sendRooms
+        XCTAssertEqual(roomsAfter.last, "!elsewhere:community.kodera.test")
+
+        reopened.deleteFailedMessage(transactionId: txnId)
+        XCTAssertEqual(store.count, 0)
+        XCTAssertEqual(announced.keys, ["conversation.failed.deleted"])
+    }
+
+    /// Security, account binding: an entry written by another account than the one the channel loads with is
+    /// dropped when it loads. It is never shown with the loaded channel, and never sent.
+    func testAFailedSendOfAnotherAccountIsDroppedWhenTheChannelLoads() async throws {
+        let store = FailedSendStore()
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        let scope = try self.scope()
+        store.record(FailedSend(transactionId: "txn-other-account", senderUserId: "@someone-else:community.kodera.test",
+                                roomId: "!general:community.kodera.test", body: "Pas à moi", replyToEventId: nil,
+                                shownAttachments: [], stagedPayloads: [], uploadedRefs: [], writtenAtMs: 1_000),
+                     organisationId: scope.organisationId, channelId: scope.channelId)
+        let model = try failedSendModel(store, transport, scope: scope)
+        defer { model.clear() }
+        await model.bootstrap()
+        XCTAssertEqual(model.messages.map(\.body), ["Bienvenue"])
+        XCTAssertEqual(store.count, 0)
+        XCTAssertFalse(model.canRetrySend(transactionId: "txn-other-account"))
+        await model.retryFailedMessage(transactionId: "txn-other-account")
+        let attempts = await transport.sendTransactions
+        XCTAssertTrue(attempts.isEmpty)
+    }
+
+    /// Order: messages that arrive on live updates come above a failed message, which stays at the end with its key,
+    /// and new messages never push it out of the timeline.
+    func testAFailedMessageStaysAfterMessagesThatArriveLater() async throws {
+        let store = FailedSendStore()
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        let model = try failedSendModel(store, transport)
+        defer { model.clear() }
+        let failed = try await failOneSend(model, transport, body: "Pas parti")
+
+        await transport.queueSyncEvents([roomMessage("$m2", "Deux", at: 1), roomMessage("$m3", "Trois", at: 2)])
+        await model.refreshSync()
+        XCTAssertEqual(model.messages.map(\.body), ["Bienvenue", "Deux", "Trois", "Pas parti"])
+        XCTAssertEqual(model.messages.map(\.deliveryStatus), [.sent, .sent, .sent, .failed])
+        XCTAssertEqual(model.messages.last?.key, failed.key)
+
+        model.ingestExternalEvents([roomMessage("$m4", "Quatre", at: 3)])
+        XCTAssertEqual(model.messages.map(\.body), ["Bienvenue", "Deux", "Trois", "Quatre", "Pas parti"])
+
+        let flood = (0..<(MatrixTimelineReducer.maxTimelineMessages + 10)).map {
+            roomMessage("$flood\($0)", "Message \($0)", at: 10 + Int64($0))
+        }
+        await transport.queueSyncEvents(flood)
+        await model.refreshSync()
+        XCTAssertEqual(model.messages.count, MatrixTimelineReducer.maxTimelineMessages)
+        XCTAssertEqual(model.messages.last?.key, failed.key, "never pushed out of the timeline")
+        XCTAssertEqual(model.messages.last?.deliveryStatus, .failed)
+        XCTAssertEqual(store.count, 1)
+    }
+
+    /// Order: Try again moves the message to the end of the timeline with the same key. Once sent it joins the
+    /// history above the messages still unsent, and a message that arrives while it is on its way stays above it.
+    func testTryAgainMovesTheMessageToTheEndAndKeepsItAfterWhatArrivesMeanwhile() async throws {
+        let store = FailedSendStore()
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        let model = try failedSendModel(store, transport)
+        defer { model.clear() }
+        let one = try await failOneSend(model, transport, body: "Un")
+        let two = try await failOneSend(model, transport, body: "Deux")
+        await transport.failSends(false)
+
+        await model.retryFailedMessage(transactionId: try XCTUnwrap(two.transactionId))
+        XCTAssertEqual(model.messages.map(\.body), ["Bienvenue", "Deux", "Un"])
+        XCTAssertEqual(model.messages.map(\.deliveryStatus), [.sent, .sent, .failed])
+        XCTAssertEqual(model.messages[1].key, two.key)
+
+        await transport.holdSends(true)
+        model.launchFencedTask { await model.retryFailedMessage(transactionId: one.transactionId ?? "") }
+        let onItsWay = await waitUntil { await transport.sendTransactions.count == 4 }
+        XCTAssertTrue(onItsWay)
+        XCTAssertEqual(model.messages.last?.deliveryStatus, .sending)
+        await transport.queueSyncEvents([roomMessage("$m3", "Trois", at: 3)])
+        await model.refreshSync()
+        XCTAssertEqual(model.messages.map(\.body), ["Bienvenue", "Deux", "Trois", "Un"])
+        XCTAssertEqual(model.messages.last?.deliveryStatus, .sending)
+
+        await transport.releaseSends()
+        let sent = await waitUntil { model.messages.last?.deliveryStatus == .sent }
+        XCTAssertTrue(sent)
+        XCTAssertEqual(model.messages.map(\.body), ["Bienvenue", "Deux", "Trois", "Un"], "not snapped above Trois")
+        XCTAssertEqual(model.messages.last?.key, one.key)
+        XCTAssertEqual(store.count, 0)
+    }
+
+    /// Order: a new message written while another one failed goes to the end while it is on its way; once sent it
+    /// joins the history, and the failed message stays at the end.
+    func testANewMessageSentWhileAnotherFailedEndsAboveTheFailedOne() async throws {
+        let store = FailedSendStore()
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        let model = try failedSendModel(store, transport)
+        defer { model.clear() }
+        let failed = try await failOneSend(model, transport, body: "Pas parti")
+        await transport.failSends(false)
+        await transport.holdSends(true)
+
+        model.composerText = "Parti"
+        model.launchFencedTask { await model.sendComposerMessage() }
+        let onItsWay = await waitUntil { await transport.sendTransactions.count == 2 }
+        XCTAssertTrue(onItsWay)
+        XCTAssertEqual(model.messages.map(\.body), ["Bienvenue", "Pas parti", "Parti"])
+        XCTAssertEqual(model.messages.map(\.deliveryStatus), [.sent, .failed, .sending])
+
+        await transport.releaseSends()
+        let sent = await waitUntil { model.messages.contains { $0.body == "Parti" && $0.deliveryStatus == .sent } }
+        XCTAssertTrue(sent)
+        XCTAssertEqual(model.messages.map(\.body), ["Bienvenue", "Parti", "Pas parti"])
+        XCTAssertEqual(model.messages.map(\.deliveryStatus), [.sent, .sent, .failed])
+        XCTAssertEqual(model.messages.last?.key, failed.key)
+    }
+
+    /// Audit N1: attachments uploaded before the channel closed are kept with the failed send, so Try again does
+    /// not upload them again.
+    func testTryAgainDoesNotUploadAgainWhatWasUploadedBeforeTheChannelClosed() async throws {
+        let store = FailedSendStore()
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        await transport.acceptUploads()
+        await transport.holdSends(true)
+        let model = try failedSendModel(store, transport)
+        await model.bootstrap()
+        model.composerText = "Deux photos"
+        model.stageAttachment(try AttachmentUploadPayload(filename: "un.png", contentType: .png, data: Data([1])))
+        model.stageAttachment(try AttachmentUploadPayload(filename: "deux.png", contentType: .png, data: Data([2])))
+        model.launchFencedTask { await model.sendComposerMessage() }
+        let sending = await waitUntil { await transport.sendTransactions.count == 1 }
+        XCTAssertTrue(sending)
+        let uploadsBeforeClose = await transport.uploadCount
+        XCTAssertEqual(uploadsBeforeClose, 2)
+        let txnId = try XCTUnwrap(model.messages.last?.transactionId)
+        model.clear()
+        let kept = try XCTUnwrap(store.sends(organisationId: model.scope.organisationId,
+                                             channelId: model.scope.channelId).first)
+        XCTAssertEqual(kept.uploadedRefs.map(\.filename), ["un.png", "deux.png"])
+        XCTAssertTrue(kept.stagedPayloads.isEmpty)
+
+        await transport.releaseSends()
+        let reopened = try failedSendModel(store, transport)
+        defer { reopened.clear() }
+        await reopened.bootstrap()
+        await reopened.retryFailedMessage(transactionId: txnId)
+        XCTAssertEqual(reopened.messages.last?.deliveryStatus, .sent)
+        let uploads = await transport.uploadCount
+        XCTAssertEqual(uploads, 2, "nothing uploaded twice")
+        let carried = await transport.sendAttachmentCounts
+        XCTAssertEqual(carried, [2, 2])
+        XCTAssertEqual(store.count, 0)
+    }
+
+    /// Gemini P2: VoiceOver reads the quoted message a failed reply shows, as the row draws it.
+    func testTheFailedRowReadsTheMessageItRepliesTo() async throws {
+        let store = FailedSendStore()
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        let model = try failedSendModel(store, transport)
+        defer { model.clear() }
+        await model.bootstrap()
+        model.selectReplyTarget(try XCTUnwrap(model.messages.first))
+        let reply = try await failOneSend(model, transport, body: "Bonjour")
+        let preview = try XCTUnwrap(reply.replyPreview)
+        XCTAssertEqual(preview.bodyExcerpt, "Bienvenue")
+        XCTAssertEqual(ConversationMessageRow.failedRowLabel(for: reply),
+                       "\(reply.senderDisplayName), \(preview.sender): Bienvenue, Bonjour")
+    }
+
+    /// Gemini P2: "Unsent message deleted." waits for VoiceOver's current speech (the focus leaving the deleted row)
+    /// instead of being cut off by it.
+    func testTheDeletionAnnouncementWaitsForVoiceOver() {
+        let announcement = ChannelConversationModel.announcement(for: "conversation.failed.deleted")
+        XCTAssertEqual(announcement.string, NSLocalizedString("conversation.failed.deleted", comment: ""))
+        XCTAssertFalse(announcement.string.isEmpty)
+        let queued = announcement.attribute(.accessibilitySpeechQueueAnnouncement, at: 0, effectiveRange: nil)
+        XCTAssertEqual(queued as? Bool, true)
+    }
+
     /// The failed-send copy: French and English, plain words, and the old "Tap to retry" line is no longer shown.
     func testFailedSendCopyMatchesTheSpecification() throws {
         let table: [String: [String: String]] = [
@@ -811,7 +1111,7 @@ final class AnnouncementLog {
 /// cancelling the sheet does.
 actor GatedConversationTransport: ChannelConversationTransport {
     nonisolated let ownUserId = "@member:community.kodera.test"
-    private let roomId = "!general:community.kodera.test"
+    private var roomId = "!general:community.kodera.test"
     private(set) var bootstrapCalls = 0
     private(set) var bootstrapsFinished = 0
     private(set) var bootstrapSawCancellation = false
@@ -828,8 +1128,16 @@ actor GatedConversationTransport: ChannelConversationTransport {
     private var backfillSessionExpired = false
     private var holdsSends = false
     private var extraBootstrapEvents: [MatrixRawTimelineEvent] = []
+    private var answersHeldSendsAfterCancellation = false
+    private var queuedSyncEvents: [MatrixRawTimelineEvent] = []
+    private var acceptsUploads = false
     /// Transaction ids of every send attempt, in order.
     private(set) var sendTransactions: [String] = []
+    /// The room of every send attempt, in order.
+    private(set) var sendRooms: [String] = []
+    /// How many attachments each send attempt carried, in order.
+    private(set) var sendAttachmentCounts: [Int] = []
+    private(set) var uploadCount = 0
     /// Whether each backfill was allowed to open the sign-in sheet.
     private(set) var backfillPrompts: [Bool] = []
     /// Sign-in sheets opened to fill a gap.
@@ -848,6 +1156,15 @@ actor GatedConversationTransport: ChannelConversationTransport {
     func releaseSends() { holdsSends = false }
     /// Messages the next loads return after the welcome message, e.g. a send the server did receive.
     func addBootstrapEvents(_ events: [MatrixRawTimelineEvent]) { extraBootstrapEvents += events }
+    /// A held send answers once released even if its task was cancelled meanwhile: the server's answer was
+    /// already on its way when the conversation closed.
+    func answerHeldSendsEvenIfCancelled() { answersHeldSendsAfterCancellation = true }
+    /// The next live update brings these messages, as an ordinary (not limited) update.
+    func queueSyncEvents(_ events: [MatrixRawTimelineEvent]) { queuedSyncEvents += events }
+    /// The channel's address now leads to another room: the next loads return it.
+    func moveToRoom(_ room: String) { roomId = room }
+    /// Uploads succeed instead of failing.
+    func acceptUploads() { acceptsUploads = true }
 
     func bootstrapRoom(organisationId: String, channelId: String)
         async throws(MatrixClientFailure) -> (roomId: String, initialBatch: MatrixSyncBatch) {
@@ -885,7 +1202,11 @@ actor GatedConversationTransport: ChannelConversationTransport {
         var batch = limitsSyncs
             ? MatrixSyncBatch(nextBatch: "s\(syncCalls + 1)",
                               roomDeltas: [roomId: MatrixRoomSyncDelta(events: [], limited: true, prevBatch: "gap\(syncCalls)")])
-            : MatrixSyncBatch(nextBatch: "s\(syncCalls + 1)", roomEvents: [:])
+            : queuedSyncEvents.isEmpty
+                ? MatrixSyncBatch(nextBatch: "s\(syncCalls + 1)", roomEvents: [:])
+                : MatrixSyncBatch(nextBatch: "s\(syncCalls + 1)",
+                                  roomDeltas: [roomId: MatrixRoomSyncDelta(events: queuedSyncEvents)])
+        queuedSyncEvents = []
         batch.plaintextAllowedRooms = [roomId]
         return batch
     }
@@ -912,10 +1233,12 @@ actor GatedConversationTransport: ChannelConversationTransport {
     func sendMessage(roomId: String, transactionId: String, body: String, replyToEventId: String?,
                      attachments: [AttachmentMetadataRef]) async throws(MatrixClientFailure) -> String {
         sendTransactions.append(transactionId)
-        while holdsSends && !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 1_000_000)
+        sendRooms.append(roomId)
+        sendAttachmentCounts.append(attachments.count)
+        while holdsSends && (answersHeldSendsAfterCancellation || !Task.isCancelled) {
+            if Task.isCancelled { await Task.yield() } else { try? await Task.sleep(nanoseconds: 1_000_000) }
         }
-        if Task.isCancelled { throw .signedOut }
+        if Task.isCancelled && !answersHeldSendsAfterCancellation { throw .signedOut }
         if sendsFail { throw .serviceUnavailable }
         return "$sent-\(transactionId)"
     }
@@ -931,6 +1254,12 @@ actor GatedConversationTransport: ChannelConversationTransport {
 
     func uploadAttachment(organisationId: String, channelId: String, payload: AttachmentUploadPayload)
         async throws(MatrixClientFailure) -> AttachmentMetadataRef {
-        throw .serviceUnavailable
+        guard acceptsUploads, let id = (try? UuidV7Identifier.mint())?.description,
+              let ref = try? AttachmentMetadataRef(id: id, filename: payload.filename, contentType: payload.contentType,
+                                                   sizeBytes: payload.data.count) else {
+            throw .serviceUnavailable
+        }
+        uploadCount += 1
+        return ref
     }
 }

@@ -155,13 +155,26 @@ final class ChannelConversationModel: ObservableObject {
         // Failed messages from an earlier visit come back at once, so Delete works while the channel loads.
         for send in stored {
             outbounds[send.transactionId] = send
+            putBack(send, as: .failed)
         }
-        reinjectStoredFailedSends(stored)
         messages = reducer.messages
     }
 
+    /// Speaks a short confirmation once the timeline has changed: on the next turn of the main queue, so the row
+    /// it is about is already gone, and queued behind what VoiceOver is saying (the focus leaving a deleted row,
+    /// for one) instead of being cut off by it.
     static func postAnnouncement(_ key: String) {
-        UIAccessibility.post(notification: .announcement, argument: NSLocalizedString(key, comment: ""))
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                UIAccessibility.post(notification: .announcement, argument: announcement(for: key))
+            }
+        }
+    }
+
+    /// The announcement for a catalogue key, marked to wait for VoiceOver's current speech.
+    static func announcement(for key: String) -> NSAttributedString {
+        NSAttributedString(string: NSLocalizedString(key, comment: ""),
+                           attributes: [.accessibilitySpeechQueueAnnouncement: true])
     }
 
     static func canReact(to message: MatrixTimelineMessage) -> Bool {
@@ -187,6 +200,24 @@ final class ChannelConversationModel: ObservableObject {
         case "conversation.status_secure_transport_required": return .blocked
         default: return nil
         }
+    }
+
+    /// Whether this failed message can be tried again now: the channel allows it, and the message was written for
+    /// the room the channel opened on. One written for another room (the channel's address now leads elsewhere)
+    /// is never sent there; it can only be deleted.
+    func canRetrySend(transactionId: String?) -> Bool {
+        guard canRetrySend, let transactionId, let send = outbounds[transactionId] else { return false }
+        return send.roomId == roomId
+    }
+
+    /// The hint under this failed message: the blocked hint when it was written for another room than the one the
+    /// channel opened on, otherwise the channel's (`failedSendHint`).
+    func failedSendHint(transactionId: String?) -> FailedSendHint? {
+        if hasLoaded, !fence.isInvalidated, isForeground,
+           let transactionId, let send = outbounds[transactionId], send.roomId != roomId {
+            return .blocked
+        }
+        return failedSendHint
     }
 
     /// A failed message can be deleted in every channel state, as long as the conversation is open.
@@ -322,19 +353,25 @@ final class ChannelConversationModel: ObservableObject {
             roomId = bootstrapped.roomId
             plaintextAllowed = isConfidential == false && bootstrapped.initialBatch.plaintextAllowedRooms.contains(bootstrapped.roomId)
             sinceToken = bootstrapped.initialBatch.nextBatch
-            // Failed messages from an earlier visit step aside while the loaded messages go in, so a send the server
-            // did receive takes its place in the channel's order; the others then come back at the end.
-            for send in failedSends.sends(organisationId: scope.organisationId, channelId: scope.channelId) {
-                reducer.removeFailedOptimistic(transactionId: send.transactionId)
+            // Failed messages from an earlier visit, in the order written (the reducer may have just been rebuilt
+            // for the loaded account, so they are taken from the store, not from the timeline).
+            let stored = failedSends.sends(organisationId: scope.organisationId, channelId: scope.channelId)
+            for send in stored where outbounds[send.transactionId] == nil {
+                outbounds[send.transactionId] = send
             }
-            if let delta = bootstrapped.initialBatch.roomDeltas[bootstrapped.roomId] {
-                reducer.applySyncDelta(delta)
-                messages = reducer.messages
-            } else if let roomEvents = bootstrapped.initialBatch.roomEvents[bootstrapped.roomId] {
-                reducer.applyEvents(roomEvents)
-                messages = reducer.messages
+            let delta = bootstrapped.initialBatch.roomDeltas[bootstrapped.roomId]
+            let events = Self.keepingOwnTransactionIds(
+                delta?.events ?? bootstrapped.initialBatch.roomEvents[bootstrapped.roomId] ?? [],
+                ownUserId: reducer.ownUserId
+            )
+            applyFromServer(events, setAside: stored.map { (transactionId: $0.transactionId, status: .failed) }) {
+                if let delta {
+                    reducer.applySyncDelta(MatrixRoomSyncDelta(events: events, limited: delta.limited,
+                                                               prevBatch: delta.prevBatch))
+                } else {
+                    reducer.applyEvents(events)
+                }
             }
-            settleFailedSendsAfterFirstLoad()
             connectionLost = false
             consecutiveRefreshFailures = 0
             return true
@@ -386,8 +423,14 @@ final class ChannelConversationModel: ObservableObject {
                     guard !fence.isInvalidated, !Task.isCancelled else { return false }
                 }
                 if delta.limited || !delta.events.isEmpty {
-                    reducer.applySyncDelta(delta, backfilledEvents: backfilled)
-                    messages = reducer.messages
+                    let events = Self.keepingOwnTransactionIds(delta.events, ownUserId: reducer.ownUserId)
+                    let backfill = Self.keepingOwnTransactionIds(backfilled, ownUserId: reducer.ownUserId)
+                    applyFromServer(backfill + events) {
+                        reducer.applySyncDelta(
+                            MatrixRoomSyncDelta(events: events, limited: delta.limited, prevBatch: delta.prevBatch),
+                            backfilledEvents: backfill
+                        )
+                    }
                 }
             }
             connectionLost = false
@@ -459,6 +502,7 @@ final class ChannelConversationModel: ObservableObject {
         outbounds[mintedTxn] = FailedSend(
             transactionId: mintedTxn,
             senderUserId: reducer.ownUserId,
+            roomId: roomId,
             body: outgoingBody,
             replyToEventId: replyEventId,
             shownAttachments: optimisticRefs,
@@ -477,12 +521,14 @@ final class ChannelConversationModel: ObservableObject {
     }
 
     func retryFailedMessage(transactionId: String) async {
-        guard canRetrySend else { return }
-        guard let failed = outbounds[transactionId],
-              messages.contains(where: { $0.transactionId == transactionId && $0.deliveryStatus == .failed }) else {
+        // Never to another room than the one it was written for (see `canRetrySend(transactionId:)`).
+        guard canRetrySend(transactionId: transactionId), let failed = outbounds[transactionId],
+              reducer.removeFailedOptimistic(transactionId: transactionId) else {
             return
         }
-        reducer.markOptimisticRetrying(transactionId: transactionId)
+        // Tried again, it moves to the end of the timeline, after what arrived since it was written, with the
+        // same key.
+        putBack(failed, as: .sending)
         messages = reducer.messages
         await performOutboundSend(
             transactionId: transactionId,
@@ -590,8 +636,8 @@ final class ChannelConversationModel: ObservableObject {
 
     func ingestExternalEvents(_ events: [MatrixRawTimelineEvent]) {
         guard !fence.isInvalidated else { return }
-        reducer.applyEvents(events)
-        messages = reducer.messages
+        let events = Self.keepingOwnTransactionIds(events, ownUserId: reducer.ownUserId)
+        applyFromServer(events) { reducer.applyEvents(events) }
     }
 
     /// Closes the conversation. Failed sends stay in the session's store; a send still on its way is kept there as
@@ -668,6 +714,8 @@ final class ChannelConversationModel: ObservableObject {
                 guard !fence.isInvalidated, !Task.isCancelled else { return }
                 completedRefs.append(ref)
                 remainingPayloads.removeFirst()
+                // Kept as it goes: if the channel closes before the send ends, Try again does not upload it again.
+                updateOutbound(transactionId, stagedPayloads: remainingPayloads, uploadedRefs: completedRefs)
             }
             guard !fence.isInvalidated, !Task.isCancelled else { return }
             let eventId = try await transport.sendMessage(
@@ -677,11 +725,15 @@ final class ChannelConversationModel: ObservableObject {
                 replyToEventId: replyToEventId,
                 attachments: completedRefs
             )
+            // The server has it. This comes before the check below: closing the channel while the answer was on
+            // its way kept the send as failed, and that entry must go even though this conversation is closed.
+            // The store belongs to the session, and is already empty and closed if the session ended.
+            failedSends.remove(transactionId: transactionId, organisationId: scope.organisationId, channelId: scope.channelId)
             guard !fence.isInvalidated, !Task.isCancelled else { return }
             outbounds.removeValue(forKey: transactionId)
-            failedSends.remove(transactionId: transactionId, organisationId: scope.organisationId, channelId: scope.channelId)
             reducer.acknowledgeOptimisticSend(transactionId: transactionId, eventId: eventId)
-            messages = reducer.messages
+            // Sent, it joins the channel's history; messages still unsent stay after it.
+            applyFromServer([]) {}
         } catch {
             guard !fence.isInvalidated, !Task.isCancelled else { return }
             onTransportFailure(error)
@@ -698,10 +750,23 @@ final class ChannelConversationModel: ObservableObject {
         stagedPayloads: [AttachmentUploadPayload],
         uploadedRefs: [AttachmentMetadataRef]
     ) {
-        guard let written = outbounds[transactionId] else { return }
-        let failed = FailedSend(
+        guard let failed = updateOutbound(transactionId, stagedPayloads: stagedPayloads, uploadedRefs: uploadedRefs)
+        else { return }
+        failedSends.record(failed, organisationId: scope.organisationId, channelId: scope.channelId)
+    }
+
+    /// Notes which attachments of a send are uploaded and which are still to upload.
+    @discardableResult
+    private func updateOutbound(
+        _ transactionId: String,
+        stagedPayloads: [AttachmentUploadPayload],
+        uploadedRefs: [AttachmentMetadataRef]
+    ) -> FailedSend? {
+        guard let written = outbounds[transactionId] else { return nil }
+        let updated = FailedSend(
             transactionId: transactionId,
             senderUserId: written.senderUserId,
+            roomId: written.roomId,
             body: written.body,
             replyToEventId: written.replyToEventId,
             shownAttachments: written.shownAttachments,
@@ -709,47 +774,87 @@ final class ChannelConversationModel: ObservableObject {
             uploadedRefs: uploadedRefs,
             writtenAtMs: written.writtenAtMs
         )
-        outbounds[transactionId] = failed
-        failedSends.record(failed, organisationId: scope.organisationId, channelId: scope.channelId)
+        outbounds[transactionId] = updated
+        return updated
     }
 
-    /// Shows stored failed sends at the end of the timeline, in the order they were written, with their reply
-    /// target and attachments.
-    private func reinjectStoredFailedSends(_ stored: [FailedSend]) {
-        for send in stored {
-            reducer.removeFailedOptimistic(transactionId: send.transactionId)
-            reducer.enqueueOptimisticSend(
-                transactionId: send.transactionId,
-                body: send.body,
-                replyToEventId: send.replyToEventId,
-                attachments: send.shownAttachments,
-                nowMs: send.writtenAtMs
-            )
-            reducer.markOptimisticFailed(transactionId: send.transactionId)
+    /// Messages not confirmed yet (sending or failed), as the timeline shows them from top to bottom.
+    private var unsentRows: [(transactionId: String, status: MatrixDeliveryStatus)] {
+        reducer.messages.compactMap { message in
+            guard message.eventId == nil, message.deliveryStatus != .sent,
+                  let transactionId = message.transactionId, outbounds[transactionId] != nil else { return nil }
+            return (transactionId, message.deliveryStatus)
         }
     }
 
-    /// After the first load: a failed send the server turns out to hold (same transaction id) is a sent message and
-    /// leaves the store; the others come back at the end of the timeline, after the loaded messages.
-    private func settleFailedSendsAfterFirstLoad() {
-        let stored = failedSends.sends(organisationId: scope.organisationId, channelId: scope.channelId)
-        guard !stored.isEmpty else { return }
-        let current = reducer.messages
-        var stillFailed: [FailedSend] = []
-        for send in stored {
-            if current.contains(where: { $0.transactionId == send.transactionId && $0.deliveryStatus == .sent }) {
-                outbounds.removeValue(forKey: send.transactionId)
-                failedSends.remove(transactionId: send.transactionId, organisationId: scope.organisationId,
-                                   channelId: scope.channelId)
-            } else if current.contains(where: { $0.transactionId == send.transactionId && $0.deliveryStatus == .sending }) {
-                // Being tried again right now: its own outcome decides.
-                continue
-            } else {
-                stillFailed.append(send)
+    /// Applies what the server sent with the unsent messages set aside, then puts them back at the end of the
+    /// timeline in the same order. So unsent messages always come after the channel's history, new messages never
+    /// push one out of the timeline, and none is left above messages that arrived after it.
+    ///
+    /// An unsent message the server sent back (same transaction id, from the account that is loaded) was
+    /// received: it takes its place in the channel's order as a sent message and leaves the store. An echo from
+    /// anybody else settles nothing (`keepingOwnTransactionIds` has already removed its transaction id). An entry
+    /// written by another account than the loaded one is dropped: it is never shown or sent here.
+    private func applyFromServer(
+        _ events: [MatrixRawTimelineEvent],
+        setAside unsent: [(transactionId: String, status: MatrixDeliveryStatus)]? = nil,
+        apply: () -> Void
+    ) {
+        let unsent = unsent ?? unsentRows
+        let ownUserId = reducer.ownUserId
+        let received = Set(events.compactMap { event -> String? in
+            guard event.type == "m.room.message", event.relationType != "m.replace", event.sender == ownUserId else {
+                return nil
             }
+            return event.transactionId
+        })
+        for row in unsent {
+            // Only a failed row can be taken out. A sending one is marked failed for this instant: nothing awaits
+            // until it is back, so its send sees it as sending throughout.
+            if row.status == .sending { reducer.markOptimisticFailed(transactionId: row.transactionId) }
+            reducer.removeFailedOptimistic(transactionId: row.transactionId)
         }
-        reinjectStoredFailedSends(stillFailed)
+        apply()
+        for row in unsent {
+            guard let send = outbounds[row.transactionId] else { continue }
+            if received.contains(row.transactionId) || send.senderUserId != ownUserId {
+                outbounds.removeValue(forKey: row.transactionId)
+                failedSends.remove(transactionId: row.transactionId, organisationId: scope.organisationId,
+                                   channelId: scope.channelId)
+                continue
+            }
+            putBack(send, as: row.status)
+        }
         messages = reducer.messages
+    }
+
+    /// Puts an unsent message at the end of the timeline, with its key, reply target and attachments.
+    private func putBack(_ send: FailedSend, as status: MatrixDeliveryStatus) {
+        reducer.enqueueOptimisticSend(
+            transactionId: send.transactionId,
+            body: send.body,
+            replyToEventId: send.replyToEventId,
+            attachments: send.shownAttachments,
+            nowMs: send.writtenAtMs
+        )
+        if status == .failed { reducer.markOptimisticFailed(transactionId: send.transactionId) }
+    }
+
+    /// Messages from the server, with a transaction id kept only on the loaded account's own messages. A
+    /// transaction id belongs to its sender: another member's message must never be taken for one of ours.
+    static func keepingOwnTransactionIds(_ events: [MatrixRawTimelineEvent], ownUserId: String) -> [MatrixRawTimelineEvent] {
+        events.map { event in
+            guard event.transactionId != nil, event.sender != ownUserId else { return event }
+            return MatrixRawTimelineEvent(
+                type: event.type, eventId: event.eventId, sender: event.sender, originServerTs: event.originServerTs,
+                msgtype: event.msgtype, body: event.body, newContentBody: event.newContentBody,
+                relationType: event.relationType, relatesToEventId: event.relatesToEventId,
+                reactionKey: event.reactionKey, replyToEventId: event.replyToEventId,
+                redactsEventId: event.redactsEventId, transactionId: nil,
+                isRedactedUnsigned: event.isRedactedUnsigned, attachments: event.attachments,
+                callId: event.callId, callPartyId: event.callPartyId
+            )
+        }
     }
 }
 
@@ -894,8 +999,8 @@ struct ChannelConversationView: View {
                                 message: message,
                                 channelName: model.scope.channelName,
                                 isReactionBarExpanded: model.expandedReactionMessageKey == message.key,
-                                canRetrySend: model.canRetrySend,
-                                failedSendHint: model.failedSendHint,
+                                canRetrySend: model.canRetrySend(transactionId: message.transactionId),
+                                failedSendHint: model.failedSendHint(transactionId: message.transactionId),
                                 canDeleteFailedSend: model.canDeleteFailedSend,
                                 palette: palette,
                                 onReply: {
@@ -1317,8 +1422,11 @@ struct ConversationMessageRow: View {
         }
     }
 
+    /// What VoiceOver reads for a failed message: everything the row shows. The quoted message it replies to is read
+    /// as the row draws it (`replyPreviewView`), after the author.
     static func failedRowLabel(for message: MatrixTimelineMessage) -> String {
         var parts = [message.senderDisplayName]
+        if let preview = message.replyPreview { parts.append("\(preview.sender): \(preview.bodyExcerpt)") }
         if !message.body.isEmpty { parts.append(message.body) }
         parts.append(contentsOf: message.attachments.map(\.filename))
         return parts.joined(separator: ", ")
