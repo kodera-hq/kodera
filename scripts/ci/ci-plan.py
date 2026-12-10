@@ -45,7 +45,7 @@ AREAS: dict[str, str] = {
     r"|apps/web/tests/worker-device/"
     r"|scripts/ci/build-wasm-browser-proof(-selftest)?\.py$|package(-lock)?\.json$|apps/web/package\.json$"
     r"|scripts/ci/(check-release-workflow\.py|assemble-release-sbom\.py|package-desktop-release\.mjs)$"
-    r"|\.nvmrc$|\.github/workflows/(ci-rust-desktop|release-binaries)\.yml$",
+    r"|\.nvmrc$|\.github/workflows/(ci-rust-desktop|ci-native-crypto-bridge|release-binaries)\.yml$",
     "mobile": r"apps/ios/|apps/android/|packages/kodera-rs/|packages/design-tokens/"
     r"|scripts/ci/(check-native-tokens|check-release-workflow|package-android-release|assemble-release-sbom)\.py$"
     r"|scripts/ci/export-android-runtime\.init\.gradle\.kts$"
@@ -182,6 +182,10 @@ def selftest() -> None:
         ("license checker runs all", ["scripts/ci/check-licenses.py"], dict.fromkeys(AREAS, True)),
         ("native bridge source runs Rust", ["packages/kodera-rs-ffi/src/lib.rs"],
          {"server": False, "web": False, "rust": True, "mobile": False}),
+        ("native bridge workflow runs Rust", [".github/workflows/ci-native-crypto-bridge.yml"],
+         {"server": False, "web": False, "rust": True, "mobile": False}),
+        ("native bridge workflow lookalike runs none", [".github/workflows/ci-native-crypto-bridge-other.yml"],
+         dict.fromkeys(AREAS, False)),
         ("native bridge lookalike does not run Rust", ["packages/kodera-rs-ffi-other/src/lib.rs"],
          {"server": False, "web": False, "rust": False, "mobile": False}),
         ("Cargo advisory checker runs Rust", ["scripts/ci/check-cargo-advisories.py"],

@@ -31,6 +31,7 @@
 /apps/server/                           @kodera-hq/security @zxxma @louis14448
 /apps/desktop/src-tauri/                @kodera-hq/security @zxxma @louis14448
 /packages/kodera-rs/                    @kodera-hq/security @zxxma @louis14448
+/packages/kodera-rs-ffi/ @kodera-hq/security @zxxma @louis14448
 /packages/api-contract/                 @kodera-hq/security @zxxma @louis14448
 /packages/synapse-policy/               @kodera-hq/security @zxxma @louis14448
 /deploy/community/                      @kodera-hq/security @zxxma @louis14448

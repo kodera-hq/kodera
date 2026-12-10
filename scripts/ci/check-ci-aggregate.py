@@ -34,6 +34,7 @@ JOB_SELECTORS = {
     "server": "server",
     "web": "web",
     "rust-desktop": "rust",
+    "native-crypto-bridge": "rust",
     "wasm-browser-check": "rust",
     "mobile": "mobile",
 }
@@ -42,6 +43,7 @@ JOB_WORKFLOWS = {
     "server": "ci-server.yml",
     "web": "ci-web.yml",
     "rust-desktop": "ci-rust-desktop.yml",
+    "native-crypto-bridge": "ci-native-crypto-bridge.yml",
     "mobile": "ci-mobile.yml",
 }
 
@@ -487,6 +489,16 @@ def selftest(root: Path) -> None:
         o["jobs"].pop("wasm-browser-check")
         o["jobs"][AGGREGATE]["needs"].remove("wasm-browser-check")
 
+    def missing_native_bridge(o, a):
+        o["jobs"].pop("native-crypto-bridge")
+        o["jobs"][AGGREGATE]["needs"].remove("native-crypto-bridge")
+
+    def crosswired_native_bridge(o, a):
+        o["jobs"]["native-crypto-bridge"]["if"] = "needs.plan.outputs.mobile == 'true'"
+
+    def wrong_native_workflow(o, a):
+        o["jobs"]["native-crypto-bridge"]["uses"] = "./.github/workflows/ci-rust-desktop.yml"
+
     def permissive_judge(o, a):
         o["jobs"][AGGREGATE]["steps"][0]["run"] = """echo "$RESULTS" | python3 -c '
 import json, sys
@@ -669,6 +681,9 @@ sys.exit(0 if all(job.get("result") in ("success", "skipped") for job in needs.v
         (swapped_workflows, "job `web` must call exactly ./.github/workflows/ci-web.yml"),
         (wrong_selector, "job `web` must use its `web` plan selector"),
         (missing_wasm, "ci-ok jobs and needs must include plan and every expected selected job"),
+        (missing_native_bridge, "ci-ok jobs and needs must include plan and every expected selected job"),
+        (crosswired_native_bridge, "job `native-crypto-bridge` must use its `rust` plan selector"),
+        (wrong_native_workflow, "job `native-crypto-bridge` must call exactly ./.github/workflows/ci-native-crypto-bridge.yml"),
         (permissive_judge, "ci-ok judge accepted invalid evidence"),
         (missing_coldstart, "Community cold-start acceptance job is missing"),
         (soft_coldstart, "Community cold-start acceptance must be mandatory"),

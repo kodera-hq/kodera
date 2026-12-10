@@ -1,0 +1,89 @@
+name: CI — Native Crypto Bridge
+
+# Called only by ci.yml's Rust selector and required through ci-ok.
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  native-crypto-bridge:
+    name: Native crypto tests, safety and mobile artifact budgets
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUSTUP_TOOLCHAIN: "1.94.0"
+      RUSTUP_AUTO_INSTALL: "0"
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Isolate toolchains and build output
+        run: |
+          printf '%s\n' \
+            "RUSTUP_HOME=$RUNNER_TEMP/native-crypto-rustup" \
+            "CARGO_HOME=$RUNNER_TEMP/native-crypto-cargo" \
+            "CARGO_TARGET_DIR=$RUNNER_TEMP/native-crypto-target" \
+            "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r27b" >> "$GITHUB_ENV"
+      - name: Install Rust 1.94.0 and cargo-ndk 4.1.2
+        run: |
+          rustup toolchain install 1.94.0 --profile minimal --component clippy --target aarch64-apple-ios,aarch64-linux-android --no-self-update
+          rustc +1.94.0 --version --verbose
+          cargo +1.94.0 --version
+          cargo +1.94.0 install cargo-ndk --version '=4.1.2' --locked --root "$RUNNER_TEMP/native-crypto-tools"
+          echo "$RUNNER_TEMP/native-crypto-tools/bin" >> "$GITHUB_PATH"
+      - name: Provision checksummed NDK 27.1.12297006
+        run: |
+          # macOS SDK archive and SHA-1 published in Google's repository metadata:
+          # https://dl.google.com/android/repository/repository2-1.xml (ndk;27.1.12297006).
+          ndk_archive="$RUNNER_TEMP/android-ndk-r27b-darwin.zip"
+          curl --fail --location --retry 3 --proto '=https' --proto-redir '=https' --tlsv1.2 \
+            https://dl.google.com/android/repository/android-ndk-r27b-darwin.zip --output "$ndk_archive"
+          printf '%s  %s\n' c70c9791b0d258858678f6df31c4319140e2926e "$ndk_archive" | shasum -a 1 --check
+          unzip -q "$ndk_archive" -d "$RUNNER_TEMP"
+          rm "$ndk_archive"
+          grep -Fx 'Pkg.Revision = 27.1.12297006' "$ANDROID_NDK_HOME/source.properties"
+          test -x "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-strip"
+      - name: Test bridge and core with native crypto
+        run: cargo +1.94.0 test --locked -p kodera-rs -p kodera-rs-ffi --features kodera-rs/native-crypto
+      - name: Deny Clippy warnings in bridge and core
+        run: cargo +1.94.0 clippy --locked -p kodera-rs -p kodera-rs-ffi --all-targets --all-features -- -D warnings
+      - name: Forbid unsafe code in the core
+        run: cargo +1.94.0 rustc --locked -p kodera-rs --lib --features native-crypto -- --forbid unsafe_code
+      - name: Build locked iOS and Android mobile libraries
+        run: |
+          cargo +1.94.0 build --locked -p kodera-rs-ffi --lib --no-default-features --profile mobile-ffi --target aarch64-apple-ios
+          cargo +1.94.0 ndk --version
+          cargo +1.94.0 ndk -t arm64-v8a --platform 23 build --locked -p kodera-rs-ffi --lib --no-default-features --profile mobile-ffi
+      - name: Strip and enforce the D-G3 artifact size ceiling
+        run: |
+          ios_archive="$CARGO_TARGET_DIR/aarch64-apple-ios/mobile-ffi/libkodera_rs_ffi.a"
+          android_library="$CARGO_TARGET_DIR/aarch64-linux-android/mobile-ffi/libkodera_rs_ffi.so"
+          xcrun strip -S "$ios_archive"
+          "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-strip" --strip-unneeded "$android_library"
+          python3 - <<'PY'
+          import os
+          import sys
+          from pathlib import Path
+
+          root = Path(os.environ["CARGO_TARGET_DIR"])
+          artifacts = (
+              root / "aarch64-apple-ios/mobile-ffi/libkodera_rs_ffi.a",
+              root / "aarch64-linux-android/mobile-ffi/libkodera_rs_ffi.so",
+          )
+          failed = False
+          for artifact in artifacts:
+              size = artifact.stat().st_size
+              print(f"{artifact.relative_to(root)}: {size:,} bytes (ceiling 20,000,000 bytes)")
+              if not 0 < size <= 20_000_000:
+                  print(f"Artifact outside D-G3 size budget: {artifact.name}", file=sys.stderr)
+                  failed = True
+          sys.exit(1 if failed else 0)
+          PY
