@@ -68,6 +68,8 @@ import hashlib
 import json
 import re
 import sys
+import struct
+import zlib
 import xml.etree.ElementTree as ET
 from pathlib import Path
 
@@ -337,11 +339,55 @@ def sha256(path):
     return hashlib.sha256(read_bytes(path)).hexdigest()
 
 
+# Keep this list identical to the repository attribution guard.
+FORBIDDEN_PNG_CHUNKS = {b"tEXt", b"iTXt", b"zTXt", b"eXIf", b"caBX", b"dSIG"}
+
+
+def snapshot_findings(root):
+    errors = []
+    for path in sorted((root / "app/src/test/snapshots").rglob("*")):
+        if not path.is_file():
+            continue
+        if path.suffix.lower() != ".png":
+            errors.append(f"{path.relative_to(root)}: snapshot reference must be a PNG")
+            continue
+        try:
+            raw = path.read_bytes()
+            if raw[:8] != b"\x89PNG\r\n\x1a\n":
+                raise ValueError("invalid PNG signature")
+            offset = 8
+            ended = False
+            while offset < len(raw):
+                if offset + 12 > len(raw):
+                    raise ValueError("truncated PNG chunk")
+                length = struct.unpack_from(">I", raw, offset)[0]
+                end = offset + length + 12
+                if end > len(raw):
+                    raise ValueError("truncated PNG payload")
+                kind = raw[offset + 4:offset + 8]
+                crc = struct.unpack_from(">I", raw, end - 4)[0]
+                if zlib.crc32(raw[offset + 4:end - 4]) != crc:
+                    raise ValueError("invalid PNG checksum")
+                if kind in FORBIDDEN_PNG_CHUNKS:
+                    errors.append(f"{path.relative_to(root)}: forbidden PNG chunk {kind.decode('ascii')}")
+                offset = end
+                if kind == b"IEND":
+                    ended = True
+                    break
+            if not ended or offset != len(raw):
+                raise ValueError("missing PNG end or trailing data")
+        except OSError as exc:
+            raise Unreadable(f"cannot read {path}: {exc}") from exc
+        except ValueError as exc:
+            errors.append(f"{path.relative_to(root)}: {exc}")
+    return errors
+
+
 def findings(root):
     src = root / "app/src"
     main = src / "main"
     provenance = main / "assets/provenance"
-    errors = []
+    errors = snapshot_findings(root)
 
     pin = read_json(provenance / "tokens.json")
     tokens = main / "kotlin/io/kodera/tokens/KoderaTokens.kt"
@@ -723,15 +769,18 @@ def merged_findings(path, release=False):
             value = application.get(ANDROID + attribute)
             if value is not None and value != "false":
                 errors.append(f'merged release manifest sets android:{attribute}="{value}"')
+    exported_allowlist = dict(MERGED_EXPORTED)
+    if not release:
+        exported_allowlist["androidx.activity.ComponentActivity"] = ("activity", None, [])
     components = [] if application is None else [c for tag in COMPONENT_TAGS for c in application.findall(tag)]
     for component in components:
         if not exposed(component):
             continue
         name = component.get(ANDROID + "name")
-        if name not in MERGED_EXPORTED:
+        if name not in exported_allowlist:
             errors.append(f"merged manifest exports {component.tag} {name}, outside the allowlist")
             continue
-        tag, permission, allowed = MERGED_EXPORTED[name]
+        tag, permission, allowed = exported_allowlist[name]
         if name == CALL_SERVICE and component.get(ANDROID + "foregroundServiceType") != "phoneCall|microphone":
             errors.append("merged call service must declare exactly phoneCall|microphone foreground ownership")
         if component.tag != tag:
