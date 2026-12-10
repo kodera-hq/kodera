@@ -1,5 +1,9 @@
 import SwiftUI
 
+enum RootAppearance {
+    static let colorScheme: ColorScheme = .dark
+}
+
 @main
 @MainActor
 struct KoderaApp: App {
@@ -26,6 +30,7 @@ struct RootView: View {
             case .signedOut, .signingIn: OrganisationEntryView(session: session)
             }
         }
+        .preferredColorScheme(RootAppearance.colorScheme)
         .modifier(SceneLifecycleBridge(session: session))
         .task { await session.start() }
     }
