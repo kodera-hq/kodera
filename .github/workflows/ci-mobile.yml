@@ -44,30 +44,83 @@ jobs:
           echo "${XCODEGEN_SHA256}  $RUNNER_TEMP/xcodegen.zip" | shasum -a 256 -c -
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
+      # The generated workspace resolves packages only from the committed lock
+      # (swiftpm/Package.resolved), which is the graph of this Xcode; every
+      # xcodebuild below refuses to move it. A resolver error or a rewritten
+      # lock prints both files into the log and fails, never re-resolves.
       - name: Unsigned simulator build of the app
         working-directory: apps/ios
         run: |
           test ! -e Config/Local.xcconfig && test ! -L Config/Local.xcconfig
           xcodegen generate --spec project.yml
+          lock=Kodera.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+          mkdir -p "$(dirname "$lock")"
+          cp swiftpm/Package.resolved "$lock"
+          lock_mismatch() {
+            echo "::error::$1; the committed lock does not describe the graph this Xcode resolves"
+            echo "--- committed swiftpm/Package.resolved"; cat swiftpm/Package.resolved
+            echo "--- workspace Package.resolved"; cat "$lock" || true
+            diff -u swiftpm/Package.resolved "$lock" || true
+            exit 1
+          }
           xcodebuild -project Kodera.xcodeproj -scheme Kodera \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resolvePackageDependencies || lock_mismatch "strict package resolution failed (resolver error above)"
+          cmp -s swiftpm/Package.resolved "$lock" || lock_mismatch "package resolution rewrote the lock"
+          xcodebuild -project Kodera.xcodeproj -scheme Kodera \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
             -destination 'generic/platform=iOS Simulator' \
             build CODE_SIGNING_ALLOWED=NO
-      - name: Run hosted app tests on an available iOS simulator
+          cmp -s swiftpm/Package.resolved "$lock" || lock_mismatch "the build rewrote the lock"
+      # Snapshot references need one device model and one runtime. Both hosted
+      # test steps use the simulator this step resolves: the named model on the
+      # runtime of the pinned Xcode's simulator SDK, created when absent. There
+      # is no fallback to another model or runtime, and references are never
+      # recorded here (SNAPSHOT_RECORD is a local-only switch).
+      - name: Pin the iOS simulator for hosted and snapshot tests
+        env:
+          SIMULATOR_MODEL: iPhone 17 Pro
+        run: |
+          test -z "${SNAPSHOT_RECORD:-}${TEST_RUNNER_SNAPSHOT_RECORD:-}" || { echo "::error::snapshot recording is local-only"; exit 1; }
+          sdk_version="$(xcrun --sdk iphonesimulator --show-sdk-version)"
+          resolved="$(SDK_VERSION="$sdk_version" python3 - <<'PY'
+          import json, os, subprocess, sys
+          def simctl(*args):
+              return json.loads(subprocess.run(["xcrun", "simctl", "list", *args, "--json"], check=True, capture_output=True, text=True).stdout)
+          model, sdk = os.environ["SIMULATOR_MODEL"], os.environ["SDK_VERSION"]
+          ios = [r for r in simctl("runtimes", "available")["runtimes"] if r.get("platform") == "iOS"]
+          runtimes = [r for r in ios if r["version"] == sdk] or [r for r in ios if r["version"].split(".")[:2] == sdk.split(".")[:2]]
+          types = [t for t in simctl("devicetypes")["devicetypes"] if t["name"] == model]
+          if len(runtimes) != 1 or len(types) != 1:
+              sys.exit(f"::error::need exactly one iOS {sdk} runtime and one {model} device type; found {len(runtimes)} and {len(types)}")
+          runtime, device_type = runtimes[0]["identifier"], types[0]["identifier"]
+          devices = [d for d in simctl("devices", "available")["devices"].get(runtime, [])
+                     if d["name"] == model and d.get("deviceTypeIdentifier") == device_type]
+          print(runtime, device_type, devices[0]["udid"] if devices else "-")
+          PY
+          )"
+          read -r runtime device_type udid <<< "$resolved"
+          if [ "$udid" = "-" ]; then
+            udid="$(xcrun simctl create "$SIMULATOR_MODEL" "$device_type" "$runtime")"
+          fi
+          echo "Pinned simulator: $SIMULATOR_MODEL, $runtime (simulator SDK $sdk_version), $udid"
+          echo "KODERA_SIMULATOR_ID=$udid" >> "$GITHUB_ENV"
+      - name: Run hosted app tests on the pinned iOS simulator
         working-directory: apps/ios
         run: |
-          destination=$(xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(device["udid"] for runtime, devices in d["devices"].items() if ".iOS-" in runtime for device in devices if device["isAvailable"] and device["name"].startswith("iPhone")))')
           xcodebuild -project Kodera.xcodeproj -scheme KoderaAppTests \
-            -destination "platform=iOS Simulator,id=$destination" \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -destination "platform=iOS Simulator,id=$KODERA_SIMULATOR_ID" \
             -skip-testing:KoderaAppTests/AppSessionModelTests \
             test CODE_SIGNING_ALLOWED=NO KODERA_OFFLINE_ACCESS=NO
       - name: Qualify the actual App session model and validate scoped results
         working-directory: apps/ios
         run: |
-          destination=$(xcrun simctl list devices available --json | python3 -c 'import json,sys; d=json.load(sys.stdin); print(next(device["udid"] for runtime, devices in d["devices"].items() if ".iOS-" in runtime for device in devices if device["isAvailable"] and device["name"].startswith("iPhone")))')
           results="$RUNNER_TEMP/app-session-results"
           mkdir "$results"
           xcodebuild -project Kodera.xcodeproj -scheme KoderaAppTests \
-            -destination "platform=iOS Simulator,id=$destination" \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -destination "platform=iOS Simulator,id=$KODERA_SIMULATOR_ID" \
             -parallel-testing-enabled NO -maximum-concurrent-test-simulator-destinations 1 \
             -resultBundlePath "$results/run.xcresult" \
             -only-testing:KoderaAppTests/AppSessionModelTests test \
@@ -81,6 +134,7 @@ jobs:
         working-directory: apps/ios
         run: |
           xcodebuild -project Kodera.xcodeproj -scheme Kodera \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
             -configuration Release -destination 'generic/platform=iOS Simulator' \
             build CODE_SIGNING_ALLOWED=NO
 
