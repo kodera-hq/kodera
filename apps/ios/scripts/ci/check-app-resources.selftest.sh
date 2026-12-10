@@ -201,6 +201,39 @@ with tempfile.TemporaryDirectory(prefix="jargon-selftest-") as temporary:
     for value in ["serveur d’accueil", r"serveur d\'accueil", "fédération", "fe\u0301de\u0301ration", r"local\nMatrix", "local%1$spreview", "local%1$dpreview", "local%dpreview", "local%@preview", "local%lldpreview", "local%%preview"]:
         reset(value)
         expect("normalisation " + value, 1, "uses")
+    # Real placeholders always become spaces, even beside units or after digits.
+    for value, lang, term in [
+        ("%dKiB", "en", "binary_units"), ("%.1fMiB", "en", "binary_units"),
+        ("%lldKio", "fr", "binary_units"), ("Size: %dKiB", "en", "binary_units"),
+        ("Taille : %lldMio", "fr", "binary_units"), ("%doctets", "fr", "bytes"),
+        ("%dbytes", "en", "bytes"), ("%sMatrix", "en", "matrix"),
+        ("(%sBLE)", "en", "ble"), ("%drooms", "en", "room"), ("%dsalles", "fr", "room"),
+        ("Step 1 %sMatrix", "en", "matrix"), ("Étape 1 %doctets", "fr", "bytes"),
+        ("v2%sMatrix", "en", "matrix"), ("local %@preview", "en", "local_preview"),
+        ("local %1$spreview", "en", "local_preview"), ("aperçu %@local", "fr", "local_preview"),
+        ("in this %@build", "en", "this_build"), ("dans cette %1$sversion", "fr", "this_build"),
+        ("home %@server", "en", "homeserver"),
+    ]:
+        reset(value, lang)
+        expect("round3 adjacent placeholder " + value, 1, f"[{term}]")
+    # Cover positional arguments, flags, width, precision and length modifiers.
+    for placeholder in ("%@", "%d", "%lld", "%1$s", "%1$d", "%%", "%-8s", "%+d",
+                        "%#08x", "%08.2f", "%*.3f", "%.*f", "%hhd", "%hd", "%ld",
+                        "%jd", "%zd", "%td", "%Lf", "%1$-08.2lld"):
+        value = "local " + placeholder + "preview"
+        assert g["normalise_jargon"](value) == "local preview", value
+        reset(value, "en")
+        expect("round3 placeholder family " + placeholder, 1, "[local_preview]")
+    for value, lang, normalised, term in [
+        ("15 % Matrix", "en", "15 % Matrix", "matrix"),
+        ("100% API", "en", "100% API", "api"),
+        ("Contenu 100 % local", "fr", "Contenu 100 % local", None),
+        ("15 % possible", "fr", "15 % possible", None),
+        ("100% planning", "en", "100% planning", None),
+    ]:
+        assert g["normalise_jargon"](value) == normalised, value
+        reset(value, lang)
+        expect("round3 prose percentage " + value, 1 if term else 0, f"[{term}]" if term else None)
     # Percentages in prose must never consume the start of a banned word.
     for value, lang, term in [
         ("Contenu 100 % synchronisé", "fr", "sync"),
@@ -452,7 +485,7 @@ with tempfile.TemporaryDirectory(prefix="jargon-selftest-") as temporary:
         identity = (e["key"], e["language"], e["term"])
         expect("remove seed " + str(identity), 1, hits[identity],
                gate=lambda r: g["jargon_allowlist"](r, keys, terms, hits))
-    assert cases == (209 if platform == "ios" else 374) + len(seed), ("jargon case coverage changed", cases)
+    assert cases == (254 if platform == "ios" else 427) + len(seed), ("jargon case coverage changed", cases)
     print(f"jargon self-test passed: {cases} cases; 35 term pairs; {len(seed)} independent seed removals")
 JARGON_TESTS
 }

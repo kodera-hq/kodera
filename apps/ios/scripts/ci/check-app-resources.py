@@ -889,27 +889,11 @@ def jargon_terms(root):
 def normalise_jargon(value, *, placeholders=True):
     value = value.replace(r"\'", "'").replace(r'\"', '"').replace(r"\n", "\n")
     value = unicodedata.normalize("NFC", value).replace("’", "'")
-    # Collapse Unicode spacing, including NBSP and narrow NBSP in prose.
-    value = " ".join(value.split())
-    if not placeholders:
-        return value
-
-    def placeholder(match):
-        token = match.group()
-        if token in ("%%", "%@") or re.match(r"%\d+\$", token):
-            return " "
-        prefix = value[:match.start()]
-        # A number followed by % is prose. A conversion attached to a word is
-        # ambiguous unless it is embedded between words (local%dpreview).
-        if re.search(r"\d\s*$", prefix):
-            return token
-        if (match.end() < len(value) and value[match.end()].isalpha()
-                and (not prefix or not prefix[-1].isalpha())):
-            return token
-        return " "
-
-    # Space is deliberately not a printf flag here: "% pairs" is prose.
-    return re.sub(r"%(?:%|(?:\d+\$)?[-+#0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztL])?[@diuoxXfFeEgGaAcsp])", placeholder, value)
+    if placeholders:
+        # Space is deliberately not a printf flag here: "% pairs" is prose.
+        value = re.sub(r"%(?:%|(?:\d+\$)?[-+#0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztL])?[@diuoxXfFeEgGaAcsp])", " ", value)
+    # Collapse Unicode spacing after substitution, including adjacent spaces.
+    return " ".join(value.split())
 
 
 def jargon_matches(values, debug_only, terms):
