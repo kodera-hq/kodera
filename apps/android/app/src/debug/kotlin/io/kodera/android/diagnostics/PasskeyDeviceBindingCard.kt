@@ -1,4 +1,6 @@
-package io.kodera.android.session
+package io.kodera.android.diagnostics
+
+import io.kodera.android.session.PasskeySessionCoordinator
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
@@ -8,111 +10,17 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableIntStateOf
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import io.kodera.android.R
-import io.kodera.android.domain.PasskeyAssertion
-import io.kodera.android.domain.PasskeyBackupPolicy
-import io.kodera.android.domain.PasskeyChallenge
-import io.kodera.android.domain.PasskeyDeviceBinding
 import io.kodera.android.domain.PasskeyResidencyPosture
-import io.kodera.android.domain.TrustPolicy
-import io.kodera.android.domain.VerifiedPasskeyRegistration
 import io.kodera.android.ui.theme.CielBadgePill
 import io.kodera.android.ui.theme.CielGlassCard
 import io.kodera.android.ui.theme.LocalKoderaPalette
 import io.kodera.android.ui.theme.NativeTypography
 import io.kodera.tokens.KoderaTokens
-
-/**
- * Session-scoped coordinator tracking universal ES256 Passkey device-key binding
- * (`PasskeyBackupPolicy.UNIVERSAL` default, zero AAGUID lock-in).
- */
-class PasskeySessionCoordinator {
-    private var activeBinding: PasskeyDeviceBinding? = null
-
-    var organisationId by mutableStateOf<String?>(null)
-        private set
-
-    var isBound by mutableStateOf(false)
-        private set
-
-    var rpId by mutableStateOf<String?>(null)
-        private set
-
-    var backupPolicy by mutableStateOf(PasskeyBackupPolicy.UNIVERSAL)
-        private set
-
-    var residencyPosture by mutableStateOf<PasskeyResidencyPosture?>(null)
-        private set
-
-    var verifiedAssertionCount by mutableIntStateOf(0)
-        private set
-
-    @Synchronized
-    fun configureOrganisation(incomingOrganisationId: String?) {
-        if (incomingOrganisationId != null && !TrustPolicy.canonicalNonNilUUID(incomingOrganisationId)) {
-            return
-        }
-        if (organisationId == incomingOrganisationId) return
-        clear()
-        organisationId = incomingOrganisationId
-    }
-
-    @Synchronized
-    fun bindDeviceKey(binding: PasskeyDeviceBinding) {
-        organisationId = binding.organisationId
-        activeBinding = binding
-        isBound = true
-        rpId = binding.rpId
-        backupPolicy = binding.backupPolicy
-        residencyPosture = binding.lastResidencyPosture
-        verifiedAssertionCount = binding.verifiedAssertionCount
-    }
-
-    @Synchronized
-    fun bindVerifiedRegistration(registration: VerifiedPasskeyRegistration) {
-        bindDeviceKey(registration.binding)
-        residencyPosture = registration.residencyPosture
-    }
-
-    @Synchronized
-    fun issueChallenge(nowUnixSeconds: Long, lifetimeSeconds: Long = 60L): PasskeyChallenge? {
-        val currentOrg = organisationId ?: return null
-        val binding = activeBinding ?: return null
-        return binding.issueChallenge(currentOrg, nowUnixSeconds, lifetimeSeconds)
-    }
-
-    @Synchronized
-    fun verifyAssertion(
-        challenge: PasskeyChallenge,
-        assertion: PasskeyAssertion,
-        nowUnixSeconds: Long,
-    ): PasskeyResidencyPosture? {
-        val currentOrg = organisationId ?: return null
-        val binding = activeBinding ?: return null
-        val posture = binding.verifyAssertion(currentOrg, challenge, assertion, nowUnixSeconds)
-        residencyPosture = posture
-        verifiedAssertionCount = binding.verifiedAssertionCount
-        return posture
-    }
-
-    @Synchronized
-    fun clear() {
-        activeBinding = null
-        isBound = false
-        rpId = null
-        backupPolicy = PasskeyBackupPolicy.UNIVERSAL
-        residencyPosture = null
-        verifiedAssertionCount = 0
-    }
-}
 
 /**
  * Surfaces universal ES256 (`P-256`) WebAuthn / Android `CredentialManager` passkey binding posture:

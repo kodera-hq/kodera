@@ -1,4 +1,4 @@
-package io.kodera.android.session
+package io.kodera.android.diagnostics
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background

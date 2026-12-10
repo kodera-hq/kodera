@@ -48,4 +48,28 @@ class WorkspaceNavigationStateTests {
         assertTrue(profile.canGoBack(false))
         assertEquals(WorkspaceTab.CHANNELS, profile.back(false).selectedTab)
     }
+
+    @Test fun diagnosticsBackReturnsToProfileThenChannels() {
+        val opened = WorkspaceNavigationState().select(WorkspaceTab.PROFILE).openDiagnostics()
+        assertTrue(opened.diagnosticsOpen)
+        assertTrue(opened.canGoBack(conversationOpen = false))
+        val profile = opened.back(conversationOpen = false)
+        assertFalse(profile.diagnosticsOpen)
+        assertEquals(WorkspaceTab.PROFILE, profile.selectedTab)
+        assertTrue(profile.canGoBack(conversationOpen = false))
+        val channels = profile.back(conversationOpen = false)
+        assertEquals(WorkspaceTab.CHANNELS, channels.selectedTab)
+        assertFalse(channels.canGoBack(conversationOpen = false))
+    }
+
+    @Test fun diagnosticsFromMemberFallbackAlsoReturnsToProfile() {
+        val opened = WorkspaceNavigationState().openDiagnostics()
+        assertEquals(WorkspaceTab.PROFILE, opened.back(false).selectedTab)
+        assertFalse(opened.back(false).diagnosticsOpen)
+    }
+
+    @Test fun conversationBackPrecedesDiagnosticsBack() {
+        val opened = WorkspaceNavigationState().openDiagnostics()
+        assertEquals(opened, opened.back(conversationOpen = true))
+    }
 }
