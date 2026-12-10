@@ -360,7 +360,7 @@ The Matrix session exchange (`contracts/matrix-session.openapi.yaml`, [SRV-ADR-0
 
 | Exchange `type` suffix | Status | When | `Retry-After` |
 |---|---|---|---|
-| `account-not-ready` | 409 | The member has no account on this homeserver yet, or the ID token was issued before this device's sign-out | 30, or the sign-out margin |
+| `account-not-ready` | 409 | The member has no account on this homeserver yet; or the ID token is within the sign-out margin: its `iat` is at most this device's sign-out watermark (the time of its last sign-out) + 30 s, whenever the token was issued | 30 while the account is not ready; within the sign-out margin, `max(1, watermark + 31 - min(now, iat))` on the server's clock |
 | `access-ended` | 403 | The member's access to this homeserver ended; terminal for this homeserver | — |
 | `exchange-unavailable` | 503 | The exchange cannot answer now: the agent, the homeserver or the issuer's keys unreachable, a stale member set, an unknown login outcome; on `/sign-out`, a device or pusher not confirmed gone | 15 |
 | `header-too-large` | 431 | The `Authorization` header is over 8 KiB | — |

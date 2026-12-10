@@ -13,8 +13,9 @@
 # gap the ruleset closes and the one this probe keeps closed. The session
 # exchange's cases (matrix-session.openapi.yaml) take Retry-After away from a
 # 409, 429 or 503 in each way a hand edit could: the header deleted, made
-# optional, the answer pointed at a response without it, or written inline
-# with no headers at all.
+# optional, its `required` key left out (OpenAPI then reads it as optional),
+# the answer pointed at a response without it, or written inline with no
+# headers at all.
 #
 # The rule name is matched on plain text. Redocly's colour library turns
 # colour on whenever CI and GITHUB_ACTIONS are both set, captured pipe or
@@ -71,7 +72,7 @@ if mode == "dangling-ref":
         sys.exit(f"probe: {src} no longer references the Problem schema; pick another needle")
     broken = text.replace(needle, "'#/components/schemas/DoesNotExist'", 1)
     what = "the first $ref to Problem now points at DoesNotExist"
-elif mode in ("drop-retry-after", "optional-retry-after"):
+elif mode in ("drop-retry-after", "optional-retry-after", "omit-required-retry-after"):
     header = re.compile(r"^( +)Retry-After: \{required: true, (.*)$", re.M)
     found = header.findall(text)
     if len(found) != 1:
@@ -79,9 +80,12 @@ elif mode in ("drop-retry-after", "optional-retry-after"):
     if mode == "drop-retry-after":
         broken = re.sub(r"^ +Retry-After: \{required: true, .*\n", "", text, flags=re.M)
         what = "the Retryable answer lost its Retry-After header"
-    else:
+    elif mode == "optional-retry-after":
         broken = header.sub(r"\1Retry-After: {required: false, \2", text)
         what = "the Retryable answer's Retry-After is optional"
+    else:
+        broken = header.sub(r"\1Retry-After: {\2", text)
+        what = "the Retryable answer's Retry-After has no required key"
 elif mode in ("retryable-as-problem", "retryable-inline"):
     opid, status = sys.argv[5], sys.argv[6]
     lines = text.split("\n")
@@ -176,6 +180,9 @@ expect_caught dropped-retry-after rule/exchange-retryable-answer-declares-retry-
 mutate optional-retry-after optional-retry-after
 expect_caught optional-retry-after rule/exchange-retry-after-is-required
 
+mutate retry-after-without-required omit-required-retry-after
+expect_caught retry-after-without-required rule/exchange-retry-after-is-required
+
 mutate exchange-409-without-retry-after retryable-as-problem exchangeMatrixSession 409
 expect_caught exchange-409-without-retry-after rule/exchange-retryable-answer-declares-retry-after
 
@@ -186,4 +193,4 @@ mutate exchange-429-without-headers retryable-inline exchangeMatrixSession 429
 expect_caught exchange-429-without-headers rule/exchange-retryable-answer-declares-headers
 unset source
 
-echo "contract lint probe: 9/9 mutations caught, each by the rule that names it"
+echo "contract lint probe: 10/10 mutations caught, each by the rule that names it"

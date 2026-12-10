@@ -17,7 +17,8 @@ K1). `matrix-session.openapi.yaml` is SRV-ADR-0027's fragment: `exchangeMatrixSe
 (`POST /_kodera/matrix/session`) and `signOutMatrixDevices` (`POST /_kodera/matrix/session/sign-out`)
 on the server `https://{client_api_host}`, the origin Core will advertise in
 `Tenant.matrix_session_exchange_url`. It adds the operation summaries and the licence the
-contract lint requires. Every `409`, `429` and `503` carries a required `Retry-After`. Its four
+contract lint requires. The `200` that carries the session requires `Cache-Control: no-store`.
+Every `409`, `429` and `503` carries a required `Retry-After`. Its four
 problem types, `account-not-ready`, `access-ended`, `exchange-unavailable` and `header-too-large`,
 are registered in their own table of `apps/server/docs/api/CONVENTIONS.md` §14, not in §6. Neither
 the Core nor the Agent API changes.

@@ -76,12 +76,12 @@ expect 1 "no Retry-After rule" "$work/no-retry-after.yaml" \
   "probe FAILED: 'dropped-retry-after' expected exit 1 from redocly, got 0"
 
 expect 0 "repository ruleset" "$repo_ruleset" \
-  "contract lint probe: 9/9 mutations caught, each by the rule that names it"
+  "contract lint probe: 10/10 mutations caught, each by the rule that names it"
 
 # The GitHub runner sets both variables and redocly then colours its output
 # even when captured; the rule name must still be matched.
 expect 0 "runner environment" "$repo_ruleset" \
-  "contract lint probe: 9/9 mutations caught, each by the rule that names it" \
+  "contract lint probe: 10/10 mutations caught, each by the rule that names it" \
   CI=true GITHUB_ACTIONS=true
 
 echo "prove-contract-lint-fails self-test: 5/5 passed"

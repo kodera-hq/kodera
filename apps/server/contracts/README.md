@@ -309,8 +309,9 @@ secrets and CA key, and green CI in its own repository (ADR-0001).
   server copy and no console copy, a copy outside a contract's list is refused, and so is a
   published contract with no list. The lint ruleset gains three `rule/exchange-*` rules that
   refuse a `409`, `429` or `503` of the exchange without a required `Retry-After`, and the lint
-  probe proves five such mutations caught by name. The exchange's four problem types get their
-  own table in `docs/api/CONVENTIONS.md` §14. Neither the Core nor the Agent API changes.
+  probe proves six such mutations caught by name. The `200` that carries the session requires
+  `Cache-Control: no-store`. The exchange's four problem types get their own table in
+  `docs/api/CONVENTIONS.md` §14. Neither the Core nor the Agent API changes.
 
 - `core-api.openapi.yaml` 0.69.0 → 0.70.0, breaking (`contract:breaking`): `WorkspaceImportSource` adds `google_drive` and `microsoft_teams`; `CoexistenceBridgeSource` adds `microsoft_teams`.
 

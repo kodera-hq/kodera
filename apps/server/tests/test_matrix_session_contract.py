@@ -5,12 +5,17 @@ the ADR's fragment and `docs/api/CONVENTIONS.md` §14. The route itself is not b
 contract test that posts to the advertised URL belongs to the integration slice (I2).
 
 - the servers and the paths are the ADR's: the client-API origin and the two full paths;
+- the `200` that carries the session requires `Cache-Control: no-store`;
 - every `409`, `429` and `503` carries a required `Retry-After`, an integer of at least 1, and a
   mutated copy that loses it is refused by name;
+- `account-not-ready`'s `Retry-After` is 30 while the account is not ready, and the ADR's
+  formula within the sign-out margin, in the contract, the ADR's fragment and §14 alike;
 - the problem registry is the §6 types the exchange shares plus exactly the four of its own,
   and §14's exchange table lists exactly those four, none of them in Core's `ProblemType`;
-- the canonical copy and the server copy are byte-identical, and the parity script says so and
-  refuses one changed byte in either.
+- each answer's annotated `type` is answered at its own registered status, on its own operation,
+  and the annotations are the fragment's;
+- the canonical copy and the server copy are byte-identical, and the parity script says so,
+  refuses one changed byte in either, and passes its own self-test.
 """
 
 import copy
@@ -31,6 +36,7 @@ CORE = ROOT / "contracts" / "core-api.openapi.yaml"
 ADR = ROOT / "docs" / "adr" / "0027-matrix-session-exchange-for-native-clients.md"
 CONVENTIONS = ROOT / "docs" / "api" / "CONVENTIONS.md"
 PARITY = ROOT / "contracts" / "check-contract-parity.sh"
+PARITY_SELFTEST = ROOT / "contracts" / "check-contract-parity.selftest.sh"
 PACKAGE = REPO / "packages" / "api-contract" / "package.json"
 
 PROBLEMS = "https://kodera.io/problems/"
@@ -57,7 +63,27 @@ OWN = {
     "exchange-unavailable": 503,
     "header-too-large": 431,
 }
+REGISTERED = {
+    "malformed-request": 400,
+    "unauthenticated": 401,
+    "payload-too-large": 413,
+    "unsupported-media-type": 415,
+    "rate-limited": 429,
+    **OWN,
+}
+# The `type` each answer is annotated with, per operation. Every type the exchange can return
+# is answered by the exchange; the sign-out annotates the two of its own it can return.
+ANNOTATED = {
+    EXCHANGE: {str(status): name for name, status in REGISTERED.items()},
+    SIGN_OUT: {"431": "header-too-large", "503": "exchange-unavailable"},
+}
+# SRV-ADR-0027, "What the service does, in order": the signed-out Retry-After, and the inclusive
+# cutoff of the margin it applies to (the agent's `admit`).
+SIGN_OUT_FORMULA = "max(1, watermark + 31 - min(now, iat))"
+SIGN_OUT_CUTOFF = "iat is at most this device's sign-out watermark"
 SECTION = "### Matrix session exchange problem types"
+ANSWER = re.compile(r"^        '(\d{3})': \{.*\}(?: +# ([a-z-]+)\b.*)?$")
+PATH_KEY = re.compile(r"^  (/\S+):$")
 ROW = re.compile(r"^\| `([a-z-]+)` \| (\d{3}) \|")
 
 
@@ -65,10 +91,47 @@ def load(path):
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def adr_fragment():
+def adr_fragment_text():
     text = ADR.read_text(encoding="utf-8")
     start = text.index("```yaml\nopenapi: 3.1.0\n") + len("```yaml\n")
-    return yaml.safe_load(text[start : text.index("\n```\n", start)])
+    return text[start : text.index("\n```\n", start)]
+
+
+def adr_fragment():
+    return yaml.safe_load(adr_fragment_text())
+
+
+def plain(text):
+    """Text with the ADR's minus sign as ASCII and every run of whitespace as one space."""
+    return " ".join(text.replace("\u2212", "-").split())
+
+
+def annotations(text):
+    """`{path: {status: type}}` from the `# <type>` comment on each one-line answer of a path.
+
+    The answers share the `Problem` and `Retryable` responses, so the comment is where the file
+    says which `type` an operation returns at which status; YAML drops it on load.
+    """
+    found, path = {}, None
+    for line in text.splitlines():
+        if key := PATH_KEY.match(line):
+            path = key.group(1)
+            found[path] = {}
+        elif line and not line.startswith("  "):
+            path = None
+        elif path and (answer := ANSWER.match(line)) and answer.group(2):
+            found[path][answer.group(1)] = answer.group(2)
+    return found
+
+
+def misregistered(found):
+    """Each `<path> <status> <type>` annotated where §14 or §6 does not register that type."""
+    return [
+        f"{path} {status} {name}"
+        for path, answers in found.items()
+        for status, name in answers.items()
+        if str(REGISTERED.get(name)) != status
+    ]
 
 
 def resolve(document, node):
@@ -148,6 +211,41 @@ def test_the_components_are_the_adrs():
     assert contract["info"]["version"] == fragment["info"]["version"] == "1.0.0"
 
 
+def test_the_session_answer_requires_cache_control_no_store():
+    for document in (load(CONTRACT), adr_fragment()):
+        ok = document["paths"][EXCHANGE]["post"]["responses"]["200"]
+        assert ok["headers"]["Cache-Control"] == {"required": True, "schema": {"const": "no-store"}}
+
+
+def test_account_not_ready_states_both_retry_after_cases():
+    adr = plain(ADR.read_text(encoding="utf-8"))
+    assert f"`Retry-After` is `{SIGN_OUT_FORMULA}` seconds" in adr
+    assert (
+        "Refuses when `iat` is not later than the sign-out watermark of `device_id` plus 30 s"
+        in adr
+    )
+    for source in (CONTRACT.read_text(encoding="utf-8"), adr_fragment_text()):
+        document = yaml.safe_load(source)
+        retryable = plain(document["components"]["responses"]["Retryable"]["description"])
+        assert "30 while the member's account is not ready" in retryable
+        assert f"{SIGN_OUT_CUTOFF} (the time of its last sign-out) + 30 s" in retryable
+        assert SIGN_OUT_FORMULA in retryable
+        (note,) = [line for line in source.splitlines() if line.startswith("        '409':")]
+        assert "Retry-After 30 while the account is not ready" in note
+        assert f"{SIGN_OUT_CUTOFF} + 30 s), {SIGN_OUT_FORMULA}" in plain(note)
+        for narrower in ("predates", "issued before"):
+            assert narrower not in retryable and narrower not in note
+    (row,) = [
+        line
+        for line in CONVENTIONS.read_text(encoding="utf-8").splitlines()
+        if line.startswith("| `account-not-ready` |")
+    ]
+    assert "its `iat` is at most this device's sign-out watermark" in row
+    assert "30 while the account is not ready" in row
+    assert f"`{SIGN_OUT_FORMULA}`" in row
+    assert "issued before" not in row
+
+
 def test_every_retryable_answer_carries_a_required_retry_after():
     contract = load(CONTRACT)
     answered = [
@@ -206,12 +304,46 @@ def test_conventions_lists_exactly_the_four_own_types_outside_cores_registry():
     assert core >= SHARED_WITH_CORE, "a type the exchange shares with §6 left Core's registry"
 
 
-def test_the_own_types_answer_at_their_registered_status():
-    contract = load(CONTRACT)
-    statuses = {
-        status for item in contract["paths"].values() for status in item["post"]["responses"]
-    }
-    assert {str(status) for status in OWN.values()} <= statuses
+def test_each_type_answers_at_its_registered_status_on_its_operation():
+    contract_text = CONTRACT.read_text(encoding="utf-8")
+    found = annotations(contract_text)
+    assert found == ANNOTATED
+    assert misregistered(found) == []
+    assert annotations(adr_fragment_text()) == found
+    contract = yaml.safe_load(contract_text)
+    for path, answers in found.items():
+        assert set(answers) <= set(contract["paths"][path]["post"]["responses"]), path
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        (
+            "account-not-ready",
+            "access-ended",
+            [f"{EXCHANGE} 403 account-not-ready", f"{EXCHANGE} 409 access-ended"],
+        ),
+        (
+            "exchange-unavailable",
+            "header-too-large",
+            [
+                f"{EXCHANGE} 431 exchange-unavailable",
+                f"{EXCHANGE} 503 header-too-large",
+                f"{SIGN_OUT} 431 exchange-unavailable",
+                f"{SIGN_OUT} 503 header-too-large",
+            ],
+        ),
+    ],
+)
+def test_two_swapped_annotations_are_named(first, second, expected):
+    text = CONTRACT.read_text(encoding="utf-8")
+    swapped = re.sub(
+        rf"# ({first}|{second})\b",
+        lambda m: f"# {second if m.group(1) == first else first}",
+        text,
+    )
+    assert swapped != text
+    assert sorted(misregistered(annotations(swapped))) == expected
 
 
 def test_the_package_publishes_the_contract():
@@ -226,6 +358,16 @@ def test_the_server_copy_is_the_canonical_bytes_and_the_parity_script_agrees():
     result = run_parity()
     assert result.returncode == 0, result.stderr
     assert "contract parity passed: 5 copies" in result.stdout
+
+
+def test_the_parity_self_test_passes():
+    bash = shutil.which("bash")
+    assert bash, "bash is needed to run the parity self-test"
+    result = subprocess.run(  # noqa: S603 - the repository's own script, no arguments
+        [bash, str(PARITY_SELFTEST)], capture_output=True, text=True, timeout=120, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    assert "contract parity self-test passed:" in result.stdout
 
 
 @pytest.mark.parametrize("side", ["packages/api-contract", "apps/server/contracts"])
