@@ -191,10 +191,14 @@ def load(path):
     return yaml.safe_load(path.read_text(encoding="utf-8"))
 
 
-def adr_fragment_text():
-    text = ADR.read_text(encoding="utf-8")
-    start = text.index("```yaml\nopenapi: 3.1.0\n") + len("```yaml\n")
-    return text[start : text.index("\n```\n", start)]
+def read_raw_utf8(path: Path) -> str:
+    return path.read_bytes().decode("utf-8")
+
+
+def adr_fragment_text(text=None):
+    raw = read_raw_utf8(ADR) if text is None else text
+    start = raw.index("```yaml\nopenapi: 3.1.0\n") + len("```yaml\n")
+    return raw[start : raw.index("\n```\n", start)]
 
 
 def adr_fragment():
@@ -218,7 +222,7 @@ def beyond_the_fragment(contract_text, fragment_text):
             problems.append(f"{name}: not in the contract")
         expected = expected.replace(old, new)
     if expected != contract_text:
-        mine, wanted = contract_text.splitlines(), expected.splitlines()
+        mine, wanted = contract_text.split("\n"), expected.split("\n")
         line = next(
             (n for n, (a, b) in enumerate(zip(mine, wanted, strict=False), 1) if a != b),
             min(len(mine), len(wanted)) + 1,
@@ -325,20 +329,57 @@ def run_parity(root=None):
     )
 
 
-def test_the_adr_is_the_record_as_accepted():
-    lines = ADR.read_text(encoding="utf-8").split("\n")
-    (status,) = [n for n, line in enumerate(lines) if line.startswith("**Status:**")]
-    lines[status] = "**Status:**"
-    digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+ADR_ALLOWED_STATUS = re.compile(rb"^\*\*Status:\*\* (?:Accepted|Superseded by (?:SRV-)?ADR-\d{4})$")
+
+
+def verify_adr_identity(raw: bytes) -> None:
+    lines = raw.split(b"\n")
+    matches = [n for n, line in enumerate(lines) if line.startswith(b"**Status:**")]
+    assert len(matches) == 1, "ADR-0027 must keep a single Status line"
+    status = matches[0]
+    assert ADR_ALLOWED_STATUS.fullmatch(lines[status]), (
+        "an Accepted ADR may only keep Accepted or transition to Superseded by ADR-nnnn "
+        "(docs/adr/README.md)"
+    )
+    lines[status] = b"**Status:**"
+    digest = hashlib.sha256(b"\n".join(lines)).hexdigest()
     assert digest == ADR_AS_ACCEPTED, (
         "ADR-0027 changed after acceptance; an Accepted ADR changes only its Status, and a new "
         "decision is a new ADR (docs/adr/README.md)"
     )
 
 
+def test_the_adr_is_the_record_as_accepted():
+    verify_adr_identity(ADR.read_bytes())
+
+
+@pytest.mark.parametrize(
+    ("mutation", "should_pass"),
+    [
+        ("bare-cr-line-ending", False),
+        ("status-proposed", False),
+        ("superseded-by-adr", True),
+    ],
+)
+def test_adr_identity_mutations(mutation, should_pass):
+    raw = ADR.read_bytes()
+    if mutation == "bare-cr-line-ending":
+        candidate = raw.replace(b"openapi: 3.1.0\n", b"openapi: 3.1.0\r", 1)
+    elif mutation == "status-proposed":
+        candidate = raw.replace(b"**Status:** Accepted\n", b"**Status:** Proposed\n", 1)
+    else:
+        candidate = raw.replace(b"**Status:** Accepted\n", b"**Status:** Superseded by ADR-0099\n", 1)
+    assert candidate != raw
+    if should_pass:
+        verify_adr_identity(candidate)
+    else:
+        with pytest.raises(AssertionError):
+            verify_adr_identity(candidate)
+
+
 def test_the_contract_is_the_fragment_with_exactly_the_two_documented_differences():
     assert list(DOCUMENTED) == ["cache-control-required", "account-not-ready-sign-out-margin"]
-    contract_text = CONTRACT.read_text(encoding="utf-8")
+    contract_text = read_raw_utf8(CONTRACT)
     assert beyond_the_fragment(contract_text, adr_fragment_text() + "\n") == []
 
 
@@ -349,6 +390,7 @@ def test_the_parsed_contract_differs_from_the_fragment_only_where_documented():
 @pytest.mark.parametrize(
     ("mutation", "expected"),
     [
+        ("bare-cr-line-ending", ["another difference, from contract line 1"]),
         ("third-difference", ["another difference, from contract line 159"]),
         ("third-difference-in-a-note", ["another difference, from contract line 58"]),
         (
@@ -376,9 +418,11 @@ def test_the_parsed_contract_differs_from_the_fragment_only_where_documented():
     ],
 )
 def test_any_other_difference_or_a_lost_one_is_named(mutation, expected):
-    contract, fragment = CONTRACT.read_text(encoding="utf-8"), adr_fragment_text() + "\n"
+    contract, fragment = read_raw_utf8(CONTRACT), adr_fragment_text() + "\n"
     (cache_control,), (description, note) = DOCUMENTED.values()
-    if mutation == "third-difference":
+    if mutation == "bare-cr-line-ending":
+        contract = contract.replace("openapi: 3.1.0\n", "openapi: 3.1.0\r", 1)
+    elif mutation == "third-difference":
         # One byte in what the ADR states and the contract keeps: Retry-After's minimum 1 becomes 2.
         retry_after = "Retry-After: {required: true, schema: {type: integer, minimum: "
         contract = contract.replace(f"{retry_after}1}}", f"{retry_after}2}}")
