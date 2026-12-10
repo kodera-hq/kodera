@@ -4687,12 +4687,11 @@ def run_generator_selftest(deploy_source: str, suite_source: str) -> int:
 
 
 # Source paths are fixed, and every parser reads declarations without executing application code.
+# The native apps no longer carry the Community structure: they show the workspace Core returns.
 COMMUNITY_STRUCTURE_PATHS = {
     "template": "deploy/community/workspace-templates.json",
     "server": "apps/server/apps/workspaces/community.py",
     "web": "apps/web/src/features/docs/communityStructure.ts",
-    "ios": "apps/ios/packages/KoderaDomain/Sources/KoderaDomain/CommunityStructure.swift",
-    "android": "apps/android/domain/src/main/kotlin/io/kodera/android/domain/CommunityStructure.kt",
     "scaffolder": "packages/create-kodera/src/cli.ts",
     "scaffolder_runtime": "packages/create-kodera/runtime/cli.mjs",
 }
@@ -4755,79 +4754,6 @@ def literal_declaration(source: str) -> object:
     return value
 
 
-def call_fields(source: str, constructor: str, separator: str) -> dict[str, str]:
-    source = source.strip()
-    prefix = constructor + "("
-    if not source.startswith(prefix) or not source.endswith(")"):
-        raise ValueError("expected " + constructor + " declaration")
-    result = {}
-    for part in declaration_parts(source[len(prefix) : -1]):
-        key, found, value = part.partition(separator)
-        key = key.strip()
-        if not found or key in result:
-            raise ValueError("invalid or duplicate constructor argument")
-        result[key] = value.strip()
-    return result
-
-
-def native_categories(source: str, platform: str) -> tuple[list[tuple], list[str]]:
-    swift = platform == "ios"
-    pattern = (
-        r"public static let categories: \[CommunityCategoryBlueprint\] = \[(.*?)\n    \]"
-        if swift
-        else r"val categories: List<CommunityCategoryBlueprint> = listOf\((.*?)\n    \)"
-    )
-    matches = re.findall(pattern, source, re.DOTALL)
-    if len(matches) != 1:
-        raise ValueError("expected one static category list")
-    categories, voices = [], []
-    for declaration in declaration_parts(matches[0]):
-        category = call_fields(
-            declaration, "CommunityCategoryBlueprint", ":" if swift else "="
-        )
-        category_id = category["categoryId"]
-        ids = (
-            {
-                ".community": "community",
-                ".coreKodera": "core-kodera",
-                ".designPartners": "design-partners",
-            }
-            if swift
-            else {
-                "CommunityCategoryId.COMMUNITY": "community",
-                "CommunityCategoryId.CORE_KODERA": "core-kodera",
-                "CommunityCategoryId.DESIGN_PARTNERS": "design-partners",
-            }
-        )
-        channels = category["channels"]
-        opening, closing = ("[", "]") if swift else ("listOf(", ")")
-        if not channels.startswith(opening) or not channels.endswith(closing):
-            raise ValueError("expected static native channel list")
-        names = []
-        for channel in declaration_parts(channels[len(opening) : -len(closing)]):
-            fields = call_fields(
-                channel, "CommunityChannelBlueprint", ":" if swift else "="
-            )
-            name = ast.literal_eval(fields["name"])
-            if (
-                ast.literal_eval(fields["id"]) != name
-                or fields["categoryId"] != category_id
-            ):
-                raise ValueError("channel identifier or category mismatch")
-            kind = fields["kind"]
-            if kind not in (
-                (".text", ".audio")
-                if swift
-                else ("CommunityChannelKind.TEXT", "CommunityChannelKind.AUDIO")
-            ):
-                raise ValueError("unknown channel kind")
-            if kind in (".audio", "CommunityChannelKind.AUDIO"):
-                voices.append(name)
-            names.append(name)
-        categories.append((ids[category_id], ast.literal_eval(category["name"]), names))
-    return categories, voices
-
-
 def server_voice_channels(tree: ast.Module) -> list[str]:
     """Read audio channel names from the provisioner's literal kind conditions."""
     voices = []
@@ -4881,8 +4807,6 @@ def check_community_structure(sources: dict[str, str]) -> list[str]:
     for label in (
         "server",
         "web",
-        "ios",
-        "android",
         "scaffolder",
         "scaffolder_runtime",
     ):
@@ -4909,8 +4833,6 @@ def check_community_structure(sources: dict[str, str]) -> list[str]:
                     for key, name, names in ast.literal_eval(assignments[0])
                 ]
                 voices = server_voice_channels(tree)
-            elif label in ("ios", "android"):
-                actual, voices = native_categories(source, label)
             else:
                 pattern = (
                     r"export const COMMUNITY_CATEGORIES = (\[.*?\]) as const"
@@ -4969,12 +4891,10 @@ def run_community_structure_selftest(sources: dict[str, str]) -> int:
     for label in (
         "server",
         "web",
-        "ios",
-        "android",
         "scaffolder",
         "scaffolder_runtime",
     ):
-        quote = '"' if label in ("server", "ios", "android") else "'"
+        quote = '"' if label == "server" else "'"
         cases.extend(
             [
                 (
@@ -5072,13 +4992,6 @@ def run_community_structure_selftest(sources: dict[str, str]) -> int:
                 sources[label],
                 count=1,
                 flags=re.MULTILINE | re.DOTALL,
-            )
-        elif label == "android" and description == "drop arrivals":
-            changed = re.sub(
-                r'                CommunityChannelBlueprint\(\n\s*id = "arrivals",.*?\n                \),\n',
-                "",
-                sources[label],
-                flags=re.DOTALL,
             )
         else:
             changed = mutate(sources[label])
