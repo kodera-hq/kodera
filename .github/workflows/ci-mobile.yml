@@ -45,7 +45,9 @@ jobs:
           unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/xcodegen/bin" >> "$GITHUB_PATH"
       # The generated workspace resolves packages only from the committed lock
-      # (swiftpm/Package.resolved); every xcodebuild below refuses to move it.
+      # (swiftpm/Package.resolved), which is the graph of this Xcode; every
+      # xcodebuild below refuses to move it. A resolver error or a rewritten
+      # lock prints both files into the log and fails, never re-resolves.
       - name: Unsigned simulator build of the app
         working-directory: apps/ios
         run: |
@@ -54,11 +56,22 @@ jobs:
           lock=Kodera.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
           mkdir -p "$(dirname "$lock")"
           cp swiftpm/Package.resolved "$lock"
+          lock_mismatch() {
+            echo "::error::$1; the committed lock does not describe the graph this Xcode resolves"
+            echo "--- committed swiftpm/Package.resolved"; cat swiftpm/Package.resolved
+            echo "--- workspace Package.resolved"; cat "$lock" || true
+            diff -u swiftpm/Package.resolved "$lock" || true
+            exit 1
+          }
+          xcodebuild -project Kodera.xcodeproj -scheme Kodera \
+            -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
+            -resolvePackageDependencies || lock_mismatch "strict package resolution failed (resolver error above)"
+          cmp -s swiftpm/Package.resolved "$lock" || lock_mismatch "package resolution rewrote the lock"
           xcodebuild -project Kodera.xcodeproj -scheme Kodera \
             -disableAutomaticPackageResolution -onlyUsePackageVersionsFromResolvedFile \
             -destination 'generic/platform=iOS Simulator' \
             build CODE_SIGNING_ALLOWED=NO
-          cmp swiftpm/Package.resolved "$lock"
+          cmp -s swiftpm/Package.resolved "$lock" || lock_mismatch "the build rewrote the lock"
       # Snapshot references need one device model and one runtime. Both hosted
       # test steps use the simulator this step resolves: the named model on the
       # runtime of the pinned Xcode's simulator SDK, created when absent. There
