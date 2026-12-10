@@ -705,6 +705,38 @@
         }
       }
     },
+    "signin.cancel": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Annuler la connexion"
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cancel sign-in"
+          }
+        }
+      }
+    },
+    "signin.cancel_hint": {
+      "localizations": {
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Arrête la connexion en cours. Vous pourrez réessayer."
+          }
+        },
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Stops signing in. You can try again."
+          }
+        }
+      }
+    },
     "signin.unavailable": {
       "localizations": {
         "fr": {

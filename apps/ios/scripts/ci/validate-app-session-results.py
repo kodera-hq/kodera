@@ -19,6 +19,13 @@ EXPECTED_METHODS = frozenset(
         "testCancelledOldWorkspaceAllowsG2",
         "testOldSignOutCompletionCannotEndG2",
         "testCurrentLateFailedWipeRearmsNextLaunch",
+        "testCancelDuringTheBrowserStepEndsSignedOutAndWritesNothing",
+        "testCancelRightAfterTheTapWritesNothing",
+        "testCancelWhileARevocationIsAwaitedEndsSignedOut",
+        "testCancelAnsweredFalseKeepsTheTicketAndSignsIn",
+        "testCancelAnsweredTrueWinsOverAFailureThatReturnsFirst",
+        "testCancelledAttemptStillAppliesSessionNotWiped",
+        "testNoticeIsClearedWhenANewAttemptStarts",
     }
 )
 SENSITIVITY_METHOD = "testCurrentLateFailedWipeRearmsNextLaunch"
