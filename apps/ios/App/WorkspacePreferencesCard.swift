@@ -1,3 +1,4 @@
+#if DEBUG
 import SwiftUI
 import CoreGraphics
 import KoderaClient
@@ -209,3 +210,4 @@ private extension View {
         modifier(ByteBound(text: text, maximumBytes: maximumBytes))
     }
 }
+#endif

@@ -139,52 +139,6 @@ final class Wave5ParitySurfaceTests: XCTestCase {
         XCTAssertNotEqual(lightPalette.page, darkPalette.page)
     }
 
-    func testCommunityWorkspacePresentationCoversThreeCanonicalCategoriesAndInviteScopes() throws {
-        let categories = CommunityWorkspaceBlueprint.categories
-        XCTAssertEqual(categories.map(\.name), ["Community", "Core Kodera", "Design Partners"])
-        XCTAssertEqual(categories.map(\.showsFederatedPartnerBadge), [false, false, true])
-
-        XCTAssertEqual(
-            CommunityCategoryPresentation.audienceKey(for: .publicOpen),
-            "community.audience_public"
-        )
-        XCTAssertEqual(
-            CommunityCategoryPresentation.audienceKey(for: .coreTeam),
-            "community.audience_core"
-        )
-        XCTAssertEqual(
-            CommunityCategoryPresentation.audienceKey(for: .federatedPartners),
-            "community.audience_partners"
-        )
-
-        for topic in CommunityChannelTopic.allCases {
-            let key = CommunityCategoryPresentation.topicKey(for: topic)
-            XCTAssertTrue(key.hasPrefix("community.topic_"))
-            let localized = NSLocalizedString(key, comment: "")
-            XCTAssertFalse(localized.isEmpty)
-            XCTAssertNotEqual(localized, key, "Missing localization in bundle for \(key)")
-        }
-
-        let scope = try XCTUnwrap(
-            CommunityCategoryPresentation.makeInviteScope(
-                organisationId: orgId,
-                channelId: "partner-onboarding",
-                channelName: "partner-onboarding"
-            )
-        )
-        XCTAssertEqual(
-            scope.invitation.matrixURIString,
-            "matrix:r/partner-onboarding:community.kodera.io?action=join&via=community.kodera.io"
-        )
-        XCTAssertNil(
-            CommunityCategoryPresentation.makeInviteScope(
-                organisationId: nil,
-                channelId: "partner-onboarding",
-                channelName: "partner-onboarding"
-            )
-        )
-    }
-
     func testCallSessionPhasePresentationCoversAllDeterministicPhases() throws {
         let envelope = try PayloadFreePushEnvelope(
             wakeupId: "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",

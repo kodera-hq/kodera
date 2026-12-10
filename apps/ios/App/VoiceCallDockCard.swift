@@ -1,3 +1,4 @@
+#if DEBUG
 import SwiftUI
 import KoderaClient
 import KoderaDomain
@@ -148,3 +149,4 @@ struct VoiceCallDockCard: View {
         Task { try? await callKitCoordinator.switchOrganisation(orgId) }
     }
 }
+#endif

@@ -1,3 +1,4 @@
+#if DEBUG
 import SwiftUI
 import KoderaClient
 import KoderaDomain
@@ -48,3 +49,4 @@ struct DocsWorkspaceCard: View {
         .onDisappear { coordinator.leave() }
     }
 }
+#endif

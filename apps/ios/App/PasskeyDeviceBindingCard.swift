@@ -1,3 +1,4 @@
+#if DEBUG
 import SwiftUI
 import KoderaAuth
 import KoderaDomain
@@ -51,3 +52,4 @@ struct PasskeyDeviceBindingCard: View {
         .background(palette.surface, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.lg))
     }
 }
+#endif

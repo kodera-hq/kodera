@@ -15,11 +15,10 @@ struct SignedInView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var lastAnnouncement: String? = nil
-    @StateObject private var inviteCoordinator = ChannelInviteCoordinator()
-    @State private var activeInviteScope: ChannelInviteScope?
-    @State private var activeInviteContext: ChannelInviteContext?
-    @State private var isPresentingInvite = false
     @State private var selectedTab: WorkspaceTab = .channels
+#if DEBUG
+    @State private var isShowingDiagnostics = false
+#endif
     @ObservedObject var session: AppSessionModel
 
     private var palette: KoderaTokens.Palette {
@@ -56,16 +55,6 @@ struct SignedInView: View {
         .tint(palette.action)
         .toolbarBackground(palette.surface, for: .tabBar)
         .toolbarBackground(.visible, for: .tabBar)
-        .sheet(isPresented: $isPresentingInvite, onDismiss: closeInviteSheet) {
-            if let activeInviteScope {
-                ChannelInviteSheet(
-                    scope: activeInviteScope,
-                    coordinator: inviteCoordinator,
-                    context: activeInviteContext,
-                    onDismiss: { isPresentingInvite = false }
-                )
-            }
-        }
         .onAppear { announceStatus() }
         .onChange(of: announcementKey) { _ in announceStatus() }
     }
@@ -179,28 +168,59 @@ struct SignedInView: View {
 
     private var profileTab: some View {
         tabPage {
-            Text("session.title")
-                .font(NativeTypography.title)
-                .fixedSize(horizontal: false, vertical: true)
-                .accessibilityAddTraits(.isHeader)
-            memberCard
-            CommunityWorkspaceCard(organisationId: soundScope?.organisationId)
-            VoiceCallDockCard(scope: voiceScope)
-            PasskeyDeviceBindingCard(organisationId: soundScope?.organisationId)
-            DocsWorkspaceCard(scope: docsScope)
-            SoundPreferencesCard(scope: soundScope)
-            ChannelPollCard(scope: pollScope)
-            WorkspacePreferencesCard(scope: preferencesScope)
-            Button(role: .destructive, action: session.signOut) {
-                Label("session.sign_out", systemImage: "rectangle.portrait.and.arrow.right")
-                    .font(NativeTypography.emphasis)
-                    .foregroundStyle(palette.badInk)
-                    .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
-                    .contentShape(Rectangle())
+            ForEach(ProfileLayout.current, id: \.self) { section in
+                switch section {
+                case .title:
+                    Text("session.title")
+                        .font(NativeTypography.title)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityAddTraits(.isHeader)
+                case .member:
+                    memberCard
+                case .signOut:
+                    Button(role: .destructive, action: session.signOut) {
+                        Label("session.sign_out", systemImage: "rectangle.portrait.and.arrow.right")
+                            .font(NativeTypography.emphasis)
+                            .foregroundStyle(palette.badInk)
+                            .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.bordered)
+                    .accessibilityLabel(Text("session.sign_out"))
+                    .accessibilityHint(Text("session.sign_out_hint"))
+                case .diagnostics:
+                    diagnosticsEntry
+                }
             }
-            .buttonStyle(.bordered)
-            .accessibilityLabel(Text("session.sign_out"))
-            .accessibilityHint(Text("session.sign_out_hint"))
+        }
+    }
+
+#if DEBUG
+    private var diagnosticsEntry: some View {
+        Button { isShowingDiagnostics = true } label: {
+            HStack(spacing: KoderaTokens.Space.s2) {
+                Text("diagnostics.open")
+                    .font(NativeTypography.body)
+                    .foregroundStyle(palette.ink2)
+                Spacer(minLength: KoderaTokens.Space.s2)
+                Image(systemName: "chevron.right")
+                    .foregroundStyle(palette.ink3)
+                    .accessibilityHidden(true)
+            }
+            .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .fullScreenCover(isPresented: $isShowingDiagnostics) {
+            DeveloperDiagnosticsView(
+                voiceScope: voiceScope,
+                passkeyOrganisationId: soundScope?.organisationId,
+                docsScope: docsScope,
+                soundScope: soundScope,
+                pollScope: pollScope,
+                preferencesScope: preferencesScope,
+                onBack: { isShowingDiagnostics = false }
+            )
         }
     }
 
@@ -242,6 +262,10 @@ struct SignedInView: View {
         guard let scope = pollScope else { return nil }
         return try? WorkspacePreferencesScope(organisationId: scope.organisationId, channelId: scope.channelId)
     }
+#else
+    /// Release builds have no diagnostics: `ProfileLayout.current` never lists it, and nothing here reaches a card.
+    private var diagnosticsEntry: some View { EmptyView() }
+#endif
 
     @ViewBuilder
     private var memberCard: some View {
@@ -361,36 +385,15 @@ struct SignedInView: View {
                     if snapshot.categories.allSatisfy({ $0.channels.isEmpty }) && snapshot.uncategorisedChannels.isEmpty {
                         Text("workspace.empty")
                     }
-                    if !snapshot.uncategorisedChannels.isEmpty {
-                        Text("workspace.uncategorised").font(NativeTypography.emphasis).accessibilityAddTraits(.isHeader)
-                        ForEach(snapshot.uncategorisedChannels, id: \.id) { channel in
-                            channelMetadata(channel, organisationId: snapshot.organisationId)
-                        }
-                    }
-                    ForEach(snapshot.categories, id: \.id) { category in
-                        let matchedBlueprint = CommunityWorkspaceBlueprint.matchCategory(
-                            id: category.id,
-                            name: category.name
-                        )
-                        HStack(alignment: .firstTextBaseline, spacing: KoderaTokens.Space.s2) {
-                            Text(verbatim: category.name)
+                    ForEach(ChannelListEntry.entries(for: snapshot)) { entry in
+                        switch entry {
+                        case .uncategorisedHeader:
+                            Text("workspace.uncategorised").font(NativeTypography.emphasis).accessibilityAddTraits(.isHeader)
+                        case let .categoryHeader(_, title):
+                            Text(verbatim: title)
                                 .font(NativeTypography.emphasis)
                                 .accessibilityAddTraits(.isHeader)
-                            if matchedBlueprint?.showsFederatedPartnerBadge == true {
-                                Text("community.federated_badge")
-                                    .font(NativeTypography.caption)
-                                    .foregroundStyle(palette.tag1Fg)
-                                    .padding(.horizontal, KoderaTokens.Space.s2)
-                                    .padding(.vertical, KoderaTokens.Space.s1)
-                                    .background(palette.tag1Bg, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.full))
-                            }
-                        }
-                        if let matchedBlueprint {
-                            Text(LocalizedStringKey(CommunityCategoryPresentation.audienceKey(for: matchedBlueprint.audience)))
-                                .font(NativeTypography.caption)
-                                .foregroundStyle(palette.ink3)
-                        }
-                        ForEach(category.channels, id: \.id) { channel in
+                        case let .channel(channel):
                             channelMetadata(channel, organisationId: snapshot.organisationId)
                         }
                     }
@@ -407,12 +410,7 @@ struct SignedInView: View {
     }
 
     private func channelMetadata(_ channel: WorkspaceChannel, organisationId: String) -> some View {
-        let inviteScope = CommunityCategoryPresentation.makeInviteScope(
-            organisationId: organisationId,
-            channelId: channel.id,
-            channelName: channel.name
-        )
-        return VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
+        VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
             HStack(alignment: .center, spacing: KoderaTokens.Space.s2) {
                 if channel.lifecycle == .active {
                     Button {
@@ -438,17 +436,6 @@ struct SignedInView: View {
                     Text(verbatim: channel.name).font(NativeTypography.body)
                     Spacer(minLength: KoderaTokens.Space.s2)
                 }
-                if channel.lifecycle == .active, let inviteScope {
-                    Button {
-                        presentInviteSheet(scope: inviteScope)
-                    } label: {
-                        Text("invite.open_button")
-                            .font(NativeTypography.caption)
-                            .foregroundStyle(palette.accentInk)
-                            .frame(minHeight: KoderaTokens.Space.s10)
-                    }
-                    .buttonStyle(.bordered)
-                }
             }
             Text(LocalizedStringKey(channel.kind == .text ? "workspace.channel_text" : "workspace.channel_audio"))
                 .font(NativeTypography.caption).foregroundStyle(palette.ink2)
@@ -467,18 +454,56 @@ struct SignedInView: View {
         case .failed: "workspace.room_failed"
         }
     }
+}
 
-    private func presentInviteSheet(scope: ChannelInviteScope) {
-        guard let context = try? inviteCoordinator.openSheet(scope: scope) else { return }
-        activeInviteScope = scope
-        activeInviteContext = context
-        isPresentingInvite = true
+/// The sections of the You tab, top to bottom. Release builds show the title, the member card and Sign out,
+/// nothing else, so Sign out stays on the first screen; DEBUG builds add the developer diagnostics row below it.
+enum ProfileLayout {
+    enum Section: Hashable {
+        case title
+        case member
+        case signOut
+        case diagnostics
     }
 
-    private func closeInviteSheet() {
-        inviteCoordinator.dismissSheet(context: activeInviteContext)
-        activeInviteContext = nil
-        activeInviteScope = nil
+    static func sections(isDebug: Bool) -> [Section] {
+        isDebug ? [.title, .member, .signOut, .diagnostics] : [.title, .member, .signOut]
+    }
+
+#if DEBUG
+    static let current = sections(isDebug: true)
+#else
+    static let current = sections(isDebug: false)
+#endif
+}
+
+/// What the channel list shows, in order, built only from the caller's workspace view. The server already
+/// filters that view by channel policy, so the app shows exactly what it receives: a category header is the
+/// category's own name, and nothing (subtitle, badge, invite) is derived from a channel or category name.
+enum ChannelListEntry: Equatable, Identifiable {
+    case uncategorisedHeader
+    case categoryHeader(id: String, title: String)
+    case channel(WorkspaceChannel)
+
+    var id: String {
+        switch self {
+        case .uncategorisedHeader: "uncategorised"
+        case let .categoryHeader(id, _): "category:" + id
+        case let .channel(channel): "channel:" + channel.id
+        }
+    }
+
+    static func entries(for snapshot: WorkspaceSnapshot) -> [ChannelListEntry] {
+        var entries: [ChannelListEntry] = []
+        if !snapshot.uncategorisedChannels.isEmpty {
+            entries.append(.uncategorisedHeader)
+            entries += snapshot.uncategorisedChannels.map(ChannelListEntry.channel)
+        }
+        for category in snapshot.categories {
+            entries.append(.categoryHeader(id: category.id, title: category.name))
+            entries += category.channels.map(ChannelListEntry.channel)
+        }
+        return entries
     }
 }
 

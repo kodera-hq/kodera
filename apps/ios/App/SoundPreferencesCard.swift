@@ -1,3 +1,4 @@
+#if DEBUG
 import SwiftUI
 import KoderaClient
 import KoderaDomain
@@ -106,3 +107,4 @@ private extension SoundPackId {
         }
     }
 }
+#endif
