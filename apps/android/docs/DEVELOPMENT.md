@@ -100,6 +100,8 @@ association on that exact host; see [Community Android sign-in](../../../deploy/
 The debug `DevelopmentBuild` alone selects the private-scheme callback for local
 development. Core OIDC sign-in continues to use its PKCE-bound private scheme.
 
+The app resource checker blocks technical jargon in French and English release copy, including permission descriptions, plural forms and array items. Both apps carry byte-identical `scripts/ci/jargon-terms.json` policies; only keys proven to be used exclusively in DEBUG code are exempt. Existing findings are covered by exact key/language/term entries in `scripts/ci/jargon-allowlist.json`: stale entries fail and must be removed with the copy change; additions require a written Lead decision (p0-jargonci §2.2). Run `python3 scripts/ci/check-app-resources.py .` and `bash scripts/ci/check-app-resources.selftest.sh` from the app directory (`--jargon-only` runs the focused refusal cases). For the initial seed after rebasing this lane, `bash scripts/ci/check-app-resources.selftest.sh --seed-merge-base` regenerates findings from tracked sources and catalogues at `git merge-base HEAD main`, never from working copy edits; after seeding, only removals or written exceptions are allowed. Android text resources are checked in every values XML file in any non-test, non-debug source set, including string items, plurals and arrays; unknown locales are conservatively checked against both language policies. The existing mobile CI steps run the check and its self-tests without new dependencies.
+
 ## Snapshot and Compose test harness
 
 Status: Harness and scaled large reference qualified locally on SDK 36. Remote

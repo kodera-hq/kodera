@@ -1,0 +1,459 @@
+{
+  "format": "kodera-mobile-jargon-terms/1",
+  "terms": [
+    {
+      "id": "api",
+      "patterns": [
+        "API"
+      ],
+      "case_sensitive": true,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Engineering term"
+    },
+    {
+      "id": "apns_fcm",
+      "patterns": [
+        "APNs",
+        "FCM"
+      ],
+      "case_sensitive": true,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Push infrastructure"
+    },
+    {
+      "id": "backend_terms",
+      "patterns": [
+        "slugs?",
+        "back-?end",
+        "payloads?",
+        "endpoints?",
+        "epochs?"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Engineering terms"
+    },
+    {
+      "id": "binary_units",
+      "patterns": [
+        "KiB",
+        "MiB",
+        "Kio",
+        "Mio"
+      ],
+      "case_sensitive": true,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Binary units"
+    },
+    {
+      "id": "ble",
+      "patterns": [
+        "BLE"
+      ],
+      "case_sensitive": true,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Radio acronym"
+    },
+    {
+      "id": "bytes",
+      "patterns": [
+        "octets?",
+        "bytes?"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Raw size unit in prose"
+    },
+    {
+      "id": "canal",
+      "patterns": [
+        "canal",
+        "canaux"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "The French glossary says salon"
+    },
+    {
+      "id": "crypto_acronyms",
+      "patterns": [
+        "ES256",
+        "AAGUID",
+        "E2EE",
+        "MLS",
+        "HKDF",
+        "FIDO2?"
+      ],
+      "case_sensitive": true,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Cryptography identifiers"
+    },
+    {
+      "id": "federation",
+      "patterns": [
+        "f[ée]d[ée]r\\w*"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "\"federated\", \"fédéré\", \"fédération\": protocol feature"
+    },
+    {
+      "id": "homeserver",
+      "patterns": [
+        "home ?servers?",
+        "serveurs? d'accueil"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Protocol architecture term"
+    },
+    {
+      "id": "keycloak",
+      "patterns": [
+        "keycloak"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Identity provider product name"
+    },
+    {
+      "id": "local_preview",
+      "patterns": [
+        "aperçu local",
+        "local preview"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "States that a feature is a stub"
+    },
+    {
+      "id": "matrix",
+      "patterns": [
+        "matrix(?:\\.to)?"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Protocol name"
+    },
+    {
+      "id": "matrix_clients",
+      "patterns": [
+        "tchap",
+        "cinny"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Third-party client names in member copy"
+    },
+    {
+      "id": "network_acronyms",
+      "patterns": [
+        "LAN",
+        "mDNS",
+        "QUIC",
+        "DNS",
+        "HTTPS?"
+      ],
+      "case_sensitive": true,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Network acronyms"
+    },
+    {
+      "id": "oauth",
+      "patterns": [
+        "oauth"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Protocol name"
+    },
+    {
+      "id": "oidc_pkce",
+      "patterns": [
+        "OIDC",
+        "PKCE"
+      ],
+      "case_sensitive": true,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Protocol acronyms"
+    },
+    {
+      "id": "olm",
+      "patterns": [
+        "(?:meg)?olm"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Encryption library names"
+    },
+    {
+      "id": "peers",
+      "patterns": [
+        "peers?",
+        "pairs?"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "The glossary says \"people around you\""
+    },
+    {
+      "id": "platform_frameworks",
+      "patterns": [
+        "pushkit",
+        "callkit",
+        "livekit"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Platform and vendor frameworks"
+    },
+    {
+      "id": "provision",
+      "patterns": [
+        "\\w*provision\\w*"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "\"unprovisioned\", \"non provisionné\": deployment state, not member language"
+    },
+    {
+      "id": "proximity_fr",
+      "patterns": [
+        "proximity"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "fr"
+      ],
+      "reason": "The French name is \"Autour de moi\""
+    },
+    {
+      "id": "radar_beacon",
+      "patterns": [
+        "radar",
+        "balises?",
+        "beacons?"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "The glossary says \"Around me\""
+    },
+    {
+      "id": "room",
+      "patterns": [
+        "rooms?(?!\\s+(?-i:[A-HJ-Z]|\\d+)(?!\\w))",
+        "salles?(?!\\s+(?-i:[A-HJ-Z]|\\d+)(?!\\w))"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Chat-room jargon: the glossary says channel / salon"
+    },
+    {
+      "id": "sso",
+      "patterns": [
+        "SSO"
+      ],
+      "case_sensitive": true,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Acronym, no plain meaning for members"
+    },
+    {
+      "id": "synapse",
+      "patterns": [
+        "synapse"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Server software name"
+    },
+    {
+      "id": "sync",
+      "patterns": [
+        "sync\\w*",
+        "synchro\\w*"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Internal mechanism (\"sync\", \"synchronising\", \"synchronisation\")"
+    },
+    {
+      "id": "this_build",
+      "patterns": [
+        "dans cette version",
+        "in this (?:build|version)"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Release-engineering wording"
+    },
+    {
+      "id": "token",
+      "patterns": [
+        "tokens?",
+        "jetons?"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Credential mechanism"
+    },
+    {
+      "id": "transport",
+      "patterns": [
+        "transports?"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Internal mechanism"
+    },
+    {
+      "id": "uri",
+      "patterns": [
+        "URIs?"
+      ],
+      "case_sensitive": true,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Engineering term"
+    },
+    {
+      "id": "uuid_mxid",
+      "patterns": [
+        "UUIDs?",
+        "MXIDs?"
+      ],
+      "case_sensitive": true,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Raw identifiers"
+    },
+    {
+      "id": "voip_webrtc",
+      "patterns": [
+        "VoIP",
+        "WebRTC"
+      ],
+      "case_sensitive": true,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Media stack acronyms"
+    },
+    {
+      "id": "webauthn",
+      "patterns": [
+        "webauthn"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "Standard name"
+    },
+    {
+      "id": "workspace_id",
+      "patterns": [
+        "(?:workspace|organi[sz]ation) id",
+        "identifiant (?:de l'|d')(?:espace|organisation)"
+      ],
+      "case_sensitive": false,
+      "languages": [
+        "en",
+        "fr"
+      ],
+      "reason": "A raw identifier field"
+    }
+  ]
+}
