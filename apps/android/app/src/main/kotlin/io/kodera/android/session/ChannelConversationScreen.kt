@@ -64,8 +64,12 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.CustomAccessibilityAction
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.customActions
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -152,7 +156,7 @@ enum class ConversationTimelineState { LOADING, FAILED, EMPTY, MESSAGES }
  * optimistic `UUIDv7` sends with retry, `m.in_reply_to` replies, single-grapheme reactions,
  * and Core-scoped attachments.
  */
-class ChannelConversationController(
+class ChannelConversationController internal constructor(
     val scope: ChannelConversationScope,
     private val transport: ChannelConversationTransport? = null,
     ownUserId: String = "@me:kodera.local",
@@ -160,23 +164,16 @@ class ChannelConversationController(
     private val workerExecutor: Executor = Executor { it.run() },
     val fence: SessionFence = SessionFence(),
     initialForeground: Boolean = true,
+    private val failedSendStore: FailedSendStore = FailedSendStore(fence),
     private val onAuthenticatedSync: (String, MatrixSyncBatch) -> Unit = { _, _ -> },
     private val onTransportFailure: (MatrixClientException) -> Unit = {},
     private val onSecurityBoundaryChanged: () -> Unit = {},
 ) {
-    private data class FailedOutbound(
-        val body: String,
-        val replyToEventId: String?,
-        val stagedPayloads: List<AttachmentUploadPayload>,
-        val uploadedRefs: List<AttachmentMetadataRef>,
-    )
-
     private val lock = Any()
     private val reducer = MatrixTimelineReducer(transport?.ownUserId ?: ownUserId)
     private var roomId: String? = null
     private var sinceToken: String? = null
     private var requiresFullSync = false
-    private val failedOutbounds = HashMap<String, FailedOutbound>()
     private var localReactionCounter = 0
     private val _isForeground = MutableStateFlow(initialForeground)
     val isForeground: StateFlow<Boolean> = _isForeground.asStateFlow()
@@ -287,11 +284,52 @@ class ChannelConversationController(
 
     @get:StringRes
     val headerStatusRes: Int?
-        get() = if (timelineState == ConversationTimelineState.LOADING || timelineState == ConversationTimelineState.FAILED) null
+        get() = if (!hasLoadedTimeline || timelineState == ConversationTimelineState.FAILED) null
             else if (isConfidential != false) R.string.conversation_status_secure_transport_required else syncStatusRes
 
     val canRetrySend: Boolean
         get() = !isCleared && _isForeground.value && isConfidential == false && (transport == null || plaintextAllowed)
+
+    @get:StringRes
+    val failedSendHintRes: Int?
+        get() = if (canRetrySend || !_isForeground.value || !hasLoadedTimeline) null else when (headerStatusRes) {
+            R.string.conversation_status_refresh_failed -> R.string.conversation_failed_offline_hint
+            R.string.conversation_status_secure_transport_required -> R.string.conversation_failed_blocked_hint
+            else -> null
+        }
+
+    init {
+        restoreFailedSends()
+        messages = timelineSnapshot()
+    }
+
+    private fun restoreFailedSends() {
+        val knownTransactions = reducer.messages().mapNotNull { it.transactionId }.toSet()
+        for (entry in storedOutbounds()) {
+            val message = entry.message
+            val transactionId = checkNotNull(message.transactionId)
+            if (transactionId in knownTransactions) continue
+            reducer.enqueueOptimisticSend(transactionId, entry.body,
+                message.replyToEventId, message.attachments, message.originServerTs)
+            reducer.markOptimisticFailed(transactionId)
+        }
+    }
+
+    private fun storedOutbounds() = failedSendStore.entries(scope.organisationId, scope.channelId)
+
+    /** Keep unsent rows at the end, in writing order, including beyond the reducer's history cap. */
+    private fun timelineSnapshot(): List<MatrixTimelineMessage> {
+        val timeline = reducer.messages()
+        for (sent in timeline.filter { it.deliveryStatus == MatrixDeliveryStatus.SENT }) {
+            sent.transactionId?.let { failedSendStore.remove(scope.organisationId, scope.channelId, it) }
+        }
+        val byTransaction = timeline.associateBy { it.transactionId }
+        val pending = storedOutbounds().map { entry ->
+            byTransaction[entry.message.transactionId] ?: entry.message.copy(deliveryStatus = MatrixDeliveryStatus.FAILED)
+        }
+        val pendingIds = pending.map { it.transactionId }.toSet()
+        return timeline.filter { it.transactionId !in pendingIds } + pending
+    }
 
     val canSend: Boolean
         get() = composerEnabled && canRetrySend &&
@@ -397,6 +435,7 @@ class ChannelConversationController(
                 result.onSuccess { boot ->
                     onAuthenticatedSync(boot.roomId, boot.initialBatch)
                     val snapshot = synchronized(lock) {
+                        reducer.clear()
                         reducer.updateOwnUserId(activeTransport.ownUserId)
                         roomId = boot.roomId
                         sinceToken = boot.initialBatch.nextBatch
@@ -406,7 +445,8 @@ class ChannelConversationController(
                         } else {
                             boot.initialBatch.roomEvents[boot.roomId]?.let(reducer::applyEvents)
                         }
-                        reducer.messages()
+                        restoreFailedSends()
+                        timelineSnapshot()
                     }
                     messages = snapshot
                     hasLoadedTimeline = true
@@ -528,7 +568,7 @@ class ChannelConversationController(
                         } else {
                             batch.roomEvents[currentRoom]?.let(reducer::applyEvents)
                         }
-                        reducer.messages()
+                        timelineSnapshot()
                     }
                     messages = snapshot
                     hasLoadedTimeline = true
@@ -573,14 +613,16 @@ class ChannelConversationController(
         }
 
         val optimisticSnapshot = synchronized(lock) {
-            reducer.enqueueOptimisticSend(
+            val message = reducer.enqueueOptimisticSend(
                 transactionId = txnId,
                 body = outgoingBody,
                 replyToEventId = replyEventId,
                 attachments = optimisticRefs,
                 nowMs = System.currentTimeMillis(),
             )
-            reducer.messages()
+            failedSendStore.put(scope.organisationId, scope.channelId,
+                FailedSendStore.Entry(message, outgoingBody, outgoingAttachments, emptyList()))
+            timelineSnapshot()
         }
         messages = optimisticSnapshot
 
@@ -596,18 +638,34 @@ class ChannelConversationController(
     fun retryFailedMessage(transactionId: String) {
         if (!canRetrySend) return
         val failed = synchronized(lock) {
-            val f = failedOutbounds[transactionId] ?: return
+            if (messages.none { it.transactionId == transactionId && it.deliveryStatus == MatrixDeliveryStatus.FAILED }) return
+            val f = storedOutbounds().firstOrNull { it.message.transactionId == transactionId } ?: return
+            // A long timeline may have evicted this row from the bounded history reducer.
+            reducer.enqueueOptimisticSend(transactionId, f.body, f.message.replyToEventId,
+                f.message.attachments, f.message.originServerTs)
             reducer.markOptimisticRetrying(transactionId)
             f
         }
-        messages = synchronized(lock) { reducer.messages() }
+        messages = synchronized(lock) { timelineSnapshot() }
         dispatchOutbound(
             transactionId = transactionId,
             body = failed.body,
-            replyToEventId = failed.replyToEventId,
+            replyToEventId = failed.message.replyToEventId,
             stagedPayloads = failed.stagedPayloads,
             uploadedRefs = failed.uploadedRefs,
         )
+    }
+
+    fun deleteFailedMessage(transactionId: String): Boolean {
+        if (isCleared || messages.none { it.transactionId == transactionId && it.deliveryStatus == MatrixDeliveryStatus.FAILED }) return false
+        val removed = failedSendStore.remove(scope.organisationId, scope.channelId, transactionId)
+        if (removed) {
+            messages = synchronized(lock) {
+                reducer.removeFailedOptimisticSend(transactionId)
+                timelineSnapshot()
+            }
+        }
+        return removed
     }
 
     fun toggleReaction(message: MatrixTimelineMessage, emojiKey: String) {
@@ -653,7 +711,7 @@ class ChannelConversationController(
                         messages = synchronized(lock) {
                             reducer.updateOwnUserId(activeTransport.ownUserId)
                             reducer.applyEvents(listOf(syntheticEvent))
-                            reducer.messages()
+                            timelineSnapshot()
                         }
                     }.onFailure { failure ->
                         if (failure is MatrixClientException) onTransportFailure(failure)
@@ -697,7 +755,7 @@ class ChannelConversationController(
                     )
                 )
             }
-            reducer.messages()
+            timelineSnapshot()
         }
     }
 
@@ -709,7 +767,6 @@ class ChannelConversationController(
             backgroundedDuringBootstrap = false
             syncInFlight = false
             reducer.clear()
-            failedOutbounds.clear()
             roomId = null
             sinceToken = null
         }
@@ -734,9 +791,8 @@ class ChannelConversationController(
         if (activeTransport == null || currentRoom == null || isCleared) {
             if (isCleared) return
             val snapshot = synchronized(lock) {
-                failedOutbounds[transactionId] = FailedOutbound(body, replyToEventId, stagedPayloads, uploadedRefs)
                 reducer.markOptimisticFailed(transactionId)
-                reducer.messages()
+                timelineSnapshot()
             }
             messages = snapshot
             return
@@ -763,13 +819,15 @@ class ChannelConversationController(
                 )
             }
             mainExecutor.execute {
+                // A detached attempt cannot overwrite a retry in the newly opened conversation.
+                // Its unconfirmed result is resolved by retrying the same transaction id.
                 if (isCleared) return@execute
                 result.onSuccess { eventId ->
+                    failedSendStore.remove(scope.organisationId, scope.channelId, transactionId)
                     messages = synchronized(lock) {
                         reducer.updateOwnUserId(activeTransport.ownUserId)
-                        failedOutbounds.remove(transactionId)
                         reducer.acknowledgeOptimisticSend(transactionId, eventId)
-                        reducer.messages()
+                        timelineSnapshot()
                     }
                 }.onFailure { failure ->
                     if (failure is MatrixClientException) onTransportFailure(failure)
@@ -778,9 +836,12 @@ class ChannelConversationController(
                         syncStatusRes = R.string.conversation_signin_return_failed
                     }
                     messages = synchronized(lock) {
-                        failedOutbounds[transactionId] = FailedOutbound(body, replyToEventId, remaining, completedRefs)
+                        storedOutbounds().firstOrNull { it.message.transactionId == transactionId }?.let { previous ->
+                            failedSendStore.put(scope.organisationId, scope.channelId,
+                                FailedSendStore.Entry(previous.message, body, remaining.toList(), completedRefs.toList()))
+                        }
                         reducer.markOptimisticFailed(transactionId)
-                        reducer.messages()
+                        timelineSnapshot()
                     }
                 }
             }
@@ -938,6 +999,8 @@ fun ChannelConversationScreen(
                         ConversationMessageItem(
                             message = message,
                             canRetrySend = canRetrySend,
+                            failedSendHintRes = controller.failedSendHintRes,
+                            onDeleteSend = controller::deleteFailedMessage,
                             isReactionBarExpanded = controller.expandedReactionMessageKey == message.key,
                             onReply = {
                                 haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -1065,6 +1128,71 @@ private fun ConversationTopBar(
     }
 }
 
+@Composable
+internal fun FailedConversationMessageItem(
+    message: MatrixTimelineMessage,
+    canRetrySend: Boolean,
+    @StringRes hintRes: Int?,
+    onRetrySend: (String) -> Unit,
+    onDeleteSend: (String) -> Boolean,
+    onAnnouncement: ((String) -> Unit)? = null,
+) {
+    val palette = LocalKoderaPalette.current
+    val view = LocalView.current
+    val status = stringResource(R.string.conversation_failed_status)
+    val retry = stringResource(R.string.conversation_failed_retry)
+    val delete = stringResource(R.string.conversation_failed_delete)
+    val actions = stringResource(R.string.conversation_failed_actions)
+    val deleted = stringResource(R.string.conversation_failed_deleted)
+    val transactionId = message.transactionId
+    val deleteMessage = {
+        if (transactionId != null && onDeleteSend(transactionId)) {
+            if (onAnnouncement != null) onAnnouncement(deleted) else view.announceForAccessibility(deleted)
+            true
+        } else false
+    }
+    Column(
+        Modifier.fillMaxWidth()
+            .clip(RoundedCornerShape(KoderaTokens.Radius.lg))
+            .background(palette.surface)
+            .border(BorderStroke(KoderaTokens.Space.s1 / 4, palette.borderSoft), RoundedCornerShape(KoderaTokens.Radius.lg))
+            .semantics(mergeDescendants = true) {
+                contentDescription = actions
+                stateDescription = status
+                customActions = buildList {
+                    if (canRetrySend && transactionId != null) add(CustomAccessibilityAction(retry) {
+                        onRetrySend(transactionId); true
+                    })
+                    add(CustomAccessibilityAction(delete, deleteMessage))
+                }
+            }
+            .padding(KoderaTokens.Space.s4),
+        verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
+    ) {
+        Text(message.senderDisplayName, style = NativeTypography.emphasis, color = palette.ink)
+        message.replyPreview?.let { Text("${it.sender}: ${it.bodyExcerpt}", style = NativeTypography.caption, color = palette.ink2) }
+        if (message.body.isNotEmpty()) Text(message.body, style = NativeTypography.body, color = palette.ink)
+        for (attachment in message.attachments) {
+            Text("📎 ${attachment.filename}", style = NativeTypography.monoCaption, color = palette.accentInk)
+        }
+        Text(status, style = NativeTypography.caption, color = palette.badInk)
+        if (hintRes != null) Text(stringResource(hintRes), style = NativeTypography.caption, color = palette.ink2)
+        Row(horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
+            TextButton(
+                onClick = { if (transactionId != null) onRetrySend(transactionId) },
+                enabled = canRetrySend && transactionId != null,
+                modifier = Modifier.sizeIn(minWidth = KoderaTokens.Space.s12, minHeight = KoderaTokens.Space.s12)
+                    .clearAndSetSemantics { },
+            ) { Text(retry, style = NativeTypography.caption) }
+            TextButton(
+                onClick = { deleteMessage() },
+                modifier = Modifier.sizeIn(minWidth = KoderaTokens.Space.s12, minHeight = KoderaTokens.Space.s12)
+                    .clearAndSetSemantics { },
+            ) { Text(delete, style = NativeTypography.caption) }
+        }
+    }
+}
+
 internal fun Modifier.failedMessageRetry(
     canRetrySend: Boolean,
     transactionId: String?,
@@ -1082,6 +1210,8 @@ internal fun Modifier.failedMessageRetry(
 private fun ConversationMessageItem(
     message: MatrixTimelineMessage,
     canRetrySend: Boolean,
+    failedSendHintRes: Int?,
+    onDeleteSend: (String) -> Boolean,
     isReactionBarExpanded: Boolean,
     onReply: () -> Unit,
     onToggleReactionBar: () -> Unit,
@@ -1089,6 +1219,10 @@ private fun ConversationMessageItem(
     onShare: () -> Unit,
     onRetrySend: (String) -> Unit,
 ) {
+    if (message.deliveryStatus == MatrixDeliveryStatus.FAILED) {
+        FailedConversationMessageItem(message, canRetrySend, failedSendHintRes, onRetrySend, onDeleteSend)
+        return
+    }
     val palette = LocalKoderaPalette.current
     val context = LocalContext.current
     val density = LocalDensity.current
@@ -1196,17 +1330,7 @@ private fun ConversationMessageItem(
                     style = NativeTypography.caption,
                     color = palette.ink3,
                 )
-                MatrixDeliveryStatus.FAILED -> Text(
-                    text = stringResource(R.string.conversation_delivery_failed),
-                    style = NativeTypography.caption,
-                    color = palette.badInk,
-                    modifier = Modifier.failedMessageRetry(
-                        canRetrySend = canRetrySend,
-                        transactionId = message.transactionId,
-                        onClickLabel = stringResource(R.string.conversation_retry_send),
-                        onRetrySend = onRetrySend,
-                    ),
-                )
+                MatrixDeliveryStatus.FAILED -> Unit
                 MatrixDeliveryStatus.SENT -> Unit
             }
         }

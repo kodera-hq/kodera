@@ -1752,6 +1752,125 @@ class SessionControllerTests {
         assertEquals(3, f.channels.calls.get())
         f.controller.close()
     }
+    private fun seedFailedSend(controller: SessionController): FailedSendStore {
+        val store = controller.failedSendStore
+        val channel = tree("General").categories.first().channels.first()
+        val conversation = ChannelConversationController(
+            ChannelConversationScope(organisationA, channel.id, channel.name, "", ChannelKind.TEXT, ChannelRoomState.READY, false),
+            transport = ConversationCallTransport().apply { sendFailure = io.kodera.android.client.MatrixClientError.TRANSPORT },
+            failedSendStore = store,
+        )
+        conversation.bootstrap()
+        conversation.updateComposerText("Unsent private message")
+        conversation.sendComposerMessage()
+        conversation.clear()
+        assertEquals(1, store.entries(organisationA, channel.id).size)
+        return store
+    }
+
+    private fun assertFailedStoreEmpty(store: FailedSendStore) {
+        assertTrue(store.entries(organisationA, tree("General").categories.first().channels.first().id).isEmpty())
+    }
+
+    @Test fun failedSendsSurviveSameOwnerRenewalAndAreWiredAtChannelReopen() {
+        val f = ChannelFixture(listOf(ReadStep(profile(organisationA)), ReadStep(profile(organisationA))),
+            listOf(ReadStep(loaded("General")), ReadStep(loaded("General"))))
+        f.settled()
+        val store = seedFailedSend(f.controller)
+        val channel = tree("General").categories.first().channels.first()
+        f.controller.openChannel(channel, organisationA)
+        assertEquals("Unsent private message", f.controller.activeConversation!!.messages.single().body)
+        f.controller.closeChannel()
+        f.reenter(); f.settled()
+        assertSame(store, f.controller.failedSendStore)
+        f.controller.openChannel(channel, organisationA)
+        assertEquals("Unsent private message", f.controller.activeConversation!!.messages.single().body)
+        f.controller.close()
+        assertFailedStoreEmpty(store)
+    }
+
+    @Test fun signOutAndSignInWithSameOrDifferentAccountCannotRestoreFailedSends() {
+        for (differentAccount in listOf(false, true)) {
+            val nextProfile = profile(organisationA).let { answer ->
+                if (differentAccount) MeOutcome.Member(answer.profile.copy(id = "22222222-2222-4222-8222-222222222222")) else answer
+            }
+            val f = ChannelFixture(listOf(ReadStep(profile(organisationA)), ReadStep(nextProfile)),
+                listOf(ReadStep(loaded("General")), ReadStep(loaded("General"))))
+            f.settled()
+            val store = seedFailedSend(f.controller)
+            f.controller.signOut()
+            assertFailedStoreEmpty(store)
+            runMainUntil("service signed out") { !f.service.isSignedIn }
+            f.controller.signIn(issuer)
+            f.browser.awaitOpened(); assertTrue(f.browser.answer("next-account"))
+            runMainUntil("signed in again") { f.controller.phase is SessionPhase.SignedIn }
+            f.settled()
+            assertNotSame(store, f.controller.failedSendStore)
+            assertFailedStoreEmpty(f.controller.failedSendStore)
+            val channel = tree("General").categories.first().channels.first()
+            f.controller.openChannel(channel, organisationA)
+            assertTrue(f.controller.activeConversation!!.messages.isEmpty())
+            f.controller.close()
+        }
+    }
+
+    @Test fun sessionReplacementPurgesFailedBodiesBeforeMainQueueAndNewAccountPublication() {
+        for (differentAccount in listOf(false, true)) {
+            val next = profile(organisationA).let { if (differentAccount) MeOutcome.Member(it.profile.copy(
+                id = "22222222-2222-4222-8222-222222222222")) else it }
+            val f = ChannelFixture(listOf(ReadStep(profile(organisationA)), ReadStep(next)),
+                listOf(ReadStep(loaded("General")), ReadStep(loaded("General"))))
+            f.settled()
+            val store = seedFailedSend(f.controller)
+            val entry = store.entries(organisationA, tree("General").categories.first().channels.first().id).single()
+            val pending = workers.submit<io.kodera.android.client.AcceptedOwner> { f.service.signInAccepted(issuer) }
+            f.browser.awaitOpened(); assertTrue(f.browser.answer("replacement-account"))
+            val replacement = pending.get(5, TimeUnit.SECONDS)
+            assertFailedStoreEmpty(store) // No main-thread callback has run yet.
+            f.controller.enter(replacement, refreshFirst = false); f.settled()
+            store.put(organisationA, tree("General").categories.first().channels.first().id, entry)
+            assertFailedStoreEmpty(store)
+            assertFailedStoreEmpty(f.controller.failedSendStore)
+            f.controller.close()
+        }
+    }
+
+    @Test fun changedMemberIdentityWithinTheSameOwnerCannotKeepFailedBodies() {
+        val next = MeOutcome.Member(profile(organisationA).profile.copy(id = "22222222-2222-4222-8222-222222222222"))
+        val f = ChannelFixture(listOf(ReadStep(profile(organisationA)), ReadStep(next)),
+            listOf(ReadStep(loaded("General")), ReadStep(loaded("General"))))
+        f.settled()
+        val store = seedFailedSend(f.controller)
+        f.controller.reloadMember(); f.settled()
+        assertNotSame(store, f.controller.failedSendStore)
+        assertFailedStoreEmpty(store)
+        assertFailedStoreEmpty(f.controller.failedSendStore)
+        f.controller.close()
+    }
+
+    @Test fun serviceSessionEndPurgesFailedBodiesBeforeUiPublication() {
+        val f = ChannelFixture(listOf(ReadStep(profile(organisationA))), listOf(ReadStep(loaded("General"))))
+        f.settled()
+        val store = seedFailedSend(f.controller)
+        workers.submit { f.service.signOut() }.get(5, TimeUnit.SECONDS)
+        assertFailedStoreEmpty(store)
+        runMainUntil("session ended") { f.controller.phase == SessionPhase.SignedOut }
+        assertFailedStoreEmpty(f.controller.failedSendStore)
+        f.controller.close()
+    }
+
+    @Test fun changingOrganisationEndsTheFailedSendStore() {
+        val f = ChannelFixture(listOf(ReadStep(profile(organisationA)), ReadStep(profile(organisationB))),
+            listOf(ReadStep(loaded("General")), ReadStep(loaded("Other", organisationB))))
+        f.settled()
+        val store = seedFailedSend(f.controller)
+        f.controller.reloadMember(); f.settled()
+        assertNotSame(store, f.controller.failedSendStore)
+        assertFailedStoreEmpty(store)
+        assertFailedStoreEmpty(f.controller.failedSendStore)
+        f.controller.close()
+    }
+
     @Test fun delayedServiceEndIsBoundToItsReceiptInsteadOfCurrentPublicSession() {
         val backend = FakeBrowser()
         val service = KoderaSignInService(configuration, InMemoryTokenStore(), backend)

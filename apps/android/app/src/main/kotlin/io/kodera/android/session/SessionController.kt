@@ -197,6 +197,8 @@ class SessionController internal constructor(
     // Exact service-issued receipt returned by the accepted sign-in or restore.
     @Volatile private var generation: AcceptedOwner? = null
     @Volatile private var activeSessionFence = SessionFence()
+    @Volatile internal var failedSendStore = FailedSendStore(activeSessionFence)
+        private set
     private val vaultStateLock = Any()
     @Volatile private var vaultNotWiped = false
     private var inMemoryVaultDeviceId: String? = null
@@ -292,6 +294,8 @@ class SessionController internal constructor(
         service?.addSessionEndedListener { event ->
             // The event already owns its receipt; listeners must never query/reenter the service here.
             val endedOwner = event.owner
+            // Purge bodies at the service's retirement event, before queued UI publication.
+            if (endedOwner != null && generation === endedOwner) failedSendStore.end()
             main.execute { if (!closed && endedOwner != null && generation === endedOwner) onSessionEnded(event) }
         }
         voluntaryProximityController?.onAuthenticatedRebootstrapRequired = { deadline ->
@@ -689,7 +693,7 @@ class SessionController internal constructor(
         // Every way out of a session closes its requester (signOut, onSessionEnded, close). Closed here
         // too, so a path that enters without one of them can never leave a requester or pool open behind it.
         if (closed || accepted.isRetired) return false
-        rotateSessionFence()
+        if (generation !== accepted) rotateSessionFence()
         invalidateRead()
         generation = accepted
         endCore()
@@ -726,6 +730,10 @@ class SessionController internal constructor(
                             preferredOrganisationId = preferredOrganisationId,
                             preferredSlug = preferredOrganisationSlug,
                         )
+                        if (activeMemberProfile?.id?.let { it != outcome.profile.id } == true) {
+                            rotateSessionFence()
+                            closeChannel()
+                        }
                         activeMemberProfile = outcome.profile
                         activeMemberOrganisation = organisation
                         configureSessionCoordinators(organisation?.id)
@@ -1370,6 +1378,7 @@ class SessionController internal constructor(
             workerExecutor = workers,
             fence = conversationFence,
             initialForeground = _isForeground.value,
+            failedSendStore = failedSendStore,
             onAuthenticatedSync = { roomId, batch ->
                 if (!conversationFence.isInvalidated) nativeCalls?.coordinator?.consumeAuthenticatedSync(batch, roomId)
             },
@@ -1562,6 +1571,7 @@ class SessionController internal constructor(
         val previous = activeSessionFence
         activeSessionFence = SessionFence()
         previous.invalidate()
+        failedSendStore = FailedSendStore(activeSessionFence)
         return previous
     }
 
