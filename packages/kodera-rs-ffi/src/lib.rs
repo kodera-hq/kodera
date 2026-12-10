@@ -5,19 +5,29 @@
 //! the crypto core retains `#![forbid(unsafe_code)]`. Handwritten adapters remain
 //! safe Rust. See FFI-ADR-0001 for the review boundary and proposed CI checks.
 
+#![deny(unsafe_code)]
+
 use kodera_rs::{
     MegolmEpochReceiver, MegolmEpochSender, NativeCryptoError, NativeRoomScope, OpenMlsMember,
-    OrganisationId, UuidV7,
+    OrganisationId, UuidV7, Zeroizing,
 };
 
 uniffi::setup_scaffolding!();
 
-/// Only public data leaves the probe. No session key or private identity is exported.
+/// Rust plaintext stays protected until UniFFI serializes it into its ABI buffer.
+pub struct Plaintext(Zeroizing<Vec<u8>>);
+
+uniffi::custom_type!(Plaintext, Vec<u8>, {
+    lower: |value| value.0.to_vec(),
+    try_lift: |value| Ok(Plaintext(Zeroizing::new(value))),
+});
+
+/// Only public data and the caller's plaintext leave the probe; never private keys.
 #[derive(uniffi::Record)]
 pub struct CryptoProbe {
     pub device_public_key: Vec<u8>,
     pub ciphertext: Vec<u8>,
-    pub decrypted: Vec<u8>,
+    pub decrypted: Plaintext,
 }
 
 #[derive(Debug, PartialEq, Eq, uniffi::Error)]
@@ -50,6 +60,7 @@ impl From<NativeCryptoError> for BridgeError {
 /// The synthetic scope is fixed; this probe never grants membership or retains state.
 #[uniffi::export]
 pub fn crypto_probe(plaintext: Vec<u8>) -> Result<CryptoProbe, BridgeError> {
+    let plaintext = Zeroizing::new(plaintext);
     if plaintext.len() > kodera_rs::MAX_NATIVE_MESSAGE_BYTES {
         return Err(BridgeError::InvalidInput);
     }
@@ -64,7 +75,7 @@ pub fn crypto_probe(plaintext: Vec<u8>) -> Result<CryptoProbe, BridgeError> {
     Ok(CryptoProbe {
         device_public_key: device.device_key().to_vec(),
         ciphertext: packet.ciphertext,
-        decrypted: decrypted.to_vec(),
+        decrypted: Plaintext(decrypted),
     })
 }
 
@@ -89,7 +100,7 @@ mod tests {
         for plaintext in [Vec::new(), vec![0, 255, 1, 128], vec![42; 65_536]] {
             let result = through_scaffolding(plaintext.clone()).expect("probe succeeds");
             assert_eq!(result.device_public_key.len(), 32);
-            assert_eq!(result.decrypted, plaintext);
+            assert_eq!(*result.decrypted.0, plaintext);
             assert_ne!(result.ciphertext, plaintext);
         }
     }
