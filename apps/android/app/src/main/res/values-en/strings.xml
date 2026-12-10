@@ -403,4 +403,8 @@
     <string name="proximity_voluntary_activate_hint">Turn on my #proximity presence. Allows the local radio while the screen is on, then joins #proximity under a workspace pseudonym and shares any note with checked-in members.</string>
     <string name="proximity_voluntary_leave_hint">Leave Proximity. Turns the local radio off at once and clears detected peers.</string>
     <string name="signin_cancel_hint">Stops signing in. You can try again.</string>
+    <string name="diagnostics_open">Developer diagnostics</string>
+    <string name="diagnostics_title">Developer diagnostics</string>
+    <string name="diagnostics_notice">Only shown in development builds.</string>
+    <string name="diagnostics_back">Back</string>
 </resources>

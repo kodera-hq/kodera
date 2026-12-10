@@ -403,4 +403,8 @@
     <string name="proximity_voluntary_activate_hint">Activer ma présence #proximity. Autorise la radio locale tant que l’écran est actif, puis rejoint #proximity sous un pseudonyme d’espace en partageant votre note éventuelle avec les membres enregistrés.</string>
     <string name="proximity_voluntary_leave_hint">Quitter Proximity. Coupe immédiatement la radio locale et efface les pairs détectés.</string>
     <string name="signin_cancel_hint">Arrête la connexion en cours. Vous pourrez réessayer.</string>
+    <string name="diagnostics_open">Diagnostics développeur</string>
+    <string name="diagnostics_title">Diagnostics développeur</string>
+    <string name="diagnostics_notice">Visible uniquement dans les versions de développement.</string>
+    <string name="diagnostics_back">Retour</string>
 </resources>

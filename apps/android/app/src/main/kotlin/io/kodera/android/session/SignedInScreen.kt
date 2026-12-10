@@ -41,8 +41,6 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
@@ -76,6 +74,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import io.kodera.android.R
+import io.kodera.android.diagnostics.DeveloperDiagnostics
 import io.kodera.android.client.ChannelPollSession
 import io.kodera.android.client.DocsWorkspaceSession
 import io.kodera.android.client.ProximityCheckInSession
@@ -83,13 +82,10 @@ import io.kodera.android.client.SoundPreferencesSession
 import io.kodera.android.client.VoiceCallDockSession
 import io.kodera.android.client.WorkspaceChannel
 import io.kodera.android.client.WorkspaceChannelLifecycle
-import io.kodera.android.client.WorkspacePreferencesScope
 import io.kodera.android.client.WorkspacePreferencesSession
 import io.kodera.android.client.WorkspaceSetupState
 import io.kodera.android.client.WorkspaceState
 import io.kodera.android.domain.ChannelKind
-import io.kodera.android.domain.CommunityChannelVisibility
-import io.kodera.android.domain.CommunityWorkspaceBlueprint
 import io.kodera.android.proximity.ProximityVoluntaryCheckInScreen
 import io.kodera.android.proximity.VoluntaryProximitySessionController
 import io.kodera.android.ui.theme.CielBadgePill
@@ -159,8 +155,9 @@ fun SignedInScreen(
         onDispose { if (hostActivity?.isChangingConfigurations != true) currentOnLeaveProximity?.invoke() }
     }
     var navigation by rememberSaveable(stateSaver = listSaver<WorkspaceNavigationState, String>(
-        save = { listOf(it.selectedTab.name, it.proximityOrigin.name) },
-        restore = { WorkspaceNavigationState(WorkspaceTab.valueOf(it[0]), WorkspaceTab.valueOf(it[1])) },
+        save = { listOf(it.selectedTab.name, it.proximityOrigin.name, it.diagnosticsOpen.toString()) },
+        restore = { WorkspaceNavigationState(WorkspaceTab.valueOf(it[0]), WorkspaceTab.valueOf(it[1]),
+            it.getOrNull(2)?.toBoolean() == true && DeveloperDiagnostics.available) },
     )) { mutableStateOf(WorkspaceNavigationState()) }
     val conversationTarget = if (activeConversation != null && onCloseChannel != null) activeConversation else null
     val navigateBack: () -> Unit = {
@@ -168,7 +165,7 @@ fun SignedInScreen(
         if (conversationTarget != null) onCloseChannel?.invoke()
     }
     BackHandler(enabled = navigation.canGoBack(conversationTarget != null) &&
-        (conversationTarget != null || (member is MemberState.Loaded && workspace != WorkspaceViewState.Hidden))) {
+        (conversationTarget != null || navigation.diagnosticsOpen || (member is MemberState.Loaded && workspace != WorkspaceViewState.Hidden))) {
         navigateBack()
     }
     AnimatedContent(
@@ -194,11 +191,25 @@ fun SignedInScreen(
         val palette = LocalKoderaPalette.current
         val loadedOrganisationId = (workspace as? WorkspaceViewState.Loaded)?.snapshot?.organisationId
         Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
+            if (navigation.diagnosticsOpen && DeveloperDiagnostics.available) {
+                DeveloperDiagnostics.Screen(
+                    workspace = workspace,
+                    voiceCallSession = voiceCallSession,
+                    docsSession = docsSession,
+                    soundPreferencesSession = soundPreferencesSession,
+                    pollSession = pollSession,
+                    workspacePreferencesSession = workspacePreferencesSession,
+                    telecomCoordinator = telecomCoordinator,
+                    passkeyCoordinator = passkeyCoordinator,
+                    onBack = navigateBack,
+                )
+                return@Surface
+            }
             if (member !is MemberState.Loaded || workspace == WorkspaceViewState.Hidden) {
                 ShellColumn(applyInsets = true) {
-                    SessionHeader()
-                    MemberGlassCard(member, onRetry, onCheckAgain)
-                    SignOutBlock(onSignOut)
+                    ProfileContent(member, onRetry, onCheckAgain, onSignOut) {
+                        navigation = navigation.openDiagnostics()
+                    }
                 }
                 return@Surface
             }
@@ -221,8 +232,6 @@ fun SignedInScreen(
                             WorkspaceSection(
                                 state = workspace,
                                 onRetry = onWorkspaceRetry,
-                                inviteCoordinator = inviteCoordinator,
-                                onCopyInviteText = onCopyInviteText,
                                 onOpenChannel = onOpenChannel,
                             )
                         }
@@ -258,53 +267,9 @@ fun SignedInScreen(
                             )
                         }
                         WorkspaceTab.PROFILE -> ShellColumn {
-                            SessionHeader()
-                            MemberGlassCard(member, onRetry, onCheckAgain)
-                            CommunityWorkspaceCard(
-                                organisationId = loadedOrganisationId,
-                                inviteCoordinator = inviteCoordinator,
-                                onCopyText = onCopyInviteText,
-                            )
-                            VoiceCallDockCard(
-                                session = voiceCallSession?.takeIf { session ->
-                                    workspace is WorkspaceViewState.Loaded && session.scope.organisationId == workspace.snapshot.organisationId &&
-                                        (workspace.snapshot.categories.flatMap { it.channels } + workspace.snapshot.uncategorisedChannels).any {
-                                            it.id == session.scope.channelId && it.kind == ChannelKind.AUDIO &&
-                                                it.lifecycle == WorkspaceChannelLifecycle.ACTIVE
-                                        }
-                                },
-                                telecomCoordinator = telecomCoordinator,
-                            )
-                            PasskeyDeviceBindingCard(coordinator = passkeyCoordinator)
-                            DocsWorkspaceCard(docsSession?.takeIf { session ->
-                                workspace is WorkspaceViewState.Loaded && session.scope.organisationId == workspace.snapshot.organisationId &&
-                                    (workspace.snapshot.categories.flatMap { it.channels } + workspace.snapshot.uncategorisedChannels).any {
-                                        it.id == session.scope.channelId && it.kind == ChannelKind.TEXT &&
-                                            it.lifecycle == WorkspaceChannelLifecycle.ACTIVE
-                                    }
-                            })
-                            SoundPreferencesCard(soundPreferencesSession?.takeIf {
-                                workspace is WorkspaceViewState.Loaded && it.scope.organisationId == workspace.snapshot.organisationId
-                            })
-                            ChannelPollCard(pollSession?.takeIf { session ->
-                                workspace is WorkspaceViewState.Loaded && session.scope.organisationId == workspace.snapshot.organisationId &&
-                                    (workspace.snapshot.categories.flatMap { it.channels } + workspace.snapshot.uncategorisedChannels).any {
-                                        it.id == session.scope.channelId && it.kind == ChannelKind.TEXT &&
-                                            it.lifecycle == WorkspaceChannelLifecycle.ACTIVE
-                                    }
-                            })
-                            WorkspacePreferencesCard(workspacePreferencesSession?.takeIf { session ->
-                                workspace is WorkspaceViewState.Loaded && session.scope.organisationId == workspace.snapshot.organisationId &&
-                                    (workspace.snapshot.categories.flatMap { it.channels } + workspace.snapshot.uncategorisedChannels).any {
-                                        it.id == session.scope.channelId && it.kind == ChannelKind.TEXT &&
-                                            it.lifecycle == WorkspaceChannelLifecycle.ACTIVE
-                                    }
-                            }, previewScope = (workspace as? WorkspaceViewState.Loaded)?.snapshot?.let { snapshot ->
-                                (snapshot.categories.flatMap { it.channels } + snapshot.uncategorisedChannels).firstOrNull {
-                                    it.kind == ChannelKind.TEXT && it.lifecycle == WorkspaceChannelLifecycle.ACTIVE
-                                }?.let { channel -> runCatching { WorkspacePreferencesScope(snapshot.organisationId, channel.id) }.getOrNull() }
-                            })
-                            SignOutBlock(onSignOut)
+                            ProfileContent(member, onRetry, onCheckAgain, onSignOut) {
+                                navigation = navigation.openDiagnostics()
+                            }
                         }
                     }
                 }
@@ -337,13 +302,31 @@ private fun ShellColumn(applyInsets: Boolean = false, content: @Composable () ->
     }
 }
 
+internal enum class ProfileSection { TITLE, MEMBER, SIGN_OUT, DIAGNOSTICS }
+
+internal fun profileSections(): List<ProfileSection> = buildList {
+    add(ProfileSection.TITLE)
+    add(ProfileSection.MEMBER)
+    add(ProfileSection.SIGN_OUT)
+    if (DeveloperDiagnostics.available) add(ProfileSection.DIAGNOSTICS)
+}
+
 @Composable
-private fun SessionHeader() {
-    val palette = LocalKoderaPalette.current
-    Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s4)) {
-        Text(stringResource(R.string.brand_name), style = NativeTypography.wordmark, color = palette.action,
-            modifier = Modifier.semantics { heading() })
-        Text(stringResource(R.string.session_title), style = NativeTypography.title, modifier = Modifier.semantics { heading() })
+private fun ProfileContent(
+    member: MemberState,
+    onRetry: () -> Unit,
+    onCheckAgain: () -> Unit,
+    onSignOut: () -> Unit,
+    onDiagnostics: () -> Unit,
+) {
+    for (section in profileSections()) {
+        when (section) {
+            ProfileSection.TITLE -> Text(stringResource(R.string.session_title), style = NativeTypography.title,
+                modifier = Modifier.semantics { heading() })
+            ProfileSection.MEMBER -> MemberGlassCard(member, onRetry, onCheckAgain)
+            ProfileSection.SIGN_OUT -> SignOutBlock(onSignOut)
+            ProfileSection.DIAGNOSTICS -> DeveloperDiagnostics.Row(onDiagnostics)
+        }
     }
 }
 
@@ -564,29 +547,13 @@ private fun MemberCard(member: MemberState, onRetry: () -> Unit, onCheckAgain: (
 }
 
 /** One status-only live region, never the channel list or its surrounding controls. */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun WorkspaceSection(
     state: WorkspaceViewState,
     onRetry: () -> Unit,
-    inviteCoordinator: ChannelInviteCoordinator? = null,
-    onCopyInviteText: ((String) -> Unit)? = null,
     onOpenChannel: ((WorkspaceChannel, String) -> Unit)? = null,
 ) {
     val palette = LocalKoderaPalette.current
-    val loadedOrganisationId = (state as? WorkspaceViewState.Loaded)?.snapshot?.organisationId
-    var workspaceSheetContext by remember(loadedOrganisationId) { mutableStateOf<ChannelInviteContext?>(null) }
-    val currentSheetContext by rememberUpdatedState(workspaceSheetContext)
-
-    DisposableEffect(loadedOrganisationId, inviteCoordinator) {
-        onDispose {
-            val active = currentSheetContext
-            if (active != null && inviteCoordinator != null) {
-                inviteCoordinator.dismissSheet(active)
-            }
-        }
-    }
-
     CielGlassCard {
         Column(
             modifier = Modifier.fillMaxWidth().padding(KoderaTokens.Space.s5),
@@ -632,125 +599,31 @@ private fun WorkspaceSection(
                         Text(stringResource(R.string.workspace_uncategorised), style = NativeTypography.emphasis,
                             modifier = Modifier.semantics { heading() })
                         for (channel in snapshot.uncategorisedChannels) {
-                            val isPrivateInternal =
-                                CommunityWorkspaceBlueprint.matchChannel(channel.name)?.visibility == CommunityChannelVisibility.PRIVATE_INTERNAL
-                            ChannelMetadata(
-                                channel = channel,
-                                organisationId = snapshot.organisationId,
-                                canInvite = inviteCoordinator != null && !isPrivateInternal,
-                                onOpenChannel = onOpenChannel,
-                                onOpenInvite = { scope ->
-                                    workspaceSheetContext = inviteCoordinator?.let {
-                                        try { it.openSheet(scope) } catch (_: ChannelInviteFailure) { null }
-                                    }
-                                },
-                            )
+                            ChannelMetadata(channel, snapshot.organisationId, onOpenChannel)
                         }
                     }
                     for (category in snapshot.categories) {
-                        val matchedCategory = CommunityWorkspaceBlueprint.matchCategory(
-                            id = category.id,
-                            name = category.name,
-                            templateKey = category.templateKey,
-                        )
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-                            verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-                        ) {
-                            Text(category.name, style = NativeTypography.emphasis, modifier = Modifier.semantics { heading() })
-                            if (matchedCategory != null) {
-                                if (matchedCategory.defaultVisibility == CommunityChannelVisibility.PRIVATE_INTERNAL) {
-                                    CielBadgePill(
-                                        label = stringResource(R.string.community_private_internal_badge),
-                                        containerColor = palette.t5Bg,
-                                        contentColor = palette.t5Fg,
-                                    )
-                                }
-                                if (matchedCategory.showsFederatedPartnerBadge) {
-                                    CielBadgePill(
-                                        label = stringResource(R.string.community_federated_badge),
-                                        containerColor = palette.tag1Bg,
-                                        contentColor = palette.tag1Fg,
-                                    )
-                                    for (partner in matchedCategory.partnerBadges) {
-                                        CielBadgePill(
-                                            label = partner.displayName,
-                                            containerColor = palette.t2Bg,
-                                            contentColor = palette.t2Fg,
-                                        )
-                                    }
-                                }
-                            }
-                        }
-                        if (matchedCategory != null) {
-                            Text(
-                                stringResource(CommunityCategoryPresentation.audienceLabelRes(matchedCategory.audience)),
-                                style = NativeTypography.caption,
-                                color = palette.ink3,
-                            )
-                        }
-                        val categoryPrivateInternal = matchedCategory?.defaultVisibility == CommunityChannelVisibility.PRIVATE_INTERNAL
+                        Text(category.name, style = NativeTypography.emphasis, modifier = Modifier.semantics { heading() })
                         for (channel in category.channels) {
-                            val isPrivateInternal = categoryPrivateInternal ||
-                                CommunityWorkspaceBlueprint.matchChannel(channel.name)?.visibility == CommunityChannelVisibility.PRIVATE_INTERNAL
-                            ChannelMetadata(
-                                channel = channel,
-                                organisationId = snapshot.organisationId,
-                                canInvite = inviteCoordinator != null && !isPrivateInternal,
-                                onOpenChannel = onOpenChannel,
-                                onOpenInvite = { scope ->
-                                    workspaceSheetContext = inviteCoordinator?.let {
-                                        try { it.openSheet(scope) } catch (_: ChannelInviteFailure) { null }
-                                    }
-                                },
-                            )
+                            ChannelMetadata(channel, snapshot.organisationId, onOpenChannel)
                         }
                     }
                 }
             }
         }
     }
-
-    val activeContext = workspaceSheetContext
-    val activeScope = inviteCoordinator?.activeScope
-    if (inviteCoordinator != null && activeContext != null && activeScope != null &&
-        inviteCoordinator.isCurrentContext(activeContext)
-    ) {
-        ChannelInviteSheet(
-            scope = activeScope,
-            coordinator = inviteCoordinator,
-            context = activeContext,
-            onDismiss = {
-                inviteCoordinator.dismissSheet(activeContext)
-                workspaceSheetContext = null
-            },
-            onCopyText = onCopyInviteText,
-        )
-    }
 }
 
-/** Plain text metadata with optional universal Matrix invitation sheet for active non-internal channels. */
+/** Only server-provided channel metadata; names carry no permissions or audience information. */
 @Composable
 private fun ChannelMetadata(
     channel: WorkspaceChannel,
     organisationId: String,
-    canInvite: Boolean = false,
     onOpenChannel: ((WorkspaceChannel, String) -> Unit)? = null,
-    onOpenInvite: ((ChannelInviteScope) -> Unit)? = null,
 ) {
     val palette = LocalKoderaPalette.current
-    val isActive = channel.lifecycle == WorkspaceChannelLifecycle.ACTIVE
-    val inviteScope = remember(organisationId, channel.id, channel.name, canInvite, channel.lifecycle) {
-        if (canInvite && isActive) {
-            CommunityCategoryPresentation.makeInviteScope(
-                organisationId = organisationId,
-                channelId = channel.id,
-                channelName = channel.name,
-            )
-        } else {
-            null
-        }
-    }
+    val presentation = channelRowPresentation(channel)
+    val isActive = presentation.isActive
     Column(
         modifier = Modifier.fillMaxWidth(),
         verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
@@ -778,7 +651,7 @@ private fun ChannelMetadata(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
                 ) {
-                    Text(channel.name, style = if (isActive) NativeTypography.emphasis else NativeTypography.body)
+                    Text(presentation.name, style = if (isActive) NativeTypography.emphasis else NativeTypography.body)
                     if (isActive && onOpenChannel != null) {
                         Text(
                             text = stringResource(R.string.workspace_open_channel_action),
@@ -796,18 +669,17 @@ private fun ChannelMetadata(
                     Text(stringResource(R.string.workspace_channel_archived), style = NativeTypography.caption, color = palette.ink3)
                 }
             }
-            if (inviteScope != null && onOpenInvite != null) {
-                OutlinedButton(
-                    onClick = { onOpenInvite(inviteScope) },
-                    modifier = Modifier.heightIn(min = KoderaTokens.Space.s10),
-                ) {
-                    Text(
-                        stringResource(R.string.invite_open_button),
-                        style = NativeTypography.caption,
-                        color = palette.accentInk,
-                    )
-                }
-            }
         }
     }
 }
+
+/** The row has no audience badges or invitation action until the server supplies those rights. */
+internal data class ChannelRowPresentation(
+    val name: String,
+    val isActive: Boolean,
+)
+
+internal fun channelRowPresentation(channel: WorkspaceChannel) = ChannelRowPresentation(
+    name = channel.name,
+    isActive = channel.lifecycle == WorkspaceChannelLifecycle.ACTIVE,
+)
