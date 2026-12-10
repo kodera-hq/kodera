@@ -1,3 +1,4 @@
+#if DEBUG
 import SwiftUI
 import UIKit
 import KoderaClient
@@ -229,3 +230,4 @@ struct ChannelInviteSheet: View {
         }
     }
 }
+#endif
