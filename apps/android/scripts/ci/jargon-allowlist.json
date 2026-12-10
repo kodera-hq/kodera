@@ -108,6 +108,13 @@
     },
     {
       "key": "community_topic_developers",
+      "language": "en",
+      "term": "api",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community_topic_developers",
       "language": "fr",
       "term": "api",
       "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",

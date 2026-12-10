@@ -201,6 +201,49 @@ with tempfile.TemporaryDirectory(prefix="jargon-selftest-") as temporary:
     for value in ["serveur d’accueil", r"serveur d\'accueil", "fédération", "fe\u0301de\u0301ration", r"local\nMatrix", "local%1$spreview", "local%1$dpreview", "local%dpreview", "local%@preview", "local%lldpreview", "local%%preview"]:
         reset(value)
         expect("normalisation " + value, 1, "uses")
+    # Percentages in prose must never consume the start of a banned word.
+    for value, lang, term in [
+        ("Contenu 100 % synchronisé", "fr", "sync"),
+        ("Batterie à 15 % dans cette version", "fr", "this_build"),
+        ("100% in this build", "en", "this_build"),
+        ("100% synced", "en", "sync"), ("100 % fédéré", "fr", "federation"),
+        ("15 % canaux actifs", "fr", "canal"), ("15 % salles actives", "fr", "room"),
+        ("15% peers nearby", "en", "peers"), ("15 % octets libres", "fr", "bytes"),
+        ("100% API compatible", "en", "api"), ("100 % aperçu local", "fr", "local_preview"),
+        ("100% local preview", "en", "local_preview"), ("% pairs", "fr", "peers"),
+        ("% octets", "fr", "bytes"), ("% fédéré", "fr", "federation"), ("%API", "en", "api"),
+        ("texte%dans cette version", "fr", "this_build"), ("text%in this build", "en", "this_build"),
+        ("text%API", "en", "api"), ("text%synced", "en", "sync"),
+    ]:
+        reset(value, lang)
+        expect("round2 percentage " + value, 1, f"[{term}]")
+    for value in ("local%1$spreview", "local%1$dpreview", "local%dpreview", "local%@preview", "local%lldpreview", "local%%preview"):
+        assert g["normalise_jargon"](value) == "local preview", value
+    if platform == "android":
+        for value, term in [(r"M\u0061trix", "matrix"), (r"home\tserver", "homeserver"),
+                            (r"local\@Matrix", "matrix"), (r"local\?Matrix", "matrix"),
+                            (r"\u0023proximity room", "room")]:
+            reset(value)
+            expect("round2 Android escape " + value, 1, f"[{term}]")
+        reset(r"\u0023proximity")
+        expect("round2 Android escaped channel")
+        assert g["normalise_jargon"](r"local\@Matrix") == "local@Matrix"
+        # Replacement values must not be decoded a second time.
+        assert g["normalise_jargon"](r"M\\u0061trix") == r"M\u0061trix"
+        assert g["normalise_jargon"](r"\u005cu0061") == r"\u0061"
+    # Acronyms remain case-sensitive and keep Unicode word boundaries.
+    for value, term in [("APIs", "api"), ("SSOs", "sso"), ("LANs", "network_acronyms")]:
+        reset(value)
+        expect("round2 acronym plural " + value, 1, f"[{term}]")
+        reset(value.lower())
+        expect("round2 acronym lowercase " + value)
+        reset("é" + value + "é")
+        expect("round2 acronym boundary " + value)
+    for space in ("\u00a0", "\u202f", "\t"):
+        for words, term in [("home server", "homeserver"), ("aperçu local", "local_preview"),
+                            ("dans cette version", "this_build")]:
+            reset(words.replace(" ", space))
+            expect("round2 Unicode whitespace " + repr(space) + words, 1, f"[{term}]")
     reset("xMatrix Matrixé #Matrix")
     expect("Unicode boundaries")
 
@@ -279,7 +322,17 @@ with tempfile.TemporaryDirectory(prefix="jargon-selftest-") as temporary:
             ("multiline directive text", f'let text = """\n#if DEBUG\n#endif\n"""\nlet a = "{key}"\n', 1),
             ("raw directive text", f'let text = #"#if DEBUG #endif"#\nlet a = "{key}"\n', 1),
             ("raw multiline directive text", f'let text = ##"""\n#if DEBUG\n#endif\n"""##\nlet a = "{key}"\n', 1),
-            ("nested block directive text", f'/* outer /* #endif */ end */\nlet a = "{key}"\n', 1),
+            ("nested block directive text", f'/* outer /* inner */\n#if DEBUG\n*/\nlet a = "{key}"\n/* #endif */\n', 1),
+            ("round2 directive block tail", f'#if DEBUG\n#endif /*\n#if DEBUG\n*/\nlet a = "{key}"\n#if DEBUG /*\n#endif\n*/\n#endif\n', 1),
+            ("round2 else block tail", f'#if false\n#else /*\n#endif\n#if DEBUG\n*/\nlet a = "{key}"\n#endif\n', 1),
+            ("round2 elseif block tail", f'#if DEBUG\n#elseif false /*\n#endif\n#if DEBUG\n*/\nlet a = "{key}"\n#endif\n', 1),
+            ("round2 DEBUG line comment", f'#if DEBUG // note\nlet a = "{key}"\n#endif\n', 0),
+            ("round2 DEBUG block comment", f'#if /* note */ DEBUG\nlet a = "{key}"\n#endif\n', 0),
+            ("round2 unterminated directive comment", '#if DEBUG\n#endif /* unterminated', 1),
+            ("round2 raw quote literal", f'let quote = #"""#\n#if DEBUG\nlet a = "{key}"\n#endif\n', 0),
+            ("round2 raw quotes hide release", f'let q1 = #"""#\nlet a = "{key}"\nlet q2 = #"""#\n#if DEBUG\nlet b = "{key}"\n#endif\n', 1),
+            ("round2 double hash quote", f'let quote = ##"""##\n#if DEBUG\nlet a = "{key}"\n#endif\n', 0),
+            ("round2 raw multiline quote content", f'let quote = #"""\n"quoted"\n#if DEBUG\n#endif\n"""#\nlet a = "{key}"\n', 1),
             ("comment only unreferenced", f'#if DEBUG\n// "{key}"\n#endif\n', 1),
             ("unterminated string", 'let a = "', 1),
             ("unterminated comment", '/* /* */', 1),
@@ -294,7 +347,7 @@ with tempfile.TemporaryDirectory(prefix="jargon-selftest-") as temporary:
         for label, text, count in fixtures:
             reset("Matrix")
             reference(key, text=text)
-            unreadable = label.startswith(("unbalanced", "unterminated"))
+            unreadable = label.startswith(("unbalanced", "unterminated", "round2 unterminated"))
             expect(label, count, "cannot read App/Fixture.swift:" if unreadable else ("[matrix]" if count else None))
         reset()
         (root / "App/Fixture.swift").write_bytes(b"let x = 1\n\xff")
@@ -326,6 +379,11 @@ with tempfile.TemporaryDirectory(prefix="jargon-selftest-") as temporary:
             ("reference in literal", f'val t = "// R.string.{key}"', "main", 1, "[matrix]"),
             ("reference in triple literal", f'val t = """/* R.string.{key} */"""', "main", 1, "[matrix]"),
             ("nested interpolation", f'val t = "${{fn("// R.string.{key}")}}"', "main", 1, "[matrix]"),
+            ("round2 raw quote run", 'val s = """hello "world""""', "main", 0, None),
+            ("round2 raw quote run hides reference", f'val a = """foo"""" + """/*"""\nval leaked = R.string.{key}\nval b = """*/""""""', "main", 1, "[matrix]"),
+            ("round2 raw quote run hides lookup", 'val a = """foo"""" + """/*"""\nval hidden = resources.getIdentifier("secret", "string", pkg)\nval b = """*/""""""', "main", 1, "getIdentifier("),
+            ("round2 escaped newline", 'val s = "unterminated\\\nnext"', "main", 1, "cannot read app/src/main/kotlin/Fixture.kt:1:"),
+            ("round2 escaped character newline", "val c = '\\\nnext'", "main", 1, "cannot read app/src/main/kotlin/Fixture.kt:1:"),
             ("release source", f'R.string.{key}', "release", 1, "[matrix]"),
             ("plurals reference", f'R.plurals.{key}', "main", 1, "[matrix]"),
             ("array reference", f'R.array.{key}', "main", 1, "[matrix]"),
@@ -350,6 +408,21 @@ with tempfile.TemporaryDirectory(prefix="jargon-selftest-") as temporary:
         reset()
         write(root / "app/src/main/res/values/strings.xml", '<resources><plurals name="count"><item quantity="one">Matrix</item><item quantity="other">Matrix</item></plurals><string-array name="choices"><item>BLE</item></string-array></resources>')
         expect("plurals and array items deduplicate", 2, "[matrix]")
+        for source_set in ("main", "release", "staging"):
+            for folder in ("values", "values-en", "values-fr", "values-night", "values-fr-rCA", "values-b+en+US"):
+                for filename in ("strings.xml", "arrays.xml", "extra.xml"):
+                    reset()
+                    path = root / f"app/src/{source_set}/res/{folder}/{filename}"
+                    write(path, '<resources><item type="string" name="extra_copy">Matrix</item></resources>')
+                    expect("round2 item catalogue " + str(path.relative_to(root)), 1, "extra_copy")
+                    write(path, '<resources><string name="extra_copy">Matrix</string></resources>')
+                    expect("round2 string catalogue " + str(path.relative_to(root)), 1, "extra_copy")
+                    write(path, '<resources><plurals name="extra_copy"><item quantity="other">Matrix</item></plurals><string-array name="extra_array"><item>BLE</item></string-array></resources>')
+                    expect("round2 nested catalogue " + str(path.relative_to(root)), 2, "[matrix]")
+        for source_set in ("debug", "test", "androidTest"):
+            reset()
+            write(root / f"app/src/{source_set}/res/values/arrays.xml", '<resources><string-array name="extra_copy"><item>Matrix</item></string-array></resources>')
+            expect("round2 nonrelease catalogue " + source_set)
         # Exercise the unchanged icon guard together with the optional colour.
         reset()
         shutil.copytree(source / "app/src/main/res", root / "app/src/main/res", dirs_exist_ok=True)
@@ -379,7 +452,7 @@ with tempfile.TemporaryDirectory(prefix="jargon-selftest-") as temporary:
         identity = (e["key"], e["language"], e["term"])
         expect("remove seed " + str(identity), 1, hits[identity],
                gate=lambda r: g["jargon_allowlist"](r, keys, terms, hits))
-    assert cases == (161 if platform == "ios" else 160) + len(seed), ("jargon case coverage changed", cases)
+    assert cases == (209 if platform == "ios" else 374) + len(seed), ("jargon case coverage changed", cases)
     print(f"jargon self-test passed: {cases} cases; 35 term pairs; {len(seed)} independent seed removals")
 JARGON_TESTS
 }

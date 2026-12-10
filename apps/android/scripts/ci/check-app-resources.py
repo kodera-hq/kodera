@@ -860,10 +860,44 @@ def jargon_terms(root):
     return terms
 
 
-def normalise_jargon(value):
+def android_resource_text(value):
+    """Decode Android resource escapes once, before normalising visible text."""
+    escapes = {"n": "\n", "t": "\t", "r": "\r", "b": "\b", "f": "\f",
+               "'": "'", '"': '"', "\\": "\\", "@": "@", "?": "?"}
+
+    def decode(match):
+        escaped = match[1]
+        if escaped.startswith("u"):
+            return chr(int(escaped[1:], 16))
+        return escapes.get(escaped, escaped)
+
+    return re.sub(r"\\(u[0-9a-fA-F]{4}|.)", decode, value)
+
+
+def normalise_jargon(value, *, placeholders=True):
+    value = android_resource_text(value)
     value = unicodedata.normalize("NFC", value).replace("’", "'")
-    value = value.replace(r"\'", "'").replace(r'\"', '"').replace(r"\n", "\n")
-    return re.sub(r"%(?:%|(?:\d+\$)?[-+ #0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztL])?[@diuoxXfFeEgGaAcsp])", " ", value)
+    # Collapse Unicode spacing, including NBSP and narrow NBSP in prose.
+    value = " ".join(value.split())
+    if not placeholders:
+        return value
+
+    def placeholder(match):
+        token = match.group()
+        if token in ("%%", "%@") or re.match(r"%\d+\$", token):
+            return " "
+        prefix = value[:match.start()]
+        # A number followed by % is prose. A conversion attached to a word is
+        # ambiguous unless it is embedded between words (local%dpreview).
+        if re.search(r"\d\s*$", prefix):
+            return token
+        if (match.end() < len(value) and value[match.end()].isalpha()
+                and (not prefix or not prefix[-1].isalpha())):
+            return token
+        return " "
+
+    # Space is deliberately not a printf flag here: "% pairs" is prose.
+    return re.sub(r"%(?:%|(?:\d+\$)?[-+#0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztL])?[@diuoxXfFeEgGaAcsp])", placeholder, value)
 
 
 def jargon_matches(values, debug_only, terms):
@@ -872,13 +906,19 @@ def jargon_matches(values, debug_only, terms):
     for key, language, where, value in values:
         if key in debug_only:
             continue
-        value = normalise_jargon(value)
+        # Keep visible prose as well: even an ambiguous embedded % conversion
+        # must not erase a word. The stripped form finds words split by formats.
+        candidates = (normalise_jargon(value, placeholders=False), normalise_jargon(value))
         for term in terms:
             if language not in term["languages"]:
                 continue
             for pattern in term["patterns"]:
-                match = re.search(r"(?<![\w#])(?:" + pattern + r")(?![\w])", value,
-                                  0 if term["case_sensitive"] else re.IGNORECASE)
+                # Preserve acronym case while admitting ordinary plural suffixes.
+                if term["case_sensitive"] and not pattern.endswith(("s", "s?")):
+                    pattern = "(?:" + pattern + ")s?"
+                matches = (re.search(r"(?<![\w#])(?:" + pattern + r")(?![\w])", candidate,
+                                     0 if term["case_sensitive"] else re.IGNORECASE) for candidate in candidates)
+                match = next((found for found in matches if found), None)
                 if match:
                     hits.setdefault((key, language, term["id"]),
                                     f'{where}: {key.removeprefix("InfoPlist:")} ({language}) uses "{match.group()}" [{term["id"]}]: {term["reason"]}')
@@ -931,15 +971,31 @@ def jargon_findings(root):
 
 def jargon_catalogues(root):
     keys, values = set(), []
-    for folder, language in (("values", "fr"), ("values-en", "en")):
-        where = f"res/{folder}/strings.xml"
-        for entry in read_xml(root / "app/src/main" / where):
-            if entry.tag not in ("string", "plurals", "string-array"):
+    src = root / "app/src"
+    # Any non-debug, non-test source set may contribute to a release variant.
+    # Inspect all values XML names, since Android permits strings in any file.
+    for path in sorted(src.glob("*/res/values*/*.xml")):
+        source_set = path.relative_to(src).parts[0]
+        if source_set == "debug" or source_set.startswith(("test", "androidTest")):
+            continue
+        folder = path.parent.name
+        locale = re.search(r"(?:^|-)(en|fr)(?:-|$)|(?:^|-)b\+(en|fr)(?:\+|$)", folder)
+        language = next((part for part in locale.groups() if part), None) if locale else None
+        # Unrecognised locales are checked against both policies, rather than
+        # silently dropping their text. Unqualified values are French defaults.
+        qualified = re.search(r"-(?:[a-z]{2,3}(?:-|$)|b\+)", folder)
+        languages = (language,) if language else (("en", "fr") if qualified else ("fr",))
+        relative = path.relative_to(src / source_set)
+        where = str(relative) if source_set == "main" else f"{source_set}/{relative}"
+        for entry in read_xml(path):
+            scalar = entry.tag == "string" or (entry.tag == "item" and entry.get("type") == "string")
+            if not scalar and entry.tag not in ("plurals", "string-array"):
                 continue
             key = entry.get("name")
             keys.add(key)
-            nodes = [entry] if entry.tag == "string" else entry.findall("item")
-            values.extend((key, language, where, "".join(node.itertext())) for node in nodes)
+            nodes = [entry] if scalar else entry.findall("item")
+            values.extend((key, language, where, "".join(node.itertext()))
+                          for language in languages for node in nodes)
     return keys, values
 
 
@@ -989,9 +1045,17 @@ def kotlin_without_comments(text, path):
         i += len(quote)
         while i < len(text):
             if text.startswith(quote, i):
-                i += len(quote)
+                if quote == '"""':
+                    # Kotlin closes at the final three quotes in a quote run;
+                    # earlier quotes in that run belong to the raw string.
+                    while i < len(text) and text[i] == '"':
+                        i += 1
+                else:
+                    i += len(quote)
                 return True
             if quote != '"""' and text[i] == "\\":
+                if i + 1 >= len(text) or text[i + 1] in "\r\n":
+                    fail()
                 i += 2
             elif quote != "'" and text.startswith("${", i):
                 i += 2

@@ -886,10 +886,30 @@ def jargon_terms(root):
     return terms
 
 
-def normalise_jargon(value):
-    value = unicodedata.normalize("NFC", value).replace("’", "'")
+def normalise_jargon(value, *, placeholders=True):
     value = value.replace(r"\'", "'").replace(r'\"', '"').replace(r"\n", "\n")
-    return re.sub(r"%(?:%|(?:\d+\$)?[-+ #0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztL])?[@diuoxXfFeEgGaAcsp])", " ", value)
+    value = unicodedata.normalize("NFC", value).replace("’", "'")
+    # Collapse Unicode spacing, including NBSP and narrow NBSP in prose.
+    value = " ".join(value.split())
+    if not placeholders:
+        return value
+
+    def placeholder(match):
+        token = match.group()
+        if token in ("%%", "%@") or re.match(r"%\d+\$", token):
+            return " "
+        prefix = value[:match.start()]
+        # A number followed by % is prose. A conversion attached to a word is
+        # ambiguous unless it is embedded between words (local%dpreview).
+        if re.search(r"\d\s*$", prefix):
+            return token
+        if (match.end() < len(value) and value[match.end()].isalpha()
+                and (not prefix or not prefix[-1].isalpha())):
+            return token
+        return " "
+
+    # Space is deliberately not a printf flag here: "% pairs" is prose.
+    return re.sub(r"%(?:%|(?:\d+\$)?[-+#0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztL])?[@diuoxXfFeEgGaAcsp])", placeholder, value)
 
 
 def jargon_matches(values, debug_only, terms):
@@ -898,13 +918,19 @@ def jargon_matches(values, debug_only, terms):
     for key, language, where, value in values:
         if key in debug_only:
             continue
-        value = normalise_jargon(value)
+        # Keep visible prose as well: even an ambiguous embedded % conversion
+        # must not erase a word. The stripped form finds words split by formats.
+        candidates = (normalise_jargon(value, placeholders=False), normalise_jargon(value))
         for term in terms:
             if language not in term["languages"]:
                 continue
             for pattern in term["patterns"]:
-                match = re.search(r"(?<![\w#])(?:" + pattern + r")(?![\w])", value,
-                                  0 if term["case_sensitive"] else re.IGNORECASE)
+                # Preserve acronym case while admitting ordinary plural suffixes.
+                if term["case_sensitive"] and not pattern.endswith(("s", "s?")):
+                    pattern = "(?:" + pattern + ")s?"
+                matches = (re.search(r"(?<![\w#])(?:" + pattern + r")(?![\w])", candidate,
+                                     0 if term["case_sensitive"] else re.IGNORECASE) for candidate in candidates)
+                match = next((found for found in matches if found), None)
                 if match:
                     hits.setdefault((key, language, term["id"]),
                                     f'{where}: {key.removeprefix("InfoPlist:")} ({language}) uses "{match.group()}" [{term["id"]}]: {term["reason"]}')
@@ -1039,7 +1065,10 @@ class SwiftReferences:
         quote_at = start + hashes
         if quote_at == len(self.text) or self.text[quote_at] != '"':
             return False
-        quote = '"""' if self.text.startswith('"""', quote_at) else '"'
+        # A Swift multiline opener must be followed by a newline. In #"""#
+        # the first quote opens a single-line raw string containing one quote.
+        multiline = re.match(r'"""[ \t]*\r?\n', self.text[quote_at:])
+        quote = '"""' if multiline else '"'
         self.advance(hashes + len(quote))
         closing, escape = quote + "#" * hashes, "\\" + "#" * hashes
         content, interpolated = [], False
@@ -1085,20 +1114,29 @@ class SwiftReferences:
                 continue
             c = self.text[self.i]
             if c == "#" and self.first and not interpolation:
-                end = self.text.find("\n", self.i)
-                end = len(self.text) if end < 0 else end
-                directive = re.fullmatch(r"#(if|elseif|else|endif)\b(.*)", self.text[self.i:end])
+                directive = re.match(r"#(if|elseif|else|endif)\b", self.text[self.i:])
                 if directive:
-                    kind, condition = directive.groups()
+                    kind = directive[1]
+                    self.advance(len(directive[0]))
+                    # Lex the tail too: comments may open on a directive line,
+                    # span lines, and contain text that looks like directives.
+                    line, condition = self.line, []
+                    while self.i < len(self.text) and self.line == line and self.text[self.i] != "\n":
+                        if self.comment():
+                            condition.append(" ")
+                        elif self.string():
+                            condition.append("<literal>")
+                        else:
+                            condition.append(self.text[self.i])
+                            self.advance()
                     if kind == "if":
-                        self.frames.append(condition.strip() == "DEBUG")
+                        self.frames.append("".join(condition).strip() == "DEBUG")
                     elif not self.frames:
                         self.fail()
                     elif kind == "endif":
                         self.frames.pop()
                     else:
                         self.frames[-1] = False
-                    self.advance(end - self.i)
                     continue
             if interpolation:
                 if c == "(":
