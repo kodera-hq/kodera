@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep unsent messages available when reopening a channel during the same session, with Try again, Delete and clear connection guidance. Clear them when the session ends or changes.
+
 - Keep the app dark on a phone set to light mode, from the launch window through every screen, with light status and navigation bar icons.
 
 - Keep sign-out directly below the member card, move preview cards into development-only diagnostics, and remove the fixed Community channel list, audience badges and channel Invite buttons.

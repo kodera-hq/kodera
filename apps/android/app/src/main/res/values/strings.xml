@@ -407,4 +407,11 @@
     <string name="diagnostics_title">Diagnostics développeur</string>
     <string name="diagnostics_notice">Visible uniquement dans les versions de développement.</string>
     <string name="diagnostics_back">Retour</string>
+    <string name="conversation_failed_status">Non envoyé</string>
+    <string name="conversation_failed_retry">Réessayer</string>
+    <string name="conversation_failed_delete">Supprimer</string>
+    <string name="conversation_failed_offline_hint">Réessayez quand la connexion revient.</string>
+    <string name="conversation_failed_blocked_hint">Ce message ne peut plus être envoyé ici. Vous pouvez le supprimer.</string>
+    <string name="conversation_failed_deleted">Message non envoyé supprimé.</string>
+    <string name="conversation_failed_actions">Actions pour le message non envoyé</string>
 </resources>
