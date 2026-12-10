@@ -1,6 +1,6 @@
 # B1 implementation plan: Matrix session exchange (SRV-ADR-0027)
 
-Status: Proposed. This plan splits [SRV-ADR-0027](../../apps/server/docs/adr/0027-matrix-session-exchange-for-native-clients.md) into slices. Nothing it describes is implemented. SRV-ADR-0027 is itself `Proposed`: its Rollout step 1 (acceptance) comes before any flag can be turned on. The repository's issues and GitHub Project hold the roadmap.
+Status: Proposed. This plan splits [SRV-ADR-0027](../../apps/server/docs/adr/0027-matrix-session-exchange-for-native-clients.md) into slices. Nothing it describes is implemented. SRV-ADR-0027 was accepted on 2026-12-10 (its Rollout step 1), with the deviations and rulings of §5. The repository's issues and GitHub Project hold the roadmap.
 
 Every slice:
 
@@ -572,7 +572,7 @@ Wave 2:             C3 (after C1) | A2a (after A1) | M2 (after M0) | FL2 (after 
 Wave 3:             C4 (after C1, C3) | A2b (after A2a)
 Wave 4:             A3 (after A2b) | M3 (after M1, M2, A2b) | IO2, AN2, DK2 (after K1, C4 and their wave-1/2 slice)
 Wave 5:             A4 (after A3, C3) | I1b (after I1, A3) | IO3, AN3, DK3
-Wave 6:             E1 (after C2, C4, A4; ADR Accepted) | I1-CI | IO4 (after IO3 and the extension target)
+Wave 6:             E1 (after C2, C4, A4; ADR Accepted) | I1-CI | IO4 (after IO3 and the extension target; B2's gate, §5)
 Lab gate ->         FL4 (after E1, FL1-FL3; ADR Accepted) -> I2 on the lab
 Staging gate ->     FL5: the staging cell, then production tenant by tenant
 ```
@@ -592,7 +592,7 @@ Staging gate ->     FL5: the staging cell, then production tenant by tenant
   - `apps/server/CHANGELOG.md`;
   - `apps/server/Dockerfile`: M0, then M3;
   - `apps/web/src/auth/` and the web messages: DK2 only, after C4.
-- **Merge before acceptance** (decision 1, corrected reading in §5): only **dark** slices. The live slices (C2, C3, C4, A3, A4, M0, M1, IO1, AN1, IO3, AN3, DK3) wait for ADR-0027 `Accepted` unless a ruling says otherwise (§5, open question 1).
+- **Merge before acceptance** (decision 1, corrected reading in §5): only **dark** slices. The live slices (C2, C3, C4, A3, A4, M0, M1, IO1, AN1, IO3, AN3, DK3) waited for ADR-0027 `Accepted`. It was accepted on 2026-12-10, so they may now merge, each once its own dependencies have merged.
 
 ### Release floor (binds the flag to running code)
 
@@ -605,11 +605,11 @@ Staging gate ->     FL5: the staging cell, then production tenant by tenant
 
 ### Lab gate (before FL4 delivers the flag to the lab)
 
-ADR-0027 `Accepted`; K1, C1 to C4, A1 to A4, M0 to M3, FL1 to FL3, I1 and I1b merged and green; open decisions 5 and 6 closed by the Fleet owner; the lab VM running images at or above the lab floor; and every row of the table below marked "lab" proven. Fleet confirms each interface of §1 on the lab VM.
+ADR-0027 `Accepted`; K1, C1 to C4, A1 to A4, M0 to M3, FL1 to FL3, I1 and I1b merged and green; decisions 5 and 6 (closed on 2026-12-10, §5) implemented by FL1 and FL2; the lab VM running images at or above the lab floor; and every row of the table below marked "lab" proven. Fleet confirms each interface of §1 on the lab VM.
 
 ### Staging gate (before FL5 delivers the flag to any VM outside the lab)
 
-The flag reaches no VM outside the lab until **I1, I1b, I2 and every client slice** (R1, IO1 to IO4, AN1 to AN3, DK1 to DK3) are merged and green, **I1-CI is merged and its job green in CI**, **the Fleet-side Synapse pin parity check passes**, each receiving VM runs images at or above the staging floor, and **every IC-1 to IC-16 has each of its proofs below passing**. The manual staging rows (§4) then run on the staging cell before any production tenant.
+The flag reaches no VM outside the lab until **I1, I1b, I2 and every client slice** (R1, IO1 to IO3, AN1 to AN3, DK1 to DK3; IO4 is gated with B2, §5) are merged and green, **I1-CI is merged and its job green in CI**, **the Fleet-side Synapse pin parity check passes**, each receiving VM runs images at or above the staging floor, and **every IC-1 to IC-16 has each of its proofs below passing**. The manual staging rows (§4) then run on the staging cell before any production tenant.
 
 | IC | Proofs | Gate |
 |---|---|---|
@@ -621,26 +621,27 @@ The flag reaches no VM outside the lab until **I1, I1b, I2 and every client slic
 | IC-6 | A2a (three causes → `unavailable` within 10 minutes; realm-disable finding recorded) | lab |
 | IC-7 | M2 (service); M3 (edge-set address forwarded to Synapse); FL3 (edge); I1 (Synapse's count); I2 (a client-supplied header moves neither count) | I2: staging; the rest: lab |
 | IC-8 | M1 (including 24 hours stale, then `503`) | lab |
-| IC-9 | R1 (binding); IO1, AN1, DK1 (backup and sync exclusion, restore check); IO3, AN3, DK3 (the intent); IO4 (extension items); the manual restore row (§4) | staging; the manual restore row: production (it runs on the staging cell before any production tenant) |
-| IC-10 | IO3, AN3, DK3 (offline sign-out completed at next start); IO4 (claim before sign-out) | staging |
+| IC-9 | R1 (binding); IO1, AN1, DK1 (backup and sync exclusion, restore check); IO3, AN3, DK3 (the intent); IO4 (extension items, at B2's gate); the manual restore row (§4) | staging; the manual restore row: production (it runs on the staging cell before any production tenant) |
+| IC-10 | IO3, AN3, DK3 (offline sign-out completed at next start); IO4 (claim before sign-out, at B2's gate) | staging |
 | IC-11 | M2, M3, A2a, A2b, A3 (per-process captures); FL3 (edge marker); I2 (all three under one marker) | per-process: lab; I2: staging |
 | IC-12 | A1 (localpart rule); A2a, A2b (`KDR` pattern, `sign_out` resolves as `admit`); A3 (full pattern in ledger-loss recovery) | lab |
 | IC-13 | A3 (unavailable while failing; the 24-hour case with the chain refreshing); A4 (reported within one pass); C3 (recorded and surfaced) | lab |
 | IC-14 | A3 (logic); I1b (kill before the answer, restart, re-sweep) | lab |
 | IC-15 | I1 (real `/logout` past the refresh lapse); IO3, AN3, DK3 (offline replay 25 hours later). If I1's case fails at the pinned version, the push gateway rejecting the pushkey (B2) is the fallback, and the staging gate waits for it | staging |
 | IC-16 | I1 (shared pushkey, old call last); IO3, AN3, DK3 (drop rule, replay scope, pusher re-set at start) | staging |
+| IC-17 | I1 (two exchanges of one installation, the second past the refresh lapse: one `device_id`, one Synapse device, the first session's keys kept); IO3, AN3, DK3 (the vault keeps the `installation_id` across re-exchange; keys set up again after a sweep) | staging |
 
 ## 4. Needs a human
 
 | Item | Who | Why |
 |---|---|---|
-| ADR-0027 moved to `Accepted` (Rollout step 1), with the deviations listed in §5 | Founder, on the API and security seats' review with Fleet's confirmation | E1, FL4, FL5 and the live slices wait for it (decision 1) |
+| ~~ADR-0027 moved to `Accepted` (Rollout step 1), with the deviations listed in §5~~ Done on 2026-12-10 | Founder, on the API and security seats' review with Fleet's confirmation | E1, FL4, FL5 and the live slices waited for it (decision 1) |
 | Production deploys: the Core releases with C1, C2, C3, C4 and E1 migrations (C3 before any agent carrying A4); the Core image carrying `service_http/` and `matrix_session/`; Fleet's converge of the tenant profile, the agent and the edge on every operated tenant | Operator | Agents never deploy to production. Staging deploys follow the owner's standing deployment rules |
 | Turning the flag on and recording the client-API host: lab, then the staging cell, then each production tenant | Operator, through E1's command | An operator-only operation by design |
 | Widening FL4's allowlist (FL5): staging cell, then each production tenant | Operator with the Fleet owner, after the staging gate | Delivery outside the lab is a human decision |
 | E1's stop override for a tenant whose VM is gone | Operator, reviewed by the security seat | The only path around the IC-2 report |
 | **Signing key** | Nobody by hand | The ADR rule holds: the private key is generated on the VM by Fleet's converge, never leaves it and is never backed up. Nothing of the key goes to any secret store, vault or repository (decision 2). Any copy of the VM regenerates it. Rotation is a runbook step a person runs, without handling the private half (FL2) |
-| Open decisions 5 and 6 | Fleet owner | They shape FL1 and FL2. They block no slice of this repository, but they must be closed before the lab gate |
+| ~~Open decisions 5 and 6~~ Closed on 2026-12-10 (§5) | Fleet owner | They shape FL1 and FL2 |
 | The release floor for each gate, and the running-digest check before each delivery (§3) | Operator, with the Fleet owner | The flag must never reach a VM running images older than the gate's merged, green slices |
 | The ledger marker and its rewrite in every restore, clone and move procedure, and whether a provider volume snapshot can bypass that procedure (FL2) | Fleet owner | A copied VM must never keep a ledger that matches its key |
 | A possible new dependency: Synapse's JWT login extra in the pinned image | Fleet, API seat | ADR open question 1. I1 decides it. If it is missing, the image or the pin changes, which is a supply-chain change |
@@ -657,25 +658,31 @@ These decisions were recorded on 2026-12-09. Each can be revisited before the sl
 2. **The signing key.** The merged ADR prevails. The private key is generated on the VM, never leaves it and is never backed up. Nothing of the key goes to any secret store or vault.
 3. **The client-API host.** C1 adds the field. E1's operator writes it, validated: `https` and a host equal to or under the tenant's own `server_name`. A read-back from Fleet is later hardening, not a v1 slice.
 4. **The agent → Core channel.** The narrow `exchange-status` operation (C3, A4). No full heartbeat in B1.
-5. **The `matrix-session` process identity.** The agent's peer check needs `matrix-session` to run under an identity no other process on the VM shares; a dedicated user ID is preferred. **Open:** Fleet owner's decision. It does not block this repository's slices: A1 and A2a take the accepted peer identity as configuration.
-6. **The public key in Synapse's configuration.** Fleet decides how the public key is supplied. I1 reports whether the pinned Synapse accepts a file form. **Open:** Fleet, after I1.
+5. **The `matrix-session` process identity.** The agent's peer check needs `matrix-session` to run under an identity no other process on the VM shares; a dedicated user ID is preferred. **Decided on 2026-12-10:** a dedicated user ID for `matrix-session`. A1 and A2a take it as configuration.
+6. **The public key in Synapse's configuration.** Fleet decides how the public key is supplied. I1 reports whether the pinned Synapse accepts a file form. **Decided on 2026-12-10:** a file, if I1 confirms that the pinned Synapse accepts it. Otherwise the key is given inline, as an exception limited to one `PUBLIC KEY` PEM block, held by a self-test.
 7. **E1's entry point.** An operator management command in v1, with no contract change.
 8. **Room-access internals.** Extract a small shared module first (M0). No service imports another's private names.
 9. **Synapse pin parity.** A parity check lives on the Fleet side, which can read this public repository.
 10. **I1.** Locally first, with evidence. A CI job is a separate slice (I1-CI), reviewed like code.
 11. **Fleet detail.** This repository is public. The plan describes Fleet work by interface and contract only; Fleet keeps its paths and the state of its infrastructure privately.
 
-### Deviations from SRV-ADR-0027's text, for its deciders
+### Deviations from SRV-ADR-0027's text
+
+Accepted with the ADR on 2026-12-10 and folded into its text.
 
 - **The host's origin** (decision 3): the ADR says the host is "recorded when the tenant was provisioned". This plan has the operator record it at enablement, validated against `server_name`.
 - **The problem-type registry** (K1): the ADR says the four types go in CONVENTIONS §6. §6 is Core's registry and must equal Core's enum, so they get their own section, as the Agent API's do.
 - **The advertised URL** (C4): `null` also while the agent's latest report is not serving or is stale. This is stricter than the ADR and keeps a token from being sent to an edge with no route and no redaction. Fleet reads the desired state from a separate read-only `Tenant.matrix_session_exchange`, so withholding the URL never withholds delivery.
 - **Confirmed stopped** (C1, C3): defined as a first not-serving report at least 15 minutes old, with a recent not-serving report and no later serving one, both timed on Core's clock at receipt, plus an audited override for a VM that is gone, which keeps the 15-minute floor. The rule covers deleted tenants of the realm.
 
+### Rulings on acceptance (2026-12-10)
+
+1. **Live slices before acceptance:** moot, since the ADR is accepted.
+2. **IO4 joins B2's gate.** iOS exchanges no `notifications` session until the notification service extension ships. IO4 leaves B1's staging gate and joins the gate of the release that adds the extension (B2).
+3. **IO1 and AN1 migrate the vault at first open,** as the ADR says. They are live slices.
+4. **Decisions 5 and 6** are closed above.
+5. **A stable `device_id` (ADR IC-17).** Native clients encrypt end to end in v1, so a re-exchange must keep the installation's Matrix device. I1 proves it on the pinned Synapse, together with IC-16. IO3, AN3 and DK3 prove the client side.
+
 ### Still open
 
-1. Should any live slice (C2, C3, C4, A3, A4, M0, M1, IO1, AN1, IO3, AN3, DK3) merge before acceptance? M0 and M1 are refactors meant to change nothing; C2 is wanted by the ADR whatever happens to the exchange.
-2. IO4 depends on the notification service extension target, which belongs to the push work (B2). The staging gate includes IO4, so staging waits for that target. The alternative: iOS exchanges no `notifications` session until the extension ships, and IO4 joins the gate of the release that adds the extension.
-3. IO1 and AN1 migrate the vault at first open on every installation, as the ADR says, which makes them live. A lazy migration, run when the first exchanged session is stored, would keep them dark. That is a choice for the ADR's deciders.
-4. Decisions 5 and 6 (Fleet owner); ADR-0027 `Accepted` (founder).
-5. ADR open questions: 1 and 2 are answered by I1; 3 and 4 by the staging observation (§4).
+1. ADR open questions: 1 and 2 are answered by I1; 3 and 4 by the staging observation (§4).

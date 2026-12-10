@@ -1,10 +1,24 @@
 # ADR-0027: Matrix session exchange for native clients
 
-**Status:** Proposed
+**Status:** Accepted
 **Owner:** API seat
-**Deciders:** the API seat and the security seat, on the mobile V1 plan's decision DP-B1 (backend contract B1). Fleet confirms the deployment, key-handling and agent consequences before acceptance.
+**Deciders:** the API seat and the security seat, on the mobile V1 plan's decision DP-B1 (backend contract B1). Fleet confirms the deployment, key-handling and agent consequences before acceptance. Accepted on 2026-12-10 by the product owner, on the API and security seats' review and with the Fleet owner's answers on the service's process identity and the public key, with the changes in "Acceptance" below.
 
-**Upon acceptance, partly supersedes [ADR-0018](0018-messaging-and-audio-rooms-in-the-pilot.md)** for two points only: its "Registration closed" bullet gains a second sign-in path that still derives from the organisation's realm (this record), and its revisit trigger "native apps need Matrix Authentication Service" is answered by this record instead. ADR-0018 stays in force for everything else.
+**Partly supersedes [ADR-0018](0018-messaging-and-audio-rooms-in-the-pilot.md)** for two points only: its "Registration closed" bullet gains a second sign-in path that still derives from the organisation's realm (this record), and its revisit trigger "native apps need Matrix Authentication Service" is answered by this record instead. ADR-0018 stays in force for everything else.
+
+## Acceptance
+
+Accepted on 2026-12-10 with these changes, each folded into the text below:
+
+- **The client-API host is recorded at enablement.** The operator records it when turning the exchange on for a tenant. Core validates it: `https`, and a host equal to or under the tenant's `server_name`.
+- **The problem types have their own registry section.** The service's four `type` values are registered in their own section, as the Agent API's are. `docs/api/CONVENTIONS.md` §6 stays Core's registry and keeps matching Core's enum.
+- **No URL while the service is not serving.** `matrix_session_exchange_url` is also `null` while the agent's latest exchange-status report is not "serving", or is stale. No token is sent to an edge that has no route.
+- **"Confirmed stopped" is defined (IC-2).** A tenant is confirmed stopped when its first not-serving report is at least 15 minutes old, a recent report is still not-serving and no later report is serving. Both reports are timed on Core's clock when received. For a VM that is gone, an audited operator override stands in for the reports and keeps the 15-minute floor. The rule covers the realm's deleted tenants.
+- **The iOS `notifications` session ships with push (B2).** It is not part of this record's staging gate. Until the notification service extension ships, iOS exchanges no `notifications` session.
+- **The vault migrates on first launch,** as "Consequences" says, not lazily.
+- **The service runs under its own process identity.** `matrix-session` gets a dedicated user ID that no other process on the VM shares. The agent's peer check relies on it.
+- **The public key is given to Synapse as a file,** if the pinned Synapse accepts that form (open question 1's test settles it). Otherwise it is given inline. That exception is limited to one `PUBLIC KEY` PEM block, and a self-test enforces the limit.
+- **The `device_id` is stable across re-exchanges (IC-17).** Native clients encrypt end to end in v1, and a device's encryption keys belong to its Matrix device. A re-exchange must therefore land on the same device.
 
 ## Context
 
@@ -52,7 +66,7 @@ The client sends the ID token returned by a refresh it forces for this one reque
 
 ### Where the client sends it: only where Core says
 
-- **Core advertises the URL.** The `Tenant` resource gains a read-only `matrix_session_exchange_url`, `null` unless the exchange is on for that tenant, the tenant meets the scope above, and Core has recorded a member set for its organisation. Its value is `https://{the tenant's Matrix client-API host}/_kodera/matrix/session`, written by Core from the host recorded when the tenant was provisioned, never from `.well-known` or from `server_name` alone. The sign-out endpoint is that URL followed by `/sign-out`.
+- **Core advertises the URL.** The `Tenant` resource gains a read-only `matrix_session_exchange_url`, `null` unless the exchange is on for that tenant, the tenant meets the scope above, Core has recorded a member set for its organisation, and the agent's latest exchange-status report says the service is serving and is not stale. Its value is `https://{the tenant's Matrix client-API host}/_kodera/matrix/session`, written by Core from the host the operator records when turning the exchange on (`https`, a host equal to or under the tenant's `server_name`), never from `.well-known` or from `server_name` alone. The sign-out endpoint is that URL followed by `/sign-out`.
 - **The client uses that URL and nothing else.** It reads it from its authenticated `getTenant` or `listTenants` answer and also checks it: `https`, the default port, no user information, query or fragment, on `server_name` or a host under it. **When the field is `null` or absent, or fails that check, the client sends no credential anywhere** and uses the interactive path where it works ("Availability and fallback").
 - **The request follows no redirect and uses no proxy.** An advertised endpoint that answers outside this contract (a `3xx`, a `404` or `405`, or a `502`, `503` or `504` that persists through the client's back-off, "Availability and fallback") is treated as unavailable. The credential then reached only the tenant's own edge, where it is valid nowhere else.
 
@@ -193,7 +207,7 @@ Each item keeps the interactive path, or the behaviour of today, until a follow-
 
 ## API contract
 
-The service is not part of the Core contract, as room-access is not. Once implemented, this fragment becomes its own contract file under `packages/api-contract/`. Its errors are RFC 9457 problem documents (`application/problem+json`) with `request_id` and `X-Request-Id`. Its new `type` values (`account-not-ready`, `access-ended`, `exchange-unavailable`, `header-too-large`) are added to `docs/api/CONVENTIONS.md` §6 when the contract file lands.
+The service is not part of the Core contract, as room-access is not. Once implemented, this fragment becomes its own contract file under `packages/api-contract/`. Its errors are RFC 9457 problem documents (`application/problem+json`) with `request_id` and `X-Request-Id`. Its new `type` values (`account-not-ready`, `access-ended`, `exchange-unavailable`, `header-too-large`) are registered in their own section when the contract file lands, as the Agent API's are. They are not added to `docs/api/CONVENTIONS.md` §6, which must equal Core's enum.
 
 **Core contract change:** `Tenant` gains `matrix_session_exchange_url: {type: [string, 'null'], format: uri, readOnly: true}`, described as above.
 
@@ -428,7 +442,7 @@ components:
 
 ## Rollout
 
-1. **This record accepted** by the API and security seats, with Fleet's confirmation.
+1. **This record accepted** by the API and security seats, with Fleet's confirmation. Done on 2026-12-10.
 2. **Core** (the `Tenant` field, the flag and its constraint, the member set on a first owner's claim and on flag enablement), **the agent socket, the service, the generator and the edge** land with the flag off, with the tests below green in CI.
 3. **Lab:** the flag on; native debug builds exchange against it.
 4. **Staging cell first:** one dedicated-realm staging tenant on `staging.kodera.io` with the flag on. Observed there: success rate, p95 latency, counts of `409`, `429` and `503`, every revocation row exercised by hand including a sign-out during an exchange, a sign-out in the fallback state and after a flag rollback, the staleness sweep removing a device left unused for 24 hours, the rate at which background re-exchange runs on each platform, and a build upgraded over an existing grant exchanging without a new sign-in.
@@ -499,7 +513,7 @@ Each test must be able to fail; each refusal has a mutation that proves it.
 The implementation lanes meet each criterion, with its test, before the flag is turned on anywhere outside the lab. They come from the security review of this record; none changes the decision.
 
 1. **A late sign-out never outlives a later sign-in (IC-1).** Each administrator call in `sign_out` has a 10 s timeout and the operation answers within 20 s, under the 30 s watermark margin. A client drops a pending `/sign-out` retry when the member signs in to that workspace again. Test: a device deletion that completes after a new sign-in ends with a recovered session and a re-set pusher after one silent re-exchange.
-2. **No replay across a tenant handoff (IC-2).** Core refuses the flag on a realm whose previous exchange-enabled tenant has not been confirmed stopped for at least 15 minutes: longer than any admissible ID token (300 s plus 30 s of skew) and its `jti` retention. Test: the flag refused 14 minutes after a confirmed stop, accepted after 15, and refused with no confirmed stop.
+2. **No replay across a tenant handoff (IC-2).** Core refuses the flag on a realm whose previous exchange-enabled tenant has not been confirmed stopped for at least 15 minutes: longer than any admissible ID token (300 s plus 30 s of skew) and its `jti` retention. A tenant is confirmed stopped when its first not-serving report is at least 15 minutes old, a recent report is still not-serving and no later report is serving. Both reports are timed on Core's clock when received. For a VM that is gone, an audited operator override stands in for the reports and keeps the 15-minute floor. The rule covers the realm's deleted tenants. Test: the flag refused 14 minutes after a confirmed stop, accepted after 15, and refused with no confirmed stop.
 3. **The contract matches the route (IC-3).** The contract file under `packages/api-contract/` uses the client-API origin as its server and the full paths, as the fragment above does. A contract test posts to the exact URL Core advertises and to that URL followed by `/sign-out`, and receives no redirect.
 4. **Every eligible workspace has a member set (IC-4).** Core records a member set on a first owner's claim and when the flag is turned on, and advertises no URL for a tenant whose organisation has none. Test: a single-owner dedicated-realm workspace, claimed and never joined, reaches `ready`.
 5. **A stolen ID token gives bounded access (IC-5).** Test: a session opened with a victim's ID token on an attacker-chosen `installation_id` is deleted, with its pusher, within 24 hours plus one pass of its `admit` while the membership holds; the member's own sign-out does not reach it, as stated in the security analysis.
@@ -514,6 +528,7 @@ The implementation lanes meet each criterion, with its test, before the flag is 
 14. **The deactivation re-sweep survives a lost answer (IC-14).** Real-Synapse test, pinning the order inside deactivation: Synapse commits the deactivation and the agent is killed before the answer arrives; after the restart the re-sweep runs, and no token of the account is alive 170 s plus one pass later; a device registered after the re-sweep is deleted by the staleness sweep.
 15. **A fallback sign-out completes past the refresh lapse (IC-15, extends IC-10).** Real-Synapse test, pinning that logout accepts a known expired access token and removes the pushers of its device: `/logout` with an access token expired past its refresh token's lapse answers `200` and leaves no device and no pusher. Client test: a sign-out made offline and replayed 25 hours later leaves no device and no pusher of this installation. If the real-Synapse test fails at the pinned version, the pusher is ended by the push gateway rejecting its pushkey (B2).
 16. **A replayed sign-out never undoes a later sign-in (IC-16).** A pending intent is dropped exactly when a new sign-in lands on its `device_id`; any other pending intent is kept, and its replay touches only its own device. The client sets its pusher again at every start. Real-Synapse test, flag off, with the old call completing last, pinning that the old device's logout reaches no pusher of the new session although both share one pushkey: the new session's device and pusher are present afterwards.
+17. **One device per installation across re-exchanges (IC-17).** Every re-exchange of an installation's session, inside the 24-hour bound, lands on the same `device_id` and keeps that Matrix device. Its end-to-end encryption keys, its pushers and its LiveKit identity carry over. A re-exchange never creates a second device for the same installation and role. A device the staleness sweep has removed comes back under the same `device_id` as a new device: the client treats its encryption keys as reset and sets them up again. Tests: a real-Synapse test with two exchanges of one installation, the second after the first session's refresh token has lapsed, returns the same `device_id`. Synapse then lists one device for that installation, with the keys the first session uploaded. The client tests show that the vault keeps the `installation_id` across re-exchange.
 
 ## Open questions
 
