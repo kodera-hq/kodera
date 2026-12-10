@@ -179,6 +179,17 @@ class MatrixTimelineReducer(ownUserId: String) {
         }
     }
 
+    /** Delete only an unsent failed row; delivered and in-flight messages are untouched. */
+    fun removeFailedOptimisticSend(transactionId: String): Boolean {
+        val key = keyByTransactionId[transactionId] ?: return false
+        val index = entries.indexOfFirst { it.key == key && it.deliveryStatus == MatrixDeliveryStatus.FAILED }
+        if (index < 0) return false
+        entries.removeAt(index)
+        keyByTransactionId.remove(transactionId)
+        originalBodyByKey.remove(key)
+        return true
+    }
+
     fun markOptimisticRetrying(transactionId: String) {
         val uiKey = keyByTransactionId[transactionId] ?: return
         val idx = entries.indexOfFirst { it.key == uiKey }

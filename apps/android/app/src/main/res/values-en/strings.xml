@@ -407,4 +407,11 @@
     <string name="diagnostics_title">Developer diagnostics</string>
     <string name="diagnostics_notice">Only shown in development builds.</string>
     <string name="diagnostics_back">Back</string>
+    <string name="conversation_failed_status">Not sent</string>
+    <string name="conversation_failed_retry">Try again</string>
+    <string name="conversation_failed_delete">Delete</string>
+    <string name="conversation_failed_offline_hint">Try again when you’re back online.</string>
+    <string name="conversation_failed_blocked_hint">This message can’t be sent here any more. You can delete it.</string>
+    <string name="conversation_failed_deleted">Unsent message deleted.</string>
+    <string name="conversation_failed_actions">Actions for the unsent message</string>
 </resources>
