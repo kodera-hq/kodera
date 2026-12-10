@@ -145,3 +145,12 @@ a5f4633d460d8d95fae998bd2a220b12ad135359:apps/server/tests/test_e2ee_relay_decis
 aaa4457eef17e146c4dbb8e1d8f22f52a6f4d0ae:apps/server/tests/test_e2ee_relay_operations.py:generic-api-key:1066
 # Synthetic idempotency-key UUID in relay tests, not a credential (pre-rebase branch feat/confidential-channel-messaging-mls).
 6eb1bc473f92e8c7dc56f4fde03ef5d711cd6beb:apps/server/tests/test_e2ee_relay_operations.py:generic-api-key:1066
+# Android resource key names in the jargon allowance list, not credentials.
+0777fd8fa8ccceed9696d783022525094b4fa2a2:apps/android/scripts/ci/jargon-allowlist.json:generic-api-key:194
+0777fd8fa8ccceed9696d783022525094b4fa2a2:apps/android/scripts/ci/jargon-allowlist.json:generic-api-key:201
+0777fd8fa8ccceed9696d783022525094b4fa2a2:apps/android/scripts/ci/jargon-allowlist.json:generic-api-key:208
+0777fd8fa8ccceed9696d783022525094b4fa2a2:apps/android/scripts/ci/jargon-allowlist.json:generic-api-key:215
+0777fd8fa8ccceed9696d783022525094b4fa2a2:apps/android/scripts/ci/jargon-allowlist.json:generic-api-key:222
+0777fd8fa8ccceed9696d783022525094b4fa2a2:apps/android/scripts/ci/jargon-allowlist.json:generic-api-key:229
+0777fd8fa8ccceed9696d783022525094b4fa2a2:apps/android/scripts/ci/jargon-allowlist.json:generic-api-key:460
+0777fd8fa8ccceed9696d783022525094b4fa2a2:apps/android/scripts/ci/jargon-allowlist.json:generic-api-key:467
