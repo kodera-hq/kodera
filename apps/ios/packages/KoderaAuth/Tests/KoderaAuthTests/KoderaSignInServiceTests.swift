@@ -617,3 +617,355 @@ final class KoderaSignInServiceTests: XCTestCase {
         XCTAssertNil(restored)
     }
 }
+
+// MARK: - Cancel (p0-entry R3)
+
+/// Counts every write, so a test can prove a cancelled attempt wrote nothing.
+private final class CountingStore: TokenStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var data: Data?
+    private var saveCount = 0
+    private var wipeCount = 0
+    private var failingWipes = 0
+    init(_ data: Data? = nil) { self.data = data }
+    var saves: Int { lock.withLock { saveCount } }
+    var wipes: Int { lock.withLock { wipeCount } }
+    var bytes: Data? { lock.withLock { data } }
+    func failWipes(_ count: Int) { lock.withLock { failingWipes = count } }
+    func load() throws(TokenStoreFailure) -> Data? { lock.withLock { data } }
+    func save(_ data: Data) throws(TokenStoreFailure) { lock.withLock { saveCount += 1; self.data = data } }
+    func wipe() throws(TokenStoreFailure) {
+        let failed = lock.withLock { () -> Bool in
+            wipeCount += 1
+            if failingWipes > 0 { failingWipes -= 1; return true }
+            data = nil
+            return false
+        }
+        if failed { throw .keychain(-25_244) }
+    }
+}
+
+/// The AppAuth backend's steps, without a network or a browser: discovery, the browser step and the code
+/// exchange, each of which a test can hold, behind the production `BrowserAttemptGate`. A cancel closes the
+/// open sheet, which then answers cancelled, as AppAuth does.
+@MainActor
+private final class SteppedBackend: AuthorizationBackend {
+    enum Step: Hashable { case discovery, browser, exchange, revocation }
+
+    private let gate = BrowserAttemptGate()
+    private let grant: StoredGrant
+    private var holding: Set<Step>
+    private var parked: [Step: CheckedContinuation<Void, Never>] = [:]
+    private(set) var reached: [Step: XCTestExpectation] = [:]
+    /// Sheets presented, and sheets a cancel closed.
+    private(set) var opens = 0
+    private(set) var closes = 0
+    private(set) var authorizations = 0
+    /// Runs immediately before the grant is returned to the service.
+    var beforeReturning: (@MainActor () async -> Void)?
+
+    init(grant: StoredGrant, holding: Set<Step> = []) {
+        self.grant = grant
+        self.holding = holding
+        for step in [Step.discovery, .browser, .exchange, .revocation] {
+            let expectation = XCTestExpectation(description: "\(step) reached")
+            expectation.assertForOverFulfill = false
+            reached[step] = expectation
+        }
+    }
+
+    func hold(_ step: Step) { holding.insert(step) }
+
+    func release(_ step: Step) {
+        holding.remove(step)
+        parked.removeValue(forKey: step)?.resume()
+    }
+
+    private func pass(_ step: Step) async {
+        reached[step]?.fulfill()
+        guard holding.contains(step) else { return }
+        await withCheckedContinuation { parked[step] = $0 }
+    }
+
+    func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) async throws(BackendFailure)
+        -> StoredGrant {
+        try await authorize(issuer: issuer, configuration: configuration, prompt: nil, attempt: SignInAttempt())
+    }
+
+    func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration, prompt: AuthPrompt?,
+                   attempt: SignInAttempt) async throws(BackendFailure) -> StoredGrant {
+        authorizations += 1
+        try gate.begin(attempt)
+        defer { gate.end(attempt) }
+        await pass(.discovery)
+        try gate.check(attempt)
+        let opened = gate.open(attempt) {
+            opens += 1
+            return { [weak self] in
+                guard let self else { return }
+                closes += 1
+                release(.browser)
+            }
+        }
+        guard opened else { throw .cancelled }
+        await pass(.browser)
+        gate.closed(attempt)
+        try gate.check(attempt)
+        await pass(.exchange)
+        try gate.check(attempt)
+        await beforeReturning?()
+        return grant
+    }
+
+    func cancelAuthorization(_ attempt: SignInAttempt) -> Bool {
+        gate.cancel(attempt)
+    }
+
+    func freshAccessToken(grant: StoredGrant, forceRefresh: Bool) async throws(BackendFailure) -> FreshToken {
+        FreshToken(accessToken: "access", grant: grant)
+    }
+
+    func revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) async {
+        await pass(.revocation)
+    }
+}
+
+extension KoderaSignInServiceTests {
+    private static let cancelIssuer = "https://auth.kodera.test/realms/acme-sa"
+    private static let cancelGrant = StoredGrant(issuer: cancelIssuer, archive: Data("grant-1".utf8))
+
+    private func cancelConfiguration() throws -> SignInConfiguration {
+        try SignInConfiguration(clientID: "kodera-ios", admittedIssuerOrigins: ["https://auth.kodera.test"],
+                                loopback: .refuse)
+    }
+
+    /// The envelope a previous launch left: readable, for an admitted issuer.
+    private func storedCopy() throws -> Data {
+        let fields: [String: Any] = ["version": 1, "issuer": Self.cancelIssuer,
+                                     "state": Data("left".utf8).base64EncodedString()]
+        return try JSONSerialization.data(withJSONObject: fields)
+    }
+
+    private static func attempt(_ service: KoderaSignInService,
+                         _ attempt: SignInAttempt) -> Task<Session, any Error> {
+        Task { try await service.signIn(issuer: Self.cancelIssuer, prompt: nil, attempt: attempt) }
+    }
+
+    private static func failure(of task: Task<Session, any Error>) async -> SignInFailure? {
+        do { _ = try await task.value; return nil } catch { return error as? SignInFailure }
+    }
+
+    /// Criterion 3, first case: a cancel that lands just before the grant is returned is caught by the
+    /// fence, in the same actor turn as the write. Nothing is written.
+    @MainActor
+    func testFenceDropsAGrantCancelledJustBeforeItIsStored() async throws {
+        let store = CountingStore()
+        let backend = SteppedBackend(grant: Self.cancelGrant)
+        let service = KoderaSignInService(configuration: try cancelConfiguration(), store: store, backend: backend)
+        let ticket = SignInAttempt()
+        var answer: Bool?
+        backend.beforeReturning = { answer = await service.cancelSignIn(ticket) }
+        let failed = await Self.failure(of: Self.attempt(service, ticket))
+        XCTAssertEqual(failed, .cancelled)
+        XCTAssertEqual(answer, true)
+        XCTAssertEqual(store.saves, 0, "the cancelled attempt wrote its grant")
+        XCTAssertNil(store.bytes)
+        let restored = await service.restore()
+        XCTAssertNil(restored)
+    }
+
+    /// Criterion 3, second case: once the grant is stored, a cancel answers false, marks nothing, and the
+    /// session is kept.
+    @MainActor
+    func testCancelAfterTheGrantIsStoredAnswersFalseAndKeepsTheSession() async throws {
+        let store = CountingStore()
+        let backend = SteppedBackend(grant: Self.cancelGrant)
+        let service = KoderaSignInService(configuration: try cancelConfiguration(), store: store, backend: backend)
+        let ticket = SignInAttempt()
+        let session = try await Self.attempt(service, ticket).value
+        XCTAssertEqual(session, Session(issuer: Self.cancelIssuer, realm: "acme-sa"))
+        let answer = await service.cancelSignIn(ticket)
+        XCTAssertFalse(answer)
+        XCTAssertEqual(store.saves, 1)
+        XCTAssertNotNil(store.bytes)
+        let restored = await service.restore()
+        XCTAssertEqual(restored, session)
+        let token = try await service.freshAccessToken()
+        XCTAssertEqual(token, "access")
+        // Nothing was marked: the next attempt runs normally.
+        _ = try await Self.attempt(service, SignInAttempt()).value
+        XCTAssertEqual(store.saves, 2)
+    }
+
+    /// Criterion 3, third case: a cancel that comes before the attempt reaches the service answers true;
+    /// the attempt is then refused at once, without calling the backend, wiping or writing anything. A
+    /// copy held from before the tap is left as it was.
+    @MainActor
+    func testCancelBeforeTheAttemptReachesTheServiceRefusesIt() async throws {
+        let left = try storedCopy()
+        let store = CountingStore(left)
+        let backend = SteppedBackend(grant: Self.cancelGrant)
+        let service = KoderaSignInService(configuration: try cancelConfiguration(), store: store, backend: backend)
+        let ticket = SignInAttempt()
+        let answer = await service.cancelSignIn(ticket)
+        XCTAssertTrue(answer)
+        let failed = await Self.failure(of: Self.attempt(service, ticket))
+        XCTAssertEqual(failed, .cancelled)
+        XCTAssertEqual(backend.authorizations, 0, "the backend was called")
+        XCTAssertEqual(backend.opens, 0, "the browser opened")
+        XCTAssertEqual(store.saves, 0)
+        XCTAssertEqual(store.wipes, 0, "the held copy was wiped")
+        XCTAssertEqual(store.bytes, left)
+        // The slot is spent: a new attempt runs normally, and the stale cancel does not reach it.
+        _ = try await Self.attempt(service, SignInAttempt()).value
+        XCTAssertEqual(backend.opens, 1)
+        XCTAssertEqual(store.saves, 1)
+    }
+
+    /// Criterion 2: a cancel during discovery keeps the browser closed, and the attempt stores nothing.
+    /// A leftover copy the attempt replaced was wiped before the backend ran, as before.
+    @MainActor
+    func testCancelDuringDiscoveryNeverOpensTheBrowser() async throws {
+        let store = CountingStore(try storedCopy())
+        let backend = SteppedBackend(grant: Self.cancelGrant, holding: [.discovery])
+        let service = KoderaSignInService(configuration: try cancelConfiguration(), store: store, backend: backend)
+        let ticket = SignInAttempt()
+        let running = Self.attempt(service, ticket)
+        await fulfillment(of: [try XCTUnwrap(backend.reached[.discovery])], timeout: 5)
+        let answer = await service.cancelSignIn(ticket)
+        XCTAssertTrue(answer)
+        backend.release(.discovery)
+        let failed = await Self.failure(of: running)
+        XCTAssertEqual(failed, .cancelled)
+        XCTAssertEqual(backend.opens, 0, "the browser opened after the cancel")
+        XCTAssertEqual(store.saves, 0)
+        XCTAssertNil(store.bytes)
+    }
+
+    /// Criterion 2: a cancel while the sheet is open closes it, and the attempt stores nothing.
+    @MainActor
+    func testCancelWhileTheBrowserIsOpenClosesIt() async throws {
+        let store = CountingStore()
+        let backend = SteppedBackend(grant: Self.cancelGrant, holding: [.browser])
+        let service = KoderaSignInService(configuration: try cancelConfiguration(), store: store, backend: backend)
+        let ticket = SignInAttempt()
+        let running = Self.attempt(service, ticket)
+        await fulfillment(of: [try XCTUnwrap(backend.reached[.browser])], timeout: 5)
+        XCTAssertEqual(backend.opens, 1)
+        let answer = await service.cancelSignIn(ticket)
+        XCTAssertTrue(answer)
+        XCTAssertEqual(backend.closes, 1, "the open sheet was not closed")
+        let failed = await Self.failure(of: running)
+        XCTAssertEqual(failed, .cancelled)
+        XCTAssertEqual(store.saves, 0)
+        XCTAssertNil(store.bytes)
+    }
+
+    /// Criterion 2: a cancel during the code exchange drops the tokens it brings.
+    @MainActor
+    func testCancelDuringTheCodeExchangeDropsTheGrant() async throws {
+        let store = CountingStore()
+        let backend = SteppedBackend(grant: Self.cancelGrant, holding: [.exchange])
+        let service = KoderaSignInService(configuration: try cancelConfiguration(), store: store, backend: backend)
+        let ticket = SignInAttempt()
+        let running = Self.attempt(service, ticket)
+        await fulfillment(of: [try XCTUnwrap(backend.reached[.exchange])], timeout: 5)
+        let answer = await service.cancelSignIn(ticket)
+        XCTAssertTrue(answer)
+        XCTAssertEqual(backend.closes, 0, "the sheet had already answered")
+        backend.release(.exchange)
+        let failed = await Self.failure(of: running)
+        XCTAssertEqual(failed, .cancelled)
+        XCTAssertEqual(store.saves, 0)
+        XCTAssertNil(store.bytes)
+    }
+
+    /// Criterion 2: a cancel while an earlier sign-out's revocation is awaited stops the wait at once, and
+    /// the backend is never called for the cancelled attempt.
+    @MainActor
+    func testCancelWhileARevocationIsAwaitedNeverCallsTheBackend() async throws {
+        let store = CountingStore()
+        let backend = SteppedBackend(grant: Self.cancelGrant)
+        let service = KoderaSignInService(configuration: try cancelConfiguration(), store: store, backend: backend)
+        _ = try await Self.attempt(service, SignInAttempt()).value
+        backend.hold(.revocation)
+        let signingOut = Task { try await service.signOut() }
+        await fulfillment(of: [try XCTUnwrap(backend.reached[.revocation])], timeout: 5)
+        let savesBefore = store.saves
+        let ticket = SignInAttempt()
+        let running = Self.attempt(service, ticket)
+        var waiting = 0
+        for _ in 0..<500 {
+            waiting = await service.awaitingRevocation
+            if waiting == 1 { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(waiting, 1, "the sign-in never waited for the revocation")
+        let answer = await service.cancelSignIn(ticket)
+        XCTAssertTrue(answer)
+        let failed = await Self.failure(of: running)
+        XCTAssertEqual(failed, .cancelled, "the cancelled attempt kept waiting for the revocation")
+        XCTAssertEqual(backend.authorizations, 1, "the backend was called for the cancelled attempt")
+        XCTAssertEqual(backend.opens, 1)
+        XCTAssertEqual(store.saves, savesBefore)
+        XCTAssertNil(store.bytes)
+        backend.release(.revocation)
+        try await signingOut.value
+    }
+
+    /// A late cancel, after the attempt failed on its own, answers true with nothing to do; the next
+    /// attempt is not reached by it.
+    @MainActor
+    func testACancelAfterTheAttemptFailedAnswersTrueAndReachesNothingElse() async throws {
+        let store = CountingStore()
+        let backend = SteppedBackend(grant: StoredGrant(issuer: "https://auth.kodera.test/realms/other-org",
+                                                        archive: Data("g".utf8)))
+        let service = KoderaSignInService(configuration: try cancelConfiguration(), store: store, backend: backend)
+        let ticket = SignInAttempt()
+        let failed = await Self.failure(of: Self.attempt(service, ticket))
+        XCTAssertEqual(failed, .refused)
+        let answer = await service.cancelSignIn(ticket)
+        XCTAssertTrue(answer)
+        XCTAssertEqual(store.saves, 0)
+        let next = SteppedBackend(grant: Self.cancelGrant)
+        let fresh = KoderaSignInService(configuration: try cancelConfiguration(), store: store, backend: next)
+        let other = SignInAttempt()
+        _ = await fresh.cancelSignIn(ticket)
+        _ = try await Self.attempt(fresh, other).value
+        XCTAssertEqual(next.opens, 1)
+        XCTAssertEqual(store.saves, 1)
+    }
+
+    /// A cancelled attempt whose replaced copy could not be deleted still reports it: the caller must make
+    /// the next launch wipe it, whatever the cancel.
+    @MainActor
+    func testACancelledAttemptStillReportsACopyItCouldNotDelete() async throws {
+        let store = CountingStore(try storedCopy())
+        store.failWipes(2)
+        let backend = SteppedBackend(grant: Self.cancelGrant, holding: [.discovery])
+        let service = KoderaSignInService(configuration: try cancelConfiguration(), store: store, backend: backend)
+        let ticket = SignInAttempt()
+        let running = Self.attempt(service, ticket)
+        await fulfillment(of: [try XCTUnwrap(backend.reached[.discovery])], timeout: 5)
+        let answer = await service.cancelSignIn(ticket)
+        XCTAssertTrue(answer)
+        backend.release(.discovery)
+        let failed = await Self.failure(of: running)
+        XCTAssertEqual(failed, .sessionNotWiped)
+        XCTAssertEqual(store.saves, 0)
+        XCTAssertEqual(backend.opens, 0)
+    }
+
+    /// The legacy entry points are unchanged: an untracked sign-in still runs, and an unknown cancel does
+    /// not reach it.
+    @MainActor
+    func testTheUntrackedSignInIsUnchanged() async throws {
+        let store = CountingStore()
+        let backend = SteppedBackend(grant: Self.cancelGrant)
+        let service = KoderaSignInService(configuration: try cancelConfiguration(), store: store, backend: backend)
+        _ = await service.cancelSignIn(SignInAttempt())
+        let session = try await service.signIn(issuer: Self.cancelIssuer)
+        XCTAssertEqual(session.realm, "acme-sa")
+        XCTAssertEqual(store.saves, 1)
+    }
+}
