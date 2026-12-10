@@ -102,9 +102,8 @@ development. Core OIDC sign-in continues to use its PKCE-bound private scheme.
 
 ## Snapshot and Compose test harness
 
-Status: Harness qualified locally before the scaled-metric revision. Re-recording
-the large reference and qualifying that revision are blocked by the local 20 GiB
-disk floor; the current large reference is stale. Remote CI qualification is separate.
+Status: Harness and scaled large reference qualified locally on SDK 36. Remote
+CI qualification is separate.
 
 The app's test dependencies are pinned to Robolectric **4.16.1** (MIT, with
 Apache-2.0 Android-derived sources) and Roborazzi **1.79.0** (Apache-2.0), including
@@ -208,4 +207,10 @@ Both release archives' DEX type tables contain 28,928 types and no class under
 The debug delta is confined to its test-host manifest, Compose test-manifest
 version marker and resource class DEX. The one-dp padding control fails in all
 three variants at the committed 1% tolerance; missing references fail without
-recording. Baseline images are 192 × 192 pixels and carry no forbidden metadata.
+recording. Default baseline images are 192 × 192 pixels; the re-recorded large
+reference is 336 × 336 pixels. All carry no forbidden metadata. The scaled-metric
+qualification passed 921 unit tests (204 app debug, 198 app release, 367 client,
+152 domain), plus both lint variants, in 98 seconds. Local recording took 49
+seconds. A temporary suite in another package inherited all three snapshot tests
+in debug and was excluded from release without any build-file change; six
+ordinary navigation tests still ran in that filtered release invocation.

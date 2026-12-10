@@ -17,7 +17,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.experimental.categories.Categories
 import org.junit.runner.Description
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
 class SnapshotReferenceTests {
     @Test fun newSuiteInheritsReleaseExclusion() {
         val filter = Categories.CategoryFilter.exclude(DebugManifestTest::class.java)
