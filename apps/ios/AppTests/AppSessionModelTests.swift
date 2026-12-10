@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import SwiftUI
 import UIKit
@@ -415,6 +416,10 @@ private final class AppHarness {
     let factory: HarnessFactory
     let configuration: AppConfiguration
     private var observations: [(Task<Void, Never>, HarnessSignal)] = []
+    private let conversationTransport: (any ChannelConversationTransport)?
+    /// Every conversation the App model opened, so cleanup can close it and wait for its tasks.
+    private var openedConversations: [ChannelConversationModel] = []
+    private var conversationWatch: AnyCancellable?
     init(revocationWait: Duration = KoderaSignInService.revocationWaitLimit,
          conversationTransport: (any ChannelConversationTransport)? = nil,
          wrapService: ((KoderaSignInService) -> any SignInService)? = nil) throws {
@@ -436,8 +441,13 @@ private final class AppHarness {
                                 conversationTransportFactory: { _, _ in conversationTransport },
                                 proximityRadioSession: VoluntaryProximityRadioSession(
                                     gattDriver: HarnessGattDriver(), bonjourDriver: HarnessBonjourDriver()))
+        self.conversationTransport = conversationTransport
         HarnessProtocol.install(http)
         model.setForeground(true)
+        conversationWatch = model.$activeConversation.sink { [weak self] conversation in
+            guard let conversation else { return }
+            MainActor.assumeIsolated { self?.openedConversations.append(conversation) }
+        }
     }
     func seedPersistedGrant() async throws {
         let seed = KoderaSignInService(configuration: try XCTUnwrap(configuration.signIn), store: store,
@@ -512,6 +522,16 @@ private final class AppHarness {
         http.cancelWaiting()
         model.setForeground(false)
         await model.proximityDepartureTask?.value
+        // No task the App model or its conversations started outlives the test: every conversation is closed and
+        // its tasks joined, cancelled ones included, and the session-end observer returns.
+        conversationWatch = nil
+        if let gated = conversationTransport as? GatedConversationTransport { await gated.releaseSends() }
+        for conversation in openedConversations {
+            conversation.clear()
+            await conversation.waitUntilIdle()
+        }
+        openedConversations.removeAll()
+        await model.stopObservingSessionEnds()
         for requester in factory.requesters { requester.invalidate() }
         var firstError: (any Error)?
         for (_, done) in observations {
@@ -707,6 +727,7 @@ final class AppSessionModelTests: XCTestCase {
             let factory = HarnessFactory(service: service)
             let next = AppSessionModel(configuration: f.configuration, service: service, store: f.store,
                                        defaults: f.defaults, channels: channels, requesterFactory: factory.make)
+            addTeardownBlock { await next.stopObservingSessionEnds() }
             f.store.clearLog(); f.store.failNextWipes(1)
             try await f.processed(Task { await next.start() })
             XCTAssertEqual(f.store.log, ["wipe.failed"])
@@ -715,6 +736,245 @@ final class AppSessionModelTests: XCTestCase {
             let calls = await backend.snapshot()
             XCTAssertEqual(calls.authorized, 0); XCTAssertTrue(calls.forced.isEmpty)
             XCTAssertTrue(factory.requesters.isEmpty)
+        }
+    }
+
+    // MARK: Failed sends bound to the session (p0-conv)
+
+    private func exerciseConversation(
+        _ body: @MainActor (AppHarness, GatedConversationTransport) async throws -> Void
+    ) async throws {
+        let transport = GatedConversationTransport()
+        await transport.stopHolding()
+        let f = try AppHarness(conversationTransport: transport)
+        do { try await body(f, transport) }
+        catch { try await f.cleanup(); throw error }
+        try await f.cleanup()
+    }
+
+    private static func waitUntil(_ condition: @MainActor () async -> Bool) async -> Bool {
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            if await condition() { return true }
+            try? await Task.sleep(nanoseconds: 5_000_000)
+        }
+        return await condition()
+    }
+
+    /// Opens General through the session, loads it and fails one send there; returns the session's store.
+    private func failSendInGeneral(_ f: AppHarness, _ transport: GatedConversationTransport,
+                                   body: String) async throws -> FailedSendStore {
+        guard case let .loaded(snapshot) = f.model.workspace else { XCTFail("workspace not loaded"); throw HarnessFailure() }
+        let channel = try XCTUnwrap(snapshot.uncategorisedChannels.first { $0.name == "General" })
+        f.model.openChannel(channel, organisationId: snapshot.organisationId)
+        let conversation = try XCTUnwrap(f.model.activeConversation)
+        XCTAssertTrue(conversation.failedSends === f.model.failedSends, "the store belongs to the session")
+        // The harness workspace does not say whether General is confidential; a plain channel accepts messages.
+        conversation.updateChannelSecurity(isConfidential: false)
+        await conversation.bootstrap()
+        XCTAssertTrue(conversation.canCompose)
+        await transport.failSends(true)
+        conversation.composerText = body
+        await conversation.sendComposerMessage()
+        XCTAssertEqual(conversation.messages.last?.deliveryStatus, .failed)
+        await transport.failSends(false)
+        XCTAssertEqual(f.model.failedSends.count, 1)
+        return f.model.failedSends
+    }
+
+    /// Reopens General and returns what it shows once loaded, failed messages marked "(not sent)".
+    private func generalTimeline(_ f: AppHarness) async throws -> [String] {
+        guard case let .loaded(snapshot) = f.model.workspace else { XCTFail("workspace not loaded"); throw HarnessFailure() }
+        let channel = try XCTUnwrap(snapshot.uncategorisedChannels.first { $0.name == "General" })
+        f.model.openChannel(channel, organisationId: snapshot.organisationId)
+        let conversation = try XCTUnwrap(f.model.activeConversation)
+        defer { f.model.closeChannel() }
+        await conversation.bootstrap()
+        return conversation.messages.map { $0.deliveryStatus == .failed ? $0.body + " (not sent)" : $0.body }
+    }
+
+    /// Criterion 5: a failed send survives closing the channel inside the session, never sign-out. Sign-out with the
+    /// channel still open releases it before the screen changes, and the next sign-in starts with nothing.
+    func testSignOutReleasesFailedSendsAndTheNextSignInStartsEmpty() async throws {
+        try await exerciseConversation { f, transport in
+            f.markInstalled(); try await f.start(); try await f.signIn(); try await f.load("G1")
+            let old = try await failSendInGeneral(f, transport, body: "Unsent before sign-out")
+            f.model.closeChannel()
+            XCTAssertEqual(old.count, 1, "closing the channel only detaches")
+            let timeline1 = try await generalTimeline(f)
+
+            XCTAssertEqual(timeline1, ["Bienvenue", "Unsent before sign-out (not sent)"])
+            guard case let .loaded(snapshot) = f.model.workspace else { XCTFail("workspace not loaded"); return }
+            let channel = try XCTUnwrap(snapshot.uncategorisedChannels.first { $0.name == "General" })
+            f.model.openChannel(channel, organisationId: snapshot.organisationId)
+            let open = try XCTUnwrap(f.model.activeConversation)
+
+            f.model.signOut()
+            XCTAssertEqual(f.model.phase, .signedOut)
+            XCTAssertNil(f.model.activeConversation)
+            XCTAssertTrue(open.fence.isInvalidated)
+            XCTAssertTrue(old.isReleased)
+            XCTAssertEqual(old.count, 0)
+            XCTAssertTrue(old.sends(organisationId: snapshot.organisationId, channelId: channel.id).isEmpty)
+            XCTAssertFalse(f.model.failedSends === old)
+            XCTAssertEqual(f.model.failedSends.count, 0)
+            try await f.processed(try XCTUnwrap(f.model.signOutTask))
+
+            // A new sign-in (a new grant): nothing from before.
+            try await f.signIn(); try await f.load("G2")
+            XCTAssertEqual(f.model.failedSends.count, 0)
+            let timeline2 = try await generalTimeline(f)
+
+            XCTAssertEqual(timeline2, ["Bienvenue"])
+        }
+    }
+
+    /// Criterion 5, session ended: a refused renewal ends the session; its failed sends go with it.
+    func testEndedSessionReleasesFailedSends() async throws {
+        try await exerciseConversation { f, transport in
+            f.markInstalled(); try await f.start(); try await f.signIn(); try await f.load("G1")
+            let old = try await failSendInGeneral(f, transport, body: "Unsent before the session ended")
+            let refusal = HarnessGate()
+            await f.backend.refuseNextRefresh(refusal)
+            f.model.reloadMember()
+            let done = f.capture(try XCTUnwrap(f.channels.readTask))
+            try await f.wait(refusal.entered)
+            XCTAssertEqual(old.count, 1, "still the same session")
+            refusal.release(); try await f.wait(done)
+            XCTAssertEqual(f.model.phase, .signedOut)
+            XCTAssertEqual(f.model.noticeKey, "session.ended")
+            XCTAssertNil(f.model.activeConversation)
+            XCTAssertTrue(old.isReleased)
+            XCTAssertEqual(old.count, 0)
+            XCTAssertFalse(f.model.failedSends === old)
+            XCTAssertEqual(f.model.failedSends.count, 0)
+
+            try await f.signIn(); try await f.load("G2")
+            let timeline3 = try await generalTimeline(f)
+
+            XCTAssertEqual(timeline3, ["Bienvenue"])
+        }
+    }
+
+    /// Criterion 5 and R3, a session the sign-in service ends on a path the coordinator never hears of: a channel's
+    /// own load meets Core's second refusal (or a refused renewal), so the service ends the session there. The
+    /// session's failed sends and its open channel go with it all the same.
+    func testASessionTheSignInServiceEndsReleasesFailedSends() async throws {
+        try await exerciseConversation { f, transport in
+            f.markInstalled(); try await f.start(); try await f.signIn(); try await f.load("G1")
+            let old = try await failSendInGeneral(f, transport, body: "Unsent when the session ended")
+            let open = try XCTUnwrap(f.model.activeConversation)
+            XCTAssertEqual(open.messages.last?.body, "Unsent when the session ended")
+
+            let served = try await f.service.accessToken(forceRefresh: false).session
+            try await f.service.endSessionLocally(servedBy: served)
+            let deadline = Date().addingTimeInterval(5)
+            while !old.isReleased && Date() < deadline { try await Task.sleep(nanoseconds: 5_000_000) }
+
+            XCTAssertTrue(old.isReleased, "the store of an ended session is released")
+            XCTAssertEqual(old.count, 0)
+            XCTAssertNil(f.model.activeConversation)
+            XCTAssertTrue(open.fence.isInvalidated)
+            XCTAssertTrue(open.messages.isEmpty, "the unsent body is no longer on screen")
+            XCTAssertFalse(f.model.failedSends === old)
+            XCTAssertEqual(f.model.failedSends.count, 0)
+        }
+    }
+
+    /// A send still on its way when the session ends is held across the purge and the next sign-in. Its answer,
+    /// once it comes, writes nothing anywhere: not into the next session's store or channel, and not into the
+    /// released store, which stays empty for good.
+    func testASendHeldAcrossTheSessionEndNeverWritesIntoTheNextSession() async throws {
+        try await exerciseConversation { f, transport in
+            f.markInstalled(); try await f.start(); try await f.signIn(); try await f.load("G1")
+            guard case let .loaded(snapshot) = f.model.workspace else { XCTFail("workspace not loaded"); return }
+            let channel = try XCTUnwrap(snapshot.uncategorisedChannels.first { $0.name == "General" })
+            f.model.openChannel(channel, organisationId: snapshot.organisationId)
+            let held = try XCTUnwrap(f.model.activeConversation)
+            held.updateChannelSecurity(isConfidential: false)
+            await held.bootstrap()
+            await transport.holdSends(true)
+            await transport.answerHeldSendsEvenIfCancelled()
+            await transport.failSends(true)
+            held.composerText = "On its way when the session ended"
+            held.launchFencedTask { await held.sendComposerMessage() }
+            let sending = await Self.waitUntil { await transport.sendTransactions.count == 1 }
+            XCTAssertTrue(sending)
+            let txnId = try XCTUnwrap(held.messages.last?.transactionId)
+            let old = f.model.failedSends
+
+            f.model.signOut()
+            XCTAssertTrue(old.isReleased)
+            XCTAssertEqual(old.count, 0, "nothing is kept for a send whose session ended")
+            try await f.processed(try XCTUnwrap(f.model.signOutTask))
+            try await f.signIn(); try await f.load("G2")
+            let next = f.model.failedSends
+            XCTAssertFalse(next === old)
+            f.model.openChannel(channel, organisationId: snapshot.organisationId)
+            let reopened = try XCTUnwrap(f.model.activeConversation)
+            reopened.updateChannelSecurity(isConfidential: false)
+            await reopened.bootstrap()
+
+            // The server answers now: the send failed. An acceptance reported to the released store tells nobody.
+            await transport.releaseSends()
+            await held.waitUntilIdle()
+            XCTAssertEqual(next.count, 0, "the next session's store never receives it")
+            XCTAssertEqual(old.count, 0)
+            XCTAssertTrue(old.isReleased)
+            XCTAssertEqual(reopened.messages.map(\.body), ["Bienvenue"])
+            old.accepted(transactionId: txnId, eventId: "$late",
+                         organisationId: snapshot.organisationId, channelId: channel.id)
+            XCTAssertEqual(reopened.messages.map(\.body), ["Bienvenue"], "a released store tells nobody anything")
+            old.record(FailedSend(transactionId: "txn-late", senderUserId: transport.ownUserId, roomId: nil,
+                                  body: "Late", replyToEventId: nil, shownAttachments: [], stagedPayloads: [],
+                                  uploadedRefs: [], writtenAtMs: 1),
+                       organisationId: snapshot.organisationId, channelId: channel.id)
+            XCTAssertEqual(old.count, 0, "a released store refuses every write")
+        }
+    }
+
+    /// Signing in rotates the session fence: the store it replaces is released for good, so nothing that still
+    /// holds it (a conversation of the previous state) can write into it, and the new session starts empty.
+    func testSigningInReleasesTheStoreItReplacesForGood() async throws {
+        try await exerciseConversation { f, transport in
+            let before = f.model.failedSends
+            f.markInstalled(); try await f.start(); try await f.signIn(); try await f.load("G1")
+            XCTAssertFalse(f.model.failedSends === before)
+            XCTAssertTrue(before.fence.isInvalidated, "the fence rotated, so what it guarded is closed too")
+            XCTAssertTrue(before.isReleased)
+            before.record(FailedSend(transactionId: "txn-before", senderUserId: transport.ownUserId, roomId: nil,
+                                     body: "Before", replyToEventId: nil, shownAttachments: [], stagedPayloads: [],
+                                     uploadedRefs: [], writtenAtMs: 1),
+                          organisationId: HarnessHTTP.organisation, channelId: "any")
+            XCTAssertEqual(before.count, 0)
+            XCTAssertFalse(f.model.failedSends.isReleased)
+            XCTAssertEqual(f.model.failedSends.count, 0)
+        }
+    }
+
+    /// Criterion 5, organisation change: the loaded workspace now belongs to another organisation. The session's
+    /// failed sends are released in the same update that brings that workspace, so it is never shown with them.
+    func testOrganisationChangeReleasesFailedSends() async throws {
+        try await exerciseConversation { f, transport in
+            f.markInstalled(); try await f.start(); try await f.signIn(); try await f.load("G1")
+            let old = try await failSendInGeneral(f, transport, body: "Unsent in the first organisation")
+            guard case let .loaded(snapshot) = f.model.workspace else { XCTFail("workspace not loaded"); return }
+            let other = WorkspaceSnapshot(organisationId: "7a1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f", state: snapshot.state,
+                                          setup: snapshot.setup, canInitialise: snapshot.canInitialise, id: snapshot.id,
+                                          categories: snapshot.categories,
+                                          uncategorisedChannels: snapshot.uncategorisedChannels)
+            var state = OrganisationChannelsLoader.State()
+            state.member = f.model.member
+            state.workspace = .loaded(other)
+            // The loader's own change handler, as it runs when a reload returns another organisation's workspace.
+            f.channels.onChange(state)
+            XCTAssertTrue(old.isReleased)
+            XCTAssertEqual(old.count, 0)
+            XCTAssertNil(f.model.activeConversation)
+            XCTAssertFalse(f.model.failedSends === old)
+            XCTAssertEqual(f.model.failedSends.count, 0)
+            XCTAssertTrue(f.model.failedSends.sends(organisationId: snapshot.organisationId,
+                                                    channelId: snapshot.uncategorisedChannels[0].id).isEmpty)
         }
     }
 
