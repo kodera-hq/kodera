@@ -1,0 +1,740 @@
+{
+  "format": "kodera-mobile-jargon-allowlist/1",
+  "entries": [
+    {
+      "key": "community.audience_partners",
+      "language": "en",
+      "term": "federation",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.audience_partners",
+      "language": "en",
+      "term": "room",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.audience_partners",
+      "language": "fr",
+      "term": "federation",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.audience_public",
+      "language": "en",
+      "term": "peers",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.federated_badge",
+      "language": "en",
+      "term": "federation",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.federated_badge",
+      "language": "fr",
+      "term": "federation",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.subtitle",
+      "language": "en",
+      "term": "federation",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.subtitle",
+      "language": "en",
+      "term": "matrix",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.subtitle",
+      "language": "fr",
+      "term": "federation",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.subtitle",
+      "language": "fr",
+      "term": "matrix",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.topic_developers",
+      "language": "fr",
+      "term": "api",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.topic_extensions",
+      "language": "en",
+      "term": "matrix",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.topic_extensions",
+      "language": "fr",
+      "term": "matrix",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.topic_partner_feedback",
+      "language": "en",
+      "term": "federation",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.topic_self_host",
+      "language": "en",
+      "term": "federation",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.topic_self_host",
+      "language": "fr",
+      "term": "federation",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "community.topic_support",
+      "language": "en",
+      "term": "peers",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "conversation.back_to_channels",
+      "language": "fr",
+      "term": "canal",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "conversation.companion_audio_badge",
+      "language": "fr",
+      "term": "canal",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "discovery.unavailable",
+      "language": "en",
+      "term": "this_build",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "discovery.unavailable",
+      "language": "fr",
+      "term": "this_build",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "organisation.label",
+      "language": "fr",
+      "term": "workspace_id",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.ble_lane_title",
+      "language": "en",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.ble_status_awaiting_consent",
+      "language": "en",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.ble_status_ready",
+      "language": "en",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.ble_status_ready",
+      "language": "en",
+      "term": "radar_beacon",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.ble_status_ready",
+      "language": "fr",
+      "term": "radar_beacon",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.ble_status_scanning",
+      "language": "en",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.ble_status_unprovisioned",
+      "language": "en",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.ble_status_unprovisioned",
+      "language": "en",
+      "term": "provision",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.ble_status_unprovisioned",
+      "language": "fr",
+      "term": "provision",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.consent_opt_in",
+      "language": "en",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.consent_revoke",
+      "language": "en",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.description",
+      "language": "en",
+      "term": "transport",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.description",
+      "language": "fr",
+      "term": "transport",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.duty_cycle_disclosure",
+      "language": "en",
+      "term": "bytes",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.duty_cycle_disclosure",
+      "language": "en",
+      "term": "radar_beacon",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.duty_cycle_disclosure",
+      "language": "fr",
+      "term": "bytes",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.duty_cycle_disclosure",
+      "language": "fr",
+      "term": "radar_beacon",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_connected",
+      "language": "en",
+      "term": "matrix",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_connected",
+      "language": "en",
+      "term": "room",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_connected",
+      "language": "en",
+      "term": "sync",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_connected",
+      "language": "fr",
+      "term": "matrix",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_connected",
+      "language": "fr",
+      "term": "sync",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_disconnected",
+      "language": "en",
+      "term": "matrix",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_disconnected",
+      "language": "en",
+      "term": "room",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_disconnected",
+      "language": "en",
+      "term": "this_build",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_disconnected",
+      "language": "fr",
+      "term": "matrix",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_disconnected",
+      "language": "fr",
+      "term": "this_build",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_lane_note",
+      "language": "en",
+      "term": "homeserver",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_lane_note",
+      "language": "en",
+      "term": "matrix",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_lane_note",
+      "language": "en",
+      "term": "room",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_lane_note",
+      "language": "fr",
+      "term": "matrix",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_lane_title",
+      "language": "en",
+      "term": "matrix",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_lane_title",
+      "language": "en",
+      "term": "room",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_lane_title",
+      "language": "fr",
+      "term": "canal",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.online_lane_title",
+      "language": "fr",
+      "term": "matrix",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_active_badge",
+      "language": "en",
+      "term": "radar_beacon",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_active_badge",
+      "language": "fr",
+      "term": "radar_beacon",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_band_ambient",
+      "language": "en",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_band_ambient",
+      "language": "fr",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_band_immediate",
+      "language": "en",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_band_immediate",
+      "language": "fr",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_band_near",
+      "language": "en",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_band_near",
+      "language": "fr",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_ble_badge",
+      "language": "en",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_ble_badge",
+      "language": "fr",
+      "term": "ble",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_lan_badge",
+      "language": "en",
+      "term": "network_acronyms",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_lan_badge",
+      "language": "fr",
+      "term": "network_acronyms",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_leave",
+      "language": "fr",
+      "term": "proximity_fr",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_leave_hint",
+      "language": "en",
+      "term": "peers",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_leave_hint",
+      "language": "fr",
+      "term": "peers",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_open_thread",
+      "language": "en",
+      "term": "room",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_peers_empty",
+      "language": "en",
+      "term": "peers",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_peers_empty",
+      "language": "fr",
+      "term": "peers",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_peers_heading",
+      "language": "en",
+      "term": "peers",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_peers_heading",
+      "language": "fr",
+      "term": "peers",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_pledge",
+      "language": "en",
+      "term": "network_acronyms",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_pledge",
+      "language": "en",
+      "term": "token",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_pledge",
+      "language": "fr",
+      "term": "token",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_start_call",
+      "language": "en",
+      "term": "room",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_title",
+      "language": "en",
+      "term": "radar_beacon",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "proximity.voluntary_title",
+      "language": "fr",
+      "term": "radar_beacon",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.channel_audio",
+      "language": "fr",
+      "term": "canal",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.channel_text",
+      "language": "fr",
+      "term": "canal",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.empty",
+      "language": "fr",
+      "term": "canal",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.not_initialised",
+      "language": "fr",
+      "term": "canal",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.open_channel_hint",
+      "language": "en",
+      "term": "matrix",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.open_channel_hint",
+      "language": "fr",
+      "term": "canal",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.open_channel_hint",
+      "language": "fr",
+      "term": "matrix",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.proximity_card_active",
+      "language": "en",
+      "term": "peers",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.proximity_card_active",
+      "language": "fr",
+      "term": "peers",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.proximity_card_hint",
+      "language": "fr",
+      "term": "proximity_fr",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.proximity_card_peers",
+      "language": "en",
+      "term": "peers",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.proximity_card_peers",
+      "language": "fr",
+      "term": "peers",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.readonly_hint",
+      "language": "fr",
+      "term": "canal",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.room_failed",
+      "language": "en",
+      "term": "room",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.room_failed",
+      "language": "fr",
+      "term": "room",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.room_pending",
+      "language": "en",
+      "term": "room",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.room_pending",
+      "language": "fr",
+      "term": "room",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.room_ready",
+      "language": "en",
+      "term": "room",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.room_ready",
+      "language": "fr",
+      "term": "room",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.tab_proximity",
+      "language": "fr",
+      "term": "proximity_fr",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.title",
+      "language": "fr",
+      "term": "canal",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    },
+    {
+      "key": "workspace.uncategorised",
+      "language": "fr",
+      "term": "canal",
+      "reason": "Existing copy, rewritten or deleted by p0-copy in wave V4.",
+      "decision": "docs/mobile/specs/p0-jargonci.md §2.2 seed"
+    }
+  ]
+}

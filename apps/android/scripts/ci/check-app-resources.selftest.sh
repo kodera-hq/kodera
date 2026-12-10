@@ -17,11 +17,386 @@ set -euo pipefail
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 root="$(cd "$here/../.." && pwd)"
 check="$here/check-app-resources.py"
+# Regenerate only the frozen merge-base findings; never seed from working copy edits.
+if [ "${1:-}" = "--seed-merge-base" ]; then
+  python3 - "$root" <<'JARGON_SEED'
+import json, pathlib, runpy, subprocess, sys, tempfile
+
+root = pathlib.Path(sys.argv[1])
+platform = root.name
+repo = root.parent.parent
+base = subprocess.check_output(["git", "merge-base", "HEAD", "main"], cwd=repo, text=True).strip()
+gate = runpy.run_path(str(root / "scripts/ci/check-app-resources.py"))
+with tempfile.TemporaryDirectory(prefix="jargon-seed-") as temporary:
+    scratch = pathlib.Path(temporary) / platform
+    prefix = f"apps/{platform}/"
+    paths = subprocess.check_output(["git", "ls-tree", "-r", "--name-only", base, "--", prefix], cwd=repo, text=True).splitlines()
+    for name in paths:
+        relative = name.removeprefix(prefix)
+        wanted = ((relative.startswith("App/") and relative.endswith(".swift") and not relative.startswith("App/Generated/"))
+                  or relative in ("App/Resources/Localizable.xcstrings", "App/Resources/InfoPlist.xcstrings")) if platform == "ios" else (
+                      relative.startswith("app/src/") and relative.endswith((".kt", ".xml")))
+        if wanted:
+            destination = scratch / relative
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(subprocess.check_output(["git", "show", f"{base}:{name}"], cwd=repo))
+    terms = gate["jargon_terms"](root)
+    keys, values = gate["jargon_catalogues"](scratch)
+    references = gate["jargon_references"](scratch)
+    debug = {key for key, uses in references.items() if uses == {True}}
+    hits = gate["jargon_matches"](values, debug, terms)
+entries = [dict(key=key, language=language, term=term,
+                reason="Existing copy, rewritten or deleted by p0-copy in wave V4.",
+                decision="docs/mobile/specs/p0-jargonci.md §2.2 seed") for key, language, term in sorted(hits)]
+(root / "scripts/ci/jargon-allowlist.json").write_bytes(gate["canonical_json"](
+    dict(format="kodera-mobile-jargon-allowlist/1", entries=entries)))
+print(f"{platform}: merge base {base}; {len({key for key, _, _ in hits})} release keys; {len(hits)} seed entries; {len(debug & keys)} DEBUG-only catalogue keys")
+JARGON_SEED
+  exit 0
+fi
+
+# Small isolated policy fixtures also exercise the public exit/summary path.
+jargon_selftests() {
+  python3 - "$check" "$root" "android" <<'JARGON_TESTS'
+import contextlib, copy, io, json, pathlib, runpy, shutil, sys, tempfile
+
+check, source, platform = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+g = runpy.run_path(str(check))
+main_globals = g["main"].__globals__
+main_globals["findings"] = g["jargon_findings"]
+terms_raw = (source / "scripts/ci/jargon-terms.json").read_bytes()
+terms = json.loads(terms_raw)["terms"]
+other = "android" if platform == "ios" else "ios"
+cases = 0
+
+with tempfile.TemporaryDirectory(prefix="jargon-selftest-") as temporary:
+    root = pathlib.Path(temporary) / platform
+    peer = root.parent / other / "scripts/ci/jargon-terms.json"
+    def write(path, text):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    def dump(path, value):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(g["canonical_json"](value))
+    def reset(value="Welcome", language="fr", key=None):
+        if root.exists():
+            shutil.rmtree(root)
+        key = key or ("fixture.copy" if platform == "ios" else "fixture_copy")
+        write(root / "scripts/ci/jargon-terms.json", terms_raw.decode())
+        write(peer, terms_raw.decode())
+        dump(root / "scripts/ci/jargon-allowlist.json", dict(format="kodera-mobile-jargon-allowlist/1", entries=[]))
+        if platform == "ios":
+            entries = {key: {"localizations": {lang: {"stringUnit": {"value": value if lang == language else "Welcome"}} for lang in ("en", "fr")}}}
+            dump(root / "App/Resources/Localizable.xcstrings", {"strings": entries})
+            dump(root / "App/Resources/InfoPlist.xcstrings", {"strings": {}})
+        else:
+            import xml.etree.ElementTree as ET
+            for folder, lang in (("values", "fr"), ("values-en", "en")):
+                doc = ET.Element("resources")
+                ET.SubElement(doc, "string", name=key).text = value if lang == language else "Welcome"
+                write(root / f"app/src/main/res/{folder}/strings.xml", ET.tostring(doc, encoding="unicode"))
+        return key
+    def expect(label, count=0, message=None, gate=None, argv=None):
+        global cases
+        if gate:
+            main_globals["findings"] = gate
+        output = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(output):
+                status = g["main"](argv if argv is not None else [str(check), str(root)])
+        finally:
+            main_globals["findings"] = g["jargon_findings"]
+        lines = output.getvalue().splitlines()
+        errors = [line for line in lines if line.startswith("::error::")]
+        assert status == (1 if count else 0), (label, status, lines)
+        assert len(errors) == count, (label, count, lines)
+        assert lines[-1] == (f"{count} app resource finding(s)" if count else "app resources are complete and match their pins"), (label, lines)
+        if message:
+            assert any(message in line for line in errors), (label, message, lines)
+        cases += 1
+    def reference(key, debug=False, text=None, source_set=None):
+        if platform == "ios":
+            text = text if text is not None else f'let title = "{key}"\n'
+            if debug:
+                text = "#if DEBUG\n" + text + "#endif\n"
+            write(root / "App/Fixture.swift", text)
+        else:
+            text = text if text is not None else f"val title = R.string.{key}\n"
+            write(root / f"app/src/{source_set or ('debug' if debug else 'main')}/kotlin/Fixture.kt", text)
+    def entry(key, language="fr", term="matrix"):
+        return dict(key=key, language=language, term=term, reason="Fixture decision.", decision="docs/mobile/specs/p0-jargonci.md §2.2 seed")
+    def allow(entries):
+        dump(root / "scripts/ci/jargon-allowlist.json", dict(format="kodera-mobile-jargon-allowlist/1", entries=entries))
+
+    # The documented app-directory command supplies either no root or ".".
+    # Path(".").parent is still ".", so peer lookup must resolve it first.
+    import os
+    reset()
+    previous = pathlib.Path.cwd()
+    try:
+        os.chdir(root)
+        expect("implicit app-directory root", argv=[str(check)])
+        expect("explicit dot root", argv=[str(check), "."])
+    finally:
+        os.chdir(previous)
+
+    # Every banned term has independent positive and negative policy cases on
+    # each platform, with literal examples independent from its regex source.
+    examples = {
+        "api": ("API", "api"), "apns_fcm": ("APNs FCM", "apns fcm"),
+        "backend_terms": ("slug backend payload endpoint epoch", "sluggish back end"),
+        "binary_units": ("KiB MiB Kio Mio", "Ko Mo KB MB"), "ble": ("BLE", "ble possible Bluetooth"),
+        "bytes": ("octets bytes", "octetstream bytestream"), "canal": ("Canal canaux", "canalisation"),
+        "crypto_acronyms": ("ES256 AAGUID E2EE MLS HKDF FIDO FIDO2", "es256 aaguid e2ee mls hkdf fido2"),
+        "federation": ("fédéré federated fédération", "confédéré"),
+        "homeserver": ("homeserver home servers serveur d’accueil", "serveur home service"),
+        "keycloak": ("Keycloak", "Keycloakish"), "local_preview": ("aperçu local local preview", "aperçu partagé preview local"),
+        "matrix": ("Matrix matrix.to", "matrices Matrixian"), "matrix_clients": ("Tchap Cinny", "Element Bonjour"),
+        "network_acronyms": ("LAN mDNS QUIC DNS HTTP HTTPS", "lan mdns planning local network réseau local"),
+        "oauth": ("OAuth", "oauthish"), "oidc_pkce": ("OIDC PKCE", "oidc pkce"),
+        "olm": ("olm megolm", "olmes"), "peers": ("peer peers pair pairs", "peering paired"),
+        "platform_frameworks": ("PushKit CallKit LiveKit", "pushkitchen callkitchen livekitchen"),
+        "provision": ("unprovisioned provisionné", "prepared"), "proximity_fr": ("Quitter Proximity", "#proximity"),
+        "radar_beacon": ("radar balises beacon", "radars balisette beaconing"),
+        "room": ("Room linked Salle associée", "Salle B · café Room B · coffee salle 12"),
+        "sso": ("SSO", "sso"), "sync": ("sync synchronising synchronisation synchro", "async"),
+        "synapse": ("Synapse", "synapses"), "this_build": ("dans cette version in this build in this version", "this version"),
+        "token": ("tokens jeton", "tokeniser"), "transport": ("Transport transports", "transportation"),
+        "uri": ("URI URIs", "uri"), "uuid_mxid": ("UUID UUIDs MXID MXIDs", "uuid mxid"),
+        "voip_webrtc": ("VoIP WebRTC", "voip webrtc"), "webauthn": ("WebAuthn", "passkey clé d’accès"),
+        "workspace_id": ("workspace id organisation id organization id identifiant de l’espace identifiant d’organisation", "workspace address")
+    }
+    assert set(examples) == {term["id"] for term in terms}
+    for identity, (positive, negative) in examples.items():
+        import re
+        term = next(term for term in terms if term["id"] == identity)
+        for pattern in term["patterns"]:
+            assert re.search(r"(?<![\w#])(?:" + pattern + r")(?![\w])", g["normalise_jargon"](positive),
+                             0 if term["case_sensitive"] else re.IGNORECASE), (identity, pattern, "missing positive example")
+        reset(positive)
+        expect(f"{identity} positive", 1, f"[{identity}]")
+        reset(negative)
+        expect(f"{identity} negative")
+    for lang in ("fr", "en"):
+        key = reset("Matrix", lang)
+        expect(f"release {lang}", 1, f'{key} ({lang}) uses "Matrix" [matrix]: Protocol name')
+    key = reset("Matrix")
+    reference(key, debug=True)
+    expect("DEBUG only")
+    if platform == "ios":
+        reference(key, text=f'#if DEBUG\nlet a = "{key}"\n#endif\nlet b = "{key}"\n')
+    else:
+        reference(key)
+    expect("DEBUG and release", 1, "[matrix]")
+    key = reset("Matrix")
+    key = reset("Matrix", key="preferences.preset-test" if platform == "ios" else "preferences_preset_test")
+    reference(key, debug=True)
+    expect("hyphenated key found in DEBUG")
+    for value, lang, count in [("#proximity", "fr", 0), ("Quitter Proximity", "fr", 1), ("Proximity", "en", 0),
+                                ("possible planning", "fr", 0), ("BLE LAN", "fr", 2),
+                                ("Salle B · café", "fr", 0), ("Room B · coffee", "en", 0), ("salle 12", "fr", 0),
+                                ("Room linked", "en", 1), ("Salle associée", "fr", 1), ("#proximity room", "fr", 1),
+                                ("the room I made", "en", 1), ("room b", "en", 1), ("room BB", "en", 1)]:
+        reset(value, lang)
+        expect(value, count, "uses" if count else None)
+    for value in ["serveur d’accueil", r"serveur d\'accueil", "fédération", "fe\u0301de\u0301ration", r"local\nMatrix", "local%1$spreview", "local%1$dpreview", "local%dpreview", "local%@preview", "local%lldpreview", "local%%preview"]:
+        reset(value)
+        expect("normalisation " + value, 1, "uses")
+    reset("xMatrix Matrixé #Matrix")
+    expect("Unicode boundaries")
+
+    key = reset("Matrix")
+    allow([entry(key)])
+    expect("exact allowance")
+    allow([])
+    expect("removed allowance", 1, "[matrix]")
+    key = reset()
+    allow([entry(key)])
+    expect("stale", 1, "stale allowlist entry: remove it")
+    reference(key, debug=True)
+    expect("DEBUG stale", 1, "stale allowlist entry: remove it")
+    key = reset()
+    for label, change, message in [
+        ("unknown term", dict(term="missing"), "unknown term id"),
+        ("unknown key", dict(key="missing"), "unknown key"),
+        ("invalid language", dict(language="de"), "language must be fr or en"),
+        ("empty reason", dict(reason=""), "reason and decision"),
+        ("multiline decision", dict(decision="Lead decision 1\n2"), "reason and decision"),
+        ("long reason", dict(reason="x" * 201), "reason and decision"),
+        ("unwritten decision", dict(decision="approved"), "decision must name")]:
+        allow([{**entry(key), **change}])
+        expect(label, 1, message)
+    allow([entry(key, "fr"), entry(key, "en")])
+    expect("unsorted", 1, "entries must be sorted")
+    allow([entry(key), entry(key)])
+    expect("duplicate", 1, "duplicate entry")
+    allow([{**entry(key), "extra": True}])
+    expect("allowlist fields", 1, "exactly the five")
+    dump(root / "scripts/ci/jargon-allowlist.json", dict(format="wrong", entries=[]))
+    expect("allowlist format", 1, "invalid format")
+    reset()
+    write(peer, terms_raw.decode() + " ")
+    expect("other copy differs by one byte", 1, f"jargon-terms.json differs from apps/{other}/scripts/ci/jargon-terms.json")
+    for label, mutation, message in [
+        ("noncanonical whitespace", lambda d: json.dumps(d), "noncanonical serialisation"),
+        ("noncanonical order", lambda d: g["canonical_json"]({"terms": d["terms"], "format": d["format"]}).decode(), "noncanonical serialisation"),
+        ("unsorted terms", lambda d: g["canonical_json"]({**d, "terms": list(reversed(d["terms"]))}).decode(), "noncanonical serialisation")]:
+        raw = mutation(json.loads(terms_raw))
+        write(root / "scripts/ci/jargon-terms.json", raw)
+        write(peer, raw)
+        expect(label, 1, message)
+    for label, change, message in [
+        ("term extra field", dict(extra=1), "exactly the five"),
+        ("term duplicate id", dict(id=terms[1]["id"]), "invalid or duplicate term id"),
+        ("term invalid id", dict(id="*"), "invalid or duplicate term id"),
+        ("term empty patterns", dict(patterns=[]), "invalid fields"),
+        ("term regex", dict(patterns=["["]), "invalid pattern"),
+        ("term case type", dict(case_sensitive=1), "invalid fields"),
+        ("term languages", dict(languages=["en"]), "invalid fields"),
+        ("term reason", dict(reason="x" * 121), "invalid fields")]:
+        data = json.loads(terms_raw)
+        data["terms"][0].update(change)
+        raw = g["canonical_json"](data).decode()
+        write(root / "scripts/ci/jargon-terms.json", raw)
+        write(peer, raw)
+        expect(label, 1, message)
+
+    if platform == "ios":
+        key = "fixture.copy"
+        fixtures = [
+            ("else release", f'#if DEBUG\n#else\nlet a = "{key}"\n#endif\n', 1),
+            ("elseif release", f'#if DEBUG\n#elseif DEBUG\nlet a = "{key}"\n#endif\n', 1),
+            ("comment before directive", f'/* prefix */ #if DEBUG\nlet a = "{key}"\n#endif\n', 0),
+            ("comment before endif", f'#if DEBUG\nlet a = "{key}"\n/* prefix */ #endif\nlet b = "{key}"\n', 1),
+            ("nested DEBUG", f'#if DEBUG\n#if os(iOS)\nlet a = "{key}"\n#endif\n#endif\n', 0),
+            ("complex condition", f'#if DEBUG && FEATURE\nlet a = "{key}"\n#endif\n', 1),
+            ("or condition", f'#if DEBUG || FEATURE\nlet a = "{key}"\n#endif\n', 1),
+            ("negated DEBUG", f'#if !DEBUG\nlet a = "{key}"\n#endif\n', 1),
+            ("unbalanced if", f'#if DEBUG\nlet a = "{key}"\n', 1),
+            ("unbalanced endif", '#endif\n', 1),
+            ("unbalanced else", '#else\n', 1),
+            ("block directive text", f'/* #if DEBUG */\nlet a = "{key}"\n/* #endif */\n', 1),
+            ("line directive text", f'// #if DEBUG\nlet a = "{key}"\n// #endif\n', 1),
+            ("multiline directive text", f'let text = """\n#if DEBUG\n#endif\n"""\nlet a = "{key}"\n', 1),
+            ("raw directive text", f'let text = #"#if DEBUG #endif"#\nlet a = "{key}"\n', 1),
+            ("raw multiline directive text", f'let text = ##"""\n#if DEBUG\n#endif\n"""##\nlet a = "{key}"\n', 1),
+            ("nested block directive text", f'/* outer /* #endif */ end */\nlet a = "{key}"\n', 1),
+            ("comment only unreferenced", f'#if DEBUG\n// "{key}"\n#endif\n', 1),
+            ("unterminated string", 'let a = "', 1),
+            ("unterminated comment", '/* /* */', 1),
+            ("unterminated interpolation", 'let a = "value \\(foo(', 1),
+            ("interpolated outer is no key", f'#if DEBUG\nlet a = "{key}\\(42)"\n#endif\n', 1),
+            ("nested interpolation literal", f'#if DEBUG\nlet a = "value \\(fn("{key}", (1 + 2)))"\n#endif\n', 0),
+            ("escaped literal", '#if DEBUG\nlet a = "fixture\\u{2e}copy"\n#endif\n', 0),
+            ("raw key", f'#if DEBUG\nlet a = ##"{key}"##\n#endif\n', 0),
+            ("raw interpolation", f'#if DEBUG\nlet a = ##"value \\##(fn("{key}"))"##\n#endif\n', 0),
+            ("midline if text", f'let n = 1; #if DEBUG\nlet a = "{key}"\n', 1),
+        ]
+        for label, text, count in fixtures:
+            reset("Matrix")
+            reference(key, text=text)
+            unreadable = label.startswith(("unbalanced", "unterminated"))
+            expect(label, count, "cannot read App/Fixture.swift:" if unreadable else ("[matrix]" if count else None))
+        reset()
+        (root / "App/Fixture.swift").write_bytes(b"let x = 1\n\xff")
+        expect("invalid UTF-8", 1, "cannot read App/Fixture.swift:2: invalid UTF-8")
+        reset()
+        dump(root / "App/Resources/InfoPlist.xcstrings", {"strings": {"Permission": {"localizations": {"fr": {"stringUnit": {"value": "Matrix"}}}}}})
+        expect("InfoPlist copy", 1, 'InfoPlist.xcstrings: Permission (fr) uses "Matrix" [matrix]')
+        allow([entry("InfoPlist:Permission")])
+        expect("InfoPlist allowance")
+        reset()
+        data = json.loads((root / "App/Resources/Localizable.xcstrings").read_text())
+        data["strings"][key]["localizations"]["fr"] = {"variations": {"plural": {"one": {"stringUnit": {"value": "Matrix"}}, "other": {"stringUnit": {"value": "Matrix"}}}}, "substitutions": {"count": {"variations": {"plural": {"other": {"stringUnit": {"value": "BLE"}}}}}}}
+        dump(root / "App/Resources/Localizable.xcstrings", data)
+        expect("variations and substitutions deduplicate", 2, "[matrix]")
+    else:
+        key = "fixture_copy"
+        for label, text, source_set, count, message in [
+            ("dynamic lookup", 'getIdentifier("title", "string", "app")', "main", 1, "getIdentifier("),
+            ("dynamic other source set", 'getIdentifier("title", "string", "app")', "staging", 1, "getIdentifier("),
+            ("static string import", 'import io.kodera.android.R.string', "main", 1, "static resource class import"),
+            ("static wildcard import", 'import io.kodera.android.R.*', "main", 1, "static resource class import"),
+            ("static plurals import", 'import io.kodera.android.R.plurals.*', "main", 1, "static resource class import"),
+            ("static array import", 'import io.kodera.android.R.array', "main", 1, "static resource class import"),
+            ("BuildConfig DEBUG", f'if (BuildConfig.DEBUG) {{ R.string.{key} }}', "main", 1, "[matrix]"),
+            ("BuildConfig else", f'if (BuildConfig.DEBUG) {{ }} else {{ R.string.{key} }}', "main", 1, "[matrix]"),
+            ("main comment", f'/* R.string.{key} */', "main", 0, None),
+            ("main nested comment", f'/* /* R.string.{key} */ */', "main", 0, None),
+            ("main line comment", f'// R.string.{key}', "main", 0, None),
+            ("reference in literal", f'val t = "// R.string.{key}"', "main", 1, "[matrix]"),
+            ("reference in triple literal", f'val t = """/* R.string.{key} */"""', "main", 1, "[matrix]"),
+            ("nested interpolation", f'val t = "${{fn("// R.string.{key}")}}"', "main", 1, "[matrix]"),
+            ("release source", f'R.string.{key}', "release", 1, "[matrix]"),
+            ("plurals reference", f'R.plurals.{key}', "main", 1, "[matrix]"),
+            ("array reference", f'R.array.{key}', "main", 1, "[matrix]"),
+            ("test ignored", f'getIdentifier("x")\nR.string.{key}', "test", 0, None),
+            ("instrumented test ignored", f'getIdentifier("x")\nR.string.{key}', "androidTest", 0, None),
+        ]:
+            reset("Matrix")
+            reference(key, debug=True)
+            reference(key, text=text, source_set=source_set)
+            expect(label, count, message)
+        for label, xml, debug, count in [
+            ("XML reference", f'<View text="@string/{key}"/>', False, 1),
+            ("XML plurals", f'<View text="@plurals/{key}"/>', False, 1),
+            ("XML array", f'<View text="@array/{key}"/>', False, 1),
+            ("XML comment", f'<!-- @string/{key} -->\n<View/>', False, 0),
+            ("XML DEBUG", f'<View text="@string/{key}"/>', True, 0),
+        ]:
+            reset("Matrix")
+            reference(key, debug=True)
+            write(root / f"app/src/{'debug' if debug else 'main'}/res/layout/fixture.xml", xml)
+            expect(label, count, "[matrix]" if count else None)
+        reset()
+        write(root / "app/src/main/res/values/strings.xml", '<resources><plurals name="count"><item quantity="one">Matrix</item><item quantity="other">Matrix</item></plurals><string-array name="choices"><item>BLE</item></string-array></resources>')
+        expect("plurals and array items deduplicate", 2, "[matrix]")
+        # Exercise the unchanged icon guard together with the optional colour.
+        reset()
+        shutil.copytree(source / "app/src/main/res", root / "app/src/main/res", dirs_exist_ok=True)
+        color_path = root / "app/src/main/res/values/colors.xml"
+        original = color_path.read_text()
+        for label, extra, count in [
+            ("two launcher colours", "", 0),
+            ("window colour admitted", '<color name="window_background">#08090A</color>', 0),
+            ("wrong window colour", '<color name="window_background">#08090B</color>', 1),
+            ("unapproved colour", '<color name="other">#08090A</color>', 1),
+            ("duplicate colour", '<color name="ic_launcher_background">#08090A</color>', 1),
+        ]:
+            write(color_path, original.replace('</resources>', extra + '</resources>'))
+            expect(label, count, "approved Cobalt x Givre launcher palette" if count else None,
+                   gate=lambda r: g["launcher_icon_findings"](r / "app/src/main"))
+
+    # Every seed is necessary, independently: removing any one exposes exactly
+    # its own key/language/term finding, with the public main's exit and summary.
+    keys, values = g["jargon_catalogues"](source)
+    refs = g["jargon_references"](source)
+    hits = g["jargon_matches"](values, {k for k, uses in refs.items() if uses == {True}}, terms)
+    seed = json.loads((source / "scripts/ci/jargon-allowlist.json").read_text())["entries"]
+    assert {(e["key"], e["language"], e["term"]) for e in seed} == set(hits)
+    reset()
+    for index, e in enumerate(seed):
+        allow(seed[:index] + seed[index + 1:])
+        identity = (e["key"], e["language"], e["term"])
+        expect("remove seed " + str(identity), 1, hits[identity],
+               gate=lambda r: g["jargon_allowlist"](r, keys, terms, hits))
+    assert cases == (161 if platform == "ios" else 160) + len(seed), ("jargon case coverage changed", cases)
+    print(f"jargon self-test passed: {cases} cases; 35 term pairs; {len(seed)} independent seed removals")
+JARGON_TESTS
+}
+jargon_selftests
+if [ "${1:-}" = "--jargon-only" ]; then exit 0; fi
+
 [ -f "$check" ] || { echo "self-test FAILED: $check is missing" >&2; exit 1; }
 [ -d "$root/app/src" ] || { echo "self-test FAILED: $root/app/src is missing" >&2; exit 1; }
 
-work="$(mktemp -d "${TMPDIR:-/tmp}/app-resources-selftest.XXXXXX")"
-trap 'rm -r -- "$work"' EXIT
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/app-resources-selftest.XXXXXX")"
+work="$scratch/android"
+mkdir "$work"
+trap 'rm -r -- "$scratch"' EXIT
+mkdir -p "$work/scripts/ci" "$scratch/ios/scripts/ci"
+cp "$here/jargon-terms.json" "$here/jargon-allowlist.json" "$work/scripts/ci/"
+cp "$here/jargon-terms.json" "$scratch/ios/scripts/ci/"
 
 fail() { echo "self-test FAILED: $1" >&2; exit 1; }
 
@@ -33,6 +408,7 @@ run() {
 }
 
 fresh() {
+  cp "$here/jargon-allowlist.json" "$work/scripts/ci/jargon-allowlist.json"
   if [ -d "$work/app" ]; then rm -r -- "$work/app"; fi
   if [ -d "$work/config" ]; then rm -r -- "$work/config"; fi
   mkdir -p "$work/app" "$work/config"
@@ -128,6 +504,25 @@ expect_unreadable() {
   cases=$((cases + 1))
   printf '  ok  %s\n' "$1 is 'could not look' (exit 2), not clean"
 }
+
+# Prove the existing command invokes the policy, with all older guards active.
+for language in fr en; do
+  fresh
+  for folder in values values-en; do
+    copy=Welcome
+    if { [ "$language" = fr ] && [ "$folder" = values ]; } || { [ "$language" = en ] && [ "$folder" = values-en ]; }; then copy=Matrix; fi
+    replace "$M/res/$folder/strings.xml" '</resources>' "<string name=\"fixture_copy\">$copy</string></resources>"
+  done
+  folder=values; if [ "$language" = en ]; then folder=values-en; fi
+  expect_refusal "release jargon integration ($language)" 1 "res/$folder/strings.xml: fixture_copy ($language) uses \"Matrix\" [matrix]: Protocol name"
+done
+fresh
+for folder in values values-en; do
+  replace "$M/res/$folder/strings.xml" '</resources>' '<string name="fixture_copy">Matrix</string></resources>'
+done
+mkdir -p "$work/app/src/debug/kotlin/io/kodera/android"
+printf 'package io.kodera.android\nval title = R.string.fixture_copy\n' > "$work/app/src/debug/kotlin/io/kodera/android/JargonFixture.kt"
+expect_clean "DEBUG-only jargon integration"
 
 fresh
 expect_clean "the real app/src passes"
@@ -1060,6 +1455,6 @@ call_merged; replace $F 'phoneCall|microphone' 'location'
 expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=225
+expected_cases=228
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

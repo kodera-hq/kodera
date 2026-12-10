@@ -68,6 +68,7 @@ import hashlib
 import json
 import re
 import sys
+import unicodedata
 import struct
 import zlib
 import xml.etree.ElementTree as ET
@@ -138,6 +139,7 @@ LAUNCHER_COLORS = {
     "ic_launcher_background": "#08090A",
     "ic_launcher_foreground": "#EEF3F8",
 }
+WINDOW_COLOR = {"window_background": "#08090A"}
 LAUNCHER_ICONS = ("ic_launcher.xml", "ic_launcher_round.xml")
 LAUNCHER_LAYERS = (
     ("background", "@color/ic_launcher_background"),
@@ -537,6 +539,7 @@ def findings(root):
 
     errors += build_findings(root)
     errors += commercial_findings(root)
+    errors += jargon_findings(root)
     return errors
 
 
@@ -599,8 +602,9 @@ def launcher_icon_findings(main):
     colors = read_xml(colors_path)
     entries = list(colors)
     declared_colors = {c.get("name"): (c.text or "").strip().upper() for c in entries if c.tag == "color"}
-    if (colors.tag != "resources" or len(entries) != len(LAUNCHER_COLORS)
-            or any(c.tag != "color" or list(c) for c in entries) or declared_colors != LAUNCHER_COLORS):
+    if (colors.tag != "resources" or len(entries) != len(declared_colors)
+            or any(c.tag != "color" or list(c) for c in entries)
+            or declared_colors not in (LAUNCHER_COLORS, {**LAUNCHER_COLORS, **WINDOW_COLOR})):
         errors.append("res/values/colors.xml must define only the approved Cobalt x Givre launcher palette")
     for extra in sorted((main / "res").glob("values*/colors*.xml")):
         if extra != colors_path:
@@ -799,6 +803,258 @@ def merged_findings(path, release=False):
             if len(intent_filter.findall("data")) != len(data) or (actions, categories, data) not in allowed:
                 errors.append(f"merged manifest gives {name} an intent filter outside the allowlist")
     return errors
+
+
+JARGON_OTHER_PLATFORM = "ios"
+
+# Jargon policy is deliberately self-contained in each mobile checker: either
+# mobile job can run without importing the other platform's tooling.
+class JargonInvalid(ValueError):
+    pass
+
+
+def canonical_json(value):
+    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def one_line(value, limit):
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= limit and not any(
+        c in value for c in "\r\n\v\f\x85\u2028\u2029"
+    )
+
+
+def jargon_terms(root):
+    path = root / "scripts/ci/jargon-terms.json"
+    raw = read_bytes(path)
+    # The platform is fixed by the checker, including for scratch fixture roots.
+    other = JARGON_OTHER_PLATFORM
+    if raw != read_bytes(root.resolve().parent / other / "scripts/ci/jargon-terms.json"):
+        raise JargonInvalid(f"jargon-terms.json differs from apps/{other}/scripts/ci/jargon-terms.json")
+    data = read_json(path)
+    if (not isinstance(data, dict) or set(data) != {"format", "terms"}
+            or data["format"] != "kodera-mobile-jargon-terms/1" or not isinstance(data["terms"], list)):
+        raise JargonInvalid("jargon-terms.json: invalid format or terms list")
+    terms = []
+    seen = set()
+    for term in data["terms"]:
+        if not isinstance(term, dict) or set(term) != {"id", "patterns", "case_sensitive", "languages", "reason"}:
+            raise JargonInvalid("jargon-terms.json: each term must have exactly the five policy fields")
+        identity = term["id"]
+        if not isinstance(identity, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", identity) or identity in seen:
+            raise JargonInvalid("jargon-terms.json: invalid or duplicate term id")
+        seen.add(identity)
+        if (type(term["case_sensitive"]) is not bool or term["languages"] not in (["en", "fr"], ["fr"])
+                or not one_line(term["reason"], 120) or not isinstance(term["patterns"], list) or not term["patterns"]
+                or any(not isinstance(p, str) or not p for p in term["patterns"])):
+            raise JargonInvalid(f"jargon-terms.json: invalid fields for {identity}")
+        try:
+            for pattern in term["patterns"]:
+                re.compile(pattern)
+                re.compile(r"(?<![\w#])(?:" + pattern + r")(?![\w])", 0 if term["case_sensitive"] else re.IGNORECASE)
+        except re.error as exc:
+            raise JargonInvalid(f"jargon-terms.json: invalid pattern for {identity}: {exc}") from exc
+        terms.append({key: term[key] for key in ("id", "patterns", "case_sensitive", "languages", "reason")})
+    canonical = {"format": data["format"], "terms": sorted(terms, key=lambda t: t["id"])}
+    if raw != canonical_json(canonical):
+        raise JargonInvalid("jargon-terms.json: noncanonical serialisation")
+    return terms
+
+
+def normalise_jargon(value):
+    value = unicodedata.normalize("NFC", value).replace("’", "'")
+    value = value.replace(r"\'", "'").replace(r'\"', '"').replace(r"\n", "\n")
+    return re.sub(r"%(?:%|(?:\d+\$)?[-+ #0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztL])?[@diuoxXfFeEgGaAcsp])", " ", value)
+
+
+def jargon_matches(values, debug_only, terms):
+    """One finding per (key, language, term), including nested value variants."""
+    hits = {}
+    for key, language, where, value in values:
+        if key in debug_only:
+            continue
+        value = normalise_jargon(value)
+        for term in terms:
+            if language not in term["languages"]:
+                continue
+            for pattern in term["patterns"]:
+                match = re.search(r"(?<![\w#])(?:" + pattern + r")(?![\w])", value,
+                                  0 if term["case_sensitive"] else re.IGNORECASE)
+                if match:
+                    hits.setdefault((key, language, term["id"]),
+                                    f'{where}: {key.removeprefix("InfoPlist:")} ({language}) uses "{match.group()}" [{term["id"]}]: {term["reason"]}')
+                    break
+    return hits
+
+
+def jargon_allowlist(root, keys, terms, hits):
+    data = read_json(root / "scripts/ci/jargon-allowlist.json")
+    if (not isinstance(data, dict) or set(data) != {"format", "entries"}
+            or data["format"] != "kodera-mobile-jargon-allowlist/1" or not isinstance(data["entries"], list)):
+        raise JargonInvalid("jargon-allowlist.json: invalid format or entries list")
+    entries = []
+    term_ids = {term["id"] for term in terms}
+    for entry in data["entries"]:
+        if not isinstance(entry, dict) or set(entry) != {"key", "language", "term", "reason", "decision"}:
+            raise JargonInvalid("jargon-allowlist.json: each entry must have exactly the five policy fields")
+        if not isinstance(entry["key"], str) or entry["key"] not in keys:
+            raise JargonInvalid(f'jargon-allowlist.json: unknown key {entry["key"]!r}')
+        if entry["language"] not in ("en", "fr"):
+            raise JargonInvalid("jargon-allowlist.json: language must be fr or en")
+        if not isinstance(entry["term"], str) or entry["term"] not in term_ids:
+            raise JargonInvalid(f'jargon-allowlist.json: unknown term id {entry["term"]!r}')
+        if not one_line(entry["reason"], 200) or not one_line(entry["decision"], 200):
+            raise JargonInvalid("jargon-allowlist.json: reason and decision must be nonempty single lines of at most 200 characters")
+        if not re.search(r"(?:[\w./-]+\.md\s+(?:§|section\s+)\S+|Lead decision\s+\S+)", entry["decision"]):
+            raise JargonInvalid("jargon-allowlist.json: decision must name a document section or Lead decision id")
+        entries.append((entry["key"], entry["language"], entry["term"]))
+    if len(set(entries)) != len(entries):
+        raise JargonInvalid("jargon-allowlist.json: duplicate entry")
+    if entries != sorted(entries):
+        raise JargonInvalid("jargon-allowlist.json: entries must be sorted by (key, language, term)")
+    allowed = set(entries)
+    stale = [f"jargon-allowlist.json: {key} ({language}) [{term}]: stale allowlist entry: remove it"
+             for key, language, term in entries if (key, language, term) not in hits]
+    return stale + [message for identity, message in sorted(hits.items()) if identity not in allowed]
+
+
+def jargon_findings(root):
+    try:
+        terms = jargon_terms(root)
+        keys, values = jargon_catalogues(root)
+        references = jargon_references(root)
+        debug_only = {key for key, uses in references.items() if uses == {True}}
+        hits = jargon_matches(values, debug_only, terms)
+        return jargon_allowlist(root, keys, terms, hits)
+    except JargonInvalid as exc:
+        return [str(exc)]
+
+
+def jargon_catalogues(root):
+    keys, values = set(), []
+    for folder, language in (("values", "fr"), ("values-en", "en")):
+        where = f"res/{folder}/strings.xml"
+        for entry in read_xml(root / "app/src/main" / where):
+            if entry.tag not in ("string", "plurals", "string-array"):
+                continue
+            key = entry.get("name")
+            keys.add(key)
+            nodes = [entry] if entry.tag == "string" else entry.findall("item")
+            values.extend((key, language, where, "".join(node.itertext())) for node in nodes)
+    return keys, values
+
+
+def kotlin_without_comments(text, path):
+    """Keep strings (including nested interpolation), blank nested comments."""
+    chars, i, line = list(text), 0, 1
+
+    def fail():
+        raise JargonInvalid(f"cannot read {path}:{line}: unterminated Kotlin literal/comment/interpolation")
+
+    def comment():
+        nonlocal i, line
+        if text.startswith("//", i):
+            while i < len(text) and text[i] != "\n":
+                chars[i] = " "
+                i += 1
+            return True
+        if not text.startswith("/*", i):
+            return False
+        depth = 1
+        chars[i:i + 2] = "  "
+        i += 2
+        while i < len(text):
+            if text.startswith("/*", i):
+                depth += 1
+                chars[i:i + 2] = "  "
+                i += 2
+            elif text.startswith("*/", i):
+                depth -= 1
+                chars[i:i + 2] = "  "
+                i += 2
+                if not depth:
+                    return True
+            else:
+                if text[i] == "\n":
+                    line += 1
+                else:
+                    chars[i] = " "
+                i += 1
+        fail()
+
+    def string():
+        nonlocal i, line
+        if text[i] not in ('"', "'"):
+            return False
+        quote = '"""' if text.startswith('"""', i) else text[i]
+        i += len(quote)
+        while i < len(text):
+            if text.startswith(quote, i):
+                i += len(quote)
+                return True
+            if quote != '"""' and text[i] == "\\":
+                i += 2
+            elif quote != "'" and text.startswith("${", i):
+                i += 2
+                code(interpolation=True)
+            else:
+                if text[i] == "\n":
+                    if len(quote) == 1:
+                        fail()
+                    line += 1
+                i += 1
+        fail()
+
+    def code(interpolation=False):
+        nonlocal i, line
+        depth = 1 if interpolation else 0
+        while i < len(text):
+            if comment() or string():
+                continue
+            if text[i] == "\n":
+                line += 1
+            if interpolation:
+                if text[i] == "{":
+                    depth += 1
+                elif text[i] == "}":
+                    depth -= 1
+                    if not depth:
+                        i += 1
+                        return
+            i += 1
+        if interpolation:
+            fail()
+
+    code()
+    return "".join(chars)
+
+
+def jargon_references(root):
+    references = {}
+    src = root / "app/src"
+    for path in sorted(src.rglob("*")):
+        relative = path.relative_to(src)
+        source_set = relative.parts[0]
+        if source_set.startswith(("test", "androidTest")) or path.suffix not in (".kt", ".xml") or not path.is_file():
+            continue
+        text = read_text(path)
+        if path.suffix == ".kt":
+            text = kotlin_without_comments(text, path.relative_to(root))
+            if re.search(r"\bgetIdentifier\s*\(", text):
+                raise JargonInvalid(f"{path.relative_to(root)}: getIdentifier( can hide resource references")
+            if re.search(r"\bimport\s+io\s*\.\s*kodera\s*\.\s*android\s*\.\s*R\s*\.\s*(?:string\b|plurals\b|array\b|\*)", text):
+                raise JargonInvalid(f"{path.relative_to(root)}: static resource class import can hide resource references")
+            matches = re.findall(r"\bR\s*\.\s*(?:string|plurals|array)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)", text)
+        else:
+            text = re.sub(r"<!--.*?-->", "", text, flags=re.DOTALL)
+            if "<!--" in text:
+                raise JargonInvalid(f"cannot read {path.relative_to(root)}: unterminated XML comment")
+            if path.name == "strings.xml" and path.parent.name.startswith("values") and path.parent.parent.name == "res":
+                continue
+            matches = re.findall(r"@(?:string|plurals|array)/([A-Za-z_][A-Za-z0-9_]*)", text)
+        if source_set in ("main", "debug", "release"):
+            for key in matches:
+                references.setdefault(key, set()).add(source_set == "debug")
+    return references
 
 
 def main(argv):

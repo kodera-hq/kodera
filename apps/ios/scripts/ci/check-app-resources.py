@@ -59,6 +59,7 @@ import plistlib
 import re
 import struct
 import sys
+import unicodedata
 import zlib
 from pathlib import Path
 from xml.parsers.expat import ExpatError
@@ -704,16 +705,17 @@ def findings(root):
     for key in REQUIRED_KEYS:
         if key not in strings:
             errors.append(f"Localizable.xcstrings lacks required accessible copy {key}")
-    # A quoted string under one of the catalogue's own key prefixes is a key
-    # reference, wherever it sits in App/: a new feature folder or a new prefix
-    # is covered without editing this check. The required keys' prefixes are
-    # always included, so deleting a prefix's last key still finds its users.
-    # (Not every dotted string is a key: "info.circle" is an SF Symbol.)
+    # Reuse complete lexical literals for missing-copy checks and DEBUG
+    # classification. Keep prefix recognition only to identify missing keys:
+    # ordinary dotted strings such as SF Symbol names are not catalogue keys.
+    references = None
+    try:
+        references = jargon_references(root)
+    except JargonInvalid as exc:
+        errors.append(str(exc))
     prefixes = sorted({key.split(".", 1)[0] for key in [*strings, *REQUIRED_KEYS] if "." in key})
-    referenced = re.compile(r'"((?:' + "|".join(map(re.escape, prefixes)) + r')\.[a-z0-9_.]+)"')
-    used = set()
-    for source in sorted(app.rglob("*.swift")):
-        used.update(referenced.findall(read_bytes(source).decode("utf-8", "replace")))
+    key_shape = re.compile(r"(?:" + "|".join(map(re.escape, prefixes)) + r")\.[a-z0-9_.-]+")
+    used = {literal for literal in (references or {}) if key_shape.fullmatch(literal)}
     for key in sorted(used - set(strings)):
         errors.append(f"Localizable.xcstrings lacks {key}, referenced in App/")
 
@@ -780,6 +782,8 @@ def findings(root):
 
     errors += store_distribution_findings(root, info)
     errors += commercial_findings(root, strings, info)
+    if references is not None:
+        errors += jargon_findings(root, references)
     return errors
 
 
@@ -825,6 +829,306 @@ def commercial_findings(root, strings, info):
             text = text.replace('"/api/v1/proximity/checkout"', '""')
         errors += companion_findings(source.relative_to(root).as_posix(), text, LIBRARY_RULES)
     return errors
+
+
+JARGON_OTHER_PLATFORM = "android"
+
+# Jargon policy is deliberately self-contained in each mobile checker: either
+# mobile job can run without importing the other platform's tooling.
+class JargonInvalid(ValueError):
+    pass
+
+
+def canonical_json(value):
+    return (json.dumps(value, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+
+
+def one_line(value, limit):
+    return isinstance(value, str) and bool(value.strip()) and len(value) <= limit and not any(
+        c in value for c in "\r\n\v\f\x85\u2028\u2029"
+    )
+
+
+def jargon_terms(root):
+    path = root / "scripts/ci/jargon-terms.json"
+    raw = read_bytes(path)
+    # The platform is fixed by the checker, including for scratch fixture roots.
+    other = JARGON_OTHER_PLATFORM
+    if raw != read_bytes(root.resolve().parent / other / "scripts/ci/jargon-terms.json"):
+        raise JargonInvalid(f"jargon-terms.json differs from apps/{other}/scripts/ci/jargon-terms.json")
+    data = read_json(path)
+    if (not isinstance(data, dict) or set(data) != {"format", "terms"}
+            or data["format"] != "kodera-mobile-jargon-terms/1" or not isinstance(data["terms"], list)):
+        raise JargonInvalid("jargon-terms.json: invalid format or terms list")
+    terms = []
+    seen = set()
+    for term in data["terms"]:
+        if not isinstance(term, dict) or set(term) != {"id", "patterns", "case_sensitive", "languages", "reason"}:
+            raise JargonInvalid("jargon-terms.json: each term must have exactly the five policy fields")
+        identity = term["id"]
+        if not isinstance(identity, str) or not re.fullmatch(r"[a-z][a-z0-9_]*", identity) or identity in seen:
+            raise JargonInvalid("jargon-terms.json: invalid or duplicate term id")
+        seen.add(identity)
+        if (type(term["case_sensitive"]) is not bool or term["languages"] not in (["en", "fr"], ["fr"])
+                or not one_line(term["reason"], 120) or not isinstance(term["patterns"], list) or not term["patterns"]
+                or any(not isinstance(p, str) or not p for p in term["patterns"])):
+            raise JargonInvalid(f"jargon-terms.json: invalid fields for {identity}")
+        try:
+            for pattern in term["patterns"]:
+                re.compile(pattern)
+                re.compile(r"(?<![\w#])(?:" + pattern + r")(?![\w])", 0 if term["case_sensitive"] else re.IGNORECASE)
+        except re.error as exc:
+            raise JargonInvalid(f"jargon-terms.json: invalid pattern for {identity}: {exc}") from exc
+        terms.append({key: term[key] for key in ("id", "patterns", "case_sensitive", "languages", "reason")})
+    canonical = {"format": data["format"], "terms": sorted(terms, key=lambda t: t["id"])}
+    if raw != canonical_json(canonical):
+        raise JargonInvalid("jargon-terms.json: noncanonical serialisation")
+    return terms
+
+
+def normalise_jargon(value):
+    value = unicodedata.normalize("NFC", value).replace("’", "'")
+    value = value.replace(r"\'", "'").replace(r'\"', '"').replace(r"\n", "\n")
+    return re.sub(r"%(?:%|(?:\d+\$)?[-+ #0]*(?:\d+|\*)?(?:\.(?:\d+|\*))?(?:hh|ll|[hljztL])?[@diuoxXfFeEgGaAcsp])", " ", value)
+
+
+def jargon_matches(values, debug_only, terms):
+    """One finding per (key, language, term), including nested value variants."""
+    hits = {}
+    for key, language, where, value in values:
+        if key in debug_only:
+            continue
+        value = normalise_jargon(value)
+        for term in terms:
+            if language not in term["languages"]:
+                continue
+            for pattern in term["patterns"]:
+                match = re.search(r"(?<![\w#])(?:" + pattern + r")(?![\w])", value,
+                                  0 if term["case_sensitive"] else re.IGNORECASE)
+                if match:
+                    hits.setdefault((key, language, term["id"]),
+                                    f'{where}: {key.removeprefix("InfoPlist:")} ({language}) uses "{match.group()}" [{term["id"]}]: {term["reason"]}')
+                    break
+    return hits
+
+
+def jargon_allowlist(root, keys, terms, hits):
+    data = read_json(root / "scripts/ci/jargon-allowlist.json")
+    if (not isinstance(data, dict) or set(data) != {"format", "entries"}
+            or data["format"] != "kodera-mobile-jargon-allowlist/1" or not isinstance(data["entries"], list)):
+        raise JargonInvalid("jargon-allowlist.json: invalid format or entries list")
+    entries = []
+    term_ids = {term["id"] for term in terms}
+    for entry in data["entries"]:
+        if not isinstance(entry, dict) or set(entry) != {"key", "language", "term", "reason", "decision"}:
+            raise JargonInvalid("jargon-allowlist.json: each entry must have exactly the five policy fields")
+        if not isinstance(entry["key"], str) or entry["key"] not in keys:
+            raise JargonInvalid(f'jargon-allowlist.json: unknown key {entry["key"]!r}')
+        if entry["language"] not in ("en", "fr"):
+            raise JargonInvalid("jargon-allowlist.json: language must be fr or en")
+        if not isinstance(entry["term"], str) or entry["term"] not in term_ids:
+            raise JargonInvalid(f'jargon-allowlist.json: unknown term id {entry["term"]!r}')
+        if not one_line(entry["reason"], 200) or not one_line(entry["decision"], 200):
+            raise JargonInvalid("jargon-allowlist.json: reason and decision must be nonempty single lines of at most 200 characters")
+        if not re.search(r"(?:[\w./-]+\.md\s+(?:§|section\s+)\S+|Lead decision\s+\S+)", entry["decision"]):
+            raise JargonInvalid("jargon-allowlist.json: decision must name a document section or Lead decision id")
+        entries.append((entry["key"], entry["language"], entry["term"]))
+    if len(set(entries)) != len(entries):
+        raise JargonInvalid("jargon-allowlist.json: duplicate entry")
+    if entries != sorted(entries):
+        raise JargonInvalid("jargon-allowlist.json: entries must be sorted by (key, language, term)")
+    allowed = set(entries)
+    stale = [f"jargon-allowlist.json: {key} ({language}) [{term}]: stale allowlist entry: remove it"
+             for key, language, term in entries if (key, language, term) not in hits]
+    return stale + [message for identity, message in sorted(hits.items()) if identity not in allowed]
+
+
+def jargon_findings(root, references=None):
+    try:
+        terms = jargon_terms(root)
+        keys, values = jargon_catalogues(root)
+        references = jargon_references(root) if references is None else references
+        debug_only = {key for key, uses in references.items() if uses == {True}}
+        hits = jargon_matches(values, debug_only, terms)
+        return jargon_allowlist(root, keys, terms, hits)
+    except JargonInvalid as exc:
+        return [str(exc)]
+
+
+def catalogue_units(node):
+    """Walk variations and substitutions as well as a direct stringUnit."""
+    if isinstance(node, dict):
+        unit = node.get("stringUnit")
+        if isinstance(unit, dict) and isinstance(unit.get("value"), str):
+            yield unit["value"]
+        for key, child in node.items():
+            if key != "stringUnit":
+                yield from catalogue_units(child)
+    elif isinstance(node, list):
+        for child in node:
+            yield from catalogue_units(child)
+
+
+def jargon_catalogues(root):
+    keys, values = set(), []
+    for filename, prefix in (("Localizable.xcstrings", ""), ("InfoPlist.xcstrings", "InfoPlist:")):
+        strings = read_json(root / "App/Resources" / filename)["strings"]
+        for key, entry in sorted(strings.items()):
+            keys.add(prefix + key)
+            for language in ("en", "fr"):
+                for value in catalogue_units(entry.get("localizations", {}).get(language, {})):
+                    values.append((prefix + key, language, filename, value))
+    return keys, values
+
+
+class SwiftReferences:
+    """A lexical scan, with recursive string/interpolation states and directives.
+
+    Only exact #if DEBUG frames grant exemption. Parsing uncertainty refuses the
+    file; comments and string contents can never change a directive frame.
+    """
+
+    def __init__(self, text, path):
+        self.text, self.path, self.i = text, path, 0
+        self.line, self.first = 1, True
+        self.frames, self.references = [], {}
+
+    def fail(self):
+        raise JargonInvalid(f"cannot read {self.path}:{self.line}: unbalanced Swift directives or unterminated literal/comment/interpolation")
+
+    def advance(self, count=1):
+        end = self.i + count
+        while self.i < end:
+            c = self.text[self.i]
+            self.i += 1
+            if c == "\n":
+                self.line, self.first = self.line + 1, True
+            elif not c.isspace():
+                self.first = False
+
+    def comment(self):
+        first, line = self.first, self.line
+        if self.text.startswith("//", self.i):
+            while self.i < len(self.text) and self.text[self.i] != "\n":
+                self.advance()
+            self.first = first
+            return True
+        if not self.text.startswith("/*", self.i):
+            return False
+        self.advance(2)
+        depth = 1
+        while self.i < len(self.text):
+            if self.text.startswith("/*", self.i):
+                depth += 1
+                self.advance(2)
+            elif self.text.startswith("*/", self.i):
+                depth -= 1
+                self.advance(2)
+                if depth == 0:
+                    self.first = first if self.line == line else True
+                    return True
+            else:
+                self.advance()
+        self.fail()
+
+    def string(self):
+        start = self.i
+        hashes = 0
+        while start + hashes < len(self.text) and self.text[start + hashes] == "#":
+            hashes += 1
+        quote_at = start + hashes
+        if quote_at == len(self.text) or self.text[quote_at] != '"':
+            return False
+        quote = '"""' if self.text.startswith('"""', quote_at) else '"'
+        self.advance(hashes + len(quote))
+        closing, escape = quote + "#" * hashes, "\\" + "#" * hashes
+        content, interpolated = [], False
+        while self.i < len(self.text):
+            if self.text.startswith(closing, self.i):
+                self.advance(len(closing))
+                if not interpolated:
+                    self.references.setdefault("".join(content), set()).add(any(self.frames))
+                return True
+            if self.text.startswith(escape, self.i):
+                self.advance(len(escape))
+                if self.i == len(self.text):
+                    self.fail()
+                if self.text[self.i] == "(":
+                    interpolated = True
+                    self.advance()
+                    self.code(interpolation=True)
+                else:
+                    c = self.text[self.i]
+                    if c == "u" and self.text.startswith("u{", self.i):
+                        match = re.match(r"u\{([0-9a-fA-F]{1,8})\}", self.text[self.i:])
+                        if not match:
+                            self.fail()
+                        try:
+                            content.append(chr(int(match[1], 16)))
+                        except ValueError:
+                            self.fail()
+                        self.advance(len(match[0]))
+                    else:
+                        content.append({"n": "\n", "r": "\r", "t": "\t", "0": "\0"}.get(c, c))
+                        self.advance()
+            else:
+                if len(quote) == 1 and self.text[self.i] == "\n":
+                    self.fail()
+                content.append(self.text[self.i])
+                self.advance()
+        self.fail()
+
+    def code(self, interpolation=False):
+        depth = 1 if interpolation else 0
+        while self.i < len(self.text):
+            if self.comment() or self.string():
+                continue
+            c = self.text[self.i]
+            if c == "#" and self.first and not interpolation:
+                end = self.text.find("\n", self.i)
+                end = len(self.text) if end < 0 else end
+                directive = re.fullmatch(r"#(if|elseif|else|endif)\b(.*)", self.text[self.i:end])
+                if directive:
+                    kind, condition = directive.groups()
+                    if kind == "if":
+                        self.frames.append(condition.strip() == "DEBUG")
+                    elif not self.frames:
+                        self.fail()
+                    elif kind == "endif":
+                        self.frames.pop()
+                    else:
+                        self.frames[-1] = False
+                    self.advance(end - self.i)
+                    continue
+            if interpolation:
+                if c == "(":
+                    depth += 1
+                elif c == ")":
+                    depth -= 1
+                    if depth == 0:
+                        self.advance()
+                        return
+            self.advance()
+        if interpolation or self.frames:
+            self.fail()
+
+
+def jargon_references(root):
+    references = {}
+    for path in sorted((root / "App").rglob("*.swift")):
+        if path.relative_to(root / "App").parts[0] == "Generated":
+            continue
+        raw = read_bytes(path)
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            line = raw[:exc.start].count(b"\n") + 1
+            raise JargonInvalid(f"cannot read {path.relative_to(root)}:{line}: invalid UTF-8") from exc
+        lexer = SwiftReferences(text, path.relative_to(root))
+        lexer.code()
+        for key, uses in lexer.references.items():
+            references.setdefault(key, set()).update(uses)
+    return references
 
 
 def main(argv):
