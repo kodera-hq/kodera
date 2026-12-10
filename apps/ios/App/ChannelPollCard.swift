@@ -1,3 +1,4 @@
+#if DEBUG
 import SwiftUI
 import KoderaClient
 import KoderaDomain
@@ -70,3 +71,4 @@ struct ChannelPollCard: View {
         .onDisappear { context = nil; coordinator.leave() }
     }
 }
+#endif
