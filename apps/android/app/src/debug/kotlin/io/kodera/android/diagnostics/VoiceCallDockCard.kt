@@ -1,4 +1,6 @@
-package io.kodera.android.session
+package io.kodera.android.diagnostics
+
+import io.kodera.android.session.TelecomPushCoordinator
 
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column

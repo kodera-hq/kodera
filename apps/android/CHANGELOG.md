@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep sign-out directly below the member card, move preview cards into development-only diagnostics, and remove the fixed Community channel list, audience badges and channel Invite buttons.
+
 - Keep sign-in progress and Cancel visible when folding workspace search, preserve cleanup warnings, improve Cancel accessibility and light-mode progress contrast, and scroll search above the keyboard after expansion.
 
 - Keep one sign-in indicator in the starting button, allow cancellation at every step without saving the cancelled attempt, and keep search feedback beside the field above the keyboard.

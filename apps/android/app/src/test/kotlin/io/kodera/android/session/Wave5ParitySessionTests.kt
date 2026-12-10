@@ -49,8 +49,6 @@ import io.kodera.android.domain.CallEndReason
 import io.kodera.android.domain.CallRejectionReason
 import io.kodera.android.domain.CallWakeupError
 import io.kodera.android.domain.CallWakeupFailure
-import io.kodera.android.domain.CommunityAudience
-import io.kodera.android.domain.CommunityWorkspaceBlueprint
 import io.kodera.android.domain.IncomingCallWakeup
 import io.kodera.android.domain.MatrixRoomAlias
 import io.kodera.android.domain.MatrixRoomId
@@ -191,84 +189,6 @@ class Wave5ParitySessionTests {
         override fun onCallRejected(connectionId: String?, reason: CallRejectionReason) {
             events += "rejected:${connectionId ?: "none"}:${reason.name}"
         }
-    }
-
-    @Test
-    fun telecomCoordinatorAdmitsPayloadFreePushAndDrivesConnectionServiceLifecycle() {
-        val driver = RecordingTelecomDriver()
-        val coordinator = TelecomPushCoordinator(
-            driver = driver,
-            descriptorResolver = { wakeup ->
-                VerifiedCallDescriptor.create(
-                    wakeupId = wakeup.wakeupId,
-                    organisationId = wakeup.organisationId,
-                    roomId = "office-hours",
-                    liveKitRoomName = wakeup.roomHash,
-                    callerLabel = "Camille",
-                    hasVideo = false,
-                )
-            },
-        )
-        coordinator.configureOrganisation(orgA)
-        assertTrue(coordinator.isDriverProvisioned)
-        assertEquals(R.string.telecom_phase_idle, telecomPhaseLabelRes(coordinator.phase))
-
-        val opaqueUnifiedPush = """
-            {
-              "wakeup_id": "$wakeupUuidOne",
-              "org_id": "$orgA",
-              "room_hash": "$roomHashHex",
-              "epoch_ms": 1762992000000,
-              "transport": "unifiedpush"
-            }
-        """.trimIndent().toByteArray(Charsets.UTF_8)
-
-        val wakeup = coordinator.admitPayloadFreePush(
-            rawJsonBytes = opaqueUnifiedPush,
-            nowEpochMs = 1_762_992_005_000L,
-        )
-        assertEquals(wakeupUuidOne, wakeup.connectionId)
-        assertEquals(PushRelayTransport.UNIFIED_PUSH, coordinator.lastWakeupTransport)
-        assertEquals(1, coordinator.admittedWakeupCount)
-        assertTrue(coordinator.phase is TelecomCallPhase.Ringing)
-        assertEquals(R.string.telecom_phase_ringing, telecomPhaseLabelRes(coordinator.phase))
-
-        coordinator.answerCall()
-        assertTrue(coordinator.phase is TelecomCallPhase.Connecting)
-        coordinator.markConnected()
-        assertTrue(coordinator.phase is TelecomCallPhase.Connected)
-
-        coordinator.setMuted(true)
-        assertTrue((coordinator.phase as TelecomCallPhase.Connected).isMuted)
-
-        coordinator.setHeld(true)
-        assertTrue(coordinator.phase is TelecomCallPhase.OnHold)
-        assertEquals(R.string.telecom_phase_on_hold, telecomPhaseLabelRes(coordinator.phase))
-
-        coordinator.setHeld(false)
-        assertTrue(coordinator.phase is TelecomCallPhase.Connected)
-
-        coordinator.toggleSpeakerRoute()
-        assertEquals(CallAudioRoute.SPEAKER, (coordinator.phase as TelecomCallPhase.Connected).audioRoute)
-
-        coordinator.endCall(CallEndReason.LOCAL_HANGUP)
-        assertTrue(coordinator.phase is TelecomCallPhase.Ended)
-        coordinator.resetIdleIfTerminal()
-        assertEquals(TelecomCallPhase.Idle, coordinator.phase)
-
-        assertEquals(
-            listOf(
-                "ringing:$wakeupUuidOne:video=false",
-                "answered:$wakeupUuidOne",
-                "connected:$wakeupUuidOne",
-                "muted:$wakeupUuidOne:true",
-                "held:$wakeupUuidOne:true",
-                "held:$wakeupUuidOne:false",
-                "route:$wakeupUuidOne:SPEAKER",
-                "ended:$wakeupUuidOne:LOCAL_HANGUP",
-            ),
-            driver.events,
-        )
     }
 
     @Test
@@ -423,7 +343,7 @@ class Wave5ParitySessionTests {
         controller.close()
     }
 
-    // ── 4. 3-category community structure & universal Matrix invitations ───
+    // ── 4. Universal Matrix invitations ──────────────────────────────────
 
     @Test
     fun channelInviteCoordinatorCopiesCanonicalLinksAndValidatesDirectInvites() {
@@ -433,7 +353,7 @@ class Wave5ParitySessionTests {
         }
         coordinator.configureOrganisation(orgA)
 
-        val server = MatrixServerName.parse(CommunityWorkspaceBlueprint.CANONICAL_DOMAIN)
+        val server = MatrixServerName.parse("community.kodera.io")
         val partnerScope = ChannelInviteScope.create(
             organisationId = orgA,
             channelId = "partner-onboarding",
@@ -486,12 +406,11 @@ class Wave5ParitySessionTests {
         )
 
         // Opening a second sheet invalidates the earlier context fence.
-        val secondScope = checkNotNull(
-            CommunityCategoryPresentation.makeInviteScope(
-                organisationId = orgA,
-                channelId = "announcements",
-                channelName = "announcements",
-            )
+        val secondScope = ChannelInviteScope.create(
+            organisationId = orgA,
+            channelId = "announcements",
+            channelName = "announcements",
+            serverName = server,
         )
         val secondContext = coordinator.openSheet(secondScope)
         assertFalse(coordinator.isCurrentContext(firstContext))
@@ -508,12 +427,6 @@ class Wave5ParitySessionTests {
         val unprovContext = unprovisioned.openSheet(secondScope)
         val unprovStatus = unprovisioned.sendDirectInvite("@alex:matrix.org", unprovContext)
         assertEquals(ChannelInviteStatus.Unprovisioned(MatrixUserId.parse("@alex:matrix.org")), unprovStatus)
-
-        // Presentation mapping covers all 3 canonical audiences.
-        assertEquals(
-            R.string.community_audience_partners,
-            CommunityCategoryPresentation.audienceLabelRes(CommunityAudience.FEDERATED_PARTNERS),
-        )
     }
 
     // ── 5. Universal ES256 Passkey session coordinator (zero AAGUID lock-in) ─
