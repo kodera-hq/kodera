@@ -1,6 +1,8 @@
 package io.kodera.android
 
+import android.graphics.Color
 import android.os.Bundle
+import androidx.activity.SystemBarStyle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
@@ -18,6 +20,7 @@ import io.kodera.android.session.SessionController
 import io.kodera.android.session.SessionPhase
 import io.kodera.android.session.SignedInScreen
 import io.kodera.android.ui.theme.KoderaTheme
+import io.kodera.android.ui.theme.RootTheme
 
 class MainActivity : ComponentActivity() {
     private lateinit var model: OrganisationEntryViewModel
@@ -72,10 +75,14 @@ class MainActivity : ComponentActivity() {
         // was removed, say): that sign-in is cancelled rather than left waiting.
         session.onActivityCreated(fresh = savedInstanceState == null, carriesResult = carriesAuthorizationResult(intent))
         session.start()
-        enableEdgeToEdge()
+        // RootTheme is dark whatever the system setting, so the bar icons stay light.
+        enableEdgeToEdge(
+            statusBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+            navigationBarStyle = SystemBarStyle.dark(Color.TRANSPARENT),
+        )
         setContent {
             DisposableEffect(model) { onDispose { model.deactivate(lifecycleToken) } }
-            KoderaTheme {
+            KoderaTheme(themeOverride = RootTheme) {
                 when (session.phase) {
                     SessionPhase.Restoring -> RestoringScreen()
                     is SessionPhase.SignedIn -> {

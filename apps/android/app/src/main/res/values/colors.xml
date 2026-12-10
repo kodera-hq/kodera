@@ -4,4 +4,6 @@
     <color name="ic_launcher_background">#08090A</color>
     <!-- @kodera/design-tokens color.frost.100 -->
     <color name="ic_launcher_foreground">#EEF3F8</color>
+    <!-- @kodera/design-tokens color.theme-dark.page (color.noir.950): launch window and system bars -->
+    <color name="window_background">#08090A</color>
 </resources>

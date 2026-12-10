@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep the app dark on a phone set to light mode, from the launch window through every screen, with light status and navigation bar icons.
+
 - Keep sign-out directly below the member card, move preview cards into development-only diagnostics, and remove the fixed Community channel list, audience badges and channel Invite buttons.
 
 - Keep sign-in progress and Cancel visible when folding workspace search, preserve cleanup warnings, improve Cancel accessibility and light-mode progress contrast, and scroll search above the keyboard after expansion.
