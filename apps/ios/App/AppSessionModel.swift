@@ -73,7 +73,11 @@ final class AppSessionModel: ObservableObject {
     private let matrixProtocolClass: URLProtocol.Type?
     private let sessionVault: KeychainSessionVault
     private var vaultUnwiped = false
-    private var activeSessionFence = SessionFence()
+    private var activeSessionFence: SessionFence
+    /// Failed sends of the signed-in session, in memory only. Bound to `activeSessionFence`: every rotation of the
+    /// fence (sign-out, an ended or replaced session, another organisation) releases it and starts an empty one,
+    /// before anything of the new session is shown.
+    private(set) var failedSends: FailedSendStore
     private var activeVaultOrganisationId: String?
     private var registeredPushDeviceId: String?
     private(set) var nativeCalls: NativeVoIPRuntime?
@@ -149,6 +153,9 @@ final class AppSessionModel: ObservableObject {
         self.conversationTransportFactory = conversationTransportFactory
         self.matrixSsoAuthorizerFactory = matrixSsoAuthorizerFactory
         self.matrixProtocolClass = matrixProtocolClass
+        let sessionFence = SessionFence()
+        self.activeSessionFence = sessionFence
+        self.failedSends = FailedSendStore(fence: sessionFence)
         self.vaultUnwiped = defaults.bool(forKey: Self.vaultUnwipedDefaultsKey)
         self.proximityRadioSession.onAuthenticatedRebootstrapRequired = { [weak self] deadline in
             self?.prepareProximity(renewUntil: deadline)
@@ -777,6 +784,7 @@ final class AppSessionModel: ObservableObject {
             transport: transport,
             fence: conversationFence,
             initialForeground: isSceneVisible,
+            failedSends: failedSends,
             onAuthenticatedSync: { [weak self] roomId, batch in
                 guard !conversationFence.isInvalidated else { return }
                 self?.nativeCalls?.coordinator.consumeAuthenticatedSync(batch, roomId: roomId)
@@ -828,7 +836,14 @@ final class AppSessionModel: ObservableObject {
         let retiring = activeSessionFence
         activeSessionFence = SessionFence()
         retiring.invalidate()
+        replaceFailedSends()
         return retiring
+    }
+
+    /// Releases the failed sends of the session that is ending and starts an empty store for the next one.
+    private func replaceFailedSends() {
+        failedSends.releaseAll()
+        failedSends = FailedSendStore(fence: activeSessionFence)
     }
 
     @discardableResult
@@ -939,6 +954,8 @@ final class AppSessionModel: ObservableObject {
     }
 
     private func enter(_ session: Session) {
+        // A new session never starts with failed sends, whatever path ended the previous one.
+        replaceFailedSends()
         let clients = coreClients(for: session)
         let selection = pendingOrganisationSelection
         core = clients

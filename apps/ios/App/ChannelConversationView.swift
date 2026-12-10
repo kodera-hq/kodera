@@ -35,15 +35,27 @@ struct ChannelConversationScope: Equatable, Hashable, Identifiable, Sendable {
 /// replies, single-grapheme reactions, and Core-scoped attachments.
 @MainActor
 final class ChannelConversationModel: ObservableObject {
-    private struct FailedOutbound {
-        let body: String
-        let replyToEventId: String?
-        let stagedPayloads: [AttachmentUploadPayload]
-        let uploadedRefs: [AttachmentMetadataRef]
+    /// Why Try again is disabled on a failed message, when there is something true to say about it.
+    enum FailedSendHint: Equatable {
+        /// The connection is lost.
+        case offline
+        /// The channel is confidential, its confidentiality is unknown, or it does not accept plain messages.
+        case blocked
+
+        var key: String {
+            switch self {
+            case .offline: "conversation.failed.offline_hint"
+            case .blocked: "conversation.failed.blocked_hint"
+            }
+        }
     }
 
     let scope: ChannelConversationScope
     let fence: SessionFence
+    /// The session's failed sends. The conversation reads its channel's entries when it starts and writes there
+    /// as sends fail, succeed or are deleted; closing it only detaches.
+    let failedSends: FailedSendStore
+    private let announce: @MainActor (String) -> Void
     private let transport: (any ChannelConversationTransport)?
     private let onAuthenticatedSync: (String, MatrixSyncBatch) -> Void
     private let onTransportFailure: (MatrixClientFailure) -> Void
@@ -52,7 +64,8 @@ final class ChannelConversationModel: ObservableObject {
     @Published private var roomId: String?
     private var requiresFullSync = false
     private var sinceToken: String?
-    private var failedOutbounds: [String: FailedOutbound] = [:]
+    /// Every send not confirmed yet (sending or failed), with what Try again needs.
+    private var outbounds: [String: FailedSend] = [:]
     private var localReactionCounter: Int = 0
     private var syncLoopTask: Task<Void, Never>?
     private var syncLoopGeneration = 0
@@ -118,6 +131,8 @@ final class ChannelConversationModel: ObservableObject {
         ownUserId: String = "@me:kodera.local",
         fence: SessionFence = SessionFence(),
         initialForeground: Bool = true,
+        failedSends: FailedSendStore = FailedSendStore(),
+        announce: @escaping @MainActor (String) -> Void = ChannelConversationModel.postAnnouncement,
         onAuthenticatedSync: @escaping (String, MatrixSyncBatch) -> Void = { _, _ in },
         onTransportFailure: @escaping (MatrixClientFailure) -> Void = { _ in },
         onSecurityBoundaryChanged: @escaping () -> Void = {}
@@ -130,8 +145,23 @@ final class ChannelConversationModel: ObservableObject {
         self.transport = transport
         self.fence = fence
         self.isForeground = initialForeground
-        let effectiveUser = transport?.ownUserId ?? ownUserId
+        self.failedSends = failedSends
+        self.announce = announce
+        let stored = fence.isInvalidated
+            ? [] : failedSends.sends(organisationId: scope.organisationId, channelId: scope.channelId)
+        // Before the channel loads, a failed message from an earlier visit keeps its author.
+        let effectiveUser = stored.first?.senderUserId ?? transport?.ownUserId ?? ownUserId
         self.reducer = MatrixTimelineReducer(ownUserId: effectiveUser)
+        // Failed messages from an earlier visit come back at once, so Delete works while the channel loads.
+        for send in stored {
+            outbounds[send.transactionId] = send
+        }
+        reinjectStoredFailedSends(stored)
+        messages = reducer.messages
+    }
+
+    static func postAnnouncement(_ key: String) {
+        UIAccessibility.post(notification: .announcement, argument: NSLocalizedString(key, comment: ""))
     }
 
     static func canReact(to message: MatrixTimelineMessage) -> Bool {
@@ -147,6 +177,20 @@ final class ChannelConversationModel: ObservableObject {
     var canRetrySend: Bool {
         !fence.isInvalidated && isForeground && isConfidential == false && (transport == nil || plaintextAllowed)
     }
+
+    /// The hint under a failed message whose Try again is disabled. It follows the channel status line, so it
+    /// only says what is true: nothing while the channel loads or the app is in the background.
+    var failedSendHint: FailedSendHint? {
+        guard !canRetrySend, !fence.isInvalidated, isForeground else { return nil }
+        switch channelStatusKey {
+        case "conversation.status_connection_lost": return .offline
+        case "conversation.status_secure_transport_required": return .blocked
+        default: return nil
+        }
+    }
+
+    /// A failed message can be deleted in every channel state, as long as the conversation is open.
+    var canDeleteFailedSend: Bool { !fence.isInvalidated }
 
     var canSend: Bool {
         canCompose
@@ -278,6 +322,11 @@ final class ChannelConversationModel: ObservableObject {
             roomId = bootstrapped.roomId
             plaintextAllowed = isConfidential == false && bootstrapped.initialBatch.plaintextAllowedRooms.contains(bootstrapped.roomId)
             sinceToken = bootstrapped.initialBatch.nextBatch
+            // Failed messages from an earlier visit step aside while the loaded messages go in, so a send the server
+            // did receive takes its place in the channel's order; the others then come back at the end.
+            for send in failedSends.sends(organisationId: scope.organisationId, channelId: scope.channelId) {
+                reducer.removeFailedOptimistic(transactionId: send.transactionId)
+            }
             if let delta = bootstrapped.initialBatch.roomDeltas[bootstrapped.roomId] {
                 reducer.applySyncDelta(delta)
                 messages = reducer.messages
@@ -285,6 +334,7 @@ final class ChannelConversationModel: ObservableObject {
                 reducer.applyEvents(roomEvents)
                 messages = reducer.messages
             }
+            settleFailedSendsAfterFirstLoad()
             connectionLost = false
             consecutiveRefreshFailures = 0
             return true
@@ -406,6 +456,16 @@ final class ChannelConversationModel: ObservableObject {
             nowMs: nowMs
         )
         messages = reducer.messages
+        outbounds[mintedTxn] = FailedSend(
+            transactionId: mintedTxn,
+            senderUserId: reducer.ownUserId,
+            body: outgoingBody,
+            replyToEventId: replyEventId,
+            shownAttachments: optimisticRefs,
+            stagedPayloads: outgoingAttachments,
+            uploadedRefs: [],
+            writtenAtMs: nowMs
+        )
 
         await performOutboundSend(
             transactionId: mintedTxn,
@@ -418,7 +478,10 @@ final class ChannelConversationModel: ObservableObject {
 
     func retryFailedMessage(transactionId: String) async {
         guard canRetrySend else { return }
-        guard let failed = failedOutbounds[transactionId] else { return }
+        guard let failed = outbounds[transactionId],
+              messages.contains(where: { $0.transactionId == transactionId && $0.deliveryStatus == .failed }) else {
+            return
+        }
         reducer.markOptimisticRetrying(transactionId: transactionId)
         messages = reducer.messages
         await performOutboundSend(
@@ -428,6 +491,16 @@ final class ChannelConversationModel: ObservableObject {
             stagedPayloads: failed.stagedPayloads,
             uploadedRefs: failed.uploadedRefs
         )
+    }
+
+    /// Delete on a failed message: it was never sent and nobody else saw it, so it goes at once, without a
+    /// confirmation, from the timeline and from the session's store.
+    func deleteFailedMessage(transactionId: String) {
+        guard canDeleteFailedSend, reducer.removeFailedOptimistic(transactionId: transactionId) else { return }
+        outbounds.removeValue(forKey: transactionId)
+        failedSends.remove(transactionId: transactionId, organisationId: scope.organisationId, channelId: scope.channelId)
+        messages = reducer.messages
+        announce("conversation.failed.deleted")
     }
 
     func toggleReaction(on message: MatrixTimelineMessage, emojiKey: String) async {
@@ -521,7 +594,16 @@ final class ChannelConversationModel: ObservableObject {
         messages = reducer.messages
     }
 
+    /// Closes the conversation. Failed sends stay in the session's store; a send still on its way is kept there as
+    /// failed, because its outcome is no longer known here (Try again reuses its transaction id). When the session
+    /// itself ended, its fence is already invalidated and nothing is written.
     func clear() {
+        if !fence.isInvalidated {
+            for message in reducer.messages where message.deliveryStatus == .sending {
+                guard let transactionId = message.transactionId, let pending = outbounds[transactionId] else { continue }
+                failedSends.record(pending, organisationId: scope.organisationId, channelId: scope.channelId)
+            }
+        }
         fence.invalidate()
         syncLoopTask?.cancel()
         syncLoopTask = nil
@@ -537,7 +619,7 @@ final class ChannelConversationModel: ObservableObject {
         activeReplyTarget = nil
         stagedAttachments = []
         expandedReactionMessageKey = nil
-        failedOutbounds.removeAll()
+        outbounds.removeAll()
         roomId = nil
         sinceToken = nil
         loadFailed = false
@@ -566,12 +648,7 @@ final class ChannelConversationModel: ObservableObject {
     ) async {
         guard isConfidential == false, transport == nil || plaintextAllowed, !fence.isInvalidated else { return }
         guard let transport, let currentRoomId = roomId else {
-            failedOutbounds[transactionId] = FailedOutbound(
-                body: body,
-                replyToEventId: replyToEventId,
-                stagedPayloads: stagedPayloads,
-                uploadedRefs: uploadedRefs
-            )
+            recordFailedSend(transactionId: transactionId, stagedPayloads: stagedPayloads, uploadedRefs: uploadedRefs)
             reducer.markOptimisticFailed(transactionId: transactionId)
             messages = reducer.messages
             return
@@ -601,22 +678,78 @@ final class ChannelConversationModel: ObservableObject {
                 attachments: completedRefs
             )
             guard !fence.isInvalidated, !Task.isCancelled else { return }
-            failedOutbounds.removeValue(forKey: transactionId)
+            outbounds.removeValue(forKey: transactionId)
+            failedSends.remove(transactionId: transactionId, organisationId: scope.organisationId, channelId: scope.channelId)
             reducer.acknowledgeOptimisticSend(transactionId: transactionId, eventId: eventId)
             messages = reducer.messages
         } catch {
             guard !fence.isInvalidated, !Task.isCancelled else { return }
             onTransportFailure(error)
-            failedOutbounds[transactionId] = FailedOutbound(
-                body: body,
-                replyToEventId: replyToEventId,
-                stagedPayloads: remainingPayloads,
-                uploadedRefs: completedRefs
-            )
-            // The failure shows on the message row ("Not sent. Tap to retry."), never as a channel status.
+            recordFailedSend(transactionId: transactionId, stagedPayloads: remainingPayloads, uploadedRefs: completedRefs)
+            // The failure shows on the message row ("Not sent", Try again, Delete), never as a channel status.
             reducer.markOptimisticFailed(transactionId: transactionId)
             messages = reducer.messages
         }
+    }
+
+    /// Keeps a failed send, here for Try again and in the session's store for the next visit.
+    private func recordFailedSend(
+        transactionId: String,
+        stagedPayloads: [AttachmentUploadPayload],
+        uploadedRefs: [AttachmentMetadataRef]
+    ) {
+        guard let written = outbounds[transactionId] else { return }
+        let failed = FailedSend(
+            transactionId: transactionId,
+            senderUserId: written.senderUserId,
+            body: written.body,
+            replyToEventId: written.replyToEventId,
+            shownAttachments: written.shownAttachments,
+            stagedPayloads: stagedPayloads,
+            uploadedRefs: uploadedRefs,
+            writtenAtMs: written.writtenAtMs
+        )
+        outbounds[transactionId] = failed
+        failedSends.record(failed, organisationId: scope.organisationId, channelId: scope.channelId)
+    }
+
+    /// Shows stored failed sends at the end of the timeline, in the order they were written, with their reply
+    /// target and attachments.
+    private func reinjectStoredFailedSends(_ stored: [FailedSend]) {
+        for send in stored {
+            reducer.removeFailedOptimistic(transactionId: send.transactionId)
+            reducer.enqueueOptimisticSend(
+                transactionId: send.transactionId,
+                body: send.body,
+                replyToEventId: send.replyToEventId,
+                attachments: send.shownAttachments,
+                nowMs: send.writtenAtMs
+            )
+            reducer.markOptimisticFailed(transactionId: send.transactionId)
+        }
+    }
+
+    /// After the first load: a failed send the server turns out to hold (same transaction id) is a sent message and
+    /// leaves the store; the others come back at the end of the timeline, after the loaded messages.
+    private func settleFailedSendsAfterFirstLoad() {
+        let stored = failedSends.sends(organisationId: scope.organisationId, channelId: scope.channelId)
+        guard !stored.isEmpty else { return }
+        let current = reducer.messages
+        var stillFailed: [FailedSend] = []
+        for send in stored {
+            if current.contains(where: { $0.transactionId == send.transactionId && $0.deliveryStatus == .sent }) {
+                outbounds.removeValue(forKey: send.transactionId)
+                failedSends.remove(transactionId: send.transactionId, organisationId: scope.organisationId,
+                                   channelId: scope.channelId)
+            } else if current.contains(where: { $0.transactionId == send.transactionId && $0.deliveryStatus == .sending }) {
+                // Being tried again right now: its own outcome decides.
+                continue
+            } else {
+                stillFailed.append(send)
+            }
+        }
+        reinjectStoredFailedSends(stillFailed)
+        messages = reducer.messages
     }
 }
 
@@ -762,6 +895,8 @@ struct ChannelConversationView: View {
                                 channelName: model.scope.channelName,
                                 isReactionBarExpanded: model.expandedReactionMessageKey == message.key,
                                 canRetrySend: model.canRetrySend,
+                                failedSendHint: model.failedSendHint,
+                                canDeleteFailedSend: model.canDeleteFailedSend,
                                 palette: palette,
                                 onReply: {
                                     triggerHapticImpact()
@@ -782,6 +917,9 @@ struct ChannelConversationView: View {
                                 },
                                 onRetrySend: { txnId in
                                     model.launchFencedTask { await model.retryFailedMessage(transactionId: txnId) }
+                                },
+                                onDeleteFailedSend: { txnId in
+                                    model.deleteFailedMessage(transactionId: txnId)
                                 }
                             )
                             .id(message.key)
@@ -1039,16 +1177,19 @@ struct ChannelConversationView: View {
 }
 
 @MainActor
-private struct ConversationMessageRow: View {
+struct ConversationMessageRow: View {
     let message: MatrixTimelineMessage
     let channelName: String
     let isReactionBarExpanded: Bool
     let canRetrySend: Bool
+    let failedSendHint: ChannelConversationModel.FailedSendHint?
+    let canDeleteFailedSend: Bool
     let palette: KoderaTokens.Palette
     let onReply: () -> Void
     let onToggleReactionBar: () -> Void
     let onSelectEmoji: (String) -> Void
     let onRetrySend: (String) -> Void
+    let onDeleteFailedSend: (String) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var swipeOffset: CGFloat = 0
@@ -1057,19 +1198,180 @@ private struct ConversationMessageRow: View {
     private let swipeReplyThreshold: CGFloat = 48.0
 
     var body: some View {
-        VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
-            if let preview = message.replyPreview {
-                HStack(spacing: KoderaTokens.Space.s2) {
-                    Rectangle()
-                        .fill(palette.action)
-                        .frame(width: KoderaTokens.Space.s1)
-                    Text(verbatim: "\(preview.sender): \(preview.bodyExcerpt)")
-                        .font(NativeTypography.caption)
-                        .foregroundStyle(palette.ink2)
-                        .lineLimit(1)
-                }
-                .padding(.vertical, KoderaTokens.Space.s1)
+        if message.deliveryStatus == .failed {
+            failedRow
+        } else {
+            deliveredOrSendingRow
+        }
+    }
+
+    /// What VoiceOver reads on a failed message and which custom actions it offers, as catalogue keys. The row is
+    /// one element: its value says "Not sent" (and the hint, when there is one); Try again is offered only when it
+    /// can work, Delete always.
+    struct FailedRowAccessibility: Equatable {
+        let valueKeys: [String]
+        let actionKeys: [String]
+    }
+
+    static func failedRowAccessibility(
+        canRetry: Bool,
+        hint: ChannelConversationModel.FailedSendHint?
+    ) -> FailedRowAccessibility {
+        FailedRowAccessibility(
+            valueKeys: ["conversation.failed.status"] + (hint.map { [$0.key] } ?? []),
+            actionKeys: (canRetry ? ["conversation.failed.retry"] : []) + ["conversation.failed.delete"]
+        )
+    }
+
+    private var canRetryThisMessage: Bool { message.transactionId != nil && canRetrySend }
+    private var canDeleteThisMessage: Bool { message.transactionId != nil && canDeleteFailedSend }
+
+    /// A message whose send failed: "Not sent", Try again and Delete on its own row. No reply, reaction or share:
+    /// it does not exist for anybody else.
+    private var failedRow: some View {
+        let accessibility = Self.failedRowAccessibility(canRetry: canRetryThisMessage, hint: failedSendHint)
+        return VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
+            replyPreviewView
+
+            HStack(alignment: .firstTextBaseline, spacing: KoderaTokens.Space.s2) {
+                Text(verbatim: message.senderDisplayName)
+                    .font(NativeTypography.emphasis)
+                    .foregroundStyle(palette.ink)
+                Spacer(minLength: KoderaTokens.Space.s2)
+                Label("conversation.failed.status", systemImage: "exclamationmark.circle")
+                    .font(NativeTypography.caption)
+                    .foregroundStyle(palette.badInk)
             }
+
+            messageContent
+
+            if let hint = failedSendHint {
+                Text(LocalizedStringKey(hint.key))
+                    .font(NativeTypography.caption)
+                    .foregroundStyle(palette.ink2)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+
+            // Side by side when they fit, stacked at large text sizes.
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: KoderaTokens.Space.s2) { failedActionButtons }
+                VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) { failedActionButtons }
+            }
+        }
+        .padding(KoderaTokens.Space.s4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(palette.surface, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.lg))
+        .overlay(
+            RoundedRectangle(cornerRadius: KoderaTokens.Radius.lg)
+                .stroke(palette.borderSoft, lineWidth: 1)
+        )
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text(verbatim: Self.failedRowLabel(for: message)))
+        .accessibilityValue(Self.joinedText(accessibility.valueKeys))
+        .accessibilityHint(Text("conversation.failed.actions"))
+        .accessibilityActions {
+            ForEach(accessibility.actionKeys, id: \.self) { key in
+                Button(LocalizedStringKey(key)) { performFailedAction(key) }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var failedActionButtons: some View {
+        Button {
+            performFailedAction("conversation.failed.retry")
+        } label: {
+            Label("conversation.failed.retry", systemImage: "arrow.clockwise")
+                .font(NativeTypography.caption)
+                .foregroundStyle(canRetryThisMessage ? palette.accentInk : palette.ink3)
+                .frame(minWidth: KoderaTokens.Space.s12, minHeight: KoderaTokens.Space.s12)
+                .padding(.horizontal, KoderaTokens.Space.s2)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.bordered)
+        .disabled(!canRetryThisMessage)
+
+        Button {
+            performFailedAction("conversation.failed.delete")
+        } label: {
+            Label("conversation.failed.delete", systemImage: "trash")
+                .font(NativeTypography.caption)
+                .foregroundStyle(palette.badInk)
+                .frame(minWidth: KoderaTokens.Space.s12, minHeight: KoderaTokens.Space.s12)
+                .padding(.horizontal, KoderaTokens.Space.s2)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.bordered)
+        .disabled(!canDeleteThisMessage)
+    }
+
+    private func performFailedAction(_ key: String) {
+        guard let transactionId = message.transactionId else { return }
+        switch key {
+        case "conversation.failed.retry":
+            if canRetryThisMessage { onRetrySend(transactionId) }
+        case "conversation.failed.delete":
+            if canDeleteThisMessage { onDeleteFailedSend(transactionId) }
+        default:
+            break
+        }
+    }
+
+    static func failedRowLabel(for message: MatrixTimelineMessage) -> String {
+        var parts = [message.senderDisplayName]
+        if !message.body.isEmpty { parts.append(message.body) }
+        parts.append(contentsOf: message.attachments.map(\.filename))
+        return parts.joined(separator: ", ")
+    }
+
+    private static func joinedText(_ keys: [String]) -> Text {
+        keys.enumerated().reduce(Text(verbatim: "")) { text, item in
+            let part = Text(LocalizedStringKey(item.element))
+            return item.offset == 0 ? part : text + Text(verbatim: ". ") + part
+        }
+    }
+
+    @ViewBuilder
+    private var replyPreviewView: some View {
+        if let preview = message.replyPreview {
+            HStack(spacing: KoderaTokens.Space.s2) {
+                Rectangle()
+                    .fill(palette.action)
+                    .frame(width: KoderaTokens.Space.s1)
+                Text(verbatim: "\(preview.sender): \(preview.bodyExcerpt)")
+                    .font(NativeTypography.caption)
+                    .foregroundStyle(palette.ink2)
+                    .lineLimit(1)
+            }
+            .padding(.vertical, KoderaTokens.Space.s1)
+        }
+    }
+
+    @ViewBuilder
+    private var messageContent: some View {
+        if !message.body.isEmpty {
+            Text(verbatim: message.body)
+                .font(NativeTypography.body)
+                .foregroundStyle(palette.ink)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        if !message.attachments.isEmpty {
+            VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
+                ForEach(message.attachments, id: \.id) { ref in
+                    Text(verbatim: "\(ref.contentType.isAudio ? "🎤" : "📎") \(ref.filename)")
+                        .font(NativeTypography.monoCaption)
+                        .foregroundStyle(palette.accentInk)
+                        .padding(.horizontal, KoderaTokens.Space.s3)
+                        .padding(.vertical, KoderaTokens.Space.s2)
+                        .background(palette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.sm))
+                }
+            }
+        }
+    }
+
+    private var deliveredOrSendingRow: some View {
+        VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
+            replyPreviewView
 
             HStack(alignment: .firstTextBaseline, spacing: KoderaTokens.Space.s2) {
                 Text(verbatim: message.senderDisplayName)
@@ -1089,24 +1391,7 @@ private struct ConversationMessageRow: View {
                     .font(NativeTypography.body)
                     .foregroundStyle(palette.ink3)
             } else {
-                if !message.body.isEmpty {
-                    Text(verbatim: message.body)
-                        .font(NativeTypography.body)
-                        .foregroundStyle(palette.ink)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-                if !message.attachments.isEmpty {
-                    VStack(alignment: .leading, spacing: KoderaTokens.Space.s1) {
-                        ForEach(message.attachments, id: \.id) { ref in
-                            Text(verbatim: "\(ref.contentType.isAudio ? "🎤" : "📎") \(ref.filename)")
-                                .font(NativeTypography.monoCaption)
-                                .foregroundStyle(palette.accentInk)
-                                .padding(.horizontal, KoderaTokens.Space.s3)
-                                .padding(.vertical, KoderaTokens.Space.s2)
-                                .background(palette.muted, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.sm))
-                        }
-                    }
-                }
+                messageContent
             }
 
             if !message.reactions.isEmpty && !message.isRedacted {
@@ -1241,22 +1526,8 @@ private struct ConversationMessageRow: View {
             Text("conversation.delivery_sending")
                 .font(NativeTypography.caption)
                 .foregroundStyle(palette.ink3)
-        case .failed:
-            // "Not sent. Tap to retry.": the failure and its retry live on this row only.
-            Button {
-                if let txnId = message.transactionId { onRetrySend(txnId) }
-            } label: {
-                Label("conversation.delivery_failed", systemImage: "arrow.clockwise")
-                    .font(NativeTypography.caption)
-                    .foregroundStyle(palette.badInk)
-                    .multilineTextAlignment(.trailing)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(minWidth: KoderaTokens.Space.s12, minHeight: KoderaTokens.Space.s12)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .disabled(message.transactionId == nil || !canRetrySend)
-        case .sent:
+        case .failed, .sent:
+            // A failed message has its own row (`failedRow`).
             EmptyView()
         }
     }
