@@ -35,7 +35,18 @@ Xcode does not fail a build on any of these, and each ships silently:
   billing address in App/**/*.swift, project.yml or the Swift packages; and
   any call in App/ that opens a page outside the app (openURL, Link, a web
   view). The app is a companion: it sells nothing, and sign-in, inside
-  KoderaAuth, is the only page it opens in a browser.
+  KoderaAuth, is the only page it opens in a browser;
+- a snapshot reference PNG under AppTests/**/__Snapshots__/ that is not a
+  well-formed PNG, or that carries a text, EXIF, provenance or signature chunk
+  (the chunks the repository's vendor-attribution check refuses);
+- a remote Swift package in project.yml (url: or github:) not pinned with a
+  non-empty exactVersion, the snapshot library linked into the Kodera app
+  target, its InlineSnapshotTesting or SnapshotTestingCustomDump products, or
+  a KoderaAppTests source entry whose excludes list does not keep
+  __Snapshots__ references out of the test bundle;
+- a missing workspace lock swiftpm/Package.resolved, a pin in it without a
+  released version and exact revision, or a remote package whose locked
+  version differs from its exactVersion in project.yml.
 
 Usage: check-app-resources.py [REPOSITORY_ROOT]   (default: .)
 Exit 0: clean. Exit 1: findings, one `::error::` line each. Exit 2: an input
@@ -102,6 +113,17 @@ RELEASE_OVERRIDE_LINE = re.compile(r"^KODERA_DEV_ISSUER\[config=Release\][ \t]*=
 # Deployment settings live in these two files, and in the untracked Config/Local.xcconfig.
 ALLOWED_XCCONFIG = {"Config/Kodera.xcconfig", "Config/Local.xcconfig"}
 SKIPPED_DIRECTORIES = {".git", ".build", ".swiftpm", "DerivedData"}
+# The ancillary PNG chunks .github/scripts/check-vendor-attribution.py refuses
+# (FORBIDDEN_CHUNKS). Refusing them here too fails a recording locally, before
+# the repository check sees it.
+FORBIDDEN_PNG_CHUNKS = (b"tEXt", b"iTXt", b"zTXt", b"eXIf", b"caBX", b"dSIG")
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+SNAPSHOT_PACKAGE = "SnapshotTesting"
+SNAPSHOT_EXCLUDE = re.compile(r"""^ {10}- ["']?\*\*/__Snapshots__/\*\*["']?[ \t]*$""", re.MULTILINE)
+UNUSED_SNAPSHOT_PRODUCTS = re.compile(r"\b(?:InlineSnapshotTesting|SnapshotTestingCustomDump)\b")
+# The committed lock a fresh checkout copies into the generated workspace.
+WORKSPACE_LOCK = "swiftpm/Package.resolved"
+REVISION = re.compile(r"[0-9a-f]{40}")
 
 # Deployment values written into app code. Each is matched on the whole file,
 # so a call split over several lines is still read.
@@ -332,6 +354,123 @@ def association_findings(root):
     return errors
 
 
+def png_chunk_types(raw):
+    """Chunk types in file order, or None when the bytes are not a well-formed PNG."""
+    if raw[:8] != PNG_SIGNATURE:
+        return None
+    types, pos = [], 8
+    while pos + 12 <= len(raw):
+        length, ctype = struct.unpack(">I4s", raw[pos : pos + 8])
+        end = pos + 12 + length
+        if end > len(raw) or zlib.crc32(raw[pos + 4 : pos + 8 + length]) != struct.unpack(">I", raw[end - 4 : end])[0]:
+            return None
+        types.append(ctype)
+        pos = end
+        if ctype == b"IEND":
+            return types if pos == len(raw) else None
+    return None
+
+
+def snapshot_reference_findings(root):
+    """Snapshot references are well-formed PNGs without metadata chunks."""
+    errors = []
+    tests = root / "AppTests"
+    for path in sorted(tests.glob("**/__Snapshots__/**/*.png")):
+        relative = path.relative_to(root).as_posix()
+        types = png_chunk_types(read_bytes(path))
+        if types is None:
+            errors.append(f"{relative} is not a well-formed PNG; re-record it")
+            continue
+        for ctype in FORBIDDEN_PNG_CHUNKS:
+            if ctype in types:
+                errors.append(f"{relative} carries a {ctype.decode()} chunk, which the repository refuses; "
+                              "re-record it through KoderaSnapshot, which strips it")
+    return errors
+
+
+def remote_packages(active):
+    """(name, body, location) for each remote package under project.yml packages:.
+
+    A package is remote when it names a url: or a github: source; local path:
+    packages are not pinned here. Keys may carry hyphens and dots.
+    """
+    packages = re.search(r"^packages:\n(.*?)(?=^\S|\Z)", active, re.MULTILINE | re.DOTALL)
+    found = []
+    for name, body in re.findall(r"^  ([\w.-]+):[ \t]*\n((?:(?: {4,}.*)?\n)*)", packages.group(1) if packages else "", re.MULTILINE):
+        source = re.search(r"^    (url|github):[ \t]*[\"']?([^\"'\s]*)", body, re.MULTILINE)
+        if source:
+            location = source.group(2) if source.group(1) == "url" else f"https://github.com/{source.group(2)}"
+            found.append((name, body, location))
+    return found
+
+
+def package_identity(location):
+    """SwiftPM's identity for a source-control location: its last path component, lowercased, without .git."""
+    last = location.rstrip("/").rsplit("/", 1)[-1].lower()
+    return last[:-4] if last.endswith(".git") else last
+
+
+def snapshot_dependency_findings(root):
+    """The snapshot library is pinned, test-only, locked, and its references stay out of the bundle."""
+    errors = []
+    project = read_bytes(root / "project.yml").decode("utf-8", "replace")
+    active = "\n".join(line.split("#", 1)[0].rstrip() for line in project.splitlines()) + "\n"
+    pinned = {}
+    for name, body, location in remote_packages(active):
+        versions = re.findall(r"^    (exactVersion|version|from|minorVersion|majorVersion|minVersion|maxVersion|branch|revision):",
+                              body, re.MULTILINE)
+        exact = re.search(r"^    exactVersion:[ \t]*[\"']?([^\"'\s]*)[\"']?[ \t]*$", body, re.MULTILINE)
+        if versions != ["exactVersion"]:
+            errors.append(f"project.yml package {name} must be pinned with exactVersion only")
+        elif not exact or not exact.group(1):
+            errors.append(f"project.yml package {name} has an empty exactVersion")
+        else:
+            pinned[name] = (package_identity(location), exact.group(1))
+    app = re.search(r"^  Kodera:\n(.*?)(?=^  \S|\Z)", active, re.MULTILINE | re.DOTALL)
+    if app and re.search(rf"\b{SNAPSHOT_PACKAGE}\b", app.group(1)):
+        errors.append(f"project.yml links {SNAPSHOT_PACKAGE} into the Kodera app target; it is a KoderaAppTests-only dependency")
+    unused = UNUSED_SNAPSHOT_PRODUCTS.search(active)
+    if unused:
+        errors.append(f"project.yml names {unused.group(0)}; only the SnapshotTesting product is approved")
+    tests = re.search(r"^  KoderaAppTests:\n(.*?)(?=^  \S|\Z)", active, re.MULTILINE | re.DOTALL)
+    entry = re.search(r"^      - path: AppTests\n((?: {8,}.*\n)*)", tests.group(1) if tests else "", re.MULTILINE)
+    # The pattern must be an item of the excludes: list itself, not of a sibling key.
+    excludes = re.search(r"^        excludes:\n((?: {10}- .*\n)*)", entry.group(1) if entry else "", re.MULTILINE)
+    if not excludes or not SNAPSHOT_EXCLUDE.search(excludes.group(1)):
+        errors.append('project.yml KoderaAppTests sources must exclude "**/__Snapshots__/**", '
+                      "or two suites recording the same file name fail the build")
+    errors += workspace_lock_findings(root, pinned)
+    return errors
+
+
+def workspace_lock_findings(root, pinned):
+    """swiftpm/Package.resolved locks the whole graph and agrees with every exactVersion in project.yml."""
+    lock = root / WORKSPACE_LOCK
+    if not lock.is_file() or lock.is_symlink():
+        return [f"{WORKSPACE_LOCK} is missing; it locks the generated workspace's package graph "
+                "(see docs/DEVELOPMENT.md)"]
+    data = read_json(lock)
+    if not isinstance(data, dict) or data.get("version") != 3 or not isinstance(data.get("pins"), list):
+        return [f"{WORKSPACE_LOCK} is not a version 3 Package.resolved with a pins list"]
+    errors = []
+    versions = {}
+    for pin in data["pins"]:
+        state = pin.get("state") if isinstance(pin, dict) else None
+        identity = pin.get("identity") if isinstance(pin, dict) else None
+        if not isinstance(state, dict) or not REVISION.fullmatch(str(state.get("revision", ""))) \
+                or not state.get("version") or "branch" in state:
+            errors.append(f"{WORKSPACE_LOCK} pin {identity!r} must name a released version and its exact revision")
+            continue
+        versions[identity] = state["version"]
+    for name, (identity, version) in sorted(pinned.items()):
+        if identity not in versions:
+            errors.append(f"{WORKSPACE_LOCK} has no pin for {identity} (project.yml package {name})")
+        elif versions[identity] != version:
+            errors.append(f"{WORKSPACE_LOCK} pins {identity} {versions[identity]}, "
+                          f"but project.yml package {name} has exactVersion {version}")
+    return errors
+
+
 def _paeth(a, b, c):
     p = a + b - c
     pa, pb, pc = abs(p - a), abs(p - b), abs(p - c)
@@ -534,6 +673,8 @@ def findings(root):
     errors += stray_setting_findings(root)
     errors += association_findings(root)
     errors += app_icon_findings(root)
+    errors += snapshot_reference_findings(root)
+    errors += snapshot_dependency_findings(root)
 
     pin = read_json(app / "Generated/TokenProvenance.json")
     tokens = app / "Generated/KoderaTokens.swift"
