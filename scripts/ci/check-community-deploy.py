@@ -5029,7 +5029,7 @@ def run_community_structure_selftest(sources: dict[str, str]) -> int:
             )
             return 1
     print(
-        f"OK: community structure parity valid across server, web, iOS, Android and scaffolder; {len(cases)} mutations refused by name with nonzero status."
+        f"OK: community structure parity valid across server, web and scaffolder; {len(cases)} mutations refused by name with nonzero status."
     )
     return 0
 
