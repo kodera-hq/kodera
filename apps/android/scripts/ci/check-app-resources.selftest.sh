@@ -132,6 +132,29 @@ expect_unreadable() {
 fresh
 expect_clean "the real app/src passes"
 
+# Each forbidden metadata chunk is independently refused, with a valid CRC.
+for case in tEXt iTXt zTXt eXIf caBX dSIG uppercase; do
+  chunk="$case"
+  extension=png
+  if [ "$case" = uppercase ]; then chunk=eXIf; extension=PNG; fi
+  fresh
+  python3 - "$work/app/src/test/snapshots/metadata.$extension" "$chunk" <<'PYCODE'
+from pathlib import Path
+import struct, sys, zlib
+path = Path(sys.argv[1])
+path.parent.mkdir(parents=True, exist_ok=True)
+def chunk(kind, payload):
+    return struct.pack(">I", len(payload)) + kind + payload + struct.pack(">I", zlib.crc32(kind + payload))
+path.write_bytes(b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", 1, 1, 8, 6, 0, 0, 0))
+                 + chunk(sys.argv[2].encode(), b"metadata") + chunk(b"IDAT", zlib.compress(b"\x00\x00\x00\x00\xff")) + chunk(b"IEND", b""))
+PYCODE
+  expect_refusal "snapshot metadata $case" 1 "app/src/test/snapshots/metadata.$extension: forbidden PNG chunk $chunk"
+done
+
+fresh
+touch "$work/app/src/test/snapshots/sidecar.txt"
+expect_refusal "snapshot sidecar" 1 "app/src/test/snapshots/sidecar.txt: snapshot reference must be a PNG"
+
 # Every canonical conversation string must reject drift independently.
 while IFS=$'\t' read -r folder key copy; do
   fresh
@@ -804,21 +827,29 @@ expect_merged_refusal "another network security configuration" 1 \
   "merged manifest sets android:networkSecurityConfig to @xml/network_security_config; only @xml/debug_loopback_cleartext is allowed"
 
 # The release manifest names none, the debug one included.
-merged_fresh; mode=--merged-release
+merged_fresh; replace $F '        <activity android:name="androidx.activity.ComponentActivity" android:exported="true" />
+' ''; mode=--merged-release
 expect_merged_refusal "a release manifest with the debug configuration" 1 \
   "merged manifest sets android:networkSecurityConfig to @xml/debug_loopback_cleartext; a release build names none"
 
 merged_fresh; replace $F '        android:networkSecurityConfig="@xml/debug_loopback_cleartext"
+' ''; replace $F '        <activity android:name="androidx.activity.ComponentActivity" android:exported="true" />
 ' ''; mode=--merged-release; run_merged
 printf '%s\n' "$_out" | grep -qxF "the merged manifest stays inside its allowlist" || fail "--merged-release: a release-shaped fixture was refused
   actual output: $_out"
 [ "$_status" -eq 0 ] || fail "--merged-release: the release-shaped fixture exited $_status"
 cases=$((cases + 1)); printf '  ok  --merged-release: a manifest with no configuration passes\n'
 
+# The debug test host is never admitted in release.
+merged_fresh; replace $F '        android:networkSecurityConfig="@xml/debug_loopback_cleartext"
+' ''; mode=--merged-release
+expect_merged_refusal "the debug test host in release" 1 "merged manifest exports activity androidx.activity.ComponentActivity, outside the allowlist"
+
 # A release build is never debuggable or test-only. Each case starts from the
 # release-shaped fixture (no network security configuration), so it speaks alone.
 release_fresh() {
   merged_fresh; replace $F '        android:networkSecurityConfig="@xml/debug_loopback_cleartext"
+' ''; replace $F '        <activity android:name="androidx.activity.ComponentActivity" android:exported="true" />
 ' ''; mode=--merged-release
 }
 release_fresh; replace $F 'android:allowBackup="false"' 'android:allowBackup="false" android:debuggable="true"'
@@ -1029,6 +1060,6 @@ call_merged; replace $F 'phoneCall|microphone' 'location'
 expect_merged_refusal "a call service with unrelated merged foreground ownership" 1 "merged call service must declare exactly phoneCall|microphone"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=216
+expected_cases=225
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

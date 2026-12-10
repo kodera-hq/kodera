@@ -1,9 +1,24 @@
 import java.util.Properties
+import io.github.takahirom.roborazzi.RoborazziExtension
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 
 plugins {
     id("com.android.application")
+    id("io.github.takahirom.roborazzi") apply false
     id("org.jetbrains.kotlin.plugin.compose")
+}
+
+// Aggregate tasks (including `test`) need verification. Release-only requests do
+// not need the snapshot plugin's tasks or hooks; keep its version at the root.
+val releaseOnly = gradle.startParameter.taskNames.let { names ->
+    names.isNotEmpty() && names.all { it.substringAfterLast(':').contains("Release", ignoreCase = true) }
+}
+if (!releaseOnly) {
+    pluginManager.apply("io.github.takahirom.roborazzi")
+    extensions.configure<RoborazziExtension> {
+        outputDir.set(file("src/test/snapshots"))
+        compare { outputDir.set(file("build/outputs/snapshot-comparisons")) }
+    }
 }
 
 // Deployment values (Core origin, issuer origins, client ID, offline access, development issuer, Console origin) come only from
@@ -55,6 +70,19 @@ android {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
     }
+    testOptions {
+        unitTests {
+            isIncludeAndroidResources = true
+            all { test ->
+                // Inherited category covers future suites in any package without build edits.
+                if (test.name == "testReleaseUnitTest") {
+                    test.useJUnit {
+                        excludeCategories("io.kodera.android.snapshots.DebugManifestTest")
+                    }
+                }
+            }
+        }
+    }
     buildFeatures {
         compose = true
         buildConfig = true
@@ -80,4 +108,10 @@ dependencies {
     implementation("androidx.activity:activity-compose:1.13.0")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.11.0")
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.16.1")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi:1.79.0")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-compose:1.79.0")
+    testImplementation("io.github.takahirom.roborazzi:roborazzi-junit-rule:1.79.0")
+    testImplementation("androidx.compose.ui:ui-test-junit4")
+    debugImplementation("androidx.compose.ui:ui-test-manifest")
 }

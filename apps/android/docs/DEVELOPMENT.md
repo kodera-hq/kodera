@@ -99,3 +99,118 @@ The operator must configure the release signing fingerprint and serve the
 association on that exact host; see [Community Android sign-in](../../../deploy/community/README.md#android-conversation-sign-in).
 The debug `DevelopmentBuild` alone selects the private-scheme callback for local
 development. Core OIDC sign-in continues to use its PKCE-bound private scheme.
+
+## Snapshot and Compose test harness
+
+Status: Harness and scaled large reference qualified locally on SDK 36. Remote
+CI qualification is separate.
+
+The app's test dependencies are pinned to Robolectric **4.16.1** (MIT, with
+Apache-2.0 Android-derived sources) and Roborazzi **1.79.0** (Apache-2.0), including
+its Compose integration, JUnit rule and Gradle plugin. Compose `ui-test-junit4`
+and debug-only `ui-test-manifest` resolve to **1.12.1** (Apache-2.0) through the
+existing **2026.09.00** BOM. Licence evidence: the tagged
+[Robolectric licence](https://github.com/robolectric/robolectric/blob/robolectric-4.16.1/LICENSE),
+[Roborazzi licence](https://github.com/takahirom/roborazzi/blob/1.79.0/LICENSE), and
+[AndroidX licence](https://android.googlesource.com/platform/frameworks/support/+/androidx-main/LICENSE.txt).
+No repository beyond `google()` and `mavenCentral()` is needed.
+
+Use JDK 21. Witnesses pin SDK **36**, because Robolectric 4.16.1 supports Android
+through API 36; the app still compiles against API 37 and targets API 36. They use
+native graphics, `w393dp-h852dp-xxhdpi`, explicit night/notnight, and font scale
+2.0 for large text, configured before the test activity is created. The monogram
+is the production token-driven tile, with 1% changed-pixel tolerance. The witness
+passes Compose's font scale into its tile metric: 48 dp at default size, 96 dp at
+scale 2.0, with a constant token-driven padding. The default canvas is 64 dp;
+the large canvas is 112 dp. `largeReferenceDiffersFromDefault` rejects identical
+reference bytes and requires the larger canvas dimensions.
+
+```sh
+./gradlew --offline test                    # verifies; missing references fail
+./gradlew --offline recordRoborazziDebug     # explicit local recording
+```
+
+References live in `app/src/test/snapshots/`. `SnapshotReference` captures a
+local temporary image, removes `tEXt`, `iTXt`, `zTXt`, `eXIf`, `caBX` and `dSIG`,
+then writes the reference. Recording is refused when `CI` is set (except `false`).
+Comparison images and reports stay under `app/build/`; verification never
+creates a missing reference. Disabled comparison fails before capture, including
+plain JUnit launches without the plugin's verification properties. Mixed
+verify/record modes compare a temporary copy of the real baseline; pure recording
+starts with a nonexistent image path. Review all reference changes before committing.
+Run the resource checker and its self-test after recording.
+
+`WitnessSnapshotTests` covers dark, light and large text. `ComposeHarnessTests`
+asserts a semantics node and drives the activity's back dispatcher through a
+test host wired to `WorkspaceNavigationState` and `BackHandler`. The host proves
+that back closes a fake conversation, displays the channel-list placeholder,
+and keeps the activity alive. It does not qualify production conversation
+navigation. Every suite using the debug Compose host must extend
+`io.kodera.android.snapshots.DebugComposeTest`, from any package, or carry
+`@Category(DebugManifestTest::class)` if it owns a different Compose rule.
+`DebugComposeTest` supplies the v2 Compose rule and an inherited JUnit category.
+Release unit tests exclude that category, including new suites, without build
+file edits; ordinary helper and existing release tests still run. The Roborazzi
+plugin is applied for aggregate/debug runs, but skipped when every requested
+task names a release variant (for example `assembleRelease bundleRelease`).
+Its root `apply false` declaration still resolves its buildscript classpath.
+The debug merged manifest admits exactly `androidx.activity.ComponentActivity`
+as an exported activity with no intent filter; the release checker refuses it.
+
+For a fresh cache, first resolve the pinned test dependencies online, run the
+witnesses once to populate Robolectric's framework cache, then repeat with
+`--offline`. Robolectric fetches its instrumented Android framework from Maven
+Central at test time into `~/.m2/repository/org/robolectric/`, independently of
+Gradle's `~/.gradle/caches/`. Gradle `--offline` alone does not control that fetch;
+an offline qualification must also have this framework cached. This project has
+no Gradle dependency lockfiles or dependency-verification metadata. Qualification
+records the resolved graph and measures both caches, including the framework
+jar, rather than counting only the declared dependencies.
+CI currently caches Gradle's home, not this Maven framework cache, so each fresh
+Android CI worker also fetches the approximately 204 MiB framework jar at test
+time. Gradle dependency checksums/lockfiles and caching or verifying this runtime
+download remain follow-up work; the documented checksum is not enforced by CI.
+
+To prohibit Robolectric network resolution as well as Gradle resolution after
+that first fetch, point its offline resolver at the cached framework directory:
+
+```sh
+export JAVA_TOOL_OPTIONS="-Drobolectric.offline=true -Drobolectric.dependency.dir=$HOME/.m2/repository/org/robolectric/android-all-instrumented/16-robolectric-13921718-i7"
+./gradlew --offline test
+unset JAVA_TOOL_OPTIONS
+```
+
+The SDK 36 instrumented jar is 213,431,622 bytes, SHA-256
+`16f1f751643d1d3d5592008846bbdfc1e57cff15e6ec303d26584de3b6ac25ec`.
+The local first-resolution cache measurement was +544,479,746 bytes in Gradle
+and +213,433,269 bytes in the framework cache (757,913,015 bytes combined).
+These are observed cache deltas on a shared machine, including transformed
+artefacts, rather than a claim about compressed network transfer. The successful
+recording run took 20.22 seconds; the first offline witness verification took
+15.58 seconds. The full offline unit/lint/packaging qualification took 115.19
+seconds after the caches were populated. CI job-time deltas are measured
+separately on the pull request.
+
+Local packaging measurements (bytes):
+
+| Artefact | Before | After | Delta |
+|---|---:|---:|---:|
+| Debug APK | 17,616,897 | 17,617,136 | +239 |
+| Release APK | 13,242,799 | 13,242,799 | 0 |
+| Release AAB | 12,564,170 | 12,564,170 | 0 |
+
+The release APK and release merged manifest are byte-identical to the baseline.
+All 467 uncompressed AAB entries are identical; its ZIP container hash differs.
+Both release archives' DEX type tables contain 28,928 types and no class under
+`org.robolectric`, `com.github.takahirom.roborazzi`,
+`io.github.takahirom.roborazzi` or `androidx.compose.ui.test`.
+The debug delta is confined to its test-host manifest, Compose test-manifest
+version marker and resource class DEX. The one-dp padding control fails in all
+three variants at the committed 1% tolerance; missing references fail without
+recording. Default baseline images are 192 × 192 pixels; the re-recorded large
+reference is 336 × 336 pixels. All carry no forbidden metadata. The scaled-metric
+qualification passed 921 unit tests (204 app debug, 198 app release, 367 client,
+152 domain), plus both lint variants, in 98 seconds. Local recording took 49
+seconds. A temporary suite in another package inherited all three snapshot tests
+in debug and was excluded from release without any build-file change; six
+ordinary navigation tests still ran in that filtered release invocation.
