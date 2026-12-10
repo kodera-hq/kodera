@@ -29,7 +29,7 @@ the extensions it names are reference implementations that nothing installs.
 ## One stack, one source
 
 The Compose assets in `assets/` are copies of `deploy/community`, never a second
-configuration: `docker-compose.yml`, `Caddyfile`, `livekit.yaml`,
+configuration: `docker-compose.yml`, `docker-compose.turn.yml`, `Caddyfile`, `livekit.yaml`,
 `configure_synapse.py` and `.env.example`. `assets.manifest.json` lists them and the
 single rewrite a generated directory needs: build contexts point at
 `KODERA_SOURCE_DIR`, because the directory sits outside the checkout. So a generated
@@ -44,6 +44,20 @@ npm --workspace create-kodera run check-assets   # refuses a copy that differs
 `npm --workspace create-kodera test` and `scripts/ci/check-community-deploy.py`
 both refuse a drifted, missing or unlisted asset, and a manifest that admits
 another difference.
+
+The generated stack leaves the call relay disabled. To opt in, follow
+[`deploy/community/README.md`, "Calls on filtered networks"](../../deploy/community/README.md#calls-on-filtered-networks).
+The shipped override requires two distinct host IPv4 addresses, Compose 2.24.4 or
+newer and operator-provisioned regular certificate files in the generated directory's
+`turn-certs/`. From the source checkout, run
+`python3 scripts/ci/check-community-deploy.py --compose /path/to/workspace/docker-compose.yml --preflight /path/to/workspace/.env`.
+The checker accepts the generator's exact source-path rewrite and checks the
+certificates beside that generated Compose file. `KODERA_SOURCE_DIR` must name
+the checkout running the checker. Apply the override
+last with `-f docker-compose.turn.yml` after preflight. It routes the relay's
+advertised TLS port 443 directly to LiveKit and changes Caddy to the web address.
+The disabled default adds no ports or certificate mount. Do not copy certificate
+material into the source checkout's Docker build contexts.
 
 The generator fills only the secrets it may draw at random (including a random
 preflight placeholder for `ROOM_ACCESS_MATRIX_TOKEN`, which you replace with the

@@ -117,6 +117,7 @@ const GENERATED_SECRETS                      = new Set([
 // The Compose assets, copied from `deploy/community` by `sync-assets.mjs` and checked against it.
 export const ASSET_FILES = Object.freeze([
   'docker-compose.yml',
+  'docker-compose.turn.yml',
   'Caddyfile',
   'livekit.yaml',
   'configure_synapse.py',
@@ -397,7 +398,7 @@ export async function generate(options         ) {
     )
     await writeFile(
       join(output, 'README.md'),
-      '# Kodera Community\n\nExternal OIDC issuer and public trust are configured. Runtime images are built from KODERA_SOURCE_DIR.\nThe workspace-template.json is a provisioning intent, not proof that remote channels or connectors exist.\nMatrix sign-in is not configured: set KODERA_SYNAPSE_OIDC_ISSUER and KODERA_SYNAPSE_OIDC_CLIENT_SECRET in .env (see deploy/community/README.md in the source checkout, "Matrix sign-in"). Federation is closed.\n\nStart explicitly from this directory: docker compose --env-file .env up -d --build\n',
+      '# Kodera Community\n\nExternal OIDC issuer and public trust are configured. Runtime images are built from KODERA_SOURCE_DIR.\nThe workspace-template.json is a provisioning intent, not proof that remote channels or connectors exist.\nMatrix sign-in is not configured: set KODERA_SYNAPSE_OIDC_ISSUER and KODERA_SYNAPSE_OIDC_CLIENT_SECRET in .env (see deploy/community/README.md in the source checkout, "Matrix sign-in"). Federation is closed.\nThe optional call relay is disabled. See deploy/community/README.md in the source checkout, "Calls on filtered networks", before using docker-compose.turn.yml.\n\nStart explicitly from this directory: docker compose --env-file .env up -d --build\n',
       { flag: 'wx' },
     )
   } catch (error) {

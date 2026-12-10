@@ -20,7 +20,7 @@ const asPath = (root) => (root instanceof URL ? fileURLToPath(root) : String(roo
 /** The one manifest the gate accepts. A new file or rewrite is a reviewed change to this constant. */
 export const EXPECTED_MANIFEST = Object.freeze({
   source: 'deploy/community',
-  files: ['.env.example', 'Caddyfile', 'configure_synapse.py', 'docker-compose.yml', 'livekit.yaml'],
+  files: ['.env.example', 'Caddyfile', 'configure_synapse.py', 'docker-compose.yml', 'docker-compose.turn.yml', 'livekit.yaml'],
   rewrites: {
     'docker-compose.yml': [['../..', '${KODERA_SOURCE_DIR:?Set the Community source checkout}']],
   },

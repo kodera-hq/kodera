@@ -339,6 +339,102 @@ Validation: `python3 deploy/community/test_partner_federation.py` checks narrow 
 discovery and 12 named refusal cases. The default community gate and its mutation self-tests
 continue to reject open-by-default profiles.
 
+## Calls on filtered networks
+
+Status: Opt-in configuration; live network qualification remains an operator step.
+
+The base stack keeps only TCP 7881 and UDP 50000–50200 for calls. With
+`LIVEKIT_TURN_ENABLED` absent or `false`, no relay port or certificate directory is
+published or mounted. Existing installations need no certificate or port changes.
+
+The optional `docker-compose.turn.yml` enables LiveKit's embedded UDP relay on
+3478 and TLS relay on **443**, with a fixed UDP allocation range of 51000–51200.
+It requires **two distinct host IPv4 addresses** and Docker Compose **2.24.4 or
+newer**. One address serves Caddy; the other serves the relay. Without the second
+address, keep this option disabled. The desktop deployment wizard uses the base
+stack; enabling this option requires the manual Compose or controller path below.
+
+Why two addresses: the pinned LiveKit v1.13.11
+[`iceServersForParticipant`](https://github.com/livekit/livekit/blob/v1.13.11/pkg/service/roommanager.go)
+advertises `turns:<turn.domain>:443?transport=tcp` whenever embedded TLS is enabled,
+regardless of `turn.tls_port`. Its
+[`newTURNTCPListener`](https://github.com/livekit/livekit/blob/v1.13.11/pkg/service/turn.go)
+terminates TLS itself when `turn.external_tls=false`. The override maps the relay
+address's TCP **443 to listener 5349**, and replaces Caddy's wildcard bindings with
+the web address using Compose's
+[`!override` merge rule](https://docs.docker.com/reference/compose-file/merge/).
+HTTP reverse proxying cannot carry this relay connection. No image or proxy plugin
+is added. The
+[`TURNConfig` and generated CLI flags](https://github.com/livekit/livekit/blob/v1.13.11/pkg/config/config.go)
+provide the domain, listener, certificate and allocation settings used here.
+
+1. Assign both addresses to the host. Set `KODERA_HTTPS_BIND_IP` to the web address,
+   `LIVEKIT_TURN_BIND_IP` to the relay address, and `LIVEKIT_TURN_DOMAIN` to a
+   dedicated public hostname pointing to the relay address. Keep web/signalling
+   DNS on the web address. The relay hostname must differ from the primary web,
+   API, Matrix, LiveKit and app-origin hostnames, in either topology. With NAT,
+   forward public TCP 443 to relay TCP 443
+   without changing the advertised public port. Do not publish an AAAA record
+   unless that IPv6 path is separately provisioned; this override binds IPv4 only.
+2. Before starting Docker, create an operator-owned `turn-certs/` beside the
+   Compose files. Copy a trusted full certificate chain to `fullchain.pem` and its
+   unencrypted matching key to `privkey.pem`. Use a dedicated directory containing
+   only these files, with owner-only permissions (0700 or 0500). The directory,
+   its ancestors and both files must be real paths without symlinks. The key must
+   be owner-only (0600 or 0400), owned by the operator or root and readable by
+   LiveKit. Run preflight as that operator; running it as root requires root-owned
+   material. Never mount an ACME store directly.
+3. Set `LIVEKIT_TURN_ENABLED=true`. Open TCP 443 on the relay address, UDP 3478
+   and UDP 51000–51200 on the host, in addition to the base media ports. Keep the
+   fixed allocation range aligned with the reviewed override; no range variables
+   are supported. These extra ports are reserved only when the override is used.
+4. Run preflight from the source checkout, selecting the actual Compose directory:
+
+   ```sh
+   python3 scripts/ci/check-community-deploy.py --compose /path/to/stack/docker-compose.yml --preflight /path/to/stack/.env
+   ```
+
+   It refuses missing or linked paths, permissive key permissions, an invalid pair,
+   expired/not-yet-valid certificates and SANs that do not cover the relay hostname.
+   It also checks distinct binding addresses and hostnames, and exported-variable conflicts.
+   Public CA trust, DNS, assigned host addresses and firewall reachability require
+   operator verification. No certificate values are printed.
+   For a `create-kodera` directory, use the same command with `--compose` pointing
+   to its generated `docker-compose.yml`. Preflight accepts its exact reviewed
+   source-path rewrite and reads `turn-certs/` beside that file; certificate
+   material stays outside the source checkout. `KODERA_SOURCE_DIR` must name the
+   checkout running preflight, without a conflicting exported value. Other Compose
+   edits remain refused.
+5. From the stack directory, always include the relay override **last**:
+
+   ```sh
+   docker compose --env-file .env -f docker-compose.yml -f docker-compose.turn.yml config --quiet
+   # On an existing stack, release both services' port bindings before recreating either.
+   docker compose --env-file .env -f docker-compose.yml stop caddy livekit
+   docker compose --env-file .env -f docker-compose.yml -f docker-compose.turn.yml up -d
+   # Split topology: insert -f docker-compose.split.yml before the TURN override.
+   ```
+
+   Do not add the override while disabled. Use the same files for every lifecycle
+   command. `kodera_ctl.py upgrade --stack-dir /path/to/stack --env-file /path/to/stack/.env`
+   selects it automatically only when enabled and checks certificates in that
+   verified stack directory before any ingress/writer stop, including copied stacks.
+
+For renewal, copy renewed regular files into the same dedicated directory, rerun
+preflight and restart LiveKit with the same Compose files. Schedule renewal before
+expiry; reload/restart can interrupt active calls. Verify the public chain and SAN,
+then complete a real relay-only call on an external network with UDP blocked. The
+offline routing test checks the pinned advertised URL against the configured port
+mapping in both topologies; it does not prove DNS, a TLS handshake, allocation or
+two-way audio. The existing UDP probe does not qualify TLS relay traffic.
+
+To disable, stop Caddy and LiveKit first using the currently active Compose files,
+then set `LIVEKIT_TURN_ENABLED=false` and recreate them using only the base files
+(plus the split override if applicable). Stopping both before starting either
+avoids a race over TCP 443 when changing between wildcard and dedicated bindings.
+This removes the extra bindings and certificate mount and restores Caddy's base
+wildcard bindings.
+
 ## Images and limits
 
 - Synapse installs `kodera-synapse-policy` 0.1.8 from the local read-only package mount on every start, with `--no-index --no-deps --no-build-isolation`. No package download occurs. Keep the repository's `packages/synapse-policy` directory beside this deployment tree.

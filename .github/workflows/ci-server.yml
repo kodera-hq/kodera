@@ -47,6 +47,8 @@ jobs:
         run: uv run --no-project --python 3.12 python -m unittest discover -s deploy/community -p test_deploy_allowed_hosts.py
       - name: Community media worker startup regression tests
         run: uv run --no-project --python 3.12 python -m unittest discover -s deploy/community -p test_media_worker_startup.py
+      - name: Community call relay regression tests
+        run: uv run --no-project --python 3.12 python -m unittest discover -s deploy/community -p test_community_turn.py
       - name: Exercise pinned Caddy with bounded real Gunicorn workers
         run: |
           image=$(sed -n 's/^    image: \(caddy:[^ ]*\)$/\1/p' deploy/community/docker-compose.yml)

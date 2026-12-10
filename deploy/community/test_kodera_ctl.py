@@ -41,6 +41,7 @@ def _populate_stack_dir(stack_dir: Path) -> None:
     for fname in (
         "docker-compose.yml",
         "docker-compose.split.yml",
+        "docker-compose.turn.yml",
         "Caddyfile",
         "Caddyfile.split",
         ".env.example",

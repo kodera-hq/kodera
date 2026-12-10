@@ -16,3 +16,7 @@ apps/web/storybook-static
 **/.env.*
 !.env.example
 !**/.env.example
+
+# Operator-provisioned relay certificates must never enter a build context.
+**/turn-certs/
+deploy/community/turn-certs/
