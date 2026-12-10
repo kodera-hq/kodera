@@ -85,8 +85,6 @@ Status: Kodera for Android is in development; no store release is recorded here.
 
 ## Unreleased
 
-- Keep unsent messages available when reopening a channel during the same session, with Try again, Delete and clear connection guidance. Clear them when the session ends or changes.
-
 ### Fixed
 
 - Verify and sign emergency frames on Android 8 to 12, whose platform provider has no Ed25519: the platform provider is used where it has Ed25519 and a bundled BouncyCastle lightweight implementation otherwise, with the same RFC 8032 bytes either way.

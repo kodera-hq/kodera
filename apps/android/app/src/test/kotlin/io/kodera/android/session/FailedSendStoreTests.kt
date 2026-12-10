@@ -200,23 +200,81 @@ internal class FailedSendStoreTests {
         assertTrue(store.entries(scope.organisationId, scope.channelId).isEmpty())
     }
 
-    @Test fun lateCompletionFromDetachedConversationCannotEraseReopenedRetryState() {
+    @Test fun confirmedSuccessFromDetachedConversationRemovesStoredTransaction() {
         val main = ArrayDeque<Runnable>()
         val transport = ConversationCallTransport()
         val first = ChannelConversationController(scope, transport, mainExecutor = Executor { main.add(it) }, failedSendStore = store)
         first.bootstrap(); main.removeFirst().run()
         first.updateComposerText("Keep until acknowledged")
         first.sendComposerMessage() // The successful answer is queued, not yet published.
+        first.clear()
+        main.removeFirst().run()
+        assertTrue(store.entries(scope.organisationId, scope.channelId).isEmpty())
+        assertTrue(first.messages.isEmpty()) // Detached view state stays cleared.
+        val reopened = controller(transport)
+        assertTrue(reopened.messages.isEmpty())
+        reopened.bootstrap()
+        assertEquals(1, transport.sentTransactions.size)
+    }
+
+    @Test fun lateFailureFromDetachedConversationCannotEraseReopenedRetryState() {
+        val main = ArrayDeque<Runnable>()
+        val retryWork = ArrayDeque<Runnable>()
+        val transport = ConversationCallTransport().apply { sendFailure = MatrixClientError.TRANSPORT }
+        val first = ChannelConversationController(scope, transport, mainExecutor = Executor { main.add(it) }, failedSendStore = store)
+        first.bootstrap(); main.removeFirst().run()
+        first.updateComposerText("Keep until acknowledged")
+        first.sendComposerMessage() // Queue a failure from the old attempt.
         val id = checkNotNull(first.messages.single().transactionId)
         first.clear()
-        val reopened = controller(transport)
-        assertEquals(MatrixDeliveryStatus.FAILED, reopened.messages.single().deliveryStatus)
-        main.removeFirst().run()
-        assertEquals(1, store.entries(scope.organisationId, scope.channelId).size)
-        reopened.bootstrap()
+        val reopened = controller(transport, worker = Executor { retryWork.add(it) })
+        reopened.bootstrap(); retryWork.removeFirst().run()
+        transport.sendFailure = null
         reopened.retryFailedMessage(id)
+        val retryEntry = store.entries(scope.organisationId, scope.channelId).single()
+        main.removeFirst().run()
+        assertSame(retryEntry, store.entries(scope.organisationId, scope.channelId).single())
+        assertEquals(MatrixDeliveryStatus.SENDING, reopened.messages.single().deliveryStatus)
+        retryWork.removeFirst().run()
         assertEquals(MatrixDeliveryStatus.SENT, reopened.messages.single().deliveryStatus)
         assertTrue(store.entries(scope.organisationId, scope.channelId).isEmpty())
+    }
+
+    @Test fun retryAndAcknowledgementStayAfterHistorySyncedWhileFailed() {
+        val work = ArrayDeque<Runnable>()
+        val transport = ConversationCallTransport().apply { sendFailure = MatrixClientError.TRANSPORT }
+        val conversation = controller(transport, worker = Executor { work.add(it) })
+        conversation.bootstrap(); work.removeFirst().run()
+        val id = fail(conversation); work.removeFirst().run()
+        val key = conversation.messages.single().key
+        assertEquals("txn:$id", key)
+        transport.batch = MatrixSyncBatch("new-history", mapOf("!audio:example.org" to listOf(
+            MatrixRawTimelineEvent("m.room.message", "peer", "@other:example.test", 2,
+                msgtype = "m.text", body = "While you were away"))),
+            plaintextAllowedRooms = setOf("!audio:example.org"))
+        conversation.refreshSync(); work.removeFirst().run()
+        val expected = listOf("While you were away", "A message to keep")
+        assertEquals(expected, conversation.messages.map { it.body })
+        transport.sendFailure = null
+        conversation.retryFailedMessage(id)
+        assertEquals(expected, conversation.messages.map { it.body })
+        assertEquals(key, conversation.messages.last().key)
+        assertEquals(MatrixDeliveryStatus.SENDING, conversation.messages.last().deliveryStatus)
+        work.removeFirst().run()
+        assertEquals(expected, conversation.messages.map { it.body })
+        assertEquals(key, conversation.messages.last().key)
+        assertEquals(MatrixDeliveryStatus.SENT, conversation.messages.last().deliveryStatus)
+        assertEquals(listOf(id, id), transport.sentTransactions)
+        assertTrue(store.entries(scope.organisationId, scope.channelId).isEmpty())
+    }
+
+    @Test fun deleteStillRemovesFailedRowAfterServiceRetiresStoreBeforeUiPublication() {
+        val conversation = controller()
+        val id = fail(conversation)
+        store.end()
+        assertTrue(conversation.deleteFailedMessage(id))
+        assertTrue(conversation.messages.isEmpty())
+        assertFalse(conversation.deleteFailedMessage(id))
     }
 
     @Test fun pendingWorkerCannotRestoreBodiesAfterOwnerEnds() {

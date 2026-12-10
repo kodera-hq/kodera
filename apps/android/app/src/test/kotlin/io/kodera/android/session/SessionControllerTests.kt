@@ -102,8 +102,9 @@ private class FakeBrowser : AuthorizationBackend, BrowserAuthorization {
         }
     }
 
+    @Volatile var refreshAnswer: ((StoredGrant, Boolean) -> FreshToken)? = null
     override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean): FreshToken =
-        throw BackendException(BackendFailure.UNAVAILABLE)
+        refreshAnswer?.invoke(grant, forceRefresh) ?: throw BackendException(BackendFailure.UNAVAILABLE)
 
     /** Revocation calls: only an explicit sign-out may make one. */
     val revocations = AtomicInteger()
@@ -795,6 +796,7 @@ class SessionControllerTests {
         nearby: () -> List<ProximityBrokerPeer> = { emptyList() },
         depart: (String) -> Unit = {},
         onCheckInToken: (String) -> Unit = {},
+        vault: io.kodera.android.client.RustSessionVault? = null,
     ) {
         val browser = FakeBrowser()
         val service = KoderaSignInService(configuration, InMemoryTokenStore(), browser)
@@ -818,7 +820,7 @@ class SessionControllerTests {
             }, voluntaryProximityController = radio, fetchProximity = fetchProximity, clockUnixSeconds = clockUnixSeconds,
             checkInProximity = { _, id, token, ttl, note -> onCheckInToken(token); checkIn(id, ttl, note) },
             nearbyProximity = { _, _ -> nearby() }, resolveProximity = { _, _, _ -> emptyList() },
-            departProximity = { _, id -> depart(id) })
+            departProximity = { _, id -> depart(id) }, rustSessionVault = vault)
         init {
             controller.start()
             runMainUntil("restored for channels") { controller.phase == SessionPhase.SignedOut }
@@ -1752,11 +1754,11 @@ class SessionControllerTests {
         assertEquals(3, f.channels.calls.get())
         f.controller.close()
     }
-    private fun seedFailedSend(controller: SessionController): FailedSendStore {
+    private fun seedFailedSend(controller: SessionController, organisationId: String = organisationA): FailedSendStore {
         val store = controller.failedSendStore
         val channel = tree("General").categories.first().channels.first()
         val conversation = ChannelConversationController(
-            ChannelConversationScope(organisationA, channel.id, channel.name, "", ChannelKind.TEXT, ChannelRoomState.READY, false),
+            ChannelConversationScope(organisationId, channel.id, channel.name, "", ChannelKind.TEXT, ChannelRoomState.READY, false),
             transport = ConversationCallTransport().apply { sendFailure = io.kodera.android.client.MatrixClientError.TRANSPORT },
             failedSendStore = store,
         )
@@ -1764,7 +1766,7 @@ class SessionControllerTests {
         conversation.updateComposerText("Unsent private message")
         conversation.sendComposerMessage()
         conversation.clear()
-        assertEquals(1, store.entries(organisationA, channel.id).size)
+        assertEquals(1, store.entries(organisationId, channel.id).size)
         return store
     }
 
@@ -1781,6 +1783,17 @@ class SessionControllerTests {
         f.controller.openChannel(channel, organisationA)
         assertEquals("Unsent private message", f.controller.activeConversation!!.messages.single().body)
         f.controller.closeChannel()
+        val owner = checkNotNull(f.service.captureAcceptedOwner())
+        val refreshes = AtomicInteger()
+        f.browser.refreshAnswer = { grant, forced ->
+            assertTrue(forced)
+            refreshes.incrementAndGet()
+            FreshToken("synthetic-access", StoredGrant(grant.issuer, "renewed-grant"))
+        }
+        workers.submit { owner.refresh() }.get(5, TimeUnit.SECONDS)
+        assertEquals(1, refreshes.get())
+        assertSame(owner, f.service.captureAcceptedOwner())
+        assertSame(store, f.controller.failedSendStore)
         f.reenter(); f.settled()
         assertSame(store, f.controller.failedSendStore)
         f.controller.openChannel(channel, organisationA)
@@ -1869,6 +1882,42 @@ class SessionControllerTests {
         assertFailedStoreEmpty(store)
         assertFailedStoreEmpty(f.controller.failedSendStore)
         f.controller.close()
+    }
+
+    @Test fun failedOrganisationWipePurgesNewOrganisationFailedSendsOnForcedSignOut() {
+        val directory = java.nio.file.Files.createTempDirectory("organisation-wipe").toFile()
+        val wiping = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val keys = object : io.kodera.android.client.SessionKeys {
+            override fun existing(): javax.crypto.SecretKey? = null
+            override fun getOrCreate(): javax.crypto.SecretKey = error("no write expected")
+            override fun destroy() {
+                wiping.countDown()
+                check(release.await(5, TimeUnit.SECONDS))
+                throw java.security.GeneralSecurityException("wipe refused")
+            }
+        }
+        val f = ChannelFixture(listOf(ReadStep(profile(organisationA)), ReadStep(profile(organisationB))),
+            listOf(ReadStep(loaded("General")), ReadStep(loaded("Other", organisationB))),
+            vault = io.kodera.android.client.RustSessionVault(java.io.File(directory, "vault.bin"), keys))
+        try {
+            f.settled()
+            f.controller.reloadMember(); f.settled()
+            assertTrue(wiping.await(5, TimeUnit.SECONDS))
+            val store = seedFailedSend(f.controller, organisationB)
+            val channelId = tree("General").categories.first().channels.first().id
+            val entry = store.entries(organisationB, channelId).single()
+            release.countDown()
+            runMainUntil("forced sign-out") { f.controller.phase == SessionPhase.SignedOut }
+            assertTrue(store.entries(organisationB, channelId).isEmpty())
+            store.put(organisationB, channelId, entry)
+            assertTrue(store.entries(organisationB, channelId).isEmpty())
+            assertEquals(R.string.session_not_wiped, f.controller.notice)
+        } finally {
+            release.countDown()
+            f.controller.close()
+            directory.deleteRecursively()
+        }
     }
 
     @Test fun delayedServiceEndIsBoundToItsReceiptInsteadOfCurrentPublicSession() {

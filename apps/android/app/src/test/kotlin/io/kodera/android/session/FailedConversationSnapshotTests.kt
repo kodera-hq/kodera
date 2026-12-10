@@ -70,17 +70,20 @@ class FailedConversationSnapshotTests : DebugComposeTest() {
         val row = compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsActions.CustomActions))
         row.assertCountEquals(1)
         compose.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsActions.OnClick)).assertCountEquals(0)
-        val visualButtons = compose.onAllNodes(SemanticsMatcher("cleared visual button") {
+        val minimum = KoderaTokens.Space.s12.value * compose.density.density
+        // The visual status also clears its semantics: only the two action targets reach 48 dp.
+        val visualButtons = compose.onAllNodes(SemanticsMatcher("cleared visual content") {
             it.config.isClearingSemantics
-        }, useUnmergedTree = true).fetchSemanticsNodes()
+        }, useUnmergedTree = true).fetchSemanticsNodes().filter { it.boundsInRoot.height >= minimum }
         assertEquals(2, visualButtons.size)
         for (button in visualButtons) {
-            val minimum = KoderaTokens.Space.s12.value * compose.density.density
             assertTrue(button.boundsInRoot.width >= minimum)
             assertTrue(button.boundsInRoot.height >= minimum)
         }
         val semantics = row[0].fetchSemanticsNode().config
         assertEquals("Non envoyé", semantics[SemanticsProperties.StateDescription])
+        assertFalse(semantics.contains(SemanticsProperties.ContentDescription))
+        assertFalse(semantics[SemanticsProperties.Text].any { it.text.contains("Non envoyé") })
         row[0].assertTextContains(message.body)
         val actions = semantics[SemanticsActions.CustomActions]
         assertEquals(if (offline) listOf("Supprimer") else listOf("Réessayer", "Supprimer"), actions.map { it.label })

@@ -640,7 +640,9 @@ class ChannelConversationController internal constructor(
         val failed = synchronized(lock) {
             if (messages.none { it.transactionId == transactionId && it.deliveryStatus == MatrixDeliveryStatus.FAILED }) return
             val f = storedOutbounds().firstOrNull { it.message.transactionId == transactionId } ?: return
-            // A long timeline may have evicted this row from the bounded history reducer.
+            // Reinsert at the tail after history received while this row was failed.
+            // Enqueue also restores a row evicted by the bounded history reducer.
+            reducer.removeFailedOptimisticSend(transactionId)
             reducer.enqueueOptimisticSend(transactionId, f.body, f.message.replyToEventId,
                 f.message.attachments, f.message.originServerTs)
             reducer.markOptimisticRetrying(transactionId)
@@ -658,14 +660,12 @@ class ChannelConversationController internal constructor(
 
     fun deleteFailedMessage(transactionId: String): Boolean {
         if (isCleared || messages.none { it.transactionId == transactionId && it.deliveryStatus == MatrixDeliveryStatus.FAILED }) return false
-        val removed = failedSendStore.remove(scope.organisationId, scope.channelId, transactionId)
-        if (removed) {
-            messages = synchronized(lock) {
-                reducer.removeFailedOptimisticSend(transactionId)
-                timelineSnapshot()
-            }
+        failedSendStore.remove(scope.organisationId, scope.channelId, transactionId)
+        messages = synchronized(lock) {
+            reducer.removeFailedOptimisticSend(transactionId)
+            timelineSnapshot()
         }
-        return removed
+        return true
     }
 
     fun toggleReaction(message: MatrixTimelineMessage, emojiKey: String) {
@@ -819,11 +819,13 @@ class ChannelConversationController internal constructor(
                 )
             }
             mainExecutor.execute {
-                // A detached attempt cannot overwrite a retry in the newly opened conversation.
-                // Its unconfirmed result is resolved by retrying the same transaction id.
+                // A confirmed success resolves this transaction even after the view detached.
+                result.onSuccess {
+                    failedSendStore.remove(scope.organisationId, scope.channelId, transactionId)
+                }
+                // Detached view updates and failures cannot overwrite a reopened retry.
                 if (isCleared) return@execute
                 result.onSuccess { eventId ->
-                    failedSendStore.remove(scope.organisationId, scope.channelId, transactionId)
                     messages = synchronized(lock) {
                         reducer.updateOwnUserId(activeTransport.ownUserId)
                         reducer.acknowledgeOptimisticSend(transactionId, eventId)
@@ -1142,7 +1144,6 @@ internal fun FailedConversationMessageItem(
     val status = stringResource(R.string.conversation_failed_status)
     val retry = stringResource(R.string.conversation_failed_retry)
     val delete = stringResource(R.string.conversation_failed_delete)
-    val actions = stringResource(R.string.conversation_failed_actions)
     val deleted = stringResource(R.string.conversation_failed_deleted)
     val transactionId = message.transactionId
     val deleteMessage = {
@@ -1157,7 +1158,6 @@ internal fun FailedConversationMessageItem(
             .background(palette.surface)
             .border(BorderStroke(KoderaTokens.Space.s1 / 4, palette.borderSoft), RoundedCornerShape(KoderaTokens.Radius.lg))
             .semantics(mergeDescendants = true) {
-                contentDescription = actions
                 stateDescription = status
                 customActions = buildList {
                     if (canRetrySend && transactionId != null) add(CustomAccessibilityAction(retry) {
@@ -1175,7 +1175,8 @@ internal fun FailedConversationMessageItem(
         for (attachment in message.attachments) {
             Text("📎 ${attachment.filename}", style = NativeTypography.monoCaption, color = palette.accentInk)
         }
-        Text(status, style = NativeTypography.caption, color = palette.badInk)
+        Text(status, style = NativeTypography.caption, color = palette.badInk,
+            modifier = Modifier.clearAndSetSemantics { })
         if (hintRes != null) Text(stringResource(hintRes), style = NativeTypography.caption, color = palette.ink2)
         Row(horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
             TextButton(

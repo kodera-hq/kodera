@@ -693,6 +693,8 @@ class SessionController internal constructor(
         // Every way out of a session closes its requester (signOut, onSessionEnded, close). Closed here
         // too, so a path that enters without one of them can never leave a requester or pool open behind it.
         if (closed || accepted.isRetired) return false
+        // Same-owner rebuilds retain unsent rows and push registration. endCore closes child
+        // conversation fences; invalidateRead below separately retires previous member reads.
         if (generation !== accepted) rotateSessionFence()
         invalidateRead()
         generation = accepted
@@ -1546,6 +1548,7 @@ class SessionController internal constructor(
                                 if (phase is SessionPhase.SignedIn) {
                                     val owner = generation
                                     generation = null
+                                    rotateSessionFence()
                                     invalidateRead()
                                     endCore()
                                     phase = SessionPhase.SignedOut
