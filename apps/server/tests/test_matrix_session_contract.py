@@ -4,12 +4,17 @@ Reads `contracts/matrix-session.openapi.yaml`, its canonical copy under `package
 the ADR's fragment and `docs/api/CONVENTIONS.md` §14. The route itself is not built here: a
 contract test that posts to the advertised URL belongs to the integration slice (I2).
 
+- the contract is the ADR's fragment byte for byte, but for the licence, the contract marker and
+  the operation summaries the lint needs, and exactly two documented differences that the ADR's
+  decision prose requires and its accepted fragment does not state: the session answer's required
+  `Cache-Control`, and `account-not-ready`'s `Retry-After` within the sign-out margin;
+- the ADR itself is the record as accepted: an Accepted ADR changes only its Status;
 - the servers and the paths are the ADR's: the client-API origin and the two full paths;
 - the `200` that carries the session requires `Cache-Control: no-store`;
 - every `409`, `429` and `503` carries a required `Retry-After`, an integer of at least 1, and a
   mutated copy that loses it is refused by name;
 - `account-not-ready`'s `Retry-After` is 30 while the account is not ready, and the ADR's
-  formula within the sign-out margin, in the contract, the ADR's fragment and §14 alike;
+  formula within the sign-out margin, in the contract and §14 alike;
 - the problem registry is the §6 types the exchange shares plus exactly the four of its own,
   and §14's exchange table lists exactly those four, none of them in Core's `ProblemType`;
 - each answer's annotated `type` is answered at its own registered status, on its own operation,
@@ -19,6 +24,7 @@ contract test that posts to the advertised URL belongs to the integration slice 
 """
 
 import copy
+import hashlib
 import json
 import re
 import shutil
@@ -81,6 +87,100 @@ ANNOTATED = {
 # cutoff of the margin it applies to (the agent's `admit`).
 SIGN_OUT_FORMULA = "max(1, watermark + 31 - min(now, iat))"
 SIGN_OUT_CUTOFF = "iat is at most this device's sign-out watermark"
+# ADR-0027 as accepted in 20c7d32f (git blob 77615797ae165c612827db56c7d15f10aaaee8f7): the
+# SHA-256 of its text with the Status line emptied, since Status is the one thing an Accepted ADR
+# may still change (docs/adr/README.md).
+ADR_AS_ACCEPTED = "a8a95eb1445f5b122ba32c10c53f06d14aa3ad7036b1542d08f5d3dbcc98bb5f"
+# What the contract adds to the ADR's fragment so that it is a published contract like the
+# others: the licence and contract marker of every contract, and the operation summaries the
+# `recommended` lint requires. Each is an added key; none changes what the fragment states.
+PACKAGING = {
+    "licence and contract marker": (
+        "    no CORS; no redirect is ever followed.\nservers:\n",
+        "    no CORS; no redirect is ever followed.\n"
+        "  license:\n"
+        "    name: Apache-2.0\n"
+        "    identifier: Apache-2.0\n"
+        "  x-kodera-contract: matrix-session\n"
+        "servers:\n",
+    ),
+    "exchange summary": (
+        "      operationId: exchangeMatrixSession\n",
+        "      operationId: exchangeMatrixSession\n"
+        "      summary: Exchange a realm ID token for a Matrix session\n",
+    ),
+    "sign-out summary": (
+        "      operationId: signOutMatrixDevices\n",
+        "      operationId: signOutMatrixDevices\n"
+        "      summary: Sign one installation's devices out of this homeserver\n",
+    ),
+}
+# The closed list of the contract's differences from the ADR's accepted fragment: exactly two,
+# each required by the ADR's decision prose, which the fragment states more loosely. The ADR is
+# not edited after acceptance (docs/adr/README.md), so the contract carries them and the ADR does
+# not. A third difference, or the loss of one of these two, fails
+# `test_the_contract_is_the_fragment_with_exactly_the_two_documented_differences`.
+DOCUMENTED = {
+    # (a) ADR-0027, "What the service does, in order", the answer (~:136): "Synapse's answer
+    # reduced to the contract's fields, with `Cache-Control: no-store`." Every session answer
+    # carries it, so the contract makes the header required; the fragment leaves it optional.
+    "cache-control-required": (
+        (
+            "            Cache-Control: {schema: {const: no-store}}\n",
+            "            Cache-Control: {required: true, schema: {const: no-store}}\n",
+        ),
+    ),
+    # (b) ADR-0027, the agent's `admit` (~:95): refused "when `iat` is not later than the sign-out
+    # watermark of `device_id` plus 30 s", and the outcome mapping (~:123): for `signed-out`,
+    # "`Retry-After` is `max(1, watermark + 31 − min(now, iat))` seconds". The fragment's
+    # Retryable description and its 409 note say 30, for a token that "predates" or was "issued
+    # before" the sign-out; the contract states the margin's inclusive cutoff and the formula.
+    "account-not-ready-sign-out-margin": (
+        (
+            "        Retry no sooner than Retry-After seconds, with a fresh ID token: 30 for"
+            " account-not-ready (the\n"
+            "        sign-out margin when the ID token predates this device's sign-out), 15 for"
+            " every\n"
+            "        exchange-unavailable, and the limit's own wait for rate-limited. The client's"
+            " back-off and\n"
+            '        fallback are in the record\'s "Availability and fallback".\n',
+            "        Retry no sooner than Retry-After seconds, with a fresh ID token."
+            " account-not-ready has two\n"
+            "        cases: 30 while the member's account is not ready; within the sign-out margin,"
+            " when the\n"
+            "        refused ID token's iat is at most this device's sign-out watermark (the time of"
+            " its last\n"
+            "        sign-out) + 30 s, max(1, watermark + 31 - min(now, iat)) on the server's clock,"
+            " so that the\n"
+            "        next fresh ID token clears the margin. exchange-unavailable: 15 for every"
+            " cause.\n"
+            "        rate-limited: the limit's own wait. The client's back-off and fallback are in"
+            " the record's\n"
+            '        "Availability and fallback".\n',
+        ),
+        (
+            "        '409': {$ref: '#/components/responses/Retryable'} # account-not-ready,"
+            " Retry-After 30 (an ID token issued before this device's sign-out: the sign-out"
+            " margin): one retry, then the interactive fallback where available\n",
+            "        '409': {$ref: '#/components/responses/Retryable'} # account-not-ready:"
+            " Retry-After 30 while the account is not ready; within the sign-out margin (the ID"
+            " token's iat is at most this device's sign-out watermark + 30 s),"
+            " max(1, watermark + 31 - min(now, iat)); one retry, then the interactive fallback"
+            " where available\n",
+        ),
+    ),
+}
+# The same differences, as the parsed documents see them: JSON pointers where the contract's value
+# is not the fragment's. The 409 note is a comment, which parsing drops.
+EXCHANGE_POINTER = "/paths/~1_kodera~1matrix~1session/post"
+DEVIATIONS = [
+    "/components/responses/Retryable/description",
+    "/info/license",
+    "/info/x-kodera-contract",
+    f"{EXCHANGE_POINTER}/responses/200/headers/Cache-Control/required",
+    f"{EXCHANGE_POINTER}/summary",
+    "/paths/~1_kodera~1matrix~1session~1sign-out/post/summary",
+]
 SECTION = "### Matrix session exchange problem types"
 ANSWER = re.compile(r"^        '(\d{3})': \{.*\}(?: +# ([a-z-]+)\b.*)?$")
 PATH_KEY = re.compile(r"^  (/\S+):$")
@@ -99,6 +199,46 @@ def adr_fragment_text():
 
 def adr_fragment():
     return yaml.safe_load(adr_fragment_text())
+
+
+def beyond_the_fragment(contract_text, fragment_text):
+    """What keeps `contract_text` from being `fragment_text` with PACKAGING and DOCUMENTED applied.
+
+    Each edit must find its fragment text exactly once and its contract text exactly once; once
+    every edit is applied, the two must be the same bytes. Empty when they are.
+    """
+    problems, expected = [], fragment_text
+    edits = [(name, *edit) for name, edit in PACKAGING.items()]
+    edits += [(name, *edit) for name, pair in DOCUMENTED.items() for edit in pair]
+    for name, old, new in edits:
+        if expected.count(old) != 1:
+            problems.append(f"{name}: not in the ADR's fragment as accepted")
+            continue
+        if contract_text.count(new) != 1:
+            problems.append(f"{name}: not in the contract")
+        expected = expected.replace(old, new)
+    if expected != contract_text:
+        mine, wanted = contract_text.splitlines(), expected.splitlines()
+        line = next(
+            (n for n, (a, b) in enumerate(zip(mine, wanted, strict=False), 1) if a != b),
+            min(len(mine), len(wanted)) + 1,
+        )
+        problems.append(f"another difference, from contract line {line}")
+    return problems
+
+
+def deviations(mine, theirs, pointer=""):
+    """The JSON pointers at which `mine` and `theirs` differ, sorted."""
+    if not (isinstance(mine, dict) and isinstance(theirs, dict)):
+        return [] if mine == theirs else [pointer]
+    found = []
+    for key in sorted(set(mine) | set(theirs), key=str):
+        part = str(key).replace("~", "~0").replace("/", "~1")
+        if key not in mine or key not in theirs:
+            found.append(f"{pointer}/{part}")
+        else:
+            found += deviations(mine[key], theirs[key], f"{pointer}/{part}")
+    return sorted(found)
 
 
 def plain(text):
@@ -185,36 +325,98 @@ def run_parity(root=None):
     )
 
 
+def test_the_adr_is_the_record_as_accepted():
+    lines = ADR.read_text(encoding="utf-8").split("\n")
+    (status,) = [n for n, line in enumerate(lines) if line.startswith("**Status:**")]
+    lines[status] = "**Status:**"
+    digest = hashlib.sha256("\n".join(lines).encode("utf-8")).hexdigest()
+    assert digest == ADR_AS_ACCEPTED, (
+        "ADR-0027 changed after acceptance; an Accepted ADR changes only its Status, and a new "
+        "decision is a new ADR (docs/adr/README.md)"
+    )
+
+
+def test_the_contract_is_the_fragment_with_exactly_the_two_documented_differences():
+    assert list(DOCUMENTED) == ["cache-control-required", "account-not-ready-sign-out-margin"]
+    contract_text = CONTRACT.read_text(encoding="utf-8")
+    assert beyond_the_fragment(contract_text, adr_fragment_text() + "\n") == []
+
+
+def test_the_parsed_contract_differs_from_the_fragment_only_where_documented():
+    assert deviations(load(CONTRACT), adr_fragment()) == DEVIATIONS
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected"),
+    [
+        ("third-difference", ["another difference, from contract line 159"]),
+        ("third-difference-in-a-note", ["another difference, from contract line 58"]),
+        (
+            "cache-control-gone",
+            [
+                "cache-control-required: not in the contract",
+                "another difference, from contract line 43",
+            ],
+        ),
+        (
+            "margin-description-gone",
+            [
+                "account-not-ready-sign-out-margin: not in the contract",
+                "another difference, from contract line 150",
+            ],
+        ),
+        (
+            "margin-note-gone",
+            [
+                "account-not-ready-sign-out-margin: not in the contract",
+                "another difference, from contract line 60",
+            ],
+        ),
+        ("adr-fragment-edited", ["cache-control-required: not in the ADR's fragment as accepted"]),
+    ],
+)
+def test_any_other_difference_or_a_lost_one_is_named(mutation, expected):
+    contract, fragment = CONTRACT.read_text(encoding="utf-8"), adr_fragment_text() + "\n"
+    (cache_control,), (description, note) = DOCUMENTED.values()
+    if mutation == "third-difference":
+        # One byte in what the ADR states and the contract keeps: Retry-After's minimum 1 becomes 2.
+        retry_after = "Retry-After: {required: true, schema: {type: integer, minimum: "
+        contract = contract.replace(f"{retry_after}1}}", f"{retry_after}2}}")
+    elif mutation == "third-difference-in-a-note":
+        contract = contract.replace("# unauthenticated: one answer", "# unauthenticated: an answer")
+    elif mutation == "cache-control-gone":
+        contract = contract.replace(cache_control[1], cache_control[0])
+    elif mutation == "margin-description-gone":
+        contract = contract.replace(description[1], description[0])
+    elif mutation == "margin-note-gone":
+        contract = contract.replace(note[1], note[0])
+    else:
+        # The round-2 edit of the accepted fragment: the ADR is not edited after acceptance.
+        fragment = fragment.replace(cache_control[0], cache_control[1])
+    assert beyond_the_fragment(contract, fragment) == expected
+
+
 def test_the_servers_are_the_adrs_client_api_origin():
-    contract, fragment = load(CONTRACT), adr_fragment()
-    assert contract["servers"] == fragment["servers"]
-    (server,) = contract["servers"]
+    (server,) = load(CONTRACT)["servers"]
     assert server["url"] == "https://{client_api_host}"
     assert set(server["variables"]) == {"client_api_host"}
 
 
 def test_the_paths_are_the_adrs_full_paths_and_operations():
-    contract, fragment = load(CONTRACT), adr_fragment()
-    assert set(contract["paths"]) == {EXCHANGE, SIGN_OUT} == set(fragment["paths"])
-    for path, item in contract["paths"].items():
-        assert set(item) == {"post"} == set(fragment["paths"][path]), path
-        mine, adr = item["post"], fragment["paths"][path]["post"]
-        assert {k: v for k, v in mine.items() if k != "summary"} == adr, path
+    contract = load(CONTRACT)
+    assert set(contract["paths"]) == {EXCHANGE, SIGN_OUT}
+    assert all(set(item) == {"post"} for item in contract["paths"].values())
     assert contract["paths"][EXCHANGE]["post"]["operationId"] == "exchangeMatrixSession"
     assert contract["paths"][SIGN_OUT]["post"]["operationId"] == "signOutMatrixDevices"
-
-
-def test_the_components_are_the_adrs():
-    contract, fragment = load(CONTRACT), adr_fragment()
-    assert contract["components"] == fragment["components"]
-    assert contract["openapi"] == fragment["openapi"] == "3.1.0"
-    assert contract["info"]["version"] == fragment["info"]["version"] == "1.0.0"
+    assert contract["openapi"] == "3.1.0"
+    assert contract["info"]["version"] == "1.0.0"
 
 
 def test_the_session_answer_requires_cache_control_no_store():
-    for document in (load(CONTRACT), adr_fragment()):
-        ok = document["paths"][EXCHANGE]["post"]["responses"]["200"]
-        assert ok["headers"]["Cache-Control"] == {"required": True, "schema": {"const": "no-store"}}
+    adr = plain(ADR.read_text(encoding="utf-8"))
+    assert "reduced to the contract's fields, with `Cache-Control: no-store`" in adr
+    ok = load(CONTRACT)["paths"][EXCHANGE]["post"]["responses"]["200"]
+    assert ok["headers"]["Cache-Control"] == {"required": True, "schema": {"const": "no-store"}}
 
 
 def test_account_not_ready_states_both_retry_after_cases():
@@ -224,17 +426,17 @@ def test_account_not_ready_states_both_retry_after_cases():
         "Refuses when `iat` is not later than the sign-out watermark of `device_id` plus 30 s"
         in adr
     )
-    for source in (CONTRACT.read_text(encoding="utf-8"), adr_fragment_text()):
-        document = yaml.safe_load(source)
-        retryable = plain(document["components"]["responses"]["Retryable"]["description"])
-        assert "30 while the member's account is not ready" in retryable
-        assert f"{SIGN_OUT_CUTOFF} (the time of its last sign-out) + 30 s" in retryable
-        assert SIGN_OUT_FORMULA in retryable
-        (note,) = [line for line in source.splitlines() if line.startswith("        '409':")]
-        assert "Retry-After 30 while the account is not ready" in note
-        assert f"{SIGN_OUT_CUTOFF} + 30 s), {SIGN_OUT_FORMULA}" in plain(note)
-        for narrower in ("predates", "issued before"):
-            assert narrower not in retryable and narrower not in note
+    source = CONTRACT.read_text(encoding="utf-8")
+    document = yaml.safe_load(source)
+    retryable = plain(document["components"]["responses"]["Retryable"]["description"])
+    assert "30 while the member's account is not ready" in retryable
+    assert f"{SIGN_OUT_CUTOFF} (the time of its last sign-out) + 30 s" in retryable
+    assert SIGN_OUT_FORMULA in retryable
+    (note,) = [line for line in source.splitlines() if line.startswith("        '409':")]
+    assert "Retry-After 30 while the account is not ready" in note
+    assert f"{SIGN_OUT_CUTOFF} + 30 s), {SIGN_OUT_FORMULA}" in plain(note)
+    for narrower in ("predates", "issued before"):
+        assert narrower not in retryable and narrower not in note
     (row,) = [
         line
         for line in CONVENTIONS.read_text(encoding="utf-8").splitlines()

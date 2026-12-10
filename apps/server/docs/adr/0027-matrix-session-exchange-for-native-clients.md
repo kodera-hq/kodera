@@ -249,7 +249,7 @@ paths:
         '200':
           description: The Matrix session. The client checks that user_id ends in ':{server_name}'.
           headers:
-            Cache-Control: {required: true, schema: {const: no-store}}
+            Cache-Control: {schema: {const: no-store}}
             X-Request-Id: {$ref: '#/components/headers/XRequestId'}
           content:
             application/json:
@@ -266,7 +266,7 @@ paths:
         '400': {$ref: '#/components/responses/Problem'}   # malformed-request
         '401': {$ref: '#/components/responses/Problem'}   # unauthenticated: one answer for every token reason and a replayed jti
         '403': {$ref: '#/components/responses/Problem'}   # access-ended: terminal for this homeserver
-        '409': {$ref: '#/components/responses/Retryable'} # account-not-ready: Retry-After 30 while the account is not ready; within the sign-out margin (the ID token's iat is at most this device's sign-out watermark + 30 s), max(1, watermark + 31 - min(now, iat)); one retry, then the interactive fallback where available
+        '409': {$ref: '#/components/responses/Retryable'} # account-not-ready, Retry-After 30 (an ID token issued before this device's sign-out: the sign-out margin): one retry, then the interactive fallback where available
         '413': {$ref: '#/components/responses/Problem'}   # payload-too-large
         '415': {$ref: '#/components/responses/Problem'}   # unsupported-media-type
         '429': {$ref: '#/components/responses/Retryable'} # rate-limited, or Synapse's own limit
@@ -355,13 +355,10 @@ components:
           schema: {$ref: '#/components/schemas/Problem'}
     Retryable:
       description: >-
-        Retry no sooner than Retry-After seconds, with a fresh ID token. account-not-ready has two
-        cases: 30 while the member's account is not ready; within the sign-out margin, when the
-        refused ID token's iat is at most this device's sign-out watermark (the time of its last
-        sign-out) + 30 s, max(1, watermark + 31 - min(now, iat)) on the server's clock, so that the
-        next fresh ID token clears the margin. exchange-unavailable: 15 for every cause.
-        rate-limited: the limit's own wait. The client's back-off and fallback are in the record's
-        "Availability and fallback".
+        Retry no sooner than Retry-After seconds, with a fresh ID token: 30 for account-not-ready (the
+        sign-out margin when the ID token predates this device's sign-out), 15 for every
+        exchange-unavailable, and the limit's own wait for rate-limited. The client's back-off and
+        fallback are in the record's "Availability and fallback".
       headers:
         X-Request-Id: {$ref: '#/components/headers/XRequestId'}
         Retry-After: {required: true, schema: {type: integer, minimum: 1}}
