@@ -73,6 +73,38 @@ class Synapse:
         *,
         ok: tuple[int, ...] = (200,),
         timeout: float | None = None,
+    ) -> tuple[int, Any]:
+        return self._request(method, path, body, ok=ok, timeout=timeout, max_bytes=None)
+
+    def _call_bounded(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        ok: tuple[int, ...] = (200,),
+        max_bytes: int,
+    ) -> tuple[int, Any]:
+        if getattr(self._call, "__func__", None) is Synapse._call:
+            return self._request(method, path, body, ok=ok, max_bytes=max_bytes)
+        # Preserve transports supplied by subclasses or instance-level test doubles.
+        status, answer = self._call(method, path, body, ok=ok)
+        try:
+            encoded = json.dumps(answer).encode()
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise EngineError("synapse lookup: unreadable answer") from exc
+        if len(encoded) > max_bytes:
+            raise EngineError("synapse response exceeds size limit")
+        return status, answer
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        ok: tuple[int, ...] = (200,),
+        timeout: float | None = None,
         max_bytes: int | None = None,
     ) -> tuple[int, Any]:
         request = urllib.request.Request(  # noqa: S310 - the VM's own homeserver, from config
@@ -398,7 +430,7 @@ class Synapse:
         (`oidc-<idp_id>`), read from the login flows it offers. None unless it offers exactly one:
         an account bound to a guessed provider would not be the one the member signs in to."""
         if self._sso_provider is None:
-            _, answer = self._call(
+            _, answer = self._call_bounded(
                 "GET", "/_matrix/client/v3/login", max_bytes=_ACCOUNT_RESPONSE_BYTES
             )
             flows = [f for f in answer.get("flows", []) if f.get("type") == "m.login.sso"]
@@ -414,7 +446,7 @@ class Synapse:
         provider = self.sso_provider()
         if provider is None:
             return None
-        status, answer = self._call(
+        status, answer = self._call_bounded(
             "GET",
             f"/_synapse/admin/v1/auth_providers/{self._q(provider)}/users/{self._q(subject)}",
             ok=(200, 404),
@@ -428,7 +460,7 @@ class Synapse:
 
     def account(self, user_id: str) -> dict[str, Any] | None:
         """The account as the admin API reads it (`deactivated` among its fields), or None."""
-        status, found = self._call(
+        status, found = self._call_bounded(
             "GET",
             f"/_synapse/admin/v2/users/{self._q(user_id)}",
             ok=(200, 404),

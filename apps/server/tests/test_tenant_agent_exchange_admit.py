@@ -25,6 +25,7 @@ from cryptography.hazmat.primitives.asymmetric import ec
 from tenant_agent import __main__ as entry, exchange_socket
 from tenant_agent.agent import Agent
 from tenant_agent.assertion import Signer, SigningKeyError
+from tenant_agent.channels import CHANNEL_KIND, Applied
 from tenant_agent.config import Config
 from tenant_agent.core_api import CoreApi, CoreUnavailableError
 from tenant_agent.engines import EngineError
@@ -576,7 +577,7 @@ def revocation_agent(rig):
         "command_id": "c0ffee00-1111-4222-8333-444455556666",
         "kind": "engine_set_member_subjects",
         "expires_at": "2099-01-01T00:00:00Z",
-        "payload": {},
+        "payload": {"revision": 2},
     }
     api = Mock()
     api.commands.return_value = [command]
@@ -910,6 +911,33 @@ def test_synapse_admission_reads_are_capped(rig, monkeypatch, lookup):
     read.assert_called_once_with(64 * 1024 + 1)
 
 
+@pytest.mark.parametrize("override", ["subclass", "instance"])
+@pytest.mark.parametrize("lookup", ["bound_user", "account", "sso_provider"])
+def test_bounded_lookups_preserve_existing_transport_overrides(monkeypatch, override, lookup):
+    answer = {"padding": " " * (64 * 1024)}
+
+    class Transport(Synapse):
+        def _call(self, method, path, body=None, *, ok=(200,)):
+            return 200, answer
+
+    synapse = (
+        Transport("http://synapse.test", "test-token", "tenant.test")
+        if override == "subclass"
+        else Synapse("http://synapse.test", "test-token", "tenant.test")
+    )
+    if override == "instance":
+        monkeypatch.setattr(
+            synapse, "_call", lambda method, path, body=None, *, ok=(200,): (200, answer)
+        )
+    request = Mock(side_effect=AssertionError("transport override was bypassed"))
+    monkeypatch.setattr(synapse, "_request", request)
+    if lookup == "bound_user":
+        synapse._sso_provider = "oidc-realm"
+    with pytest.raises(EngineError, match="size limit"):
+        getattr(synapse, lookup)(*(() if lookup == "sso_provider" else (SUB,)))
+    request.assert_not_called()
+
+
 def member_command(revision=2, **overrides):
     return {
         "command_id": f"c0ffee00-1111-4222-8333-{revision:012d}",
@@ -1005,6 +1033,252 @@ def test_successful_member_sync_report_outage_does_not_wedge_freshness(rig):
     assert agent.poll_once() == 0
     assert rig.state.last_pull() == NOW
     assert rig.admit() == {"status": "ended"}
+
+
+@pytest.mark.parametrize("failure", ["keep", "expired", "invalid_payload"])
+def test_failed_member_sync_hold_survives_restart_and_result_replay(rig, monkeypatch, failure):
+    agent, api = member_agent(rig)
+    command = member_command()
+    if failure == "keep":
+        monkeypatch.setattr(rig.state, "keep", Mock(side_effect=OSError("write failed")))
+    elif failure == "expired":
+        command["expires_at"] = "2000-01-01T00:00:00Z"
+    else:
+        command["payload"] = {"revision": 2}
+    api.commands.return_value = [command]
+    api.result.side_effect = CoreUnavailableError("report unavailable")
+    with pytest.raises(CoreUnavailableError):
+        agent.poll_once()
+    assert rig.state.result(command["command_id"])["status"] == "failed"
+    assert rig.state.member_sync_hold() == 2
+
+    rig.state = State(rig.config.state_dir)
+    rig.service.state = rig.state
+    agent, api = member_agent(rig)
+    pull = Mock(wraps=rig.state.record_pull)
+    monkeypatch.setattr(rig.state, "record_pull", pull)
+    api.commands.return_value = []
+    assert agent.poll_once() == 0
+    pull.assert_not_called()
+    assert rig.state.member_sync_hold() == 2
+    api.commands.return_value = [command]
+    assert agent.poll_once() == 1
+    assert api.result.call_args.args[1] == rig.state.result(command["command_id"])
+    assert rig.state.member_sync_hold() == 2
+    monkeypatch.setattr("tenant_agent.exchange.wall_time", lambda: NOW + PULL_MAX_AGE_S + 1)
+    monkeypatch.setattr(
+        "tenant_agent.state.time", SimpleNamespace(time=lambda: NOW + PULL_MAX_AGE_S + 1)
+    )
+    api.commands.return_value = []
+    agent.poll_once()
+    pull.assert_not_called()
+    assert rig.state.last_pull() == NOW
+    assert rig.admit(exp=NOW + 900)["status"] == "unavailable"
+
+    api.commands.return_value = [
+        member_command(2, command_id="c0ffee00-1111-4222-8333-000000000022")
+    ]
+    assert agent.poll_once() == 1
+    assert rig.state.member_sync_hold() is None
+    api.commands.return_value = []
+    agent.poll_once()
+    pull.assert_called_once_with()
+    assert rig.state.last_pull() == NOW + PULL_MAX_AGE_S + 1
+    assert rig.admit(exp=NOW + 900)["status"] == "ended"
+
+
+@pytest.mark.parametrize("applied_revision", [1, 2, 3])
+@pytest.mark.parametrize("payload", [{"revision": 2}, None, {"revision": "2"}])
+def test_failed_result_replay_arms_hold_only_for_unapplied_revision(rig, applied_revision, payload):
+    rig.state.keep(MemberSet(applied_revision, frozenset({SUB}), frozenset(), frozenset()))
+    agent, api = member_agent(rig)
+    command = member_command(payload=payload)
+    result = Outcome("failed", "internal_error").as_dict()
+    rig.state.record(command["command_id"], result)
+    api.commands.return_value = [command]
+    assert agent.poll_once() == 1
+    api.result.assert_called_once_with(command["command_id"], result)
+    expected = (
+        applied_revision + 1
+        if not isinstance(payload, dict) or not isinstance(payload.get("revision"), int)
+        else 2
+        if applied_revision < 2
+        else None
+    )
+    assert rig.state.member_sync_hold() == expected
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_corrupt_member_set_does_not_stop_recording_or_downstream_channels(
+    rig, monkeypatch, enabled
+):
+    agent, api = member_agent(rig)
+    agent.exchange_config = rig.config if enabled else None
+    channels = Mock()
+    channels.apply.return_value = Applied()
+    agent._handlers._channels = channels
+    (rig.config.state_dir / "member_set.json").write_text("{corrupt")
+    read_members = Mock(wraps=rig.state.member_set)
+    pull = Mock(wraps=rig.state.record_pull)
+    monkeypatch.setattr(rig.state, "member_set", read_members)
+    monkeypatch.setattr(rig.state, "record_pull", pull)
+    member = member_command()
+    channel = member_command(
+        3, kind=CHANNEL_KIND, payload={"revision": 1, "channels": [], "all_members": []}
+    )
+    api.commands.return_value = [member, channel]
+    assert agent.poll_once() == 2
+    assert rig.state.result(member["command_id"])["error_code"] == "internal_error"
+    assert rig.state.result(channel["command_id"])["status"] == "succeeded"
+    channels.apply.assert_called_once()
+    assert rig.state.channel_set()["revision"] == 1
+    assert api.result.call_count == 2
+    assert read_members.call_count == (2 if enabled else 1)
+    api.commands.return_value = []
+    assert agent.poll_once() == 0
+    pull.assert_not_called()
+    assert rig.state.last_pull() == NOW
+
+
+@pytest.mark.parametrize("config", ["absent", "socket-off"])
+def test_disabled_exchange_never_touches_bookkeeping_or_warns(rig, monkeypatch, caplog, config):
+    agent, api = member_agent(rig)
+    agent.exchange_config = (
+        None if config == "absent" else replace(rig.config, exchange_socket=None)
+    )
+    calls = []
+    for name in ("member_set", "hold_member_sync", "member_sync_hold", "clear_member_sync_hold"):
+        call = Mock(side_effect=AssertionError("disabled exchange bookkeeping"))
+        monkeypatch.setattr(rig.state, name, call)
+        calls.append(call)
+    failed = member_command(payload=None)
+    rig.state.record(failed["command_id"], Outcome("failed", "invalid_payload").as_dict())
+    api.commands.return_value = [
+        failed,
+        member_command(3, payload=None),
+        member_command(command_id="malformed"),
+    ]
+    assert agent.poll_once() == 2
+    api.commands.return_value = []
+    for _ in range(3):
+        agent.poll_once()
+    for call in calls:
+        call.assert_not_called()
+    assert "exchange bookkeeping unavailable" not in caplog.text
+
+
+def test_highest_member_sync_hold_survives_older_success_and_warning_resets(rig, caplog):
+    agent, api = member_agent(rig)
+    rig.state.record_pull(now=NOW - 601)
+    api.commands.return_value = [member_command(3, payload={"revision": 3})]
+    assert agent.poll_once() == 1
+    assert rig.state.member_sync_hold() == 3
+    api.commands.return_value = []
+    for _ in range(3):
+        agent.poll_once()
+    assert caplog.text.count("commands remain unapplied") == 1
+    api.commands.return_value = [member_command(2)]
+    assert agent.poll_once() == 1
+    assert rig.state.member_set().revision == 2
+    assert rig.state.member_sync_hold() == 3
+    api.commands.return_value = []
+    agent.poll_once()
+    assert rig.state.last_pull() == NOW - 601
+    assert caplog.text.count("commands remain unapplied") == 1
+    api.commands.return_value = [
+        member_command(3, command_id="c0ffee00-1111-4222-8333-000000000033")
+    ]
+    assert agent.poll_once() == 1
+    assert rig.state.member_sync_hold() is None
+    api.commands.return_value = []
+    agent.poll_once()
+    assert rig.state.last_pull() == NOW
+    api.commands.return_value = [member_command(4, payload={"revision": 4})]
+    agent.poll_once()
+    api.commands.return_value = []
+    agent.poll_once()
+    assert caplog.text.count("commands remain unapplied") == 2
+
+
+def test_unhealthy_engine_after_member_persistence_allows_pull_refresh(rig):
+    agent, api = member_agent(rig)
+    agent._handlers._docs = Mock()
+    agent._handlers._docs.converge.side_effect = EngineError("engine unavailable")
+    rig.state.hold_member_sync(2)
+    api.commands.return_value = [member_command()]
+    assert agent.poll_once() == 1
+    assert rig.state.member_set().revision == 2
+    assert api.result.call_args.args[1]["error_code"] == "service_unhealthy"
+    assert rig.state.member_sync_hold() is None
+    rig.state.record_pull(now=NOW - 601)
+    api.commands.return_value = []
+    agent.poll_once()
+    assert rig.state.last_pull() == NOW
+
+
+@pytest.mark.parametrize("error", [OSError, ValueError, KeyError, TypeError])
+@pytest.mark.parametrize(
+    "operation", ["member_set", "hold_member_sync", "member_sync_hold", "clear_member_sync_hold"]
+)
+def test_exchange_state_errors_preserve_results_and_later_commands(
+    rig, monkeypatch, operation, error
+):
+    agent, api = member_agent(rig)
+    channel = member_command(3, kind=CHANNEL_KIND)
+    agent._handlers = SimpleNamespace(
+        kinds=(MEMBER_KIND, CHANNEL_KIND), handle=Mock(return_value=Outcome("succeeded"))
+    )
+    if operation in {"member_sync_hold", "clear_member_sync_hold"}:
+        rig.state.keep(MemberSet(2, frozenset(), frozenset({SUB}), frozenset()))
+    monkeypatch.setattr(rig.state, operation, Mock(side_effect=error("state unavailable")))
+    member = member_command()
+    api.commands.return_value = [member, channel]
+    assert agent.poll_once() == 2
+    for command in (member, channel):
+        assert rig.state.result(command["command_id"])["status"] == "succeeded"
+    assert api.result.call_count == 2
+    assert agent._unapplied_member_sync
+    api.commands.return_value = []
+    rig.state.record_pull(now=NOW - 601)
+    assert agent.poll_once() == 0
+    assert rig.state.last_pull() == NOW - 601
+
+
+@pytest.mark.parametrize(
+    "corrupt",
+    ["{corrupt", "null", "[]", "{}", '{"required_revision": true}', '{"required_revision": 0}'],
+)
+def test_corrupt_hold_is_preserved_and_blocks_empty_poll(rig, corrupt):
+    path = rig.config.state_dir / "exchange" / "member_sync_hold.json"
+    path.write_text(corrupt)
+    with pytest.raises(ValueError):
+        rig.state.member_sync_hold()
+    with pytest.raises(ValueError):
+        rig.state.hold_member_sync(2)
+    assert path.read_text() == corrupt
+    agent, api = member_agent(rig)
+    api.commands.return_value = []
+    rig.state.record_pull(now=NOW - 601)
+    agent.poll_once()
+    assert rig.state.last_pull() == NOW - 601
+
+
+def test_member_sync_hold_is_monotonic_durable_and_independent_of_pull(rig):
+    assert rig.state.member_sync_hold() is None
+    rig.state.hold_member_sync(0)
+    assert rig.state.member_sync_hold() == 1
+    rig.state.hold_member_sync(3)
+    rig.state.hold_member_sync(2)
+    state = State(rig.config.state_dir)
+    assert state.member_sync_hold() == 3
+    path = rig.config.state_dir / "exchange" / "member_sync_hold.json"
+    assert json.loads(path.read_text()) == {"required_revision": 3}
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert state.last_pull() == NOW
+    state.clear_member_sync_hold()
+    state.clear_member_sync_hold()
+    assert state.member_sync_hold() is None
+    assert state.last_pull() == NOW
 
 
 @pytest.mark.parametrize("uid", [-1, 2**32 - 1, 2**32])

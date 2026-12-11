@@ -33,6 +33,10 @@ class Agent:
         self.exchange_config = config
         self._pending_commands: set[str] = set()
         self._unapplied_member_sync = False
+        self._warned_unapplied = False
+
+    def _exchange_active(self) -> bool:
+        return self.exchange_config is not None and self.exchange_config.exchange_socket_configured
 
     def reapply(self) -> Outcome | None:
         outcome = self._handlers.reapply()
@@ -71,12 +75,41 @@ class Agent:
         for command in commands:
             command_id = str(command.get("command_id", ""))
             if not _COMMAND_ID.fullmatch(command_id):
-                self._unapplied_member_sync = True
+                if self._exchange_active():
+                    try:
+                        members = self._state.member_set()
+                        self._state.hold_member_sync(
+                            (members.revision + 1) if members is not None else 1
+                        )
+                    except (OSError, ValueError, KeyError, TypeError):
+                        self._unapplied_member_sync = True
                 log.warning("ignored a command without a well-formed command_id")
                 continue
             stored = self._state.result(command_id)
             if stored is not None:
                 # Delivered again: replay the stored result, never act twice.
+                if (
+                    self._exchange_active()
+                    and command.get("kind") == MEMBER_KIND
+                    and stored.get("status") == "failed"
+                    and stored.get("error_code") in ("expired", "invalid_payload", "internal_error")
+                ):
+                    try:
+                        payload = command.get("payload")
+                        target_rev = payload.get("revision") if isinstance(payload, dict) else None
+                        members = self._state.member_set()
+                        if (
+                            members is None
+                            or not isinstance(target_rev, int)
+                            or members.revision < target_rev
+                        ):
+                            self._state.hold_member_sync(
+                                target_rev
+                                if isinstance(target_rev, int) and target_rev >= 1
+                                else ((members.revision + 1) if members is not None else 1)
+                            )
+                    except (OSError, ValueError, KeyError, TypeError):
+                        self._unapplied_member_sync = True
                 self._pending_commands.discard(command_id)
                 try:
                     self._api.result(command_id, stored)
@@ -100,17 +133,28 @@ class Agent:
                 outcome = Outcome("failed", "invalid_payload", "the payload is not an object")
             else:
                 outcome = self._handlers.handle(str(command.get("kind", "")), payload)
-            if command.get("kind") == MEMBER_KIND:
-                target_rev = payload.get("revision") if isinstance(payload, dict) else None
-                members = self._state.member_set()
-                # Durable results do not prove that the local membership was applied.
-                # Process in delivery order so only a later applied set can recover a failure.
-                self._unapplied_member_sync = (
-                    outcome.status == "failed"
-                    or outcome.error_code in ("expired", "invalid_payload", "internal_error")
-                    or members is None
-                    or (isinstance(target_rev, int) and members.revision < target_rev)
-                )
+            if self._exchange_active() and command.get("kind") == MEMBER_KIND:
+                try:
+                    target_rev = payload.get("revision") if isinstance(payload, dict) else None
+                    members = self._state.member_set()
+                    if (
+                        outcome.error_code in ("expired", "invalid_payload", "internal_error")
+                        or members is None
+                        or not isinstance(target_rev, int)
+                        or members.revision < target_rev
+                    ):
+                        self._state.hold_member_sync(
+                            target_rev
+                            if isinstance(target_rev, int) and target_rev >= 1
+                            else ((members.revision + 1) if members is not None else 1)
+                        )
+                    else:
+                        held = self._state.member_sync_hold()
+                        if held is None or members.revision >= held:
+                            self._state.clear_member_sync_hold()
+                            self._unapplied_member_sync = False
+                except (OSError, ValueError, KeyError, TypeError):
+                    self._unapplied_member_sync = True
             result = outcome.as_dict()
             # Recorded before it is reported: a crash between the two replays the same result.
             self._state.record(command_id, result)
@@ -121,17 +165,22 @@ class Agent:
                 log.info("command %s already has a terminal result", command_id)
             log.info("command %s %s: %s", command_id, command.get("kind"), outcome.status)
             reported += 1
-        if not commands and (self._pending_commands or self._unapplied_member_sync):
-            log.warning("exchange bookkeeping unavailable: commands remain unapplied")
-        if (
-            not commands
-            and not self._pending_commands
-            and not self._unapplied_member_sync
-            and self.exchange_config is not None
-            and self.exchange_config.exchange_socket_configured
-        ):
+        if self._exchange_active():
             try:
-                self._state.record_pull()
-            except OSError:
-                log.warning("exchange bookkeeping unavailable: pull recording failed")
+                hold_active = self._state.member_sync_hold() is not None
+            except (OSError, ValueError, KeyError, TypeError):
+                hold_active = True
+                self._unapplied_member_sync = True
+            blocked = bool(self._pending_commands) or self._unapplied_member_sync or hold_active
+            if not commands:
+                if blocked:
+                    if not self._warned_unapplied:
+                        log.warning("exchange bookkeeping unavailable: commands remain unapplied")
+                        self._warned_unapplied = True
+                else:
+                    try:
+                        self._state.record_pull()
+                        self._warned_unapplied = False
+                    except OSError:
+                        log.warning("exchange bookkeeping unavailable: pull recording failed")
         return reported
