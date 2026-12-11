@@ -196,6 +196,14 @@ error_code, artefacts)` on `engine_intents_command`; the audit grant above cover
 `tests/test_engine_intents_writer_role.py` runs the loop through the real views as that role and
 shows it refused any change to or deletion of a recorded set, subject or head row (beyond the
 head's revision), any other change to a credential or a command, and any change to the audit row.
+For `reportExchangeStatus`, the role reuses the tenant read grant and the credential's
+`last_seen_at` update. On `tenancy_tenant` it also needs `UPDATE` on
+`matrix_session_exchange_reported_at`, `matrix_session_exchange_socket_serving`,
+`matrix_session_exchange_sweep_failing`, `matrix_session_exchange_last_sweep_at` and
+`matrix_session_exchange_stopped_at`. Tenancy migration 0009 grants these to an existing
+`kodera_api`. The role test revokes each grant in turn and checks that the report fails
+without a partial write.
+
 The membership operations record the next member set (`MEMBERSHIP_LIFECYCLE.md` §6): `INSERT` on
 `engine_intents_head`, `engine_intents_member_set` and `engine_intents_known_subject`, `SELECT` on
 the last, `UPDATE (revision, refused_at, refused_problem)` on `engine_intents_head`, and the command grants

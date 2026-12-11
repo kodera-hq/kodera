@@ -1,6 +1,6 @@
 """List tenants, or move one along the pilot's operator override (QUICK_WORKSPACE.md §5).
 
-    manage.py tenant_status list [--state S]
+    manage.py tenant_status list [--state S] [--sweep-failing]
     manage.py tenant_status set --staff-identity <id> --tenant <id> \\
         --to provisioning|active|failed|deleted --reason <text>
 
@@ -26,6 +26,11 @@ class Command(BaseCommand):
         actions = parser.add_subparsers(dest="action", required=True)
         listing = actions.add_parser("list", help="print every tenant, or those in one state")
         listing.add_argument("--state")
+        listing.add_argument(
+            "--sweep-failing",
+            action="store_true",
+            help="only tenants reporting a failed exchange sweep",
+        )
         setting = actions.add_parser("set", help="move one tenant, with a reason")
         setting.add_argument("--staff-identity", type=UUID, required=True)
         setting.add_argument("--tenant", type=UUID, required=True)
@@ -37,15 +42,15 @@ class Command(BaseCommand):
     def handle(self, *args: Any, **options: Any) -> None:
         require_operator_profile()
         if options["action"] == "list":
-            self._list(options["state"])
+            self._list(options["state"], options["sweep_failing"])
         else:
             self._set(options)
 
-    def _list(self, state: str | None) -> None:
+    def _list(self, state: str | None, sweep_failing: bool) -> None:
         from apps.tenancy.operator_status import StatusRefusedError, list_tenants
 
         try:
-            listed = list_tenants(state=state)
+            listed = list_tenants(state=state, sweep_failing=sweep_failing)
         except StatusRefusedError as refusal:
             raise CommandError(str(refusal)) from None
         for row in listed:

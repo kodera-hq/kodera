@@ -2,6 +2,7 @@
 
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -220,3 +221,56 @@ def transition_tenant_status(*, tenant_id: UUID, expected_status: str, next_stat
         updated_at=now,
     )
     return moved == 1
+
+
+@transaction.atomic
+def record_exchange_status(
+    *,
+    tenant_id: UUID,
+    organisation_id: UUID,
+    received_at: datetime,
+    socket_serving: bool,
+    sweep_failing: bool,
+    last_sweep_at: datetime,
+) -> bool:
+    """Serialize reports with each other and the flag setter on the same tenant row."""
+    rows = Tenant.objects.filter(pk=tenant_id, organisation_id=organisation_id)
+    row = (
+        rows.select_for_update()
+        .values_list(
+            "matrix_session_exchange",
+            "matrix_session_exchange_disabled_at",
+            "matrix_session_exchange_stopped_at",
+            "matrix_session_exchange_reported_at",
+        )
+        .first()
+    )
+    if row is None:
+        return False
+
+    enabled, disabled_at, stopped_at, latest = row
+    if latest is not None and received_at < latest:
+        # A concurrent request committed first. Keep its newer observations. If this
+        # serving receipt interrupted its stop interval, require a fresh non-serving
+        # receipt to start confirmation again.
+        if socket_serving and stopped_at is not None and stopped_at <= received_at:
+            rows.update(matrix_session_exchange_stopped_at=None)
+        return True
+
+    if socket_serving:
+        stopped_at = None
+    elif (
+        stopped_at is None
+        and not enabled
+        and disabled_at is not None
+        and disabled_at <= received_at
+    ):
+        stopped_at = received_at
+    rows.update(
+        matrix_session_exchange_reported_at=received_at,
+        matrix_session_exchange_socket_serving=socket_serving,
+        matrix_session_exchange_sweep_failing=sweep_failing,
+        matrix_session_exchange_last_sweep_at=last_sweep_at,
+        matrix_session_exchange_stopped_at=stopped_at,
+    )
+    return True

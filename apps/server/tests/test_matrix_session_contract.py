@@ -368,7 +368,9 @@ def test_adr_identity_mutations(mutation, should_pass):
     elif mutation == "status-proposed":
         candidate = raw.replace(b"**Status:** Accepted\n", b"**Status:** Proposed\n", 1)
     else:
-        candidate = raw.replace(b"**Status:** Accepted\n", b"**Status:** Superseded by ADR-0099\n", 1)
+        candidate = raw.replace(
+            b"**Status:** Accepted\n", b"**Status:** Superseded by ADR-0099\n", 1
+        )
     assert candidate != raw
     if should_pass:
         verify_adr_identity(candidate)

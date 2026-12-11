@@ -2,7 +2,7 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.73.0`, `agent-api.openapi.yaml` at `0.13.0` and `matrix-session.openapi.yaml` at `1.0.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.73.0`, `agent-api.openapi.yaml` at `0.14.0` and `matrix-session.openapi.yaml` at `1.0.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
@@ -84,6 +84,12 @@ existing v2 customization, warm-pool claim and resumable application pipeline, w
 
 This expands a closed enum and requires `contract:breaking`. Generated clients and
 contract pins must be refreshed together with the byte-identical server and web copies.
+
+## Agent increment 0.14.0
+
+A tenant-bound bearer credential can post socket state, sweep failure and the last sweep
+time to `/agent/v1/exchange-status`. Core uses its receipt time for freshness and for the
+first uninterrupted stop after disablement (SRV-ADR-0027).
 
 ## Agent increment 0.13.0
 

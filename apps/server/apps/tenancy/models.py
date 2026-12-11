@@ -1,6 +1,6 @@
-"""The tenant an order creates: contracts/core-api.openapi.yaml `Tenant`, desired state only.
+"""The ordered tenant and its internal session exchange state (SRV-ADR-0027).
 
-Only what `OrderResult.tenant` needs. A tenant is written in status `ordered` by the order
+A tenant is written in status `ordered` by the order
 transaction; provisioning, environment allocation (ADR-0012) and the rest of the lifecycle come
 with their jobs. The slug is unique across every tenant ever written and a tenant row is never
 deleted, so a slug never names a second tenant (ADR-0008).
@@ -85,6 +85,8 @@ class Tenant(StoredModel):
     matrix_session_exchange_stopped_at = models.DateTimeField(null=True, blank=True)
     matrix_session_exchange_reported_at = models.DateTimeField(null=True, blank=True)
     matrix_session_exchange_socket_serving = models.BooleanField(null=True, blank=True)
+    matrix_session_exchange_sweep_failing = models.BooleanField(null=True, blank=True)
+    matrix_session_exchange_last_sweep_at = models.DateTimeField(null=True, blank=True)
     profile_ref = models.TextField(null=True, blank=True)  # noqa: DJ001 - the contract's null
     locale = models.TextField(default="fr")
 

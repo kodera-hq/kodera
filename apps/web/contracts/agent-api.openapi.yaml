@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Kodera Agent API
-  version: 0.13.0
+  version: 0.14.0
   summary: The contract every tenant VM implements, spoken by the agent and served by kodera-server.
   description: |
     Contract 2 of the architecture strategy (Appendix A). The agent runs on every tenant VM and is
@@ -142,6 +142,35 @@ paths:
             application/problem+json:
               schema: { $ref: '#/components/schemas/Problem' }
         '429': { $ref: '#/components/responses/RateLimited' }
+        '500': { $ref: '#/components/responses/InternalError' }
+
+  /agent/v1/exchange-status:
+    post:
+      operationId: reportExchangeStatus
+      summary: Report the session exchange socket and staleness sweep
+      description: |
+        The active bearer credential fixes the tenant and organisation. A missing or mismatched
+        tenant binding returns 403 without recording a report. Core uses its own receipt
+        time for freshness and stop confirmation. The agent reports once per pass,
+        including while the exchange is disabled (ADR-0027).
+      tags: [Heartbeat]
+      security:
+        - agentBearer: []
+      x-kodera-authz:
+        roles: [agent]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ExchangeStatus' }
+      responses:
+        '204':
+          description: Report accepted.
+          headers:
+            X-Request-Id: { $ref: '#/components/headers/XRequestId' }
+        '400': { $ref: '#/components/responses/ValidationFailed' }
+        '401': { $ref: '#/components/responses/Unauthenticated' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '500': { $ref: '#/components/responses/InternalError' }
 
   /agent/v1/commands:
@@ -533,6 +562,22 @@ components:
 
   schemas:
 
+    ExchangeStatus:
+      type: object
+      additionalProperties: false
+      required: [socket_serving, sweep_failing, last_sweep_at]
+      properties:
+        socket_serving: { type: boolean }
+        sweep_failing: { type: boolean }
+        last_sweep_at:
+          type: string
+          format: date-time
+          description: Last sweep on the agent's clock. Core uses its own receipt time for stop confirmation.
+      examples:
+        - socket_serving: false
+          sweep_failing: true
+          last_sweep_at: '2026-01-02T03:04:05.123Z'
+
     Problem:
       type: object
       title: Problem
@@ -568,7 +613,7 @@ components:
         |---|---|---|
         | `validation-failed` | 400 | body does not match the schema |
         | `unauthenticated` | 401 | absent, expired or revoked credential |
-        | `instance-mismatch` | 403 | the body names an instance the credential does not own |
+        | `instance-mismatch` | 403 | the credential has no matching tenant, or the request names another instance |
         | `instance-decommissioned` | 403 | the tenant is gone; stop and do not retry |
         | `not-found` | 404 | no such command or reference for this instance |
         | `seq-regression` | 409 | `seq` below one already accepted for the same `boot_id`; a new `boot_id` is a reboot and is accepted |

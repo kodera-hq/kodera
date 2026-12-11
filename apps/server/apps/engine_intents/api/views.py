@@ -1,5 +1,4 @@
-"""The Agent API's command loop for `engine_set_member_subjects` and `engine_set_channel_members`
-(contracts/agent-api.openapi.yaml 0.5.0).
+"""The Agent API's command loop, channel authority and session exchange reports.
 
 getCommands answers immediately and never holds a connection or a worker (ADR-0018), with a
 `poll_after_s` hint of 3, and serves this application's kinds only. The instance is the
@@ -8,29 +7,34 @@ credential's, never a parameter.
 
 import json
 import re
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
 from django.http import HttpRequest, HttpResponse
+from django.utils import timezone
 
 from apps.engine_intents.services import (
     CommandConflictError,
     CommandNotFoundError,
+    ExchangeBindingError,
     InvalidResultError,
     acknowledge,
     authenticate,
     pull,
     report,
+    report_exchange_status,
 )
 from core.api.scopes import Operation, declares
 from core.db.ids import new_uuid7
 
-from .permissions import ACK_COMMAND, GET_COMMANDS, REPORT_COMMAND_RESULT
+from .permissions import ACK_COMMAND, GET_COMMANDS, REPORT_COMMAND_RESULT, REPORT_EXCHANGE_STATUS
 
 PROBLEM_BASE = "https://kodera.io/problems/"
 PROBLEMS = {
     400: ("validation-failed", "Validation failed"),
     401: ("unauthenticated", "Authentication required"),
+    403: ("instance-mismatch", "Credential has no matching tenant"),
     404: ("not-found", "Not found"),
     405: ("method-not-allowed", "Method not allowed"),
     409: ("conflict", "Conflict"),
@@ -69,9 +73,10 @@ def _json(status: int, body: dict[str, Any], request_id: str) -> HttpResponse:
     return response
 
 
-def _problem(status: int, request_id: str, allow: str = "") -> HttpResponse:
+def _problem(status: int, request_id: str, allow: str = "", *, agent: bool = False) -> HttpResponse:
     kind, title = PROBLEMS[status]
-    body = {"type": PROBLEM_BASE + kind, "title": title, "status": status, "request_id": request_id}
+    base = PROBLEM_BASE + "agent/" if agent else PROBLEM_BASE
+    body = {"type": base + kind, "title": title, "status": status, "request_id": request_id}
     response = HttpResponse(
         json.dumps(body), status=status, content_type="application/problem+json"
     )
@@ -83,9 +88,9 @@ def _problem(status: int, request_id: str, allow: str = "") -> HttpResponse:
     return response
 
 
-def _credential(request: HttpRequest) -> Any:
+def _credential(request: HttpRequest, *, touch: bool = True) -> Any:
     header = request.headers.get("Authorization", "")
-    return authenticate(header[7:]) if header.startswith("Bearer ") else None
+    return authenticate(header[7:], touch=touch) if header.startswith("Bearer ") else None
 
 
 def _body(request: HttpRequest, *, limit: int = MAX_BODY) -> dict[str, Any] | None:
@@ -199,3 +204,50 @@ def channel_authority(request: HttpRequest) -> HttpResponse:
     response = _json(200, result, request_id)
     response["Cache-Control"] = "no-store"
     return response
+
+
+# fromisoformat alone also accepts date-only, week dates and arbitrary separators.
+SWEEP_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]+)?"
+    r"(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
+
+@declares(REPORT_EXCHANGE_STATUS)
+def exchange_status(request: HttpRequest) -> HttpResponse:
+    received_at = timezone.now()
+    request_id = _request_id(request)
+    if request.method != "POST":
+        return _problem(405, request_id, allow="POST")
+    credential = _credential(request, touch=False)
+    if credential is None:
+        return _problem(401, request_id, agent=True)
+    if credential.tenant_ref is None:
+        return _problem(403, request_id, agent=True)
+    body = _body(request)
+    if (
+        request.content_type != "application/json"
+        or request.GET
+        or body is None
+        or set(body) != {"socket_serving", "sweep_failing", "last_sweep_at"}
+        or not isinstance(body["socket_serving"], bool)
+        or not isinstance(body["sweep_failing"], bool)
+        or not isinstance(body["last_sweep_at"], str)
+        or not SWEEP_TIME.fullmatch(body["last_sweep_at"])
+    ):
+        return _problem(400, request_id, agent=True)
+    try:
+        last_sweep_at = datetime.fromisoformat(body["last_sweep_at"].upper()).astimezone(UTC)
+    except (ValueError, OverflowError):
+        return _problem(400, request_id, agent=True)
+    try:
+        report_exchange_status(
+            credential,
+            received_at=received_at,
+            socket_serving=body["socket_serving"],
+            sweep_failing=body["sweep_failing"],
+            last_sweep_at=last_sweep_at,
+        )
+    except ExchangeBindingError:
+        return _problem(403, request_id, agent=True)
+    return HttpResponse(status=204, headers={"X-Request-Id": request_id})

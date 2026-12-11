@@ -4,6 +4,13 @@ Status: Active
 
 ## Unreleased
 
+- Agent API 0.14.0 accepts tenant-bound session exchange reports at
+  `POST /agent/v1/exchange-status`. Core timestamps the latest report and the first stop
+  after disablement. Operators can run `manage.py tenant_status list --sweep-failing`
+  to find tenants whose latest report indicates a failed sweep. Apply tenancy migration
+  0009 before serving this release. It adds the two sweep columns and grants the existing
+  `kodera_api` role update access to the five report columns.
+
 - A first owner's claim on a dedicated-realm organisation now records, in the claim's own
   transaction, a member set listing the owner active (reason `owner_claimed`, ADR-0027 IC-4).
   The organisation's agent receives it like any other set, whether it was enrolled before the

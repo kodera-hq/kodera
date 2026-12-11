@@ -1017,6 +1017,7 @@ def test_every_customer_operation_that_resolves_a_principal_is_listed():
         "getChannelAuthority",
         "ackCommand",
         "reportCommandResult",
+        "reportExchangeStatus",
         # The `invited` principal: acceptance creates the identity, so neither it nor its preview
         # answers identity-unknown (docs/specs/INVITATIONS.md §3).
         "acceptInvitation",

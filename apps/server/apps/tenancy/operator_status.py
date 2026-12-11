@@ -64,13 +64,15 @@ class Listed:
     created_at: datetime
 
 
-def list_tenants(*, state: str | None) -> list[Listed]:
-    """Every tenant, or those in `state`, oldest first."""
+def list_tenants(*, state: str | None, sweep_failing: bool = False) -> list[Listed]:
+    """List tenants oldest first, optionally filtering by lifecycle state and reported sweep failure."""
     if state is not None and state not in TENANT_STATUSES:
         raise StatusRefusedError(f"unknown state {state!r}")
     rows = Tenant.objects.order_by("created_at", "id")
     if state is not None:
         rows = rows.filter(status=state)
+    if sweep_failing:
+        rows = rows.filter(matrix_session_exchange_sweep_failing=True)
     return [
         Listed(row[0], row[1], row[2], row[3], tuple(row[4]), row[5])
         for row in rows.values_list(

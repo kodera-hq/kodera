@@ -27,6 +27,7 @@ from uuid import UUID
 
 from django.db import connection, transaction
 from django.db.models import Case, IntegerField, Max, OuterRef, Q, Subquery, Value, When
+from django.db.models.functions import Greatest
 from django.utils import timezone
 
 from apps.audit.services import record_engine_channel_set_event, record_engine_member_set_event
@@ -709,6 +710,40 @@ def authenticate(token: str, *, touch: bool = True) -> EngineAgentCredential | N
     if touch:
         EngineAgentCredential.objects.filter(id=credential.id).update(last_seen_at=timezone.now())
     return credential
+
+
+class ExchangeBindingError(Exception):
+    """The credential cannot report for this tenant."""
+
+
+@transaction.atomic
+def report_exchange_status(
+    credential: EngineAgentCredential,
+    *,
+    received_at: datetime,
+    socket_serving: bool,
+    sweep_failing: bool,
+    last_sweep_at: datetime,
+) -> None:
+    from apps.tenancy.services import record_exchange_status
+
+    if credential.tenant_ref is None or not record_exchange_status(
+        tenant_id=credential.tenant_ref,
+        organisation_id=credential.organisation_id,
+        received_at=received_at,
+        socket_serving=socket_serving,
+        sweep_failing=sweep_failing,
+        last_sweep_at=last_sweep_at,
+    ):
+        raise ExchangeBindingError
+    # Recheck the binding and revocation at commit. A refusal rolls back the report too.
+    if not EngineAgentCredential.objects.filter(
+        pk=credential.pk,
+        state="active",
+        tenant_ref=credential.tenant_ref,
+        organisation_id=credential.organisation_id,
+    ).update(last_seen_at=Greatest("last_seen_at", received_at)):
+        raise ExchangeBindingError
 
 
 # --- the command loop -----------------------------------------------------------------------

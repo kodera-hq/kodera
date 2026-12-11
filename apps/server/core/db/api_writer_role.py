@@ -640,6 +640,12 @@ UPDATE_COLUMNS = (
     ("billing_order", "state"),
     ("billing_order", "confirmation_delivery_id"),
     ("billing_order", "updated_at"),
+    # Agent exchange reports write observations and the uninterrupted stop time (ADR-0027).
+    ("tenancy_tenant", "matrix_session_exchange_reported_at"),
+    ("tenancy_tenant", "matrix_session_exchange_socket_serving"),
+    ("tenancy_tenant", "matrix_session_exchange_sweep_failing"),
+    ("tenancy_tenant", "matrix_session_exchange_last_sweep_at"),
+    ("tenancy_tenant", "matrix_session_exchange_stopped_at"),
     ("tenancy_tenant", "status"),
     ("tenancy_tenant", "status_changed_at"),
     ("tenancy_tenant", "updated_at"),

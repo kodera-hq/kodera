@@ -22,7 +22,7 @@ from apps.billing.api.vat_status import billing_vat
 from apps.billing.api.webhooks import stripe_webhook
 from apps.confidential.api import views as confidential
 from apps.e2ee.api.gate import ROOT as CONFIDENTIAL
-from apps.engine_intents.api.views import ack, channel_authority, commands, result
+from apps.engine_intents.api.views import ack, channel_authority, commands, exchange_status, result
 from apps.identity.api.discovery import discovery
 from apps.identity.api.passport import (
     passport_magic_link_request,
@@ -260,7 +260,8 @@ urlpatterns = [
     ),
     path("api/v1/organisations/<uuid:organisation_id>/dpa", legal.dpa),
     path("api/v1/organisations/<uuid:organisation_id>/dpa/<uuid:dpa_id>", legal.dpa_detail),
-    # The Agent API's command loop, for the engine member set only (ADR-0016).
+    # Tenant agent reports and command delivery (ADR-0016, ADR-0027).
+    path("agent/v1/exchange-status", exchange_status),
     path("agent/v1/commands", commands),
     path("agent/v1/commands/<uuid:command_id>/ack", ack),
     path("agent/v1/commands/<uuid:command_id>/result", result),
