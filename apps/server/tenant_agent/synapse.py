@@ -84,11 +84,13 @@ class Synapse:
         *,
         ok: tuple[int, ...] = (200,),
         max_bytes: int,
+        timeout: float | None = None,
     ) -> tuple[int, Any]:
         if getattr(self._call, "__func__", None) is Synapse._call:
-            return self._request(method, path, body, ok=ok, max_bytes=max_bytes)
+            return self._request(method, path, body, ok=ok, timeout=timeout, max_bytes=max_bytes)
         # Preserve transports supplied by subclasses or instance-level test doubles.
-        status, answer = self._call(method, path, body, ok=ok)
+        extra = {} if timeout is None else {"timeout": timeout}
+        status, answer = self._call(method, path, body, ok=ok, **extra)
         try:
             encoded = json.dumps(answer).encode()
         except (ValueError, TypeError, RecursionError) as exc:
@@ -469,6 +471,67 @@ class Synapse:
         if status == 200 and not isinstance(found, dict):
             raise EngineError("synapse account lookup: unreadable answer")
         return found if status == 200 else None
+
+    # -- exchanged devices (ADR-0027 sign-out) -----------------------------------------------
+    # Each call is bounded in size and time: the caller passes what remains of its deadline.
+
+    def _device_path(self, user_id: str, device_id: str) -> str:
+        from .state import DEVICE_ID  # state imports this module: resolved at call time
+
+        # IC-12: only an exchanged device is ever named, so no other device can be touched.
+        if not isinstance(device_id, str) or DEVICE_ID.fullmatch(device_id) is None:
+            raise ValueError("device_id is not an exchanged device ID")
+        return f"/_synapse/admin/v2/users/{self._q(user_id)}/devices/{self._q(device_id)}"
+
+    def delete_device(self, user_id: str, device_id: str, *, timeout: float) -> None:
+        """Delete one exchanged device with its tokens and pushers. A missing account (404) has
+        no device to delete; Synapse answers a missing device of an existing account with 200."""
+        self._call_bounded(
+            "DELETE",
+            self._device_path(user_id, device_id),
+            ok=(200, 404),
+            max_bytes=_ACCOUNT_RESPONSE_BYTES,
+            timeout=timeout,
+        )
+
+    def device(self, user_id: str, device_id: str, *, timeout: float) -> dict[str, Any] | None:
+        """The exchanged device as the admin API reads it, or None when it or its account is gone.
+        One device per call, so the answer stays bounded whatever the account's device count."""
+        status, found = self._call_bounded(
+            "GET",
+            self._device_path(user_id, device_id),
+            ok=(200, 404),
+            max_bytes=_ACCOUNT_RESPONSE_BYTES,
+            timeout=timeout,
+        )
+        if status == 404:
+            return None
+        if not isinstance(found, dict) or found.get("device_id") != device_id:
+            raise EngineError("synapse device lookup: unreadable answer")
+        return found
+
+    def pushers(self, user_id: str, *, timeout: float) -> list[dict[str, Any]] | None:
+        """Every pusher of the account, or None when the account does not exist. Each must name
+        its `device_id` (a string, or null for a pusher bound to no device): a pusher that does
+        not say which device registered it cannot be confirmed absent, so it fails closed."""
+        status, answer = self._call_bounded(
+            "GET",
+            f"/_synapse/admin/v1/users/{self._q(user_id)}/pushers",
+            ok=(200, 404),
+            max_bytes=_ACCOUNT_RESPONSE_BYTES,
+            timeout=timeout,
+        )
+        if status == 404:
+            return None
+        pushers = answer.get("pushers") if isinstance(answer, dict) else None
+        if not isinstance(pushers, list) or not all(
+            isinstance(pusher, dict)
+            and "device_id" in pusher
+            and (pusher["device_id"] is None or isinstance(pusher["device_id"], str))
+            for pusher in pushers
+        ):
+            raise EngineError("synapse pusher lookup: unreadable answer")
+        return pushers
 
     def create_account(self, user_id: str, subject: str) -> bool:
         """Make a member's account before they first sign in, bound to their realm subject, so
