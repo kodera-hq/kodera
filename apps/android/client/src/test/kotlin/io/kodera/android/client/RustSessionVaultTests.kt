@@ -920,4 +920,124 @@ class RustSessionVaultTests {
         assertTrue(entryFile().exists())
         assertEquals(listOf(entryFile().name), entries.list()?.toList())
     }
+
+    /**
+     * When an interrupted migration's legacy tombstone was renamed while its directory sync failed, a
+     * retry whose directory sync still fails must not trust the tombstone to destroy the legacy key.
+     */
+    @Test fun retryLegacyKeyRetirementSyncsDirectoryBeforeDestroyingLegacyKey() {
+        val a = VaultTestKeys.binding(orgA, device)
+        writeLegacy(a, VaultTestKeys.persisted(a, "syt_sync_gate"))
+        val legacyBytes = legacyFile.readBytes()
+        var failVaultDir = true
+        val failing = keys.vault(root, sync = { file ->
+            if (file == entries && failVaultDir && entryFile().exists()) throw java.io.IOException("entries sync failed")
+            RustSessionVault.fsync(file)
+        })
+        // Open #1: KDV2 entry rename succeeds, its directory sync fails.
+        assertThrows(TokenStoreException::class.java) { failing.open(a) }
+        assertTrue("entry holds migrated copy", entryFile().exists())
+        assertFalse(legacyTombstone.exists())
+
+        // Open #2: sees matching copy, renames legacy tombstone, and fails its directory sync.
+        assertThrows(TokenStoreException::class.java) { failing.open(a) }
+        assertTrue("tombstone rename landed without dir sync", legacyTombstone.exists())
+        assertNotNull("legacy key survived un-synced tombstone", keys.legacy.key)
+
+        // Open #3 while vault directory sync still fails: key MUST survive.
+        assertThrows(TokenStoreException::class.java) { failing.open(a) }
+        assertNotNull("open #3 preserved legacy key while sync failed", keys.legacy.key)
+        assertArrayEquals(legacyBytes, legacyFile.readBytes())
+
+        // Once vault directory sync succeeds, migration completes cleanly and retires legacy item + key.
+        failVaultDir = false
+        assertEquals("syt_sync_gate", checkNotNull(failing.open(a)).session?.accessToken)
+        assertNull(keys.legacy.key)
+        assertFalse(legacyFile.exists())
+        assertFalse(legacyTombstone.exists())
+    }
+
+    /**
+     * When drain captures the ending Matrix session and key destruction fails (leaving the retirement
+     * pending with the entry file already deleted), sessionBeforeRetirement still hands out that
+     * captured session once.
+     */
+    @Test fun sessionBeforeRetirementReturnsCapturedSessionWhileRetirementRemainsPending() {
+        val a = VaultTestKeys.binding(orgA, device)
+        assertTrue(vault.sealIfActive(VaultTestKeys.persisted(a, "syt_pending_logout"), a) { true })
+        val retirement = vault.beginRetirement(a.issuer, listOf(orgA), a.account)
+        keys.keys(RustSessionVault.accountName(a.issuer)).refuseDestroy = true
+
+        assertThrows(TokenStoreException::class.java) { vault.open(a) }
+        assertTrue("retirement stays pending until key destruction succeeds", vault.isPending(retirement))
+        assertFalse("retirement already erased the entry file", entryFile().exists())
+        assertEquals("syt_pending_logout", vault.sessionBeforeRetirement(retirement)?.accessToken)
+        assertNull("captured copy is handed out once", vault.sessionBeforeRetirement(retirement))
+    }
+
+    /**
+     * A transient key lookup failure during drain's logout capture aborts drain before erasing the
+     * entry, so after provider recovery the retirement still reads the ending session.
+     */
+    @Test fun drainPreservesPendingEntryWhenLogoutCaptureLookupFails() {
+        val a = VaultTestKeys.binding(orgA, device)
+        assertTrue(vault.sealIfActive(VaultTestKeys.persisted(a, "syt_capture_retry"), a) { true })
+        var failExisting = false
+        val splitVault = RustSessionVault(
+            directory = entries,
+            issuerKeys = { name ->
+                val delegate = keys.keys(name)
+                object : SessionKeys {
+                    override fun existing(): SecretKey? {
+                        if (failExisting) throw GeneralSecurityException("transient lookup outage")
+                        return delegate.existing()
+                    }
+                    override fun getOrCreate(): SecretKey = delegate.getOrCreate()
+                    override fun destroy() = delegate.destroy()
+                }
+            },
+            legacyFile = legacyFile,
+            legacyKeys = keys.legacy,
+            clockMs = { VaultTestKeys.NOW },
+        )
+        val retirement = splitVault.beginRetirement(a.issuer, listOf(orgA), a.account)
+        failExisting = true
+        assertThrows(TokenStoreException::class.java) { splitVault.open(a) }
+        assertTrue("retirement remained pending on capture lookup failure", splitVault.isPending(retirement))
+        assertTrue("entry was preserved when capture failed", entryFile().exists())
+
+        failExisting = false
+        assertEquals("syt_capture_retry", splitVault.sessionBeforeRetirement(retirement)?.accessToken)
+    }
+
+    /**
+     * Across a process restart after creating multiple directories whose outer parent sync failed, a
+     * fresh vault instance still syncs the outer parent before committing.
+     */
+    @Test fun freshVaultInstanceSyncsOuterParentCreatedBeforeRestart() {
+        val fresh = Files.createTempDirectory("kdv2-restart-outer").toFile()
+        try {
+            var failFresh = true
+            val failingFirst = keys.vault(fresh, sync = { file ->
+                if (file == fresh && failFresh) throw java.io.IOException("outer sync failed")
+                RustSessionVault.fsync(file)
+            })
+            val binding = VaultTestKeys.binding(orgA, device)
+            assertThrows(TokenStoreException::class.java) { failingFirst.open(binding) }
+            assertTrue(File(fresh, "session/vault-v2").isDirectory)
+
+            failFresh = false
+            val synced = ArrayList<File>()
+            val second = keys.vault(fresh, sync = { file ->
+                if (file.isDirectory) synced += file
+                RustSessionVault.fsync(file)
+            })
+            checkNotNull(second.open(binding))
+            assertTrue("fresh instance synced outer parent filesDir", fresh in synced)
+            assertTrue("fresh instance synced outer parent before vault-v2/ dir",
+                synced.indexOf(fresh) < synced.indexOf(File(fresh, "session")))
+        } finally {
+            fresh.deleteRecursively()
+        }
+    }
 }

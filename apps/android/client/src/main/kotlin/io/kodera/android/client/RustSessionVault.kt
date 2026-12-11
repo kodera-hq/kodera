@@ -187,7 +187,8 @@ class RustSessionVault(
      * A sign-out uses it to log the ending session out.
      */
     fun sessionBeforeRetirement(retirement: VaultRetirement): MatrixSessionRecord? = synchronized(GATE) {
-        if (retirement.done) return retirement.takeLogoutSession()
+        retirement.takeLogoutSession()?.let { return it }
+        if (retirement.done) return null
         logoutSession(retirement)
     }
 
@@ -222,7 +223,7 @@ class RustSessionVault(
         val due = synchronized(pending) { pending.filter { it.issuer == null || it.issuer == binding.issuer } }
         // Every logout session is kept before any retirement runs: the first run erases the entry.
         for (retirement in due) if (!retirement.done && retirement.wantsLogoutSession()) {
-            retirement.keepLogoutSession(try { logoutSession(retirement) } catch (_: TokenStoreException) { null })
+            retirement.keepLogoutSession(logoutSession(retirement))
         }
         for (retirement in due) if (!retirement.done) run(retirement, binding.deviceId)
     }
@@ -307,8 +308,9 @@ class RustSessionVault(
         val tombstone = File(directory, LEGACY_KEY_TOMBSTONE)
         val recorded = try { present(tombstone) } catch (_: TokenStoreException) { return false }
         if (!recorded) return true
+        if (!record(tombstone)) return false
         if (!destroy(legacyKeys)) {
-            if (record(tombstone)) delete(legacyFile)
+            delete(legacyFile)
             return false
         }
         return delete(legacyFile) && delete(tombstone)
@@ -489,7 +491,13 @@ class RustSessionVault(
      * failed: its directory is synced again before anything is deleted on its strength.
      */
     private fun record(tombstone: File): Boolean = try {
-        if (present(tombstone)) sync(checkNotNull(tombstone.parentFile)) else write(tombstone, TOMBSTONE)
+        if (present(tombstone)) {
+            val parent = checkNotNull(tombstone.parentFile)
+            ensureDirectory(parent)
+            sync(parent)
+        } else {
+            write(tombstone, TOMBSTONE)
+        }
         true
     } catch (_: TokenStoreException) {
         false
@@ -534,7 +542,16 @@ class RustSessionVault(
         }
         for (created in missing.asReversed()) created.parentFile?.let { pendingParentSyncs += it }
         if (missing.isNotEmpty() && !directory.mkdirs() && !directory.isDirectory) throw IOException("directory not created")
-        if (!holdsCommittedFile(directory)) directory.parentFile?.let { pendingParentSyncs += it }
+        if (!holdsCommittedFile(directory)) {
+            val parent = directory.parentFile
+            if (parent != null) {
+                val outer = parent.parentFile
+                if (outer != null && (parent == legacyFile.parentFile || parent.list()?.let { it.size == 1 && it[0] == directory.name } == true)) {
+                    pendingParentSyncs += outer
+                }
+                pendingParentSyncs += parent
+            }
+        }
         for (parent in pendingParentSyncs.toList()) {
             sync(parent)
             pendingParentSyncs -= parent

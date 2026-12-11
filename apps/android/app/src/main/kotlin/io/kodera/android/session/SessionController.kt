@@ -223,6 +223,8 @@ class SessionController internal constructor(
      * wipe failed), the marker goes. Guarded by [vaultStateLock].
      */
     private val pendingMarkerRetirements = LinkedHashSet<VaultRetirement>()
+    /** Clearing the marker file itself failed after its retirements finished; retry on the next settle. Guarded by [vaultStateLock]. */
+    private var markerCleanupPending = false
     private var inMemoryVaultDeviceId: String? = null
     @Volatile private var registeredPushDeviceId: String? = null
     private var activeMemberProfile: MemberProfile? = null
@@ -595,24 +597,29 @@ class SessionController internal constructor(
         requireMain()
         if (closed || phase !is SessionPhase.SignedIn) return
         val owner = generation ?: return
-        val pushDeviceId = registeredPushDeviceId ?: readPersistedPushDeviceId()
         val matrixToLogout = activeMatrixTransport
         val retainedMatrixSession = activeMatrixSession
         // Read-only: signing out never mints a local device ID.
         val logoutAccount = if (retainedMatrixSession == null) vaultAccount(activeMemberOrganisation, owner) else null
         val issuerAtSignOut = owner.session.issuer
-        val retiringEpoch = sessionLifecycleEpoch.incrementAndGet()
         val legacyOrganisations = activeMemberProfile?.organisations?.map { it.id }.orEmpty()
+        val pushDeviceId: String?
+        val retiringEpoch: Long
+        val retiringFence: SessionFence
+        synchronized(vaultStateLock) {
+            pushDeviceId = registeredPushDeviceId ?: readPersistedPushDeviceIdLocked()
+            retiringEpoch = sessionLifecycleEpoch.incrementAndGet()
+            registeredPushDeviceId = null
+            generation = null
+            retiringFence = rotateSessionFence()
+        }
         activeMatrixTransport = null
         activeMatrixSession = null
-        registeredPushDeviceId = null
         activeMemberProfile = null
         activeMemberOrganisation = null
         preferredOrganisationId = null
         preferredOrganisationSlug = null
         activeVaultOrganisationId = null
-        generation = null
-        val retiringFence = rotateSessionFence()
         // Decided before sign-in is possible again: a replacement's first open or seal of this issuer runs
         // it first, so the clean-up below can never wipe what a newer session stores.
         val retirement = beginVaultRetirement(issuerAtSignOut, legacyOrganisations, retiringFence, logoutAccount)
@@ -672,16 +679,20 @@ class SessionController internal constructor(
         if (event.cause == SessionEndCause.REPLACED) {
             val endedIssuer = event.owner?.session?.issuer
             val legacyOrganisations = activeMemberProfile?.organisations?.map { it.id }.orEmpty()
-            val retiringEpoch = sessionLifecycleEpoch.incrementAndGet()
+            val retiringEpoch: Long
+            val retiringFence: SessionFence
+            synchronized(vaultStateLock) {
+                retiringEpoch = sessionLifecycleEpoch.incrementAndGet()
+                registeredPushDeviceId = null
+                generation = null
+                retiringFence = rotateSessionFence()
+            }
             val matrixToClose = activeMatrixTransport
             activeMatrixTransport = null
             activeMatrixSession = null
-            registeredPushDeviceId = null
             activeMemberProfile = null
             activeMemberOrganisation = null
             activeVaultOrganisationId = null
-            generation = null
-            val retiringFence = rotateSessionFence()
             val retirement = beginVaultRetirement(endedIssuer, legacyOrganisations, retiringFence)
             invalidateRead(retainPresentation = false)
             endCore()
@@ -707,18 +718,22 @@ class SessionController internal constructor(
     private fun leaveEndedSession() {
         val endedIssuer = generation?.session?.issuer
         val legacyOrganisations = activeMemberProfile?.organisations?.map { it.id }.orEmpty()
-        val retiringEpoch = sessionLifecycleEpoch.incrementAndGet()
+        val retiringEpoch: Long
+        val retiringFence: SessionFence
+        synchronized(vaultStateLock) {
+            retiringEpoch = sessionLifecycleEpoch.incrementAndGet()
+            registeredPushDeviceId = null
+            generation = null
+            retiringFence = rotateSessionFence()
+        }
         val matrixToClose = activeMatrixTransport
         activeMatrixTransport = null
         activeMatrixSession = null
-        registeredPushDeviceId = null
         activeMemberProfile = null
         activeMemberOrganisation = null
         preferredOrganisationId = null
         preferredOrganisationSlug = null
         activeVaultOrganisationId = null
-        generation = null
-        val retiringFence = rotateSessionFence()
         val retirement = beginVaultRetirement(endedIssuer, legacyOrganisations, retiringFence)
         invalidateRead(retainPresentation = false)
         endCore()
@@ -746,17 +761,19 @@ class SessionController internal constructor(
         // Every way out of a session closes its requester (signOut, onSessionEnded, close). Closed here
         // too, so a path that enters without one of them can never leave a requester or pool open behind it.
         if (closed || accepted.isRetired) return false
-        // A session starts: a late clean-up of an earlier one leaves the shared local identifiers alone.
-        sessionLifecycleEpoch.incrementAndGet()
-        // Same-owner rebuilds retain unsent rows and push registration. endCore closes child
-        // conversation fences; invalidateRead below separately retires previous member reads.
-        if (generation !== accepted) {
-            rotateSessionFence()
-            // The first workspace this session opens migrates its legacy vault item.
-            activeVaultOrganisationId = null
-        }
         invalidateRead(retainPresentation = false)
-        generation = accepted
+        synchronized(vaultStateLock) {
+            // A session starts: a late clean-up of an earlier one leaves the shared local identifiers alone.
+            sessionLifecycleEpoch.incrementAndGet()
+            // Same-owner rebuilds retain unsent rows and push registration. endCore closes child
+            // conversation fences; invalidateRead below separately retires previous member reads.
+            if (generation !== accepted) {
+                rotateSessionFence()
+                // The first workspace this session opens migrates its legacy vault item.
+                activeVaultOrganisationId = null
+            }
+            generation = accepted
+        }
         endCore()
         core = coreClients(accepted)
         phase = SessionPhase.SignedIn(accepted.session)
@@ -1509,11 +1526,8 @@ class SessionController internal constructor(
             val succeeded = runCatching {
                 registerPush(clients.pushWakeup, deviceId, endpoint, p256dh, auth)
             }.isSuccess
-            if (succeeded && !fenceSnapshot.isInvalidated && !owner.isRetired) {
-                persistPushDeviceId(deviceId)
-                registeredPushDeviceId = deviceId
-            }
-            main.execute { onComplete?.invoke(succeeded) }
+            val committed = succeeded && persistPushDeviceId(deviceId, owner, fenceSnapshot)
+            main.execute { onComplete?.invoke(committed) }
         }
     }
 
@@ -1726,9 +1740,11 @@ class SessionController internal constructor(
      */
     private fun settleDrainedRetirements(vault: RustSessionVault) {
         synchronized(vaultStateLock) {
-            if (pendingMarkerRetirements.isEmpty()) return
+            if (pendingMarkerRetirements.isEmpty() && !markerCleanupPending) return
             pendingMarkerRetirements.removeAll { !vault.isPending(it) }
-            if (pendingMarkerRetirements.isEmpty() && !globalWipeFailed) clearVaultUnwipedMarkerLocked()
+            if (pendingMarkerRetirements.isEmpty() && !globalWipeFailed) {
+                markerCleanupPending = !clearVaultUnwipedMarkerLocked()
+            }
         }
     }
 
@@ -1789,24 +1805,31 @@ class SessionController internal constructor(
             ?.takeIf(TrustPolicy::canonicalNonNilUUID)
     }
 
-    private fun persistPushDeviceId(deviceId: String) {
+    private fun persistPushDeviceId(deviceId: String, owner: AcceptedOwner, fence: SessionFence): Boolean =
         synchronized(vaultStateLock) {
+            if (closed || generation !== owner || fence.isInvalidated || owner.isRetired) return@synchronized false
             // The push ID now belongs to this session: a late clean-up of an earlier one leaves it.
             sessionLifecycleEpoch.incrementAndGet()
-            val dir = sessionStateDir ?: return
+            registeredPushDeviceId = deviceId
+            val dir = sessionStateDir ?: return@synchronized true
             runCatching {
                 dir.mkdirs()
                 SessionStorage.pushDeviceIdFile(dir).writeText(deviceId, Charsets.UTF_8)
             }
+            true
         }
-    }
 
     private fun readPersistedPushDeviceId(): String? = synchronized(vaultStateLock) {
+        readPersistedPushDeviceIdLocked()
+    }
+
+    /** Callers hold [vaultStateLock]. */
+    private fun readPersistedPushDeviceIdLocked(): String? {
         val dir = sessionStateDir ?: return null
         val file = SessionStorage.pushDeviceIdFile(dir)
         if (!file.isFile) return null
         val raw = runCatching { file.readText(Charsets.UTF_8).trim() }.getOrNull() ?: return null
-        raw.takeIf { it.isNotEmpty() }
+        return raw.takeIf { it.isNotEmpty() }
     }
 
     private fun unwipedMarkerExists(): Boolean = synchronized(vaultStateLock) {
@@ -1893,12 +1916,14 @@ class SessionController internal constructor(
             if (retirement == null) {
                 globalWipeFailed = false
                 pendingMarkerRetirements.clear()
+                markerCleanupPending = false
             }
             // Another failed retirement still outstanding keeps the marker.
             if (vault != null) pendingMarkerRetirements.removeAll { !vault.isPending(it) }
             if (pendingMarkerRetirements.isNotEmpty() || globalWipeFailed) return@synchronized true
-            clearVaultUnwipedMarkerLocked()
+            clearVaultUnwipedMarkerLocked().also { markerCleanupPending = !it }
         } else {
+            markerCleanupPending = false
             if (retirement != null && identifiersCleared) pendingMarkerRetirements += retirement else globalWipeFailed = true
             markVaultUnwipedLocked()
             false
@@ -1984,7 +2009,9 @@ class SessionController internal constructor(
             isActive: () -> Boolean,
             vaultReadFailed: java.util.concurrent.atomic.AtomicBoolean,
         ): Boolean = try {
-            vault.sealIfActive(bytes, binding, isActive)
+            vault.sealIfActive(bytes, binding, isActive).also { sealed ->
+                if (sealed) vaultReadFailed.set(false)
+            }
         } catch (_: TokenStoreException) {
             vaultReadFailed.set(true)
             throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)

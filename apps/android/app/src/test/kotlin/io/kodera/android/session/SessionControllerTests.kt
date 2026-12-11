@@ -2105,6 +2105,7 @@ class SessionControllerTests {
      */
     private inner class VaultedController(
         vararg members: MeOutcome,
+        private val onRegisterPush: (String) -> Unit = {},
         private val revokePush: (io.kodera.android.client.PushWakeupCoordinator, String) -> Unit = { _, _ -> },
         private val matrixHttpStub: io.kodera.android.client.MatrixHttpStub? = null,
     ) : AutoCloseable {
@@ -2133,7 +2134,7 @@ class SessionControllerTests {
             fetchMember = { (answers.poll() ?: lastAnswer).also { lastAnswer = it } },
             fetchWorkspace = { _, id -> loaded("General", id) },
             rustSessionVault = vault, sessionStateDir = directory,
-            registerPush = { _, deviceId, _, _, _ -> registeredPush += deviceId },
+            registerPush = { _, deviceId, _, _, _ -> registeredPush += deviceId; onRegisterPush(deviceId) },
             revokePush = revokePush, matrixHttpStub = matrixHttpStub)
 
         init {
@@ -2513,13 +2514,14 @@ class SessionControllerTests {
             assertTrue("a later SSO step must not prompt over an unreadable vault", readFailed.get())
 
             f.keys.failRead = false
-            readFailed.set(false)
+            assertTrue(SessionController.sealIntoVault(f.vault, f.persisted(a, "syt_recovered"), a, { true }, readFailed))
+            assertFalse("a successful seal clears the stale vaultReadFailed outage flag", readFailed.get())
             val foreign = org.junit.Assert.assertThrows(io.kodera.android.client.MatrixClientException::class.java) {
                 SessionController.sealIntoVault(f.vault, f.persisted(f.binding(workspaceB), "syt_foreign"), a, { true }, readFailed)
             }
             assertEquals(io.kodera.android.client.MatrixClientError.PROTOCOL_VIOLATION, foreign.reason)
             assertFalse(readFailed.get())
-            assertEquals("syt_ok", f.vault.open(a)?.session?.accessToken)
+            assertEquals("syt_recovered", f.vault.open(a)?.session?.accessToken)
         }
     }
 
@@ -2768,6 +2770,123 @@ class SessionControllerTests {
         runMainUntil("default member loaded") { session.member is MemberState.Loaded }
         assertEquals(MemberState.Loaded("Atelier Owner", "Atelier Bleu"), session.member)
         session.close()
+    }
+
+    /**
+     * When drain captures the ending session but key destruction refuses (leaving retirement pending),
+     * the held sign-out worker still receives the captured session for Matrix logout.
+     */
+    @Test fun aDelayedSignOutLogsOutEndingMatrixSessionEvenAfterPartiallyFailedDrain() {
+        val revoking = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val logouts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val stub = io.kodera.android.client.MatrixHttpStub { request ->
+            if (request.url.endsWith("/_matrix/client/v3/logout")) {
+                logouts += request.authorizationHeader.orEmpty()
+                io.kodera.android.client.MatrixHttpReply(200)
+            } else io.kodera.android.client.MatrixHttpReply(404)
+        }
+        VaultedController(memberOf(workspaceA), revokePush = { _, _ ->
+            revoking.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+        }, matrixHttpStub = stub).use { f ->
+            f.signIn("grant-old")
+            val a = f.binding(workspaceA)
+            assertTrue(f.vault.sealIfActive(f.persisted(a, "syt_partial_drain"), a) { true })
+            f.restart()
+            f.pushIdFile.writeText("push-device-old")
+
+            f.controller.signOut()
+            assertTrue(revoking.await(5, TimeUnit.SECONDS))
+            f.keys.refuseDestroy = true
+            f.signInWhileHeld("grant-new")
+            assertEquals(emptyList<String>(), logouts.toList())
+
+            release.countDown()
+            f.drainWorkers()
+            assertEquals(listOf("Bearer syt_partial_drain"), logouts.toList())
+        }
+    }
+
+    /**
+     * If deleting the unwiped marker fails because sessionDir is temporarily read-only during
+     * settlement, the next workspace open/seal retries and clears the marker once writes recover.
+     */
+    @Test fun failedMarkerDeletionRemainsPendingUntilASubsequentSettleClearsIt() {
+        val revoking = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        VaultedController(memberOf(workspaceA), memberOf(workspaceA), memberOf(workspaceB), memberOf(workspaceA),
+            revokePush = { _, _ ->
+            revoking.countDown()
+            check(release.await(10, TimeUnit.SECONDS))
+        }).use { f ->
+            f.signIn("grant-old")
+            val a = f.binding(workspaceA)
+            assertTrue(f.vault.sealIfActive(f.persisted(a, "syt_marker_retry"), a) { true })
+            f.pushIdFile.writeText("push-device-old")
+
+            f.controller.signOut()
+            assertTrue(revoking.await(5, TimeUnit.SECONDS))
+            f.keys.refuseDestroy = true
+            f.signInWhileHeld("grant-new")
+            release.countDown()
+            f.drainWorkers()
+            assertTrue(f.unwipedMarker.exists())
+
+            f.keys.refuseDestroy = false
+            assertTrue(f.directory.setWritable(false))
+            try {
+                org.junit.Assume.assumeFalse("the test runs as a user that permissions apply to", f.directory.canWrite())
+                f.controller.reloadMember(); f.settle()
+                assertTrue("marker could not be deleted while dir was read-only", f.unwipedMarker.exists())
+            } finally {
+                f.directory.setWritable(true)
+            }
+
+            assertTrue(f.vault.sealIfActive(f.persisted(a, "syt_replacement"), a) { true })
+            f.controller.reloadMember(); f.settle()
+            assertFalse("marker deletion retried and succeeded once dir recovered", f.unwipedMarker.exists())
+
+            f.restart()
+            assertTrue("replacement session survived cold start", f.controller.phase is SessionPhase.SignedIn)
+            assertEquals("syt_replacement", f.vault.open(a)?.session?.accessToken)
+        }
+    }
+
+    /**
+     * A late push registration from an ending owner racing signOut cannot persist its ID or advance
+     * the lifecycle epoch after signOut invalidated ownership, leaving both identifier files deleted.
+     */
+    @Test fun latePushRegistrationFromEndingOwnerCannotSuppressIdentifierCleanupAfterSignOut() {
+        val registerStarted = CountDownLatch(1)
+        val releaseRegister = CountDownLatch(1)
+        val outcomes = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+        VaultedController(
+            memberOf(workspaceA),
+            onRegisterPush = {
+                registerStarted.countDown()
+                check(releaseRegister.await(10, TimeUnit.SECONDS))
+            },
+        ).use { f ->
+            f.signIn("grant-push")
+            val a = f.binding(workspaceA)
+            assertNotNull(f.vault.open(a))
+            assertTrue(f.deviceIdFile.exists())
+
+            f.controller.registerPushWakeup("push-race-id", url(ConnectionPolicy.HTTPS, "push.test") + "/ep", "p256dh", "auth") {
+                outcomes += it
+            }
+            assertTrue(registerStarted.await(5, TimeUnit.SECONDS))
+
+            f.controller.signOut()
+            releaseRegister.countDown()
+            f.drainWorkers()
+
+            assertEquals(SessionPhase.SignedOut, f.controller.phase)
+            assertEquals(listOf(false), outcomes.toList())
+            assertFalse("stale push ID must not be written after signOut", f.pushIdFile.exists())
+            assertFalse("device ID must be cleaned up cleanly", f.deviceIdFile.exists())
+        }
     }
 
 }
