@@ -28,7 +28,7 @@ from .state import (
     Resweep,
     State,
 )
-from .synapse import Synapse
+from .synapse import Synapse, SynapseUnavailableError
 
 log = logging.getLogger("tenant_agent")
 # No negative-age tolerance: a backward wall-clock step makes the pull stale.
@@ -405,6 +405,10 @@ class _SweepPendingError(Exception):
     """The pass is paced; its remaining work is already durable."""
 
 
+class _DrainBudgetError(Exception):
+    """Internal stop signal when a capped pre-enrollment drain reaches its sub-budget."""
+
+
 class ExchangeSweeps:
     """A3's flag-independent cleanup. The member gate holds ledger entries across deletion and
     confirmation, ordering a waiting admission after the last remote deletion. HTTP has one
@@ -461,11 +465,15 @@ class _SweepPass:
         self.failed_targets: list[dict[str, Any]] = []
         self.enrolling = False
         self.cutoff = wall_time() - DEVICE_LIFETIME_S
+        self._call_limit = runner.max_calls
+        self._deadline = deadline
 
     @contextmanager
     def locked(self) -> Iterator[dict[str, Any]]:
         gate = self.state.member_gate()
-        if not gate.acquire(timeout=max(0.0, self.deadline - monotonic())):
+        if not gate.acquire(timeout=max(0.0, self._deadline - monotonic())):
+            if self._deadline < self.deadline and monotonic() < self.deadline:
+                raise _DrainBudgetError
             raise _SignOutDeadlineError
         try:
             yield self.state.sweep_work()
@@ -474,13 +482,41 @@ class _SweepPass:
 
     def call(self, operation: Callable[..., Any], *args: Any, paced: bool = True) -> Any:
         if paced:
-            if self.calls >= self.runner.max_calls:
-                raise _SweepPendingError
+            if self.calls >= self._call_limit:
+                raise (
+                    _DrainBudgetError
+                    if self._call_limit < self.runner.max_calls
+                    else _SweepPendingError
+                )
             self.calls += 1
-        limit = min(self.runner.admin_call_timeout, Exchange._remaining(self.deadline, None))
+        sub_capped = self._deadline < self.deadline
+        left = self._deadline - monotonic()
+        if left <= 0:
+            raise (
+                _DrainBudgetError
+                if sub_capped and monotonic() < self.deadline
+                else _SignOutDeadlineError
+            )
+        limit = min(self.runner.admin_call_timeout, left)
         started = monotonic()
-        result = operation(*args, timeout=limit, cancelled=None)
-        Exchange._remaining(self.deadline, None)
+        try:
+            result = operation(*args, timeout=limit, cancelled=None)
+        except SynapseUnavailableError:
+            if left < self.runner.admin_call_timeout or (
+                sub_capped and monotonic() < self.deadline and monotonic() >= self._deadline
+            ):
+                raise (
+                    _DrainBudgetError
+                    if sub_capped and monotonic() < self.deadline
+                    else _SignOutDeadlineError
+                ) from None
+            raise
+        if monotonic() >= self._deadline:
+            raise (
+                _DrainBudgetError
+                if sub_capped and monotonic() < self.deadline
+                else _SignOutDeadlineError
+            )
         if monotonic() - started > limit:
             raise EngineError("sweep call timed out")
         return result
@@ -566,7 +602,6 @@ class _SweepPass:
                 self.failed = True
                 break
             remaining_at_start = self.deadline - monotonic()
-            devices_listed = False
             try:
                 if entry.deactivated_at is None:
                     account = self.call(self.synapse.account, user)
@@ -576,7 +611,6 @@ class _SweepPass:
                     devices = None
                 else:
                     listed = self.call(self.synapse.devices, user)
-                    devices_listed = True
                     pushers = self.call(self.synapse.pushers, user) or []
                     devices = sorted(
                         set(listed) | {p["device_id"] for p in pushers if p["device_id"]}
@@ -586,9 +620,9 @@ class _SweepPass:
                 break
             except _SignOutDeadlineError:
                 self.failed = True
-                # Only advance past a user whose own first request consumed an admin timeout;
-                # never skip a healthy account truncated mid-enrollment after devices() succeeded.
-                if remaining_at_start >= self.runner.admin_call_timeout and not devices_listed:
+                # Only advance past a user granted at least one full admin call timeout;
+                # never skip an account truncated by a short remaining pass deadline.
+                if remaining_at_start >= self.runner.admin_call_timeout:
                     last = user
                 break
             except (EngineError, ExecError):
@@ -699,8 +733,12 @@ class _SweepPass:
         if target.get("before_release"):
             # Release discovery or confirmation may itself have failed. A fresh listing
             # retries it. Completing this snapshot never consumes the scheduled listing.
-            if self.calls + 2 > self.runner.max_calls:
-                raise _SweepPendingError
+            if self.calls + 2 > self._call_limit:
+                raise (
+                    _DrainBudgetError
+                    if self._call_limit < self.runner.max_calls
+                    else _SweepPendingError
+                )
             remaining = set(self.call(self.synapse.devices, user))
             pushers = self.call(self.synapse.pushers, user) or []
             remaining.update(p["device_id"] for p in pushers if p["device_id"])
@@ -728,47 +766,64 @@ class _SweepPass:
         call_limit: int | None = None,
         deadline: float | None = None,
     ) -> bool:
-        for target in targets:
-            while True:
-                if call_limit is not None and self.calls >= call_limit:
-                    break
-                if deadline is not None and monotonic() >= deadline:
-                    break
-                with ExitStack() as locks:
-                    if target["kind"] == "resweep":
-                        account_lock = self.state.resweep_lock(target["user"])
-                        if not account_lock.acquire(blocking=False):
-                            break  # converge owns this account; other targets can still run
-                        locks.callback(account_lock.release)
-                    work = locks.enter_context(self.locked())
-                    if target not in work["targets"]:
-                        break  # cancelled by release between batches
-                    index = work["targets"].index(target)
-                    target = work["targets"][index]
-                    try:
-                        completed = self.delete_batch(target)
-                    except _SweepPendingError:
+        prev_calls, prev_deadline = self._call_limit, self._deadline
+        if call_limit is not None:
+            self._call_limit = min(self.runner.max_calls, call_limit)
+        if deadline is not None:
+            self._deadline = min(self.deadline, deadline)
+        try:
+            for target in targets:
+                while True:
+                    if self.calls >= self._call_limit or monotonic() >= self._deadline:
+                        if self._deadline < self.deadline and monotonic() < self.deadline:
+                            return False
+                        if (
+                            self._call_limit < self.runner.max_calls
+                            and self.calls >= self._call_limit
+                        ):
+                            return False
                         break
-                    except (EngineError, ExecError, ValueError, SigningRefusedError):
-                        self.failed = True
-                        self.failed_targets.append(target)
-                        # Give other paced targets first access to the next pass's budget.
-                        work["targets"].append(work["targets"].pop(index))
-                        self.state.keep_sweep_work(work)
-                        log.warning("exchange sweep unavailable: cleanup remains pending")
-                        break
-                    if completed:
-                        # Active-account cancellation also removed any older batches on disk.
+                    with ExitStack() as locks:
                         if target["kind"] == "resweep":
-                            work = self.state.sweep_work()
-                        if target in work["targets"]:
-                            work["targets"].remove(target)
-                    if completed and self.finish_if_clean(work):
-                        return True
-                    self.state.keep_sweep_work(work)
-                    if completed:
-                        break
-        return False
+                            account_lock = self.state.resweep_lock(target["user"])
+                            if not account_lock.acquire(blocking=False):
+                                break  # converge owns this account; other targets can still run
+                            locks.callback(account_lock.release)
+                        work = locks.enter_context(self.locked())
+                        if target not in work["targets"]:
+                            break  # cancelled by release between batches
+                        index = work["targets"].index(target)
+                        target = work["targets"][index]
+                        try:
+                            completed = self.delete_batch(target)
+                        except _DrainBudgetError:
+                            return False
+                        except _SweepPendingError:
+                            break
+                        except (EngineError, ExecError, ValueError, SigningRefusedError):
+                            self.failed = True
+                            self.failed_targets.append(target)
+                            # Give other paced targets first access to the next pass's budget.
+                            work["targets"].append(work["targets"].pop(index))
+                            self.state.keep_sweep_work(work)
+                            log.warning("exchange sweep unavailable: cleanup remains pending")
+                            break
+                        if completed:
+                            # Active-account cancellation also removed any older batches on disk.
+                            if target["kind"] == "resweep":
+                                work = self.state.sweep_work()
+                            if target in work["targets"]:
+                                work["targets"].remove(target)
+                        if completed and self.finish_if_clean(work):
+                            return True
+                        self.state.keep_sweep_work(work)
+                        if completed:
+                            break
+            return False
+        except _DrainBudgetError:
+            return False
+        finally:
+            self._call_limit, self._deadline = prev_calls, prev_deadline
 
     def recover(self) -> None:
         # Only the sweep owner changes scan progress. Discovery HTTP runs outside the member
