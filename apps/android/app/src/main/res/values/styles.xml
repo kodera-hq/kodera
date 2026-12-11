@@ -1,4 +1,12 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <style name="Theme.Kodera" parent="android:style/Theme.Material.Light.NoActionBar" />
+    <!--
+        Dark whatever the system setting: the launch window and system bars match the dark token page
+        before Compose draws its first frame. One definition serves day and night, so no values-night copy.
+    -->
+    <style name="Theme.Kodera" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/window_background</item>
+        <item name="android:statusBarColor">@color/window_background</item>
+        <item name="android:navigationBarColor">@color/window_background</item>
+    </style>
 </resources>

@@ -38,7 +38,7 @@ NATIVE_PATCHES = {
     'openmls_basic_credential': 'security/backports/openmls_basic_credential-0.6.0',
     'openmls_rust_crypto': 'security/backports/openmls_rust_crypto-0.6.0',
 }
-NATIVE_TREES = ('packages/kodera-rs', *NATIVE_PATCHES.values())
+NATIVE_TREES = ('packages/kodera-rs', 'packages/kodera-rs-ffi', *NATIVE_PATCHES.values())
 NATIVE_SINGLE = ('Cargo.toml', 'Cargo.lock', 'apps/desktop/src-tauri/Cargo.toml')
 
 
@@ -822,7 +822,7 @@ def native_snapshot(repo, entries, configs, check):
                 if manifest: manifests[row['path']] = tomllib.loads(text.decode('utf8'))
             finally: os.close(source)
         root = manifests['Cargo.toml']
-        need(root.get('workspace', {}).get('members') == ['packages/kodera-rs', 'apps/desktop/src-tauri'] and
+        need(root.get('workspace', {}).get('members') == ['packages/kodera-rs', 'packages/kodera-rs-ffi', 'apps/desktop/src-tauri'] and
              root.get('patch') == {'crates-io': {name: {'path': path} for name, path in NATIVE_PATCHES.items()}} and
              not root.get('replace'), 'Closed workspace/local patch roots')
         allowed = {(repo / tree).resolve() for tree in NATIVE_TREES}

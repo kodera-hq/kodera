@@ -7,6 +7,7 @@ exclude = [
 ]
 members = [
     "packages/kodera-rs",
+    "packages/kodera-rs-ffi",
     "apps/desktop/src-tauri",
 ]
 
@@ -17,6 +18,15 @@ rust-version = "1.80"
 license = "Apache-2.0"
 repository = "https://github.com/kodera-hq/kodera"
 homepage = "https://kodera.io"
+
+# Mobile bridge size qualification, without changing other release consumers.
+[profile.mobile-ffi]
+inherits = "release"
+lto = true
+opt-level = "z"
+strip = "symbols"
+panic = "abort"
+codegen-units = 1
 
 [patch.crates-io]
 glib = { path = "security/backports/glib-0.18.5" }

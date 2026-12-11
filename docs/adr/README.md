@@ -15,6 +15,7 @@ monorepo. Outside the package that owns a record, cite it by its prefixed identi
 | `SRV-ADR-NNNN` | the server control plane | [`apps/server/docs/adr/`](../../apps/server/docs/adr/README.md) |
 | `WEB-ADR-NNNN` | the web client | [`apps/web/docs/adr/`](../../apps/web/docs/adr/README.md) |
 | `TOK-ADR-NNNN` | the design tokens | [`packages/design-tokens/docs/adr/`](../../packages/design-tokens/docs/adr/README.md) |
+| `FFI-ADR-NNNN` | the native crypto bridge | [`packages/kodera-rs-ffi/docs/adr/`](../../packages/kodera-rs-ffi/docs/adr/README.md) |
 
 An identifier is the prefix and the number in the record's file name. It never changes: a
 superseded record keeps its number and says which record replaces it. A record's status
@@ -90,6 +91,12 @@ as [`GOVERNANCE.md`](../../GOVERNANCE.md#3-architectural-changes-docsrfcs) descr
 | `TOK-ADR-0001` | [ADR-0001: This package is the single source of design values, and its build output is committed](../../packages/design-tokens/docs/adr/0001-tokens-package-is-the-single-source.md) |
 | `TOK-ADR-0002` | [ADR-0002: A decided value moves in `tokens.json`, and the constants the build adds are measured](../../packages/design-tokens/docs/adr/0002-decided-values-move-and-spec-constants-are-measured.md) |
 | `TOK-ADR-0003` | [ADR-0003: A translucent background is measured over declared backdrop extremes, and held to the worst case](../../packages/design-tokens/docs/adr/0003-translucent-backgrounds-are-measured-over-backdrop-extremes.md) |
+
+### Native crypto bridge (`FFI-ADR-*`, in `packages/kodera-rs-ffi/docs/adr/`)
+
+| Identifier | Decision |
+| :--- | :--- |
+| `FFI-ADR-0001` | [ADR-0001: Isolate generated native crypto bindings from the safe Rust core](../../packages/kodera-rs-ffi/docs/adr/0001-isolate-native-crypto-bridge.md) |
 
 <!-- adr-index:end -->
 

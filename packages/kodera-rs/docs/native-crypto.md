@@ -26,6 +26,10 @@ The existing `uniffi-bindings` and `ble-transport` switches do not register a
 platform bridge or a radio. Enabling crypto changes available Rust APIs, not the
 runtime policy or encryption status of an installed client.
 
+The separate [native bridge spike](../../kodera-rs-ffi/README.md) enables
+`native-crypto` and generates a minimal UniFFI probe. Its generated unsafe ABI
+code stays outside this crate; installed mobile integration is still pending.
+
 ## OpenMLS group operations
 
 `OpenMlsMember` uses the real RustCrypto OpenMLS provider, Ed25519 software
