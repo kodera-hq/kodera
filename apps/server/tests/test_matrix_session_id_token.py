@@ -1,6 +1,8 @@
 """ADR-0027 ID profile and IC-8, using ephemeral signers and a pinned synthetic issuer."""
 
 import json
+import socket
+import ssl
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier, Event
 from unittest.mock import MagicMock
@@ -197,6 +199,15 @@ def test_header_refusals_before_lookup(provider, signers, headers):
     assert provider.calls == []
 
 
+@pytest.mark.parametrize(("segment", "member"), [(0, b'"kid":"RS256"'), (1, b'"typ":"ID"')])
+def test_duplicate_json_members_refused_before_lookup(provider, signers, segment, member):
+    parts = token(signers).split(".")
+    raw = jwt.utils.base64url_decode(parts[segment])
+    parts[segment] = jwt.utils.base64url_encode(b"{" + member + b"," + raw[1:]).decode()
+    refused(".".join(parts), provider.cache)
+    assert provider.calls == []
+
+
 @pytest.mark.parametrize(
     "changes",
     [
@@ -255,10 +266,11 @@ def test_wrong_ec_curve_small_rsa_and_duplicate_kid(signers):
     small = rsa.generate_private_key(public_exponent=65537, key_size=1024)  # noqa: S505 - rejection fixture
     wrong_curve = ec.generate_private_key(ec.SECP384R1())
     for key in [jwk("RS256", small), jwk("ES256", wrong_curve)]:
-        with pytest.raises(TokenVerificationError):
+        with pytest.raises(IssuerUnavailableError):
             Provider([key]).cache.signing_key(key["kid"], key["alg"])
     key = jwk("RS256", signers["RS256"])
-    refused(token(signers), Provider([key, key]).cache)
+    other = jwk("ES256", signers["ES256"])
+    refused(token(signers), Provider([key, key, other]).cache)
     verify_id_token(token(signers), cache=Provider([{**key, "use": "sig"}]).cache)
 
 
@@ -327,8 +339,7 @@ def test_stale_horizon_and_failed_refresh_cooldown(provider, signers):
     provider.down = True
     provider.elapsed = 600
     verify_id_token(compact, cache=provider.cache)
-    for _ in range(20):
-        refused(token(signers, headers={"kid": "unknown"}), provider.cache)
+    # Expired discovery fails closed even when a key endpoint was previously validated.
     assert provider.calls == [METADATA, KEYS, METADATA]
     provider.elapsed = 86400
     verify_id_token(compact, cache=provider.cache)
@@ -339,6 +350,59 @@ def test_stale_horizon_and_failed_refresh_cooldown(provider, signers):
     provider.down = False
     provider.elapsed += 59
     verify_id_token(compact, cache=provider.cache)
+
+
+@pytest.mark.parametrize("failure", [TimeoutError, RuntimeError])
+def test_unknown_kid_outage_and_recovery(provider, signers, monkeypatch, failure):
+    verify_id_token(token(signers), cache=provider.cache)
+    unknown = token(signers, headers={"kid": "unknown"})
+    provider.elapsed = jwks.REFETCH_INTERVAL
+
+    def fail(url, limit):
+        provider.elapsed += 7
+        raise failure()
+
+    transport = MagicMock(side_effect=fail)
+    monkeypatch.setattr(provider.cache, "_fetch", transport)
+    for elapsed in (60, 67, 126):
+        provider.elapsed = elapsed
+        with pytest.raises(IssuerUnavailableError) as exc:
+            verify_id_token(unknown, cache=provider.cache)
+        assert exc.value.status == 503
+        transport.assert_called_once_with(KEYS, jwks.MAX_JWKS)
+
+    transport.side_effect = provider.fetch
+    provider.elapsed = 127
+    refused(unknown, provider.cache)
+    provider.elapsed += 59
+    refused(unknown, provider.cache)
+    assert transport.call_count == 2
+
+
+@pytest.mark.parametrize("replacement", ["empty", "enc", "duplicate"])
+def test_unusable_jwks_preserves_original_stale_horizon(provider, signers, replacement):
+    compact = token(signers)
+    verify_id_token(compact, cache=provider.cache)
+    key = provider.keys[0]
+    provider.keys = {"empty": [], "enc": [{**key, "use": "enc"}], "duplicate": [key, key]}[
+        replacement
+    ]
+    with pytest.raises(IssuerUnavailableError):
+        JwksCache(ISSUER, fetch=provider.fetch).signing_key("RS256", "RS256")
+    provider.elapsed = jwks.MAX_AGE
+    verify_id_token(compact, cache=provider.cache)
+    with pytest.raises(IssuerUnavailableError):
+        provider.cache.signing_key("unknown", "RS256")
+    provider.elapsed += 1
+    with pytest.raises(IssuerUnavailableError):
+        verify_id_token(compact, cache=provider.cache)
+    assert provider.calls == [METADATA, KEYS] * 3
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "169.254.169.254", "[::1]", "127.1", "2130706433"])
+def test_ip_literal_issuer_is_rejected(host):
+    with pytest.raises(ValueError):
+        JwksCache(f"https://{host}/realm")
 
 
 @pytest.mark.parametrize(
@@ -392,22 +456,91 @@ def test_direct_transport_discovers_and_reads_pinned_keys(monkeypatch, provider,
     assert [call.args for call in response.read.call_args_list] == [(65537,), (262145,)]
 
 
-def test_whole_response_deadline_interrupts_a_stalled_peer(monkeypatch):
-    interrupted = Event()
-    connect = MagicMock()
-    monkeypatch.setattr(jwks, "HTTPSConnection", connect)
-    monkeypatch.setattr(jwks, "HTTP_TIMEOUT", 0.02)
-    conn = connect.return_value
-    conn.sock.shutdown.side_effect = lambda _: interrupted.set()
+def test_discovery_and_keys_share_one_deadline(monkeypatch, provider, signers):
+    conn = MagicMock()
+    monkeypatch.setattr(jwks, "HTTPSConnection", MagicMock(return_value=conn))
+    monkeypatch.setattr(jwks, "time", MagicMock(monotonic=lambda: provider.elapsed))
+    response = conn.getresponse.return_value.__enter__.return_value
+    response.status, response.length = 200, None
+    bodies = iter([provider.metadata, {"keys": provider.keys}])
 
-    def stalled():
-        assert interrupted.wait(2)
-        raise TimeoutError
+    def read(limit):
+        provider.elapsed += 2
+        return json.dumps(next(bodies)).encode()
 
-    conn.getresponse.side_effect = stalled
+    response.read.side_effect = read
     with pytest.raises(IssuerUnavailableError):
-        JwksCache(ISSUER).signing_key("RS256", "RS256")
-    conn.close.assert_called_once()
+        verify_id_token(token(signers), cache=JwksCache(ISSUER))
+    assert response.read.call_count == 2
+
+
+@pytest.mark.parametrize("age", [jwks.REFETCH_INTERVAL, jwks.TTL])
+def test_known_key_verifies_while_dns_is_stalled(monkeypatch, provider, signers, age):
+    compact = token(signers)
+    verify_id_token(compact, cache=provider.cache)
+    provider.elapsed = age
+    entered, release = Event(), Event()
+
+    def stalled_dns(*args, **kwargs):
+        entered.set()
+        release.wait(5)
+        raise OSError("lookup failed")
+
+    resolver = MagicMock(side_effect=stalled_dns)
+    monkeypatch.setattr(socket, "getaddrinfo", resolver)
+    monkeypatch.setattr(jwks, "HTTP_TIMEOUT", 0.6)
+    monkeypatch.setattr(provider.cache, "_fetch", None)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        miss = pool.submit(provider.cache.signing_key, "unknown", "RS256")
+        try:
+            assert entered.wait(1)
+            hit = pool.submit(verify_id_token, compact, cache=provider.cache)
+            assert hit.result(timeout=0.3).issuer == ISSUER
+            assert not miss.done()
+            with pytest.raises(IssuerUnavailableError):
+                miss.result(timeout=1)
+            provider.elapsed += jwks.REFETCH_INTERVAL
+            with pytest.raises(IssuerUnavailableError):
+                provider.cache.signing_key("unknown", "RS256")
+            resolver.assert_called_once()
+        finally:
+            release.set()
+            with jwks._transport_lock:
+                pass  # The resolver has unwound before the next test starts.
+
+
+@pytest.mark.parametrize("stage", ["connect", "getresponse"])
+def test_deadline_interrupts_tls_read(monkeypatch, stage):
+    conn = MagicMock()
+    monkeypatch.setattr(jwks, "HTTPSConnection", MagicMock(return_value=conn))
+    monkeypatch.setattr(jwks, "HTTP_TIMEOUT", 0.2)
+    client, peer = socket.socketpair()
+    context = ssl.create_default_context()
+    with (
+        peer,
+        context.wrap_socket(
+            client, server_hostname="identity.invalid", do_handshake_on_connect=False
+        ) as tls,
+    ):
+        conn.sock = tls
+        tls_shutdown = MagicMock(wraps=tls.shutdown)
+        monkeypatch.setattr(tls, "shutdown", tls_shutdown)
+        read_ended = Event()
+
+        def stalled():
+            if stage == "getresponse":
+                conn.sock = None  # HTTPConnection may detach a response's socket.
+            assert tls.read(1) == b""  # Descriptor shutdown ends the blocking TLS read.
+            read_ended.set()
+            raise OSError("peer closed")
+
+        getattr(conn, stage).side_effect = stalled
+        with pytest.raises(IssuerUnavailableError):
+            jwks._fetch(KEYS, 100)
+        assert read_ended.wait(1)
+        tls_shutdown.assert_not_called()
+        with jwks._transport_lock:
+            conn.close.assert_called_once()
 
 
 @pytest.mark.parametrize(
@@ -428,7 +561,9 @@ def test_transport_rejects_redirects_errors_and_large_bodies(monkeypatch, status
     response.read.return_value = body
     with pytest.raises(IssuerUnavailableError):
         jwks._fetch(KEYS, 100)
-    connect.assert_called_once_with("identity.invalid", timeout=3)
+    connect.assert_called_once()
+    assert connect.call_args.args == ("identity.invalid",)
+    assert 0 < connect.call_args.kwargs["timeout"] <= jwks.HTTP_TIMEOUT
     connect.return_value.request.assert_called_once()
     connect.return_value.close.assert_called_once()
     if status == 200 and (length is None or length <= 100):

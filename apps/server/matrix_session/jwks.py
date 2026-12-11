@@ -4,9 +4,11 @@ import re
 import socket
 import time
 from collections.abc import Callable
-from contextlib import suppress
-from http.client import HTTPException, HTTPSConnection
-from threading import Lock, Timer
+from concurrent.futures import Future
+from contextlib import closing, suppress
+from functools import partial
+from http.client import HTTPSConnection
+from threading import Lock, Thread
 from urllib.parse import SplitResult, urlsplit
 
 import jwt
@@ -29,6 +31,9 @@ HTTP_TIMEOUT = 3
 MAX_METADATA = 64 * 1024
 _HOST_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 _AUTHORITY = re.compile(rf"{_HOST_LABEL}(?:\.{_HOST_LABEL})*(?::[0-9]{{1,5}})?")
+
+# A timed-out system resolver may still be running for this process's single issuer.
+_transport_lock = Lock()
 
 
 class IssuerUnavailableError(Exception):
@@ -53,45 +58,72 @@ def _https(url: object) -> SplitResult:
         or {"..", "."}.intersection(parts.path.split("/"))
     ):
         raise ValueError("invalid issuer endpoint")
-    return parts
-
-
-def _fetch(url: str, limit: int) -> bytes:
-    # A direct TLS connection follows neither redirects nor environment proxy settings.
-    parts = _https(url)
-    conn = HTTPSConnection(parts.netloc, timeout=HTTP_TIMEOUT)
-
-    # A peer that trickles headers or body bytes can keep a per-read timeout alive.
-    # Abort the connected socket at the whole-response deadline as well.
-    def interrupt(sock: socket.socket) -> None:
-        with suppress(OSError):
-            sock.shutdown(socket.SHUT_RDWR)
-
-    deadline = None
+    # Bracketed IPv6 is excluded above. inet_aton also recognises abbreviated IPv4 literals.
     try:
-        conn.connect()
-        if conn.sock is None:
+        socket.inet_aton(parts.hostname or "")
+    except OSError:
+        return parts
+    raise ValueError("invalid issuer endpoint")
+
+
+def _fetch(url: str, limit: int, *, deadline: float | None = None) -> bytes:
+    if deadline is None:
+        deadline = time.monotonic() + HTTP_TIMEOUT
+    parts = _https(url)
+    conn: HTTPSConnection | None = None
+    sock: socket.socket | None = None
+    result: Future[bytes] = Future()
+
+    def read() -> bytes:
+        nonlocal conn, sock
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
             raise IssuerUnavailableError()
-        ends = time.monotonic() + HTTP_TIMEOUT
-        deadline = Timer(HTTP_TIMEOUT, interrupt, args=(conn.sock,))
-        deadline.start()
-        conn.request("GET", parts.path or "/", headers={"Accept": "application/json"})
-        with conn.getresponse() as response:
-            length = response.length
-            if response.status != 200 or (length is not None and length > limit):
+        # Direct, verifying TLS. No redirect handling or environment proxy settings.
+        conn = HTTPSConnection(parts.netloc, timeout=remaining)
+        with closing(conn):
+            conn.connect()
+            sock = conn.sock  # getresponse() can detach this socket from the connection.
+            if sock is None or time.monotonic() >= deadline:
                 raise IssuerUnavailableError()
-            raw = response.read(limit + 1)
-            if (
-                len(raw) > limit
-                or (length is not None and len(raw) != length)
-                or time.monotonic() >= ends
-            ):
+            conn.request("GET", parts.path or "/", headers={"Accept": "application/json"})
+            with conn.getresponse() as response:
+                length = response.length
+                if response.status != 200 or (length is not None and length > limit):
+                    raise IssuerUnavailableError()
+                raw = response.read(limit + 1)
+                if len(raw) > limit or (length is not None and len(raw) != length):
+                    raise IssuerUnavailableError()
+                return raw
+
+    def run() -> None:
+        try:
+            if not _transport_lock.acquire(blocking=False):
                 raise IssuerUnavailableError()
-            return raw
-    finally:
-        if deadline is not None:
-            deadline.cancel()
-        conn.close()
+            try:
+                raw = read()
+            finally:
+                _transport_lock.release()
+        except BaseException as exc:
+            result.set_exception(exc)  # Propagate worker exceptions to the calling thread.
+        else:
+            result.set_result(raw)
+
+    Thread(target=run, daemon=True).start()
+    try:
+        raw = result.result(timeout=max(0, deadline - time.monotonic()))
+    except TimeoutError:
+        active = sock
+        if active is None and conn is not None:
+            active = conn.sock  # connect() may already have published a TCP socket.
+        if active is not None:
+            with suppress(OSError):
+                # Interrupt the descriptor without mutating SSLSocket's active TLS state.
+                socket.socket.shutdown(active, socket.SHUT_RDWR)
+        raise IssuerUnavailableError() from None
+    if time.monotonic() >= deadline:
+        raise IssuerUnavailableError()
+    return raw
 
 
 def _signing_keys(raw: bytes) -> dict[str, SigningKey]:
@@ -123,6 +155,8 @@ def _signing_keys(raw: bytes) -> dict[str, SigningKey]:
         ):
             # A published but ineligible key can never satisfy a token, even during rotation.
             continue
+    if not keys:
+        raise IssuerUnavailableError()
     return keys
 
 
@@ -131,7 +165,7 @@ class JwksCache:
         self,
         issuer: str,
         *,
-        fetch: Callable[[str, int], bytes] = _fetch,
+        fetch: Callable[[str, int], bytes] | None = None,
         clock: Callable[[], float] = time.monotonic,
     ) -> None:
         self._endpoint = _https(issuer)
@@ -139,6 +173,8 @@ class JwksCache:
         self._fetch = fetch
         self._clock = clock
         self._lock = Lock()
+        self._refresh_lock = Lock()
+        self._last_refresh_failed = False
         self._uri = ""
         self._keys: dict[str, SigningKey] = {}
         self._loaded = self._discovered = self._attempt = float("-inf")
@@ -147,11 +183,14 @@ class JwksCache:
     def issuer(self) -> str:
         return self._issuer
 
-    def _refresh(self, discover: bool) -> None:
-        uri = self._uri
+    def _refresh(
+        self, uri: str, discover: bool, deadline: float
+    ) -> tuple[str, dict[str, SigningKey]]:
+        fetch = self._fetch or partial(_fetch, deadline=deadline)
+        # Once discovery expires, metadata must validate before the key URI can be reused.
         if discover:
             url = self.issuer.rstrip("/") + "/.well-known/openid-configuration"
-            metadata = parse_json_object(self._fetch(url, MAX_METADATA))
+            metadata = parse_json_object(fetch(url, MAX_METADATA))
             uri = metadata.get("jwks_uri", "")
             endpoint = _https(uri)
             if (
@@ -160,32 +199,53 @@ class JwksCache:
                 or (endpoint.port or 443) != (self._endpoint.port or 443)
             ):
                 raise IssuerUnavailableError()
-        keys = _signing_keys(self._fetch(uri, MAX_JWKS))
-        self._keys, self._uri, self._loaded = keys, uri, self._clock()
-        if discover:
-            self._discovered = self._loaded
+        return uri, _signing_keys(fetch(uri, MAX_JWKS))
+
+    def _cached_key(self, kid: str, algorithm: str, now: float) -> PublicKey:
+        # Called under the state lock.
+        key = self._keys.get(kid)
+        if now - self._loaded > MAX_AGE or (key is None and self._last_refresh_failed):
+            raise IssuerUnavailableError()
+        if key is None or key.algorithm != algorithm:
+            raise TokenVerificationError()
+        return key.public
 
     def signing_key(self, kid: str, algorithm: str) -> PublicKey:
-        """A missing or ineligible key refuses the token. An unusable cache is unavailable."""
+        deadline = time.monotonic() + HTTP_TIMEOUT
         with self._lock:
             now = self._clock()
-            expired = now - self._discovered >= TTL
-            if (expired or kid not in self._keys) and now - self._attempt >= REFETCH_INTERVAL:
-                try:
-                    self._refresh(discover=expired)
-                except (
-                    IssuerUnavailableError,
-                    HTTPException,
-                    OSError,
-                    ValueError,
-                    TokenVerificationError,
-                    RecursionError,
-                ):
-                    pass  # The last successful fetch alone determines the stale horizon.
-                self._attempt = self._clock()
-            if self._clock() - self._loaded > MAX_AGE:
-                raise IssuerUnavailableError()
-            key = self._keys.get(kid)
-            if key is None or key.algorithm != algorithm:
-                raise TokenVerificationError()
-            return key.public
+            known = kid in self._keys and now - self._loaded <= MAX_AGE
+            if known and (now - self._discovered < TTL or now - self._attempt < REFETCH_INTERVAL):
+                return self._cached_key(kid, algorithm, now)
+
+        if known:
+            if not self._refresh_lock.acquire(blocking=False):
+                with self._lock:
+                    return self._cached_key(kid, algorithm, self._clock())
+        elif not self._refresh_lock.acquire(timeout=max(0, deadline - time.monotonic())):
+            raise IssuerUnavailableError()
+        try:
+            with self._lock:
+                now = self._clock()
+                discover = now - self._discovered >= TTL
+                if now - self._attempt < REFETCH_INTERVAL or (not discover and kid in self._keys):
+                    return self._cached_key(kid, algorithm, now)
+                uri = self._uri
+
+            keys = None
+            try:
+                uri, keys = self._refresh(uri, discover, deadline)
+            except Exception:  # noqa: S110 - retain the snapshot and record the outage below.
+                pass
+            finally:
+                with self._lock:
+                    self._attempt = self._clock()
+                    self._last_refresh_failed = keys is None
+                    if keys is not None:
+                        self._uri, self._keys, self._loaded = uri, keys, self._attempt
+                        if discover:
+                            self._discovered = self._loaded
+            with self._lock:
+                return self._cached_key(kid, algorithm, self._clock())
+        finally:
+            self._refresh_lock.release()
