@@ -6,13 +6,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sending is disabled until this channel is confirmed as public. Confidential and encrypted channels need secure messaging."
+            "value": "You can’t send messages here on mobile yet."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "L’envoi est désactivé tant qu’un salon public n’est pas vérifié. Les salons confidentiels et chiffrés nécessitent la messagerie sécurisée."
+            "value": "L’envoi n’est pas encore possible ici sur mobile."
           }
         }
       }
@@ -65,34 +65,18 @@
         }
       }
     },
-    "organisation.title": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Retrouver votre organisation"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Find your organisation"
-          }
-        }
-      }
-    },
     "organisation.label": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Identifiant de l’organisation"
+            "value": "Adresse de l’espace ou e-mail pro"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Organisation identifier"
+            "value": "Workspace address or work email"
           }
         }
       }
@@ -102,13 +86,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "equipe, equipe.kodera.io ou e-mail"
+            "value": "equipe.kodera.io ou vous@entreprise.fr"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "atelier, atelier.kodera.io or email"
+            "value": "team.kodera.io or you@company.com"
           }
         }
       }
@@ -118,13 +102,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "L’identifiant fourni par votre équipe, l’adresse de votre espace ou votre e-mail professionnel."
+            "value": "L’adresse de votre espace (equipe.kodera.io) ou votre e-mail pro."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The identifier provided by your team, your workspace address or your work email."
+            "value": "Your workspace address (team.kodera.io) or your work email."
           }
         }
       }
@@ -161,34 +145,18 @@
         }
       }
     },
-    "discovery.status": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bientôt disponible"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Coming soon"
-          }
-        }
-      }
-    },
     "discovery.unavailable": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "La recherche d’organisation n’est pas encore disponible dans cette version."
+            "value": "La recherche d’espace est indisponible pour le moment."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Organisation search is not yet available in this version."
+            "value": "Workspace search isn’t available right now."
           }
         }
       }
@@ -214,13 +182,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Votre organisation"
+            "value": "Votre espace"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Your organisation"
+            "value": "Your workspace"
           }
         }
       }
@@ -246,13 +214,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aucune organisation trouvée"
+            "value": "Aucun espace trouvé"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No organisation found"
+            "value": "No workspace found"
           }
         }
       }
@@ -262,13 +230,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choisir une organisation"
+            "value": "Choisissez un espace"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choose an organisation"
+            "value": "Choose a workspace"
           }
         }
       }
@@ -278,13 +246,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Organisation choisie"
+            "value": "Espace trouvé"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Organisation selected"
+            "value": "Workspace found"
           }
         }
       }
@@ -358,13 +326,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Saisissez un identifiant, une adresse d’espace ou un e-mail professionnel."
+            "value": "Saisissez l’adresse de votre espace ou votre e-mail pro."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enter an identifier, a workspace address or a work email."
+            "value": "Enter your workspace address or work email."
           }
         }
       }
@@ -374,13 +342,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Recherche de votre organisation…"
+            "value": "Recherche de votre espace…"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Searching for your organisation…"
+            "value": "Looking for your workspace…"
           }
         }
       }
@@ -422,13 +390,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aucune organisation ne correspond à cet identifiant. Vérifiez-le auprès de votre équipe."
+            "value": "Aucun espace trouvé. Vérifiez l’adresse auprès de votre équipe."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No organisation matches this identifier. Check it with your team."
+            "value": "No workspace found. Check the address with your team."
           }
         }
       }
@@ -438,13 +406,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Plusieurs organisations correspondent. Choisissez la vôtre."
+            "value": "Plusieurs espaces correspondent. Choisissez le vôtre."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Several organisations match. Choose yours."
+            "value": "Several workspaces match. Choose yours."
           }
         }
       }
@@ -454,13 +422,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Choisir cette organisation pour s’y connecter."
+            "value": "Se connecter à cet espace."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Select this organisation to sign in to it."
+            "value": "Sign in to this workspace."
           }
         }
       }
@@ -470,13 +438,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Organisation trouvée. Connectez-vous pour accéder à son espace."
+            "value": "Espace trouvé. Connectez-vous pour y accéder."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Organisation found. Sign in to reach its workspace."
+            "value": "Workspace found. Sign in to continue."
           }
         }
       }
@@ -486,13 +454,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Saisissez un identifiant de 5 à 20 lettres minuscules, chiffres ou tirets, une adresse comme equipe.kodera.io ou un e-mail professionnel."
+            "value": "Exemple : equipe.kodera.io ou vous@entreprise.fr"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enter an identifier of 5 to 20 lowercase letters, numbers or hyphens, an address such as atelier.kodera.io, or a work email."
+            "value": "For example: team.kodera.io or you@company.com"
           }
         }
       }
@@ -502,13 +470,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nous ne pouvons pas utiliser la réponse du service. Réessayez plus tard."
+            "value": "Un problème est survenu de notre côté. Réessayez dans un instant."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "We cannot use the service response. Try again later."
+            "value": "Something went wrong on our side. Try again in a moment."
           }
         }
       }
@@ -534,13 +502,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "La recherche n’a pas pu aboutir. Vérifiez l’identifiant ou réessayez plus tard."
+            "value": "La recherche n’a pas abouti. Vérifiez l’adresse ou réessayez plus tard."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The search could not be completed. Check the identifier or try again later."
+            "value": "The search didn’t go through. Check the address or try again later."
           }
         }
       }
@@ -598,13 +566,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "La connexion au service n’a pas pu être établie. Réessayez plus tard."
+            "value": "Connexion impossible. Vérifiez votre réseau, puis réessayez."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "A connection to the service could not be established. Try again later."
+            "value": "Can’t connect. Check your network, then try again."
           }
         }
       }
@@ -630,13 +598,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ouvre la page de connexion de votre organisation dans le navigateur."
+            "value": "Ouvre la page de connexion de votre espace dans le navigateur."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Opens your organisation's sign-in page in the browser."
+            "value": "Opens your workspace’s sign-in page in the browser."
           }
         }
       }
@@ -758,13 +726,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "La connexion a été refusée."
+            "value": "La connexion n’a pas abouti. Réessayez ou contactez l’administrateur de votre espace."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sign-in was refused."
+            "value": "Sign-in didn’t go through. Try again or contact your workspace admin."
           }
         }
       }
@@ -774,13 +742,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ce service de connexion n'est pas reconnu par l'application."
+            "value": "Cette page de connexion n’est pas reconnue : nous avons arrêté pour vous protéger."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This app does not recognise this sign-in service."
+            "value": "We didn’t recognise this sign-in page, so we stopped to keep you safe."
           }
         }
       }
@@ -790,13 +758,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "La session n'a pas pu être enregistrée sur cet appareil."
+            "value": "Impossible de vous garder connecté sur cet appareil. Réessayez ; si cela continue, redémarrez l’appareil."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The session could not be saved on this device."
+            "value": "We couldn’t keep you signed in on this device. Try again; if it keeps happening, restart your device."
           }
         }
       }
@@ -822,13 +790,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Vous êtes déconnecté, mais la session n'a pas pu être effacée de cet appareil. Kodera réessaiera au prochain lancement et ne la rouvrira pas."
+            "value": "Vous êtes déconnecté. Kodera finira de nettoyer cet appareil au prochain lancement."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "You are signed out, but the session could not be erased from this device. Kodera will try again at the next launch and will not reopen it."
+            "value": "You’re signed out. Kodera will finish clearing this device next time it opens."
           }
         }
       }
@@ -838,13 +806,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Connexion active"
+            "value": "Vous"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Signed in"
+            "value": "You"
           }
         }
       }
@@ -854,13 +822,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Reprise de votre session…"
+            "value": "Ouverture de Kodera…"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Resuming your session…"
+            "value": "Opening Kodera…"
           }
         }
       }
@@ -902,13 +870,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Organisation"
+            "value": "Espace"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Organisation"
+            "value": "Workspace"
           }
         }
       }
@@ -950,13 +918,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Vous n'avez pas encore accès à une organisation. Si l'on vous a demandé d'en configurer une, terminez sur le web, puis vérifiez à nouveau ici."
+            "value": "Vous n’avez pas encore d’espace. Si l’on vous a demandé d’en créer un, terminez sur le web, puis revenez ici."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "You don't have access to an organisation yet. If you were asked to set one up, finish on the web, then check again here."
+            "value": "You don’t have a workspace yet. If you were asked to set one up, finish on the web, then come back here."
           }
         }
       }
@@ -982,13 +950,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Vérifie si votre accès à une organisation est prêt."
+            "value": "Vérifie si votre espace est prêt."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Checks whether your access to an organisation is ready."
+            "value": "Checks whether your workspace is ready."
           }
         }
       }
@@ -1030,29 +998,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canaux de l’organisation"
+            "value": "Salons"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Organisation channels"
-          }
-        }
-      }
-    },
-    "workspace.readonly_hint": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Les canaux sont présentés à titre informatif. Cette version ne permet pas de les ouvrir."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Channels are shown for information. This version cannot open them."
+            "value": "Channels"
           }
         }
       }
@@ -1062,13 +1014,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Chargement des informations de l’organisation…"
+            "value": "Chargement des salons…"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Loading organisation information…"
+            "value": "Loading channels…"
           }
         }
       }
@@ -1078,13 +1030,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Les canaux ne sont pas encore configurés pour cette organisation."
+            "value": "Les salons de cet espace ne sont pas encore prêts."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Channels have not been set up for this organisation yet."
+            "value": "This workspace’s channels aren’t ready yet."
           }
         }
       }
@@ -1094,13 +1046,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aucun canal n’est affiché pour votre compte."
+            "value": "Aucun salon pour le moment."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No channels are shown for your account."
+            "value": "No channels yet."
           }
         }
       }
@@ -1110,13 +1062,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Les informations de cette organisation ne peuvent pas être affichées."
+            "value": "Vous n’avez plus accès à cet espace."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Information for this organisation cannot be displayed."
+            "value": "You no longer have access to this workspace."
           }
         }
       }
@@ -1126,13 +1078,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Les informations de l’organisation ne peuvent pas être chargées pour le moment. Réessayez plus tard."
+            "value": "Impossible de charger les salons pour le moment. Réessayez plus tard."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Organisation information cannot be loaded right now. Try again later."
+            "value": "Can’t load channels right now. Try again later."
           }
         }
       }
@@ -1142,13 +1094,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "La connexion au service n’a pas pu être établie. Vous pouvez réessayer."
+            "value": "Connexion impossible. Vérifiez votre réseau, puis réessayez."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "A connection to the service could not be established. You can try again."
+            "value": "Can’t connect. Check your network, then try again."
           }
         }
       }
@@ -1158,13 +1110,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "La réponse du service ne peut pas être utilisée. Vous pouvez réessayer."
+            "value": "Un problème est survenu de notre côté. Réessayez dans un instant."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "The service response cannot be used. You can try again."
+            "value": "Something went wrong on our side. Try again in a moment."
           }
         }
       }
@@ -1174,29 +1126,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Vérifie votre accès puis recharge les informations de l’organisation."
+            "value": "Recharge la liste des salons."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Checks your access, then reloads organisation information."
-          }
-        }
-      }
-    },
-    "workspace.updated": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Informations de l’organisation mises à jour."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Organisation information updated."
+            "value": "Reloads the channel list."
           }
         }
       }
@@ -1206,13 +1142,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Configuration en attente"
+            "value": "Votre espace est en préparation."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Setup pending"
+            "value": "Your workspace is being set up."
           }
         }
       }
@@ -1222,13 +1158,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Configuration en cours"
+            "value": "Préparation de votre espace…"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Setup in progress"
+            "value": "Setting up your workspace…"
           }
         }
       }
@@ -1238,13 +1174,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "La configuration n’a pas abouti."
+            "value": "La préparation de votre espace n’a pas abouti. Contactez son administrateur."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Setup did not complete."
+            "value": "Your workspace couldn’t be set up. Contact its admin."
           }
         }
       }
@@ -1254,7 +1190,7 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Autres canaux"
+            "value": "Autres salons"
           }
         },
         "en": {
@@ -1265,34 +1201,18 @@
         }
       }
     },
-    "workspace.channel_text": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Canal de discussion"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Text channel"
-          }
-        }
-      }
-    },
     "workspace.channel_audio": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canal audio"
+            "value": "Salon vocal"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Audio channel"
+            "value": "Voice channel"
           }
         }
       }
@@ -1302,29 +1222,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Salle en attente de préparation"
+            "value": "Bientôt disponible"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Room awaiting preparation"
-          }
-        }
-      }
-    },
-    "workspace.room_ready": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Salle associée"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Room linked"
+            "value": "Available soon"
           }
         }
       }
@@ -1334,13 +1238,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "La préparation de la salle n’a pas abouti."
+            "value": "Indisponible"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Room preparation did not complete."
+            "value": "Unavailable"
           }
         }
       }
@@ -1357,166 +1261,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Archived"
-          }
-        }
-      }
-    },
-    "proximity.title": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "#proximité"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "#proximity"
-          }
-        }
-      }
-    },
-    "proximity.unprovisioned": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Transmission locale non configurée"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Local transmission is not configured"
-          }
-        }
-      }
-    },
-    "proximity.description": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Vous pouvez préparer un pointage sur cet appareil. Le pointage est volontaire et s’affiche sous un pseudonyme, jamais sous votre nom. Les clés de votre organisation et le transport de proximité ne sont pas encore configurés dans cette application."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "You can prepare a check-in on this device. A check-in is voluntary and shown under a pseudonym, never your name. Your organisation’s keys and proximity transport are not configured in this app yet."
-          }
-        }
-      }
-    },
-    "proximity.local_draft": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Brouillon local"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Local draft"
-          }
-        }
-      }
-    },
-    "proximity.not_sent": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ce pointage reste sur cet écran. Il n’est pas transmis et sa réception n’est pas confirmée."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "This check-in stays on this screen. It is not transmitted and receipt is not confirmed."
-          }
-        }
-      }
-    },
-    "proximity.prepare": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Préparer un pointage"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Prepare a check-in"
-          }
-        }
-      }
-    },
-    "proximity.cancel": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Annuler"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Cancel"
-          }
-        }
-      }
-    },
-    "proximity.safe": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "En sécurité"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Safe"
-          }
-        }
-      }
-    },
-    "proximity.need_assistance": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Besoin d’aide"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Need assistance"
-          }
-        }
-      }
-    },
-    "proximity.muster_point": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Point de rassemblement"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Muster point"
           }
         }
       }
@@ -3425,374 +3169,6 @@
         }
       }
     },
-    "proximity.notice": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "#proximité n’est pas un service d’urgence. En cas d’urgence, appelez le numéro d’urgence de votre pays."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "#proximity is not an emergency service. In an emergency, call your local emergency number."
-          }
-        }
-      }
-    },
-    "community.title": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Espace communautaire Kodera"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Kodera community workspace"
-          }
-        }
-      }
-    },
-    "community.subtitle": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Structure canonique en trois catégories alignée avec le Web et la fédération Matrix."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Canonical three-category structure aligned with Web and Matrix federation."
-          }
-        }
-      }
-    },
-    "community.federated_badge": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Partenaire fédéré"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Federated partner"
-          }
-        }
-      }
-    },
-    "community.audience_public": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ouvert à tous · Discussions publiques et entraide"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open to everyone · Public discussion and peer support"
-          }
-        }
-      }
-    },
-    "community.audience_core": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Équipe interne · Ingénierie, produit et exploitation"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Core team · Engineering, product, and operations"
-          }
-        }
-      }
-    },
-    "community.audience_partners": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Organisations partenaires · Salons partagés en fédération"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Partner organisations · Shared federated rooms"
-          }
-        }
-      }
-    },
-    "community.topic_general": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Discussions générales de la communauté."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "General community discussion."
-          }
-        }
-      }
-    },
-    "community.topic_arrivals": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bienvenue aux nouveaux membres et présentations."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Welcome new members and introduce yourself."
-          }
-        }
-      }
-    },
-    "community.topic_git_tracker": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Activité vérifiée des dépôts."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Verified repository activity."
-          }
-        }
-      }
-    },
-    "community.topic_releases": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Versions, notes de publication et jalons produit"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Releases, changelogs, and product milestones"
-          }
-        }
-      }
-    },
-    "community.topic_developers": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Architecture, API, SDK et contributions"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Architecture, APIs, SDKs, and contributions"
-          }
-        }
-      }
-    },
-    "community.topic_support": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Questions d’installation, dépannage et entraide"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Setup questions, troubleshooting, and peer help"
-          }
-        }
-      }
-    },
-    "community.topic_extensions": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connecteurs, webhooks, bots et intégrations Matrix"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connectors, webhooks, bots, and Matrix integrations"
-          }
-        }
-      }
-    },
-    "community.topic_self_host": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Déploiement Docker, Helm, fédération et durcissement"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Docker, Helm, federation, and security hardening"
-          }
-        }
-      }
-    },
-    "community.topic_show_tell": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Démonstrations, retours d’usage et prototypes"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Demos, field reports, and community prototypes"
-          }
-        }
-      }
-    },
-    "community.topic_office": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Rendez-vous audio hebdomadaire avec l’équipe"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Weekly live audio session with the engineering team"
-          }
-        }
-      }
-    },
-    "community.topic_engineering": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Coordination technique quotidienne et revues"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Daily engineering coordination and code reviews"
-          }
-        }
-      }
-    },
-    "community.topic_strategy": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Feuille de route produit et priorités d’architecture"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Product roadmap and architectural priorities"
-          }
-        }
-      }
-    },
-    "community.topic_operations": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Exploitation, astreinte et santé des services"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Operations, on-call rotation, and service health"
-          }
-        }
-      }
-    },
-    "community.topic_partner_onboarding": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Accueil dédié et cadrage technique inter-organisations"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Dedicated onboarding and cross-organisation alignment"
-          }
-        }
-      }
-    },
-    "community.topic_partner_feedback": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Retours terrain directs avec les équipes partenaires"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Direct field feedback with federated partner teams"
-          }
-        }
-      }
-    },
-    "invite.open_button": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Inviter"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Invite"
-          }
-        }
-      }
-    },
     "invite.title": {
       "localizations": {
         "fr": {
@@ -4385,274 +3761,18 @@
         }
       }
     },
-    "proximity.online_lane_title": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Canal Matrix en ligne"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Online Matrix room relay"
-          }
-        }
-      }
-    },
-    "proximity.online_disconnected": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Aucun relais Matrix en ligne connecté dans cette version"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No online Matrix room relay connected in this build"
-          }
-        }
-      }
-    },
-    "proximity.online_connected": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Salon Matrix en ligne synchronisé"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Online Matrix room synchronized"
-          }
-        }
-      }
-    },
-    "proximity.online_lane_note": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Les messages Matrix passent par le serveur de l’organisation lorsqu’une connexion réseau est disponible."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Matrix room updates travel through the organisation homeserver when network connectivity is available."
-          }
-        }
-      }
-    },
-    "proximity.ble_lane_title": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Radio locale Bluetooth (#proximité v2)"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Local BLE radio (#proximity v2)"
-          }
-        }
-      }
-    },
-    "proximity.duty_cycle_disclosure": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Balises tournantes de 27 octets (fenêtre de 5 min, écoute max 10 s suivie de 50 s de pause, arrêt automatique en mode économie d’énergie ou batterie sous 15 %)."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "27-byte rotating beacons (5 min window, max 10 s scan followed by 50 s cooldown, auto-paused in Low Power Mode or below 15% battery)."
-          }
-        }
-      }
-    },
-    "proximity.ble_no_verified_delivery": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Aucune trame radio locale vérifiée n’a été émise ni reçue sur cet appareil."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "No verified local radio frame has been emitted or received on this device."
-          }
-        }
-      }
-    },
-    "proximity.consent_opt_in": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Autoriser la radio locale pendant l’ouverture à l’écran"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Allow local BLE radio while active on screen"
-          }
-        }
-      }
-    },
-    "proximity.consent_revoke": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Couper l’autorisation radio locale"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Revoke local BLE radio consent"
-          }
-        }
-      }
-    },
-    "proximity.ble_status_unprovisioned": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Consentement accordé · Adaptateur radio matériel non provisionné"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Consent granted · Hardware BLE radio adapter not provisioned"
-          }
-        }
-      }
-    },
-    "proximity.ble_status_awaiting_consent": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "En attente d’un accord explicite à l’écran avant toute activité Bluetooth"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Awaiting explicit on-screen opt-in before any BLE radio activity"
-          }
-        }
-      }
-    },
-    "proximity.ble_status_suspended_background": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Suspendu automatiquement lorsque l’application passe en veille"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Automatically suspended while the app is not active on screen"
-          }
-        }
-      }
-    },
-    "proximity.ble_status_battery_paused": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Suspendu pour préserver la batterie (mode économie d’énergie ou charge insuffisante)"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Paused to preserve battery (Low Power Mode or low charge)"
-          }
-        }
-      }
-    },
-    "proximity.ble_status_duty_throttled": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Temporisé par le quota radio de la fenêtre courante"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Throttled by the current scan and broadcast duty-cycle window"
-          }
-        }
-      }
-    },
-    "proximity.ble_status_scanning": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Fenêtre d’écoute Bluetooth active"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Bounded BLE scan window active"
-          }
-        }
-      }
-    },
-    "proximity.ble_status_ready": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Radio locale prête pour les balises #proximité v2"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Local BLE radio ready for #proximity v2 beacons"
-          }
-        }
-      }
-    },
     "proximity.voluntary_title": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Radar #proximité volontaire"
+            "value": "Autour de moi"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Voluntary #proximity radar"
+            "value": "Around me"
           }
         }
       }
@@ -4662,13 +3782,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Activation volontaire sur écran actif · jeton radio et réseau local rotatif (15 min) · aucune coordonnée GPS · expiration automatique."
+            "value": "Visible seulement quand vous l’activez. Sans GPS. S’arrête tout seul."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Voluntary foreground opt-in · 15-minute rotating radio and LAN token · zero GPS coordinates · automatic expiry."
+            "value": "Only visible when you turn it on. No GPS. Turns off by itself."
           }
         }
       }
@@ -4785,50 +3905,18 @@
         }
       }
     },
-    "proximity.voluntary_consent_grant": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Autoriser la radio locale sur écran actif"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Allow foreground local radio"
-          }
-        }
-      }
-    },
-    "proximity.voluntary_start": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Rejoindre #proximité"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Join #proximity"
-          }
-        }
-      }
-    },
     "proximity.voluntary_leave": {
       "localizations": {
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Quitter Proximity"
+            "value": "Ne plus être visible"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Leave Proximity"
+            "value": "Stop being visible"
           }
         }
       }
@@ -4838,13 +3926,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Balise éphémère active"
+            "value": "Vous êtes visible"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ephemeral beacon active"
+            "value": "You’re visible"
           }
         }
       }
@@ -4854,13 +3942,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Radio locale coupée"
+            "value": "Vous n’êtes pas visible"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Local radio off"
+            "value": "You’re not visible"
           }
         }
       }
@@ -4870,13 +3958,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Pairs à proximité"
+            "value": "Personnes autour de vous"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nearby peers"
+            "value": "People around you"
           }
         }
       }
@@ -4886,13 +3974,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Aucun pair détecté dans ce périmètre pour le moment."
+            "value": "Personne autour de vous pour l’instant."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "No nearby peers detected in this scope yet."
+            "value": "No one around you yet."
           }
         }
       }
@@ -4902,13 +3990,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Très proche (BLE)"
+            "value": "Tout près"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Immediate (BLE)"
+            "value": "Very close"
           }
         }
       }
@@ -4918,13 +4006,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Proche (BLE)"
+            "value": "Proche"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Near (BLE)"
+            "value": "Near"
           }
         }
       }
@@ -4934,13 +4022,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Alentours (BLE)"
+            "value": "Plus loin"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ambient (BLE)"
+            "value": "Further away"
           }
         }
       }
@@ -4950,13 +4038,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "LAN mDNS/QUIC"
+            "value": "Même réseau"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "LAN mDNS/QUIC"
+            "value": "Same network"
           }
         }
       }
@@ -4966,13 +4054,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enregistré"
+            "value": "Visible"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Checked in"
+            "value": "Visible"
           }
         }
       }
@@ -4982,13 +4070,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Visible sous votre pseudonyme d’espace par les membres enregistrés."
+            "value": "Seules les personnes visibles autour de vous la voient."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Shown under your workspace pseudonym to checked-in members."
+            "value": "Only people who are visible around you can see it."
           }
         }
       }
@@ -4998,13 +4086,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "L’espace termine son initialisation avant d’activer #proximity."
+            "value": "Votre espace est encore en préparation. Réessayez dans quelques minutes."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Workspace setup must finish before activating #proximity."
+            "value": "Your workspace is still being set up. Try again in a few minutes."
           }
         }
       }
@@ -5014,29 +4102,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Salon #proximity"
+            "value": "Ouvrir #proximity"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "#proximity room"
-          }
-        }
-      }
-    },
-    "proximity.voluntary_start_call": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Salon vocal"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Audio room"
+            "value": "Open #proximity"
           }
         }
       }
@@ -5046,13 +4118,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Préparation de votre participation…"
+            "value": "Activation…"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Preparing your check-in…"
+            "value": "Turning on…"
           }
         }
       }
@@ -5062,45 +4134,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "La détection de proximité est indisponible. Vérifiez vos autorisations et réessayez."
+            "value": "Autour de moi n’a pas pu démarrer. Réessayez."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Nearby discovery is unavailable. Check your permissions and try again."
-          }
-        }
-      }
-    },
-    "workspace.open_channel_hint": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Touchez un canal actif pour ouvrir sa discussion Matrix en direct."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Tap an active channel to open its live Matrix conversation."
-          }
-        }
-      }
-    },
-    "workspace.open_channel_action": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ouvrir"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Open"
+            "value": "Around me couldn’t start. Try again."
           }
         }
       }
@@ -5110,29 +4150,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Canaux"
+            "value": "Salons"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
             "value": "Channels"
-          }
-        }
-      }
-    },
-    "conversation.companion_audio_badge": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Salon écrit associé au canal audio"
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Companion text chat for audio channel"
           }
         }
       }
@@ -5350,13 +4374,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Sélectionnée"
+            "value": "Vous avez réagi"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Selected"
+            "value": "You reacted"
           }
         }
       }
@@ -5366,13 +4390,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Non sélectionnée"
+            "value": "Vous n’avez pas réagi"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Not selected"
+            "value": "You haven’t reacted"
           }
         }
       }
@@ -5414,13 +4438,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Message retiré"
+            "value": "Message supprimé"
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Message removed"
+            "value": "Message deleted"
           }
         }
       }
@@ -5437,22 +4461,6 @@
           "stringUnit": {
             "state": "translated",
             "value": "Sending…"
-          }
-        }
-      }
-    },
-    "conversation.delivery_failed": {
-      "localizations": {
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Échec de l’envoi. Touchez pour réessayer."
-          }
-        },
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Not sent. Tap to retry."
           }
         }
       }
@@ -5622,13 +4630,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Enter Kodera Community"
+            "value": "Join the Kodera community"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Entrer dans Kodera Community"
+            "value": "Rejoindre la communauté Kodera"
           }
         }
       }
@@ -5638,13 +4646,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Signs you in to Kodera Community with your account."
+            "value": "Secure sign-in on kodera.io."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Vous connecte à Kodera Community avec votre compte."
+            "value": "Connexion sécurisée sur kodera.io."
           }
         }
       }
@@ -5654,13 +4662,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Create a Community account"
+            "value": "Create an account"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Créer un compte Community"
+            "value": "Créer un compte"
           }
         }
       }
@@ -5670,29 +4678,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Opens Kodera Community account creation directly."
+            "value": "Opens account creation in the browser."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ouvre directement la création d’un compte Kodera Community."
-          }
-        }
-      }
-    },
-    "welcome.community_connecting": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connecting…"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Connexion en cours…"
+            "value": "Ouvre la création de compte dans le navigateur."
           }
         }
       }
@@ -5708,7 +4700,7 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Rejoindre une autre organisation"
+            "value": "Rejoindre un autre espace"
           }
         }
       }
@@ -5718,13 +4710,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Search by identifier, workspace address or work email."
+            "value": "With the workspace address or your work email."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Recherche par identifiant, adresse de l’espace ou e-mail professionnel."
+            "value": "Avec l’adresse de l’espace ou votre e-mail pro."
           }
         }
       }
@@ -5734,13 +4726,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Recognised identifier:"
+            "value": "Workspace:"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Identifiant reconnu :"
+            "value": "Espace :"
           }
         }
       }
@@ -5761,66 +4753,18 @@
         }
       }
     },
-    "proximity.voluntary_live_ready": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Ready"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Prêt"
-          }
-        }
-      }
-    },
-    "proximity.voluntary_ble_badge": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "BLE"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "BLE"
-          }
-        }
-      }
-    },
-    "proximity.voluntary_workspace_badge": {
-      "localizations": {
-        "en": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Workspace"
-          }
-        },
-        "fr": {
-          "stringUnit": {
-            "state": "translated",
-            "value": "Espace"
-          }
-        }
-      }
-    },
     "proximity.voluntary_activate": {
       "localizations": {
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turn on my #proximity presence"
+            "value": "Become visible"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Activer ma présence #proximity"
+            "value": "Devenir visible"
           }
         }
       }
@@ -5830,13 +4774,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Allows the local radio while the screen is on, then joins #proximity under a workspace pseudonym and shares any note with checked-in members."
+            "value": "Members of your workspace nearby can see you for the time you chose."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Autorise la radio locale tant que l’écran est actif, puis rejoint #proximity sous un pseudonyme d’espace en partageant votre note éventuelle avec les membres enregistrés."
+            "value": "Les membres de votre espace autour de vous vous voient pendant la durée choisie."
           }
         }
       }
@@ -5846,13 +4790,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Turns the local radio off at once and clears detected peers."
+            "value": "Removes you from everyone’s list right away."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Coupe immédiatement la radio locale et efface les pairs détectés."
+            "value": "Vous disparaissez tout de suite de la liste des autres."
           }
         }
       }
@@ -5878,13 +4822,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Proximity"
+            "value": "Around me"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Proximity"
+            "value": "Autour de moi"
           }
         }
       }
@@ -5894,13 +4838,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Profile"
+            "value": "You"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Profil"
+            "value": "Vous"
           }
         }
       }
@@ -5910,13 +4854,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Refresh organisation"
+            "value": "Refresh"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Actualiser l’organisation"
+            "value": "Actualiser"
           }
         }
       }
@@ -5926,13 +4870,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "#proximity"
+            "value": "Around me"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "#proximity"
+            "value": "Autour de moi"
           }
         }
       }
@@ -5942,13 +4886,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Opens the Proximity tab."
+            "value": "Opens Around me."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Ouvre l’onglet Proximity."
+            "value": "Ouvre Autour de moi."
           }
         }
       }
@@ -5974,13 +4918,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Presence on · looking for peers"
+            "value": "You’re visible"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Présence active · recherche de pairs"
+            "value": "Vous êtes visible"
           }
         }
       }
@@ -5990,13 +4934,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Presence on · peers nearby"
+            "value": "You’re visible · people around you"
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Présence active · pairs à proximité"
+            "value": "Vous êtes visible · des personnes autour de vous"
           }
         }
       }

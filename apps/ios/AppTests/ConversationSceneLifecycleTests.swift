@@ -401,10 +401,10 @@ final class ConversationSceneLifecycleTests: XCTestCase {
                                                     "en": "Connection lost. Retrying…"],
             "conversation.empty_timeline": ["fr": "Aucun message dans ce salon pour l’instant.",
                                             "en": "No messages in this channel yet."],
-            "conversation.delivery_failed": ["fr": "Échec de l’envoi. Touchez pour réessayer.",
-                                             "en": "Not sent. Tap to retry."],
+            "conversation.status_secure_transport_required": ["fr": "L’envoi n’est pas encore possible ici sur mobile.",
+                                                              "en": "You can’t send messages here on mobile yet."],
         ]
-        let shown = Array(table.keys) + ["conversation.status_secure_transport_required", "conversation.sync_refresh"]
+        let shown = Array(table.keys) + ["conversation.sync_refresh"]
         for language in ["fr", "en"] {
             let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"), language)
             let bundle = try XCTUnwrap(Bundle(path: path))

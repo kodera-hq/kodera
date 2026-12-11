@@ -739,15 +739,33 @@ final class Wave5ParitySurfaceTests: XCTestCase {
         XCTAssertFalse(model.quickEntryBusy)
     }
 
-    func testOnboardingAndShellCopyResolvesInBothLanguages() {
-        let keys = [
-            "welcome.community_title", "welcome.community_subtitle", "welcome.community_enter",
-            "welcome.community_enter_hint", "welcome.community_create", "welcome.community_create_hint",
-            "welcome.community_connecting", "welcome.other_workspace", "welcome.other_workspace_hint",
-            "organisation.resolved_label",
+    /// The entry and shell copy, as p0-copy rewrote it (docs/mobile/specs/p0-copy-table.csv), read from the built bundles.
+    func testOnboardingAndShellCopyResolvesInBothLanguages() throws {
+        let expected: [String: (fr: String, en: String)] = [
+            "welcome.community_title": ("Kodera Community", "Kodera Community"),
+            "welcome.community_subtitle": ("L’espace ouvert pour découvrir Kodera et échanger avec l’équipe et les autres membres.",
+                                           "The open space to discover Kodera and talk with the team and other members."),
+            "welcome.community_enter": ("Rejoindre la communauté Kodera", "Join the Kodera community"),
+            "welcome.community_enter_hint": ("Connexion sécurisée sur kodera.io.", "Secure sign-in on kodera.io."),
+            "welcome.community_create": ("Créer un compte", "Create an account"),
+            "welcome.community_create_hint": ("Ouvre la création de compte dans le navigateur.", "Opens account creation in the browser."),
+            "welcome.other_workspace": ("Rejoindre un autre espace", "Join another workspace"),
+            "welcome.other_workspace_hint": ("Avec l’adresse de l’espace ou votre e-mail pro.", "With the workspace address or your work email."),
+            "organisation.resolved_label": ("Espace :", "Workspace:"),
+            "workspace.title": ("Salons", "Channels"),
+            "workspace.tab_channels": ("Salons", "Channels"),
+            "workspace.tab_proximity": ("Autour de moi", "Around me"),
+            "workspace.tab_profile": ("Vous", "You"),
+            "session.title": ("Vous", "You"),
+            "proximity.voluntary_title": ("Autour de moi", "Around me"),
         ]
-        for key in keys {
-            XCTAssertNotEqual(NSLocalizedString(key, comment: ""), key, "Missing localization in bundle for \(key)")
+        for language in ["fr", "en"] {
+            let path = try XCTUnwrap(Bundle.main.path(forResource: language, ofType: "lproj"), "no \(language).lproj")
+            let bundle = try XCTUnwrap(Bundle(path: path))
+            for (key, values) in expected {
+                let want = language == "fr" ? values.fr : values.en
+                XCTAssertEqual(bundle.localizedString(forKey: key, value: nil, table: nil), want, "\(language) \(key)")
+            }
         }
     }
 
