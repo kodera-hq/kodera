@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use plain, consistent French and English across entry, channels, conversations and Around me; remove obsolete labels and refuse unreferenced catalogue keys.
+
 - Explain workspace loading and access problems before showing tabs, keep the workspace visible during rechecks, and keep sign-out visible at large text sizes.
 - Replace nearby-person actions with one entry for the available proximity channel, without opening an unrelated channel.
 - Restart slow workspace checks immediately, clear previous workspace details when switching, and keep Profile and Around me steady during rechecks.

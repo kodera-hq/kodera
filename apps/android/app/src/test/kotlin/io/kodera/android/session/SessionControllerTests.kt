@@ -1897,7 +1897,7 @@ class SessionControllerTests {
             assertEquals(snapshot, (f.controller.workspace as WorkspaceViewState.Loaded).snapshot)
             f.controller.close()
         }
-        assertEquals(R.string.workspace_room_ready, workspaceRoomLabel(ChannelRoomState.READY))
+        assertNull(workspaceRoomLabel(ChannelRoomState.READY))
         assertEquals(R.string.workspace_room_pending, workspaceRoomLabel(ChannelRoomState.PENDING))
         assertEquals(R.string.workspace_room_failed, workspaceRoomLabel(ChannelRoomState.FAILED))
     }

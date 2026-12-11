@@ -137,3 +137,94 @@ class ProximityPeopleSnapshotTests : DebugComposeTest() {
         compose.runOnIdle { radio.close() }
     }
 }
+
+/** Main-screen copy rendered with local fixtures and no sign-in. */
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36], qualifiers = "fr-w393dp-h852dp-night-xxhdpi")
+@GraphicsMode(GraphicsMode.Mode.NATIVE)
+@OptIn(com.github.takahirom.roborazzi.ExperimentalRoborazziApi::class)
+class CopyReviewSnapshotTests : DebugComposeTest() {
+    @Test @Config(qualifiers = "fr-w393dp-h852dp-night-xxhdpi")
+    fun frenchDark() = screens("fr", large = false)
+    @Test @Config(qualifiers = "en-w393dp-h852dp-night-xxhdpi")
+    fun englishDark() = screens("en", large = false)
+    @Test @Config(qualifiers = "fr-w393dp-h852dp-night-xxhdpi", fontScale = 2f)
+    fun frenchLarge() = screens("fr", large = true)
+    @Test @Config(qualifiers = "en-w393dp-h852dp-night-xxhdpi", fontScale = 2f)
+    fun englishLarge() = screens("en", large = true)
+
+    private fun screens(language: String, large: Boolean) {
+        var screen by mutableStateOf(if (large) "shell" else "entry")
+        val radio = VoluntaryProximitySessionController(
+            object : ProximityBleRadioDriver {
+                override var onPeerTokenObserved: ((ByteArray, Int) -> Unit)? = null
+                override fun startAdvertisingAndScanning(ephemeralToken: ByteArray) {}
+                override fun stopAll() {}
+            }, object : ProximityNsdMdnsDriver {
+                override var onPeerTxtObserved: ((Map<String, String>) -> Unit)? = null
+                override fun startAdvertisingAndDiscovery(attributes: Map<String, String>, quicPort: Int) {}
+                override fun stopAll() {}
+            }, RuntimeProximityPermissionChecker({ 33 }, { true }),
+            timer = ProximitySessionTimer { AutoCloseable {} })
+        val conversation = ChannelConversationController(
+            ChannelConversationScope("organisation", "channel", "general", "",
+                io.kodera.android.domain.ChannelKind.TEXT,
+                io.kodera.android.domain.ChannelRoomState.READY, false), ConversationCallTransport())
+        conversation.bootstrap()
+        compose.setContent {
+            assertEquals(if (large) 2f else 1f, LocalDensity.current.fontScale)
+            KoderaTheme(themeOverride = RootTheme) {
+                Surface(color = LocalKoderaPalette.current.page) {
+                    Box(Modifier.fillMaxSize().testTag("copy-screen")) {
+                        when (screen) {
+                            "entry" -> io.kodera.android.entry.OrganisationEntryScreen(
+                                state = io.kodera.android.entry.OrganisationEntryState(),
+                                onSlugChanged = {}, onLookup = {}, onClear = {}, onCancel = {}, onSelect = {})
+                            "conversation" -> ChannelConversationScreen(conversation, onBack = {})
+                            else -> SignedInScreen(blockingMember, blockingWorkspace(), {}, {}, {}, {},
+                                voluntaryProximityController = radio, onActivateProximity = {},
+                                onOpenChannel = { _, _ -> screen = "conversation" })
+                        }
+                    }
+                }
+            }
+        }
+        fun capture(name: String) {
+            // Settle finite transitions; semantic clicks avoid transient touch indications.
+            compose.mainClock.advanceTimeBy(1_000L)
+            compose.waitForIdle()
+            SnapshotReference.capture("p0-copy-android-$name-$language-${if (large) "large" else "dark"}",
+                RoborazziOptions(compareOptions = RoborazziOptions.CompareOptions(changeThreshold = 0f).copy(
+                    // Comparison reports must not depend on the desktop font service.
+                    comparisonStyle = RoborazziOptions.CompareOptions.ComparisonStyle.Grid(hasLabel = false)))) { path, options ->
+                compose.onNodeWithTag("copy-screen").captureRoboImage(filePath = path.path, roborazziOptions = options)
+            }
+        }
+        val resources = org.robolectric.RuntimeEnvironment.getApplication().resources
+        if (!large) {
+            assertEquals(if (language == "fr") "Rejoindre la communauté Kodera" else "Join the Kodera community",
+                resources.getString(R.string.welcome_community_enter))
+            compose.onNodeWithText(resources.getString(R.string.welcome_community_enter)).assertIsDisplayed()
+            capture("entry")
+            compose.runOnIdle { screen = "shell" }
+        }
+        compose.onNodeWithText("General").assertIsDisplayed()
+        compose.onNodeWithText(if (language == "fr") "Salle associée" else "Room linked").assertDoesNotExist()
+        capture("channels")
+        if (!large) {
+            compose.onNodeWithText("General").performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick) { it() }
+            compose.onNodeWithText(resources.getString(R.string.conversation_empty_timeline)).assertIsDisplayed()
+            capture("conversation")
+            compose.runOnIdle { screen = "shell" }
+            compose.onNode(hasText(resources.getString(R.string.workspace_tab_proximity)) and SemanticsMatcher.expectValue(
+                androidx.compose.ui.semantics.SemanticsProperties.Role, androidx.compose.ui.semantics.Role.Tab)).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick) { it() }
+            compose.onNodeWithText(resources.getString(R.string.proximity_voluntary_activate)).assertIsDisplayed()
+            capture("around-me")
+            compose.onNode(hasText(resources.getString(R.string.workspace_tab_profile)) and SemanticsMatcher.expectValue(
+                androidx.compose.ui.semantics.SemanticsProperties.Role, androidx.compose.ui.semantics.Role.Tab)).performSemanticsAction(androidx.compose.ui.semantics.SemanticsActions.OnClick) { it() }
+            compose.onNodeWithText(resources.getString(R.string.session_sign_out)).assertIsDisplayed()
+            capture("you")
+        }
+        compose.runOnIdle { conversation.clear(); radio.close() }
+    }
+}

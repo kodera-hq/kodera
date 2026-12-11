@@ -1113,13 +1113,6 @@ private fun ConversationTopBar(
                 )
             }
         }
-        if (controller.scope.kind == ChannelKind.AUDIO) {
-            CielBadgePill(
-                label = stringResource(R.string.conversation_companion_audio_badge),
-                containerColor = palette.tag2Bg,
-                contentColor = palette.tag2Fg,
-            )
-        }
         if (controller.scope.channelTopic.isNotEmpty()) {
             Text(
                 text = controller.scope.channelTopic,
