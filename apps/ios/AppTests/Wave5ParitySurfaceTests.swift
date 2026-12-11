@@ -443,7 +443,7 @@ final class Wave5ParitySurfaceTests: XCTestCase {
 
         let oidcStore = InMemoryTokenStore()
         let vaultKeyStore = FaultyVaultTokenStore()
-        let vaultSealedStore = InMemoryTokenStore()
+        let vaultSealedStore = FaultyVaultTokenStore()
         let vault = KeychainSessionVault(keyStore: vaultKeyStore, sealedStore: vaultSealedStore)
 
         let appConfig = AppConfiguration.read({ key in
@@ -526,6 +526,16 @@ final class Wave5ParitySurfaceTests: XCTestCase {
 
         let channel = try XCTUnwrap(snapshot.categories.first?.channels.first)
 
+        model.openChannel(channel, organisationId: orgId)
+        let unreadable = try XCTUnwrap(model.activeConversation)
+        XCTAssertTrue(unreadable.hasLiveTransport)
+        vaultSealedStore.failReads = true
+        await unreadable.bootstrap()
+        XCTAssertTrue(unreadable.loadFailed)
+        XCTAssertNil(scenario.lastMatrixLoginType)
+        vaultSealedStore.failReads = false
+        model.closeChannel()
+
         // 1. Regression (Items 1 & 2): MemberProfile.id != oidcSubject; if Synapse returns `@<MemberProfile.id>:...`,
         // login MUST immediately call `/_matrix/client/v3/logout` and fail closed!
         scenario.returnMismatchedMemberPersonIdNextLogin = true
@@ -594,6 +604,19 @@ final class Wave5ParitySurfaceTests: XCTestCase {
         XCTAssertEqual(beforeSwitch.installationId, afterSwitch.installationId)
         XCTAssertEqual(afterSwitch.session?.deviceId, beforeSwitch.session?.deviceId)
 
+        // A refresh committed after constructing the transport must serve its first request.
+        model.openChannel(channel, organisationId: orgId)
+        let reopened = try XCTUnwrap(model.activeConversation)
+        let previous = try XCTUnwrap(afterSwitch.session)
+        let rotated = try PersistedMatrixSession(homeserverOrigin: previous.homeserverOrigin,
+            serverName: account.serverName, userId: account.userId, deviceId: previous.deviceId,
+            accessToken: "fixture-rotation", refreshToken: previous.refreshToken)
+        XCTAssertTrue(try vault.sealIfActive(rotated.encodeVaultData(), binding: binding) { true })
+        await reopened.bootstrap()
+        XCTAssertFalse(reopened.loadFailed)
+        XCTAssertEqual(scenario.directoryAuthorization, "Bearer fixture-rotation")
+        model.closeChannel()
+
         // Register payload-free push wakeup and verify strict 4-key JSON body (`platform: "ios"`, no `surface`).
         let pushDeviceId = "01935800-0000-7000-8000-000000000777"
         try await model.registerPushWakeup(
@@ -626,7 +649,7 @@ final class Wave5ParitySurfaceTests: XCTestCase {
         XCTAssertEqual(scenario.deletedPushPaths, ["/api/v1/push/subscriptions/\(pushDeviceId)"])
         XCTAssertEqual(scenario.matrixLogoutTokens, [
             "Bearer aaa_bad",
-            "Bearer aaa_ok",
+            "Bearer fixture-rotation",
         ])
         XCTAssertFalse(defaults.bool(forKey: FirstLaunch.markerKey))
 
@@ -798,7 +821,16 @@ private final class FaultyVaultTokenStore: TokenStore, @unchecked Sendable {
     }
     private var _failWipes = false
 
-    func load() throws(TokenStoreFailure) -> Data? { lock.withLock { storage } }
+    private var _failReads = false
+    var failReads: Bool {
+        get { lock.withLock { _failReads } }
+        set { lock.withLock { _failReads = newValue } }
+    }
+
+    func load() throws(TokenStoreFailure) -> Data? {
+        guard !failReads else { throw .keychain(-25_308) }
+        return lock.withLock { storage }
+    }
     func save(_ data: Data) throws(TokenStoreFailure) { lock.withLock { storage = data } }
     func wipe() throws(TokenStoreFailure) {
         let shouldFail = lock.withLock {
@@ -842,6 +874,7 @@ private final class R2CoreProtocolScenario: @unchecked Sendable {
     private var _deletedPushPaths: [String] = []
     private var _lastMatrixLoginType: String?
     private var _matrixLogoutTokens: [String] = []
+    private var _directoryAuthorization: String?
     private var _mismatchNextLogin = false
     private var _workspaceFetchCount = 0
 
@@ -851,6 +884,8 @@ private final class R2CoreProtocolScenario: @unchecked Sendable {
     }
 
     var workspaceFetchCount: Int { lock.withLock { _workspaceFetchCount } }
+    var directoryAuthorization: String? { lock.withLock { _directoryAuthorization } }
+    func recordDirectoryAuthorization(_ value: String?) { lock.withLock { _directoryAuthorization = value } }
     func recordWorkspaceFetch() { lock.withLock { _workspaceFetchCount += 1 } }
 
     var lastPutBodyKeys: [String] { lock.withLock { _lastPutBodyKeys } }
@@ -993,6 +1028,7 @@ private final class R2CoreProtocol: URLProtocol, @unchecked Sendable {
                 responseBody = Data(okJson.utf8)
             }
         } else if method == "GET" && path.hasPrefix("/_matrix/client/v3/directory/room/") {
+            scenario.recordDirectoryAuthorization(request.value(forHTTPHeaderField: "Authorization"))
             status = 200
             responseBody = Data(#"{"room_id":"!general:atelier.kodera.test"}"#.utf8)
         } else if method == "POST" && path.hasPrefix("/_matrix/client/v3/rooms/") && path.hasSuffix("/join") {

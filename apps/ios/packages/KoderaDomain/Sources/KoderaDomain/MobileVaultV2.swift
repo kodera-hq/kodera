@@ -75,12 +75,6 @@ public struct VaultAccount: Hashable, Sendable {
     }
 }
 
-private func canonicalJSON(_ value: some Encodable) throws -> Data {
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-    return try encoder.encode(value)
-}
-
 public struct MatrixSessionRecord: Codable, Sendable {
     public enum Role: String, Codable, Sendable { case app, notifications }
     public let role: Role
@@ -115,7 +109,16 @@ public struct MatrixSessionRecord: Codable, Sendable {
 
     public func encoded() throws -> Data {
         try validate()
-        return try canonicalJSON(self)
+        // Validation restricts every string to visible ASCII. Only tokens admit quotes or backslashes.
+        func escapedToken(_ token: String) -> String {
+            token.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+        }
+        let pushers = pusherIds.map { "\"\($0)\"" }.joined(separator: ",")
+        var json = #"{"access_token":"\#(escapedToken(accessToken))","device_id":"\#(deviceId)""#
+        json += #","homeserver_origin":"\#(homeserverOrigin)","issued_at_ms":\#(issuedAtMs),"pusher_ids":[\#(pushers)]"#
+        if let refreshToken { json += #","refresh_token":"\#(escapedToken(refreshToken))""# }
+        json += #","role":"\#(role.rawValue)"}"#
+        return Data(json.utf8)
     }
 
     public static func decode(_ data: Data) throws -> Self {
@@ -279,9 +282,16 @@ public struct IssuerVaultEntry: Sendable {
     }
 
     public func encoded() throws -> Data {
-        let rows = sessions.map { Row(sealed_hex: KoderaMobileFfiBridge.encodeHex($1), server_name: $0.serverName, user_id: $0.userId) }
-            .sorted { ($0.server_name, $0.user_id) < ($1.server_name, $1.user_id) }
-        return try canonicalJSON(Wire(installation_id: installationId, issuer: issuer, sessions: rows, v: 2))
+        let id = installationId.map { #""installation_id":"\#($0)","# } ?? ""
+        var json = #"{\#(id)"issuer":"\#(issuer)","sessions":["#
+        let ordered = sessions.sorted { ($0.key.serverName, $0.key.userId) < ($1.key.serverName, $1.key.userId) }
+        for (index, pair) in ordered.enumerated() {
+            if index > 0 { json += "," }
+            json += #"{"sealed_hex":"\#(KoderaMobileFfiBridge.encodeHex(pair.value))""#
+            json += #","server_name":"\#(pair.key.serverName)","user_id":"\#(pair.key.userId)"}"#
+        }
+        json += #"],"v":2}"#
+        return Data(json.utf8)
     }
 
     public static func decode(_ data: Data) throws -> Self {

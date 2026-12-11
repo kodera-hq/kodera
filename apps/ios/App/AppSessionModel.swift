@@ -4,6 +4,7 @@ import KoderaAuth
 import KoderaClient
 import KoderaDomain
 import CryptoKit
+import os
 
 /// Whether the member is signed in, and what Core says about them. Authentication tokens stay inside
 /// the sign-in service and Keychain; foreground radio capabilities are volatile and epoch-bounded.
@@ -751,7 +752,7 @@ final class AppSessionModel: ObservableObject {
         let matrixTransport = activeMatrixTransport
         var matrixSessionToLogout = activeMatrixSession
         if matrixSessionToLogout == nil,
-           let binding = vaultBinding(), let restored = try? persistedSession(binding) {
+           let binding = vaultBinding(), let restored = try? Self.persistedSession(sessionVault.open(binding).session, binding: binding) {
             matrixSessionToLogout = restored
         }
         activeMatrixTransport = nil
@@ -967,8 +968,9 @@ final class AppSessionModel: ObservableObject {
         return SessionVaultBinding(issuer: issuer, account: account, organisationId: org.id, deviceId: deviceId)
     }
 
-    private func persistedSession(_ binding: SessionVaultBinding) throws -> PersistedMatrixSession? {
-        guard let record = try sessionVault.open(binding).session else { return nil }
+    private nonisolated static func persistedSession(_ record: MatrixSessionRecord?,
+                                                     binding: SessionVaultBinding) throws -> PersistedMatrixSession? {
+        guard let record else { return nil }
         guard record.role == .app else { throw MatrixClientFailure.protocolViolation }
         return try PersistedMatrixSession(homeserverOrigin: record.homeserverOrigin, serverName: binding.account.serverName,
             userId: binding.account.userId, deviceId: record.deviceId, accessToken: record.accessToken, refreshToken: record.refreshToken)
@@ -990,9 +992,11 @@ final class AppSessionModel: ObservableObject {
               let binding = vaultBinding(), binding.organisationId == org.id else {
             return nil
         }
-        let restored: Data?
-        do { restored = try persistedSession(binding)?.encodeVaultData() } catch { return nil }
         let vault = sessionVault
+        do { _ = try Self.persistedSession(vault.open(binding).session, binding: binding) } catch { return nil }
+        // The transport's load callback cannot throw. Carry a failed read to the SSO callback
+        // so a locked Keychain cannot prompt for or overwrite credentials.
+        let vaultReadFailed = OSAllocatedUnfairLock(initialState: false)
         let ssoAuthorizer: MatrixSsoAuthorizer
         if let authorizerFactory = matrixSsoAuthorizerFactory {
             ssoAuthorizer = authorizerFactory(fence)
@@ -1022,8 +1026,21 @@ final class AppSessionModel: ObservableObject {
                 try fence.checkActive()
                 return sub
             },
-            ssoAuthorizer: ssoAuthorizer,
-            loadVault: { _, _ in fence.isInvalidated ? nil : restored },
+            ssoAuthorizer: { request throws(MatrixClientFailure) in
+                guard !vaultReadFailed.withLock({ $0 }) else { throw .serviceUnavailable }
+                return try await ssoAuthorizer(request)
+            },
+            loadVault: { _, _ in
+                do {
+                    let slot = try vault.open(binding, isActive: { !fence.isInvalidated })
+                    let data = try Self.persistedSession(slot.session, binding: binding)?.encodeVaultData()
+                    vaultReadFailed.withLock { $0 = false }
+                    return fence.isInvalidated ? nil : data
+                } catch {
+                    vaultReadFailed.withLock { $0 = true }
+                    return nil
+                }
+            },
             saveVault: { (_, _, plaintext: Data) throws(MatrixClientFailure) -> Bool in
                 do {
                     return try vault.sealIfActive(plaintext, binding: binding, isActive: { !fence.isInvalidated })

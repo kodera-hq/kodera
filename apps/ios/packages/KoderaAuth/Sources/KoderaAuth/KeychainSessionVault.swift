@@ -82,26 +82,38 @@ public struct KeychainSessionVault: Sendable {
             entry = try entry.withInstallationId(IssuerVaultEntry.base64url(random))
         }
         let legacy = try sealedStore.load()
+        let legacyKey = try legacy.flatMap { _ in try keyStore.load() }
         let key = try key(for: name, create: stored == nil)
-        var changed = needsId
-        if let legacy {
-            guard let legacyKey = try keyStore.load() else { throw KoderaMobileFfiError.authenticationFailed }
+        var migrated: Data?
+        var retire = false
+        if let legacy, let legacyKey {
             if let sealed = entry.sessions[binding.account] {
-                let record = try Self.record(sealed, binding, key)
-                let old = try Kdv1SessionVaultCodec.open(organisationId: binding.organisationId, deviceId: binding.deviceId,
-                                                        keyData: legacyKey, sealed: legacy)
-                let original = try MatrixSessionRecord.fromPersistedSession(old, account: binding.account, issuedAtMs: record.issuedAtMs)
-                guard try original.encoded() == record.encoded() else { throw KoderaMobileFfiError.authenticationFailed }
+                // A delete may have been interrupted. Retire only a verified duplicate.
+                if let record = try? Self.record(sealed, binding, key),
+                   let old = try? Kdv1SessionVaultCodec.open(organisationId: binding.organisationId,
+                       deviceId: binding.deviceId, keyData: legacyKey, sealed: legacy),
+                   let original = try? MatrixSessionRecord.fromPersistedSession(old, account: binding.account,
+                       issuedAtMs: record.issuedAtMs) {
+                    retire = try original.encoded() == record.encoded()
+                }
             } else {
-                let sealed = try Kdv2SessionVaultCodec.migrateSession(legacy, organisationId: binding.organisationId,
-                    deviceId: binding.deviceId, legacyKey: legacyKey, issuer: binding.issuer, account: binding.account,
-                    key: key, issuedAtMs: Self.nowMs)
-                try entry.insert(sealed, for: binding.account)
-                changed = true
+                do {
+                    migrated = try Kdv2SessionVaultCodec.migrateSession(legacy, organisationId: binding.organisationId,
+                        deviceId: binding.deviceId, legacyKey: legacyKey, issuer: binding.issuer, account: binding.account,
+                        key: key, issuedAtMs: Self.nowMs)
+                } catch KoderaMobileFfiError.authenticationFailed, KoderaMobileFfiError.invalidInput,
+                        KoderaMobileFfiError.invalidJSON, KoderaMobileFfiError.capacityExceeded,
+                        is Kdv2SessionVaultCodec.FrameError {
+                    // This global legacy item may belong to a different workspace.
+                }
             }
         }
-        if changed { try store.save(entry.encoded()) }
-        if legacy != nil { try retireLegacy() }
+        if let migrated {
+            try entry.insert(migrated, for: binding.account)
+            retire = true
+        }
+        if needsId || migrated != nil { try store.save(entry.encoded()) }
+        if retire { try retireLegacy() }
         return (entry, key)
     }
 
@@ -111,11 +123,13 @@ public struct KeychainSessionVault: Sendable {
         try MatrixSessionRecord.decode(Kdv2SessionVaultCodec.open(sealed, issuer: binding.issuer, account: binding.account, key: key))
     }
 
-    public func open(_ binding: SessionVaultBinding) throws -> (installationId: String, session: MatrixSessionRecord?) {
+    public func open(_ binding: SessionVaultBinding, isActive: () -> Bool = { true }) throws -> (installationId: String, session: MatrixSessionRecord?) {
         try Self.gate.withLock {
+            guard isActive() else { throw CancellationError() }
             let (entry, key) = try prepare(binding)
             guard let id = entry.installationId else { throw KoderaMobileFfiError.invalidInput }
-            return (id, try entry.sessions[binding.account].map { try Self.record($0, binding, key) })
+            // An unreadable slot can be replaced by SSO without disturbing the issuer entry.
+            return (id, entry.sessions[binding.account].flatMap { try? Self.record($0, binding, key) })
         }
     }
 
@@ -123,8 +137,14 @@ public struct KeychainSessionVault: Sendable {
     public func sealIfActive(_ data: Data, binding: SessionVaultBinding, isActive: () -> Bool) throws -> Bool {
         try Self.gate.withLock {
             guard isActive() else { return false }
-            let record = try MatrixSessionRecord.fromPersistedSession(data, account: binding.account, issuedAtMs: Self.nowMs)
+            var record = try MatrixSessionRecord.fromPersistedSession(data, account: binding.account, issuedAtMs: Self.nowMs)
             var (entry, key) = try prepare(binding)
+            if let prior = entry.sessions[binding.account].flatMap({ try? Self.record($0, binding, key) }),
+               prior.deviceId == record.deviceId {
+                record = try MatrixSessionRecord(role: record.role, homeserverOrigin: record.homeserverOrigin,
+                    deviceId: record.deviceId, accessToken: record.accessToken, refreshToken: record.refreshToken,
+                    issuedAtMs: prior.issuedAtMs, pusherIds: Set(prior.pusherIds))
+            }
             let sealed = try Kdv2SessionVaultCodec.seal(record.encoded(), issuer: binding.issuer, account: binding.account, key: key)
             try entry.insert(sealed, for: binding.account)
             try item(Self.accountName(binding.issuer)).save(entry.encoded())

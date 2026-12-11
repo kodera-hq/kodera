@@ -122,6 +122,7 @@ public final class AppAuthBackend: AuthorizationBackend {
             receipts[digest] = expiry
             consumed[digest] = expiry
         }
+        // The caller persists this grant, including the receipt, before publishing the refreshed access token.
         let archive = try Self.archive(state, subject: subject, consumed: receipts)
         return FreshToken(accessToken: access, grant: StoredGrant(issuer: grant.issuer, archive: archive, subject: subject),
                           idToken: once)
@@ -134,8 +135,9 @@ public final class AppAuthBackend: AuthorizationBackend {
         guard let state = try? Self.unarchive(grant.archive) else {
             return nil
         }
-        let idToken = state.lastTokenResponse?.idToken ?? state.lastAuthorizationResponse.idToken
-        return Self.extractJwtSubject(idToken)
+        let token = state.lastTokenResponse?.idToken ?? state.lastAuthorizationResponse.idToken
+            ?? state.lastTokenResponse?.accessToken
+        return Self.extractJwtSubject(token)
     }
 
     public func revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) async {
