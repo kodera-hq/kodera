@@ -2,215 +2,182 @@ import CryptoKit
 import Foundation
 import KoderaDomain
 
-public enum KeychainSessionVaultError: Error, Equatable, Sendable {
-    case keychain(OSStatus)
-    case crypto(KoderaMobileFfiError)
-    case missingVaultKey
+/// The authenticated account selects the KDV2 slot. Organisation and local device ID are used
+/// only to authenticate an existing KDV1 item during migration.
+public struct SessionVaultBinding: Sendable {
+    public let issuer, organisationId, deviceId: String
+    public let account: VaultAccount
+
+    public init(issuer: String, account: VaultAccount, organisationId: String, deviceId: String) {
+        self.issuer = issuer
+        self.account = account
+        self.organisationId = organisationId
+        self.deviceId = deviceId
+    }
 }
 
-/// Device-bound `KDV1` AES-256-GCM session vault persisted in Keychain (`kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly`,
-/// `kSecAttrSynchronizable = false`) and cryptographically bound to `(organisationId, deviceId)` AAD.
-/// All `seal`, `sealIfActive`, `open`, and `wipe` operations serialize through a shared per-vault lock so
-/// late Matrix authentication or refresh completions cannot recreate a wiped vault after sign-out begins.
 public struct KeychainSessionVault: Sendable {
-    private final class VaultGate: @unchecked Sendable {
-        private let lock = NSLock()
-        func withLock<T>(
-            _ body: () throws(KeychainSessionVaultError) -> T
-        ) throws(KeychainSessionVaultError) -> T {
-            lock.lock()
-            defer { lock.unlock() }
-            return try body()
-        }
+    static let legacyService = "io.kodera.app.session.vault"
+    static let service = legacyService + ".v2"
+    let keyStore, sealedStore: any TokenStore
+    let item: @Sendable (String) -> any TokenStore
+    private let retireLegacy: @Sendable () throws -> Void
+    private let wipeItems: @Sendable () throws -> Void
+    // Also orders independently constructed vaults using the same Keychain service.
+    private static let gate = NSLock()
+
+    public init() {
+        keyStore = KeychainTokenStore(service: Self.legacyService, account: "kdv1-key")
+        sealedStore = KeychainTokenStore(service: Self.legacyService, account: "kdv1-sealed")
+        item = { KeychainTokenStore(service: Self.service, account: $0) }
+        wipeItems = { try KeychainTokenStore.wipeService(Self.service) }
+        // Both KDV1 items have this dedicated service. Delete the pair in one Keychain operation.
+        retireLegacy = { try KeychainTokenStore.wipeService(Self.legacyService) }
     }
 
-    public static let defaultService = "io.kodera.app.session.vault"
-    public static let keyAccount = "kdv1-key"
-    public static let sealedAccount = "kdv1-sealed"
+    /// Isolated item namespace for previews and hosted tests.
+    public init(keyStore: any TokenStore, sealedStore: any TokenStore) {
+        let items = MemoryVaultItems()
+        self.init(keyStore: keyStore, sealedStore: sealedStore, item: items.item, wipeItems: items.wipe)
+    }
 
-    public let keyStore: any TokenStore
-    public let sealedStore: any TokenStore
-    private let gate = VaultGate()
-
-    public init(
-        keyStore: any TokenStore = KeychainTokenStore(service: Self.defaultService, account: Self.keyAccount),
-        sealedStore: any TokenStore = KeychainTokenStore(service: Self.defaultService, account: Self.sealedAccount)
-    ) {
+    init(keyStore: any TokenStore, sealedStore: any TokenStore,
+         item: @escaping @Sendable (String) -> any TokenStore, wipeItems: @escaping @Sendable () throws -> Void) {
         self.keyStore = keyStore
         self.sealedStore = sealedStore
+        self.item = item
+        self.wipeItems = wipeItems
+        // Independently injected stores have no atomic multi-item delete. Retire the
+        // ciphertext and keep the old test key until wipe.
+        self.retireLegacy = { try sealedStore.wipe() }
     }
 
-    /// Seals `plaintext` under a 256-bit Keychain-persisted key with `(organisationId, deviceId)` AAD.
-    @discardableResult
-    public func seal(
-        organisationId: String,
-        deviceId: String,
-        plaintext: Data,
-        deterministicNonce: Data? = nil
-    ) throws(KeychainSessionVaultError) -> Data {
-        try gate.withLock { () throws(KeychainSessionVaultError) -> Data in
-            try sealLocked(
-                organisationId: organisationId,
-                deviceId: deviceId,
-                plaintext: plaintext,
-                deterministicNonce: deterministicNonce
-            )
-        }
+    static func accountName(_ issuer: String) -> String {
+        IssuerVaultEntry.base64url(Data(SHA256.hash(data: Data(issuer.utf8))))
     }
 
-    /// Re-checks `isActive()` inside the vault's serializing lock immediately before persisting ciphertext,
-    /// preventing any late Matrix login or token refresh from recreating a vault wiped by `signOut`.
-    @discardableResult
-    public func sealIfActive(
-        organisationId: String,
-        deviceId: String,
-        plaintext: Data,
-        deterministicNonce: Data? = nil,
-        isActive: () -> Bool
-    ) throws(KeychainSessionVaultError) -> Data? {
-        try gate.withLock { () throws(KeychainSessionVaultError) -> Data? in
-            guard isActive() else { return nil }
-            return try sealLocked(
-                organisationId: organisationId,
-                deviceId: deviceId,
-                plaintext: plaintext,
-                deterministicNonce: deterministicNonce
-            )
+    private func key(for name: String, create: Bool) throws -> Data {
+        let store = item("key-" + name)
+        if let key = try store.load() {
+            guard key.count == 32 else { throw KoderaMobileFfiError.invalidInput }
+            return key
         }
+        guard create else { throw KoderaMobileFfiError.authenticationFailed }
+        let key = SymmetricKey(size: .bits256).withUnsafeBytes { Data($0) }
+        try store.save(key)
+        return key
     }
 
-    private func sealLocked(
-        organisationId: String,
-        deviceId: String,
-        plaintext: Data,
-        deterministicNonce: Data?
-    ) throws(KeychainSessionVaultError) -> Data {
-        let keyData = try loadOrMintKeyLocked()
-        let sealed: Data
-        do {
-            sealed = try Kdv1SessionVaultCodec.seal(
-                organisationId: organisationId,
-                deviceId: deviceId,
-                keyData: keyData,
-                nonceData: deterministicNonce,
-                plaintext: plaintext
-            )
-        } catch let error as KoderaMobileFfiError {
-            throw .crypto(error)
-        } catch {
-            throw .crypto(.authenticationFailed)
+    /// Publish the complete entry before deleting the legacy ciphertext. If deletion is
+    /// interrupted, authenticate both copies on retry and keep the committed KDV2 bytes.
+    private func prepare(_ binding: SessionVaultBinding) throws -> (IssuerVaultEntry, Data) {
+        let name = Self.accountName(binding.issuer)
+        let store = item(name)
+        let stored = try store.load()
+        var entry = try stored.map(IssuerVaultEntry.decode) ?? IssuerVaultEntry(issuer: binding.issuer, installationId: nil)
+        guard entry.issuer == binding.issuer else { throw KoderaMobileFfiError.invalidInput }
+        let needsId = entry.installationId == nil
+        if needsId {
+            let random = SymmetricKey(size: .bits128).withUnsafeBytes { Data($0) }
+            entry = try entry.withInstallationId(IssuerVaultEntry.base64url(random))
         }
-        do throws(TokenStoreFailure) {
-            try sealedStore.save(sealed)
-        } catch {
-            switch error {
-            case let .keychain(status): throw .keychain(status)
-            }
-        }
-        return sealed
-    }
-
-    /// Opens the persisted `KDV1` vault payload if present, verifying `(organisationId, deviceId)` AAD.
-    public func open(
-        organisationId: String,
-        deviceId: String
-    ) throws(KeychainSessionVaultError) -> Data? {
-        try gate.withLock { () throws(KeychainSessionVaultError) -> Data? in
-            let sealed: Data?
-            do throws(TokenStoreFailure) {
-                sealed = try sealedStore.load()
-            } catch {
-                switch error {
-                case let .keychain(status): throw .keychain(status)
+        let legacy = try sealedStore.load()
+        let legacyKey = try legacy.flatMap { _ in try keyStore.load() }
+        let key = try key(for: name, create: stored == nil)
+        var migrated: Data?
+        var retire = false
+        if let legacy, let legacyKey {
+            if let sealed = entry.sessions[binding.account] {
+                // A delete may have been interrupted. Retire only a verified duplicate.
+                if let record = try? Self.record(sealed, binding, key),
+                   let old = try? Kdv1SessionVaultCodec.open(organisationId: binding.organisationId,
+                       deviceId: binding.deviceId, keyData: legacyKey, sealed: legacy),
+                   let original = try? MatrixSessionRecord.fromPersistedSession(old, account: binding.account,
+                       issuedAtMs: record.issuedAtMs) {
+                    retire = try original.encoded() == record.encoded()
+                }
+            } else {
+                do {
+                    migrated = try Kdv2SessionVaultCodec.migrateSession(legacy, organisationId: binding.organisationId,
+                        deviceId: binding.deviceId, legacyKey: legacyKey, issuer: binding.issuer, account: binding.account,
+                        key: key, issuedAtMs: Self.nowMs)
+                } catch KoderaMobileFfiError.authenticationFailed, KoderaMobileFfiError.invalidInput,
+                        KoderaMobileFfiError.invalidJSON, KoderaMobileFfiError.capacityExceeded,
+                        is Kdv2SessionVaultCodec.FrameError {
+                    // This global legacy item may belong to a different workspace.
                 }
             }
-            guard let sealed else { return nil }
+        }
+        if let migrated {
+            try entry.insert(migrated, for: binding.account)
+            retire = true
+        }
+        if needsId || migrated != nil { try store.save(entry.encoded()) }
+        if retire { try retireLegacy() }
+        return (entry, key)
+    }
 
-            let keyData: Data?
-            do throws(TokenStoreFailure) {
-                keyData = try keyStore.load()
-            } catch {
-                switch error {
-                case let .keychain(status): throw .keychain(status)
-                }
-            }
-            guard let keyData, keyData.count == 32 else {
-                throw .missingVaultKey
-            }
+    private static var nowMs: UInt64 { UInt64(Date().timeIntervalSince1970 * 1000) }
 
-            do {
-                return try Kdv1SessionVaultCodec.open(
-                    organisationId: organisationId,
-                    deviceId: deviceId,
-                    keyData: keyData,
-                    sealed: sealed
-                )
-            } catch let error as KoderaMobileFfiError {
-                throw .crypto(error)
-            } catch {
-                throw .crypto(.authenticationFailed)
-            }
+    private static func record(_ sealed: Data, _ binding: SessionVaultBinding, _ key: Data) throws -> MatrixSessionRecord {
+        try MatrixSessionRecord.decode(Kdv2SessionVaultCodec.open(sealed, issuer: binding.issuer, account: binding.account, key: key))
+    }
+
+    public func open(_ binding: SessionVaultBinding, isActive: () -> Bool = { true }) throws -> (installationId: String, session: MatrixSessionRecord?) {
+        try Self.gate.withLock {
+            guard isActive() else { throw CancellationError() }
+            let (entry, key) = try prepare(binding)
+            guard let id = entry.installationId else { throw KoderaMobileFfiError.invalidInput }
+            // An unreadable slot can be replaced by SSO without disturbing the issuer entry.
+            return (id, entry.sessions[binding.account].flatMap { try? Self.record($0, binding, key) })
         }
     }
 
-    /// Wipes both the `KDV1` ciphertext item and the wrapping key item on sign-out or session termination.
-    public func wipe() throws(KeychainSessionVaultError) {
-        try gate.withLock { () throws(KeychainSessionVaultError) -> Void in
-            try wipeLocked()
+    /// The fence check and the complete read-modify-write share the sign-out lock.
+    public func sealIfActive(_ data: Data, binding: SessionVaultBinding, isActive: () -> Bool) throws -> Bool {
+        try Self.gate.withLock {
+            guard isActive() else { return false }
+            var record = try MatrixSessionRecord.fromPersistedSession(data, account: binding.account, issuedAtMs: Self.nowMs)
+            var (entry, key) = try prepare(binding)
+            if let prior = entry.sessions[binding.account].flatMap({ try? Self.record($0, binding, key) }),
+               prior.deviceId == record.deviceId {
+                record = try MatrixSessionRecord(role: record.role, homeserverOrigin: record.homeserverOrigin,
+                    deviceId: record.deviceId, accessToken: record.accessToken, refreshToken: record.refreshToken,
+                    issuedAtMs: prior.issuedAtMs, pusherIds: Set(prior.pusherIds))
+            }
+            let sealed = try Kdv2SessionVaultCodec.seal(record.encoded(), issuer: binding.issuer, account: binding.account, key: key)
+            try entry.insert(sealed, for: binding.account)
+            try item(Self.accountName(binding.issuer)).save(entry.encoded())
+            return true
         }
     }
 
-    /// Atomically runs `beforeWipe` (such as session fence invalidation) and wipes the vault under the same lock.
-    public func retireAndWipe(_ beforeWipe: () -> Void = {}) throws(KeychainSessionVaultError) {
-        try gate.withLock { () throws(KeychainSessionVaultError) -> Void in
-            beforeWipe()
-            try wipeLocked()
-        }
-    }
+    public func wipe() throws { try retireAndWipe {} }
 
-    private func wipeLocked() throws(KeychainSessionVaultError) {
-        var firstFailure: OSStatus?
-        do throws(TokenStoreFailure) {
+    public func retireAndWipe(issuer: String? = nil, _ retire: () -> Void) throws {
+        try Self.gate.withLock {
+            retire()
+            if let issuer {
+                let name = Self.accountName(issuer)
+                try item(name).wipe()
+                try item("key-" + name).wipe()
+            } else {
+                try wipeItems()
+            }
             try sealedStore.wipe()
-        } catch {
-            switch error {
-            case let .keychain(status): firstFailure = status
-            }
-        }
-        do throws(TokenStoreFailure) {
             try keyStore.wipe()
-        } catch {
-            switch error {
-            case let .keychain(status):
-                if firstFailure == nil { firstFailure = status }
-            }
-        }
-        if let firstFailure {
-            throw .keychain(firstFailure)
         }
     }
+}
 
-    private func loadOrMintKeyLocked() throws(KeychainSessionVaultError) -> Data {
-        let existing: Data?
-        do throws(TokenStoreFailure) {
-            existing = try keyStore.load()
-        } catch {
-            switch error {
-            case let .keychain(status): throw .keychain(status)
-            }
-        }
-        if let existing, existing.count == 32 {
-            return existing
-        }
-        let freshKey = SymmetricKey(size: .bits256)
-        let rawKey = freshKey.withUnsafeBytes { Data($0) }
-        do throws(TokenStoreFailure) {
-            try keyStore.save(rawKey)
-        } catch {
-            switch error {
-            case let .keychain(status): throw .keychain(status)
-            }
-        }
-        return rawKey
+private final class MemoryVaultItems: @unchecked Sendable {
+    // All accesses are serialized by the vault gate.
+    private var stores: [String: InMemoryTokenStore] = [:]
+    func item(_ name: String) -> any TokenStore {
+        if let store = stores[name] { return store }
+        let store = InMemoryTokenStore()
+        stores[name] = store
+        return store
     }
+    func wipe() { stores.removeAll() }
 }

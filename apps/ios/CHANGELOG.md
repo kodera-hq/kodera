@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Switching workspaces now keeps you signed in to messaging in each one. After an update, opening your previous workspace moves its saved messaging sign-in into secure storage tied to this device.
+
 - Trying again during a slow workspace load now starts a fresh attempt. Channel refresh recovers after a temporary failure, loading indicators restart when returning to the app, and spoken updates explain longer waits.
 
 - Workspace loading and setup now have a full-screen explanation with Sign out always visible. Returning to the app keeps the channel list in place while access is checked again. Around me offers one shared #proximity action only when that channel exists; people no longer have misleading message or call buttons.

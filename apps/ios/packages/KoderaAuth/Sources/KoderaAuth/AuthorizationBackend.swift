@@ -16,10 +16,22 @@ public struct StoredGrant: Equatable, Sendable {
     }
 }
 
-public struct FreshToken: Sendable {
+public final class FreshToken: @unchecked Sendable {
     public let accessToken: String
     public let grant: StoredGrant
-    public init(accessToken: String, grant: StoredGrant) {
+    private let lock = NSLock()
+    private var idToken: String?
+
+    /// Copies of the result share one consumption, including across concurrent callers.
+    public func takeIDToken() -> String? {
+        lock.withLock {
+            defer { idToken = nil }
+            return idToken
+        }
+    }
+
+    public init(accessToken: String, grant: StoredGrant, idToken: String? = nil) {
+        self.idToken = idToken
         self.accessToken = accessToken
         self.grant = grant
     }

@@ -6,124 +6,233 @@ import XCTest
 @testable import KoderaAuth
 
 final class KeychainSessionVaultTests: XCTestCase {
-    private static let orgA = "00000000-0000-4000-8000-000000000001"
-    private static let orgB = "00000000-0000-4000-8000-000000000002"
-    private static let deviceA = "01935800-0000-7000-8000-000000000042"
-    private static let deviceB = "01935800-0000-7000-8000-000000000099"
-
-    func testKeychainAttributesAreDeviceOnlyAndNeverSynchronised() {
-        let defaultVault = KeychainSessionVault()
-        guard let keyStore = defaultVault.keyStore as? KeychainTokenStore,
-              let sealedStore = defaultVault.sealedStore as? KeychainTokenStore else {
-            XCTFail("Expected KeychainTokenStore defaults")
-            return
-        }
-        for store in [keyStore, sealedStore] {
-            let attrs = store.addAttributes(Data("x".utf8))
-            XCTAssertEqual(
-                attrs[kSecAttrAccessible as String] as? String,
-                kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String
-            )
-            XCTAssertEqual(attrs[kSecAttrSynchronizable as String] as? Bool, false)
-            XCTAssertEqual(attrs[kSecUseDataProtectionKeychain as String] as? Bool, true)
-        }
-        XCTAssertNotEqual(keyStore.account, sealedStore.account)
+    private func binding(_ issuer: String = "https://id.example.test", _ server: String = "a.example.test",
+                         org: String = "00000000-0000-4000-8000-000000000001") throws -> SessionVaultBinding {
+        try SessionVaultBinding(issuer: issuer, account: VaultAccount(serverName: server, userId: "@alice:" + server),
+            organisationId: org, deviceId: "fixture-device")
     }
 
-    func testSealOpenMatchesRustKdv1WireAndWipesCleanly() throws {
-        let fixtureKey = try KoderaMobileFfiBridge.decodeHex(
-            "0303030303030303030303030303030303030303030303030303030303030303"
-        )
-        let fixtureNonce = try KoderaMobileFfiBridge.decodeHex("040404040404040404040404")
-        let fixturePlaintext = try KoderaMobileFfiBridge.decodeHex(
-            "7b226d61747269785f646576696365223a224445563031222c2273796e635f6261746368223a227337325f31227d"
-        )
-        let expectedSealedHex = "4b4456310404040404040404040404043b057eacd9ec6e66c670e52818375c52ab5ecb2915f376c0044a74e84dedb63ec20d57b46369ca342e00df2d0fc950af88af858d2f28ff54f368dc958396"
-
-        let keyStore = InMemoryTokenStore(fixtureKey)
-        let sealedStore = InMemoryTokenStore()
-        let vault = KeychainSessionVault(keyStore: keyStore, sealedStore: sealedStore)
-
-        XCTAssertNil(try vault.open(organisationId: Self.orgA, deviceId: Self.deviceA))
-
-        let sealed = try vault.seal(
-            organisationId: Self.orgA,
-            deviceId: Self.deviceA,
-            plaintext: fixturePlaintext,
-            deterministicNonce: fixtureNonce
-        )
-        XCTAssertEqual(KoderaMobileFfiBridge.encodeHex(sealed), expectedSealedHex)
-        XCTAssertEqual(try vault.open(organisationId: Self.orgA, deviceId: Self.deviceA), fixturePlaintext)
-
-        // Cross-org and cross-device AAD mismatches refuse opening.
-        XCTAssertThrowsError(try vault.open(organisationId: Self.orgB, deviceId: Self.deviceA)) {
-            XCTAssertEqual($0 as? KeychainSessionVaultError, .crypto(.authenticationFailed))
-        }
-        XCTAssertThrowsError(try vault.open(organisationId: Self.orgA, deviceId: Self.deviceB)) {
-            XCTAssertEqual($0 as? KeychainSessionVaultError, .crypto(.authenticationFailed))
-        }
-
-        // Wipe removes both key and sealed payload.
-        try vault.wipe()
-        XCTAssertNil(try keyStore.load())
-        XCTAssertNil(try sealedStore.load())
-        XCTAssertNil(try vault.open(organisationId: Self.orgA, deviceId: Self.deviceA))
+    private func payload(_ binding: SessionVaultBinding, deviceId: String = "DEV", token: String = "fixture-access") throws -> Data {
+        try PersistedMatrixSession(homeserverOrigin: "https://" + binding.account.serverName, serverName: binding.account.serverName,
+            userId: binding.account.userId, deviceId: deviceId, accessToken: token, refreshToken: nil).encodeVaultData()
     }
 
-    func testSerializedSealIfActiveAndRetireAndWipeNeverRecreateWipedVault() async throws {
-        for _ in 0..<25 {
-            let keyStore = InMemoryTokenStore()
-            let sealedStore = InMemoryTokenStore()
-            let vault = KeychainSessionVault(keyStore: keyStore, sealedStore: sealedStore)
-            let fence = SessionFence()
-            let payload = Data("{\"access_token\":\"mtx_race\"}".utf8)
-
-            await withTaskGroup(of: Void.self) { group in
-                for _ in 0..<16 {
-                    group.addTask {
-                        _ = try? vault.sealIfActive(
-                            organisationId: Self.orgA,
-                            deviceId: Self.deviceA,
-                            plaintext: payload,
-                            isActive: { !fence.isInvalidated }
-                        )
-                    }
-                }
-                group.addTask {
-                    try? vault.retireAndWipe {
-                        fence.invalidate()
-                    }
-                }
-                for _ in 0..<16 {
-                    group.addTask {
-                        _ = try? vault.sealIfActive(
-                            organisationId: Self.orgA,
-                            deviceId: Self.deviceA,
-                            plaintext: payload,
-                            isActive: { !fence.isInvalidated }
-                        )
-                    }
-                }
+    func testEveryKeychainWriteIsDeviceOnly() throws {
+        let vault = KeychainSessionVault()
+        let account = KeychainSessionVault.accountName(try binding().issuer)
+        for item in [vault.keyStore, vault.sealedStore, vault.item(account), vault.item("key-" + account), KeychainTokenStore()] {
+            let store = try XCTUnwrap(item as? KeychainTokenStore)
+            let data = Data("fixture".utf8)
+            for attrs in [store.addAttributes(data), store.updateAttributes(data)] {
+                XCTAssertEqual(attrs[kSecAttrAccessible as String] as? String, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly as String)
             }
-
-            XCTAssertTrue(fence.isInvalidated)
-            XCTAssertNil(try keyStore.load(), "Vault key must never remain after retireAndWipe")
-            XCTAssertNil(try sealedStore.load(), "Sealed vault bytes must never be recreated after retireAndWipe")
-            XCTAssertNil(try vault.open(organisationId: Self.orgA, deviceId: Self.deviceA))
+            for query in [store.addAttributes(data), store.query] {
+                XCTAssertEqual(query[kSecAttrSynchronizable as String] as? Bool, false)
+                XCTAssertEqual(query[kSecUseDataProtectionKeychain as String] as? Bool, true)
+            }
         }
+    }
 
-        // Also verify OIDC JWT `sub` extraction helper in AppAuthBackend.
-        let header = Data("{\"alg\":\"RS256\"}".utf8).base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-        let claims = Data("{\"sub\":\"oidc-sub-uuid-9999\",\"iss\":\"https://auth.kodera.io/realms/atelier\"}".utf8)
-            .base64EncodedString()
-            .replacingOccurrences(of: "+", with: "-")
-            .replacingOccurrences(of: "/", with: "_")
-            .replacingOccurrences(of: "=", with: "")
-        let syntheticIdToken = "\(header).\(claims).sig"
-        XCTAssertEqual(AppAuthBackend.extractJwtSubject(syntheticIdToken), "oidc-sub-uuid-9999")
-        XCTAssertNil(AppAuthBackend.extractJwtSubject("not-a-jwt"))
+    func testMigrationCanResumeAfterAnyStoreFailure() throws {
+        let scope = try binding(), key = Data(repeating: 3, count: 32)
+        let plain = try payload(scope)
+        let old = try Kdv1SessionVaultCodec.seal(organisationId: scope.organisationId, deviceId: scope.deviceId, keyData: key, plaintext: plain)
+        let legacy = FaultStore(old), oldKey = FaultStore(key)
+        let entry = FaultStore(), newKey = FaultStore()
+        func reopen() -> KeychainSessionVault {
+            KeychainSessionVault(keyStore: oldKey, sealedStore: legacy, item: { $0.hasPrefix("key-") ? newKey : entry }, wipeItems: {})
+        }
+        let vault = reopen()
+        for store in [entry, newKey, legacy, oldKey] {
+            store.failRead = true
+            XCTAssertThrowsError(try vault.open(scope)) { XCTAssertTrue($0 is TokenStoreFailure) }
+            store.failRead = false
+        }
+        for store in [newKey, entry] {
+            store.failWrite = true
+            XCTAssertThrowsError(try vault.open(scope)) { XCTAssertTrue($0 is TokenStoreFailure) }
+            store.failWrite = false
+        }
+        legacy.failDelete = true
+        XCTAssertThrowsError(try vault.open(scope)) { XCTAssertTrue($0 is TokenStoreFailure) }
+        XCTAssertEqual(try Kdv1SessionVaultCodec.open(organisationId: scope.organisationId, deviceId: scope.deviceId,
+                                                     keyData: XCTUnwrap(oldKey.load()), sealed: XCTUnwrap(legacy.load())), plain)
+
+        // Simulate process loss after the entry commit and before the delete.
+        let committed = try XCTUnwrap(entry.load())
+        legacy.failDelete = false
+        entry.failWrite = true
+        let first = try reopen().open(scope)
+        XCTAssertEqual(first.session?.accessToken, "fixture-access")
+        XCTAssertNil(try legacy.load())
+        XCTAssertEqual(try reopen().open(scope).installationId, first.installationId)
+        XCTAssertEqual(try entry.load(), committed)
+    }
+
+    func testLegacySessionWaitsForItsWorkspaceAcrossOpensAndSeals() throws {
+        let a = try binding()
+        let b = try binding(a.issuer, "b.example.test", org: "00000000-0000-4000-8000-000000000002")
+        // The same legacy organisation/device AAD still requires a matching Matrix account.
+        let c = try binding("https://other.example.test", "c.example.test")
+        let key = Data(repeating: 3, count: 32), plain = try payload(a)
+        let old = try Kdv1SessionVaultCodec.seal(organisationId: a.organisationId, deviceId: a.deviceId,
+            keyData: key, plaintext: plain)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let oldKey = FileFixtureStore(url: directory.appendingPathComponent("kdv1-key"))
+        let legacy = FileFixtureStore(url: directory.appendingPathComponent("kdv1-sealed"))
+        try oldKey.save(key)
+        try legacy.save(old)
+        let vault = KeychainSessionVault(keyStore: oldKey, sealedStore: legacy)
+        let id = try vault.open(b).installationId
+        for scope in [b, c] {
+            XCTAssertNil(try vault.open(scope).session)
+            XCTAssertTrue(try vault.sealIfActive(payload(scope), binding: scope) { true })
+            XCTAssertEqual(try vault.open(scope).session?.accessToken, "fixture-access")
+            XCTAssertEqual(try Kdv1SessionVaultCodec.open(organisationId: a.organisationId, deviceId: a.deviceId,
+                keyData: XCTUnwrap(vault.keyStore.load()), sealed: XCTUnwrap(legacy.load())), plain)
+        }
+        let migrated = try vault.open(a)
+        XCTAssertEqual(migrated.installationId, id)
+        XCTAssertEqual(migrated.session?.accessToken, "fixture-access")
+        XCTAssertNil(try legacy.load())
+        XCTAssertNotNil(try vault.open(b).session)
+        XCTAssertNotNil(try vault.open(c).session)
+    }
+
+    func testMissingKeyAndUnreadableLegacySessionPermitFreshSignIn() throws {
+        let scope = try binding(), key = Data(repeating: 3, count: 32)
+        func seal(_ data: Data) throws -> Data {
+            try Kdv1SessionVaultCodec.seal(organisationId: scope.organisationId, deviceId: scope.deviceId,
+                keyData: key, plaintext: data)
+        }
+        let old = try seal(payload(scope))
+        let cases: [(Data?, Data)] = [(nil, old), (Data(repeating: 4, count: 32), old),
+            (key, Data([1])), (key, try seal(Data("invalid".utf8)))]
+        for (oldKey, ciphertext) in cases {
+            let legacy = InMemoryTokenStore(ciphertext)
+            let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(oldKey), sealedStore: legacy)
+            let blank = try vault.open(scope)
+            XCTAssertNil(blank.session)
+            XCTAssertTrue(try vault.sealIfActive(payload(scope), binding: scope) { true })
+            let fresh = try vault.open(scope)
+            XCTAssertEqual(fresh.session?.accessToken, "fixture-access")
+            XCTAssertEqual(fresh.installationId, blank.installationId)
+            XCTAssertEqual(try legacy.load(), ciphertext)
+        }
+    }
+
+    func testRefreshKeepsDeviceMetadataAndReplacesUnreadableSessions() throws {
+        let scope = try binding()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
+        let id = try vault.open(scope).installationId
+        let name = KeychainSessionVault.accountName(scope.issuer), store = vault.item(name)
+        let key = try XCTUnwrap(vault.item("key-" + name).load())
+        var entry = try IssuerVaultEntry.decode(XCTUnwrap(store.load()))
+        let previous = try MatrixSessionRecord(role: .app, homeserverOrigin: "https://a.example.test",
+            deviceId: "DEV", accessToken: "old", refreshToken: nil, issuedAtMs: 42, pusherIds: ["pusher-1"])
+        func sealed(_ data: Data) throws -> Data {
+            try Kdv2SessionVaultCodec.seal(data, issuer: scope.issuer, account: scope.account, key: key)
+        }
+        let original = try sealed(previous.encoded())
+        try entry.insert(original, for: scope.account)
+        try store.save(entry.encoded())
+
+        XCTAssertTrue(try vault.sealIfActive(payload(scope, token: "rotated"), binding: scope) { true })
+        let rotated = try XCTUnwrap(vault.open(scope).session)
+        XCTAssertEqual(rotated.accessToken, "rotated")
+        XCTAssertEqual(rotated.issuedAtMs, 42)
+        XCTAssertEqual(rotated.pusherIds, ["pusher-1"])
+        XCTAssertTrue(try vault.sealIfActive(payload(scope, deviceId: "NEW"), binding: scope) { true })
+        let newDevice = try XCTUnwrap(vault.open(scope).session)
+        XCTAssertGreaterThan(newDevice.issuedAtMs, 42)
+        XCTAssertEqual(newDevice.pusherIds, [])
+
+        var damaged = original
+        damaged[damaged.count - 1] ^= 1
+        for unreadable in [damaged, try sealed(Data("invalid".utf8))] {
+            try entry.insert(unreadable, for: scope.account)
+            try store.save(entry.encoded())
+            XCTAssertNil(try vault.open(scope).session)
+            XCTAssertTrue(try vault.sealIfActive(payload(scope), binding: scope) { true })
+            let repaired = try vault.open(scope)
+            XCTAssertEqual(repaired.installationId, id)
+            XCTAssertEqual(repaired.session?.accessToken, "fixture-access")
+        }
+    }
+
+    func testSwitchPreservesOtherWorkspacesAndIssuersAndRetiresOnlyTheTarget() throws {
+        let a = try binding(), b = try binding(a.issuer, "b.example.test"), c = try binding("https://other.example.test")
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
+        for scope in [a, b, c] {
+            XCTAssertTrue(try vault.sealIfActive(payload(scope), binding: scope) { true })
+        }
+        let id = try vault.open(a).installationId
+        XCTAssertEqual(id, try vault.open(b).installationId)
+        XCTAssertNotEqual(id, try vault.open(c).installationId)
+        for scope in [a, b, c] {
+            XCTAssertEqual(try vault.open(scope).session?.homeserverOrigin, "https://" + scope.account.serverName)
+        }
+        try vault.retireAndWipe(issuer: c.issuer) {}
+        XCTAssertNil(try vault.open(c).session)
+        XCTAssertEqual(id, try vault.open(a).installationId)
+        XCTAssertNotNil(try vault.open(b).session)
+    }
+
+    func testLateSealCannotRecreateRetiredVault() async throws {
+        let scope = try binding(), raw = try payload(scope), fence = SessionFence()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
+        try await withThrowingTaskGroup(of: Void.self) { group in
+            for _ in 0..<32 {
+                group.addTask { _ = try vault.sealIfActive(raw, binding: scope) { !fence.isInvalidated } }
+            }
+            group.addTask { try vault.retireAndWipe { fence.invalidate() } }
+            try await group.waitForAll()
+        }
+        XCTAssertThrowsError(try vault.open(scope, isActive: { !fence.isInvalidated }))
+        XCTAssertFalse(try vault.sealIfActive(raw, binding: scope) { !fence.isInvalidated })
+        XCTAssertNil(try vault.item(KeychainSessionVault.accountName(scope.issuer)).load())
+    }
+}
+
+/// Independent loads read the persisted legacy bytes, including after another workspace saves.
+private struct FileFixtureStore: TokenStore {
+    let url: URL
+
+    func load() throws(TokenStoreFailure) -> Data? {
+        do { return try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+        catch { throw .keychain(errSecIO) }
+    }
+
+    func save(_ data: Data) throws(TokenStoreFailure) {
+        do { try data.write(to: url, options: .atomic) }
+        catch { throw .keychain(errSecIO) }
+    }
+
+    func wipe() throws(TokenStoreFailure) {
+        do { try FileManager.default.removeItem(at: url) }
+        catch CocoaError.fileNoSuchFile { return }
+        catch { throw .keychain(errSecIO) }
+    }
+}
+
+/// Accessed synchronously by the failure-injection test.
+private final class FaultStore: TokenStore, @unchecked Sendable {
+    private var data: Data?
+    var failRead = false, failWrite = false, failDelete = false
+    init(_ data: Data? = nil) { self.data = data }
+    func load() throws(TokenStoreFailure) -> Data? {
+        guard !failRead else { throw .keychain(errSecInteractionNotAllowed) }
+        return data
+    }
+    func save(_ data: Data) throws(TokenStoreFailure) {
+        guard !failWrite else { throw .keychain(errSecInteractionNotAllowed) }
+        self.data = data
+    }
+    func wipe() throws(TokenStoreFailure) {
+        guard !failDelete else { throw .keychain(errSecInteractionNotAllowed) }
+        data = nil
     }
 }

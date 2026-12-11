@@ -309,3 +309,102 @@ final class AppAuthBackendTests: XCTestCase {
         XCTAssertTrue(gate.open(third) { {} })
     }
 }
+
+extension AppAuthBackendTests {
+    @MainActor
+    private func makeBackend() -> AppAuthBackend {
+        #if os(iOS)
+        AppAuthBackend(presenter: { nil })
+        #else
+        AppAuthBackend()
+        #endif
+    }
+
+    private func state(accessToken: String, idToken: String? = nil) throws -> OIDAuthState {
+        let issuer = RefreshFixtureProtocol.issuer
+        let endpoints = try service(issuer: issuer, authorization: issuer + "/auth", token: issuer + "/token")
+        let request = OIDAuthorizationRequest(configuration: endpoints, clientId: "fixture", scopes: ["openid"],
+            redirectURL: URL(string: "io.kodera.app:/oauth2redirect")!, responseType: OIDResponseTypeCode, additionalParameters: nil)
+        let authorization = OIDAuthorizationResponse(request: request, parameters: ["code": "fixture-code" as NSString])
+        let exchange = try XCTUnwrap(authorization.tokenExchangeRequest())
+        var fields: [String: NSCopying & NSObjectProtocol] = ["access_token": accessToken as NSString,
+            "refresh_token": "refresh" as NSString, "expires_in": NSNumber(value: 3600)]
+        fields["id_token"] = idToken as NSString?
+        return OIDAuthState(authorizationResponse: authorization, tokenResponse: OIDTokenResponse(request: exchange, parameters: fields))
+    }
+
+    @MainActor
+    func testLegacyRawArchiveRecoversSubjectFromAccessTokenForVaultBinding() async throws {
+        let backend = makeBackend()
+        let state = try state(accessToken: RefreshFixtureProtocol.idToken)
+        let bytes = try NSKeyedArchiver.archivedData(withRootObject: state, requiringSecureCoding: true)
+        let grant = StoredGrant(issuer: RefreshFixtureProtocol.issuer, archive: bytes)
+        let restored = try AppAuthBackend.unarchive(bytes)
+        XCTAssertNil(restored.lastAuthorizationResponse.idToken)
+        XCTAssertNil(restored.lastTokenResponse?.idToken)
+        let subject = try XCTUnwrap(backend.authenticatedSubject(for: grant))
+        XCTAssertEqual(subject, "alice")
+        let server = "a.example.test"
+        _ = try VaultAccount(serverName: server, userId: "@\(subject):\(server)")
+        let refreshed = try await backend.freshAccessToken(grant: grant, forceRefresh: false)
+        XCTAssertEqual(backend.authenticatedSubject(for: StoredGrant(issuer: grant.issuer, archive: refreshed.grant.archive)), subject)
+    }
+
+    func testStrippingIDTokenPreservesExactAccessTokenExpiration() throws {
+        let state = try state(accessToken: "fixture", idToken: RefreshFixtureProtocol.idToken)
+        let expiry = try XCTUnwrap(state.lastTokenResponse?.accessTokenExpirationDate)
+        let bytes = try AppAuthBackend.archive(state, subject: "alice")
+        let restored = try AppAuthBackend.unarchive(bytes)
+        XCTAssertNil(restored.lastTokenResponse?.idToken)
+        XCTAssertEqual(restored.lastTokenResponse?.accessTokenExpirationDate, expiry)
+    }
+
+    @MainActor
+    func testOnlyForcedRefreshDeliversIDOnceAndRotatedGrantSurvivesRestore() async throws {
+        let backend = makeBackend()
+        let previous = OIDURLSessionProvider.session()
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [RefreshFixtureProtocol.self]
+        OIDURLSessionProvider.setSession(URLSession(configuration: config))
+        defer { OIDURLSessionProvider.setSession(previous) }
+
+        let issuer = RefreshFixtureProtocol.issuer
+        let state = try state(accessToken: "old")
+        let legacy = try NSKeyedArchiver.archivedData(withRootObject: state, requiringSecureCoding: true)
+        let first = try await backend.freshAccessToken(grant: StoredGrant(issuer: issuer, archive: legacy), forceRefresh: true)
+        let alias = first
+        XCTAssertEqual(first.takeIDToken(), RefreshFixtureProtocol.idToken)
+        XCTAssertNil(alias.takeIDToken())
+        let restored = StoredGrant(issuer: issuer, archive: first.grant.archive)
+        let decoded = try AppAuthBackend.unarchive(restored.archive)
+        XCTAssertNil(decoded.lastTokenResponse?.idToken)
+        XCTAssertEqual(decoded.refreshToken, "rotated")
+        XCTAssertEqual(backend.authenticatedSubject(for: restored), "alice")
+        let ordinary = try await backend.freshAccessToken(grant: restored, forceRefresh: false)
+        XCTAssertNil(ordinary.takeIDToken())
+        let repeated = try await makeBackend().freshAccessToken(grant: StoredGrant(issuer: issuer, archive: ordinary.grant.archive), forceRefresh: true)
+        XCTAssertEqual(repeated.accessToken, "fresh")
+        XCTAssertNil(repeated.takeIDToken())
+    }
+}
+
+private final class RefreshFixtureProtocol: URLProtocol, @unchecked Sendable {
+    static let issuer = "https://id.example.test"
+    static let idToken: String = {
+        let now = Int(Date().timeIntervalSince1970)
+        let claims = #"{"aud":"fixture","sub":"alice","iss":"\#(issuer)","iat":\#(now),"exp":\#(now+3600)}"#
+        return IssuerVaultEntry.base64url(Data(#"{"alg":"RS256"}"#.utf8)) + "." +
+            IssuerVaultEntry.base64url(Data(claims.utf8)) + ".AA"
+    }()
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let body = #"{"access_token":"fresh","id_token":"\#(Self.idToken)","token_type":"Bearer","refresh_token":"rotated","expires_in":3600}"#
+        let response = HTTPURLResponse(url: request.url!, statusCode: 200, httpVersion: nil,
+                                       headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}

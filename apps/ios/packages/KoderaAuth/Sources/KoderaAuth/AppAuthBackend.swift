@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 @preconcurrency import AppAuth
 import KoderaDomain
 #if canImport(UIKit)
@@ -12,6 +13,14 @@ import UIKit
 /// archived `OIDAuthState` leaves it.
 @MainActor
 public final class AppAuthBackend: AuthorizationBackend {
+    private struct GrantArchive: Codable {
+        let state: Data
+        let subject: String?
+        let consumed: [String: TimeInterval]
+    }
+
+    // Only digests of unexpired tokens, to cover concurrent refreshes of the same grant.
+    private var consumed: [String: TimeInterval] = [:]
     /// Which attempt the browser step serves, and its cancel.
     private let gate = BrowserAttemptGate()
     #if os(iOS)
@@ -79,7 +88,7 @@ public final class AppAuthBackend: AuthorizationBackend {
         let state = OIDAuthState(authorizationResponse: response, tokenResponse: tokens)
         guard state.isAuthorized else { throw .refused }
         let subject = Self.extractJwtSubject(tokens.idToken)
-        return StoredGrant(issuer: issuer.issuer, archive: try Self.archive(state), subject: subject)
+        return StoredGrant(issuer: issuer.issuer, archive: try Self.archive(state, subject: subject), subject: subject)
     }
 
     /// On the main actor, like the browser step: a cancel and the sheet opening never interleave. It closes
@@ -91,25 +100,44 @@ public final class AppAuthBackend: AuthorizationBackend {
 
     public func freshAccessToken(grant: StoredGrant, forceRefresh: Bool) async throws(BackendFailure) -> FreshToken {
         let state = try Self.unarchive(grant.archive)
+        let previous = state.lastTokenResponse
+        let priorSubject = authenticatedSubject(for: grant)
         if forceRefresh { state.setNeedsTokenRefresh() }
         let token = try await Self.performWithFreshTokens(state)
-        let subject = Self.extractJwtSubject(state.lastTokenResponse?.idToken ?? state.lastAuthorizationResponse.idToken)
-            ?? grant.subject
-        return FreshToken(
-            accessToken: token,
-            grant: StoredGrant(issuer: grant.issuer, archive: try Self.archive(state), subject: subject)
-        )
+        let response = state.lastTokenResponse
+        let freshID = forceRefresh && response !== previous ? response?.idToken : nil
+        let subject = Self.extractJwtSubject(response?.idToken) ?? priorSubject
+        return try finishRefresh(access: token, candidate: freshID, state: state, grant: grant, subject: subject)
+    }
+
+    private func finishRefresh(access: String, candidate: String?, state: OIDAuthState, grant: StoredGrant,
+                       subject: String?) throws(BackendFailure) -> FreshToken {
+        let now = Date().timeIntervalSince1970
+        var receipts = (Self.metadata(grant.archive)?.consumed ?? [:]).filter { $0.value > now }
+        consumed = consumed.filter { $0.value > now }
+        var once: String?
+        if let candidate, let expiry = Self.jwtClaims(candidate)?["exp"] as? TimeInterval, expiry > now {
+            let digest = Data(SHA256.hash(data: Data(candidate.utf8))).base64EncodedString()
+            if receipts[digest] == nil && consumed[digest] == nil { once = candidate }
+            receipts[digest] = expiry
+            consumed[digest] = expiry
+        }
+        // The caller persists this grant, including the receipt, before publishing the refreshed access token.
+        let archive = try Self.archive(state, subject: subject, consumed: receipts)
+        return FreshToken(accessToken: access, grant: StoredGrant(issuer: grant.issuer, archive: archive, subject: subject),
+                          idToken: once)
     }
 
     nonisolated public func authenticatedSubject(for grant: StoredGrant) -> String? {
-        if let explicit = grant.subject, !explicit.isEmpty {
+        if let explicit = grant.subject ?? Self.metadata(grant.archive)?.subject, !explicit.isEmpty {
             return explicit
         }
         guard let state = try? Self.unarchive(grant.archive) else {
             return nil
         }
-        let idToken = state.lastTokenResponse?.idToken ?? state.lastAuthorizationResponse.idToken
-        return Self.extractJwtSubject(idToken)
+        let token = state.lastTokenResponse?.idToken ?? state.lastAuthorizationResponse.idToken
+            ?? state.lastTokenResponse?.accessToken
+        return Self.extractJwtSubject(token)
     }
 
     public func revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) async {
@@ -274,20 +302,40 @@ public final class AppAuthBackend: AuthorizationBackend {
         }
     }
 
-    nonisolated static func archive(_ state: OIDAuthState) throws(BackendFailure) -> Data {
-        do { return try NSKeyedArchiver.archivedData(withRootObject: state, requiringSecureCoding: true) }
-        catch { throw .protocolViolation }
+    private nonisolated static func metadata(_ data: Data) -> GrantArchive? {
+        try? PropertyListDecoder().decode(GrantArchive.self, from: data)
+    }
+
+    nonisolated static func archive(_ state: OIDAuthState, subject: String?,
+                                    consumed: [String: TimeInterval] = [:]) throws(BackendFailure) -> Data {
+        // AppAuth archives its last token response verbatim. Keep the access grant, its
+        // expiration and any rotated refresh token, and carry the authenticated subject separately.
+        if let response = state.lastTokenResponse, response.idToken != nil {
+            var fields: [String: NSCopying & NSObjectProtocol] = [:]
+            fields["access_token"] = response.accessToken as NSString?
+            fields["refresh_token"] = response.refreshToken as NSString?
+            fields["token_type"] = response.tokenType as NSString?
+            fields["scope"] = response.scope as NSString?
+            if let expiry = response.accessTokenExpirationDate {
+                fields["expires_in"] = expiry as NSDate
+            }
+            state.update(with: OIDTokenResponse(request: response.request, parameters: fields), error: nil)
+        }
+        do {
+            let bytes = try NSKeyedArchiver.archivedData(withRootObject: state, requiringSecureCoding: true)
+            return try PropertyListEncoder().encode(GrantArchive(state: bytes, subject: subject, consumed: consumed))
+        } catch { throw .protocolViolation }
     }
 
     nonisolated static func unarchive(_ data: Data) throws(BackendFailure) -> OIDAuthState {
-        guard let state = try? NSKeyedUnarchiver.unarchivedObject(ofClass: OIDAuthState.self, from: data) else {
+        // Existing installations stored the secure archive directly.
+        guard let state = try? NSKeyedUnarchiver.unarchivedObject(ofClass: OIDAuthState.self, from: metadata(data)?.state ?? data) else {
             throw .protocolViolation
         }
         return state
     }
 
-    nonisolated static func extractJwtSubject(_ idToken: String?) -> String? {
-        guard let idToken, !idToken.isEmpty else { return nil }
+    private nonisolated static func jwtClaims(_ idToken: String) -> [String: Any]? {
         let segments = idToken.split(separator: ".", omittingEmptySubsequences: false)
         guard segments.count == 3 else { return nil }
         var base64 = segments[1]
@@ -299,8 +347,12 @@ public final class AppAuthBackend: AuthorizationBackend {
         }
         guard let payloadData = Data(base64Encoded: base64),
               payloadData.count <= 16_384,
-              let json = (try? JSONSerialization.jsonObject(with: payloadData)) as? [String: Any],
-              let sub = json["sub"] as? String,
+              let json = (try? JSONSerialization.jsonObject(with: payloadData)) as? [String: Any] else { return nil }
+        return json
+    }
+
+    nonisolated static func extractJwtSubject(_ idToken: String?) -> String? {
+        guard let idToken, let sub = jwtClaims(idToken)?["sub"] as? String,
               (1...255).contains(sub.utf8.count),
               sub.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7E }) else {
             return nil
