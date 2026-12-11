@@ -1632,11 +1632,15 @@ class State:
                 or not all(isinstance(device, str) for device in devices)
                 or isinstance(exp, bool)
                 or not isinstance(exp, int | float)
-                or not math.isfinite(exp)
-                or exp <= now
             ):
                 continue
-            records[key] = {"sub": sub, "devices": devices, "exp": float(exp)}
+            try:
+                exp_value = float(exp)
+            except OverflowError:
+                continue
+            if not math.isfinite(exp_value) or exp_value <= now:
+                continue
+            records[key] = {"sub": sub, "devices": devices, "exp": exp_value}
         return records
 
     def consume_jti(self, jti: str, exp: int, *, now: float | None = None) -> bool:
@@ -1766,6 +1770,14 @@ class State:
                 # The rename may have happened before the error (a directory sync after it):
                 # put the record back, so the identical retry still resumes. Best effort: the
                 # rename of the write-back is live even if its own directory sync fails.
+                with contextlib.suppress(OSError):
+                    self._write_exchange("sign_out_inflight.json", inflight)
+                raise
+            try:
+                proceed()
+            except CutoffDeadlineError:
+                # Caller timed out or cancelled while the final directory sync stalled:
+                # restore the saved intent under the lock so the identical retry resumes.
                 with contextlib.suppress(OSError):
                     self._write_exchange("sign_out_inflight.json", inflight)
                 raise

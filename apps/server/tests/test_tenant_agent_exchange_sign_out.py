@@ -1636,6 +1636,22 @@ def test_an_unreadable_in_flight_record_is_read_as_none(rig, content):
     assert rig.admit(iat=NOW + 31)["status"] == "ready"
 
 
+def test_an_overflowing_in_flight_expiry_leaves_valid_reservations_intact(rig):
+    exchange_dir = rig.config.state_dir / "exchange"
+    reserved_key = state_module._jti_key("reserved-valid-jti")
+    payload = (
+        f'{{"overflow-jti": {{"sub": "x", "devices": [], "exp": {10**401}}}, '
+        f'"{reserved_key}": {{"sub": "{SUB}", "devices": ["{APP}"], "exp": {NOW + 600}}}}}'
+    ).encode()
+    (exchange_dir / "sign_out_inflight.json").write_bytes(payload)
+    assert rig.admit(
+        sub=SUB, jti="reserved-valid-jti", exp=NOW + 300, iat=NOW + 100, device_id=APP
+    ) == {"status": "replayed"}
+    assert rig.admit(jti="fresh-after-overflow", iat=NOW + 31)["status"] == "ready"
+    assert rig.sign_out(jti="sign-out-after-overflow") == {"status": "done"}
+    assert reserved_key in exchange_file(rig, "sign_out_inflight.json")
+
+
 @pytest.mark.parametrize(
     "cancelled_at, landed",
     [
@@ -1705,6 +1721,42 @@ def test_an_io_error_after_the_in_flight_record_is_removed_keeps_it(rig, monkeyp
     assert reopened.sign_out(**request) == {"status": "done"}
     assert exchange_file(rig, "sign_out_inflight.json") == {}
     assert reopened.sign_out(**request) == {"status": "replayed"}
+
+
+def test_a_caller_timeout_during_the_fourth_directory_sync_restores_the_intent(rig, monkeypatch):
+    """If the caller hits its deadline while the fourth directory sync stalls and that sync later
+    succeeds, the worker restores the saved intent before releasing the lock."""
+    real_sync, count = state_module._fsync_directory, [0]
+    exchange_dir = rig.config.state_dir / "exchange"
+    reached, release = threading.Event(), threading.Event()
+
+    def sync(directory):
+        if Path(directory) == exchange_dir:
+            count[0] += 1
+            if count[0] == 4:
+                reached.set()
+                assert release.wait(10)
+        real_sync(directory)
+
+    monkeypatch.setattr(state_module, "_fsync_directory", sync)
+    rig.service.admin_call_timeout, rig.service.sign_out_deadline = 1.0, 2.0
+    request = {"sub": SUB, "jti": "private-jti-late-sync", "exp": NOW + 300, "device_ids": [APP]}
+    try:
+        assert rig.service.sign_out(**request) == {"status": "unavailable"}
+        assert reached.is_set()
+    finally:
+        release.set()
+        wait_for_workers()
+        monkeypatch.setattr(state_module, "_fsync_directory", real_sync)
+    assert rig.calls == [] and count[0] == 5
+    key = state_module._jti_key("private-jti-late-sync")
+    assert key in exchange_file(rig, "jti.json")
+    assert exchange_file(rig, "sign_out_inflight.json")[key]["devices"] == [APP]
+    rig.service.admin_call_timeout, rig.service.sign_out_deadline = 10.0, 20.0
+    assert rig.service.sign_out(**request) == {"status": "done"}
+    assert len(rig.calls) > 0
+    assert exchange_file(rig, "sign_out_inflight.json") == {}
+    assert rig.service.sign_out(**request) == {"status": "replayed"}
 
 
 def test_an_io_error_on_a_resumes_last_sync_keeps_it_resumable(rig, monkeypatch):
