@@ -3,13 +3,6 @@ import KoderaClient
 import KoderaDomain
 
 enum ProximityVoluntaryPresentation {
-    /// How a peer reached this device. A peer can be heard over several at once.
-    enum Transport: Equatable, CaseIterable {
-        case bluetooth
-        case localNetwork
-        case workspace
-    }
-
     static func durationKey(for duration: ProximitySessionDuration) -> String {
         switch duration {
         case .minutes15:
@@ -42,26 +35,14 @@ enum ProximityVoluntaryPresentation {
         isSessionActive ? "proximity.voluntary_active_badge" : "proximity.voluntary_inactive_badge"
     }
 
-    /// The short live status beside the radar: "Active" while the beacon runs, "Ready" otherwise.
-    static func liveBadgeKey(isSessionActive: Bool) -> String {
-        isSessionActive ? "proximity.voluntary_live_active" : "proximity.voluntary_live_ready"
+    /// The short live status beside the radar, shown only while the member is visible.
+    static func liveBadgeKey(isSessionActive: Bool) -> String? {
+        isSessionActive ? "proximity.voluntary_live_active" : nil
     }
 
-    /// A Bluetooth reading carries an RSSI, a local-network sighting is flagged, and a peer with
-    /// neither was relayed by the workspace broker.
-    static func transports(for peer: DiscoveredProximityPeer) -> [Transport] {
-        var transports: [Transport] = []
-        if peer.rssiDbm != nil { transports.append(.bluetooth) }
-        if peer.viaBonjourLan { transports.append(.localNetwork) }
-        return transports.isEmpty ? [.workspace] : transports
-    }
-
-    static func transportKey(for transport: Transport) -> String {
-        switch transport {
-        case .bluetooth: "proximity.voluntary_ble_badge"
-        case .localNetwork: "proximity.voluntary_lan_badge"
-        case .workspace: "proximity.voluntary_workspace_badge"
-        }
+    /// A peer seen on the same local network says so; the distance badge already covers a Bluetooth reading.
+    static func sameNetworkKey(for peer: DiscoveredProximityPeer) -> String? {
+        peer.viaBonjourLan ? "proximity.voluntary_lan_badge" : nil
     }
 
     /// The radar ripple period, derived from the motion tokens; `nil` means a still radar.
@@ -169,8 +150,8 @@ struct ProximityVoluntaryCheckInView: View {
                     .font(NativeTypography.heading)
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: KoderaTokens.Space.s2)
-                if session.isSessionActive || canActivate {
-                    liveBadge
+                if let key = ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: session.isSessionActive) {
+                    liveBadge(key)
                 }
             }
             ProximityRadarBeacon(isActive: session.isSessionActive, peerCount: session.peers.count, palette: palette,
@@ -183,21 +164,20 @@ struct ProximityVoluntaryCheckInView: View {
         }
     }
 
-    private var liveBadge: some View {
-        let active = session.isSessionActive
-        return HStack(spacing: KoderaTokens.Space.s1) {
+    private func liveBadge(_ key: String) -> some View {
+        HStack(spacing: KoderaTokens.Space.s1) {
             Circle()
-                .fill(active ? palette.ok : palette.ink3)
+                .fill(palette.ok)
                 .frame(width: KoderaTokens.Space.s2, height: KoderaTokens.Space.s2)
                 .accessibilityHidden(true)
-            Text(LocalizedStringKey(ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: active)))
+            Text(LocalizedStringKey(key))
                 .font(NativeTypography.caption)
         }
-        .foregroundStyle(active ? palette.okInk : palette.ink2)
+        .foregroundStyle(palette.okInk)
         .padding(.horizontal, KoderaTokens.Space.s3)
         .padding(.vertical, KoderaTokens.Space.s1)
-        .background(active ? palette.okSoft : palette.muted, in: Capsule())
-        .overlay(Capsule().strokeBorder(active ? palette.okBorder : palette.borderSoft))
+        .background(palette.okSoft, in: Capsule())
+        .overlay(Capsule().strokeBorder(palette.okBorder))
         .accessibilityElement(children: .combine)
     }
 
@@ -401,9 +381,8 @@ struct ProximityVoluntaryCheckInView: View {
         HStack(spacing: KoderaTokens.Space.s1) {
             pill(ProximityVoluntaryPresentation.distanceBadgeKey(for: peer),
                  foreground: palette.accentInk, background: palette.accentSoft)
-            ForEach(ProximityVoluntaryPresentation.transports(for: peer), id: \.self) { transport in
-                pill(ProximityVoluntaryPresentation.transportKey(for: transport),
-                     foreground: palette.tag1Fg, background: palette.tag1Bg, monospaced: true)
+            if let key = ProximityVoluntaryPresentation.sameNetworkKey(for: peer) {
+                pill(key, foreground: palette.tag1Fg, background: palette.tag1Bg, monospaced: true)
             }
         }
     }

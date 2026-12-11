@@ -6,13 +6,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Détecter les membres de votre espace à proximité uniquement pendant une participation que vous démarrez."
+            "value": "Kodera utilise le Bluetooth pour trouver les membres de votre espace près de vous, uniquement quand vous activez « Autour de moi »."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Discover nearby workspace members only during a check-in you start."
+            "value": "Kodera uses Bluetooth to find workspace members near you, only while Around me is on."
           }
         }
       }
@@ -22,13 +22,13 @@
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Détecter les participations de votre espace sur votre réseau local uniquement pendant votre participation."
+            "value": "Pour trouver les membres de votre espace sur le même Wi-Fi, uniquement quand « Autour de moi » est activé."
           }
         },
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "Discover workspace check-ins on your local network only while you participate."
+            "value": "To find workspace members on the same Wi-Fi, only while Around me is on."
           }
         }
       }

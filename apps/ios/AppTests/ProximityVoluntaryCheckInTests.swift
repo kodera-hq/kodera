@@ -55,8 +55,6 @@ final class ProximityVoluntaryCheckInTests: XCTestCase {
             "proximity.voluntary_note_placeholder",
             "proximity.voluntary_note_audience",
             "proximity.voluntary_workspace_pending",
-            "proximity.voluntary_consent_grant",
-            "proximity.voluntary_start",
             "proximity.voluntary_leave",
             ProximityVoluntaryPresentation.badgeKey(isSessionActive: true),
             ProximityVoluntaryPresentation.badgeKey(isSessionActive: false),
@@ -68,13 +66,11 @@ final class ProximityVoluntaryCheckInTests: XCTestCase {
             "proximity.voluntary_lan_badge",
             "proximity.voluntary_checked_in_badge",
             "proximity.voluntary_open_thread",
-            "proximity.voluntary_start_call",
             "proximity.voluntary_activate",
             "proximity.voluntary_activate_hint",
             "proximity.voluntary_leave_hint",
-            ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: true),
-            ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: false),
-        ] + ProximityVoluntaryPresentation.Transport.allCases.map(ProximityVoluntaryPresentation.transportKey(for:))
+            "proximity.voluntary_live_active",
+        ]
 
         for key in allKeys {
             let localized = NSLocalizedString(key, comment: "")
@@ -134,25 +130,29 @@ final class ProximityVoluntaryCheckInTests: XCTestCase {
         XCTAssertEqual(bonjour.stopCount, bonjourStopsBeforeLeave + 1)
     }
 
-    func testTransportBadgesSeparateBluetoothLocalNetworkAndWorkspaceRelay() {
+    /// Only "Same network" remains as a transport badge (p0-copy R1): the distance badge covers a Bluetooth
+    /// reading, and a peer relayed by the workspace carries no extra badge.
+    func testOnlyTheSameNetworkBadgeRemainsBesideTheDistanceBadge() {
         func peer(rssi: Int?, lan: Bool) -> DiscoveredProximityPeer {
             DiscoveredProximityPeer(id: "0123456789abcdef", handle: "prox-01234567", statusNote: "",
                                     distanceBand: .near, viaBonjourLan: lan, rssiDbm: rssi,
                                     observedAtUnixSeconds: 1_760_000_000)
         }
-        XCTAssertEqual(ProximityVoluntaryPresentation.transports(for: peer(rssi: -60, lan: false)), [.bluetooth])
-        XCTAssertEqual(ProximityVoluntaryPresentation.transports(for: peer(rssi: nil, lan: true)), [.localNetwork])
-        XCTAssertEqual(ProximityVoluntaryPresentation.transports(for: peer(rssi: -60, lan: true)),
-                       [.bluetooth, .localNetwork])
-        XCTAssertEqual(ProximityVoluntaryPresentation.transports(for: peer(rssi: nil, lan: false)), [.workspace])
+        XCTAssertNil(ProximityVoluntaryPresentation.sameNetworkKey(for: peer(rssi: -60, lan: false)))
+        XCTAssertEqual(ProximityVoluntaryPresentation.sameNetworkKey(for: peer(rssi: nil, lan: true)),
+                       "proximity.voluntary_lan_badge")
+        XCTAssertEqual(ProximityVoluntaryPresentation.sameNetworkKey(for: peer(rssi: -60, lan: true)),
+                       "proximity.voluntary_lan_badge")
+        XCTAssertNil(ProximityVoluntaryPresentation.sameNetworkKey(for: peer(rssi: nil, lan: false)))
         XCTAssertEqual(ProximityVoluntaryPresentation.distanceBadgeKey(for: peer(rssi: -60, lan: false)),
                        "proximity.voluntary_band_near")
         XCTAssertEqual(ProximityVoluntaryPresentation.distanceBadgeKey(for: peer(rssi: nil, lan: true)),
                        "proximity.voluntary_checked_in_badge")
         XCTAssertEqual(ProximityVoluntaryPresentation.distanceBadgeKey(for: peer(rssi: nil, lan: false)),
                        "proximity.voluntary_checked_in_badge")
-        XCTAssertNotEqual(ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: true),
-                          ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: false))
+        // The live badge shows only while the member is visible; there is no "Ready" badge.
+        XCTAssertEqual(ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: true), "proximity.voluntary_live_active")
+        XCTAssertNil(ProximityVoluntaryPresentation.liveBadgeKey(isSessionActive: false))
     }
 
     func testRadarPulseRunsOnlyForAnActiveSessionWithoutReducedMotion() {
