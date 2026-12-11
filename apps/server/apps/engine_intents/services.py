@@ -275,20 +275,65 @@ def _members(organisation_id: UUID, state: str) -> set[UUID]:
         continuation = (page[query.limit - 1].id, ceiling)
 
 
-def lock_heads(organisation_id: UUID) -> tuple[EngineMemberSetHead, EngineChannelSetHead]:
+# Creates a missing head; the one statement the emitter runs outside the ORM.
+_HEAD_INSERT = (
+    "INSERT INTO {} (organisation_id, revision) VALUES (%s, 0) "
+    "ON CONFLICT (organisation_id) DO NOTHING"
+)
+# How long a `nowait` caller's head creation may wait on another transaction creating the same
+# head: well under the request's 2 s `statement_timeout`, and it then fails with `55P03`, the
+# same answer as a held row.
+_HEAD_INSERT_LOCK_TIMEOUT = "50ms"
+
+
+def _lock_head[Head: (EngineMemberSetHead, EngineChannelSetHead)](
+    model: type[Head], table: str, organisation_id: UUID, *, nowait: bool
+) -> Head:
+    """One head, locked; created first only when it does not exist yet. An existing head is never
+    touched by the `INSERT`, whose conflict check would wait on another transaction's uncommitted
+    update of that row whatever `nowait` says."""
+    existing = (
+        model.objects.select_for_update(nowait=nowait)
+        .filter(organisation_id=organisation_id)
+        .first()
+    )
+    if existing is not None:
+        return existing
+    statement = _HEAD_INSERT.format(table)
+    with connection.cursor() as cursor:
+        if nowait:
+            # Another transaction's uncommitted insert of the same head makes this one wait for
+            # its outcome: bounded by `lock_timeout` (`55P03`), then restored for every later
+            # statement of the transaction. A timeout aborts the transaction, which this caller
+            # rolls back anyway.
+            cursor.execute("SELECT current_setting('lock_timeout')")
+            previous = cursor.fetchone()[0]
+            cursor.execute(f"SET LOCAL lock_timeout = '{_HEAD_INSERT_LOCK_TIMEOUT}'")
+            cursor.execute(statement, [organisation_id])
+            cursor.execute("SELECT set_config('lock_timeout', %s, true)", [previous])
+        else:
+            cursor.execute(statement, [organisation_id])
+    return model.objects.select_for_update(nowait=nowait).get(organisation_id=organisation_id)
+
+
+def lock_heads(
+    organisation_id: UUID, *, nowait: bool = False
+) -> tuple[EngineMemberSetHead, EngineChannelSetHead]:
     """Both of the organisation's heads, locked in one order: the member set's, then the channel
     set's, and only then any credential. Every emitter and every retry takes them so, because a
     membership change emits both kinds in one transaction (ESPACE_STRUCTURE.md §13.2): two
-    orders would deadlock it against a workspace change or a reported failure."""
-    with connection.cursor() as cursor:
-        for table in ("engine_intents_head", "engine_intents_channel_head"):
-            cursor.execute(
-                f"INSERT INTO {table} (organisation_id, revision) VALUES (%s, 0) "  # noqa: S608
-                "ON CONFLICT (organisation_id) DO NOTHING",
-                [organisation_id],
-            )
-    member = EngineMemberSetHead.objects.select_for_update().get(organisation_id=organisation_id)
-    channel = EngineChannelSetHead.objects.select_for_update().get(organisation_id=organisation_id)
+    orders would deadlock it against a workspace change or a reported failure. A missing head is
+    created just before it is locked.
+
+    `nowait`: for a caller that answers contention with a retry rather than a wait (a first
+    owner's claim). An existing head another transaction holds, whether by a row lock or an
+    uncommitted update, raises `55P03` at once; a missing head another transaction is creating,
+    uncommitted, raises `55P03` after `_HEAD_INSERT_LOCK_TIMEOUT`. Neither waits until
+    `statement_timeout`."""
+    member = _lock_head(EngineMemberSetHead, "engine_intents_head", organisation_id, nowait=nowait)
+    channel = _lock_head(
+        EngineChannelSetHead, "engine_intents_channel_head", organisation_id, nowait=nowait
+    )
     return member, channel
 
 
@@ -299,7 +344,11 @@ def _next_revision(current: int) -> int:
 
 
 def emit_member_set(
-    *, organisation_id: UUID, reason: str, left_user_ids: tuple[UUID, ...] = ()
+    *,
+    organisation_id: UUID,
+    reason: str,
+    left_user_ids: tuple[UUID, ...] = (),
+    nowait: bool = False,
 ) -> EngineMemberSet:
     """Record the organisation's next member set and one command per active agent credential.
 
@@ -317,10 +366,13 @@ def emit_member_set(
     receive it. Any other subject outside the shape is left out and counted: an active one grants
     less, and a legacy inactive one is quarantined rather than blocking every later change. A
     leaver with no subject at all is counted: there is nothing to deny (ADR-0016).
+
+    `nowait`: a head or credential row another transaction holds (a pull holds its credential)
+    raises `55P03` at once, as `lock_heads`, instead of waiting until `statement_timeout`.
     """
     if not connection.in_atomic_block:
         raise MemberSetError("a member set is recorded in the transaction of its change")
-    head, _ = lock_heads(organisation_id)
+    head, _ = lock_heads(organisation_id, nowait=nowait)
     # Before any member is read: a membership or identity write that commits after this read
     # advances the organisation's revision past the one this set records, and is then seen as
     # owed a rebuild (`member_set_refresh_due`); one this set already includes costs a rebuild
@@ -331,7 +383,7 @@ def emit_member_set(
     # Then the credentials, in id order: a pull locks its credential before its commands, so the
     # two never wait on each other's command rows.
     credential_ids = list(
-        EngineAgentCredential.objects.select_for_update()
+        EngineAgentCredential.objects.select_for_update(nowait=nowait)
         .filter(organisation_id=organisation_id, state="active")
         .order_by("id")
         .values_list("id", flat=True)

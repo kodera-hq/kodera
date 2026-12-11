@@ -179,10 +179,15 @@ def _consume(issued, *, key=CONSUME_KEY):
     world, claim, secret, _ = issued
     assert OwnerClaim.objects.filter(organisation_id=world.organisation.id).count() == 1
     assert OwnerBinding.objects.filter(organisation_id=world.organisation.id).count() == 1
-    assert AuditEvent.objects.exclude(id__in=before_events).count() == 3
+    assert AuditEvent.objects.exclude(id__in=before_events).count() == 4
     for action in ("owner_claim.consumed", "membership.created", "organisation.activated"):
         event = AuditEvent.objects.get(organisation_id=world.organisation.id, action=action)
         assert event.actor_id == claim.intended_identity_id and event.actor_type == "tenant"
+    # The first member set of the dedicated-realm claim (ADR-0027 IC-4).
+    issued_set = AuditEvent.objects.get(
+        organisation_id=world.organisation.id, action="engine_member_set.issued"
+    )
+    assert issued_set.metadata["reason"] == "owner_claimed" and issued_set.metadata["active"] == 1
     receipt = _receipts(issued, CONSUME, key).get()
     assert receipt.status == 200 and bytes(receipt.body) == response.content
     assert (

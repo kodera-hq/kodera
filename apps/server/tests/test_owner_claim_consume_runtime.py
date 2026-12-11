@@ -32,6 +32,8 @@ EXPECTED_LEDGER = {
             "deleted_at",
             "owner_guard_revision",
             "authority_revision",
+            "shared_realm",
+            "is_default_community",
         ],
         "orgs_membership": [
             "id",
@@ -41,6 +43,8 @@ EXPECTED_LEDGER = {
             "state",
             "accepted_at",
             "deleted_at",
+            "created_at",
+            "updated_at",
         ],
         "orgs_ownerbinding": ["identity_id", "organisation_id", "issuer"],
         "orgs_ownerclaim": [
@@ -71,6 +75,26 @@ EXPECTED_LEDGER = {
             "job_id",
             "created_at",
         ],
+        "engine_intents_head": ["organisation_id", "revision", "refused_at", "refused_problem"],
+        "engine_intents_channel_head": ["organisation_id", "revision"],
+        "engine_intents_credential": ["id", "organisation_id", "state"],
+        "engine_intents_member_set": [
+            "id",
+            "organisation_id",
+            "revision",
+            "active_subjects",
+            "inactive_subjects",
+            "released_subjects",
+            "erased_subjects",
+            "reason",
+            "unnamed_leavers",
+            "malformed_subjects",
+            "authority_revision",
+            "shared_authority_revision",
+            "created_at",
+        ],
+        "engine_intents_known_subject": ["organisation_id", "user_id", "subject", "erased_at"],
+        "engine_intents_command": ["credential_id", "state", "member_set_id", "channel_set_id"],
     },
     "INSERT": {
         "orgs_membership": [
@@ -116,6 +140,46 @@ EXPECTED_LEDGER = {
             "etag",
             "job_id",
         ],
+        "engine_intents_head": ["organisation_id", "revision"],
+        "engine_intents_channel_head": ["organisation_id", "revision"],
+        "engine_intents_known_subject": [
+            "id",
+            "organisation_id",
+            "user_id",
+            "subject",
+            "created_at",
+            "erased_at",
+        ],
+        "engine_intents_member_set": [
+            "id",
+            "organisation_id",
+            "revision",
+            "active_subjects",
+            "inactive_subjects",
+            "released_subjects",
+            "erased_subjects",
+            "reason",
+            "unnamed_leavers",
+            "malformed_subjects",
+            "authority_revision",
+            "shared_authority_revision",
+            "created_at",
+        ],
+        "engine_intents_command": [
+            "id",
+            "member_set_id",
+            "channel_set_id",
+            "credential_id",
+            "state",
+            "attempt",
+            "not_before",
+            "issued_at",
+            "dispatched_at",
+            "accepted_at",
+            "finished_at",
+            "error_code",
+            "artefacts",
+        ],
     },
     "UPDATE": {
         "identity_user": ["enabled", "display_name", "updated_at"],
@@ -131,6 +195,10 @@ EXPECTED_LEDGER = {
             "membership_id",
         ],
         "orgs_slugreservation": ["state", "protected_at", "updated_at"],
+        "engine_intents_head": ["revision", "refused_at", "refused_problem"],
+        "engine_intents_channel_head": ["revision"],
+        "engine_intents_credential": ["last_seen_at"],
+        "engine_intents_command": ["state", "finished_at"],
     },
     "DELETE": ["idempotency_record"],
 }
@@ -150,6 +218,7 @@ def test_actual_consume_controller_exists_and_baselines_stay_frozen():
     c = controller()
     c.baseline_sources()
     assert callable(c.install_consume_role) and callable(c.assert_consume_role_policy)
+    assert callable(c.apply_consume_role_grants)
 
 
 def test_consume_installer_uses_independent_literal_ledger():
@@ -168,6 +237,11 @@ def test_consume_installer_uses_independent_literal_ledger():
         "orgs_membership": (),
         "audit_auditevent": ("occurred_at", "metadata"),
         "idempotency_record": ("created_at",),
+        "engine_intents_head": (),
+        "engine_intents_channel_head": (),
+        "engine_intents_known_subject": (),
+        "engine_intents_member_set": ("unnamed_leavers", "malformed_subjects"),
+        "engine_intents_command": (),
     }
     assert c.CONSUME_SELECT_COLUMNS == c.ROLE_POLICY_SELECT
     assert c.CONSUME_UPDATE_COLUMNS == c.ROLE_POLICY_UPDATE
@@ -280,6 +354,180 @@ def test_actual_insert_inventory_refuses_missing_and_paired_shapes():
     c = controller()
     with pytest.raises(AssertionError, match="consume INSERT inventory refused"):
         c.assert_insert_shapes([])
+
+
+def test_actual_head_insert_is_captured_only_in_its_exact_raw_shape():
+    c = controller()
+    records = []
+    capture = c.insert_shape_capture(records)
+    for table in c.ENGINE_HEADS:
+        statement = c.ENGINE_HEAD_INSERT.format(table)
+        assert capture(lambda *args: "driver-returned", statement, ["private"], False, None) == (
+            "driver-returned"
+        )
+    assert records == [
+        {
+            "table": table,
+            "insert_columns": ["organisation_id", "revision"],
+            "returning_columns": [],
+            "compiled_default_keyword": False,
+        }
+        for table in c.ENGINE_HEADS
+    ]
+    assert "private" not in json.dumps(records)
+    before = deepcopy(records)
+    exact = c.ENGINE_HEAD_INSERT.format("engine_intents_head")
+    for statement, many in (
+        (exact, True),  # executemany
+        (exact.replace("VALUES (%s, 0)", "VALUES (%s, 1)"), False),
+        (exact.replace("DO NOTHING", "DO UPDATE SET revision = 0"), False),
+        (exact.replace(" ON CONFLICT (organisation_id) DO NOTHING", ""), False),
+        (c.ENGINE_HEAD_INSERT.format("engine_intents_credential"), False),
+        (c.ENGINE_HEAD_INSERT.format("engine_intents_head; DELETE FROM orgs_ownerclaim"), False),
+    ):
+        with pytest.raises(AssertionError, match="consume INSERT shape refused"):
+            capture(lambda *args: None, statement, [], many, None)
+    assert records == before
+
+    def refusal(*args):
+        raise RuntimeError("private-driver-error")
+
+    with pytest.raises(RuntimeError):
+        capture(refusal, exact, [], False, None)
+    assert records == before
+
+
+def inventory(counts):
+    """Captured rows in their exact recorded shape, so only the counts can be refused."""
+    c = controller()
+    return [
+        {
+            "table": table,
+            "insert_columns": list(c.ROLE_POLICY_INSERT.get(table, ())),
+            "returning_columns": list(c.ROLE_RETURNING.get(table, ())),
+            "compiled_default_keyword": False,
+        }
+        for table, count in counts.items()
+        for _ in range(count)
+    ]
+
+
+def claim_inserts(agents):
+    return {
+        "orgs_membership": 1,
+        "audit_auditevent": 4,
+        "idempotency_record": 1,
+        "engine_intents_head": 1,
+        "engine_intents_channel_head": 1,
+        "engine_intents_known_subject": 1,
+        "engine_intents_member_set": 1,
+        "engine_intents_command": agents,
+    }
+
+
+@pytest.mark.parametrize("agents", [0, 1])
+def test_actual_insert_inventory_accepts_the_exact_claim(agents):
+    c = controller()
+    c.assert_insert_shapes(inventory(claim_inserts(agents)), agents=agents)
+
+
+@pytest.mark.parametrize("agents", [True, False, -1, 2, 1.0, "1", None])
+def test_actual_insert_inventory_refuses_an_agent_count_outside_zero_or_one(agents):
+    c = controller()
+    with pytest.raises(AssertionError, match="consume INSERT inventory refused"):
+        c.assert_insert_shapes(inventory(claim_inserts(0)), agents=agents)
+
+
+@pytest.mark.parametrize(
+    "agents,moves",
+    [
+        # Same total, wrong distribution: one table short, another over.
+        (0, {"audit_auditevent": -1, "orgs_membership": +1}),
+        (0, {"engine_intents_head": -1, "engine_intents_channel_head": +1}),
+        (0, {"engine_intents_member_set": -1, "engine_intents_command": +1}),
+        (1, {"engine_intents_command": -1, "engine_intents_known_subject": +1}),
+        (1, {"idempotency_record": -1, "audit_auditevent": +1}),
+        # The agent's command claimed for a claim with none, and the reverse.
+        (0, {"engine_intents_command": +1}),
+        (1, {"engine_intents_command": -1}),
+        # A table outside the inventory, in place of one of its rows.
+        (0, {"engine_intents_known_subject": -1, "engine_intents_credential": +1}),
+    ],
+)
+def test_actual_insert_inventory_refuses_a_redistributed_or_resized_claim(agents, moves):
+    c = controller()
+    counts = claim_inserts(agents)
+    for table, delta in moves.items():
+        counts[table] = counts.get(table, 0) + delta
+    with pytest.raises(AssertionError, match="consume INSERT inventory refused"):
+        c.assert_insert_shapes(inventory(counts), agents=agents)
+
+
+class RecordingCursor:
+    """An in-memory cursor: records every statement as SQL text and answers the role lookup."""
+
+    def __init__(self, role_exists):
+        self.role_exists = role_exists
+        self.statements = []
+        self.answer = None
+
+    def execute(self, statement, parameters=None):
+        text = statement if isinstance(statement, str) else statement.as_string(None)
+        self.statements.append((text, parameters))
+        self.answer = (1,) if "FROM pg_roles" in text and self.role_exists else None
+
+    def fetchone(self):
+        return self.answer
+
+
+def test_actual_grant_helper_refuses_an_absent_role_before_any_grant():
+    c = controller()
+    cursor = RecordingCursor(role_exists=False)
+    with pytest.raises(AssertionError, match="consume role refused"):
+        c.apply_consume_role_grants(cursor, "synthetic_consume_absent", "kodera_server")
+    assert cursor.statements == [
+        ("SELECT 1 FROM pg_roles WHERE rolname=%s", ["synthetic_consume_absent"])
+    ]
+
+
+def test_actual_grant_helper_only_adds_grants_to_the_named_role():
+    c = controller()
+    role = "synthetic_consume_abc"
+    cursor = RecordingCursor(role_exists=True)
+    c.apply_consume_role_grants(cursor, role, "kodera_server")
+    lookup, *grants = [text for text, _ in cursor.statements]
+    assert lookup == "SELECT 1 FROM pg_roles WHERE rolname=%s"
+    # Per-role and additive: nothing revoked, nothing granted to PUBLIC or another role.
+    assert all(text.startswith("GRANT ") and text.endswith(f' TO "{role}"') for text in grants)
+    assert not any("REVOKE" in text or " PUBLIC" in text for text in grants)
+    expected = [
+        'GRANT CONNECT ON DATABASE "kodera_server" TO "synthetic_consume_abc"',
+        'GRANT USAGE ON SCHEMA public TO "synthetic_consume_abc"',
+    ]
+    for privilege, matrix in (
+        ("SELECT", c.ROLE_POLICY_SELECT),
+        ("UPDATE", c.ROLE_POLICY_UPDATE),
+        ("INSERT", c.ROLE_POLICY_INSERT),
+    ):
+        for table, columns in matrix.items():
+            quoted = ",".join('"' + column + '"' for column in columns)
+            expected.append(f'GRANT {privilege} ({quoted}) ON "{table}" TO "{role}"')
+    expected += [f'GRANT DELETE ON "{table}" TO "{role}"' for table in c.ROLE_POLICY_DELETE]
+    assert grants == expected
+
+
+def test_actual_installer_alone_revokes_public_database_privileges():
+    c = controller()
+    role = "synthetic_consume_abc"
+    cursor = RecordingCursor(role_exists=True)
+    c.install_consume_role(cursor, role, "kodera_server", "synthetic-password")
+    texts = [text for text, _ in cursor.statements]
+    assert texts[0].startswith(f'CREATE ROLE "{role}" LOGIN NOSUPERUSER')
+    revoke = 'REVOKE CREATE, TEMP ON DATABASE "kodera_server" FROM PUBLIC'
+    assert texts[1] == revoke and texts.count(revoke) == 1
+    upgrade = RecordingCursor(role_exists=True)
+    c.apply_consume_role_grants(upgrade, role, "kodera_server")
+    assert texts[2:] == [text for text, _ in upgrade.statements]
 
 
 def test_actual_resource_absence_requires_successful_listing(monkeypatch):

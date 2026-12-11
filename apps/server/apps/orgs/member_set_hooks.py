@@ -15,6 +15,8 @@ not block the change: there is nothing to deny.
 import logging
 from uuid import UUID
 
+from django.db.models import Q
+
 from .models import Membership, Organisation
 
 log = logging.getLogger(__name__)
@@ -23,6 +25,7 @@ MEMBER_REMOVED = "member_removed"
 MEMBER_SUSPENDED = "member_suspended"
 MEMBER_REACTIVATED = "member_reactivated"
 MEMBER_ERASED = "member_erased"
+OWNER_CLAIMED = "owner_claimed"
 
 
 CHANNEL_SET_REASON = "membership.changed"
@@ -127,6 +130,32 @@ def member_set_changed(*, organisation_id: UUID, reason: str) -> None:
         return
     emit_member_set(organisation_id=organisation_id, reason=reason)
     channel_sets.emit_prepared(prepared, reason=CHANNEL_SET_REASON)
+
+
+def owner_claimed(*, organisation_id: UUID) -> None:
+    """A first owner's claim (ADR-0027 IC-4): the organisation's first member set, listing the
+    owner active, recorded last in the claim's own transaction, so that the set exists exactly
+    when the claim committed. A shared-realm organisation or the canonical community records
+    nothing here: their sets are the community's (`refresh_community_member_set`). No channel set:
+    a workspace is initialised only once its organisation is active (PILOT_WORKSPACE_ONBOARDING.md
+    §6), so an organisation being claimed has none yet.
+
+    `nowait`: a head or agent credential another transaction holds (an agent's pull holds its
+    credential) fails the claim at once with `55P03`, which consume answers with its non-stored
+    `503` and `Retry-After`, instead of holding the claim's locks until `statement_timeout`.
+
+    The bound on a set's size is the emitter's, as for every membership change: past
+    `MAX_SUBJECTS`, the claim fails closed when an agent is enrolled, and is recorded and
+    reported as an anomaly when none is (`engine_member_sets_lag`)."""
+    from apps.engine_intents.services import emit_member_set
+
+    if (
+        Organisation.objects.filter(id=organisation_id)
+        .filter(Q(shared_realm=True) | Q(is_default_community=True))
+        .exists()
+    ):
+        return
+    emit_member_set(organisation_id=organisation_id, reason=OWNER_CLAIMED, nowait=True)
 
 
 def channel_set_changed(*, organisation_id: UUID, reason: str) -> None:

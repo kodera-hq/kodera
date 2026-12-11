@@ -85,6 +85,8 @@ def request(world, *, facts="credential", key="0000000000000001", payload=None):
 @pytest.mark.django_db(transaction=True)
 def test_actual_scoped_role_success_and_executed_insert_shapes(consume_db):
     from apps.audit.models import AuditEvent
+    from apps.engine_intents.models import EngineMemberSet
+    from apps.identity.models import Identity
     from apps.orgs.models import Membership, Organisation, OwnerClaim, SlugReservation
     from core.idempotency.models import IdempotencyRecord
 
@@ -95,6 +97,10 @@ def test_actual_scoped_role_success_and_executed_insert_shapes(consume_db):
     assert response.status_code == 200
     c.assert_insert_shapes(shapes)
     record = world["cases"]["success"]
+    # ADR-0027 IC-4: the first member set lists the owner active, in the claim's transaction.
+    [member_set] = EngineMemberSet.objects.filter(organisation_id=record["organisation_id"])
+    owner = Identity.objects.get(id=record["identity_id"]).subject
+    assert member_set.reason == "owner_claimed" and member_set.active_subjects == [owner]
     claim = OwnerClaim.objects.get(id=record["claim_id"])
     member = Membership.objects.get(id=claim.membership_id)
     assert claim.state == "consumed" and str(claim.consumed_by_identity_id) == record["identity_id"]
@@ -105,7 +111,12 @@ def test_actual_scoped_role_success_and_executed_insert_shapes(consume_db):
     reservation = SlugReservation.objects.get(organisation_id=record["organisation_id"])
     assert reservation.state == "permanent" and reservation.protected_at is not None
     assert IdempotencyRecord.objects.get(path=c.PATH).body == response.content
-    for action in ("owner_claim.consumed", "membership.created", "organisation.activated"):
+    for action in (
+        "owner_claim.consumed",
+        "membership.created",
+        "organisation.activated",
+        "engine_member_set.issued",
+    ):
         assert (
             AuditEvent.objects.filter(
                 action=action, organisation_id=record["organisation_id"]
