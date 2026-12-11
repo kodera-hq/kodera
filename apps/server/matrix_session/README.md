@@ -29,7 +29,7 @@ Read once from the environment at start. An invalid value stops the process with
 
 | Variable | Required | Default | Meaning |
 |---|---|---|---|
-| `MATRIX_SESSION_ISSUER` | yes | — | The one `https` issuer URL of the tenant's realm, on a DNS host. Zero or several entries are refused |
+| `MATRIX_SESSION_ISSUER` | yes | — | The one `https` issuer URL of the organisation's Keycloak realm, on a DNS host. Zero or several entries are refused |
 | `MATRIX_SESSION_SERVER_NAME` | yes | — | The homeserver's lower-case server name: DNS labels of at most 63 characters that neither start nor end with `-`, with an optional port from 1 to 65535; an input of the `device_id` derivation |
 | `MATRIX_SESSION_SYNAPSE_URL` | yes | — | `http(s)://host[:port]`, with no path, not even `/`, of the Synapse listener that trusts `X-Forwarded-For`, on the VM's internal network (`http://synapse:8008`). The host must be on the VM: a single-label name (a Compose service such as `synapse`, or `localhost`), a name under `.internal`, `.local` or `.localhost`, or a loopback or RFC 1918 IPv4 literal. A public name or address is refused, so the assertion and the client's address never leave the VM |
 | `MATRIX_SESSION_AGENT_SOCKET` | yes | — | Absolute path of the tenant agent's exchange socket |
