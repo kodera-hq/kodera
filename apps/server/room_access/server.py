@@ -15,17 +15,29 @@ outright. A connection that goes silent, or does not deliver its body within the
 is cut off, so a slow client holds a slot for seconds and cannot exhaust the pool.
 """
 
-import hashlib
 import ipaddress
 import json
 import logging
-import math
 import threading
-import time
-from collections import OrderedDict, deque
 from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any
+
+from service_http import (
+    GRANT_KEYS as GRANT_KEYS,
+    GRANT_WINDOW_S as GRANT_WINDOW_S,
+    GRANTS_PER_MINUTE as GRANTS_PER_MINUTE,
+    MAX_HEADER_BYTES as MAX_HEADER_BYTES,
+    MAX_HEADER_LINE as MAX_HEADER_LINE,
+    MAX_HEADERS as MAX_HEADERS,
+    READ_TIMEOUT_S as READ_TIMEOUT_S,
+    BoundedHeaderStream as _BoundedHeaderStream,
+    BoundedServer as _BoundedServer,
+    GrantLimiter as GrantLimiter,
+    client_ip_key as _client_ip_key,  # noqa: F401 - compatibility for existing admission tests
+    is_proxy_peer as _is_proxy_peer,  # noqa: F401 - retain the existing module hook
+    read_bounded_body as _read,
+)
 
 from .clients import LiveKit, Matrix, UpstreamError
 from .service import RateLimitedError, RefusedError, Service
@@ -33,22 +45,10 @@ from .service import RateLimitedError, RefusedError, Service
 log = logging.getLogger("room_access.server")
 MAX_TOKEN_BODY = 4 * 1024
 MAX_WEBHOOK_BODY = 64 * 1024
-MAX_HEADER_LINE = 8 * 1024
-MAX_HEADER_BYTES = 16 * 1024
-MAX_HEADERS = 32
 _REFRESHES = threading.BoundedSemaphore(4)  # a burst of joins queues rather than fanning out
-# A connection silent this long is cut off, and headers and body each have a whole-phase deadline.
-READ_TIMEOUT_S = 10.0
 # Connections each listener serves at once; the next one is closed unanswered.
 TOKEN_WORKERS = 64
 WEBHOOK_WORKERS = 16
-
-
-# One identity's token requests per rolling minute, unless ROOM_ACCESS_GRANTS_PER_MINUTE says
-# otherwise: a call needs one token per device and a refresh every ten minutes.
-GRANTS_PER_MINUTE = 30
-GRANT_WINDOW_S = 60.0
-GRANT_KEYS = 20_000
 ROOM_MEMBER_CHECKS_PER_MINUTE = 120
 ROOM_MEMBER_PEER_CHECKS_PER_MINUTE = 600
 
@@ -63,232 +63,6 @@ def _is_internal_peer(address: str) -> bool:
     if ip.is_link_local:
         return False
     return ip.is_loopback or ip.is_private
-
-
-class GrantLimiter:
-    """A rolling minute of admitted token requests per key, in this process: room-access is one
-    process per tenant VM, so the count is the tenant's.
-
-    Two keys are charged for one request: the credential it presents, before anything is asked of
-    Synapse, and the Matrix user that credential resolves to, before anything is asked of LiveKit.
-    Neither is something a caller can choose at will: the first is the secret itself, kept as a
-    digest, and the second is what Synapse says the secret is. A refused request records nothing,
-    so hammering a full bucket does not extend the wait. Memory is bounded: past `max_keys` the
-    idle buckets go first, then the least recently used."""
-
-    def __init__(
-        self,
-        limit: int = GRANTS_PER_MINUTE,
-        *,
-        window_s: float = GRANT_WINDOW_S,
-        max_keys: int = GRANT_KEYS,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        if limit < 1:
-            raise ValueError("the grant limit is at least one per minute")
-        self.limit = limit
-        self._window_s = window_s
-        self._max_keys = max_keys
-        self._clock = clock
-        self._lock = threading.Lock()
-        self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
-
-    def wait(self, key: str) -> int | None:
-        """None when the request is admitted (and recorded); else the seconds to wait."""
-        with self._lock:
-            now = self._clock()
-            horizon = now - self._window_s
-            bucket = self._buckets.get(key)
-            if bucket is None:
-                bucket = self._buckets[key] = deque()
-                self._bound(horizon)
-            else:
-                self._buckets.move_to_end(key)
-            while bucket and bucket[0] <= horizon:
-                bucket.popleft()
-            if len(bucket) >= self.limit:
-                oldest = bucket[len(bucket) - self.limit]
-                return max(1, math.ceil(oldest + self._window_s - now))
-            bucket.append(now)
-            return None
-
-    def credential(self, matrix_token: str) -> int | None:
-        return self.wait("credential:" + hashlib.sha256(matrix_token.encode()).hexdigest())
-
-    def identity(self, user_id: str) -> int | None:
-        return self.wait("identity:" + user_id)
-
-    def _bound(self, horizon: float) -> None:
-        if len(self._buckets) <= self._max_keys:
-            return
-        for idle in [key for key, kept in self._buckets.items() if not kept or kept[-1] <= horizon]:
-            del self._buckets[idle]
-        while len(self._buckets) > self._max_keys:
-            self._buckets.popitem(last=False)
-
-
-class _BoundedHeaderStream:
-    """Wraps `rfile` so the entire request line + headers must arrive within `deadline_s`
-    and within fixed line/count/byte bounds, defeating byte-drip slowloris before `do_POST`."""
-
-    def __init__(self, raw: Any, connection: Any, deadline_s: float) -> None:
-        self._raw = raw
-        self._conn = connection
-        self._deadline = time.monotonic() + deadline_s
-        self._buf = bytearray()
-        self._header_bytes = 0
-        self._lines = 0
-
-    def readline(self, size: int = -1) -> bytes:
-        limit = MAX_HEADER_LINE if size < 0 else min(size, MAX_HEADER_LINE + 1)
-        while b"\n" not in self._buf and len(self._buf) < limit:
-            remaining = self._deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError("header read deadline exceeded")
-            self._conn.settimeout(remaining)
-            chunk = self._raw.read1(4096)
-            if not chunk:
-                break
-            self._buf += chunk
-        nl = self._buf.find(b"\n")
-        end = len(self._buf) if nl < 0 else min(nl + 1, limit)
-        if size >= 0:
-            end = min(end, size)
-        line = bytes(self._buf[:end])
-        del self._buf[:end]
-        self._lines += 1
-        self._header_bytes += len(line)
-        if (
-            len(line) > MAX_HEADER_LINE
-            or (nl < 0 and line and len(line) >= MAX_HEADER_LINE)
-            or self._lines > MAX_HEADERS + 2
-            or self._header_bytes > MAX_HEADER_BYTES
-        ):
-            raise TimeoutError("header bounds exceeded")
-        return line
-
-    def read1(self, size: int = -1) -> bytes:
-        if self._buf:
-            take = len(self._buf) if size < 0 else min(size, len(self._buf))
-            out = bytes(self._buf[:take])
-            del self._buf[:take]
-            return out
-        return self._raw.read1(size)
-
-    def close(self) -> None:
-        self._raw.close()
-
-
-def _client_ip_key(address: str) -> str:
-    ip = ipaddress.ip_address(address.split("%", 1)[0])
-    if isinstance(ip, ipaddress.IPv6Address):
-        if ip.ipv4_mapped is not None:
-            return str(ip.ipv4_mapped)
-        return str(ipaddress.ip_network(f"{ip}/64", strict=False))
-    return str(ip)
-
-
-_INTERNAL_PROXY_NETS = (
-    ipaddress.ip_network("127.0.0.0/8"),
-    ipaddress.ip_network("10.0.0.0/8"),
-    ipaddress.ip_network("172.16.0.0/12"),
-    ipaddress.ip_network("192.168.0.0/16"),
-    ipaddress.ip_network("::1/128"),
-    ipaddress.ip_network("fc00::/7"),
-)
-
-
-def _is_proxy_peer(address: str) -> bool:
-    try:
-        ip = ipaddress.ip_address(address.split("%", 1)[0])
-    except ValueError:
-        return False
-    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped is not None:
-        ip = ip.ipv4_mapped
-    return any(ip in net for net in _INTERNAL_PROXY_NETS)
-
-
-class _BoundedServer(ThreadingHTTPServer):
-    """A thread per connection, never more than `workers` at once."""
-
-    def __init__(
-        self,
-        address: tuple[str, int],
-        handler: type[BaseHTTPRequestHandler],
-        workers: int,
-        max_per_ip: int = 8,
-    ) -> None:
-        self._slots = threading.BoundedSemaphore(workers)
-        self._max_per_ip = max_per_ip
-        self._ip_lock = threading.Lock()
-        self._active_by_ip: dict[str, int] = {}
-        super().__init__(address, handler)
-
-    def process_request(self, request: Any, client_address: Any) -> None:
-        raw_ip = client_address[0]
-        key = None if _is_proxy_peer(raw_ip) else _client_ip_key(raw_ip)
-        with self._ip_lock:
-            admitted = key is None or self._active_by_ip.get(key, 0) < self._max_per_ip
-            if admitted:
-                admitted = self._slots.acquire(blocking=False)
-            if admitted and key is not None:
-                self._active_by_ip[key] = self._active_by_ip.get(key, 0) + 1
-        if not admitted:
-            self.shutdown_request(request)
-            return
-        try:
-            super().process_request(request, client_address)
-        except BaseException:
-            self._release_ip_slot(key)
-            raise
-
-    def process_request_thread(self, request: Any, client_address: Any) -> None:
-        raw_ip = client_address[0]
-        key = None if _is_proxy_peer(raw_ip) else _client_ip_key(raw_ip)
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
-            self._release_ip_slot(key)
-
-    def _release_ip_slot(self, key: str | None) -> None:
-        with self._ip_lock:
-            if key is not None:
-                remaining = self._active_by_ip[key] - 1
-                if remaining:
-                    self._active_by_ip[key] = remaining
-                else:
-                    del self._active_by_ip[key]
-            self._slots.release()
-
-
-def _read(handler: BaseHTTPRequestHandler, limit: int, deadline_s: float) -> bytes | int:
-    """The body, or the status that refuses it. A body that does not arrive whole before the
-    deadline is refused (408) however slowly it trickles in."""
-    if handler.headers.get("Transfer-Encoding"):
-        return 411
-    try:
-        length = int(handler.headers.get("Content-Length", ""))
-    except ValueError:
-        return 411
-    if not 0 < length <= limit:
-        return 413
-    deadline = time.monotonic() + deadline_s
-    body = bytearray()
-    try:
-        while len(body) < length:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError
-            handler.connection.settimeout(remaining)
-            chunk = handler.rfile.read1(length - len(body))
-            if not chunk:
-                handler.close_connection = True
-                return 400
-            body += chunk
-    except TimeoutError:
-        handler.close_connection = True
-        return 408
-    return bytes(body)
 
 
 def _cors_origin(requested: str, origins: frozenset[str]) -> str | None:

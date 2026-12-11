@@ -304,6 +304,9 @@ config/settings/deploy_worker.py
 !room_access/rooms.py
 !room_access/server.py
 !room_access/service.py
+!service_http/__init__.py
+!service_http/limiter.py
+!service_http/bounded.py
 # Canonical community membership and support are API paths; operator commands stay excluded.
 !apps/orgs/community.py
 !apps/support/community.py
