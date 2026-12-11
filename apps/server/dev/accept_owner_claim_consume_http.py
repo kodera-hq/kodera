@@ -234,7 +234,7 @@ POLICY_ENGINE_INSERT_COLUMNS = {
     ),
 }
 
-# The emitter creates both heads with this one statement each, outside the ORM, before it locks them.
+# The emitter creates a missing head with this one statement, outside the ORM, before it locks it.
 ENGINE_HEAD_INSERT = (
     "INSERT INTO {} (organisation_id, revision) VALUES (%s, 0) "
     "ON CONFLICT (organisation_id) DO NOTHING"
@@ -570,25 +570,37 @@ def install_consume_role(cursor, role_name, database_name, password):
             "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {}"
         ).format(sql.Identifier(role_name), sql.Literal(password))
     )
-    apply_consume_role_grants(cursor, role_name, database_name)
-
-
-def apply_consume_role_grants(cursor, role_name, database_name):
-    """Every grant the consume role holds, on a role that already exists. Each statement is
-    additive and idempotent, so this also upgrades a role provisioned before a release widened
-    the inventory: a role installed before the first member set joined the claim (ADR-0027 IC-4)
-    gains `orgs_organisation.shared_realm` and `is_default_community`, `orgs_membership`'s
-    timestamps and the engine columns, and nothing it held is revoked. Run it, then
-    `assert_consume_role_policy`, before a release whose claim reads a new column is served."""
-    from psycopg import sql
-
-    cursor.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", [role_name])
-    require(cursor.fetchone() is not None, "consume role refused")
+    # Database-wide, so only here, on a database this installer provisions: `PUBLIC` loses
+    # `CREATE` and `TEMP`, which `assert_consume_role_policy` requires (`database_safe`).
     cursor.execute(
         sql.SQL("REVOKE CREATE, TEMP ON DATABASE {} FROM PUBLIC").format(
             sql.Identifier(database_name)
         )
     )
+    apply_consume_role_grants(cursor, role_name, database_name)
+
+
+def apply_consume_role_grants(cursor, role_name, database_name):
+    """Every grant the consume role holds, on a role that already exists. Each statement is a
+    per-role `GRANT`, additive and idempotent, so this also upgrades a role provisioned before a
+    release widened the inventory: a role installed before the first member set joined the claim
+    (ADR-0027 IC-4) gains `orgs_organisation.shared_realm` and `is_default_community`,
+    `orgs_membership`'s timestamps and the engine columns, and nothing it held is revoked. Run
+    it, then `assert_consume_role_policy`, before a release whose claim reads a new column is
+    served.
+
+    The role is the claim's own: `consumeOwnerClaim` runs under this exact column-scoped role,
+    never under `kodera_api` (`core/db/api_writer_role.py`, `configure_api_role`), which holds
+    no grant on `orgs_ownerclaim` or `orgs_ownerbinding`. Never run this on `kodera_api`.
+
+    It changes nothing beyond the role. Revoking `CREATE` and `TEMP` on the database from
+    `PUBLIC` is a separate, database-wide prerequisite: `install_consume_role` does it on a
+    database it provisions, and `assert_consume_role_policy` checks it (`database_safe`) and
+    refuses the role until it holds."""
+    from psycopg import sql
+
+    cursor.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", [role_name])
+    require(cursor.fetchone() is not None, "consume role refused")
     cursor.execute(
         sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
             sql.Identifier(database_name), sql.Identifier(role_name)

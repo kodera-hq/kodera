@@ -10,6 +10,7 @@ role provisioned before the set joined the claim is upgraded in place by its own
 """
 
 import json
+import time
 import uuid
 from contextlib import contextmanager
 
@@ -389,6 +390,119 @@ def test_a_held_engine_row_answers_the_claim_with_a_retry_and_the_same_key_then_
     assert issued.member_set_id == member_set.id
 
 
+def timed_busy_claim(world, role):
+    """The claim, under the deployed 2 s `statement_timeout`: consume's non-stored `503` with
+    `Retry-After`, answered well before that timeout could fire."""
+    from django.conf import settings
+    from django.urls import resolve
+
+    with connection.cursor() as cursor:
+        cursor.execute("SHOW statement_timeout")
+        assert cursor.fetchone()[0] == "2s"
+    # Imported before the clock starts: the time measured is the claim's, not a first import.
+    resolve("/api/v1/owner-claims/actions/consume", urlconf=settings.ROOT_URLCONF)
+    started = time.perf_counter()
+    with scoped(role):
+        response = request(world)
+    elapsed = time.perf_counter() - started
+    assert response.status_code == 503, response.content
+    assert response.json()["retry_after_s"] == 1 and response["Retry-After"] == "1"
+    assert response["Cache-Control"] == "no-store"
+    assert "Idempotency-Replayed" not in response
+    assert elapsed < 0.5, f"the claim waited {elapsed:.3f} s"
+
+
+@pytest.mark.parametrize("table", ["engine_intents_head", "engine_intents_channel_head"])
+def test_an_uncommitted_head_update_answers_the_claim_with_a_retry(consume_db, table):
+    """A head another transaction has updated and not yet committed: the emitter never runs its
+    `INSERT ... ON CONFLICT` on an existing head, whose conflict check would wait for that
+    transaction until `statement_timeout` (`57014`, `500`); its `NOWAIT` lock fails at once."""
+    from apps.engine_intents.models import (
+        EngineChannelSetHead,
+        EngineCommand,
+        EngineMemberSetHead,
+    )
+
+    _, world, role, _ = consume_db
+    record = world["cases"]["success"]
+    organisation_id = record["organisation_id"]
+    EngineMemberSetHead.objects.create(organisation_id=organisation_id, revision=0)
+    EngineChannelSetHead.objects.create(organisation_id=organisation_id, revision=0)
+    with blocker() as other:
+        other.execute(
+            f"UPDATE {table} SET revision = revision + 1 WHERE organisation_id=%s",  # noqa: S608
+            [organisation_id],
+        )
+        timed_busy_claim(world, role)
+        claimed_nothing(record)
+        assert recorded(organisation_id) == ([], True)
+        assert not EngineCommand.objects.exists()
+        other.commit()
+    # The writer committed: both heads as it left them, and the retry records the set.
+    revisions = {
+        "engine_intents_head": EngineMemberSetHead.objects.get(
+            organisation_id=organisation_id
+        ).revision,
+        "engine_intents_channel_head": EngineChannelSetHead.objects.get(
+            organisation_id=organisation_id
+        ).revision,
+    }
+    assert revisions == {name: int(name == table) for name in revisions}
+    with scoped(role):
+        assert request(world).status_code == 200
+    [member_set], _ = recorded(organisation_id)
+    assert member_set.active_subjects == [owner_subject(record)]
+    assert member_set.revision > revisions["engine_intents_head"]
+
+
+@pytest.mark.parametrize("table", ["engine_intents_head", "engine_intents_channel_head"])
+def test_a_head_another_transaction_is_creating_answers_the_claim_with_a_retry(consume_db, table):
+    """No committed head yet, and another transaction has inserted it without committing: the
+    claim's own insert waits on that transaction's outcome only for the emitter's short
+    `lock_timeout`, then fails with `55P03` and rolls back whole."""
+    from apps.engine_intents.models import EngineChannelSetHead, EngineCommand
+
+    _, world, role, _ = consume_db
+    record = world["cases"]["success"]
+    organisation_id = record["organisation_id"]
+    with blocker() as other:
+        other.execute(
+            f"INSERT INTO {table} (organisation_id, revision) VALUES (%s, 0)",  # noqa: S608
+            [organisation_id],
+        )
+        timed_busy_claim(world, role)
+        claimed_nothing(record)
+        assert recorded(organisation_id) == ([], False)
+        assert not EngineChannelSetHead.objects.filter(organisation_id=organisation_id).exists()
+        assert not EngineCommand.objects.exists()
+        other.rollback()
+    with scoped(role):
+        assert request(world).status_code == 200
+    [member_set], head = recorded(organisation_id)
+    assert head and member_set.active_subjects == [owner_subject(record)]
+    assert EngineChannelSetHead.objects.filter(organisation_id=organisation_id).exists()
+
+
+def test_creating_a_head_without_waiting_restores_the_lock_timeout():
+    """The short `lock_timeout` bounds only the head's own insert: the transaction's later
+    statements run under the setting it had before."""
+    from apps.engine_intents.services import lock_heads
+
+    organisation_id = uuid.uuid4()
+    with transaction.atomic(), connection.cursor() as cursor:
+        cursor.execute("SET LOCAL lock_timeout = '1234ms'")
+        member, channel = lock_heads(organisation_id, nowait=True)
+        assert (member.revision, channel.revision) == (0, 0)
+        cursor.execute("SHOW lock_timeout")
+        assert cursor.fetchone()[0] == "1234ms"
+        # Both heads now exist and are held by this transaction: locking them again creates
+        # nothing and leaves the setting alone.
+        lock_heads(organisation_id, nowait=True)
+        cursor.execute("SHOW lock_timeout")
+        assert cursor.fetchone()[0] == "1234ms"
+        transaction.set_rollback(True)
+
+
 def test_an_owner_claim_past_the_bound_with_no_agent_is_recorded_and_reported(
     consume_db, monkeypatch
 ):
@@ -485,3 +599,33 @@ def test_the_grant_helper_refuses_a_role_that_does_not_exist(consume_db):
     c, _, _, database = consume_db
     with connection.cursor() as cursor, pytest.raises(AssertionError, match="consume role refused"):
         c.apply_consume_role_grants(cursor, "synthetic_consume_absent", database)
+
+
+def test_upgrading_a_role_leaves_public_database_privileges_alone(consume_db):
+    """`apply_consume_role_grants` is per-role: upgrading the claim's role never revokes the
+    `CREATE` or `TEMP` that `PUBLIC` holds on the database for every other login. That
+    database-wide hardening is the installer's, and the policy check still refuses the role
+    until it holds."""
+    from psycopg import sql
+
+    c, _, role, database = consume_db
+    probe = "SELECT has_database_privilege('public', %s, 'TEMP'), has_database_privilege('public', %s, 'CREATE')"
+    with connection.cursor() as cursor:
+        cursor.execute(probe, [database, database])
+        assert cursor.fetchone() == (False, False)  # the installer revoked them
+        cursor.execute(
+            sql.SQL("GRANT CREATE, TEMP ON DATABASE {} TO PUBLIC").format(sql.Identifier(database))
+        )
+        try:
+            c.apply_consume_role_grants(cursor, role, database)
+            cursor.execute(probe, [database, database])
+            assert cursor.fetchone() == (True, True)
+            with pytest.raises(AssertionError, match="consume role policy refused"):
+                c.assert_consume_role_policy(cursor, role, database)
+        finally:
+            cursor.execute(
+                sql.SQL("REVOKE CREATE, TEMP ON DATABASE {} FROM PUBLIC").format(
+                    sql.Identifier(database)
+                )
+            )
+        c.assert_consume_role_policy(cursor, role, database)

@@ -14,10 +14,17 @@ Status: Active
   and `orgs_organisation.shared_realm` and `is_default_community`, so its next claim fails with
   `500` and rolls back. Before serving this release, run
   `apply_consume_role_grants(cursor, role, database)` from that module on the existing role (its
-  grants are additive and idempotent; it does not recreate the role), then
-  `assert_consume_role_policy`. A head or agent credential row held by another transaction (an
-  agent's pull) now fails the claim at once with the non-stored `503` and `Retry-After` instead
-  of waiting until `statement_timeout`; FIRST_OWNER_BOOTSTRAP.md §§8.3 and 8.6 name the set.
+  grants are additive, idempotent and per-role; it does not recreate the role), then
+  `assert_consume_role_policy`. That role is the claim's own exact column-scoped role:
+  `consumeOwnerClaim` never runs as `kodera_api` (`configure_api_role`), which holds no grant on
+  `orgs_ownerclaim` or `orgs_ownerbinding`; do not run `apply_consume_role_grants` on
+  `kodera_api`. The helper no longer revokes anything database-wide: revoking `CREATE` and `TEMP`
+  on the database from `PUBLIC` is a separate prerequisite, done by `install_consume_role` on a
+  database it provisions and checked by `assert_consume_role_policy`, which refuses the role
+  until it holds. A head or agent credential row held by another transaction (an agent's pull,
+  an uncommitted head update), or a missing head another transaction is creating, now fails the
+  claim fast with the non-stored `503` and `Retry-After` instead of waiting until
+  `statement_timeout`; FIRST_OWNER_BOOTSTRAP.md §§8.3 and 8.6 name the set.
 - Organisation object erasure now requires `s3:ListBucket` scoped to
   `organisations/<org>/attachments/`, in addition to object deletion and absence verification.
   Grant this permission to the media worker credential before upgrading; erasures remain held
