@@ -1,8 +1,10 @@
 """Add desired state and Core receipt times, then claim enabled realms concurrently."""
 
 from django.db import migrations, models, transaction
+from psycopg.pq import TransactionStatus
 
 INDEX = "tenancy_exchange_realm_unique"
+HOST_CHECK = "tenancy_exchange_host_required"
 COLUMNS: dict[str, tuple[str, models.Field]] = {
     "matrix_session_exchange": (
         "boolean NOT NULL DEFAULT false",
@@ -46,6 +48,18 @@ def forwards(apps, schema_editor):
             )
             cursor.execute(f"ALTER TABLE tenancy_tenant {columns}")
             cursor.execute(
+                "SELECT 1 FROM pg_constraint WHERE conrelid = 'tenancy_tenant'::regclass "
+                "AND conname = %s",
+                [HOST_CHECK],
+            )
+            if cursor.fetchone() is None:
+                cursor.execute(
+                    f"ALTER TABLE tenancy_tenant ADD CONSTRAINT {HOST_CHECK} "
+                    "CHECK (NOT matrix_session_exchange OR matrix_client_api_host IS NOT NULL) "
+                    "NOT VALID"
+                )
+            cursor.execute(f"ALTER TABLE tenancy_tenant VALIDATE CONSTRAINT {HOST_CHECK}")
+            cursor.execute(
                 "SELECT indisvalid FROM pg_index WHERE indexrelid = to_regclass(%s)", [INDEX]
             )
             if cursor.fetchone() == (False,):
@@ -56,10 +70,14 @@ def forwards(apps, schema_editor):
                 "WHERE matrix_session_exchange AND realm IS NOT NULL AND status <> 'deleted'"
             )
         finally:
-            cursor.execute(
-                "SELECT set_config('lock_timeout', %s, false), set_config('statement_timeout', %s, false)",
-                [lock_timeout, statement_timeout],
-            )
+            # Raw cursor errors can abort PostgreSQL before Django marks the transaction.
+            if not connection.needs_rollback and (
+                connection.connection.info.transaction_status != TransactionStatus.INERROR
+            ):
+                cursor.execute(
+                    "SELECT set_config('lock_timeout', %s, false), set_config('statement_timeout', %s, false)",
+                    [lock_timeout, statement_timeout],
+                )
 
 
 def backwards(apps, schema_editor):
@@ -91,6 +109,14 @@ class Migration(migrations.Migration):
                         fields=["realm"],
                         condition=models.Q(matrix_session_exchange=True, realm__isnull=False)
                         & ~models.Q(status="deleted"),
+                    ),
+                ),
+                migrations.AddConstraint(
+                    model_name="tenant",
+                    constraint=models.CheckConstraint(
+                        name=HOST_CHECK,
+                        condition=models.Q(matrix_session_exchange=False)
+                        | models.Q(matrix_client_api_host__isnull=False),
                     ),
                 ),
             ],

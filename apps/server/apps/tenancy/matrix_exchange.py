@@ -1,5 +1,6 @@
 """Operator-side eligibility and realm handoff for native session exchange (SRV-ADR-0027)."""
 
+import re
 from datetime import datetime, timedelta
 from socket import inet_aton
 from uuid import UUID
@@ -11,8 +12,15 @@ from psycopg.errors import UniqueViolation
 
 from config.environment import MATRIX_DOMAIN_SUFFIX
 
-from .models import Tenant
+from .models import Tenant, is_reserved_tenant_slug
 from .services import SLUG_PATTERN
+
+try:
+    import idna
+except ModuleNotFoundError:
+    # The minimal runtime omits idna. LDH, length and hyphen checks below cover
+    # the entire admitted ASCII subset of IDNA2008, including exclusion of A-labels.
+    idna = None  # type: ignore[assignment]
 
 STOP_FLOOR = timedelta(minutes=15)
 REPORT_FRESHNESS = timedelta(minutes=5)
@@ -27,20 +35,37 @@ def validate_client_api_host(client_api_host: str, *, slug: str, suffix: str) ->
     if not all(value.isascii() for value in (client_api_host, slug, suffix)):
         raise ExchangeEligibilityError("Expected an ASCII hostname")
     host = client_api_host.lower().removeprefix("https://")
-    server_name = f"{slug}.{suffix}".lower()
+    slug, suffix = slug.lower(), suffix.lower()
+    server_name = f"{slug}.{suffix}"
     if not (
-        SLUG_PATTERN.fullmatch(slug.lower())
-        and MATRIX_DOMAIN_SUFFIX.fullmatch(suffix.lower())
+        SLUG_PATTERN.fullmatch(slug)
+        and not is_reserved_tenant_slug(slug)
+        and MATRIX_DOMAIN_SUFFIX.fullmatch(suffix)
         and MATRIX_DOMAIN_SUFFIX.fullmatch(host)
         and (host == server_name or host.endswith("." + server_name))
     ):
         raise ExchangeEligibilityError("Expected an HTTPS host under the tenant's server name")
-    # The DNS label grammar also admits dotted IPv4 (including shorthand and octal).
-    try:
-        inet_aton(server_name)
-    except OSError:
-        return host
-    raise ExchangeEligibilityError("Expected a DNS name, not an IP address")
+    labels = host.split(".")  # Includes every label of the validated server name.
+    if any(label[2:4] == "--" for label in labels):
+        raise ExchangeEligibilityError("Expected a plain ASCII DNS label")
+    if idna is not None:
+        try:
+            idna.encode(host, uts46=False)
+        except idna.IDNAError as error:
+            raise ExchangeEligibilityError("Expected an IDNA2008 hostname") from error
+
+    # A subdomain can hide an IP-valued server name. WHATWG also attempts IPv4
+    # parsing for numeric final labels even when inet_aton rejects the whole name.
+    for name in (server_name, host):
+        try:
+            inet_aton(name)
+        except OSError:
+            continue
+        raise ExchangeEligibilityError("Expected a DNS name, not an IP address")
+    last = labels[-1]
+    if not re.search(r"[a-z]", last) or re.fullmatch(r"0x[0-9a-f]*", last):
+        raise ExchangeEligibilityError("Expected a DNS name, not an IP address")
+    return host
 
 
 def _confirmed_stopped(tenant: Tenant, now: datetime) -> bool:
@@ -82,19 +107,34 @@ def set_matrix_session_exchange(
         .select_for_update(of=("self",))
         .get(pk=tenant_id)
     )
-    _require_eligible_tenant(tenant)
-    if not enabled and not tenant.matrix_session_exchange:
+    if not enabled:
+        if tenant.matrix_session_exchange:
+            tenant.matrix_session_exchange = False
+            tenant.matrix_client_api_host = None
+            if tenant.matrix_session_exchange_disabled_at is None:
+                tenant.matrix_session_exchange_disabled_at = timezone.now()
+            tenant.save(
+                update_fields=[
+                    "matrix_session_exchange",
+                    "matrix_client_api_host",
+                    "matrix_session_exchange_disabled_at",
+                    "updated_at",
+                ]
+            )
         return
-    if enabled:
-        if client_api_host is None:
-            raise ExchangeEligibilityError("A client API host is required")
-        tenant.matrix_client_api_host = validate_client_api_host(
-            client_api_host, slug=tenant.slug, suffix=suffix
-        )
-    else:
-        tenant.matrix_client_api_host = None
-    tenant.matrix_session_exchange = enabled
-    tenant.matrix_session_exchange_disabled_at = None if enabled else timezone.now()
+
+    _require_eligible_tenant(tenant)
+    if client_api_host is None:
+        raise ExchangeEligibilityError("A client API host is required")
+    tenant.matrix_client_api_host = validate_client_api_host(
+        client_api_host, slug=tenant.slug, suffix=suffix
+    )
+    if tenant.matrix_session_exchange:
+        tenant.save(update_fields=["matrix_client_api_host", "updated_at"])
+        return
+
+    tenant.matrix_session_exchange = True
+    tenant.matrix_session_exchange_disabled_at = None
     tenant.matrix_session_exchange_stopped_at = None
     # Acquire the partial unique index entry before reading handoff history. If a
     # competing owner disabled or was deleted while we waited, the next statement
@@ -118,9 +158,7 @@ def set_matrix_session_exchange(
             raise ExchangeEligibilityError("Another tenant has the exchange enabled") from error
         raise
 
-    if not enabled:
-        return
-    previous = (
+    previous = list(
         Tenant.objects.filter(realm=tenant.realm)
         .exclude(pk=tenant.pk)
         .filter(

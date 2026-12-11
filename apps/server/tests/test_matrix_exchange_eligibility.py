@@ -2,15 +2,20 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta
+from importlib import import_module
+from queue import Queue
 from threading import Barrier
 
 import pytest
 import time_machine
 from django.db import IntegrityError, connection, connections, transaction
 from django.utils import timezone
-from psycopg.errors import UniqueViolation
+from psycopg.errors import CheckViolation, UniqueViolation
+from test_customer_persistence_concurrency import blocked_by, session
 from test_reserved_tenant_platform_labels import organisation
 
+from apps.orgs.models import Organisation, SlugReservation
+from apps.tenancy import matrix_exchange
 from apps.tenancy.matrix_exchange import (
     ExchangeEligibilityError,
     set_matrix_session_exchange,
@@ -34,7 +39,7 @@ MINUTE = timedelta(minutes=1)
     ],
 )
 def test_host_is_stored_as_a_normalized_bare_name(value, expected):
-    assert validate_client_api_host(value, slug="alpine", suffix=SUFFIX.upper()) == expected
+    assert validate_client_api_host(value, slug="ALPINE", suffix=SUFFIX.upper()) == expected
 
 
 @pytest.mark.parametrize(
@@ -64,6 +69,16 @@ def test_host_is_stored_as_a_normalized_bare_name(value, expected):
         f"K.{SERVER}",
         f"api\n.{SERVER}",
         f"https://outside.test\\@{SERVER}",
+        f"https://outside.test\\{SERVER}",
+        f" {SERVER}",
+        f"{SERVER} ",
+        f"\t{SERVER}",
+        f"{SERVER}\t",
+        f"https://{SERVER}:443",
+        f"https://user@{SERVER}",
+        "https://[::1]",
+        f"https://%61pi.{SERVER}",
+        f"https://https://{SERVER}",
         "127.0.0.1",
         "[::1]",
     ],
@@ -73,11 +88,53 @@ def test_host_refuses_other_origins_and_malformed_labels(value):
         validate_client_api_host(value, slug="alpine", suffix=SUFFIX)
 
 
-@pytest.mark.parametrize("name", ["127.0.0.1", "0177.0.0.1", "0x7f.0.0.1"])
+@pytest.mark.parametrize("label", ["xn--0", "aa--bb", "xn--80ak6aa92e"])
+def test_disallowed_hyphen_positions_in_either_host_or_server_name(label):
+    for host, suffix in (
+        (f"{label}.alpine.kodera.io", "kodera.io"),
+        (f"alpine.{label}.kodera.io", f"{label}.kodera.io"),
+    ):
+        with pytest.raises(ExchangeEligibilityError):
+            validate_client_api_host(f"https://{host}", slug="alpine", suffix=suffix)
+
+
+def test_minimal_runtime_accepts_only_plain_ascii_dns_labels(monkeypatch):
+    monkeypatch.setattr(matrix_exchange, "idna", None)
+    label = "a" * 63
+    assert (
+        validate_client_api_host(f"{label}.{SERVER}", slug="alpine", suffix=SUFFIX)
+        == f"{label}.{SERVER}"
+    )
+    for invalid in ("xn--80ak6aa92e", "aa--bb", "é", label + "a"):
+        with pytest.raises(ExchangeEligibilityError):
+            validate_client_api_host(f"{invalid}.{SERVER}", slug="alpine", suffix=SUFFIX)
+
+
+@pytest.mark.parametrize("slug", ["xn--80ak6aa92e", "ADMIN", "ret-alpine"])
+def test_host_refuses_a_reserved_tenant_slug(slug):
+    with pytest.raises(ExchangeEligibilityError):
+        validate_client_api_host(f"{slug}.{SUFFIX}", slug=slug, suffix=SUFFIX)
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "127.0.0.1",
+        "0177.0.0.1",
+        "0x7f.0.0.1",
+        "256.0.0.1",
+        "088.0.0.1",
+        "127.0.0.1.1",
+        "alpine.example.123",
+        "alpine.example.0x1",
+        "alpine.example.0x",
+    ],
+)
 def test_even_an_ip_matching_the_configured_server_name_is_refused(name):
     slug, _, suffix = name.partition(".")
-    with pytest.raises(ExchangeEligibilityError, match="IP address"):
-        validate_client_api_host(name, slug=slug, suffix=suffix)
+    for host in (name, f"api.{name}"):
+        with pytest.raises(ExchangeEligibilityError, match="IP address"):
+            validate_client_api_host(host, slug=slug, suffix=suffix)
 
 
 def tenant(owner, slug, **overrides):
@@ -134,11 +191,61 @@ def test_ineligible_target_never_acquires_flag_or_host(case, message):
     )
     with pytest.raises(ExchangeEligibilityError, match=message):
         enable(row)
-    with pytest.raises(ExchangeEligibilityError, match=message):
-        disable(row)
+    disable(row)
     row.refresh_from_db()
+    assert row.matrix_session_exchange_disabled_at is None
     assert row.matrix_session_exchange is False
     assert row.matrix_client_api_host is None
+
+
+@pytest.mark.django_db
+def test_default_community_organisation_cannot_enable_an_ordinary_tenant():
+    owner = Organisation.objects.create(
+        slug="community",
+        is_default_community=True,
+        realm="community",
+        issuer="https://identity.customer.test/realms/community",
+        name="Community",
+    )
+    SlugReservation.objects.create(
+        namespace="organisation", slug=owner.slug, organisation=owner, state="provisional"
+    )
+    row = tenant(owner, "alpine", is_default_community=False)
+    with pytest.raises(ExchangeEligibilityError, match="default community"):
+        enable(row)
+    row.refresh_from_db()
+    assert not row.matrix_session_exchange and row.matrix_client_api_host is None
+
+
+def test_disabling_a_newly_shared_realm_preserves_all_existing_timestamps(pair):
+    old, _ = pair
+    enable(old)
+    Organisation.objects.filter(pk=old.organisation_id).update(shared_realm=True)
+    Tenant.objects.filter(pk=old.pk).update(
+        matrix_session_exchange_disabled_at=T,
+        matrix_session_exchange_stopped_at=T + MINUTE,
+        matrix_session_exchange_reported_at=T + 2 * MINUTE,
+        matrix_session_exchange_socket_serving=False,
+    )
+    disable(old)
+    old.refresh_from_db()
+    assert not old.matrix_session_exchange and old.matrix_client_api_host is None
+    assert old.matrix_session_exchange_disabled_at == T
+    assert old.matrix_session_exchange_stopped_at == T + MINUTE
+    assert old.matrix_session_exchange_reported_at == T + 2 * MINUTE
+    assert old.matrix_session_exchange_socket_serving is False
+
+
+@pytest.mark.django_db(transaction=True)
+def test_database_requires_host_even_if_migration_is_retried():
+    row = tenant(organisation(), "alpine")
+    migration = import_module("apps.tenancy.migrations.0008_matrix_session_exchange")
+    with connection.schema_editor(atomic=False) as editor:
+        migration.forwards(None, editor)
+    with pytest.raises(IntegrityError) as refusal, transaction.atomic():
+        Tenant.objects.filter(pk=row.pk).update(matrix_session_exchange=True)
+    assert isinstance(refusal.value.__cause__, CheckViolation)
+    assert refusal.value.__cause__.diag.constraint_name == "tenancy_exchange_host_required"
 
 
 @pytest.mark.parametrize("host", [None, f"http://{SERVER}", f"valley.{SUFFIX}"])
@@ -221,6 +328,31 @@ def test_handoff_uses_first_stop_and_latest_core_receipt(
     assert new.matrix_client_api_host == (f"api.valley.{SUFFIX}" if allowed else None)
 
 
+def test_handoff_samples_the_clock_after_reading_the_latest_report(pair):
+    old, new = pair
+    with time_machine.travel(T, tick=False):
+        enable(old)
+        disable(old)
+    receipt = T + 16 * MINUTE
+    Tenant.objects.filter(pk=old.pk).update(
+        matrix_session_exchange_stopped_at=T,
+        matrix_session_exchange_socket_serving=False,
+        matrix_session_exchange_reported_at=receipt,
+    )
+    with time_machine.travel(receipt - timedelta(microseconds=1), tick=False) as clock:
+
+        def finish_history_read(execute, sql, params, many, context):
+            result = execute(sql, params, many, context)
+            if 'FROM "tenancy_tenant"' in sql and "FOR UPDATE" not in sql:
+                clock.move_to(receipt)
+            return result
+
+        with connection.execute_wrapper(finish_history_read):
+            enable(new)
+    new.refresh_from_db()
+    assert new.matrix_session_exchange
+
+
 @pytest.mark.parametrize("skew", [-10, 10])
 def test_agent_clock_cannot_move_the_handoff_boundary(pair, skew):
     old, new = pair
@@ -278,6 +410,49 @@ def test_deletion_retains_the_claim_and_report_history(pair, disabled_first):
                 matrix_session_exchange_reported_at=timezone.now()
             )
             enable(new)
+        else:
+            disable(old)
+            old.refresh_from_db()
+            assert not old.matrix_session_exchange and old.matrix_client_api_host is None
+            assert old.matrix_session_exchange_disabled_at == timezone.now()
+            assert old.matrix_session_exchange_socket_serving is True
+            assert old.matrix_session_exchange_reported_at == T
+            with pytest.raises(ExchangeEligibilityError, match="not confirmed"):
+                enable(new)
+            Tenant.objects.filter(pk=old.pk).update(
+                matrix_session_exchange_stopped_at=timezone.now(),
+                matrix_session_exchange_socket_serving=False,
+                matrix_session_exchange_reported_at=timezone.now(),
+            )
+            with pytest.raises(ExchangeEligibilityError, match="not confirmed"):
+                enable(new)
+    if not disabled_first:
+        with time_machine.travel(T + 30 * MINUTE, tick=False):
+            Tenant.objects.filter(pk=old.pk).update(
+                matrix_session_exchange_reported_at=timezone.now()
+            )
+            enable(new)
+
+
+def test_current_owner_can_change_host_after_former_owner_stops_reporting(pair):
+    old, new = pair
+    with time_machine.travel(T, tick=False):
+        enable(old)
+        disable(old)
+    with time_machine.travel(T + 15 * MINUTE, tick=False):
+        Tenant.objects.filter(pk=old.pk).update(
+            matrix_session_exchange_stopped_at=T,
+            matrix_session_exchange_socket_serving=False,
+            matrix_session_exchange_reported_at=timezone.now(),
+        )
+        enable(new)
+    with time_machine.travel(T + 21 * MINUTE, tick=False):
+        host = f"updated.{new.slug}.{SUFFIX}"
+        set_matrix_session_exchange(
+            tenant_id=new.pk, enabled=True, suffix=SUFFIX, client_api_host=host
+        )
+    new.refresh_from_db()
+    assert new.matrix_session_exchange and new.matrix_client_api_host == host
 
 
 def test_another_realm_can_enable_while_the_first_is_serving(pair):
@@ -317,3 +492,48 @@ def test_concurrent_enables_have_one_postgresql_constraint_winner():
         assert sorted(pool.map(enable_at_barrier, tenants)) == ["enabled", "refused"]
     assert Tenant.objects.filter(realm=org.realm, matrix_session_exchange=True).count() == 1
     assert Tenant.objects.filter(realm=org.realm, matrix_client_api_host__isnull=True).count() == 1
+
+
+@pytest.mark.django_db(transaction=True)
+def test_waiting_former_owner_reclaims_after_unconfirmed_handoff_rolls_back():
+    owner = organisation()
+    old, successor = tenant(owner, "alpine"), tenant(owner, "valley")
+    enable(old)
+    disable(old)
+    contender_pid = Queue()
+
+    def reclaim():
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("SELECT pg_backend_pid()")
+                contender_pid.put(cursor.fetchone()[0])
+            enable(old)
+        finally:
+            connections.close_all()
+
+    with connection.cursor() as cursor:
+        cursor.execute("SELECT pg_backend_pid()")
+        (claimant_pid,) = cursor.fetchone()
+
+    with ThreadPoolExecutor(max_workers=1) as pool, session() as observer:
+
+        def wait_after_claim(execute, sql, params, many, context):
+            nonlocal waiting
+            result = execute(sql, params, many, context)
+            if sql.startswith('UPDATE "tenancy_tenant"'):
+                waiting = pool.submit(reclaim)
+                blocked_by(observer, contender_pid.get(timeout=5), claimant_pid)
+            return result
+
+        waiting = None
+        with (
+            connection.execute_wrapper(wait_after_claim),
+            pytest.raises(ExchangeEligibilityError, match="not confirmed"),
+        ):
+            enable(successor)
+        assert waiting is not None
+        waiting.result(timeout=10)
+    successor.refresh_from_db()
+    old.refresh_from_db()
+    assert not successor.matrix_session_exchange and successor.matrix_client_api_host is None
+    assert old.matrix_session_exchange and old.matrix_client_api_host == f"api.{SERVER}"

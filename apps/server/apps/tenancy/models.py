@@ -96,6 +96,11 @@ class Tenant(StoredModel):
                 condition=Q(matrix_session_exchange=True, realm__isnull=False)
                 & ~Q(status="deleted"),
             ),
+            models.CheckConstraint(
+                name="tenancy_exchange_host_required",
+                condition=Q(matrix_session_exchange=False)
+                | Q(matrix_client_api_host__isnull=False),
+            ),
             models.CheckConstraint(name="tenancy_tenant_slug_valid", condition=Q(slug__regex=SLUG)),
             models.CheckConstraint(
                 name="tenancy_tenant_slug_not_reserved",
