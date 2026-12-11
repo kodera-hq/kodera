@@ -6,12 +6,16 @@ or invite (the Kodera Synapse module refuses it). A Keycloak subject is the Matr
 Synapse's OIDC mapping uses the realm's stable `sub`.
 """
 
+import functools
 import hashlib
 import http.client
+import ipaddress
 import json
 import logging
 import re
 import socket
+import ssl
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -32,6 +36,12 @@ CONFIDENTIAL_ALGORITHMS = frozenset({"io.kodera.mls.v1", "m.megolm.v1.aes-sha2"}
 _ACCOUNT_RESPONSE_BYTES = 64 * 1024
 # A deadline-bound read takes at most this much per receive, so the clock is checked between them.
 _READ_CHUNK_BYTES = 8 * 1024
+# A name resolution cannot be interrupted: it runs in a helper thread the call stops waiting for at
+# its deadline. A stalled resolver keeps that thread until it returns, so they are capped.
+_MAX_RESOLUTIONS = 16
+_RESOLUTIONS = threading.BoundedSemaphore(_MAX_RESOLUTIONS)
+_RESOLUTION_POLL_S = 0.05
+_getaddrinfo = socket.getaddrinfo
 # Only the agent's own accounts: never an exchanged device's owner (IC-12, A3 defence in depth).
 _RESERVED_LOCALPARTS = frozenset({"kodera-agent", "kodera-rooms"})
 
@@ -61,24 +71,199 @@ def _decode(raw: bytes, method: str, path: str) -> Any:
         raise EngineError(f"synapse {method} {path.split('?')[0]}: unreadable answer") from exc
 
 
-def _socket_of(stream: Any) -> socket.socket | None:
-    """The socket under an `http.client` response, when there is one, so that each receive can
-    wait no longer than what remains of the call."""
-    raw = getattr(getattr(stream, "fp", None), "raw", None)
-    sock = getattr(raw, "_sock", None)
-    return sock if isinstance(sock, socket.socket) else None
+class _Deadline:
+    """One call's absolute time limit, and its caller's cancellation. Every blocking step asks it
+    how long it may still wait; once either has passed, the step raises `TimeoutError` instead."""
+
+    def __init__(self, seconds: float, cancelled: threading.Event | None) -> None:
+        self._at = time.monotonic() + seconds
+        self._cancelled = cancelled
+
+    def remaining(self) -> float:
+        if self._cancelled is not None and self._cancelled.is_set():
+            raise TimeoutError("synapse call cancelled")
+        left = self._at - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("synapse call time limit exceeded")
+        return left
+
+
+class _DeadlineSocket(socket.socket):
+    """A TCP socket whose every connect, send and receive waits only for what remains of its
+    call: a peer trickling bytes (status line, headers, chunk sizes or body) cannot outlast it."""
+
+    deadline: _Deadline | None = None
+
+    def _bound(self) -> None:
+        if self.deadline is not None:
+            self.settimeout(self.deadline.remaining())
+
+    def connect(self, address: Any) -> None:
+        self._bound()
+        super().connect(address)
+
+    def send(self, data: Any, flags: int = 0) -> int:
+        self._bound()
+        return super().send(data, flags)
+
+    def sendall(self, data: Any, flags: int = 0) -> None:
+        self._bound()
+        super().sendall(data, flags)
+
+    def recv(self, bufsize: int, flags: int = 0) -> bytes:
+        self._bound()
+        return super().recv(bufsize, flags)
+
+    def recv_into(self, buffer: Any, nbytes: int = 0, flags: int = 0) -> int:
+        self._bound()
+        return super().recv_into(buffer, nbytes, flags)
+
+
+class _DeadlineSSLSocket(ssl.SSLSocket):
+    """The TLS counterpart: the handshake, each record sent and each read wait only for what
+    remains. Without a deadline (an untimed call) it behaves as `ssl.SSLSocket`."""
+
+    deadline: _Deadline | None = None
+
+    def _bound(self) -> None:
+        if self.deadline is not None:
+            self.settimeout(self.deadline.remaining())
+
+    def do_handshake(self, block: bool = False) -> None:
+        self._bound()
+        super().do_handshake(block)
+
+    def send(self, data: Any, flags: int = 0) -> int:
+        self._bound()
+        return super().send(data, flags)
+
+    def read(self, len: int = 1024, buffer: Any = None) -> Any:  # noqa: A002 - the base's name
+        self._bound()
+        return super().read(len, buffer)
+
+
+def _resolve_within(host: str, port: int, deadline: _Deadline) -> list[Any]:
+    """The homeserver's addresses, found within the call's deadline. An IP literal needs no
+    lookup; a name is resolved in a helper thread that the call stops waiting for at its deadline
+    or cancellation, so a lookup that answers late never leads to a connection, nor a request."""
+    try:
+        ipaddress.ip_address(host)
+    except ValueError:
+        pass
+    else:
+        return _getaddrinfo(host, port, 0, socket.SOCK_STREAM, 0, socket.AI_NUMERICHOST)
+    deadline.remaining()
+    if not _RESOLUTIONS.acquire(blocking=False):
+        raise TimeoutError("synapse name resolution capacity")
+    found: list[Any] = []
+
+    def resolve() -> None:
+        try:
+            found.append(_getaddrinfo(host, port, 0, socket.SOCK_STREAM))
+        except Exception as exc:  # handed to the caller, which may have stopped waiting
+            found.append(exc)
+        finally:
+            _RESOLUTIONS.release()
+
+    resolver = threading.Thread(target=resolve, name="synapse-resolve", daemon=True)
+    try:
+        resolver.start()
+    except RuntimeError as exc:
+        _RESOLUTIONS.release()
+        raise OSError("synapse name resolution unavailable") from exc
+    while resolver.is_alive():
+        resolver.join(min(_RESOLUTION_POLL_S, deadline.remaining()))
+    deadline.remaining()
+    if not found or isinstance(found[0], BaseException):
+        raise OSError("synapse name resolution failed") from (found[0] if found else None)
+    return list(found[0])
+
+
+def _open_within(host: str, port: int, deadline: _Deadline) -> _DeadlineSocket:
+    failure: OSError | None = None
+    for family, kind, proto, _, address in _resolve_within(host, port, deadline):
+        deadline.remaining()  # never connect, and so never send, once the call is over
+        sock = _DeadlineSocket(family, kind, proto)
+        sock.deadline = deadline
+        try:
+            sock.connect(address)
+        except OSError as exc:
+            sock.close()
+            failure = exc
+            continue
+        return sock
+    raise failure if failure is not None else OSError("synapse address unresolved")
+
+
+class _DeadlineHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, host: str, *, deadline: _Deadline, **kwargs: Any) -> None:
+        super().__init__(host, **kwargs)
+        self._deadline = deadline
+        self._create_connection = self._connect_within
+
+    def _connect_within(self, address: tuple[str, int], *args: Any) -> socket.socket:
+        return _open_within(address[0], address[1], self._deadline)
+
+
+class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
+    def __init__(self, host: str, *, deadline: _Deadline, **kwargs: Any) -> None:
+        super().__init__(host, **kwargs)
+        self._deadline = deadline
+        self._create_connection = self._connect_within
+
+    def _connect_within(self, address: tuple[str, int], *args: Any) -> socket.socket:
+        return _open_within(address[0], address[1], self._deadline)
+
+    def connect(self) -> None:
+        http.client.HTTPConnection.connect(self)  # the deadline-bound TCP connection
+        sock = self._context.wrap_socket(  # type: ignore[attr-defined]
+            self.sock, server_hostname=self.host, do_handshake_on_connect=False
+        )
+        self.sock = sock
+        if not isinstance(sock, _DeadlineSSLSocket):
+            raise OSError("synapse TLS socket is not deadline-bound")
+        sock.deadline = self._deadline
+        sock.do_handshake()
+
+
+class _Request(urllib.request.Request):
+    """A request that carries its call's deadline to the connection that sends it."""
+
+    deadline: _Deadline | None = None
+
+
+class _HTTPHandler(urllib.request.HTTPHandler):
+    def http_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        deadline = getattr(req, "deadline", None)
+        if deadline is None:
+            return super().http_open(req)
+        return self.do_open(functools.partial(_DeadlineHTTPConnection, deadline=deadline), req)
+
+
+class _HTTPSHandler(urllib.request.HTTPSHandler):
+    def __init__(self) -> None:
+        super().__init__()
+        self._context: ssl.SSLContext
+        self._context.sslsocket_class = _DeadlineSSLSocket
+
+    def https_open(self, req: urllib.request.Request) -> http.client.HTTPResponse:
+        deadline = getattr(req, "deadline", None)
+        if deadline is None:
+            return super().https_open(req)
+        return self.do_open(
+            functools.partial(_DeadlineHTTPSConnection, deadline=deadline),
+            req,
+            context=self._context,
+        )
 
 
 def _read_within(stream: Any, max_bytes: int | None, remaining: Callable[[], float]) -> bytes:
     """Read a body in bounded chunks, checking the call's deadline before each one (`remaining`
-    raises once it is spent) and lowering the socket's timeout to what remains of it."""
-    sock = _socket_of(stream)
+    raises once it is spent). On a real connection the socket also bounds each receive."""
     chunks: list[bytes] = []
     size = 0
     while True:
-        left = remaining()
-        if sock is not None and sock.fileno() >= 0:
-            sock.settimeout(left)
+        remaining()
         want = (
             _READ_CHUNK_BYTES if max_bytes is None else min(_READ_CHUNK_BYTES, max_bytes + 1 - size)
         )
@@ -116,7 +301,9 @@ class Synapse:
         self._me: str | None = None
         self._sso_provider: str | None = None
         # No proxy and no redirect: the token goes to the configured homeserver and nowhere else.
-        self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+        self._opener = urllib.request.build_opener(
+            urllib.request.ProxyHandler({}), _NoRedirect(), _HTTPHandler(), _HTTPSHandler()
+        )
 
     # -- transport ---------------------------------------------------------------------------
 
@@ -128,8 +315,19 @@ class Synapse:
         *,
         ok: tuple[int, ...] = (200,),
         timeout: float | None = None,
+        decode_errors: bool = False,
+        cancelled: threading.Event | None = None,
     ) -> tuple[int, Any]:
-        return self._request(method, path, body, ok=ok, timeout=timeout, max_bytes=None)
+        return self._request(
+            method,
+            path,
+            body,
+            ok=ok,
+            timeout=timeout,
+            max_bytes=None,
+            decode_errors=decode_errors,
+            cancelled=cancelled,
+        )
 
     def _call_bounded(
         self,
@@ -140,12 +338,28 @@ class Synapse:
         ok: tuple[int, ...] = (200,),
         max_bytes: int,
         timeout: float | None = None,
+        decode_errors: bool = False,
+        cancelled: threading.Event | None = None,
     ) -> tuple[int, Any]:
         if getattr(self._call, "__func__", None) is Synapse._call:
-            return self._request(method, path, body, ok=ok, timeout=timeout, max_bytes=max_bytes)
-        # Preserve transports supplied by subclasses or instance-level test doubles.
-        extra = {} if timeout is None else {"timeout": timeout}
+            return self._request(
+                method,
+                path,
+                body,
+                ok=ok,
+                timeout=timeout,
+                max_bytes=max_bytes,
+                decode_errors=decode_errors,
+                cancelled=cancelled,
+            )
+        # Preserve transports supplied by subclasses or instance-level test doubles. They answer
+        # decoded bodies, so only the cancellation and the status whitelist apply here.
+        if cancelled is not None and cancelled.is_set():
+            raise SynapseUnavailableError(f"synapse {method}: call cancelled")
+        extra: dict[str, Any] = {} if timeout is None else {"timeout": timeout}
         status, answer = self._call(method, path, body, ok=ok, **extra)
+        if status not in ok:
+            raise EngineError(f"synapse {method} {path.split('?')[0]} answered {status}")
         try:
             encoded = json.dumps(answer).encode()
         except (ValueError, TypeError, RecursionError) as exc:
@@ -163,54 +377,60 @@ class Synapse:
         ok: tuple[int, ...] = (200,),
         timeout: float | None = None,
         max_bytes: int | None = None,
+        decode_errors: bool = False,
+        cancelled: threading.Event | None = None,
     ) -> tuple[int, Any]:
-        """One call. An explicit `timeout` bounds the call's elapsed time as a whole (connection,
-        headers and every chunk of the body), not only each receive: a trickled answer cannot
-        outlast it. Without one, the client's timeout bounds each receive, as before."""
-        request = urllib.request.Request(  # noqa: S310 - the VM's own homeserver, from config
+        """One call. Any status outside `ok` raises `EngineError`, a 2xx included.
+
+        With an explicit `timeout`, the call has one absolute deadline (`cancelled` ends it
+        sooner): the name lookup (waited for in a helper thread), the connection, the TLS
+        handshake, sending, the status line and headers, chunk framing and every read of the body
+        each wait only for what remains, and nothing connects or sends once it has passed. An
+        answer that outlasts it raises `SynapseUnavailableError`. Without a `timeout`, the client's
+        timeout bounds each receive and the system resolver bounds a lookup, as before.
+
+        An accepted error status answers an empty body: it is neither waited for nor decoded.
+        With `decode_errors`, the body is read, bounded at 64 KiB, and decoded, so that a caller
+        can tell a missing resource (`M_NOT_FOUND`) from a route the listener does not serve."""
+        request = _Request(  # noqa: S310 - the VM's own homeserver, from config
             self._url + path,
             data=None if body is None else json.dumps(body).encode(),
             headers={"Authorization": f"Bearer {self._token}", "Content-Type": "application/json"},
             method=method,
         )
         effective = self._timeout if timeout is None else min(self._timeout, timeout)
-        remaining: Callable[[], float] | None = None
-        if timeout is not None:
-            call_deadline = time.monotonic() + effective
-
-            def remaining() -> float:
-                left = call_deadline - time.monotonic()
-                if left <= 0:
-                    raise SynapseUnavailableError(f"synapse {method}: call time limit exceeded")
-                return left
-
+        deadline = None if timeout is None else _Deadline(effective, cancelled)
+        request.deadline = deadline
         try:
+            # Checked before the opener too, whichever transport it is.
             with self._opener.open(
-                request, timeout=effective if remaining is None else remaining()
+                request, timeout=effective if deadline is None else deadline.remaining()
             ) as response:
-                if remaining is None:
+                status = response.status
+                if status not in ok:
+                    raise EngineError(f"synapse {method} {path.split('?')[0]} answered {status}")
+                if deadline is None:
                     raw = response.read(max_bytes + 1) if max_bytes is not None else response.read()
                     if max_bytes is not None and len(raw) > max_bytes:
                         raise EngineError("synapse response exceeds size limit")
                 else:
-                    raw = _read_within(response, max_bytes, remaining)
-                status = response.status
+                    raw = _read_within(response, max_bytes, deadline.remaining)
         except urllib.error.HTTPError as exc:  # an answer, redirects included: before URLError
             try:
                 if exc.code not in ok:
                     raise EngineError(
                         f"synapse {method} {path.split('?')[0]} answered {exc.code}"
                     ) from exc
-                # Read, bounded, so that a caller can tell which 404 it got: a missing resource
-                # (`M_NOT_FOUND`) from a route the listener does not serve (`M_UNRECOGNIZED`).
+                if not decode_errors:
+                    return exc.code, {}
                 limit = min(max_bytes or _ACCOUNT_RESPONSE_BYTES, _ACCOUNT_RESPONSE_BYTES)
-                stream = exc.fp if isinstance(exc.fp, http.client.HTTPResponse) else exc
-                if remaining is None:
+                if deadline is None:
                     raw = exc.read(limit + 1)
                     if len(raw) > limit:
                         raise EngineError("synapse response exceeds size limit")
                 else:
-                    raw = _read_within(stream, limit, remaining)
+                    stream = exc.fp if isinstance(exc.fp, http.client.HTTPResponse) else exc
+                    raw = _read_within(stream, limit, deadline.remaining)
             except (OSError, http.client.HTTPException) as error:
                 raise SynapseUnavailableError(f"synapse {method}: {error}") from error
             finally:
@@ -512,7 +732,9 @@ class Synapse:
             page = str(next_token) if next_token is not None else None
         return found
 
-    def sso_provider(self, timeout: float | None = None) -> str | None:
+    def sso_provider(
+        self, timeout: float | None = None, *, cancelled: threading.Event | None = None
+    ) -> str | None:
         """The homeserver's one sign-in provider, as Synapse names it in `user_external_ids`
         (`oidc-<idp_id>`), read from the login flows it offers. None unless it offers exactly one:
         an account bound to a guessed provider would not be the one the member signs in to."""
@@ -522,6 +744,7 @@ class Synapse:
                 "/_matrix/client/v3/login",
                 max_bytes=_ACCOUNT_RESPONSE_BYTES,
                 timeout=timeout,
+                cancelled=cancelled,
             )
             flows = [f for f in answer.get("flows", []) if f.get("type") == "m.login.sso"]
             providers = [p.get("id") for f in flows for p in f.get("identity_providers", [])]
@@ -549,6 +772,31 @@ class Synapse:
             raise EngineError("synapse binding lookup: unreadable answer")
         return str(answer["user_id"])
 
+    def bound_user_strict(
+        self, subject: str, *, timeout: float, cancelled: threading.Event | None = None
+    ) -> str | None:
+        """Sign-out's binding lookup, which fails closed: None only when Synapse confirms that the
+        subject has no binding (`404 M_NOT_FOUND`). No single identified provider, any other 404
+        (an unserved route answers `M_UNRECOGNIZED`) or an unreadable answer raises `EngineError`:
+        an unresolved subject never authorises a deletion. `admit` keeps `bound_user`."""
+        provider = self.sso_provider(timeout=timeout, cancelled=cancelled)
+        if provider is None:
+            raise EngineError("synapse binding lookup: no single sign-in provider")
+        status, answer = self._call_bounded(
+            "GET",
+            f"/_synapse/admin/v1/auth_providers/{self._q(provider)}/users/{self._q(subject)}",
+            ok=(200, 404),
+            max_bytes=_ACCOUNT_RESPONSE_BYTES,
+            timeout=timeout,
+            decode_errors=True,
+            cancelled=cancelled,
+        )
+        if _absent(status, answer, "binding"):
+            return None
+        if not isinstance(answer, dict) or not isinstance(answer.get("user_id"), str):
+            raise EngineError("synapse binding lookup: unreadable answer")
+        return str(answer["user_id"])
+
     def account(self, user_id: str) -> dict[str, Any] | None:
         """The account as the admin API reads it (`deactivated` among its fields), or None."""
         status, found = self._call_bounded(
@@ -562,7 +810,9 @@ class Synapse:
         return found if status == 200 else None
 
     # -- exchanged devices (ADR-0027 sign-out) -----------------------------------------------
-    # Each call is bounded in size and time: the caller passes what remains of its deadline.
+    # Each call is bounded in size and time: the caller passes what remains of its deadline, and
+    # the event it sets once it has stopped waiting. Each reads a 404's body to tell
+    # `M_NOT_FOUND` from an unserved route.
 
     @staticmethod
     def _exchanged_account(user_id: str) -> str:
@@ -582,7 +832,14 @@ class Synapse:
             raise ValueError("device_id is not an exchanged device ID")
         return f"/_synapse/admin/v2/users/{self._q(user_id)}/devices/{self._q(device_id)}"
 
-    def delete_device(self, user_id: str, device_id: str, *, timeout: float) -> None:
+    def delete_device(
+        self,
+        user_id: str,
+        device_id: str,
+        *,
+        timeout: float,
+        cancelled: threading.Event | None = None,
+    ) -> None:
         """Delete one exchanged device with its tokens and pushers. A missing account answers
         `404 M_NOT_FOUND` and has no device to delete; Synapse answers a missing device of an
         existing account with 200. Any other 404 is an unserved route, never success."""
@@ -592,10 +849,19 @@ class Synapse:
             ok=(200, 404),
             max_bytes=_ACCOUNT_RESPONSE_BYTES,
             timeout=timeout,
+            decode_errors=True,
+            cancelled=cancelled,
         )
         _absent(status, answer, "device deletion")
 
-    def device(self, user_id: str, device_id: str, *, timeout: float) -> dict[str, Any] | None:
+    def device(
+        self,
+        user_id: str,
+        device_id: str,
+        *,
+        timeout: float,
+        cancelled: threading.Event | None = None,
+    ) -> dict[str, Any] | None:
         """The exchanged device as the admin API reads it, or None when it or its account is gone
         (`404 M_NOT_FOUND` only). One device per call, so the answer stays bounded whatever the
         account's device count."""
@@ -605,6 +871,8 @@ class Synapse:
             ok=(200, 404),
             max_bytes=_ACCOUNT_RESPONSE_BYTES,
             timeout=timeout,
+            decode_errors=True,
+            cancelled=cancelled,
         )
         if _absent(status, found, "device"):
             return None
@@ -612,7 +880,9 @@ class Synapse:
             raise EngineError("synapse device lookup: unreadable answer")
         return found
 
-    def pushers(self, user_id: str, *, timeout: float) -> list[dict[str, Any]] | None:
+    def pushers(
+        self, user_id: str, *, timeout: float, cancelled: threading.Event | None = None
+    ) -> list[dict[str, Any]] | None:
         """Every pusher of the account, or None when the account does not exist (`404
         M_NOT_FOUND` only). Each must name its `device_id` (a string, or null for a pusher bound
         to no device): a pusher that does not say which device registered it cannot be confirmed
@@ -623,6 +893,8 @@ class Synapse:
             ok=(200, 404),
             max_bytes=_ACCOUNT_RESPONSE_BYTES,
             timeout=timeout,
+            decode_errors=True,
+            cancelled=cancelled,
         )
         if _absent(status, answer, "pusher"):
             return None

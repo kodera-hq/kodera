@@ -18,7 +18,7 @@ from typing import Any
 
 from .assertion import Signer
 from .config import Config
-from .exchange import Exchange
+from .exchange import SIGN_OUT_MAX_WORKERS, Exchange
 from .state import State, ledger_marker
 from .synapse import Synapse
 
@@ -181,6 +181,9 @@ class SocketSupervisor:
         self._directory_fd: int | None = None
         self._inode: int | None = None
         self._lock_fd: int | None = None
+        # One sign-out worker cap for every listener this supervisor runs: a stalled worker
+        # outlives `stop()`, so a reconfiguration must not grant a fresh allowance.
+        self._sign_out_workers = threading.BoundedSemaphore(SIGN_OUT_MAX_WORKERS)
 
     def reconcile(self, config: Config) -> None:
         """Called by the future lifecycle owner when FL2 settings change; never starts itself."""
@@ -236,7 +239,9 @@ class SocketSupervisor:
                 if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
                     raise OSError("socket leaf must be an owned socket")
                 os.unlink(path.name, dir_fd=directory)
-            exchange = Exchange(self.state, self.synapse, signer, marker)
+            exchange = Exchange(
+                self.state, self.synapse, signer, marker, sign_out_workers=self._sign_out_workers
+            )
             server = _Server(path, exchange, uid, self.credentials, self.frame_timeout)
             server.server_bind()
             inode = os.stat(path.name, dir_fd=directory, follow_symlinks=False).st_ino

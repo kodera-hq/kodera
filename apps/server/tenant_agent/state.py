@@ -14,6 +14,7 @@ import time
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from .synapse import livekit_room
@@ -26,6 +27,11 @@ DEVICE_ID = re.compile(r"KDR[A-Z2-7]{26}")
 JTI_RETENTION_S = 60  # a consumed `jti` is refused until its `exp` plus this
 WATERMARK_RETENTION_S = 15 * 60  # longer than any admissible ID token
 RESWEEP_DELAY_S = 170  # the assertion's 150 s acceptance window plus the login's 20 s timeout
+
+
+class CutoffDeadlineError(Exception):
+    """A sign-out's budget ran out, or its caller stopped waiting, before its cutoff was
+    published: nothing further is written."""
 
 
 def _write(path: Path, value: Any) -> None:
@@ -1627,27 +1633,66 @@ class State:
             self._write_exchange("watermarks.json", kept)
 
     def record_sign_out_cutoff(
-        self, jti: str, exp: int, device_ids: Iterable[str], *, now: float | None = None
+        self,
+        jti: str,
+        exp: int,
+        device_ids: Iterable[str],
+        *,
+        sub: str = "",
+        now: float | None = None,
+        deadline: float | None = None,
+        cancelled: threading.Event | None = None,
     ) -> bool:
-        """A sign-out's cutoff: `False` if `jti` was already used, with nothing written; else the
-        watermarks (as `write_watermarks`) and then the consumed `jti`, both durable. Watermarks
-        come first: a crash or a disk error between the two writes leaves the devices cut off
-        while the `jti` stays unburnt, so a retry of the same request completes instead of
-        answering `replayed`."""
+        """A sign-out's cutoff, as a resumable commit: the watermarks (as `write_watermarks`),
+        then an in-flight record of the request, then the consumed `jti`, then the in-flight
+        record's removal, each durable. `jti.json` keeps its `{digest: expiry}` shape for
+        `consume_jti`.
+
+        `False` (`replayed`, nothing written) when `jti` was already consumed, except by an
+        identical sign-out (same `sub` and devices) whose commit was interrupted after the `jti`
+        landed (a failed directory sync, a crash): that one is completed and `True`, so its retry
+        reaches Synapse. `admit` meanwhile sees the `jti` and refuses it.
+
+        With `deadline` (a `time.monotonic()` instant) or `cancelled`, the wait for the lock is
+        bounded, and both are checked before each publication: once either has passed,
+        `CutoffDeadlineError` and nothing further is written."""
         if not isinstance(jti, str) or not jti:
             raise ValueError("jti is required")
         if not isinstance(exp, int) or isinstance(exp, bool):
             raise ValueError("exp must be an integer")
-        devices = [_device_id(d) for d in device_ids]
+        if not isinstance(sub, str):
+            raise ValueError("sub must be a string")
+        devices = sorted(_device_id(d) for d in device_ids)
         if not devices:
             raise ValueError("a sign-out names at least one device")
         key = _jti_key(jti)
-        with self._lock:
+
+        def proceed() -> None:
+            if (cancelled is not None and cancelled.is_set()) or (
+                deadline is not None and monotonic() >= deadline
+            ):
+                raise CutoffDeadlineError("sign-out deadline exhausted")
+
+        proceed()
+        if deadline is None:
+            self._lock.acquire()
+        elif not self._lock.acquire(timeout=max(0.0, deadline - monotonic())):
+            raise CutoffDeadlineError("sign-out deadline exhausted")
+        try:
             now = time.time() if now is None else now
             stored_jti = self._read_exchange("jti.json") or {}
             seen = {k: float(v) for k, v in stored_jti.items() if float(v) > now}
-            if key in seen:
+            stored_inflight = self._read_exchange("sign_out_inflight.json") or {}
+            inflight = {k: v for k, v in stored_inflight.items() if float(v["exp"]) > now}
+            pending = inflight.get(key)
+            resuming = key in seen
+            if resuming and (
+                not isinstance(pending, dict)
+                or pending.get("sub") != sub
+                or pending.get("devices") != devices
+            ):
                 return False
+            proceed()
             stored = self._read_exchange("watermarks.json") or {}
             kept = {
                 d: float(at) for d, at in stored.items() if float(at) + WATERMARK_RETENTION_S > now
@@ -1655,9 +1700,25 @@ class State:
             for device in devices:
                 kept[device] = max(kept.get(device, now), now)
             self._write_exchange("watermarks.json", kept)
-            seen[key] = float(exp + JTI_RETENTION_S)
-            self._write_exchange("jti.json", seen)
+            if resuming:
+                # The `jti` was renamed into place; flush that rename before finishing.
+                _fsync_directory(self._exchange("jti.json").parent)
+            else:
+                proceed()
+                inflight[key] = {
+                    "sub": sub,
+                    "devices": devices,
+                    "exp": float(exp + JTI_RETENTION_S),
+                }
+                self._write_exchange("sign_out_inflight.json", inflight)
+                proceed()
+                seen[key] = float(exp + JTI_RETENTION_S)
+                self._write_exchange("jti.json", seen)
+            inflight.pop(key, None)
+            self._write_exchange("sign_out_inflight.json", inflight)
             return True
+        finally:
+            self._lock.release()
 
     def watermark(self, device_id: str, *, now: float | None = None) -> float | None:
         device = _device_id(device_id)

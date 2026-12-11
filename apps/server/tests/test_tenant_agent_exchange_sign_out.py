@@ -1,28 +1,35 @@
 """ADR-0027 A2b: `sign_out` through the agent's socket (IC-1 agent side, IC-12 sign-out half)."""
 
+import dataclasses
+import datetime
 import errno
 import http.server
 import io
+import ipaddress
 import json
 import logging
 import os
 import re
 import socket
+import ssl
 import stat
 import struct
 import tempfile
 import threading
 import time
+import urllib.error
 import urllib.parse
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
-from cryptography.hazmat.primitives import serialization
+from cryptography import x509
+from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
+from cryptography.x509.oid import NameOID
 
-from tenant_agent import exchange_socket, state as state_module
+from tenant_agent import exchange_socket, state as state_module, synapse as synapse_module
 from tenant_agent.agent import Agent
 from tenant_agent.assertion import Signer
 from tenant_agent.config import Config
@@ -36,8 +43,8 @@ from tenant_agent.exchange import (
 )
 from tenant_agent.exchange_socket import SocketSupervisor
 from tenant_agent.handlers import Outcome
-from tenant_agent.state import MemberSet, State
-from tenant_agent.synapse import Synapse, SynapseUnavailableError
+from tenant_agent.state import CutoffDeadlineError, MemberSet, State
+from tenant_agent.synapse import Synapse, SynapseUnavailableError, _HTTPSHandler
 
 SUB = "0b9e6c1e-6a1f-4b8e-9d0c-2f9a7c3e5d41"
 USER = f"@{SUB}:tenant.test"
@@ -98,6 +105,7 @@ def rig(tmp_path, monkeypatch):
             fail={},
             answers={},
             bound=USER,
+            providers=["oidc-realm"],
             before=None,
         )
         calls = []
@@ -131,10 +139,11 @@ def rig(tmp_path, monkeypatch):
                 answer = server.answers[operation]
                 return answer if isinstance(answer, tuple) else (200, answer)
             if path == "/_matrix/client/v3/login":
-                return 200, {
-                    "flows": [{"type": "m.login.sso", "identity_providers": [{"id": "oidc-realm"}]}]
-                }
+                providers = [{"id": provider} for provider in server.providers]
+                return 200, {"flows": [{"type": "m.login.sso", "identity_providers": providers}]}
             if "/auth_providers/" in path:
+                if isinstance(server.bound, tuple):
+                    return server.bound
                 return (200, {"user_id": server.bound}) if server.bound else (404, NOT_FOUND)
             match = device or pushers or _ACCOUNT_PATH.fullmatch(path)
             user = urllib.parse.unquote(match.group(1)) if match else ""
@@ -213,11 +222,17 @@ def wait_for_workers(limit=10.0):
     assert sign_out_workers() == []
 
 
+EXCHANGE_FILES = ("jti.json", "watermarks.json", "sign_out_inflight.json")
+
+
 def nothing_written(rig):
     exchange_dir = rig.config.state_dir / "exchange"
-    return (
-        not (exchange_dir / "jti.json").exists() and not (exchange_dir / "watermarks.json").exists()
-    )
+    return not any((exchange_dir / name).exists() for name in EXCHANGE_FILES)
+
+
+def exchange_file(rig, name):
+    path = rig.config.state_dir / "exchange" / name
+    return json.loads(path.read_text()) if path.exists() else None
 
 
 # -- the operation ----------------------------------------------------------------------------
@@ -490,8 +505,8 @@ def test_a_sign_out_during_an_admit_lookup_refuses_that_admit(rig, monkeypatch):
     seen = []
 
     def bound_user(sub, timeout=None):
-        if timeout is None:  # admit's lookup; the sign-out's own binding check passes a timeout
-            seen.append(rig.sign_out(device_ids=[APP])["status"])
+        # Only admit's lookup: the sign-out has its own strict binding check.
+        seen.append(rig.sign_out(device_ids=[APP])["status"])
         return lookup(sub, timeout=timeout)
 
     monkeypatch.setattr(rig.synapse, "bound_user", bound_user)
@@ -587,6 +602,7 @@ def test_a_call_answering_past_its_own_limit_is_never_done(rig, monkeypatch):
     """The final pusher call takes 12 s: inside the 19 s budget, past its 10 s limit."""
     clock = [0.0]
     monkeypatch.setattr("tenant_agent.exchange.monotonic", lambda: clock[0])
+    monkeypatch.setattr("tenant_agent.state.monotonic", lambda: clock[0])
 
     def slow(operation):
         if operation == "pushers":
@@ -724,7 +740,9 @@ def test_the_transport_reads_a_404_body_bounded_and_closes_it(monkeypatch, timeo
         return open_
 
     def lookup(path):
-        return synapse._request("GET", path, ok=(200, 404), timeout=timeout, max_bytes=64 * 1024)
+        return synapse._request(
+            "GET", path, ok=(200, 404), timeout=timeout, max_bytes=64 * 1024, decode_errors=True
+        )
 
     monkeypatch.setattr(synapse._opener, "open", answering(json.dumps(NOT_FOUND).encode()))
     assert lookup("/x") == (404, NOT_FOUND)
@@ -745,6 +763,8 @@ def test_the_transport_reads_a_404_body_bounded_and_closes_it(monkeypatch, timeo
         assert synapse.device(USER, APP, timeout=timeout) is None
         assert synapse.pushers(USER, timeout=timeout) is None
         assert synapse.delete_device(USER, APP, timeout=timeout) is None
+        synapse._sso_provider = "oidc-realm"
+        assert synapse.bound_user_strict(SUB, timeout=timeout) is None
 
 
 # -- the account binding ------------------------------------------------------------------------
@@ -888,9 +908,22 @@ def test_a_held_member_gate_is_answered_inside_the_deadline_without_writes(rig):
 
 
 def test_a_gate_acquired_after_the_deadline_writes_nothing(rig, monkeypatch):
-    clock = iter([0.0, 0.0])
-    monkeypatch.setattr("tenant_agent.exchange.monotonic", lambda: next(clock, 100.0))
+    clock = [0.0]
+    monkeypatch.setattr("tenant_agent.exchange.monotonic", lambda: clock[0])
+    monkeypatch.setattr("tenant_agent.state.monotonic", lambda: clock[0])
+    gate = rig.state.member_gate()
+
+    class Late:
+        def acquire(self, timeout=-1):
+            clock[0] = 100.0  # the wait took the whole budget
+            return gate.acquire(timeout=1)
+
+        def release(self):
+            gate.release()
+
+    monkeypatch.setattr(rig.state, "member_gate", Late)
     assert rig.sign_out() == {"status": "unavailable"}
+    wait_for_workers()
     assert rig.calls == [] and nothing_written(rig)
 
 
@@ -911,18 +944,19 @@ def test_abandoned_workers_are_capped_and_the_cap_recovers(rig):
             }
         assert len(sign_out_workers()) == 2
         made = len(rig.calls)
-        started = time.monotonic()
+        jti_before = exchange_file(rig, "jti.json")
         assert service.sign_out(SUB, "private-jti-cap-2", NOW + 300, [APP]) == {
             "status": "unavailable"
         }
-        # Answered at once, with no new worker and no call.
-        assert time.monotonic() - started < 0.3
+        # Refused before anything else: no new worker, no call, nothing written. Its `jti` is
+        # not burnt, so the same request succeeds once the cap recovers.
         assert len(sign_out_workers()) == 2 and len(rig.calls) == made
+        assert exchange_file(rig, "jti.json") == jti_before
     finally:
         stall.set()
     wait_for_workers()
     rig.server.before = None
-    assert service.sign_out(SUB, "private-jti-cap-3", NOW + 300, [APP]) == {"status": "done"}
+    assert service.sign_out(SUB, "private-jti-cap-2", NOW + 300, [APP]) == {"status": "done"}
 
 
 def test_a_worker_that_cannot_start_releases_its_slot(rig, monkeypatch):
@@ -1100,3 +1134,648 @@ def test_a_failed_result_report_still_recovers_on_later_empty_polls(rig):
     assert rig.state.last_pull() == NOW - 601
     agent.poll_once()
     assert rig.state.last_pull() == NOW
+
+
+# -- r3: the sign-out's binding lookup fails closed --------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        (404, {"errcode": "M_UNRECOGNIZED", "error": "Unrecognized request"}),
+        (404, {}),
+        (404, []),
+        (200, {"user": USER}),
+        (200, []),
+    ],
+)
+def test_an_inconclusive_binding_lookup_deletes_nothing(rig, caplog, answer):
+    rig.server.bound = answer
+    assert rig.sign_out() == {"status": "unavailable"}
+    assert remote(rig) == []
+    assert rig.server.devices[USER] == {APP, NOTIFY, WEB}
+    assert rig.state.watermark(APP) == NOW
+    assert "exchange sign-out unavailable: administrator call failed" in caplog.text
+
+
+@pytest.mark.parametrize("providers", [[], ["oidc-realm", "oidc-other"]])
+def test_no_single_sign_in_provider_deletes_nothing(rig, caplog, providers):
+    rig.server.providers = providers
+    assert rig.sign_out() == {"status": "unavailable"}
+    assert remote(rig) == []
+    assert rig.server.devices[USER] == {APP, NOTIFY, WEB}
+    assert "exchange sign-out unavailable: no single sign-in provider" in caplog.text
+    with pytest.raises(EngineError, match="no single sign-in provider"):
+        rig.synapse.bound_user_strict(SUB, timeout=1)
+    # `admit`'s lookup keeps its contract: no provider, no binding.
+    assert rig.synapse.bound_user(SUB) is None
+
+
+def test_a_confirmed_missing_binding_of_an_existing_account_is_done(rig):
+    rig.server.bound = None
+    assert rig.sign_out() == {"status": "done"}
+    assert rig.server.devices[USER] == {WEB}
+
+
+def test_admit_keeps_reading_any_404_binding_answer_as_unbound(rig):
+    rig.server.bound = (404, {"errcode": "M_UNRECOGNIZED"})
+    assert rig.synapse.bound_user(SUB) is None
+    with pytest.raises(EngineError, match="unrecognised 404"):
+        rig.synapse.bound_user_strict(SUB, timeout=1)
+    rig.server.bound = (404, NOT_FOUND)
+    assert rig.synapse.bound_user_strict(SUB, timeout=1) is None
+    rig.server.bound = (200, {"user_id": USER})
+    assert rig.synapse.bound_user_strict(SUB, timeout=1) == USER
+
+
+# -- r3: an accepted error status is status-only unless the caller decodes it -------------------
+
+
+def _error_opener(synapse, monkeypatch, body, status=404):
+    reads, closed = [], []
+
+    class Body(io.BytesIO):
+        def read(self, *args):
+            reads.append(args)
+            return super().read(*args)
+
+        def read1(self, *args):
+            reads.append(args)
+            return super().read1(*args)
+
+    class Error(urllib.error.HTTPError):
+        def close(self):
+            closed.append(self.code)
+            super().close()
+
+    def open_(request, timeout=None):
+        raise Error(request.full_url, status, "Not Found", {}, Body(body))
+
+    monkeypatch.setattr(synapse._opener, "open", open_)
+    return reads, closed
+
+
+@pytest.mark.parametrize("timeout", [None, 1.0])
+def test_an_accepted_404_is_neither_waited_for_nor_decoded_by_default(monkeypatch, timeout):
+    synapse = Synapse("http://synapse.test", "admin-secret-token", "tenant.test")
+    reads, closed = _error_opener(synapse, monkeypatch, b"<html>a slow proxy page</html>")
+    assert synapse._request("GET", "/x", ok=(200, 404), timeout=timeout) == (404, {})
+    assert reads == [] and closed == [404]
+    # The live callers keep their status-only 404, an HTML one included.
+    assert synapse.resolve("channel") is None
+    assert synapse.state("!room:tenant.test", "m.room.name") is None
+    assert synapse.join("!room:tenant.test", USER) is False
+    assert synapse.account(USER) is None
+    assert synapse.set_deactivated(USER, True) is False
+    synapse.erase(USER)
+    synapse._sso_provider = "oidc-realm"
+    assert synapse.bound_user(SUB) is None
+    assert synapse.erasure_request("GET", "/x", ok=(200, 404), timeout=1.0) == (404, {})
+    assert reads == []
+    assert closed == [404] * 9
+
+
+def test_the_sign_out_lookups_decode_their_404_and_refuse_an_html_one(monkeypatch):
+    synapse = Synapse("http://synapse.test", "admin-secret-token", "tenant.test")
+    synapse._sso_provider = "oidc-realm"
+    reads, closed = _error_opener(synapse, monkeypatch, b"<html>not found</html>")
+    for call in (
+        lambda: synapse.bound_user_strict(SUB, timeout=1.0),
+        lambda: synapse.delete_device(USER, APP, timeout=1.0),
+        lambda: synapse.device(USER, APP, timeout=1.0),
+        lambda: synapse.pushers(USER, timeout=1.0),
+    ):
+        with pytest.raises(EngineError, match="unreadable"):
+            call()
+    assert reads and closed == [404] * 4
+
+
+# -- r3: the status whitelist holds for every answer ---------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "lookup, timeout",
+    [
+        ("device", 1.0),
+        ("pushers", 1.0),
+        ("delete_device", 1.0),
+        ("bound_user_strict", 1.0),
+        ("sso_provider", 1.0),
+        ("sso_provider", None),
+        ("bound_user", None),
+    ],
+)
+def test_an_unexpected_2xx_status_is_refused(monkeypatch, lookup, timeout):
+    synapse = Synapse("http://synapse.test", "admin-secret-token", "tenant.test")
+    if lookup in ("bound_user_strict", "bound_user"):
+        synapse._sso_provider = "oidc-realm"
+    body = {
+        "device_id": APP,
+        "pushers": [],
+        "total": 0,
+        "user_id": USER,
+        "flows": [{"type": "m.login.sso", "identity_providers": [{"id": "oidc-realm"}]}],
+    }
+
+    def open_(request, timeout=None):
+        response = io.BytesIO(json.dumps(body).encode())
+        response.status = 206
+        return response
+
+    monkeypatch.setattr(synapse._opener, "open", open_)
+    arguments = {
+        "device": (USER, APP),
+        "delete_device": (USER, APP),
+        "pushers": (USER,),
+        "sso_provider": (),
+        "bound_user_strict": (SUB,),
+        "bound_user": (SUB,),
+    }[lookup]
+    with pytest.raises(EngineError, match="answered 206"):
+        getattr(synapse, lookup)(*arguments, timeout=timeout)
+
+
+def test_a_partial_pusher_listing_is_never_confirmation(rig):
+    rig.server.answers["pushers"] = (206, {"pushers": [], "total": 0})
+    assert rig.sign_out() == {"status": "unavailable"}
+    assert rig.state.watermark(APP) == NOW
+
+
+# -- r3: one answer deadline over the local phase too ---------------------------------------------
+
+
+def test_a_held_state_lock_is_answered_at_the_budget_without_writes_or_calls(rig):
+    rig.service.sign_out_deadline = 1.10  # a 0.10 s budget once the answer margin is taken
+    held, released = threading.Event(), threading.Event()
+
+    def writer():
+        with rig.state._lock:
+            held.set()
+            time.sleep(0.60)
+        released.set()
+
+    holder = threading.Thread(target=writer)
+    holder.start()
+    held.wait(5)
+    started = time.monotonic()
+    answer = rig.sign_out()
+    elapsed = time.monotonic() - started
+    answered_while_held = not released.is_set()
+    # The worker stops waiting for the lock at the deadline too (it holds the member gate
+    # meanwhile), long before the writer lets go.
+    while sign_out_workers() and not released.is_set():
+        time.sleep(0.01)
+    worker_gone_while_held = not released.is_set()
+    holder.join()
+    wait_for_workers()
+    assert answer == {"status": "unavailable"}
+    assert answered_while_held and elapsed >= 0.09
+    assert worker_gone_while_held
+    # The worker gave up on the lock at the deadline: nothing published, nothing called.
+    assert rig.calls == [] and nothing_written(rig)
+
+
+@pytest.mark.parametrize(
+    "late_during, published",
+    [
+        ("watermarks.json", ["watermarks.json"]),
+        ("sign_out_inflight.json", ["watermarks.json", "sign_out_inflight.json"]),
+        (
+            "jti.json",
+            ["watermarks.json", "sign_out_inflight.json", "jti.json", "sign_out_inflight.json"],
+        ),
+    ],
+)
+def test_a_budget_spent_during_the_cutoff_publishes_and_calls_nothing_further(
+    rig, monkeypatch, late_during, published
+):
+    clock = [0.0]
+    monkeypatch.setattr("tenant_agent.exchange.monotonic", lambda: clock[0])
+    monkeypatch.setattr("tenant_agent.state.monotonic", lambda: clock[0])
+    real, order = state_module._write_durable, []
+
+    def write(path, value):
+        real(path, value)
+        order.append(path.name)
+        if path.name == late_during:
+            clock[0] = 100.0
+
+    monkeypatch.setattr("tenant_agent.state._write_durable", write)
+    assert rig.sign_out() == {"status": "unavailable"}
+    wait_for_workers()
+    assert order == published
+    assert rig.calls == []
+    assert rig.state.watermark(APP) == NOW
+
+
+def test_the_caller_cancels_its_worker_when_it_stops_waiting(rig, monkeypatch):
+    """The worker's clock is frozen short of the deadline: only the caller's cancellation can
+    stop it once the stalled deletion returns."""
+    frozen = time.monotonic()
+
+    def clock():
+        return (
+            frozen if threading.current_thread().name == "exchange-sign-out" else time.monotonic()
+        )
+
+    monkeypatch.setattr("tenant_agent.exchange.monotonic", clock)
+    monkeypatch.setattr("tenant_agent.state.monotonic", clock)
+    rig.service.sign_out_deadline = 1.3
+    stall = threading.Event()
+    rig.server.before = lambda operation: stall.wait(10) if operation == "delete" else None
+    try:
+        assert rig.sign_out() == {"status": "unavailable"}
+    finally:
+        stall.set()
+    wait_for_workers()
+    assert [c.operation for c in remote(rig)] == ["delete"]
+
+
+def test_a_cancelled_or_expired_cutoff_writes_nothing(rig):
+    cancelled = threading.Event()
+    cancelled.set()
+    with pytest.raises(CutoffDeadlineError):
+        rig.state.record_sign_out_cutoff(
+            "private-jti-c", NOW + 300, [APP], sub=SUB, now=NOW, cancelled=cancelled
+        )
+    with pytest.raises(CutoffDeadlineError):
+        rig.state.record_sign_out_cutoff(
+            "private-jti-c", NOW + 300, [APP], sub=SUB, now=NOW, deadline=time.monotonic() - 1
+        )
+    assert nothing_written(rig)
+
+
+def test_a_listener_reload_shares_the_sign_out_worker_cap(rig, monkeypatch, tmp_path):
+    monkeypatch.setattr(exchange_socket, "SIGN_OUT_MAX_WORKERS", 1)
+    supervisor = SocketSupervisor(
+        rig.state, rig.synapse, credentials=lambda _: os.geteuid(), frame_timeout=0.5
+    )
+    supervisor.reconcile(rig.config)
+    stall = threading.Event()
+    rig.server.before = lambda operation: stall.wait(30) if operation == "delete" else None
+    try:
+        first = supervisor._server.exchange
+        first.sign_out_deadline = 1.5
+        assert first.sign_out(SUB, "private-jti-reload-0", NOW + 300, [APP]) == {
+            "status": "unavailable"
+        }
+        assert len(sign_out_workers()) == 1
+        marker = tmp_path / "marker-reloaded"
+        marker.write_text("test-ledger")
+        supervisor.reconcile(dataclasses.replace(rig.config, exchange_ledger_marker=marker))
+        second = supervisor._server.exchange
+        assert second is not first
+        made = len(rig.calls)
+        # The stalled worker of the first listener still counts against the second.
+        assert second.sign_out(SUB, "private-jti-reload-1", NOW + 300, [APP]) == {
+            "status": "unavailable"
+        }
+        assert len(sign_out_workers()) == 1 and len(rig.calls) == made
+        stall.set()
+        wait_for_workers()
+        rig.server.before = None
+        assert second.sign_out(SUB, "private-jti-reload-1", NOW + 300, [APP]) == {"status": "done"}
+    finally:
+        stall.set()
+        supervisor.stop()
+
+
+# -- r3: a cutoff interrupted after its `jti` landed resumes --------------------------------------
+
+
+def _fail_jti_directory_sync(monkeypatch, failing):
+    real_write, real_sync = state_module._write_durable, state_module._fsync_directory
+
+    def write(path, value):
+        if failing[0] and path.name == "jti.json":
+
+            def sync(directory):
+                raise OSError(errno.EIO, "I/O error")
+
+            monkeypatch.setattr(state_module, "_fsync_directory", sync)
+            try:
+                real_write(path, value)
+            finally:
+                monkeypatch.setattr(state_module, "_fsync_directory", real_sync)
+        else:
+            real_write(path, value)
+
+    monkeypatch.setattr("tenant_agent.state._write_durable", write)
+
+
+def test_an_io_error_after_the_jti_rename_resumes_on_an_identical_retry(rig, monkeypatch):
+    failing = [True]
+    _fail_jti_directory_sync(monkeypatch, failing)
+    request = {"sub": SUB, "jti": "private-jti-torn", "exp": NOW + 300, "device_ids": [APP]}
+    assert rig.service.sign_out(**request) == {"status": "unavailable"}
+    assert rig.calls == []
+    # The rename happened: the `jti` is in place, the request is in flight, the cutoff durable.
+    key = state_module._jti_key("private-jti-torn")
+    assert key in exchange_file(rig, "jti.json")
+    assert exchange_file(rig, "sign_out_inflight.json")[key]["devices"] == [APP]
+    assert set(exchange_file(rig, "jti.json").values()) == {float(NOW + 360)}
+    failing[0] = False
+    reopened = Exchange(State(rig.config.state_dir), rig.synapse, rig.signer, "test-ledger")
+    # `admit` is barred by the landed `jti` ...
+    assert reopened.admit(
+        sub=SUB, jti="private-jti-torn", exp=NOW + 300, iat=NOW + 100, device_id=APP
+    ) == {"status": "replayed"}
+    # ... a different request under the same `jti` is a replay ...
+    assert reopened.sign_out(**(request | {"device_ids": [NOTIFY]})) == {"status": "replayed"}
+    assert reopened.sign_out(**(request | {"device_ids": [APP, NOTIFY]})) == {"status": "replayed"}
+    assert rig.calls == []
+    # ... and the identical retry completes, once.
+    assert reopened.sign_out(**request) == {"status": "done"}
+    assert APP not in rig.server.devices[USER]
+    assert exchange_file(rig, "sign_out_inflight.json") == {}
+    assert reopened.sign_out(**request) == {"status": "replayed"}
+
+
+def test_a_failed_resume_stays_resumable(rig, monkeypatch):
+    failing = [True]
+    _fail_jti_directory_sync(monkeypatch, failing)
+    request = {"sub": SUB, "jti": "private-jti-torn-2", "exp": NOW + 300, "device_ids": [APP]}
+    assert rig.service.sign_out(**request) == {"status": "unavailable"}
+    failing[0] = False
+    real_sync = state_module._fsync_directory
+    monkeypatch.setattr(
+        state_module, "_fsync_directory", Mock(side_effect=OSError(errno.EIO, "I/O error"))
+    )
+    # The resume fails too (its directory syncs): still in flight, still resumable.
+    assert rig.service.sign_out(**request) == {"status": "unavailable"}
+    assert rig.calls == []
+    assert state_module._jti_key("private-jti-torn-2") in exchange_file(
+        rig, "sign_out_inflight.json"
+    )
+    monkeypatch.setattr(state_module, "_fsync_directory", real_sync)
+    assert rig.service.sign_out(**request) == {"status": "done"}
+
+
+def test_a_directory_that_cannot_be_opened_for_sync_fails_closed(rig, monkeypatch):
+    real_open = os.open
+
+    def open_(path, flags, *args, **kwargs):
+        if os.path.isdir(path):
+            raise OSError(errno.EACCES, "Permission denied")
+        return real_open(path, flags, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_)
+    with pytest.raises(OSError):
+        state_module._fsync_directory(rig.config.state_dir)
+    request = {"sub": SUB, "jti": "private-jti-eacces", "exp": NOW + 300, "device_ids": [APP]}
+    assert rig.service.sign_out(**request) == {"status": "unavailable"}
+    assert rig.calls == []
+    monkeypatch.setattr(os, "open", real_open)
+    assert rig.service.sign_out(**request) == {"status": "done"}
+
+
+# -- r3: an absolute call deadline on a real connection ------------------------------------------
+
+
+def _self_signed(tmp_path):
+    key = ec.generate_private_key(ec.SECP256R1())
+    name = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "127.0.0.1")])
+    now = datetime.datetime.now(datetime.UTC)
+    cert = (
+        x509.CertificateBuilder()
+        .subject_name(name)
+        .issuer_name(name)
+        .public_key(key.public_key())
+        .serial_number(x509.random_serial_number())
+        .not_valid_before(now - datetime.timedelta(minutes=5))
+        .not_valid_after(now + datetime.timedelta(days=1))
+        .add_extension(
+            x509.SubjectAlternativeName([x509.IPAddress(ipaddress.ip_address("127.0.0.1"))]),
+            critical=False,
+        )
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(x509.SubjectKeyIdentifier.from_public_key(key.public_key()), critical=False)
+        .add_extension(
+            x509.AuthorityKeyIdentifier.from_issuer_public_key(key.public_key()), critical=False
+        )
+        .sign(key, hashes.SHA256())
+    )
+    cert_pem = cert.public_bytes(serialization.Encoding.PEM)
+    (tmp_path / "tls.crt").write_bytes(cert_pem)
+    (tmp_path / "tls.key").write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.load_cert_chain(tmp_path / "tls.crt", tmp_path / "tls.key")
+    return context, cert_pem.decode()
+
+
+# The receive that the deadline bounds times out, or the next one is refused before it starts.
+CUT_OFF = "timed out|time limit"
+
+
+@pytest.fixture
+def raw_homeserver():
+    """A loopback homeserver writing raw HTTP, so a test can trickle any part of an answer:
+    `answer(conn, method, path)` is set per test. `seen` records each request line."""
+    stop = threading.Event()
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(16)
+    listener.settimeout(0.05)
+    port = listener.getsockname()[1]
+    home = SimpleNamespace(port=port, url=f"http://127.0.0.1:{port}", seen=[], tls=None)
+
+    def trickle(conn, payload, interval=0.05):
+        for index in range(len(payload)):
+            if stop.is_set():
+                return
+            conn.sendall(payload[index : index + 1])
+            stop.wait(interval)
+
+    def answer_json(conn, status, body):
+        encoded = json.dumps(body).encode()
+        conn.sendall(
+            f"HTTP/1.1 {status} X\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(encoded)}\r\nConnection: close\r\n\r\n".encode()
+            + encoded
+        )
+
+    home.trickle, home.answer_json, home.stop = trickle, answer_json, stop
+
+    def handle(conn):
+        try:
+            conn.settimeout(5)
+            if home.tls is not None:
+                conn = home.tls.wrap_socket(conn, server_side=True)
+            data = b""
+            while b"\r\n\r\n" not in data:
+                chunk = conn.recv(4096)
+                if not chunk:
+                    return
+                data += chunk
+            method, path, _ = data.split(b"\r\n", 1)[0].decode().split(" ", 2)
+            home.seen.append((method, path))
+            home.answer(conn, method, path)
+        except (OSError, ssl.SSLError):
+            pass
+        finally:
+            conn.close()
+
+    def serve():
+        while not stop.is_set():
+            try:
+                conn, _ = listener.accept()
+            except OSError:
+                continue
+            threading.Thread(target=handle, args=(conn,), daemon=True).start()
+
+    server = threading.Thread(target=serve, daemon=True)
+    server.start()
+    try:
+        yield home
+    finally:
+        stop.set()
+        server.join(5)
+        listener.close()
+
+
+def test_a_trickled_status_line_and_headers_are_cut_at_the_call_limit(raw_homeserver):
+    raw_homeserver.answer = lambda conn, method, path: raw_homeserver.trickle(
+        conn, b"HTTP/1.1 200 OK\r\nX-Padding: " + b"a" * 400 + b"\r\n\r\n"
+    )
+    synapse = Synapse(raw_homeserver.url, "admin-secret-token", "tenant.test")
+    started = time.monotonic()
+    with pytest.raises(SynapseUnavailableError, match=CUT_OFF):
+        synapse.pushers(USER, timeout=0.3)
+    assert time.monotonic() - started < 1.0
+
+
+def test_trickled_chunk_framing_is_cut_at_the_call_limit(raw_homeserver):
+    def answer(conn, method, path):
+        conn.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )
+        # Each byte of the chunk-size line (an extension) arrives well inside any receive timeout.
+        raw_homeserver.trickle(conn, b"2;" + b"x" * 400 + b"\r\n{}\r\n0\r\n\r\n")
+
+    raw_homeserver.answer = answer
+    synapse = Synapse(raw_homeserver.url, "admin-secret-token", "tenant.test")
+    started = time.monotonic()
+    with pytest.raises(SynapseUnavailableError, match=CUT_OFF):
+        synapse.pushers(USER, timeout=0.3)
+    assert time.monotonic() - started < 1.0
+
+
+def test_a_prompt_chunked_answer_is_read_whole(raw_homeserver):
+    def answer(conn, method, path):
+        conn.sendall(
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+            b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+            b"10\r\n" + b'{"pushers": [], ' + b"\r\n0d\r\n" + b'"total": 0}  ' + b"\r\n0\r\n\r\n"
+        )
+
+    raw_homeserver.answer = answer
+    synapse = Synapse(raw_homeserver.url, "admin-secret-token", "tenant.test")
+    assert synapse.pushers(USER, timeout=2.0) == []
+
+
+def test_tls_handshake_headers_and_body_share_the_call_limit(raw_homeserver, tmp_path):
+    raw_homeserver.tls, trusted = _self_signed(tmp_path)
+
+    def answer(conn, method, path):
+        if path.endswith("/pushers"):
+            raw_homeserver.answer_json(conn, 200, {"pushers": [], "total": 0})
+        else:
+            raw_homeserver.trickle(conn, b"HTTP/1.1 200 OK\r\nX-Padding: " + b"a" * 400)
+
+    raw_homeserver.answer = answer
+    synapse = Synapse(
+        f"https://127.0.0.1:{raw_homeserver.port}", "admin-secret-token", "tenant.test"
+    )
+    [handler] = [h for h in synapse._opener.handlers if isinstance(h, _HTTPSHandler)]
+    handler._context.load_verify_locations(cadata=trusted)
+    assert synapse.pushers(USER, timeout=2.0) == []
+    started = time.monotonic()
+    with pytest.raises(SynapseUnavailableError, match=CUT_OFF):
+        synapse.device(USER, APP, timeout=0.3)
+    assert time.monotonic() - started < 1.0
+
+
+@pytest.fixture
+def stalled_resolver(monkeypatch):
+    """Name resolution that answers loopback only once released, counting what it resolved."""
+    real, release, resolved = socket.getaddrinfo, threading.Event(), []
+
+    def getaddrinfo(host, port, *args):
+        if host != "127.0.0.1":
+            release.wait(10)
+        resolved.append(host)
+        return real("127.0.0.1", port, *args)
+
+    monkeypatch.setattr("tenant_agent.synapse._getaddrinfo", getaddrinfo)
+    yield SimpleNamespace(release=release, resolved=resolved)
+    release.set()
+
+
+def test_a_late_name_resolution_never_sends_the_deletion(raw_homeserver, stalled_resolver):
+    raw_homeserver.answer = lambda conn, method, path: raw_homeserver.answer_json(conn, 200, {})
+    synapse = Synapse(
+        f"http://homeserver.test:{raw_homeserver.port}", "admin-secret-token", "tenant.test"
+    )
+    started = time.monotonic()
+    with pytest.raises(SynapseUnavailableError, match="time limit"):
+        synapse.delete_device(USER, APP, timeout=0.3)
+    assert time.monotonic() - started < 1.0
+    cancelled = threading.Event()
+    threading.Timer(0.1, cancelled.set).start()
+    started = time.monotonic()
+    with pytest.raises(SynapseUnavailableError, match="cancelled"):
+        synapse.delete_device(USER, APP, timeout=5.0, cancelled=cancelled)
+    assert time.monotonic() - started < 1.0
+    stalled_resolver.release.set()
+    stop = time.monotonic() + 5
+    while len(stalled_resolver.resolved) < 2 and time.monotonic() < stop:
+        time.sleep(0.01)
+    time.sleep(0.2)
+    assert len(stalled_resolver.resolved) == 2
+    assert raw_homeserver.seen == []
+
+
+def test_a_sign_out_stalled_in_name_resolution_sends_no_late_deletion(
+    rig, raw_homeserver, stalled_resolver, monkeypatch
+):
+    def answer(conn, method, path):
+        if path == "/_matrix/client/v3/login":
+            flows = [{"type": "m.login.sso", "identity_providers": [{"id": "oidc-realm"}]}]
+            return raw_homeserver.answer_json(conn, 200, {"flows": flows})
+        if "/auth_providers/" in path:
+            return raw_homeserver.answer_json(conn, 200, {"user_id": USER})
+        return raw_homeserver.answer_json(conn, 200, {})
+
+    raw_homeserver.answer = answer
+    lookups, stalling = [], synapse_module._getaddrinfo
+
+    def third_lookup_stalls(host, port, *args):
+        lookups.append(host)
+        if len(lookups) == 3:  # the deletion's lookup, after the login and binding lookups
+            return stalling(host, port, *args)
+        return socket.getaddrinfo("127.0.0.1", port, *args)
+
+    monkeypatch.setattr("tenant_agent.synapse._getaddrinfo", third_lookup_stalls)
+    synapse = Synapse(
+        f"http://homeserver.test:{raw_homeserver.port}", "admin-secret-token", "tenant.test"
+    )
+    service = Exchange(rig.state, synapse, rig.signer, "test-ledger")
+    service.admin_call_timeout, service.sign_out_deadline = 0.3, 3.0
+    started = time.monotonic()
+    assert service.sign_out(SUB, "private-jti-dns", NOW + 300, [APP]) == {"status": "unavailable"}
+    assert time.monotonic() - started < 1.5
+    stalled_resolver.release.set()
+    wait_for_workers()
+    stop = time.monotonic() + 5
+    while len(stalled_resolver.resolved) < 1 and time.monotonic() < stop:
+        time.sleep(0.01)
+    time.sleep(0.2)
+    assert [method for method, _ in raw_homeserver.seen] == ["GET", "GET"]
+    assert rig.state.watermark(APP) == NOW

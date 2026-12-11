@@ -14,7 +14,7 @@ from typing import Any
 
 from .assertion import Signer, SigningKeyError, SigningRefusedError, require_signable
 from .engines import EngineError
-from .state import DEVICE_ID, JTI_RETENTION_S, WATERMARK_RETENTION_S, State
+from .state import DEVICE_ID, JTI_RETENTION_S, WATERMARK_RETENTION_S, CutoffDeadlineError, State
 from .synapse import Synapse
 
 log = logging.getLogger("tenant_agent")
@@ -29,7 +29,8 @@ SIGN_OUT_ANSWER_MARGIN_S = 1.0
 # The installation's `app` and `notifications` devices: never more per sign-out.
 SIGN_OUT_MAX_DEVICES = 2
 # A worker abandoned at its deadline lives on until its call returns; past this many, a sign-out
-# answers `unavailable` instead of starting another.
+# answers `unavailable` instead of starting another. The socket supervisor shares one limiter
+# across its listeners, so a reconfiguration does not grant another 16.
 SIGN_OUT_MAX_WORKERS = 16
 _ENVELOPES = {
     "admit": frozenset({"op", "sub", "jti", "exp", "iat", "device_id"}),
@@ -51,12 +52,17 @@ class Exchange:
         marker: str,
         *,
         max_sign_out_workers: int = SIGN_OUT_MAX_WORKERS,
+        sign_out_workers: threading.BoundedSemaphore | None = None,
     ) -> None:
         self.state, self.synapse, self.signer, self.marker = state, synapse, signer, marker
         self.enabled = True
         self.admin_call_timeout = ADMIN_CALL_TIMEOUT_S
         self.sign_out_deadline = SIGN_OUT_DEADLINE_S
-        self._sign_out_workers = threading.BoundedSemaphore(max_sign_out_workers)
+        self._sign_out_workers = (
+            sign_out_workers
+            if sign_out_workers is not None
+            else threading.BoundedSemaphore(max_sign_out_workers)
+        )
 
     def dispatch(self, request: dict[str, Any]) -> dict[str, Any]:
         # An explicit operation table: no other method is reachable through the socket.
@@ -174,7 +180,11 @@ class Exchange:
         """ADR-0027 `sign_out`: watermarks first, then delete each device, then confirm that no
         listed device and no pusher it registered remains. `done` only once all are confirmed;
         otherwise `unavailable`, and the watermarks stay (IC-1). Membership and the pull's age
-        are not consulted: a sign-out only removes access, so it serves an ended member too."""
+        are not consulted: a sign-out only removes access, so it serves an ended member too.
+
+        The request is checked here; everything that can wait (the member gate, the state lock,
+        both durable writes and every administrator call) runs in a worker joined at the answer
+        deadline, which it is told of when the caller stops waiting."""
         started = monotonic()
         if (
             not all(isinstance(value, str) and value for value in (sub, jti))
@@ -194,37 +204,50 @@ class Exchange:
         if user_id is None:
             log.warning("exchange sign-out refused: localpart signing rule")
             return {"status": "unavailable"}
+        now = wall_time()
+        if exp > now + WATERMARK_RETENTION_S or exp + JTI_RETENTION_S <= now:
+            log.warning("exchange sign-out refused: expiry outside retention")
+            return {"status": "unavailable"}
+        if not self.enabled:
+            return {"status": "unavailable"}
         deadline = started + self.sign_out_deadline - SIGN_OUT_ANSWER_MARGIN_S
-        # The gate orders the watermark against `admit`'s final check; it is released before
-        # any HTTP call, so a stalled Synapse never holds a member-set update. Waiting for it is
-        # bounded too: a roster sweep may hold it across a slow LiveKit removal.
-        gate = self.state.member_gate()
-        if not gate.acquire(timeout=max(0.0, deadline - monotonic())):
+        # Taken before anything is written: a capped request burns nothing, and can be retried.
+        if not self._sign_out_workers.acquire(blocking=False):
+            log.warning("exchange sign-out unavailable: worker capacity")
+            return {"status": "unavailable"}
+        cancelled = threading.Event()
+        answer: list[str] = []
+
+        def work() -> None:
+            try:
+                answer.append(
+                    self._sign_out_within(
+                        sub, jti, exp, user_id, tuple(device_ids), deadline, cancelled
+                    )
+                )
+            except (_SignOutDeadlineError, CutoffDeadlineError):
+                log.warning("exchange sign-out unavailable: deadline exhausted")
+            except Exception:
+                # Any failure, logged without its text: an answer or request could carry a token.
+                log.warning("exchange sign-out unavailable: administrator call failed")
+            finally:
+                self._sign_out_workers.release()
+
+        worker = threading.Thread(target=work, name="exchange-sign-out", daemon=True)
+        try:
+            worker.start()
+        except RuntimeError:
+            # No thread, so `work` never runs to release its slot.
+            self._sign_out_workers.release()
+            log.warning("exchange sign-out unavailable: worker capacity")
+            return {"status": "unavailable"}
+        worker.join(max(0.0, deadline - monotonic()))
+        if worker.is_alive():
+            # Before anything else: the worker publishes nothing and calls nothing after this.
+            cancelled.set()
             log.warning("exchange sign-out unavailable: deadline exhausted")
             return {"status": "unavailable"}
-        try:
-            if deadline - monotonic() <= 0:
-                log.warning("exchange sign-out unavailable: deadline exhausted")
-                return {"status": "unavailable"}
-            now = wall_time()
-            if not self.enabled:
-                return {"status": "unavailable"}
-            if exp > now + WATERMARK_RETENTION_S or exp + JTI_RETENTION_S <= now:
-                log.warning("exchange sign-out refused: expiry outside retention")
-                return {"status": "unavailable"}
-            # Durable and monotonic before any deletion, then the `jti`: an interrupted or failed
-            # sign-out never leaves a device re-admittable with a token issued before it, and
-            # never burns the `jti` of a request whose cutoff did not land.
-            if not self.state.record_sign_out_cutoff(jti, exp, device_ids, now=now):
-                return {"status": "replayed"}
-        except (OSError, ValueError, TypeError, KeyError, OverflowError):
-            log.warning("exchange sign-out unavailable: durable state failure")
-            return {"status": "unavailable"}
-        finally:
-            gate.release()
-        if self._remove_devices(sub, user_id, tuple(device_ids), deadline):
-            return {"status": "done"}
-        return {"status": "unavailable"}
+        return {"status": answer[0] if answer else "unavailable"}
 
     def _sign_out_account(self, sub: str) -> str | None:
         """IC-12: the account `admit` resolves, under the same localpart rule, and only when the
@@ -241,63 +264,86 @@ class Exchange:
             return None
         return user_id
 
-    def _remove_devices(
-        self, sub: str, user_id: str, devices: tuple[str, ...], deadline: float
-    ) -> bool:
-        """Run the administrator calls in a worker joined at the deadline: a call that ignores its
-        socket timeout (a stalled name lookup) cannot hold the answer. A late worker's result is
-        ignored, and it stops at its next call. Abandoned workers are counted: past the cap a
-        sign-out answers `unavailable` without starting another."""
-        if not self._sign_out_workers.acquire(blocking=False):
-            log.warning("exchange sign-out unavailable: worker capacity")
-            return False
-        confirmed: list[bool] = []
+    @staticmethod
+    def _remaining(deadline: float, cancelled: threading.Event | None) -> float:
+        left = deadline - monotonic()
+        if left <= 0 or (cancelled is not None and cancelled.is_set()):
+            raise _SignOutDeadlineError
+        return left
 
-        def work() -> None:
-            try:
-                confirmed.append(self._delete_and_confirm(sub, user_id, devices, deadline))
-            except _SignOutDeadlineError:
-                log.warning("exchange sign-out unavailable: deadline exhausted")
-            except Exception:
-                # Any failure, logged without its text: an answer or request could carry a token.
-                log.warning("exchange sign-out unavailable: administrator call failed")
-            finally:
-                self._sign_out_workers.release()
-
-        worker = threading.Thread(target=work, name="exchange-sign-out", daemon=True)
+    def _sign_out_within(
+        self,
+        sub: str,
+        jti: str,
+        exp: int,
+        user_id: str,
+        devices: tuple[str, ...],
+        deadline: float,
+        cancelled: threading.Event,
+    ) -> str:
+        """The worker: the cutoff under the gate, then the administrator calls, each started only
+        while the deadline holds and the caller still waits."""
+        # The gate orders the watermark against `admit`'s final check; it is released before
+        # any HTTP call, so a stalled Synapse never holds a member-set update. Waiting for it is
+        # bounded too: a roster sweep may hold it across a slow LiveKit removal.
+        gate = self.state.member_gate()
+        if not gate.acquire(timeout=self._remaining(deadline, cancelled)):
+            raise _SignOutDeadlineError
         try:
-            worker.start()
-        except RuntimeError:
-            # No thread, so `work` never runs to release its slot.
-            self._sign_out_workers.release()
-            log.warning("exchange sign-out unavailable: worker capacity")
-            return False
-        worker.join(max(0.0, deadline - monotonic()))
-        if worker.is_alive():
-            log.warning("exchange sign-out unavailable: deadline exhausted")
-            return False
-        return confirmed == [True]
+            self._remaining(deadline, cancelled)
+            if not self.enabled:
+                return "unavailable"
+            # Durable and monotonic before any deletion, then the `jti`: an interrupted or failed
+            # sign-out never leaves a device re-admittable with a token issued before it, and an
+            # identical retry of one interrupted after its `jti` landed still completes.
+            try:
+                recorded = self.state.record_sign_out_cutoff(
+                    jti,
+                    exp,
+                    devices,
+                    sub=sub,
+                    now=wall_time(),
+                    deadline=deadline,
+                    cancelled=cancelled,
+                )
+            except (OSError, ValueError, TypeError, KeyError, OverflowError):
+                log.warning("exchange sign-out unavailable: durable state failure")
+                return "unavailable"
+            if not recorded:
+                return "replayed"
+        finally:
+            gate.release()
+        self._remaining(deadline, cancelled)
+        if self._delete_and_confirm(sub, user_id, devices, deadline, cancelled):
+            return "done"
+        return "unavailable"
 
     def _delete_and_confirm(
-        self, sub: str, user_id: str, devices: tuple[str, ...], deadline: float
+        self,
+        sub: str,
+        user_id: str,
+        devices: tuple[str, ...],
+        deadline: float,
+        cancelled: threading.Event | None = None,
     ) -> bool:
         def call(operation: Callable[..., Any], *args: Any) -> Any:
             # Each call gets at most 10 s of what remains, measured as elapsed time: an answer
-            # that arrives after its own limit counts as no answer, whatever it says.
-            remaining = deadline - monotonic()
-            if remaining <= 0:
-                raise _SignOutDeadlineError
-            limit = min(self.admin_call_timeout, remaining)
+            # that arrives after its own limit counts as no answer, whatever it says. None starts
+            # once the caller has stopped waiting, and the transport stops at that moment too.
+            limit = min(self.admin_call_timeout, self._remaining(deadline, cancelled))
             call_started = monotonic()
-            result = operation(*args, timeout=limit)
+            result = operation(*args, timeout=limit, cancelled=cancelled)
             if monotonic() - call_started > limit:
                 raise _SignOutDeadlineError
             return result
 
         # The account `admit` would admit to: a subject bound to another account is refused
-        # before any deletion. No binding (never signed in, or the account is gone) is fine.
-        provider = call(self.synapse.sso_provider)
-        bound = call(self.synapse.bound_user, sub) if provider is not None else None
+        # before any deletion. Only a binding Synapse confirms missing (never signed in, or the
+        # account is gone) proceeds; an ambiguous provider or an inconclusive lookup does not.
+        if call(self.synapse.sso_provider) is None:
+            log.warning("exchange sign-out unavailable: no single sign-in provider")
+            return False
+        bound = call(self.synapse.bound_user_strict, sub)
         if bound is not None and bound != user_id:
             log.warning("exchange sign-out refused: mismatched account binding")
             return False
