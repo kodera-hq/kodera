@@ -125,13 +125,13 @@ class ProximityPeopleSnapshotTests : DebugComposeTest() {
         val resources = org.robolectric.RuntimeEnvironment.getApplication().resources
         val openLabel = resources.getString(R.string.proximity_voluntary_open_thread)
         compose.onAllNodesWithText(openLabel).assertCountEquals(1)
-        compose.onNodeWithText(openLabel).performScrollTo().performClick()
-        assertEquals(1, opens)
-        compose.onNodeWithText("Sam").performScrollTo()
+        compose.waitForIdle()
         SnapshotReference.capture("p0-blocking-android-around-me-$variant",
             RoborazziOptions(compareOptions = RoborazziOptions.CompareOptions(changeThreshold = 0f))) { path, options ->
             compose.onNodeWithTag("screen").captureRoboImage(filePath = path.path, roborazziOptions = options)
         }
+        compose.onNodeWithText(openLabel).performScrollTo().performClick()
+        assertEquals(1, opens)
         compose.runOnIdle { available = false }
         compose.onNodeWithText(openLabel).assertDoesNotExist()
         compose.runOnIdle { radio.close() }
