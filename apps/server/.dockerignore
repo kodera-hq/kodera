@@ -312,6 +312,19 @@ config/settings/deploy_worker.py
 !service_http/__init__.py
 !service_http/limiter.py
 !service_http/bounded.py
+# The Matrix session exchange for native clients (ADR-0027): `python -m matrix_session`.
+!matrix_session/__init__.py
+!matrix_session/__main__.py
+!matrix_session/agent_client.py
+!matrix_session/config.py
+!matrix_session/device.py
+!matrix_session/id_token.py
+!matrix_session/jwks.py
+!matrix_session/limits.py
+!matrix_session/logging.py
+!matrix_session/problems.py
+!matrix_session/server.py
+!matrix_session/synapse_login.py
 # Canonical community membership and support are API paths; operator commands stay excluded.
 !apps/orgs/community.py
 !apps/support/community.py

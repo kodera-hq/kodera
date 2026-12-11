@@ -308,6 +308,18 @@ def assert_image_boundary(ignore):
         "!service_http/__init__.py",
         "!service_http/limiter.py",
         "!service_http/bounded.py",
+        "!matrix_session/__init__.py",
+        "!matrix_session/__main__.py",
+        "!matrix_session/agent_client.py",
+        "!matrix_session/config.py",
+        "!matrix_session/device.py",
+        "!matrix_session/id_token.py",
+        "!matrix_session/jwks.py",
+        "!matrix_session/limits.py",
+        "!matrix_session/logging.py",
+        "!matrix_session/problems.py",
+        "!matrix_session/server.py",
+        "!matrix_session/synapse_login.py",
         "!apps/billing/__init__.py",
         "!apps/billing/apps.py",
         "!apps/billing/callers.py",
@@ -1223,3 +1235,100 @@ def test_worker_image_carries_the_complete_model_tree():
             [path for path in files if path != "apps/orgs/lifecycle_models.py"]
         )
     )
+
+
+# ------------------------------------------------ the Matrix session exchange (ADR-0027) ----
+
+MATRIX_SESSION_IMPORT = """
+import importlib
+import pathlib
+import pkgutil
+import sys
+
+import matrix_session
+
+root = pathlib.Path(matrix_session.__file__).parent
+assert root.is_relative_to(pathlib.Path.cwd()), root
+names = sorted(info.name for info in pkgutil.iter_modules([str(root)]))
+for name in names:
+    importlib.import_module("matrix_session." + name)
+# No Django, no Core application, no development or operator code, no other service.
+outside = {"django", "rest_framework", "apps", "core", "config", "dev", "tests", "worker"}
+outside |= {"room_access", "tenant_agent"}
+forbidden = sorted(name for name in sys.modules if name.split(".")[0] in outside)
+assert forbidden == [], forbidden
+print(",".join(names))
+"""
+
+
+def test_every_matrix_session_module_is_allowlisted_for_the_image():
+    modules = sorted(path.name for path in (ROOT / "matrix_session").glob("*.py"))
+    ignore = (ROOT / ".dockerignore").read_text().splitlines()
+    assert (
+        sorted(
+            line.removeprefix("!matrix_session/")
+            for line in ignore
+            if line.startswith("!matrix_session/")
+        )
+        == modules
+    ), "a matrix_session module is missing from, or stale in, the image allowlist"
+    assert "COPY matrix_session/ ./matrix_session/" in (ROOT / "Dockerfile").read_text()
+
+
+def test_matrix_session_imports_from_the_image_alone(tmp_path):
+    files = image_tree(ROOT, tmp_path)
+    assert {f"matrix_session/{name}" for name in ("__main__.py", "agent_client.py")} <= set(files)
+    assert not (tmp_path / "dev").exists() and not (tmp_path / "tests").exists()
+    environment = {"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1"}
+    imported = subprocess.run(  # noqa: S603 - a fixed interpreter and script
+        [sys.executable, "-c", MATRIX_SESSION_IMPORT],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert imported.returncode == 0, imported.stderr[-2000:]
+    assert imported.stdout.strip().split(",") == [
+        "__main__",
+        "agent_client",
+        "config",
+        "device",
+        "id_token",
+        "jwks",
+        "limits",
+        "logging",
+        "problems",
+        "server",
+        "synapse_login",
+    ]
+    # The entry point starts from the image's files: with no issuer it stops before listening.
+    started = subprocess.run(  # noqa: S603 - a fixed interpreter and module
+        [sys.executable, "-m", "matrix_session"],
+        cwd=tmp_path,
+        env=environment,
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert started.returncode == 2, started.stderr[-2000:]
+    assert "MATRIX_SESSION_ISSUER names exactly one issuer" in started.stderr
+    assert "Traceback" not in started.stderr
+
+
+def test_matrix_session_image_import_fails_without_a_module(tmp_path):
+    image_tree(ROOT, tmp_path)
+    (tmp_path / "matrix_session/agent_client.py").unlink()
+    imported = subprocess.run(  # noqa: S603 - a fixed interpreter and script
+        [sys.executable, "-c", MATRIX_SESSION_IMPORT],
+        cwd=tmp_path,
+        env={"PATH": os.environ.get("PATH", ""), "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert imported.returncode != 0
+    assert "No module named 'matrix_session.agent_client'" in imported.stderr

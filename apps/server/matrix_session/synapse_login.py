@@ -1,0 +1,237 @@
+"""The JWT login at the VM's Synapse (ADR-0027 "How it signs in").
+
+`POST /_matrix/client/v3/login` on the internal listener that trusts `X-Forwarded-For`, with the
+agent's assertion, `refresh_token: true` and the derived `device_id`. Direct HTTP(S): no
+environment proxy and no redirect. One 20 s deadline covers the whole call; past it the answer is
+`503` and no token is delivered, whatever Synapse does later. A Synapse `429` is passed on with its
+wait. Every other answer, and any answer outside the contract's fields, is `503`. No Synapse body,
+header or exception text reaches a log line or a client.
+"""
+
+from __future__ import annotations
+
+import ipaddress
+import json
+import logging
+import re
+import socket
+import ssl
+import threading
+import time
+from concurrent.futures import Future
+from contextlib import closing, suppress
+from http.client import HTTPConnection, HTTPSConnection
+from typing import Any, NoReturn
+
+from .problems import ProblemError
+from .server import Ready, Session
+
+LOGIN_PATH = "/_matrix/client/v3/login"
+LOGIN_TIMEOUT_S = 20.0
+MAX_RESPONSE = 64 * 1024
+# A login worker abandoned at its deadline ends when its socket is shut down; a stalled resolver
+# can keep one alive longer. Past this many, a login answers `503` instead of starting another.
+MAX_IN_FLIGHT = 64
+# A Synapse wait longer than a day is not a rate limit this service relays.
+MAX_RETRY_S = 24 * 60 * 60
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+_HOST = rf"{_LABEL}(?:\.{_LABEL})*"
+_BASE_URL = re.compile(rf"(https?)://({_HOST})(?::([0-9]{{1,5}}))?/?")
+_TOKEN = re.compile(r"[!-~]{1,4096}")
+
+log = logging.getLogger("matrix_session.synapse")
+
+
+def synapse_base_url(value: object) -> tuple[str, str, int]:
+    """`http(s)://host[:port]`, no user information, path, query or fragment."""
+    match = _BASE_URL.fullmatch(value) if isinstance(value, str) else None
+    if match is None:
+        raise ValueError("invalid Synapse URL")
+    scheme, host, port = match.group(1), match.group(2), match.group(3)
+    number = int(port) if port is not None else (443 if scheme == "https" else 80)
+    if not 1 <= number <= 65535:
+        raise ValueError("invalid Synapse URL")
+    return scheme, host, number
+
+
+class _LoginUnavailableError(Exception):
+    """A fixed cause, never an upstream's text."""
+
+
+def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result = dict(pairs)
+    if len(result) != len(pairs):
+        raise ValueError("duplicate key")
+    return result
+
+
+class SynapseLogin:
+    """The `login` callable of `server.make_server`."""
+
+    def __init__(
+        self,
+        base_url: str,
+        *,
+        timeout_s: float = LOGIN_TIMEOUT_S,
+        max_in_flight: int = MAX_IN_FLIGHT,
+        tls: ssl.SSLContext | None = None,
+    ) -> None:
+        if timeout_s <= 0 or max_in_flight < 1:
+            raise ValueError("a positive deadline and capacity are required")
+        self._scheme, self._host, self._port = synapse_base_url(base_url)
+        self._timeout = timeout_s
+        self._slots = threading.BoundedSemaphore(max_in_flight)
+        self._tls = tls if tls is not None else ssl.create_default_context()
+
+    def __call__(
+        self,
+        admission: Ready,
+        device: str,
+        display_name: str | None,
+        client_ip: str,
+        request_id: str,
+    ) -> Session:
+        try:
+            # The canonical address the edge set; anything else would be a header injection.
+            if str(ipaddress.ip_address(client_ip)) != client_ip:
+                raise ValueError
+        except ValueError:
+            _unavailable(request_id, "client address", None)
+        body: dict[str, object] = {
+            "type": "org.matrix.login.jwt",
+            "token": admission.assertion,
+            "device_id": device,
+            "refresh_token": True,
+        }
+        if display_name is not None:
+            body["initial_device_display_name"] = display_name
+        payload = json.dumps(body, separators=(",", ":")).encode()
+        status, retry_after, raw = self._post(payload, client_ip, request_id)
+        if status == 200:
+            return self._session(raw, admission, device, request_id)
+        if status == 429:
+            wait = _rate_limit_wait(raw, retry_after)
+            if wait is not None:
+                log.warning(
+                    json.dumps(
+                        {"event": "synapse_login", "request_id": request_id, "upstream_status": 429}
+                    )
+                )
+                raise ProblemError(429, retry_after=wait)
+            _unavailable(request_id, "rate limit without a wait", status)
+        _unavailable(request_id, "refused", status)
+
+    def _session(self, raw: bytes, admission: Ready, device: str, request_id: str) -> Session:
+        try:
+            answer = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+        except (ValueError, RecursionError):
+            _unavailable(request_id, "unreadable answer", 200)
+        if isinstance(answer, dict):
+            access, refresh = answer.get("access_token"), answer.get("refresh_token")
+            expires = answer.get("expires_in_ms")
+            if (
+                answer.get("user_id") == admission.user_id
+                and answer.get("device_id") == device
+                and isinstance(access, str)
+                and _TOKEN.fullmatch(access)
+                and isinstance(refresh, str)
+                and _TOKEN.fullmatch(refresh)
+                and type(expires) is int
+                and expires >= 1
+            ):
+                return Session(admission.user_id, device, access, refresh, expires)
+        _unavailable(request_id, "unexpected answer", 200)
+
+    def _connection(self, timeout: float) -> HTTPConnection:
+        if self._scheme == "https":
+            return HTTPSConnection(self._host, self._port, timeout=timeout, context=self._tls)
+        return HTTPConnection(self._host, self._port, timeout=timeout)
+
+    def _post(
+        self, payload: bytes, client_ip: str, request_id: str
+    ) -> tuple[int, str | None, bytes]:
+        deadline = time.monotonic() + self._timeout
+        if not self._slots.acquire(blocking=False):
+            _unavailable(request_id, "capacity", None)
+        result: Future[tuple[int, str | None, bytes]] = Future()
+        live: list[socket.socket] = []
+
+        def run() -> None:
+            try:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise _LoginUnavailableError("timeout")
+                # http.client neither follows a redirect nor reads proxy settings.
+                conn = self._connection(remaining)
+                with closing(conn):
+                    conn.connect()
+                    if conn.sock is not None:
+                        live.append(conn.sock)
+                    conn.putrequest("POST", LOGIN_PATH, skip_accept_encoding=True)
+                    conn.putheader("Content-Type", "application/json")
+                    conn.putheader("Accept", "application/json")
+                    conn.putheader("X-Forwarded-For", client_ip)
+                    conn.putheader("Content-Length", str(len(payload)))
+                    conn.endheaders(payload)
+                    with conn.getresponse() as response:
+                        length = response.length
+                        if length is not None and length > MAX_RESPONSE:
+                            raise _LoginUnavailableError("answer too large")
+                        raw = response.read(MAX_RESPONSE + 1)
+                        if len(raw) > MAX_RESPONSE or (length is not None and len(raw) != length):
+                            raise _LoginUnavailableError("answer too large")
+                        waits = response.headers.get_all("Retry-After", [])
+                        retry_after = waits[0] if len(waits) == 1 else None
+                        result.set_result((response.status, retry_after, raw))
+            except BaseException as exc:  # noqa: BLE001 - handed to the waiting thread
+                result.set_exception(exc)
+            finally:
+                self._slots.release()
+
+        try:
+            threading.Thread(target=run, name="synapse-login", daemon=True).start()
+        except RuntimeError:
+            self._slots.release()
+            _unavailable(request_id, "capacity", None)
+        try:
+            answer = result.result(timeout=max(0.0, deadline - time.monotonic()))
+        except TimeoutError:
+            for active in live:
+                with suppress(OSError):
+                    # Interrupt the descriptor without touching an SSLSocket's TLS state.
+                    socket.socket.shutdown(active, socket.SHUT_RDWR)
+            _unavailable(request_id, "timeout", None)
+        except _LoginUnavailableError as failure:
+            _unavailable(request_id, str(failure), None)
+        except Exception:  # noqa: BLE001 - any transport failure is an unknown outcome
+            _unavailable(request_id, "transport", None)
+        if time.monotonic() > deadline:
+            _unavailable(request_id, "timeout", None)
+        return answer
+
+
+def _rate_limit_wait(raw: bytes, retry_after: str | None) -> int | None:
+    """Synapse's `retry_after_ms` rounded up to whole seconds, else its `Retry-After`, at least 1."""
+    try:
+        answer = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
+    except (ValueError, RecursionError):
+        answer = None
+    if isinstance(answer, dict):
+        waited = answer.get("retry_after_ms")
+        if type(waited) is int and 0 <= waited <= MAX_RETRY_S * 1000:
+            return max(1, -(-waited // 1000))
+    if retry_after is not None and re.fullmatch(r"[0-9]{1,6}", retry_after):
+        seconds = int(retry_after)
+        if seconds <= MAX_RETRY_S:
+            return max(1, seconds)
+    return None
+
+
+def _unavailable(request_id: str, cause: str, status: int | None) -> NoReturn:
+    # Fixed causes and Synapse's status code only: no body, header, token or exception text.
+    record: dict[str, object] = {"event": "synapse_login", "request_id": request_id}
+    record["failure"] = cause
+    if status is not None:
+        record["upstream_status"] = status
+    log.warning(json.dumps(record))
+    raise ProblemError(503) from None
