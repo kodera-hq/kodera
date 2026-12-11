@@ -22,10 +22,10 @@ HOST = "alpine.kodera.io"
 URL = f"https://{HOST}/_kodera/matrix/session"
 
 
-def member_set(owner):
+def member_set(owner, *, revision=1):
     return EngineMemberSet.objects.create(
         organisation=owner,
-        revision=1,
+        revision=revision,
         active_subjects=["synthetic-owner"],
         inactive_subjects=[],
         released_subjects=[],
@@ -211,13 +211,16 @@ def test_list_and_single_read_member_set_and_organisation_without_extra_queries(
     owner = organisation()
     row = exchange_tenant(owner)
     member_set(owner)
+    member_set(owner, revision=2)
+    expected_ids = {str(row.pk)}
     for index in range(8):
-        tenant(owner, f"alpine-{index}")
+        expected_ids.add(str(tenant(owner, f"alpine-{index}").pk))
     with django_assert_num_queries(1):
         page = list_tenants(
             organisation_id=owner.pk, query=ListQuery(limit=50, filters={}, after=None)
         )
     assert len(page["data"]) == 9
+    assert {item["id"] for item in page["data"]} == expected_ids
     assert sum(item["matrix_session_exchange_url"] == URL for item in page["data"]) == 1
     with django_assert_num_queries(1):
         result = get_tenant(owner.pk, row.pk)

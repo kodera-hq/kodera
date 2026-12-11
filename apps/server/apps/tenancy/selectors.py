@@ -11,8 +11,9 @@ from uuid import UUID
 
 from django.conf import settings
 from django.db import connection
-from django.db.models import Exists, Model, OuterRef, QuerySet, Subquery
+from django.db.models import Model, OuterRef, QuerySet, Subquery
 
+from apps.engine_intents.selectors import organisation_has_member_set_exists
 from apps.orgs.selectors import organisation_is_default_community, organisation_plan_tier_state
 
 from .models import RESERVED_TENANT_SLUGS, TENANT_STATUSES, Tenant, is_reserved_tenant_slug
@@ -37,15 +38,9 @@ def default_urls(row: Any) -> dict[str, str]:
 
 
 def tenants_of(organisation_id: UUID, *, status: str | None = None) -> QuerySet[Tenant]:
-    from apps.engine_intents.models import EngineMemberSet
-
     rows = (
         Tenant.objects.select_related("organisation")
-        .annotate(
-            has_member_set=Exists(
-                EngineMemberSet.objects.filter(organisation_id=OuterRef("organisation_id"))
-            )
-        )
+        .annotate(has_member_set=organisation_has_member_set_exists())
         .filter(organisation_id=organisation_id)
     )
     return rows if status is None else rows.filter(status=status)

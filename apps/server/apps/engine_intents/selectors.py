@@ -3,12 +3,20 @@
 from datetime import datetime
 from uuid import UUID
 
+from django.db.models import Exists, OuterRef
+
 from .models import (
     EngineAgentCredential,
     EngineChannelSet,
     EngineChannelSetHead,
     EngineKnownSubject,
+    EngineMemberSet,
 )
+
+
+def organisation_has_member_set_exists(*, organisation_id_field: str = "organisation_id") -> Exists:
+    """Correlate recorded member-set existence with an outer organisation field."""
+    return Exists(EngineMemberSet.objects.filter(organisation_id=OuterRef(organisation_id_field)))
 
 
 def last_heartbeat(*, organisation_id: UUID, tenant_id: UUID) -> datetime | None:
