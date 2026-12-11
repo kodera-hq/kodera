@@ -1658,6 +1658,7 @@ def test_pre_enrollment_drain_enforces_half_deadline_inside_batch(swept, monkeyp
     clock = [0.0]
     real_account = s.rig.synapse.account
     real_del = s.rig.synapse.delete_resweep_devices
+    timeouts = []
 
     def slow_account(user, **kwargs):
         if user == slow_user:
@@ -1666,6 +1667,7 @@ def test_pre_enrollment_drain_enforces_half_deadline_inside_batch(swept, monkeyp
 
     def slow_del(user, devices, **kwargs):
         if user == slow_user:
+            timeouts.append(kwargs.get("timeout"))
             clock[0] += 8.0
         return real_del(user, devices, **kwargs)
 
@@ -1673,6 +1675,7 @@ def test_pre_enrollment_drain_enforces_half_deadline_inside_batch(swept, monkeyp
     monkeypatch.setattr(s.rig.synapse, "account", slow_account)
     monkeypatch.setattr(s.rig.synapse, "delete_resweep_devices", slow_del)
     assert not s.runner.run()
+    assert timeouts == [pytest.approx(2.0)]
     assert not s.devices[healthy] and not s.pushers[healthy]
 
 
@@ -1711,3 +1714,111 @@ def test_pre_enrollment_drain_enforces_half_calls_inside_batch(swept, monkeypatc
     assert not s.runner.run()
     assert pre_calls and pre_calls[0] <= 32
     assert not s.devices[healthy_b] and not s.pushers[healthy_b]
+
+
+def test_timed_out_pre_enrollment_target_rotates_behind_next_queued_account(swept, monkeypatch):
+    s = swept
+    q1 = "@a00:tenant.test"
+    q2 = "@a01:tenant.test"
+    u3 = "@a02:tenant.test"
+    for user in (q1, q2, u3):
+        s.accounts[user] = True
+        s.rig.state.record_resweep(user)
+        s.rig.state.stamp_resweep(user)
+    s.devices[q2] = {WEB}
+    s.pushers[q2] = {WEB}
+    s.devices[u3] = {WEB}
+    s.pushers[u3] = {WEB}
+    s.control.now += 170
+    s.rig.state.keep_sweep_work(
+        {
+            "blocked": True,
+            "recovery": None,
+            "targets": [
+                {"kind": "resweep", "user": q1, "devices": [WEB], "recorded_at": NOW},
+                {"kind": "resweep", "user": q2, "devices": [WEB], "recorded_at": NOW},
+            ],
+        }
+    )
+    clock = [0.0]
+    real_account = s.rig.synapse.account
+    real_devices = s.rig.synapse.devices
+
+    def timed_account(user, **kwargs):
+        if user == q1:
+            clock[0] += kwargs.get("timeout", 0.0)
+        return real_account(user, **kwargs)
+
+    def timed_devices(user, **kwargs):
+        if user == u3:
+            clock[0] += kwargs.get("timeout", 0.0)
+        return real_devices(user, **kwargs)
+
+    monkeypatch.setattr("tenant_agent.exchange.monotonic", lambda: clock[0])
+    monkeypatch.setattr(s.rig.synapse, "account", timed_account)
+    monkeypatch.setattr(s.rig.synapse, "devices", timed_devices)
+    assert not s.runner.run()
+    s.restart()
+    order = [t["user"] for t in s.rig.state.sweep_work()["targets"]]
+    assert order == [q2, q1]
+    clock[0] = 0.0
+    monkeypatch.setattr(s.rig.synapse, "devices", real_devices)
+    assert not s.runner.run()
+    assert not s.devices[q2] and not s.pushers[q2]
+
+
+def test_prep_overhead_before_pre_enrollment_still_advances_enrollment_cursor(swept, monkeypatch):
+    s = swept
+    queued = "@a00:tenant.test"
+    bad = "@a01:tenant.test"
+    healthy = "@a02:tenant.test"
+    for user in (queued, bad, healthy):
+        s.accounts[user] = True
+        s.rig.state.record_resweep(user)
+        s.rig.state.stamp_resweep(user)
+    s.devices[healthy] = {WEB}
+    s.pushers[healthy] = {WEB}
+    s.control.now += 170
+    s.rig.state.keep_sweep_work(
+        {
+            "blocked": True,
+            "recovery": None,
+            "targets": [
+                {"kind": "resweep", "user": queued, "devices": [WEB], "recorded_at": NOW},
+            ],
+        }
+    )
+    clock = [0.0]
+    real_account = s.rig.synapse.account
+    real_devices = s.rig.synapse.devices
+    prep_calls = [0]
+
+    def clocked_monotonic():
+        # Simulate 20 ms preparation overhead before pre-enrollment deadline split runs.
+        if prep_calls[0] == 1:
+            clock[0] += 0.02
+        prep_calls[0] += 1
+        return clock[0]
+
+    def timed_account(user, **kwargs):
+        if user == queued:
+            clock[0] += kwargs.get("timeout", 0.0)
+        return real_account(user, **kwargs)
+
+    def timed_devices(user, **kwargs):
+        if user == bad:
+            clock[0] += kwargs.get("timeout", 0.0)
+        return real_devices(user, **kwargs)
+
+    monkeypatch.setattr("tenant_agent.exchange.monotonic", clocked_monotonic)
+    monkeypatch.setattr(s.rig.synapse, "account", timed_account)
+    monkeypatch.setattr(s.rig.synapse, "devices", timed_devices)
+    assert not s.runner.run()
+    s.restart()
+    assert s.rig.state.sweep_work()["resweep_after"] == bad
+    clock[0] = 0.0
+    prep_calls[0] = 0
+    monkeypatch.setattr(s.rig.synapse, "account", real_account)
+    monkeypatch.setattr(s.rig.synapse, "devices", real_devices)
+    assert s.runner.run()
+    assert not s.devices[healthy] and not s.pushers[healthy]
