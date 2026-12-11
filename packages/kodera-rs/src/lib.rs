@@ -43,9 +43,16 @@ pub mod mobile_calls;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod mobile_ffi;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod mobile_vault_v2;
+#[cfg(not(target_arch = "wasm32"))]
 pub use mobile_ffi::{
     invoke_json, invoke_packet, KoderaFfiPacket, PacketDispatcher, RustPacketDispatcher,
     KODERA_FFI_PACKET_CAPACITY,
+};
+#[cfg(not(target_arch = "wasm32"))]
+pub use mobile_vault_v2::{
+    session_vault_v2_aad, session_vault_version, SessionVaultVersion, VaultV2Error,
+    SESSION_VAULT_V2_MAGIC,
 };
 
 #[cfg(all(
