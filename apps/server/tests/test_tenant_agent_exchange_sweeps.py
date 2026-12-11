@@ -1,4 +1,4 @@
-"""ADR-0027 A3: cleanup, durable failure holds and the dark entry-point boundary."""
+"""ADR-0027 A3: cleanup and durable failure holds, run every pass beside A4's socket."""
 
 import errno
 import json
@@ -382,7 +382,9 @@ def test_log_capture_does_not_leak_provider_exception_or_request_material(swept,
 
 
 @pytest.mark.parametrize("flag", [True, False])
-def test_built_periodic_runs_cleanup_every_pass_but_never_starts_socket(swept, monkeypatch, flag):
+def test_built_periodic_runs_cleanup_every_pass_and_binds_only_with_the_flag(
+    swept, monkeypatch, flag
+):
     s = swept
     config = replace(
         s.rig.config,
@@ -394,20 +396,29 @@ def test_built_periodic_runs_cleanup_every_pass_but_never_starts_socket(swept, m
     )
     monkeypatch.setattr(entry, "Synapse", Mock(return_value=s.rig.synapse))
     monkeypatch.setattr(entry.Handlers, "reapply", lambda _: None)
-    supervisor = Mock(side_effect=AssertionError("socket must stay dark"))
-    monkeypatch.setattr(SocketSupervisor, "reconcile", supervisor)
     s.seed(age=DEVICE_LIFETIME_S)
-    agent, guard, _ = entry.build(config)
-    periodic = entry.Periodic(agent, guard, 0)
+    agent, guard, api = entry.build(config)
+    supervisor = SocketSupervisor(agent.exchange_state, s.rig.synapse)
+    reports = Mock()
+    monkeypatch.setattr(api, "report_exchange_status", reports)
+    periodic = entry.Periodic(
+        agent, guard, 0, supervisor=supervisor, reporter=entry.ExchangeStatusReporter(api)
+    )
     periodic.next_reapply = periodic.next_sweep = 1000
-    periodic.run(1)
-    assert not s.devices[USER] and not s.pushers[USER]
-    # No timer gates exchange cleanup: the next pass removes a newly due device immediately.
-    s.seed(NOTIFY, age=DEVICE_LIFETIME_S)
-    periodic.run(2)
-    assert not s.devices[USER]
-    supervisor.assert_not_called()
-    assert not config.exchange_socket or not config.exchange_socket.exists()
+    try:
+        periodic.run(1)
+        assert not s.devices[USER] and not s.pushers[USER]
+        # No timer gates exchange cleanup: the next pass removes a newly due device immediately.
+        s.seed(NOTIFY, age=DEVICE_LIFETIME_S)
+        periodic.run(2)
+        assert not s.devices[USER]
+        assert supervisor.serving is flag
+        assert s.rig.config.exchange_socket.exists() is flag
+        assert [c.kwargs["socket_serving"] for c in reports.call_args_list] == [flag, flag]
+        assert [c.kwargs["sweep_failing"] for c in reports.call_args_list] == [False, False]
+    finally:
+        supervisor.stop()
+    assert not s.rig.config.exchange_socket.exists()
 
 
 def test_administrator_calls_share_one_elapsed_time_deadline(swept, monkeypatch):

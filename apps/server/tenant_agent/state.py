@@ -2214,6 +2214,15 @@ class State:
             path.unlink(missing_ok=True)
             _fsync_directory(path.parent)
 
+    def forget_pull(self) -> None:
+        """Before a listener starts, admission must wait for a pull made by this process: a
+        pull recorded before a restart says nothing about commands that arrived since."""
+        with self._lock:
+            path = self._exchange("last_pull.json")
+            path.unlink(missing_ok=True)
+            if path.parent.is_dir():
+                _fsync_directory(path.parent)
+
     def record_pull(self, *, now: float | None = None) -> None:
         now = time.time() if now is None else now
         with self._lock:

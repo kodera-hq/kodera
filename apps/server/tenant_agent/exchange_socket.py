@@ -1,4 +1,4 @@
-"""Bounded Unix RPC transport. A4 will wire the supervisor into the process lifecycle."""
+"""Bounded Unix RPC transport. `python -m tenant_agent run` owns the supervisor (A4)."""
 
 import contextlib
 import fcntl
@@ -185,8 +185,21 @@ class SocketSupervisor:
         # outlives `stop()`, so a reconfiguration must not grant a fresh allowance.
         self._sign_out_workers = threading.BoundedSemaphore(SIGN_OUT_MAX_WORKERS)
 
+    @property
+    def serving(self) -> bool:
+        """Whether a listener is bound and accepting right now: `False` when unconfigured,
+        stopped, failed to bind, or when its accept thread has died."""
+        server, thread = self._server, self._thread
+        return (
+            server is not None
+            and thread is not None
+            and thread.is_alive()
+            and server.exchange.enabled
+        )
+
     def reconcile(self, config: Config) -> None:
-        """Called by the future lifecycle owner when FL2 settings change; never starts itself."""
+        """Called by the `run` loop's lifecycle owner; it never starts itself. Serves only with
+        all three FL2 settings, and stops the listener when any of them is withdrawn."""
         fields = (
             "exchange_socket",
             "exchange_signing_key",

@@ -1,6 +1,7 @@
 """`python -m tenant_agent run` (the loop, the LiveKit webhook, the 15-minute re-application, the
-5-minute guard sweep and the 30-second join of members who signed in), `once` (one poll, for cron),
-`reapply` (after a restore), or `repair-legacy-rooms` (operator-only pre-v12 room repair)."""
+5-minute guard sweep, the 30-second join of members who signed in, and the session exchange socket
+with its per-pass status report), `once` (one poll, for cron), `reapply` (after a restore), or
+`repair-legacy-rooms` (operator-only pre-v12 room repair). Only `run` ever starts the socket."""
 
 import contextlib
 import fcntl
@@ -15,12 +16,13 @@ import time
 from collections.abc import Iterator
 from pathlib import Path
 
-from .agent import Agent
+from .agent import Agent, ExchangeStatusReporter, sweep_instant
 from .channels import Channels
 from .config import APPS, Config, ConfigError
 from .core_api import CoreApi, CoreUnavailableError
 from .docker_exec import DockerExec, ExecError
 from .engines import Docs, LiveKit, Meet
+from .exchange_socket import SocketSupervisor
 from .guard import RosterGuard
 from .handlers import Handlers
 from .state import State
@@ -87,18 +89,37 @@ class Periodic:
     """The loop's timed work, one tick at a time. A failure is logged and retried at its next
     tick; it never holds back the other work."""
 
-    def __init__(self, agent: Agent, guard: RosterGuard, now: float) -> None:
+    def __init__(
+        self,
+        agent: Agent,
+        guard: RosterGuard,
+        now: float,
+        *,
+        supervisor: SocketSupervisor | None = None,
+        reporter: ExchangeStatusReporter | None = None,
+    ) -> None:
         self._agent, self._guard = agent, guard
+        self._supervisor, self._reporter = supervisor, reporter
+        self._pull_forgotten = False
+        self._socket_warned = False
         self.next_reapply = self.next_sweep = self.next_join = now
+
+    @property
+    def socket_serving(self) -> bool:
+        return self._supervisor is not None and self._supervisor.serving
 
     def run(self, now: float) -> None:
         log = logging.getLogger("tenant_agent")
+        swept = False
         try:
-            # Every pass, independent of the flag and of convergence's longer timers. The
-            # exchange socket deliberately stays dark until A4 adds failure reporting.
-            self._agent.sweep_exchange()
+            # Every pass, independent of the flag and of convergence's longer timers.
+            swept = self._agent.sweep_exchange()
         except Exception:
             log.warning("exchange sweep unavailable: cleanup remains pending")
+        last_sweep_at = sweep_instant()
+        self._reconcile_socket(log)
+        # IC-13: this pass's outcome reaches Core in this pass, before convergence's slow work.
+        self._report(now, swept, last_sweep_at, log)
         try:
             if now >= self.next_reapply:
                 self.next_reapply, self.next_sweep = now + REAPPLY_S, now + SWEEP_S
@@ -115,6 +136,47 @@ class Periodic:
                 self._agent.join_waiting()
         except Exception:  # noqa: BLE001 - as above
             log.exception("joining members who signed in failed, retried at the next tick")
+
+    def _reconcile_socket(self, log: logging.Logger) -> None:
+        """Serve iff all three FL2 settings are present (release floor, §3). A failed bind or a
+        dead listener is retried at the next pass; nothing here may stop the loop."""
+        supervisor, config = self._supervisor, self._agent.exchange_config
+        if supervisor is None:
+            return
+        try:
+            if config is None or not config.exchange_socket_configured:
+                supervisor.stop()
+                return
+            if supervisor.serving:
+                return
+            if not self._pull_forgotten:
+                # Off -> on: a pull recorded before this process says nothing about the member
+                # sets Core sent since. Admission waits for this process's own clean pull.
+                self._agent.forget_pull()
+                self._pull_forgotten = True
+            supervisor.stop()  # release a dead listener's leaf and lock before binding again
+            supervisor.reconcile(config)
+        except Exception as exc:  # noqa: BLE001 - bounded: logged once per failure streak
+            if not self._socket_warned:
+                log.warning("exchange socket unavailable (%s): retried", type(exc).__name__)
+            self._socket_warned = True
+            return
+        if self._socket_warned:
+            log.info("exchange socket serving")
+        self._socket_warned = False
+
+    def _report(self, now: float, swept: bool, last_sweep_at: str, log: logging.Logger) -> None:
+        if self._reporter is None:
+            return
+        try:
+            self._reporter.report(
+                now,
+                socket_serving=self.socket_serving,
+                sweep_failing=self._agent.exchange_sweep_failing(swept),
+                last_sweep_at=last_sweep_at,
+            )
+        except Exception:  # noqa: BLE001 - the reporter already contains its own failures
+            log.warning("exchange status report unavailable")
 
     def sleep_s(self, poll_after_s: float) -> float:
         """Core's poll hint, cut to the join check's period while a member is waiting."""
@@ -275,19 +337,36 @@ def main(argv: list[str]) -> int:
             )
             threading.Thread(target=server.serve_forever, daemon=True).start()
             log = logging.getLogger("tenant_agent")
-            periodic = Periodic(agent, guard, time.monotonic())
-            while True:
-                reported = 0
-                try:
-                    reported = agent.poll_once(wait_s=0)
-                except CoreUnavailableError:
-                    log.warning("core unavailable, retrying", exc_info=True)
-                except Exception:  # noqa: BLE001 - the loop must outlive any one bad command
-                    log.exception("the command loop failed; it continues at the next tick")
-                periodic.run(time.monotonic())
-                if not reported:
-                    # Core answers at once (no long poll): wait for its hint before asking again.
-                    time.sleep(periodic.sleep_s(api.poll_after_s))
+            # The release floor (§3): only this mode, in a build carrying A3's sweeps and this
+            # report, may serve `admit`. The first pass binds it once FL2's settings are all set.
+            supervisor = (
+                SocketSupervisor(agent.exchange_state, agent.exchange_synapse)
+                if agent.exchange_synapse is not None
+                else None
+            )
+            periodic = Periodic(
+                agent,
+                guard,
+                time.monotonic(),
+                supervisor=supervisor,
+                reporter=ExchangeStatusReporter(api),
+            )
+            try:
+                while True:
+                    reported = 0
+                    try:
+                        reported = agent.poll_once(wait_s=0)
+                    except CoreUnavailableError:
+                        log.warning("core unavailable, retrying", exc_info=True)
+                    except Exception:  # noqa: BLE001 - the loop must outlive any one bad command
+                        log.exception("the command loop failed; it continues at the next tick")
+                    periodic.run(time.monotonic())
+                    if not reported:
+                        # Core answers at once (no long poll): wait for its hint first.
+                        time.sleep(periodic.sleep_s(api.poll_after_s))
+            finally:
+                if supervisor is not None:
+                    supervisor.stop()
     except ConfigError as exc:
         print(f"tenant_agent: {exc}", file=sys.stderr)
         return 2

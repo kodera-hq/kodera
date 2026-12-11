@@ -1,4 +1,4 @@
-"""ADR-0027 A2a: admission, bounded transport and the dark release floor."""
+"""ADR-0027 A2a: admission, bounded transport and the release floor's entry point."""
 
 import errno
 import io
@@ -474,7 +474,9 @@ def test_socket_refuses_symlink_directories_and_existing_files(rig):
     assert target.read_text() == "keep" and path.is_symlink()
 
 
-def test_main_starts_no_socket_with_all_settings_present(rig, monkeypatch):
+def test_main_without_a_synapse_admin_starts_no_socket_even_with_all_settings(rig, monkeypatch):
+    # A4's release floor (`run` binds iff all three settings are set) is covered in
+    # test_tenant_agent_exchange_status.py; with no Synapse admin there is nothing to serve.
     monkeypatch.setattr(entry.Config, "from_env", lambda _: rig.config)
     monkeypatch.setattr(entry.Handlers, "reapply", lambda _: None)
     monkeypatch.setattr(entry.Agent, "poll_once", lambda *args, **kwargs: 0)
@@ -482,7 +484,7 @@ def test_main_starts_no_socket_with_all_settings_present(rig, monkeypatch):
         entry, "make_server", lambda *args: SimpleNamespace(serve_forever=lambda: None)
     )
     monkeypatch.setattr(entry.time, "sleep", Mock(side_effect=KeyboardInterrupt))
-    start = Mock(side_effect=AssertionError("dark socket started"))
+    start = Mock(side_effect=AssertionError("socket started without a Synapse admin"))
     monkeypatch.setattr(SocketSupervisor, "reconcile", start)
     with pytest.raises(KeyboardInterrupt):
         entry.main(["tenant_agent", "run"])

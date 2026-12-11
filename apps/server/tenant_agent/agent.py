@@ -8,7 +8,7 @@ from typing import Any
 
 from .assertion import Signer
 from .config import Config
-from .core_api import CommandGoneError, CoreApi
+from .core_api import CommandGoneError, CoreApi, ExchangeStatusUnsupportedError
 from .exchange import ExchangeSweeps
 from .handlers import MEMBER_KIND, Handlers, Outcome
 from .state import State, ledger_marker
@@ -16,6 +16,12 @@ from .synapse import Synapse
 
 log = logging.getLogger("tenant_agent")
 _COMMAND_ID = re.compile(r"[0-9a-fA-F-]{36}")
+# A Core that predates C3 answers 404: it will not learn the route in seconds. Monotonic back-off,
+# capped, reset by the first accepted report.
+UNSUPPORTED_BACKOFF_S = (60.0, 300.0, 900.0)
+# A transient failure (Core unreachable, 5xx, refused credential) waits at least this long, so a
+# loop whose passes run back to back while commands flow never retries on every tick.
+TRANSIENT_RETRY_S = 15.0
 
 
 def _expired(command: dict[str, Any]) -> bool:
@@ -27,6 +33,56 @@ def _expired(command: dict[str, Any]) -> bool:
     if expires.tzinfo is None:
         expires = expires.replace(tzinfo=UTC)
     return expires <= datetime.now(UTC)
+
+
+def sweep_instant() -> str:
+    """`ExchangeStatus.last_sweep_at` on the agent's clock, in UTC with milliseconds."""
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+class ExchangeStatusReporter:
+    """Sends C3's report once per pass. Every failure is logged once per streak by class only
+    (never Core's answer or the request), and none escapes into the loop."""
+
+    def __init__(self, api: CoreApi) -> None:
+        self._api = api
+        self._not_before: float | None = None
+        self._unsupported = 0
+        self._failing = False
+
+    @property
+    def not_before(self) -> float | None:
+        return self._not_before
+
+    def report(
+        self, now: float, *, socket_serving: bool, sweep_failing: bool, last_sweep_at: str
+    ) -> bool:
+        """Returns whether Core accepted the report; `now` is the loop's monotonic clock."""
+        if self._not_before is not None and now < self._not_before:
+            return False
+        try:
+            self._api.report_exchange_status(
+                socket_serving=socket_serving,
+                sweep_failing=sweep_failing,
+                last_sweep_at=last_sweep_at,
+            )
+        except ExchangeStatusUnsupportedError:
+            delay = UNSUPPORTED_BACKOFF_S[min(self._unsupported, len(UNSUPPORTED_BACKOFF_S) - 1)]
+            if not self._unsupported:
+                log.warning("exchange status report unsupported by Core: retried with back-off")
+            self._unsupported += 1
+            self._not_before = now + delay
+            return False
+        except Exception as exc:  # noqa: BLE001 - a report must never stall sweeps or polling
+            if not self._failing:
+                log.warning("exchange status report unavailable (%s): retried", type(exc).__name__)
+            self._failing = True
+            self._not_before = now + TRANSIENT_RETRY_S
+            return False
+        if self._unsupported or self._failing:
+            log.info("exchange status report accepted")
+        self._unsupported, self._failing, self._not_before = 0, False, None
+        return True
 
 
 class Agent:
@@ -75,6 +131,23 @@ class Agent:
                 self._state.hold_sweep()
             log.warning("exchange sweep unavailable: durable state failure")
             return False
+
+    @property
+    def exchange_state(self) -> State:
+        return self._state
+
+    def exchange_sweep_failing(self, swept: bool) -> bool:
+        """IC-13: failing while this pass's sweep failed, or any hold still closes admission.
+        A state that cannot be read is failing."""
+        if not swept:
+            return True
+        try:
+            return self._state.sweep_blocked()
+        except Exception:  # noqa: BLE001 - unreadable state reports as failing, never raises
+            return True
+
+    def forget_pull(self) -> None:
+        self._state.forget_pull()
 
     def _exchange_active(self) -> bool:
         return self.exchange_config is not None and self.exchange_config.exchange_socket_configured

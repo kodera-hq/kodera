@@ -414,7 +414,7 @@ class ExchangeSweeps:
     confirmation, ordering a waiting admission after the last remote deletion. HTTP has one
     deadline, as in sign-out, and never starts another call after that deadline.
 
-    This class opens no socket. A4 must wire failure reporting before starting a supervisor.
+    This class opens no socket. Its outcome reaches Core in the same pass (A4, IC-13).
     """
 
     def __init__(
