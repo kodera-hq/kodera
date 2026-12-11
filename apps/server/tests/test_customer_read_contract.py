@@ -1291,7 +1291,9 @@ N4_OLD_CONVENTIONS = "1620af1c2007dee194ed569dba88db33e28209609dc6b7e91fc1c37850
 # Rebound for the 0.29.0 synthetic-prefix intake reservation and corresponding prose.
 # Rebound again: §5.6 rule 1 follows the 72-hour set-up link, and a changelog line; no N4 clause changed.
 # Rebound for open-core monorepo unification; no N4 clause changed.
-N4_OLD_SPEC = "1f7a722213005f2add26fc214642be6ebaf18131d2c289b1f1254e4a15cd10e8"
+# Rebound again: §§8.3 and 8.6 name the dedicated-realm member set the claim's transaction records
+# (ADR-0027 IC-4), and a changelog line; still no workspace or channel; no N4 clause changed.
+N4_OLD_SPEC = "2a8dcbe97ff90d0e20cdce4d1df0fcde53b7ac2b70bc0290d3245c5e16d913f3"
 N4_OLD_INFO = "    - Timestamps are RFC 3339 with an explicit offset, always `Z` on the wire.\n"
 N4_INFO = (
     "    - Timestamps are RFC 3339 with an explicit offset, always `Z` on the wire, except\n"

@@ -10,7 +10,14 @@ Status: Active
   claim or after. Shared-realm organisations and the canonical community record nothing new. The
   claim's column role in `dev/accept_owner_claim_consume_http.py` gains exactly the engine columns
   the emitter reads and writes; `core/db/api_writer_role.py` is unchanged, and there is no
-  migration.
+  migration. **Upgrade step:** a consume role provisioned before this release lacks those columns
+  and `orgs_organisation.shared_realm` and `is_default_community`, so its next claim fails with
+  `500` and rolls back. Before serving this release, run
+  `apply_consume_role_grants(cursor, role, database)` from that module on the existing role (its
+  grants are additive and idempotent; it does not recreate the role), then
+  `assert_consume_role_policy`. A head or agent credential row held by another transaction (an
+  agent's pull) now fails the claim at once with the non-stored `503` and `Retry-After` instead
+  of waiting until `statement_timeout`; FIRST_OWNER_BOOTSTRAP.md §§8.3 and 8.6 name the set.
 - Organisation object erasure now requires `s3:ListBucket` scoped to
   `organisations/<org>/attachments/`, in addition to object deletion and absence verification.
   Grant this permission to the media worker credential before upgrading; erasures remain held

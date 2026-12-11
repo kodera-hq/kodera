@@ -138,7 +138,15 @@ def owner_claimed(*, organisation_id: UUID) -> None:
     when the claim committed. A shared-realm organisation or the canonical community records
     nothing here: their sets are the community's (`refresh_community_member_set`). No channel set:
     a workspace is initialised only once its organisation is active (PILOT_WORKSPACE_ONBOARDING.md
-    §6), so an organisation being claimed has none yet."""
+    §6), so an organisation being claimed has none yet.
+
+    `nowait`: a head or agent credential another transaction holds (an agent's pull holds its
+    credential) fails the claim at once with `55P03`, which consume answers with its non-stored
+    `503` and `Retry-After`, instead of holding the claim's locks until `statement_timeout`.
+
+    The bound on a set's size is the emitter's, as for every membership change: past
+    `MAX_SUBJECTS`, the claim fails closed when an agent is enrolled, and is recorded and
+    reported as an anomaly when none is (`engine_member_sets_lag`)."""
     from apps.engine_intents.services import emit_member_set
 
     if (
@@ -147,7 +155,7 @@ def owner_claimed(*, organisation_id: UUID) -> None:
         .exists()
     ):
         return
-    emit_member_set(organisation_id=organisation_id, reason=OWNER_CLAIMED)
+    emit_member_set(organisation_id=organisation_id, reason=OWNER_CLAIMED, nowait=True)
 
 
 def channel_set_changed(*, organisation_id: UUID, reason: str) -> None:

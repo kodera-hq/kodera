@@ -4,13 +4,16 @@ A dedicated-realm organisation's claim records, last in its own transaction and 
 exact column role, a member set that lists the new owner active; the organisation's agent receives
 it, whether it was enrolled before the claim or after. A shared-realm organisation or the
 canonical community records nothing. A claim that fails leaves no set, and the claim's role still
-cannot rewrite what an emission or an agent wrote.
+cannot rewrite what an emission or an agent wrote. A head or credential another transaction holds
+answers the claim with consume's non-stored `503` and `Retry-After`, never a wait; and a consume
+role provisioned before the set joined the claim is upgraded in place by its own grant helper.
 """
 
 import json
 import uuid
 from contextlib import contextmanager
 
+import psycopg
 import pytest
 from django.db import DatabaseError, connection, transaction
 from django.test import Client
@@ -268,7 +271,7 @@ def test_a_set_the_emitter_cannot_write_fails_the_claim_closed(consume_db):
         "UPDATE engine_intents_credential SET organisation_id = gen_random_uuid() WHERE false",
         "UPDATE engine_intents_command SET member_set_id = member_set_id WHERE false",
         "UPDATE engine_intents_command SET credential_id = credential_id WHERE false",
-        "UPDATE engine_intents_command SET attempt = attempt + 1 WHERE false",
+        "UPDATE engine_intents_command SET attempt = 2 WHERE false",
         "UPDATE engine_intents_command SET not_before = now() WHERE false",
         "DELETE FROM engine_intents_command WHERE false",
         "TRUNCATE engine_intents_member_set CASCADE",
@@ -316,3 +319,169 @@ def test_the_agent_api_role_needs_no_new_grant_to_deliver_the_claimed_set(consum
             )
             assert answer.status_code == 200, answer.content
     assert answer.json()["status"] == "succeeded"
+
+
+def blocker():
+    connection.ensure_connection()
+    info = connection.connection.info
+    return psycopg.connect(info.dsn, password=info.password, autocommit=False)
+
+
+def claimed_nothing(record):
+    from apps.audit.models import AuditEvent
+    from apps.orgs.models import Membership, Organisation, OwnerClaim
+    from core.idempotency.models import IdempotencyRecord
+
+    assert not Membership.objects.filter(organisation_id=record["organisation_id"]).exists()
+    assert OwnerClaim.objects.get(id=record["claim_id"]).state == "issued"
+    assert Organisation.objects.get(id=record["organisation_id"]).state == "prospect"
+    assert not AuditEvent.objects.filter(
+        organisation_id=record["organisation_id"],
+        action__in=(
+            "owner_claim.consumed",
+            "membership.created",
+            "organisation.activated",
+            "engine_member_set.issued",
+            "authz.denied",
+        ),
+    ).exists()
+    assert not IdempotencyRecord.objects.exists()
+
+
+@pytest.mark.parametrize("held", ["credential", "head"])
+def test_a_held_engine_row_answers_the_claim_with_a_retry_and_the_same_key_then_succeeds(
+    consume_db, held
+):
+    """An agent's pull holds its credential row; the emitter takes it, and both heads, `NOWAIT`.
+    The claim fails at once with `55P03`, consume's documented non-stored `503` and `Retry-After`,
+    and rolls back whole instead of holding its locks until `statement_timeout` (`57014`, `500`)."""
+    from apps.engine_intents import services
+    from apps.engine_intents.models import EngineCommand, EngineMemberSetHead
+
+    _, world, role, _ = consume_db
+    record = world["cases"]["success"]
+    organisation_id = record["organisation_id"]
+    credential_id, _ = services.issue_credential(organisation_id=organisation_id)
+    if held == "head":
+        EngineMemberSetHead.objects.create(organisation_id=organisation_id, revision=0)
+    statement = {
+        "credential": "SELECT id FROM engine_intents_credential WHERE id=%s FOR UPDATE",
+        "head": "SELECT revision FROM engine_intents_head WHERE organisation_id=%s FOR UPDATE",
+    }[held]
+    with blocker() as other:
+        other.execute(statement, [credential_id if held == "credential" else organisation_id])
+        with scoped(role):
+            response = request(world)
+        assert response.status_code == 503, response.content
+        assert response.json()["retry_after_s"] == 1 and response["Retry-After"] == "1"
+        assert response["Cache-Control"] == "no-store"
+        assert "Idempotency-Replayed" not in response
+        other.rollback()
+    claimed_nothing(record)
+    sets, _ = recorded(organisation_id)
+    assert sets == [] and not EngineCommand.objects.exists()
+
+    with scoped(role):
+        assert request(world).status_code == 200
+    [member_set], _ = recorded(organisation_id)
+    assert member_set.active_subjects == [owner_subject(record)]
+    [issued] = EngineCommand.objects.filter(credential_id=credential_id)
+    assert issued.member_set_id == member_set.id
+
+
+def test_an_owner_claim_past_the_bound_with_no_agent_is_recorded_and_reported(
+    consume_db, monkeypatch
+):
+    """The bound is the emitter's, as for every membership change: with no agent to receive it,
+    the set is recorded and the lag alert reports its size (`engine_member_sets_lag`)."""
+    from apps.engine_intents import services
+
+    _, world, role, _ = consume_db
+    record = world["cases"]["success"]
+    monkeypatch.setattr(services, "MAX_SUBJECTS", 0)
+    monkeypatch.setattr(services, "WARN_SUBJECTS", 0)
+    with scoped(role):
+        assert request(world).status_code == 200
+    [member_set], _ = recorded(record["organisation_id"])
+    assert member_set.active_subjects == [owner_subject(record)]
+    assert [a.problem for a in services.anomalies()] == ["1 of 0 subjects"]
+
+
+def test_an_owner_claim_past_the_bound_with_an_agent_fails_closed(consume_db, monkeypatch):
+    """With an agent that would receive it, a set past the bound is refused, never truncated, and
+    the claim rolls back with it."""
+    from apps.engine_intents import services
+    from apps.engine_intents.models import EngineCommand
+
+    _, world, role, _ = consume_db
+    record = world["cases"]["success"]
+    services.issue_credential(organisation_id=record["organisation_id"])
+    monkeypatch.setattr(services, "MAX_SUBJECTS", 0)
+    with scoped(role):
+        assert request(world).status_code == 500
+    claimed_nothing(record)
+    assert recorded(record["organisation_id"]) == ([], False)
+    assert not EngineCommand.objects.exists()
+
+
+# What a consume role provisioned before the first member set joined the claim did not hold.
+PRE_MEMBER_SET_MISSING_SELECT = {
+    "orgs_organisation": ("shared_realm", "is_default_community"),
+    "orgs_membership": ("created_at", "updated_at"),
+}
+
+
+def provision_pre_member_set_grants(c, cursor, role):
+    """Brings the installed role back to the earlier release's exact grants: the organisation's
+    realm flags, the membership timestamps and every engine column withdrawn."""
+    from psycopg import sql
+
+    for table, columns in PRE_MEMBER_SET_MISSING_SELECT.items():
+        cursor.execute(
+            sql.SQL("REVOKE SELECT ({}) ON {} FROM {}").format(
+                sql.SQL(",").join(map(sql.Identifier, columns)),
+                sql.Identifier(table),
+                sql.Identifier(role),
+            )
+        )
+    for table in {
+        *c.CONSUME_ENGINE_SELECT_COLUMNS,
+        *c.CONSUME_ENGINE_UPDATE_COLUMNS,
+        *c.CONSUME_ENGINE_INSERT_COLUMNS,
+    }:
+        cursor.execute(
+            sql.SQL("REVOKE ALL ON {} FROM {}").format(sql.Identifier(table), sql.Identifier(role))
+        )
+
+
+def test_a_consume_role_provisioned_before_the_member_set_is_upgraded_in_place(consume_db):
+    from apps.orgs.models import OwnerClaim
+
+    c, world, role, database = consume_db
+    record = world["cases"]["success"]
+    with connection.cursor() as cursor:
+        provision_pre_member_set_grants(c, cursor, role)
+        with pytest.raises(AssertionError, match="consume role policy refused"):
+            c.assert_consume_role_policy(cursor, role, database)
+    # The earlier grants cannot serve this release's claim: it fails closed, and records nothing.
+    with scoped(role):
+        assert request(world).status_code == 500
+    assert OwnerClaim.objects.get(id=record["claim_id"]).state == "issued"
+    assert recorded(record["organisation_id"]) == ([], False)
+
+    # The upgrade: the installer's own grants on the existing role, twice to show they are
+    # idempotent. The role is not recreated, and its policy is then exactly the current one.
+    with connection.cursor() as cursor:
+        for _ in range(2):
+            c.apply_consume_role_grants(cursor, role, database)
+        c.assert_consume_role_policy(cursor, role, database)
+    with scoped(role):
+        assert request(world, key="0000000000000002").status_code == 200
+    [member_set], _ = recorded(record["organisation_id"])
+    assert member_set.active_subjects == [owner_subject(record)]
+
+
+def test_the_grant_helper_refuses_a_role_that_does_not_exist(consume_db):
+    c, _, _, database = consume_db
+    with connection.cursor() as cursor, pytest.raises(AssertionError, match="consume role refused"):
+        c.apply_consume_role_grants(cursor, "synthetic_consume_absent", database)

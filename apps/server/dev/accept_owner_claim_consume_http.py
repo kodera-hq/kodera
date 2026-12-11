@@ -570,6 +570,20 @@ def install_consume_role(cursor, role_name, database_name, password):
             "CREATE ROLE {} LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOINHERIT NOREPLICATION NOBYPASSRLS PASSWORD {}"
         ).format(sql.Identifier(role_name), sql.Literal(password))
     )
+    apply_consume_role_grants(cursor, role_name, database_name)
+
+
+def apply_consume_role_grants(cursor, role_name, database_name):
+    """Every grant the consume role holds, on a role that already exists. Each statement is
+    additive and idempotent, so this also upgrades a role provisioned before a release widened
+    the inventory: a role installed before the first member set joined the claim (ADR-0027 IC-4)
+    gains `orgs_organisation.shared_realm` and `is_default_community`, `orgs_membership`'s
+    timestamps and the engine columns, and nothing it held is revoked. Run it, then
+    `assert_consume_role_policy`, before a release whose claim reads a new column is served."""
+    from psycopg import sql
+
+    cursor.execute("SELECT 1 FROM pg_roles WHERE rolname=%s", [role_name])
+    require(cursor.fetchone() is not None, "consume role refused")
     cursor.execute(
         sql.SQL("REVOKE CREATE, TEMP ON DATABASE {} FROM PUBLIC").format(
             sql.Identifier(database_name)
@@ -1303,6 +1317,24 @@ def qualify_consume_http():
                             [record["organisation_id"], action],
                         )
                         require(cursor.fetchone()[0] == 1, "consume ratified audit missing")
+                    # The set an agent will pull: the head's revision, listing the bound owner
+                    # active, recorded at the organisation's authority revision (no rebuild due).
+                    cursor.execute(
+                        "SELECT h.revision,h.refused_at,s.reason,s.active_subjects,i.subject,s.authority_revision=o.authority_revision AND s.shared_authority_revision IS NULL,(SELECT count(*) FROM engine_intents_member_set WHERE organisation_id=h.organisation_id) FROM engine_intents_head h JOIN engine_intents_member_set s ON s.organisation_id=h.organisation_id AND s.revision=h.revision JOIN orgs_organisation o ON o.id=h.organisation_id JOIN identity_identity i ON i.id=%s WHERE h.organisation_id=%s",
+                        [record["identity_id"], record["organisation_id"]],
+                    )
+                    row = cursor.fetchone()
+                    require(
+                        row is not None
+                        and row[0] > 0
+                        and row[1] is None
+                        and row[2] == "owner_claimed"
+                        and isinstance(row[3], list)
+                        and row[4] in row[3]
+                        and row[5] is True
+                        and row[6] == 1,
+                        "consume member set refused",
+                    )
 
                 PHASE = "consume-atomic-success"
                 cursor.execute(

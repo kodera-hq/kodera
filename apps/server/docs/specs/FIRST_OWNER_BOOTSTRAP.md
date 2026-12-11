@@ -813,6 +813,12 @@ defect, and this is the operation that must refuse to compound it.
 organisation `prospect` → `active`, and writing `owner_claim.consumed`, `membership.created` and
 `organisation.activated` all commit together or not at all (§P1.5). There is no window in which an
 `active` organisation has no owner, and none in which an owner exists against an unconsumed claim.
+For a dedicated-realm organisation, that is neither a shared-realm organisation nor the canonical
+community, the same transaction also records, last, the organisation's first member set, listing
+the new owner active, its `engine_member_set.issued` audit row, and one pending command per agent
+already enrolled (ADR-0027 IC-4). A head or agent credential row another transaction holds fails
+the claim at once, like the organisation lock of §8.1: the answer is the non-stored `503` with
+`Retry-After`, and the caller retries the same logical operation.
 
 **8.4 One path to first ownership.** `consumeOwnerClaim` is the only operation of the contract that
 creates an organisation's first owner (`MODEL.md` invariant 15, `AUTHZ.md` §4). Any other path
@@ -835,7 +841,8 @@ Replay MUST re-authorise against current state, so revocation, an organisation c
 capability prevents recovery of the stored output (§P3, `FS-OP-04`).
 
 **8.6 The starter workspace is not part of the claim — *pilot*.** §8.3's transaction stays exactly
-as specified: it creates no workspace, no channel and no other record beyond those it names. The
+as specified: it creates no workspace, no channel and no other record beyond those it names,
+the dedicated-realm member set of §8.3 included. The
 organisation's starter workspace is created by a **separate, idempotent step after the claim has
 committed**, text channels first, specified in
 [`PILOT_WORKSPACE_ONBOARDING.md`](PILOT_WORKSPACE_ONBOARDING.md). A failure or a repetition of that
@@ -1313,3 +1320,6 @@ owner evidence only. P1, serving/copy, operator duties and mounted onboarding re
   link expires before the claim only by the minutes before the binding, a late owner gets a resend
   and then a reissued claim, in that order, the operator binds only once the mail is recorded as
   sent, and the tooling's fixed 72 hours must be changed with the claim's configured lifetime.
+- §8.3 names the dedicated-realm member set that the claim's transaction records last
+  (ADR-0027 IC-4) and its fail-fast answer to a held engine row; §8.6 counts that set among the
+  records the claim names, and still excludes any workspace or channel.
