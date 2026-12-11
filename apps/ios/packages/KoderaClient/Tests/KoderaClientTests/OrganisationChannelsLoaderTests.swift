@@ -107,6 +107,164 @@ private struct RetiredOwnerTerminalAdmitted: Error {}
 
 @MainActor
 final class OrganisationChannelsLoaderTests: XCTestCase {
+    func testDisplaySnapshotSurvivesReadsButNotTerminalAnswersOrNewOwners() async throws {
+        for failure in [WorkspaceFailure.forbidden, .notFound, .transport(.offline)] {
+            let loader = OrganisationChannelsLoader()
+            loader.setForeground(true)
+            let members = me([.init(value: member()), .init(value: member())])
+            let workspaces = channels([.init(value: .loaded(snapshot("Visible"))), .init(value: .unavailable(failure))])
+            bind(loader, try requester(), members, workspaces)
+            try await until { if case .loaded = loader.state.workspace { true } else { false } }
+            let display = loader.state.presentationWorkspace
+            XCTAssertNotNil(display)
+            loader.setForeground(false)
+            XCTAssertEqual(loader.state.workspace, .hidden)
+            XCTAssertEqual(loader.state.presentationWorkspace, display)
+            loader.setForeground(true)
+            XCTAssertEqual(loader.state.member, .loading)
+            XCTAssertEqual(loader.state.presentationWorkspace, display)
+            try await until { loader.state.workspace == .unavailable(failure) }
+            XCTAssertEqual(loader.state.presentationWorkspace, failure == .transport(.offline) ? display : nil)
+            loader.enter(realm: realm, requester: try requester())
+            XCTAssertNil(loader.state.presentationWorkspace)
+            loader.closeReads()
+        }
+    }
+
+    func testDisplaySnapshotClearsForMember403OrganisationChangeAndNotInitialised() async throws {
+        for mode in 0..<3 {
+            let loader = OrganisationChannelsLoader()
+            loader.setForeground(true)
+            let nextMember: MeOutcome = mode == 0 ? .unavailable(.forbidden) : member(mode == 1 ? [other] : nil)
+            let members = me([.init(value: member()), .init(value: nextMember)])
+            let base = snapshot("Visible", id: mode == 1 ? other : organisation)
+            let next = WorkspaceSnapshot(organisationId: base.organisationId, state: .notInitialised,
+                setup: base.setup, canInitialise: false, id: base.id, categories: [], uncategorisedChannels: [])
+            let workspaces = channels([.init(value: .loaded(snapshot("Visible"))), .init(value: .loaded(next))])
+            bind(loader, try requester(), members, workspaces)
+            try await until { loader.state.presentationWorkspace != nil }
+            loader.retry()
+            try await until { loader.state.member != .loading && loader.state.workspace != .loading }
+            XCTAssertNil(loader.state.presentationWorkspace)
+            XCTAssertNil(loader.state.presentationOrganisationName)
+            loader.closeReads()
+        }
+    }
+
+    func testNewOwnerNeverPublishesOldLoadedAuthorityOrDisplayData() async throws {
+        let loader = OrganisationChannelsLoader()
+        loader.setForeground(true)
+        bind(loader, try requester(), me([.init(value: member())]),
+             channels([.init(value: .loaded(snapshot("Old channel")))]))
+        try await until { loader.state.presentationWorkspace != nil }
+        var publishedOldAuthority = false
+        var publishedOldDisplay = false
+        loader.onChange = { state in
+            if case .loaded = state.workspace { publishedOldAuthority = true }
+            if state.presentationWorkspace != nil { publishedOldDisplay = true }
+        }
+        loader.enter(realm: realm, requester: try requester())
+        XCTAssertFalse(publishedOldAuthority)
+        XCTAssertFalse(publishedOldDisplay)
+        loader.closeReads()
+    }
+
+    func testSlowRetrySupersedesPendingMemberAndWorkspaceAndDropsLateData() async throws {
+        for holdingWorkspace in [false, true] {
+            let gate = ChannelGate()
+            let loader = OrganisationChannelsLoader()
+            loader.setForeground(true)
+            let members = me([.init(value: member(), gate: holdingWorkspace ? nil : gate), .init(value: member())])
+            let workspaces = channels(holdingWorkspace
+                ? [.init(value: .loaded(snapshot("Old")), gate: gate), .init(value: .loaded(snapshot("Fresh")))]
+                : [.init(value: .loaded(snapshot("Fresh")))])
+            var workers: [Task<Void, Never>] = []
+            do {
+                bind(loader, try requester(), members, workspaces)
+                workers.append(try XCTUnwrap(loader.readTask))
+                try await until { await members.calls == 1 }
+                if holdingWorkspace {
+                    try await until { await workspaces.calls == 1 }
+                    workers.append(try XCTUnwrap(loader.readTask))
+                }
+                let attempt = loader.state.readAttemptID
+                XCTAssertFalse(loader.canRetry)
+                loader.retry(supersedingInFlight: true)
+                XCTAssertTrue(try XCTUnwrap(workers.last).isCancelled)
+                XCTAssertGreaterThan(loader.state.readAttemptID, attempt)
+                workers.append(try XCTUnwrap(loader.readTask))
+                try await until { await members.calls == 2 }
+                try await until { self.label(loader) == "Fresh" }
+                let fresh = loader.state
+                await gate.release()
+                try await finish(gates: [gate], workers: workers)
+                XCTAssertEqual(loader.state, fresh, "late data from the cancelled attempt was published")
+                let calls = await members.calls
+                XCTAssertEqual(calls, 2)
+            } catch {
+                try await finish(gates: [gate], workers: workers)
+                throw error
+            }
+            loader.closeReads()
+        }
+    }
+
+    func testSlowRetryStartsAnotherActualMemberRequestBeforeHeldHTTPAnswer() async throws {
+        let profile = #"{"id":"11111111-2222-4333-8444-555555555555","email":"member@example.test","display_name":"Synthetic","organisations":[{"organisation":{"id":"6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f","slug":"example","name":"Organisation","realm":"example"},"role":"org_owner","state":"active"}]}"#
+        for holdingWorkspace in [false, true] {
+            let response = URLProtocolFixture.Response.body(status: 503, headers: [:], chunks: [])
+            URLProtocolFixture.install(sequence: holdingWorkspace
+                ? [.body(status: 200, headers: ["Content-Type": "application/json"], chunks: [Data(profile.utf8)]), .hold, response]
+                : [.hold, response])
+            let request = try requester()
+            defer { request.invalidate() }
+            let memberClient = CoreMeClient(requester: request)
+            let workspaceClient = CoreWorkspaceClient(requester: request)
+            let loader = OrganisationChannelsLoader()
+            loader.setForeground(true)
+            loader.enter(realm: realm, requester: request, fetchMember: { await memberClient.fetch() },
+                         fetchWorkspace: { await workspaceClient.fetch(organisationId: $0) })
+            let first = try XCTUnwrap(loader.readTask)
+            try await until { URLProtocolFixture.requests.count == (holdingWorkspace ? 2 : 1) }
+            let held = try XCTUnwrap(loader.readTask)
+            loader.retry(supersedingInFlight: true)
+            let retried = try XCTUnwrap(loader.readTask)
+            XCTAssertTrue(held.isCancelled)
+            try await until { loader.state.member == .unavailable(.coreUnavailable) }
+            XCTAssertEqual(URLProtocolFixture.requests.filter { $0.url?.path == "/api/v1/me" }.count, 2)
+            try await until { URLProtocolFixture.stopCount > 0 }
+            try await processed(first)
+            try await processed(held)
+            try await processed(retried)
+            loader.closeReads()
+        }
+    }
+
+    func testCloseReadsClearsPresentationInEveryPublicationAndCannotRepublishIt() async throws {
+        let loader = OrganisationChannelsLoader()
+        loader.setForeground(true)
+        let members = me([.init(value: member())])
+        bind(loader, try requester(), members, channels([.init(value: .loaded(snapshot("Visible")))]))
+        try await until { loader.state.presentationWorkspace != nil }
+        XCTAssertNotNil(loader.state.presentationOrganisationName)
+        let attempt = loader.state.readAttemptID
+        var publications: [OrganisationChannelsLoader.State] = []
+        loader.onChange = { publications.append($0) }
+        loader.closeReads()
+        loader.setForeground(false)
+        loader.setForeground(true)
+        loader.retry(supersedingInFlight: true)
+        XCTAssertFalse(publications.isEmpty)
+        for state in publications {
+            XCTAssertEqual(state.workspace, .hidden)
+            XCTAssertNil(state.presentationWorkspace)
+            XCTAssertNil(state.presentationOrganisationName)
+            XCTAssertGreaterThan(state.readAttemptID, attempt)
+        }
+        let calls = await members.calls
+        XCTAssertEqual(calls, 1)
+    }
+
     private let organisation = "6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f"
     private let other = "6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e60"
     private let realm = "example"

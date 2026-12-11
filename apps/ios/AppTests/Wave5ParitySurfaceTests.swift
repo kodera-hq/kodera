@@ -557,6 +557,8 @@ final class Wave5ParitySurfaceTests: XCTestCase {
         activeConv.stageAttachment(try AttachmentUploadPayload(filename: "draft.ogg", contentType: .oggAudio, data: Data([1])))
         var authority = OrganisationChannelsLoader.State()
         authority.member = model.member
+        authority.presentationWorkspace = snapshot
+        authority.presentationOrganisationName = model.presentationOrganisationName
         for workspace in [OrganisationChannelsLoader.Workspace.loading, .unavailable(.serviceUnavailable), .unavailable(.identityUnavailable), .unavailable(.transport(.offline))] {
             authority.workspace = workspace
             channelsLoader.onChange(authority)
@@ -566,6 +568,8 @@ final class Wave5ParitySurfaceTests: XCTestCase {
             XCTAssertFalse(activeConv.fence.isInvalidated)
         }
         authority.workspace = .unavailable(.notFound)
+        authority.presentationWorkspace = nil
+        authority.presentationOrganisationName = nil
         channelsLoader.onChange(authority)
         XCTAssertNil(model.activeConversation)
         XCTAssertEqual(activeConv.composerText, "")
