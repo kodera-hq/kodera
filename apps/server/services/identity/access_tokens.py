@@ -46,7 +46,7 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def _object(raw: bytes) -> dict[str, Any]:
+def parse_json_object(raw: bytes) -> dict[str, Any]:
     def invalid_constant(_: str) -> None:
         raise TokenVerificationError()
 
@@ -57,7 +57,7 @@ def _object(raw: bytes) -> dict[str, Any]:
     return value  # type: ignore[no-any-return]
 
 
-def _segment(value: str) -> bytes:
+def decode_segment(value: str) -> bytes:
     _require(bool(value) and all(ch in SEGMENT_CHARS for ch in value))
     raw = base64.b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
     # Reject alternate encodings with nonzero unused padding bits.
@@ -75,10 +75,28 @@ def _rsa_public(key: dict[str, Any]) -> rsa.RSAPublicKey:
 
 
 @dataclass(frozen=True, repr=False)
-class _Key:
+class SigningKey:
     kid: str
     algorithm: str
     public: PublicKey
+
+
+def parse_signing_key(kid: str, key: dict[str, Any]) -> SigningKey:
+    """Parse only public verification material for an admitted signature algorithm."""
+    _require(not {"d", "p", "q", "dp", "dq", "qi", "oth", "k"}.intersection(key))
+    _require(key.get("use", "sig") == "sig")
+    _require(key.get("key_ops", ["verify"]) == ["verify"])
+    algorithm = key.get("alg", "RS256" if key["kty"] == "RSA" else "ES256")
+    _require(algorithm in ALGORITHMS)
+    if algorithm == "RS256":
+        public: PublicKey = _rsa_public(key)
+    else:
+        _require(key["kty"] == "EC" and key.get("crv") == "P-256")
+        ec_key = jwt.algorithms.ECAlgorithm.from_jwk(key)
+        if not isinstance(ec_key, ec.EllipticCurvePublicKey):
+            raise TokenVerificationError()
+        public = ec_key
+    return SigningKey(kid, algorithm, public)
 
 
 @dataclass(frozen=True, repr=False)
@@ -88,7 +106,7 @@ class IssuerKeySnapshot:
     issuer: str
     generation: str
     expires_at: int
-    _keys: tuple[_Key, ...] = field(repr=False)
+    _keys: tuple[SigningKey, ...] = field(repr=False)
     expected_audience: str = AUDIENCE
 
     @classmethod
@@ -107,11 +125,11 @@ class IssuerKeySnapshot:
             _require(isinstance(generation, str) and 0 < len(generation) <= 128)
             _require(type(expires_at) is int and expires_at > time.time())
             _require(isinstance(raw, bytes) and len(raw) <= MAX_JWKS)
-            jwks = _object(raw)
+            jwks = parse_json_object(raw)
             keys = jwks.get("keys")
             if not isinstance(keys, list) or not 0 < len(keys) <= MAX_KEYS:
                 raise TokenVerificationError()
-            admitted: list[_Key] = []
+            admitted: list[SigningKey] = []
             seen: set[str] = set()
             for key in keys:
                 _require(isinstance(key, dict))
@@ -120,11 +138,11 @@ class IssuerKeySnapshot:
                     isinstance(kid, str) and KID.fullmatch(kid) is not None and kid not in seen
                 )
                 seen.add(kid)
-                _require(not {"d", "p", "q", "dp", "dq", "qi", "oth", "k"}.intersection(key))
                 _require(key.get("kty") in {"RSA", "EC"})
                 # Provider JWKS may publish encryption keys alongside signing keys.
                 # Never select those for verification; a set with no signing key refuses.
                 if key.get("use") == "enc":
+                    _require(not {"d", "p", "q", "dp", "dq", "qi", "oth", "k"}.intersection(key))
                     _require(
                         key["kty"] == "RSA"
                         and key.get("alg")
@@ -139,19 +157,7 @@ class IssuerKeySnapshot:
                     )
                     _rsa_public(key)
                     continue
-                _require(key.get("use", "sig") == "sig")
-                _require(key.get("key_ops", ["verify"]) == ["verify"])
-                algorithm = key.get("alg", "RS256" if key["kty"] == "RSA" else "ES256")
-                _require(algorithm in ALGORITHMS)
-                if algorithm == "RS256":
-                    public: PublicKey = _rsa_public(key)
-                else:
-                    _require(key["kty"] == "EC" and key.get("crv") == "P-256")
-                    ec_key = jwt.algorithms.ECAlgorithm.from_jwk(key)
-                    if not isinstance(ec_key, ec.EllipticCurvePublicKey):
-                        raise TokenVerificationError()
-                    public = ec_key
-                admitted.append(_Key(kid, algorithm, public))
+                admitted.append(parse_signing_key(kid, key))
             _require(bool(admitted))
             return cls(issuer, generation, expires_at, tuple(admitted), expected_audience)
         except (ValueError, TypeError, KeyError, AttributeError, jwt.PyJWTError, RecursionError):
@@ -389,7 +395,7 @@ def unverified_issuer(compact: str) -> str:
         _require(isinstance(compact, str) and len(compact) <= MAX_TOKEN)
         parts = compact.split(".")
         _require(len(parts) == 3)
-        issuer = _object(_segment(parts[1])).get("iss")
+        issuer = parse_json_object(decode_segment(parts[1])).get("iss")
         if not isinstance(issuer, str):
             raise TokenVerificationError()
         return issuer
@@ -402,23 +408,40 @@ def valid_audience(value: object) -> bool:
     return isinstance(value, str) and re.fullmatch(r"[!-~]{1,255}", value) is not None
 
 
+def parse_compact_token(compact: str) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Read bounded, canonical JWT segments. The returned claims are unverified."""
+    _require(isinstance(compact, str) and len(compact) <= MAX_TOKEN)
+    parts = compact.split(".")
+    _require(len(parts) == 3)
+    header, payload = (
+        parse_json_object(decode_segment(parts[0])),
+        parse_json_object(decode_segment(parts[1])),
+    )
+    decode_segment(parts[2])
+    return header, payload
+
+
+def signing_header(header: dict[str, Any]) -> tuple[str, str]:
+    """Return the allowed algorithm and key ID, refusing token-supplied key sources."""
+    _require(not {"crit", "jku", "x5u", "jwk", "b64", "x5c"}.intersection(header))
+    algorithm, kid = header.get("alg"), header.get("kid")
+    if not isinstance(algorithm, str) or algorithm not in ALGORITHMS:
+        raise TokenVerificationError()
+    if not isinstance(kid, str) or not KID.fullmatch(kid):
+        raise TokenVerificationError()
+    return algorithm, kid
+
+
 def verify_access_token(
     compact: str, *, admitted: IssuerKeySnapshot, expected_audience: str = AUDIENCE
 ) -> VerifiedAccessToken:
     try:
         now = time.time()
-        _require(isinstance(compact, str) and len(compact) <= MAX_TOKEN)
         _require(admitted.expires_at > now)
         _require(valid_audience(expected_audience))
         _require(expected_audience == admitted.expected_audience)
-        parts = compact.split(".")
-        _require(len(parts) == 3)
-        header, payload = _object(_segment(parts[0])), _object(_segment(parts[1]))
-        _segment(parts[2])
-        _require(not {"crit", "jku", "x5u", "jwk", "b64", "x5c"}.intersection(header))
-        algorithm, kid = header.get("alg"), header.get("kid")
-        _require(isinstance(algorithm, str) and algorithm in ALGORITHMS)
-        _require(isinstance(kid, str) and KID.fullmatch(kid) is not None)
+        header, payload = parse_compact_token(compact)
+        algorithm, kid = signing_header(header)
         _require(payload.get("iss") == admitted.issuer)
         matching = [key for key in admitted._keys if key.kid == kid and key.algorithm == algorithm]
         _require(len(matching) == 1)

@@ -502,6 +502,7 @@ FIRST_PARTY = (
     "worker",
     "tenant_agent",
     "room_access",
+    "matrix_session",
     "service_http",
 )
 CREDENTIALS = "worker.credentials"
@@ -562,6 +563,37 @@ def reachable(root: Path, roots: Iterable[str]) -> dict[str, str]:
                 seen[imported] = name
                 queue.append(imported)
     return seen
+
+
+def matrix_session_import_refusals(root: Path) -> set[str]:
+    roots = [
+        ".".join(path.relative_to(root).with_suffix("").parts).removesuffix(".__init__")
+        for path in (root / "matrix_session").rglob("*.py")
+    ]
+    allowed = sys.stdlib_module_names | {"matrix_session", "service_http", "jwt", "cryptography"}
+    return {
+        module
+        for module in reachable(root, roots)
+        if module.split(".")[0] not in allowed
+        and module not in {"services", "services.identity", "services.identity.access_tokens"}
+        and not module.startswith("services.identity.access_tokens.")
+    }
+
+
+def test_matrix_session_has_only_standalone_dependencies():
+    assert (ROOT / "matrix_session/id_token.py").is_file()
+    assert matrix_session_import_refusals(ROOT) == set()
+
+
+def test_matrix_session_boundary_catches_direct_and_transitive_imports(tmp_path):
+    package = tmp_path / "matrix_session"
+    package.mkdir()
+    (package / "__init__.py").write_text("from services.identity import access_tokens\n")
+    (package / "future.py").write_text("import room_access\n")
+    shared = tmp_path / "services/identity"
+    shared.mkdir(parents=True)
+    (shared / "access_tokens.py").write_text("import apps, django\n")
+    assert matrix_session_import_refusals(tmp_path) == {"apps", "django", "room_access"}
 
 
 def app_roots(entries: Iterable[str], root: Path = ROOT) -> list[str]:
