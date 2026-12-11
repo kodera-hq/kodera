@@ -1636,11 +1636,19 @@ def test_an_unreadable_in_flight_record_is_read_as_none(rig, content):
     assert rig.admit(iat=NOW + 31)["status"] == "ready"
 
 
-def test_an_overflowing_in_flight_expiry_leaves_valid_reservations_intact(rig):
+@pytest.mark.parametrize(
+    "bad_exp",
+    [
+        "9" * 309,
+        "1" + "0" * 401,
+        "1" + "0" * 4301,
+    ],
+)
+def test_an_overflowing_in_flight_expiry_leaves_valid_reservations_intact(rig, bad_exp):
     exchange_dir = rig.config.state_dir / "exchange"
     reserved_key = state_module._jti_key("reserved-valid-jti")
     payload = (
-        f'{{"overflow-jti": {{"sub": "x", "devices": [], "exp": {10**401}}}, '
+        f'{{"overflow-jti": {{"sub": "x", "devices": [], "exp": {bad_exp}}}, '
         f'"{reserved_key}": {{"sub": "{SUB}", "devices": ["{APP}"], "exp": {NOW + 600}}}}}'
     ).encode()
     (exchange_dir / "sign_out_inflight.json").write_bytes(payload)

@@ -1599,9 +1599,17 @@ class State:
     def _exchange(self, name: str) -> Path:
         return self._dir / "exchange" / name
 
-    def _read_exchange(self, name: str) -> Any:
+    @staticmethod
+    def _parse_bounded_json_int(token: str) -> int | None:
+        """Parse JSON integers that can fit in a finite float; ignore oversized tokens so one
+        corrupt entry does not trip `int_max_str_digits` across the whole ledger."""
+        if len(token.lstrip("-")) > 309:
+            return None
+        return int(token)
+
+    def _read_exchange(self, name: str, *, parse_int: Callable[[str], Any] | None = None) -> Any:
         path = self._exchange(name)
-        return json.loads(path.read_text()) if path.exists() else None
+        return json.loads(path.read_text(), parse_int=parse_int) if path.exists() else None
 
     def _write_exchange(
         self, name: str, value: Any, *, before_replace: Callable[[], None] | None = None
@@ -1616,7 +1624,9 @@ class State:
         entry that is not that shape (a hand edit, a partial restore) is read as absent, never as
         an exception: no request then resumes from it. A read error still raises."""
         try:
-            stored = self._read_exchange("sign_out_inflight.json")
+            stored = self._read_exchange(
+                "sign_out_inflight.json", parse_int=self._parse_bounded_json_int
+            )
         except (UnicodeDecodeError, ValueError, RecursionError):
             return {}
         if not isinstance(stored, dict):
