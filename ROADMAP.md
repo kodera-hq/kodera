@@ -10,7 +10,7 @@ Kodera is a public open-core monorepo: nothing listed here is held back from the
 
 - [x] Unified `@kodera/*` monorepo (`apps/`, `packages/`, `extensions/`, `deploy/community/`, `ee/`)
 - [x] `@kodera/design-tokens` (`0.8.0` — *Linear Dark Precision* `dark` default, *True OLED* `black`, *Light Givre* `light`, `Inter Variable` + `IBM Plex Mono`) with automated contrast & grammar CI gates
-- [x] `kodera-server` OpenAPI 3.1 contract-first control plane (`0.73.0`, Agent API `0.13.0`), ADR-0003 secret isolation & `room_access` sidecar
+- [x] `kodera-server` OpenAPI 3.1 contract-first control plane (`0.73.0`, Agent API `0.14.0`), ADR-0003 secret isolation & `room_access` sidecar
 - [x] Matrix-backed channels and LiveKit audio rooms in the web client, governed by `kodera-synapse-policy`
 - [x] `kodera-rs` zero-unsafe Rust core (`UuidV7`, `Ed25519` traits, OpenMLS/Megolm primitives, `SFrame` v1 media framing, `KVKB1` key-backup envelope validation, durable device/session state, universal ES256 passkey binding, `#proximity` frame v1/v2 codecs)
 - [x] `@kodera/extension-sdk` (`0.2.0`) HMAC-signed webhooks, declarative `kodera.widget.v1` sandboxed cards, `create-kodera-extension` scaffolder CLI, and 23 reference implementations (the `/hello` starter plus 22 domain connectors) with a generated catalogue

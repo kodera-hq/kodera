@@ -187,3 +187,76 @@ def test_the_writer_role_records_an_explicit_erasure(org, writer):
         assert marked == 1
         erased = emit(org)
     assert erased.erased_subjects == [subject]
+
+
+@pytest.mark.urls("config.customer_urls")
+def test_configured_api_role_can_only_write_the_exchange_report(monkeypatch, org):
+    import secrets
+
+    from django.core.management import call_command
+    from django.db import DatabaseError, transaction
+    from psycopg import sql
+    from test_agent_exchange_status import post
+    from test_api_database_boundary import database_url
+    from test_matrix_exchange_eligibility import tenant
+
+    from apps.engine_intents.services import issue_credential
+
+    row = tenant(org.organisation, "alpine", matrix_session_exchange_disabled_at=timezone.now())
+    cred_id, token = issue_credential(organisation_id=row.organisation_id, tenant_ref=row.pk)
+    monkeypatch.setenv(
+        "KODERA_API_DATABASE_URL", database_url("kodera_api", secrets.token_urlsafe(32))
+    )
+    # Roll back the fixed login and its grants with this test.
+    with transaction.atomic():
+        call_command("configure_api_role")
+        for field in (
+            "reported_at",
+            "socket_serving",
+            "sweep_failing",
+            "last_sweep_at",
+            "stopped_at",
+        ):
+            column = sql.Identifier("matrix_session_exchange_" + field)
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    sql.SQL("REVOKE UPDATE ({}) ON tenancy_tenant FROM kodera_api").format(column)
+                )
+            with (
+                acting_as("kodera_api"),
+                pytest.raises(DatabaseError) as denied,
+                transaction.atomic(),
+            ):
+                post(token)
+            assert denied.value.__cause__.sqlstate == INSUFFICIENT_PRIVILEGE
+            row.refresh_from_db()
+            assert (
+                row.matrix_session_exchange_reported_at
+                is row.matrix_session_exchange_stopped_at
+                is None
+            )
+            assert EngineAgentCredential.objects.get(pk=cred_id).last_seen_at is None
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    sql.SQL("GRANT UPDATE ({}) ON tenancy_tenant TO kodera_api").format(column)
+                )
+        with acting_as("kodera_api"):
+            assert post(token).status_code == 204
+            for column in (
+                "matrix_session_exchange",
+                "matrix_session_exchange_disabled_at",
+                "matrix_client_api_host",
+                "slug",
+            ):
+                assert (
+                    refused(
+                        sql.SQL("UPDATE tenancy_tenant SET {} = DEFAULT").format(
+                            sql.Identifier(column)
+                        )
+                    )
+                    == INSUFFICIENT_PRIVILEGE
+                )
+        row.refresh_from_db()
+        assert row.matrix_session_exchange_stopped_at == row.matrix_session_exchange_reported_at
+        assert row.matrix_session_exchange_sweep_failing is True
+        transaction.set_rollback(True)
