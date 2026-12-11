@@ -1,0 +1,162 @@
+openapi: 3.1.0
+info:
+  title: Kodera Matrix session exchange
+  version: 1.0.0
+  description: >-
+    Served on a tenant homeserver's client-API origin. Exchanges a fresh realm ID token of a native
+    client for a Matrix session on that homeserver, or signs one installation's devices out.
+    Native clients only; the URL comes only from Core's Tenant.matrix_session_exchange_url;
+    no CORS; no redirect is ever followed.
+  license:
+    name: Apache-2.0
+    identifier: Apache-2.0
+  x-kodera-contract: matrix-session
+servers:
+  - url: 'https://{client_api_host}'
+    description: The tenant homeserver's client-API origin, taken from Core's matrix_session_exchange_url.
+    variables:
+      client_api_host: {default: example.kodera.io}
+paths:
+  /_kodera/matrix/session:
+    post:
+      operationId: exchangeMatrixSession
+      summary: Exchange a realm ID token for a Matrix session
+      security: [{realmIdToken: []}]
+      parameters:
+        - {$ref: '#/components/parameters/XRequestIdIn'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [installation_id, role]
+              properties:
+                installation_id: {$ref: '#/components/schemas/InstallationId'}
+                role: {enum: [app, notifications]}
+                initial_device_display_name: {type: string, minLength: 1, maxLength: 64}
+      responses:
+        '200':
+          description: The Matrix session. The client checks that user_id ends in ':{server_name}'.
+          headers:
+            Cache-Control: {required: true, schema: {const: no-store}}
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [user_id, device_id, access_token, refresh_token, expires_in_ms]
+                properties:
+                  user_id: {type: string}
+                  device_id: {type: string, pattern: '^KDR[A-Z2-7]{26}$'}
+                  access_token: {type: string}
+                  refresh_token: {type: string}
+                  expires_in_ms: {type: integer, minimum: 1}
+        '400': {$ref: '#/components/responses/Problem'}   # malformed-request
+        '401': {$ref: '#/components/responses/Problem'}   # unauthenticated: one answer for every token reason and a replayed jti
+        '403': {$ref: '#/components/responses/Problem'}   # access-ended: terminal for this homeserver
+        '409': {$ref: '#/components/responses/Retryable'} # account-not-ready: Retry-After 30 while the account is not ready; within the sign-out margin (the ID token's iat is at most this device's sign-out watermark + 30 s), max(1, watermark + 31 - min(now, iat)); one retry, then the interactive fallback where available
+        '413': {$ref: '#/components/responses/Problem'}   # payload-too-large
+        '415': {$ref: '#/components/responses/Problem'}   # unsupported-media-type
+        '429': {$ref: '#/components/responses/Retryable'} # rate-limited, or Synapse's own limit
+        '431': {$ref: '#/components/responses/Problem'}   # header-too-large: Authorization header over 8 KiB
+        '503': {$ref: '#/components/responses/Retryable'} # exchange-unavailable, Retry-After 15: agent, Synapse or issuer keys unreachable, the agent's member set stale, or an unknown login outcome; back-off, fallback after the third retry
+  /_kodera/matrix/session/sign-out:
+    post:
+      operationId: signOutMatrixDevices
+      summary: Sign one installation's devices out of this homeserver
+      security: [{realmIdToken: []}]
+      parameters:
+        - {$ref: '#/components/parameters/XRequestIdIn'}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [installation_id]
+              properties:
+                installation_id: {$ref: '#/components/schemas/InstallationId'}
+      responses:
+        '204':
+          description: >-
+            Each of the installation's app and notifications devices on this homeserver, and every pusher
+            it registered, is confirmed absent (deleted now, or never existed). Never sent while one survives.
+            Sessions not issued by the exchange are not covered: the client ends them with Matrix logout.
+          headers:
+            X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+        '400': {$ref: '#/components/responses/Problem'}
+        '401': {$ref: '#/components/responses/Problem'}
+        '413': {$ref: '#/components/responses/Problem'}
+        '415': {$ref: '#/components/responses/Problem'}
+        '429': {$ref: '#/components/responses/Retryable'}
+        '431': {$ref: '#/components/responses/Problem'}   # header-too-large
+        '503': {$ref: '#/components/responses/Retryable'} # exchange-unavailable, Retry-After 15: a device or pusher not confirmed gone; the watermarks hold; one retry with a fresh ID token, then Matrix logout
+components:
+  securitySchemes:
+    realmIdToken:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+      description: >-
+        A Kodera-operated Keycloak realm ID token: pinned iss; payload typ exactly ID; JOSE typ JWT or
+        absent; aud exactly one native client id and azp equal to it; iat at most 300 s old;
+        single-use jti. Access, refresh and logout tokens are always refused.
+  parameters:
+    XRequestIdIn:
+      {in: header, name: X-Request-Id, required: false, schema: {type: string, pattern: '^[A-Za-z0-9_-]{8,62}$'}}
+  headers:
+    XRequestId:
+      required: true
+      schema: {type: string, maxLength: 64}
+  schemas:
+    InstallationId:
+      type: string
+      pattern: '^[A-Za-z0-9_-]{22,43}$'
+      description: 16 to 32 random bytes, base64url without padding, per installation and issuer.
+    Problem:
+      type: object
+      required: [type, title, status, request_id]
+      properties:
+        type:
+          enum:
+            - https://kodera.io/problems/malformed-request
+            - https://kodera.io/problems/unauthenticated
+            - https://kodera.io/problems/access-ended
+            - https://kodera.io/problems/account-not-ready
+            - https://kodera.io/problems/payload-too-large
+            - https://kodera.io/problems/unsupported-media-type
+            - https://kodera.io/problems/rate-limited
+            - https://kodera.io/problems/exchange-unavailable
+            - https://kodera.io/problems/header-too-large
+        title: {type: string, maxLength: 200}
+        status: {type: integer, minimum: 100, maximum: 599}
+        detail: {type: string, maxLength: 2000}
+        request_id: {type: string, maxLength: 64}
+        retry_after_s: {type: integer, minimum: 1}
+  responses:
+    Problem:
+      description: One answer per type, never the reason behind it.
+      headers:
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
+    Retryable:
+      description: >-
+        Retry no sooner than Retry-After seconds, with a fresh ID token. account-not-ready has two
+        cases: 30 while the member's account is not ready; within the sign-out margin, when the
+        refused ID token's iat is at most this device's sign-out watermark (the time of its last
+        sign-out) + 30 s, max(1, watermark + 31 - min(now, iat)) on the server's clock, so that the
+        next fresh ID token clears the margin. exchange-unavailable: 15 for every cause.
+        rate-limited: the limit's own wait. The client's back-off and fallback are in the record's
+        "Availability and fallback".
+      headers:
+        X-Request-Id: {$ref: '#/components/headers/XRequestId'}
+        Retry-After: {required: true, schema: {type: integer, minimum: 1}}
+      content:
+        application/problem+json:
+          schema: {$ref: '#/components/schemas/Problem'}
