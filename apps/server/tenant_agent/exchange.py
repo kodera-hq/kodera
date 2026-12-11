@@ -620,10 +620,10 @@ class _SweepPass:
                 break
             except _SignOutDeadlineError:
                 self.failed = True
-                # Advance past a user that had a full admin timeout (or full half-pass lead slot);
+                # Advance past a user granted a full admin timeout (or full lead slot >= 2.5s);
                 # never skip an account truncated by a short remaining pass deadline.
                 if remaining_at_start >= self.runner.admin_call_timeout or (
-                    last is None and remaining_at_start >= self.runner.admin_call_timeout / 2
+                    last is None and remaining_at_start >= self.runner.admin_call_timeout / 4
                 ):
                     last = user
                 break
@@ -714,8 +714,12 @@ class _SweepPass:
         offset = target.get("offset", 0)
         batch = tuple(target["devices"][offset : offset + 16])
         if batch:
-            if self.calls + 3 > self.runner.max_calls:
-                raise _SweepPendingError
+            if self.calls + 3 > self._call_limit:
+                raise (
+                    _DrainBudgetError
+                    if self._call_limit < self.runner.max_calls
+                    else _SweepPendingError
+                )
             # ADR-0016 gives tenant_agent sole lifecycle ownership under resweep_lock.
             # Synapse v2 cannot make POST delete_devices conditional on this GET account
             # if an out-of-band administrator reactivates the account between calls.
@@ -775,19 +779,14 @@ class _SweepPass:
             self._deadline = min(self.deadline, deadline)
         try:
             for target in targets:
-                worked = False
                 while True:
                     if self.calls >= self._call_limit or monotonic() >= self._deadline:
                         if self._deadline < self.deadline and monotonic() < self.deadline:
-                            if worked:
-                                self._rotate_target(target)
                             return False
                         if (
                             self._call_limit < self.runner.max_calls
                             and self.calls >= self._call_limit
                         ):
-                            if worked:
-                                self._rotate_target(target)
                             return False
                         break
                     with ExitStack() as locks:
@@ -801,7 +800,6 @@ class _SweepPass:
                             break  # cancelled by release between batches
                         index = work["targets"].index(target)
                         target = work["targets"][index]
-                        worked = True
                         try:
                             completed = self.delete_batch(target)
                         except _DrainBudgetError:
@@ -826,7 +824,20 @@ class _SweepPass:
                                 work["targets"].remove(target)
                         if completed and self.finish_if_clean(work):
                             return True
+                        sub_stop = not completed and (
+                            (self._deadline < self.deadline and monotonic() >= self._deadline)
+                            or (
+                                self._call_limit < self.runner.max_calls
+                                and self.calls >= self._call_limit
+                            )
+                        )
+                        if sub_stop and target in work["targets"]:
+                            work["targets"].append(
+                                work["targets"].pop(work["targets"].index(target))
+                            )
                         self.state.keep_sweep_work(work)
+                        if sub_stop:
+                            return False
                         if completed:
                             break
             return False
@@ -834,18 +845,6 @@ class _SweepPass:
             return False
         finally:
             self._call_limit, self._deadline = prev_calls, prev_deadline
-
-    def _rotate_target(self, target: dict[str, Any]) -> None:
-        gate = self.state.member_gate()
-        if not gate.acquire(timeout=max(0.0, self.deadline - monotonic())):
-            return
-        try:
-            work = self.state.sweep_work()
-            if target in work["targets"]:
-                work["targets"].append(work["targets"].pop(work["targets"].index(target)))
-                self.state.keep_sweep_work(work)
-        finally:
-            gate.release()
 
     def recover(self) -> None:
         # Only the sweep owner changes scan progress. Discovery HTTP runs outside the member
@@ -927,10 +926,7 @@ class _SweepPass:
         if queued_other and has_unenrolled:
             now_m = monotonic()
             half_calls = self.calls + max(4, (self.runner.max_calls - self.calls) // 2)
-            half_deadline = min(
-                now_m + max(0.0, (self.deadline - now_m) / 2),
-                max(now_m, self.deadline - self.runner.admin_call_timeout),
-            )
+            half_deadline = now_m + max(0.0, (self.deadline - now_m) / 2)
             if self.drain(queued_other, call_limit=half_calls, deadline=half_deadline):
                 return True
         self.enroll_resweeps(pending)

@@ -1792,6 +1792,7 @@ def test_prep_overhead_before_pre_enrollment_still_advances_enrollment_cursor(sw
     real_account = s.rig.synapse.account
     real_devices = s.rig.synapse.devices
     prep_calls = [0]
+    bad_timeouts = []
 
     def clocked_monotonic():
         # Simulate 20 ms preparation overhead before pre-enrollment deadline split runs.
@@ -1807,6 +1808,7 @@ def test_prep_overhead_before_pre_enrollment_still_advances_enrollment_cursor(sw
 
     def timed_devices(user, **kwargs):
         if user == bad:
+            bad_timeouts.append(kwargs.get("timeout"))
             clock[0] += kwargs.get("timeout", 0.0)
         return real_devices(user, **kwargs)
 
@@ -1814,6 +1816,7 @@ def test_prep_overhead_before_pre_enrollment_still_advances_enrollment_cursor(sw
     monkeypatch.setattr(s.rig.synapse, "account", timed_account)
     monkeypatch.setattr(s.rig.synapse, "devices", timed_devices)
     assert not s.runner.run()
+    assert bad_timeouts == [pytest.approx(9.99)]
     s.restart()
     assert s.rig.state.sweep_work()["resweep_after"] == bad
     clock[0] = 0.0
@@ -1822,3 +1825,82 @@ def test_prep_overhead_before_pre_enrollment_still_advances_enrollment_cursor(sw
     monkeypatch.setattr(s.rig.synapse, "devices", real_devices)
     assert s.runner.run()
     assert not s.devices[healthy] and not s.pushers[healthy]
+
+
+def test_stale_consuming_half_pass_still_gives_queued_resweep_time(swept, monkeypatch):
+    s = swept
+    stale_user = "@a00:tenant.test"
+    queued_healthy = "@a01:tenant.test"
+    bad_unenrolled = "@a02:tenant.test"
+    s.accounts[stale_user] = False
+    s.accounts[queued_healthy] = True
+    s.accounts[bad_unenrolled] = True
+    s.rig.state.record_resweep(queued_healthy)
+    s.rig.state.stamp_resweep(queued_healthy)
+    s.rig.state.record_resweep(bad_unenrolled)
+    s.rig.state.stamp_resweep(bad_unenrolled)
+    s.devices[stale_user] = {DEVICE}
+    s.devices[queued_healthy] = {WEB}
+    s.pushers[queued_healthy] = {WEB}
+    s.control.now += 170
+    s.rig.state.keep_sweep_work(
+        {
+            "blocked": True,
+            "recovery": None,
+            "targets": [
+                {"kind": "stale", "user": stale_user, "devices": [DEVICE]},
+                {"kind": "resweep", "user": queued_healthy, "devices": [WEB], "recorded_at": NOW},
+            ],
+        }
+    )
+    clock = [0.0]
+    real_delete = s.rig.synapse.delete_device
+    real_devices = s.rig.synapse.devices
+
+    def slow_stale(user, device, **kwargs):
+        if user == stale_user:
+            clock[0] += 10.0
+        return real_delete(user, device, **kwargs)
+
+    def slow_enroll(user, **kwargs):
+        if user == bad_unenrolled:
+            clock[0] += kwargs.get("timeout", 0.0)
+        return real_devices(user, **kwargs)
+
+    monkeypatch.setattr("tenant_agent.exchange.monotonic", lambda: clock[0])
+    monkeypatch.setattr(s.rig.synapse, "delete_device", slow_stale)
+    monkeypatch.setattr(s.rig.synapse, "devices", slow_enroll)
+    assert not s.runner.run()
+    assert not s.devices[queued_healthy] and not s.pushers[queued_healthy]
+
+
+def test_partial_batch_sub_budget_rotates_under_existing_gate_without_reacquiring(swept):
+    s = swept
+    q1 = "@a00:tenant.test"
+    q2 = "@a01:tenant.test"
+    u3 = "@a02:tenant.test"
+    for user in (q1, q2, u3):
+        s.accounts[user] = True
+        s.rig.state.record_resweep(user)
+        s.rig.state.stamp_resweep(user)
+    many = [f"DEV{i:02}" for i in range(34)]
+    s.devices[q1] = set(many)
+    s.devices[q2] = {WEB}
+    s.pushers[q2] = {WEB}
+    s.control.now += 170
+    s.runner.max_calls = 6
+    s.rig.state.keep_sweep_work(
+        {
+            "blocked": True,
+            "recovery": None,
+            "targets": [
+                {"kind": "resweep", "user": q1, "devices": many, "recorded_at": NOW},
+                {"kind": "resweep", "user": q2, "devices": [WEB], "recorded_at": NOW},
+            ],
+        }
+    )
+    assert not s.runner.run()
+    s.restart()
+    targets = s.rig.state.sweep_work()["targets"]
+    assert [t["user"] for t in targets[:2]] == [q2, q1]
+    assert targets[1]["offset"] == 16
