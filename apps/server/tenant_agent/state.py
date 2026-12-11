@@ -1,8 +1,11 @@
 """The agent's local state on the VM: the command ledger (a command delivered twice is executed
-once, its stored result is replayed) and the latest member set applied."""
+once, its stored result is replayed), the latest member set applied and the Matrix session
+exchange's durable records (ADR-0027)."""
 
 import contextlib
+import hashlib
 import json
+import math
 import os
 import re
 import threading
@@ -17,6 +20,12 @@ from .synapse import livekit_room
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 _GUEST_HISTORY_MARKER_VERSION = 6
 
+# The Matrix session exchange (ADR-0027).
+DEVICE_ID = re.compile(r"KDR[A-Z2-7]{26}")
+JTI_RETENTION_S = 60  # a consumed `jti` is refused until its `exp` plus this
+WATERMARK_RETENTION_S = 15 * 60  # longer than any admissible ID token
+RESWEEP_DELAY_S = 170  # the assertion's 150 s acceptance window plus the login's 20 s timeout
+
 
 def _write(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -24,6 +33,146 @@ def _write(path: Path, value: Any) -> None:
     temporary.write_text(json.dumps(value))
     os.chmod(temporary, 0o600)
     os.replace(temporary, path)  # atomic: a crash leaves the old file or the new one
+
+
+def _write_durable(path: Path, value: Any) -> None:
+    """`_write` for the exchange's records, which must survive a power loss as well as a crash:
+    the file is created owner-only, flushed to disk before the rename, and the rename is flushed
+    with its directory. A consumed `jti` or a sign-out watermark lost to the page cache would
+    readmit what it refused. The first write also flushes the new `exchange/` directory's entry
+    in the state directory, or a power loss could take the whole directory with it."""
+    try:
+        path.parent.mkdir(mode=0o700, parents=True)
+    except FileExistsError:
+        pass
+    else:
+        _fsync_directory(path.parent.parent)
+    encoded = json.dumps(value).encode("utf-8")
+    temporary = path.with_name(f".{path.name}.tmp")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(temporary, flags, 0o600)
+    try:
+        try:
+            os.fchmod(fd, 0o600)  # a stale temporary keeps its old mode through O_CREAT
+            view = memoryview(encoded)
+            while view:
+                view = view[os.write(fd, view) :]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(temporary, path)  # atomic: a crash leaves the old file or the new one
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    _fsync_directory(path.parent)
+
+
+def _fsync_directory(path: Path) -> None:
+    with contextlib.suppress(OSError):  # best effort: not every filesystem syncs a directory
+        directory = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
+def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """`object_pairs_hook` for the device ledger: `json` keeps the last of two equal member names,
+    so a second `"devices": {}` would hide the tracked and malformed entries of the first."""
+    doc = dict(pairs)
+    if len(doc) != len(pairs):
+        raise ValueError("duplicate key")
+    return doc
+
+
+def ledger_marker(path: Path | None) -> str | None:
+    """The VM's ledger marker (FL2), or `None` when it is not configured or not there yet."""
+    if path is None:
+        return None
+    try:
+        value = path.read_text(encoding="ascii").strip()
+    except FileNotFoundError:
+        return None
+    return value or None
+
+
+def _jti_key(jti: str) -> str:
+    # Only a digest is kept: the ledger file never holds a token's identifier.
+    return hashlib.sha256(jti.encode()).hexdigest()
+
+
+def _marker_digest(marker: str) -> str:
+    return hashlib.sha256(marker.encode()).hexdigest()
+
+
+def _device_id(device_id: str) -> str:
+    if not isinstance(device_id, str) or DEVICE_ID.fullmatch(device_id) is None:
+        raise ValueError("device_id is not an exchanged device ID")
+    return device_id
+
+
+def _finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:  # an integer too large for a float
+        return False
+
+
+def _ledger_entry_valid(device: str, entry: object) -> bool:
+    return (
+        DEVICE_ID.fullmatch(device) is not None
+        and isinstance(entry, dict)
+        and set(entry) == {"user_id", "admitted_at"}
+        and isinstance(entry["user_id"], str)
+        and bool(entry["user_id"])
+        and _finite_number(entry["admitted_at"])
+    )
+
+
+def _ledger_valid(doc: object) -> bool:
+    """The device ledger's exact shape. Every entry is checked before any is trusted: the sweep
+    deletes what the ledger lists, so one entry outside the exchanged-device namespace makes the
+    whole ledger lost rather than that entry skipped."""
+    if not isinstance(doc, dict) or set(doc) != {"marker_hash", "key_fingerprint", "devices"}:
+        return False
+    marker_hash, fingerprint, devices = doc["marker_hash"], doc["key_fingerprint"], doc["devices"]
+    return (
+        isinstance(marker_hash, str)  # its value is checked against the marker's digest
+        and (fingerprint is None or (isinstance(fingerprint, str) and bool(fingerprint)))
+        and isinstance(devices, dict)
+        and all(_ledger_entry_valid(device, entry) for device, entry in devices.items())
+    )
+
+
+def _ledger_bound(doc: dict[str, Any], marker: str, key_fingerprint: str | None) -> bool:
+    """Whether a well-formed ledger belongs to this VM and, while the exchange is on, its key.
+
+    With the exchange off, FL2 removes the signing key but keeps the marker, and the ordinary
+    24-hour sweep still needs the ledger: `key_fingerprint` is then `None`, the marker alone
+    decides, and the stored fingerprint is kept untouched for when a key returns. With the
+    exchange on, the stored fingerprint must equal the current one; a ledger bound with no key
+    never matches a key."""
+    if not isinstance(marker, str) or not marker:
+        return False
+    if doc["marker_hash"] != _marker_digest(marker):
+        return False
+    if key_fingerprint is None:
+        return True
+    return isinstance(key_fingerprint, str) and doc["key_fingerprint"] == key_fingerprint
+
+
+@dataclass(frozen=True)
+class ExchangedDevice:
+    user_id: str
+    admitted_at: float
+
+
+@dataclass(frozen=True)
+class Resweep:
+    recorded_at: float
+    deactivated_at: float | None  # first seen deactivated; the re-sweep waits on it
 
 
 @dataclass(frozen=True)
@@ -1417,3 +1566,206 @@ class State:
         """An erasure is final: recorded once done, never asked of Synapse again."""
         with self._lock:
             _write(self._dir / "erased.json", sorted(self.erased_accounts() | {user_id}))
+
+    # -- the Matrix session exchange (ADR-0027) ----------------------------------------------
+    # Each method holds `_lock` only, the innermost lock: a caller may hold `room_lock` and
+    # `_member_gate` around it, in that order, and never the reverse.
+
+    def _exchange(self, name: str) -> Path:
+        return self._dir / "exchange" / name
+
+    def _read_exchange(self, name: str) -> Any:
+        path = self._exchange(name)
+        return json.loads(path.read_text()) if path.exists() else None
+
+    def _write_exchange(self, name: str, value: Any) -> None:
+        _write_durable(self._exchange(name), value)
+
+    def consume_jti(self, jti: str, exp: int, *, now: float | None = None) -> bool:
+        """Record `jti` as used until `exp` plus 60 s; `False` if it was already used. The record
+        is on disk before `True` is returned, so a restart still refuses it."""
+        if not isinstance(jti, str) or not jti:
+            raise ValueError("jti is required")
+        if not isinstance(exp, int) or isinstance(exp, bool):
+            raise ValueError("exp must be an integer")
+        key = _jti_key(jti)
+        with self._lock:
+            now = time.time() if now is None else now
+            stored = self._read_exchange("jti.json") or {}
+            seen = {k: float(v) for k, v in stored.items() if float(v) > now}
+            if key in seen:
+                return False
+            seen[key] = float(exp + JTI_RETENTION_S)
+            self._write_exchange("jti.json", seen)
+            return True
+
+    def write_watermarks(self, device_ids: Iterable[str], *, now: float | None = None) -> None:
+        """A sign-out's watermark, the current time, for each device; kept 15 minutes. A
+        watermark never moves backwards: a later sign-out read off a clock stepped back keeps
+        the newer cutoff, which still bars a token issued before the first sign-out."""
+        devices = [_device_id(d) for d in device_ids]
+        with self._lock:
+            # Read under the lock: two sign-outs racing each see the other's write.
+            now = time.time() if now is None else now
+            stored = self._read_exchange("watermarks.json") or {}
+            kept = {
+                d: float(at) for d, at in stored.items() if float(at) + WATERMARK_RETENTION_S > now
+            }
+            for device in devices:
+                kept[device] = max(kept.get(device, now), now)
+            self._write_exchange("watermarks.json", kept)
+
+    def watermark(self, device_id: str, *, now: float | None = None) -> float | None:
+        device = _device_id(device_id)
+        with self._lock:
+            now = time.time() if now is None else now
+            stored = self._read_exchange("watermarks.json") or {}
+            at = stored.get(device)
+            if at is None or float(at) + WATERMARK_RETENTION_S <= now:
+                return None
+            return float(at)
+
+    def _ledger_doc(self) -> dict[str, Any] | None:
+        """The device ledger, or `None` when it is absent, unreadable or not exactly well formed
+        (duplicate member names included): a torn write, a partial restore or a hand edit is a
+        lost ledger, never an exception that would stop every sweep before it reached recovery."""
+        try:
+            doc = json.loads(
+                self._exchange("devices.json").read_bytes().decode("utf-8"),
+                object_pairs_hook=_reject_duplicate_json_keys,
+            )
+        except (OSError, UnicodeDecodeError, ValueError, RecursionError):
+            return None
+        return doc if _ledger_valid(doc) else None
+
+    def _bound_ledger(self, marker: str, key_fingerprint: str | None) -> dict[str, Any]:
+        doc = self._ledger_doc()
+        if doc is None or not _ledger_bound(doc, marker, key_fingerprint):
+            raise ValueError("the exchanged-device ledger is lost")
+        return doc
+
+    def exchanged_devices(
+        self, marker: str, key_fingerprint: str | None
+    ) -> dict[str, ExchangedDevice] | None:
+        """The exchanged-device ledger, or `None` when it is lost: absent, unreadable, malformed,
+        or bound to another ledger marker or, while the exchange is on, another signing key (A3
+        then recovers from Synapse). With the exchange off (`key_fingerprint` is `None`) the
+        marker alone decides, so the 24-hour sweep keeps its record of fresh logins."""
+        with self._lock:
+            doc = self._ledger_doc()
+            if doc is None or not _ledger_bound(doc, marker, key_fingerprint):
+                return None
+            return {
+                device: ExchangedDevice(entry["user_id"], float(entry["admitted_at"]))
+                for device, entry in doc["devices"].items()
+            }
+
+    def bind_exchanged_devices(self, marker: str, key_fingerprint: str | None) -> None:
+        """Start an empty ledger bound to this marker and key: only once a lost ledger's devices
+        are recovered, since it forgets every entry. The only write that sets the stored key
+        fingerprint."""
+        if not isinstance(marker, str) or not marker:
+            raise ValueError("the ledger marker is required")
+        if key_fingerprint is not None and (
+            not isinstance(key_fingerprint, str) or not key_fingerprint
+        ):
+            raise ValueError("the key fingerprint must be a string or None")
+        with self._lock:
+            self._write_exchange(
+                "devices.json",
+                {
+                    "marker_hash": _marker_digest(marker),
+                    "key_fingerprint": key_fingerprint,
+                    "devices": {},
+                },
+            )
+
+    def record_exchanged_device(
+        self,
+        device_id: str,
+        user_id: str,
+        *,
+        marker: str,
+        key_fingerprint: str | None,
+        now: float | None = None,
+    ) -> None:
+        """Record a device at its latest `admit`; refused unless the ledger is bound to `marker`
+        and, while the exchange is on, to `key_fingerprint`. The stored fingerprint is kept."""
+        device = _device_id(device_id)
+        if not isinstance(user_id, str) or not user_id:
+            raise ValueError("user_id is required")
+        with self._lock:
+            now = time.time() if now is None else now
+            doc = self._bound_ledger(marker, key_fingerprint)
+            doc["devices"][device] = {"user_id": user_id, "admitted_at": now}
+            self._write_exchange("devices.json", doc)
+
+    def forget_exchanged_device(
+        self, device_id: str, *, marker: str, key_fingerprint: str | None
+    ) -> None:
+        """Drop an entry, only once its device is confirmed absent; refused on a lost ledger like
+        `record_exchanged_device`. The stored fingerprint is kept, so a cleanup with the exchange
+        off does not hide a key rotation from the next read with a key."""
+        device = _device_id(device_id)
+        with self._lock:
+            doc = self._bound_ledger(marker, key_fingerprint)
+            if device not in doc["devices"]:
+                return
+            del doc["devices"][device]
+            self._write_exchange("devices.json", doc)
+
+    def record_resweep(self, user_id: str, *, now: float | None = None) -> None:
+        """Written before the deactivation is sent; a new deactivation waits for a new stamp."""
+        now = time.time() if now is None else now
+        with self._lock:
+            stored = self._read_exchange("resweeps.json") or {}
+            stored[user_id] = {"recorded_at": now, "deactivated_at": None}
+            self._write_exchange("resweeps.json", stored)
+
+    def stamp_resweep(self, user_id: str, *, now: float | None = None) -> None:
+        """The first time the account is seen deactivated; a later sighting keeps that stamp."""
+        now = time.time() if now is None else now
+        with self._lock:
+            stored = self._read_exchange("resweeps.json") or {}
+            entry = stored.get(user_id)
+            if entry is None or entry.get("deactivated_at") is not None:
+                return
+            entry["deactivated_at"] = now
+            self._write_exchange("resweeps.json", stored)
+
+    def pending_resweeps(self) -> dict[str, Resweep]:
+        with self._lock:
+            stored = self._read_exchange("resweeps.json") or {}
+            return {
+                user: Resweep(
+                    float(entry["recorded_at"]),
+                    None if entry.get("deactivated_at") is None else float(entry["deactivated_at"]),
+                )
+                for user, entry in stored.items()
+            }
+
+    def due_resweeps(self, *, now: float | None = None) -> list[str]:
+        """Accounts stamped at least 170 s ago: their devices are deleted again."""
+        now = time.time() if now is None else now
+        return sorted(
+            user
+            for user, entry in self.pending_resweeps().items()
+            if entry.deactivated_at is not None and now - entry.deactivated_at >= RESWEEP_DELAY_S
+        )
+
+    def complete_resweep(self, user_id: str) -> None:
+        with self._lock:
+            stored = self._read_exchange("resweeps.json") or {}
+            if stored.pop(user_id, None) is not None:
+                self._write_exchange("resweeps.json", stored)
+
+    def last_pull(self) -> float | None:
+        """When the agent last pulled from Core successfully; `None` before any is recorded."""
+        with self._lock:
+            stored = self._read_exchange("last_pull.json")
+            return None if stored is None else float(stored["at"])
+
+    def record_pull(self, *, now: float | None = None) -> None:
+        now = time.time() if now is None else now
+        with self._lock:
+            self._write_exchange("last_pull.json", {"at": now})
