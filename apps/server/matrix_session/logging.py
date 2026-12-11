@@ -21,10 +21,13 @@ def completion(
     claims: "VerifiedIdToken | None",
     devices: tuple[str, ...],
     server_name: str,
+    failure_type: str | None = None,
 ) -> None:
     record: dict[str, object] = dict(
         event=event, request_id=request_id, outcome=outcome, status=status
     )
+    if failure_type is not None:
+        record["failure_type"] = failure_type
     if claims is not None:
         record.update(
             issuer_host=urlsplit(claims.issuer).hostname,

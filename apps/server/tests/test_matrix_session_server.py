@@ -5,10 +5,13 @@ import hashlib
 import json
 import logging
 import re
+import socket
+import struct
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
-from functools import partial
+from email.message import Message
+from functools import partial, partialmethod
 from http.client import HTTPConnection
 from unittest.mock import Mock
 from uuid import UUID
@@ -16,8 +19,9 @@ from uuid import UUID
 import pytest
 
 from matrix_session.device import DeviceLocks, device_id
-from matrix_session.id_token import VerifiedIdToken
-from matrix_session.limits import Limits
+from matrix_session.id_token import IdTokenRefusedError, VerifiedIdToken
+from matrix_session.jwks import IssuerUnavailableError
+from matrix_session.limits import Limits, canonical_ip
 from matrix_session.problems import ProblemError
 from matrix_session.server import PATH, Ready, Session, make_server
 from service_http import GrantLimiter
@@ -53,7 +57,7 @@ class Upstreams:
         )
 
     @contextmanager
-    def listen(self, edges=frozenset({"127.0.0.1"})):
+    def listen(self, edges=frozenset({"127.0.0.1"}), *, workers=64):
         with make_server(
             ("127.0.0.1", 0),
             server_name=HOST,
@@ -62,7 +66,11 @@ class Upstreams:
             agent=self.agent,
             login=self.login,
             limits=self.limits,
+            workers=workers,
         ) as server:
+            server.daemon_threads = (
+                False  # Join request threads on context exit, including disconnects.
+            )
             thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.01})
             thread.start()
             try:
@@ -94,7 +102,8 @@ def request(port, body=BODY, *, path=PATH, method="POST", headers=None, extra=()
     finally:
         conn.close()
     assert received["Cache-Control"] == "no-store"
-    assert re.fullmatch(r"[A-Za-z0-9_-]{8,62}", received["X-Request-Id"])
+    assert received["Server"] == "kodera"
+    assert re.fullmatch(r"[A-Za-z0-9_-]{8,64}", received["X-Request-Id"])
     assert not any(name.lower().startswith("access-control-") for name in received)
     doc = json.loads(data) if data else None
     if status >= 400:
@@ -144,7 +153,7 @@ def test_inclusive_bounds_and_response_fields(endpoint):
     result, doc, received = request(
         port, BODY.ljust(2048), headers={"Authorization": "Bearer " + "a" * 8185}
     )
-    assert result == 200 and received["X-Request-Id"] == HEADERS["X-Request-Id"]
+    assert result == 200 and received["X-Request-Id"] == "c-" + HEADERS["X-Request-Id"]
     assert doc == dict(
         user_id=f"@{SUB}:{HOST}",
         device_id=device_id(HOST, ISSUER, SUB, INSTALL, "app"),
@@ -156,7 +165,30 @@ def test_inclusive_bounds_and_response_fields(endpoint):
     result, doc, received = request(
         port, OUT, path=PATH + "/sign-out", headers={"X-Request-Id": "bad id"}
     )
-    assert result == 204 and doc is None and UUID(received["X-Request-Id"])
+    assert result == 204 and doc is None and UUID(received["X-Request-Id"]).version == 4
+
+
+@pytest.mark.parametrize(
+    ("supplied", "extra", "accepted"),
+    [("a" * 62, (), True), ("a" * 63, (), False), ("a" * 8, [("X-Request-Id", "b" * 8)], False)],
+)
+def test_request_id_namespace_reaches_adapter_and_completion(
+    endpoint, caplog, supplied, extra, accepted
+):
+    upstreams, port = endpoint
+    caplog.set_level(logging.INFO, logger="matrix_session.server")
+    status, _, headers = request(port, headers={"X-Request-Id": supplied}, extra=extra)
+    request_id = headers["X-Request-Id"]
+    assert status == 200
+    if accepted:
+        assert request_id == "c-" + supplied
+    else:
+        assert UUID(request_id).version == 4
+    assert (
+        upstreams.login.call_args.args[-1]
+        == json.loads(caplog.messages[-1])["request_id"]
+        == request_id
+    )
 
 
 def test_office_address_budget_precedes_verification(endpoint):
@@ -177,7 +209,14 @@ def test_office_address_budget_precedes_verification(endpoint):
 
 def test_only_configured_edge_can_supply_a_single_address(endpoint):
     upstreams, port = endpoint
-    for spoof in (None, "garbage", "192.0.2.2, 192.0.2.1", "fe80::1%spoof"):
+    for spoof in (
+        None,
+        "garbage",
+        "192.0.2.2, 192.0.2.1",
+        "fe80::1%spoof",
+        "192.0.2.2:80",
+        "[::1]",
+    ):
         assert request(port, headers={"X-Forwarded-For": spoof})[0] == 400
     assert request(port, extra=[("X-Forwarded-For", "192.0.2.2")])[0] == 400
     with upstreams.listen(edges=frozenset({"127.0.0.2"})) as direct:
@@ -185,6 +224,53 @@ def test_only_configured_edge_can_supply_a_single_address(endpoint):
             assert request(direct, headers={"X-Forwarded-For": f"192.0.2.{i}"})[0] == 400
     upstreams.verify.assert_not_called()
     assert request(port)[0] == 200
+
+
+def test_mapped_edge_peer_and_forwarded_address_share_canonical_identity():
+    limits = Limits()
+    headers = Message()
+    headers["X-Forwarded-For"] = "::ffff:192.0.2.1"
+    edges = frozenset({canonical_ip("10.0.0.5")})
+    assert limits.address("::ffff:10.0.0.5", edges, headers) == "192.0.2.1"
+    with pytest.raises(ProblemError) as invalid:
+        limits.address("::ffff:10.0.0.5%eth0", edges, headers)
+    assert invalid.value.status == 400
+
+    upstreams = Upstreams()
+    with upstreams.listen(edges=frozenset({"::ffff:127.0.0.1"})) as port:
+        for value in ("192.0.2.1", "::ffff:192.0.2.1"):
+            assert request(port, headers={"X-Forwarded-For": value})[0] == 200
+            assert upstreams.login.call_args.args[3] == "192.0.2.1"
+
+
+@pytest.mark.parametrize("invalid", ["edge.example", "fe80::1%en0", "[::1]", "127.0.0.1:8000"])
+def test_invalid_edge_refused_at_server_construction(invalid):
+    with pytest.raises(ValueError), Upstreams().listen(edges=frozenset({"127.0.0.1", invalid})):
+        pytest.fail("invalid edge reached listener startup")
+
+
+def test_fresh_unauthenticated_addresses_reach_authentication_at_capacity(monkeypatch):
+    monkeypatch.setattr("matrix_session.limits.GrantLimiter", partial(GrantLimiter, max_keys=2))
+    upstreams = Upstreams()
+    with upstreams.listen() as port:
+        for address in ("192.0.2.1", "192.0.2.2", "192.0.2.3"):
+            assert (
+                request(port, headers={"X-Forwarded-For": address, "Authorization": None})[0] == 401
+            )
+        assert request(port, headers={"X-Forwarded-For": "192.0.2.4"})[0] == 200
+    upstreams.verify.assert_called_once()
+
+
+def test_ipv6_hosts_in_a_single_prefix_share_the_address_budget(endpoint):
+    upstreams, port = endpoint
+    for _ in range(40):
+        assert (
+            request(port, headers={"X-Forwarded-For": "2001:db8:0:1::1", "Authorization": None})[0]
+            == 401
+        )
+    assert request(port, headers={"X-Forwarded-For": "2001:db8:0:1::2"})[0] == 429
+    assert request(port, headers={"X-Forwarded-For": "2001:db8:0:2::1"})[0] == 200
+    upstreams.verify.assert_called_once()
 
 
 def test_new_keys_cannot_bypass_limits_at_capacity(monkeypatch):
@@ -302,13 +388,99 @@ def test_dual_locks_take_same_order_even_with_reversed_inputs():
     a, b = Mock(), Mock()
     order = []
     for name, lock in [("a", a), ("b", b)]:
-        lock.__enter__ = Mock(side_effect=lambda *_, n=name: order.append(n))
-        lock.__exit__ = Mock(return_value=False)
+
+        def acquire(*, timeout, n=name):
+            order.append(n)
+            return True
+
+        lock.acquire.side_effect = acquire
         locks._locks[name] = lock
     for pair in [("b", "a"), ("a", "b")]:
         with locks.hold(*pair):
             pass
     assert order == ["a", "b", "a", "b"]
+
+
+def test_device_lock_timeout_releases_partial_acquisition(monkeypatch):
+    locks = DeviceLocks()
+    monkeypatch.setattr("matrix_session.server.DeviceLocks", lambda: locks)
+    monkeypatch.setattr(DeviceLocks, "hold", partialmethod(DeviceLocks.hold, timeout_s=0.01))
+    devices = sorted(
+        device_id(HOST, ISSUER, SUB, INSTALL, role) for role in ("app", "notifications")
+    )
+    upstreams = Upstreams()
+    with upstreams.listen() as port:
+        with locks.hold(devices[1]):
+            status, _, headers = request(port, OUT, path=PATH + "/sign-out")
+            assert status == 503 and headers["Retry-After"] == "15"
+            upstreams.agent.sign_out.assert_not_called()
+            with locks.hold(devices[0]):
+                pass
+        assert request(port, OUT, path=PATH + "/sign-out")[0] == 204
+
+
+def test_stalled_body_times_out_and_frees_the_only_worker(monkeypatch):
+    monkeypatch.setattr("matrix_session.server.READ_TIMEOUT_S", 0.25)
+    upstreams = Upstreams()
+    with upstreams.listen(workers=1) as port:
+        assert request(port, b"{", headers={"Content-Length": "2048"})[0] == 408
+        upstreams.verify.assert_not_called()
+        assert request(port)[0] == 200
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"), [(IdTokenRefusedError, 401), (IssuerUnavailableError, 503)]
+)
+def test_verifier_status_and_failure_class_are_preserved(endpoint, caplog, error, expected):
+    upstreams, port = endpoint
+    failure = error()
+    failure.args = ("example-private-detail",)
+    upstreams.verify.side_effect = failure
+    status, doc, _ = request(port)
+    assert status == expected
+    (record,) = map(json.loads, caplog.messages)
+    assert record["failure_type"] == error.__name__
+    assert "example-private-detail" not in caplog.text + json.dumps(doc)
+    assert not any(rec.exc_info for rec in caplog.records)
+
+
+def test_client_reset_during_login_emits_only_a_structured_completion(capfd, caplog):
+    upstreams = Upstreams()
+    entered, disconnected = threading.Event(), threading.Event()
+    marker = "LEAKED_ASSERTION_BEARER_SECRET_999"
+
+    def interrupted_login(*args):
+        entered.set()
+        assert disconnected.wait(4)
+        raise RuntimeError(marker)
+
+    upstreams.login.side_effect = interrupted_login
+    with upstreams.listen() as port:
+        conn = HTTPConnection("127.0.0.1", port, timeout=4)
+        try:
+            conn.request("POST", PATH, body=BODY, headers=HEADERS)
+            assert entered.wait(3)
+            conn.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+        finally:
+            conn.close()
+            disconnected.set()
+    out, err = capfd.readouterr()
+    assert marker not in out + err + caplog.text
+    assert "Traceback" not in out + err + caplog.text
+    assert out == err == ""
+    (record,) = caplog.records
+    assert record.name == "matrix_session.server" and record.exc_info is None
+    assert json.loads(record.getMessage()) == {
+        "event": "admit",
+        "request_id": "c-example-request",
+        "outcome": "exchange-unavailable",
+        "status": 503,
+        "failure_type": "RuntimeError",
+        "issuer_host": "id.example",
+        "jti_hash": hashlib.sha256(b"example-jti").hexdigest()[:12],
+        "device_ids": [device_id(HOST, ISSUER, SUB, INSTALL, "app")],
+        "user_id": f"@{SUB}:{HOST}",
+    }
 
 
 def test_all_emitted_lines_exclude_sensitive_input(endpoint, caplog, capfd):

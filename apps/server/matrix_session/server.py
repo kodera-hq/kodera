@@ -11,12 +11,17 @@ from http.server import BaseHTTPRequestHandler
 from typing import TYPE_CHECKING, Protocol
 from uuid import uuid4
 
-from service_http import READ_TIMEOUT_S, BoundedHeaderStream, BoundedServer, read_bounded_body
-from service_http.bounded import HeaderBoundsError
+from service_http import (
+    READ_TIMEOUT_S,
+    BoundedHeaderStream,
+    BoundedServer,
+    HeaderBoundsError,
+    read_bounded_body,
+)
 
 from . import logging
 from .device import DeviceLocks, device_id, installation_id
-from .limits import Limits
+from .limits import Limits, canonical_ip
 from .problems import ProblemError
 
 if TYPE_CHECKING:
@@ -82,6 +87,12 @@ def _fields(raw: bytes, sign_out: bool) -> tuple[str, tuple[str, ...], str | Non
         raise ProblemError(400) from None
 
 
+class _SessionServer(BoundedServer):
+    def handle_error(self, request: object, client_address: object) -> None:
+        # The default traceback can include credentials from a chained adapter error.
+        pass
+
+
 def make_server(
     address: tuple[str, int],
     *,
@@ -95,9 +106,10 @@ def make_server(
 ) -> BoundedServer:
     """One listener per tenant. Only configured edge peers may supply the client IP.
 
-    verify and login adapters raise ProblemError for known refusals. login receives the
-    admission, device ID, display name, exact edge-set address and request ID.
+    Adapters may raise ProblemError or the verifier's typed failures. login receives
+    the admission, device ID, display name, canonical client address and request ID.
     """
+    edges = frozenset(canonical_ip(edge) for edge in trusted_edges)
     budgets = limits if limits is not None else Limits()
     locks = DeviceLocks()
 
@@ -123,12 +135,17 @@ def make_server(
                 if not super().parse_request():
                     return False
             except HeaderBoundsError:
-                self.send_error(431)
-                return False
-            supplied = self.headers.get_all("X-Request-Id", [])
-            if len(supplied) == 1 and re.fullmatch(r"[A-Za-z0-9_-]{8,62}", supplied[0]):
-                self.request_id = supplied[0]
-            return True
+                pass
+            else:
+                supplied = self.headers.get_all("X-Request-Id", [])
+                if len(supplied) == 1 and re.fullmatch(r"[A-Za-z0-9_-]{8,62}", supplied[0]):
+                    self.request_id = f"c-{supplied[0]}"
+                return True
+            self.send_error(431)
+            return False
+
+        def version_string(self) -> str:
+            return "kodera"
 
         def log_message(self, format: str, *args: object) -> None:
             pass  # The default access line contains the untrusted request target.
@@ -144,47 +161,63 @@ def make_server(
             outcome: str,
             body: dict[str, object] | None,
             retry: int | None = None,
+            failure_type: str | None = None,
         ) -> None:
             data = json.dumps(body).encode() if body is not None else b""
             logging.completion(
-                self.event, self.request_id, outcome, status, self.claims, self.devices, server_name
+                self.event,
+                self.request_id,
+                outcome,
+                status,
+                self.claims,
+                self.devices,
+                server_name,
+                failure_type=failure_type,
             )
-            self.send_response(status)
-            self.send_header("X-Request-Id", self.request_id)
-            self.send_header("Cache-Control", "no-store")
-            if status == 405:
-                self.send_header("Allow", "POST")
-            if status == 401:
-                self.send_header("WWW-Authenticate", "Bearer")
-            if retry is not None:
-                self.send_header("Retry-After", str(retry))
-            if body is not None:
-                self.send_header(
-                    "Content-Type",
-                    "application/problem+json" if status >= 400 else "application/json",
-                )
-                self.send_header("Content-Length", str(len(data)))
-            self.end_headers()
-            if data and self.command != "HEAD":
-                self.wfile.write(data)
+            try:
+                self.send_response(status)
+                self.send_header("X-Request-Id", self.request_id)
+                self.send_header("Cache-Control", "no-store")
+                if status == 405:
+                    self.send_header("Allow", "POST")
+                if status == 401:
+                    self.send_header("WWW-Authenticate", "Bearer")
+                if retry is not None:
+                    self.send_header("Retry-After", str(retry))
+                if body is not None:
+                    self.send_header(
+                        "Content-Type",
+                        "application/problem+json" if status >= 400 else "application/json",
+                    )
+                    self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                if data and self.command != "HEAD":
+                    self.wfile.write(data)
+            except OSError:
+                self.close_connection = True
 
-        def _problem(self, problem: ProblemError) -> None:
+        def _problem(self, problem: ProblemError, failure_type: str | None = None) -> None:
             self._answer(
                 problem.status,
                 problem.outcome,
                 problem.document(self.request_id),
                 problem.retry_after,
+                failure_type=failure_type,
             )
 
         def do_POST(self) -> None:  # noqa: N802
             with ExitStack() as held:
+                failure_type = None
                 try:
                     session = self._dispatch(held)
                 except ProblemError as refused:
-                    self._problem(refused)
-                except Exception:
-                    # An adapter failure can carry the full credential or upstream response.
-                    self._problem(ProblemError(503))
+                    problem = refused
+                except Exception as exc:
+                    status = getattr(exc, "status", None)
+                    problem = ProblemError(
+                        status if type(status) is int and status in (401, 503) else 503
+                    )
+                    failure_type = type(exc).__name__
                 else:
                     if session is None:
                         self._answer(204, "done", None)
@@ -200,6 +233,8 @@ def make_server(
                                 "expires_in_ms": session.expires_in_ms,
                             },
                         )
+                    return
+                self._problem(problem, failure_type)
 
         def _dispatch(self, held: ExitStack) -> Session | None:
             target = self.requestline.split()[1]  # The base parser normalizes leading slashes.
@@ -210,9 +245,7 @@ def make_server(
             auth = self.headers.get_all("Authorization", [])
             if any(len(value) > AUTH_LIMIT for value in auth):
                 raise ProblemError(431)
-            ip = budgets.address(
-                self.client_address[0], trusted_edges, self.headers.get_all("X-Forwarded-For", [])
-            )
+            ip = budgets.address(self.client_address[0], edges, self.headers)
             if len(auth) != 1 or not re.fullmatch(r"(?i:Bearer) [!-~]+", auth[0]):
                 raise ProblemError(401)
             if (
@@ -251,4 +284,4 @@ def make_server(
                 raise ProblemError(503)
             return session
 
-    return BoundedServer(address, Handler, workers)
+    return _SessionServer(address, Handler, workers)

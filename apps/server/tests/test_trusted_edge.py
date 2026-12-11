@@ -316,7 +316,7 @@ def test_the_width_bound_has_a_case_that_catches_its_mutant():
     assert widened == (ipaddress.ip_network("172.19.0.0/16"),), "the mutant must admit the network"
 
 
-# docs/api/CONVENTIONS.md §11: nothing but core/api/edge.py reads X-Forwarded-For.
+# docs/api/CONVENTIONS.md §11 confines forwarded-header reads to the edge of each service.
 FORWARDED_READ = re.compile(r"HTTP_X_FORWARDED_FOR|[\"']X-Forwarded-For[\"']", re.IGNORECASE)
 
 
@@ -329,7 +329,8 @@ def _readers() -> tuple[list[str], list[str]]:
     ).stdout.decode()
     found, scanned = [], []
     for name in filter(None, listed.split("\0")):
-        if name == "core/api/edge.py" or name.startswith("tests/"):
+        # Behind the edge, matrix_session implements IC-7 directly: ADR-0003 bars Django imports.
+        if name in {"core/api/edge.py", "matrix_session/limits.py"} or name.startswith("tests/"):
             continue
         scanned.append(name)
         if FORWARDED_READ.search((ROOT / name).read_text(encoding="utf-8", errors="replace")):
@@ -341,6 +342,7 @@ def test_only_the_edge_module_reads_the_forwarded_header():
     found, scanned = _readers()
     # Not vacuous: the scan reads the application code, the view that consumes the address included.
     assert "apps/identity/api/discovery.py" in scanned and len(scanned) > 100
+    assert "matrix_session/server.py" in scanned
     assert found == []
 
 

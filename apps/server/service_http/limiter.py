@@ -19,6 +19,7 @@ class GrantLimiter:
     request records nothing, so hammering a full bucket does not extend the wait. Memory is
     bounded: past `max_keys` the idle buckets go first, then the least recently used. With
     `preserve_active`, a new key waits until the oldest active window expires instead.
+    `evict_oldest` drops the least recently charged bucket without scanning for idle keys.
     """
 
     def __init__(
@@ -29,16 +30,20 @@ class GrantLimiter:
         max_keys: int = GRANT_KEYS,
         clock: Callable[[], float] = time.monotonic,
         preserve_active: bool = False,
+        evict_oldest: bool = False,
     ) -> None:
         if limit < 1:
             raise ValueError("the grant limit is at least one per minute")
-        if preserve_active and max_keys < 1:
-            raise ValueError("preserving active limits requires space for at least one key")
+        if preserve_active and evict_oldest:
+            raise ValueError("preserve_active and evict_oldest are mutually exclusive")
+        if (preserve_active or evict_oldest) and max_keys < 1:
+            raise ValueError("the bucket table requires space for at least one key")
         self.limit = limit
         self._window_s = window_s
         self._max_keys = max_keys
         self._clock = clock
         self._preserve_active = preserve_active
+        self._charge_order = preserve_active or evict_oldest
         self._lock = threading.Lock()
         self._buckets: OrderedDict[str, deque[float]] = OrderedDict()
 
@@ -49,16 +54,16 @@ class GrantLimiter:
             horizon = now - self._window_s
             bucket = self._buckets.get(key)
             if bucket is None:
-                # In preserve-active mode, insertion order follows the last charge.
-                # A new key waits for space instead of resetting any active limit.
-                if self._preserve_active and len(self._buckets) >= self._max_keys:
-                    oldest = next(iter(self._buckets.values()))[-1]
-                    if oldest > horizon:
-                        return max(1, math.ceil(oldest - horizon))
+                if self._charge_order and len(self._buckets) >= self._max_keys:
+                    if self._preserve_active:
+                        oldest = next(iter(self._buckets.values()))[-1]
+                        if oldest > horizon:
+                            return max(1, math.ceil(oldest - horizon))
                     self._buckets.popitem(last=False)
                 bucket = self._buckets[key] = deque()
-                self._bound(horizon)
-            elif not self._preserve_active:
+                if not self._charge_order:
+                    self._bound(horizon)
+            elif not self._charge_order:
                 self._buckets.move_to_end(key)
             while bucket and bucket[0] <= horizon:
                 bucket.popleft()
@@ -66,7 +71,7 @@ class GrantLimiter:
                 oldest = bucket[len(bucket) - self.limit]
                 return max(1, math.ceil(oldest + self._window_s - now))
             bucket.append(now)
-            if self._preserve_active:
+            if self._charge_order:
                 self._buckets.move_to_end(key)
             return None
 

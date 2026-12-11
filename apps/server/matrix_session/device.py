@@ -4,9 +4,12 @@ import base64
 import hashlib
 import re
 import threading
+import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from weakref import WeakValueDictionary
+
+from .problems import ProblemError
 
 
 def installation_id(value: object) -> str:
@@ -42,7 +45,7 @@ class DeviceLocks:
         self._locks: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
 
     @contextmanager
-    def hold(self, *devices: str) -> Iterator[None]:
+    def hold(self, *devices: str, timeout_s: float = 25.0) -> Iterator[None]:
         # Strong references cover holders AND waiters. Idle entries disappear automatically.
         with self._guard:
             locks = []
@@ -52,6 +55,9 @@ class DeviceLocks:
                     lock = self._locks[device] = threading.Lock()
                 locks.append(lock)
         with ExitStack() as stack:
+            deadline = time.monotonic() + timeout_s
             for lock in locks:
-                stack.enter_context(lock)
+                if not lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
+                    raise ProblemError(503)
+                stack.callback(lock.release)
             yield
