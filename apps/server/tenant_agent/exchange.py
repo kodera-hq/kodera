@@ -1,15 +1,22 @@
-"""Atomic native-session admission (ADR-0027). Startup remains dark until A4."""
+"""Atomic native-session admission (ADR-0027). Startup remains dark until A4.
+
+IC-6: dedicated-realm suspension/removal queues asynchronous access_off delivery.
+The realm worker disables the user, ends sessions, revokes consents/offline grants
+and verifies the result. Shared-realm/default-community organisations skip realm
+disabling; Core/worker outages therefore carry no synchronous disable guarantee.
+"""
 
 import logging
-import time
+from time import time as wall_time
 from typing import Any
 
 from .assertion import Signer, SigningKeyError, SigningRefusedError, require_signable
 from .engines import EngineError
-from .state import DEVICE_ID, State
+from .state import DEVICE_ID, WATERMARK_RETENTION_S, State
 from .synapse import Synapse
 
 log = logging.getLogger("tenant_agent")
+# No negative-age tolerance: a backward wall-clock step makes the pull stale.
 PULL_MAX_AGE_S = 600
 
 
@@ -28,6 +35,7 @@ class Exchange:
             "iat",
             "device_id",
         }:
+            log.warning("exchange refused: invalid operation envelope")
             return {"status": "not-ready"}
         return self.admit(**{key: value for key, value in request.items() if key != "op"})
 
@@ -41,14 +49,17 @@ class Exchange:
         ):
             return {"status": "not-ready"}
         try:
-            # Publication is outer to State's durable-record lock. A2b and A3 must use this
-            # same gate for sign-out/deletion, so no admission can overtake either operation.
+            # Only local checks and publication hold the gate; HTTP must never stall revocations.
             with self.state.member_gate():
-                now = time.time()
+                now = wall_time()
                 last_pull = self.state.last_pull()
-                if not self.enabled or last_pull is None or now - last_pull > PULL_MAX_AGE_S:
+                if (
+                    not self.enabled
+                    or last_pull is None
+                    or not 0 <= now - last_pull <= PULL_MAX_AGE_S
+                ):
                     return {"status": "unavailable"}
-                if exp + 60 <= now:
+                if exp + 60 <= now or exp > now + WATERMARK_RETENTION_S:
                     return {"status": "not-ready"}
                 if not self.state.consume_jti(jti, exp, now=now):
                     return {"status": "replayed"}
@@ -65,15 +76,38 @@ class Exchange:
                     return {"status": "not-ready"}
                 localpart = user_id.removeprefix("@").split(":", 1)[0]
                 require_signable(localpart, sub)
-                if self.synapse.bound_user(sub) != user_id:
+                snapshot = members
+                erased = self.state.erased_accounts()
+
+            bound_user = self.synapse.bound_user(sub)
+            account = self.synapse.account(user_id) if bound_user == user_id else None
+
+            # A2b/A3 must use this gate for sign-out/deletion before final publication.
+            with self.state.member_gate():
+                now = wall_time()
+                last_pull = self.state.last_pull()
+                if (
+                    not self.enabled
+                    or last_pull is None
+                    or not 0 <= now - last_pull <= PULL_MAX_AGE_S
+                ):
+                    return {"status": "unavailable"}
+                watermark = self.state.watermark(device_id, now=now)
+                if watermark is not None and iat <= watermark + 30:
+                    return {"status": "signed-out", "watermark": watermark}
+                members = self.state.member_set()
+                # Compare the whole snapshot too: even a same-revision replacement fails closed.
+                if members is None or members != snapshot or self.state.erased_accounts() != erased:
+                    return {"status": "unavailable"}
+                if sub in members.inactive or sub in members.erased or user_id in erased:
+                    return {"status": "ended"}
+                if sub not in members.active or exp + 60 <= now:
+                    return {"status": "not-ready"}
+                if bound_user != user_id:
                     log.warning("exchange refused: missing or mismatched account binding")
                     return {"status": "not-ready"}
-                account = self.synapse.account(user_id)
                 if account is None or account.get("deactivated") is not False:
                     return {"status": "not-ready"}
-                now = time.time()
-                if not self.enabled or now - last_pull > PULL_MAX_AGE_S:
-                    return {"status": "unavailable"}
                 # Never initialise a lost ledger here: A3 must recover its devices first.
                 self.state.record_exchanged_device(
                     device_id,
@@ -87,7 +121,15 @@ class Exchange:
         except SigningRefusedError:
             log.warning("exchange refused: localpart signing rule")
             return {"status": "not-ready"}
-        except (EngineError, OSError, ValueError, TypeError, KeyError, SigningKeyError):
+        except (
+            EngineError,
+            OSError,
+            ValueError,
+            TypeError,
+            KeyError,
+            OverflowError,
+            SigningKeyError,
+        ):
             # No exception text: a provider's response or request could carry credentials.
             log.warning("exchange unavailable: lookup or durable state failure")
             return {"status": "unavailable"}

@@ -26,6 +26,7 @@ POLICY = "io.kodera.room.policy"
 OCCUPANCY = "io.kodera.room.occupancy"
 CONFIDENTIAL = "io.kodera.room.confidential"
 CONFIDENTIAL_ALGORITHMS = frozenset({"io.kodera.mls.v1", "m.megolm.v1.aes-sha2"})
+_ACCOUNT_RESPONSE_BYTES = 64 * 1024
 
 
 def livekit_room(room_id: str) -> str:
@@ -73,6 +74,12 @@ class Synapse:
         ok: tuple[int, ...] = (200,),
         timeout: float | None = None,
     ) -> tuple[int, Any]:
+        # Bound admission lookups without capping paginated membership/room responses.
+        bounded = method == "GET" and (
+            path == "/_matrix/client/v3/login"
+            or path.startswith("/_synapse/admin/v1/auth_providers/")
+            or path.startswith("/_synapse/admin/v2/users/")
+        )
         request = urllib.request.Request(  # noqa: S310 - the VM's own homeserver, from config
             self._url + path,
             data=None if body is None else json.dumps(body).encode(),
@@ -83,7 +90,9 @@ class Synapse:
             with self._opener.open(
                 request, timeout=self._timeout if timeout is None else min(self._timeout, timeout)
             ) as response:
-                raw = response.read()
+                raw = response.read(_ACCOUNT_RESPONSE_BYTES + 1) if bounded else response.read()
+                if bounded and len(raw) > _ACCOUNT_RESPONSE_BYTES:
+                    raise EngineError("synapse response exceeds size limit")
                 status = response.status
         except urllib.error.HTTPError as exc:  # an answer, redirects included: before URLError
             exc.close()  # its connection, which the error holds open otherwise
@@ -398,7 +407,7 @@ class Synapse:
             flows = [f for f in answer.get("flows", []) if f.get("type") == "m.login.sso"]
             providers = [p.get("id") for f in flows for p in f.get("identity_providers", [])]
             if len(providers) != 1 or not isinstance(providers[0], str):
-                log.warning("no account is made ahead of sign-in: sign-in providers %s", providers)
+                log.warning("no account is made ahead of sign-in: ambiguous sign-in providers")
                 return None
             self._sso_provider = providers[0]
         return self._sso_provider

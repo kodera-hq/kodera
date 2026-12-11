@@ -1,7 +1,9 @@
 """Bounded Unix RPC transport. A4 will wire the supervisor into the process lifecycle."""
 
 import contextlib
+import fcntl
 import json
+import logging
 import os
 import socket
 import socketserver
@@ -22,6 +24,7 @@ from .synapse import Synapse
 
 MAX_PAYLOAD = 8192
 FRAME_TIMEOUT_S = 2.0
+log = logging.getLogger("tenant_agent.exchange_socket")
 PeerCredentials = Callable[[socket.socket], int]
 
 
@@ -57,9 +60,13 @@ def _directory(path: Path) -> int:
     fd = os.open("/", os.O_RDONLY | os.O_DIRECTORY)
     try:
         for component in path.parent.parts[1:]:
-            with contextlib.suppress(FileExistsError):
-                os.mkdir(component, 0o750, dir_fd=fd)
-            child = os.open(component, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+            try:
+                child = os.open(component, flags, dir_fd=fd)
+            except FileNotFoundError:
+                with contextlib.suppress(FileExistsError):
+                    os.mkdir(component, 0o750, dir_fd=fd)
+                child = os.open(component, flags, dir_fd=fd)
             os.close(fd)
             fd = child
             info = os.fstat(fd)
@@ -93,15 +100,25 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         self.slots = threading.BoundedSemaphore(16)
         self.clients: set[socket.socket] = set()
         self.clients_lock = threading.Lock()
-        super().__init__(str(path), _Handler)
+        super().__init__(str(path), _Handler, bind_and_activate=False)
 
     def process_request(self, request: Any, client_address: Any) -> None:
         if not self.slots.acquire(blocking=False):
+            log.warning("exchange transport refused: worker capacity")
             self.shutdown_request(request)
             return
         with self.clients_lock:
             self.clients.add(request)
-        super().process_request(request, client_address)
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            with self.clients_lock:
+                self.clients.discard(request)
+            try:
+                request.close()
+            finally:
+                self.slots.release()
+            raise
 
     def process_request_thread(self, request: Any, client_address: Any) -> None:
         try:
@@ -113,7 +130,7 @@ class _Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         # socketserver's default traceback includes request context: never print it.
-        pass
+        log.warning("exchange transport unavailable: request handler failure")
 
 
 class _Handler(socketserver.BaseRequestHandler):
@@ -122,21 +139,26 @@ class _Handler(socketserver.BaseRequestHandler):
         peer: socket.socket = self.request
         try:
             if peer_uid(peer, server.hook) != server.uid:
+                log.warning("exchange transport refused: peer identity")
                 return
             deadline = time.monotonic() + server.frame_timeout
             size = struct.unpack("!I", _read(peer, 4, deadline))[0]
             # Unsigned fixed-width decoding cannot overflow; negative encodings exceed the cap.
             if not 1 <= size <= MAX_PAYLOAD:
+                log.warning("exchange transport refused: frame size")
                 return
             request = json.loads(_read(peer, size, deadline))
             if not isinstance(request, dict):
+                log.warning("exchange transport refused: frame shape")
                 return
             response = json.dumps(server.exchange.dispatch(request)).encode()
             if len(response) > MAX_PAYLOAD:
+                log.warning("exchange transport refused: response size")
                 return
             peer.settimeout(server.frame_timeout)
             peer.sendall(struct.pack("!I", len(response)) + response)
         except (OSError, ValueError, RecursionError, struct.error):
+            log.warning("exchange transport refused: unreadable frame")
             return
 
 
@@ -158,10 +180,20 @@ class SocketSupervisor:
         self._config: Config | None = None
         self._directory_fd: int | None = None
         self._inode: int | None = None
+        self._lock_fd: int | None = None
 
     def reconcile(self, config: Config) -> None:
         """Called by the future lifecycle owner when FL2 settings change; never starts itself."""
-        if config == self._config:
+        fields = (
+            "exchange_socket",
+            "exchange_signing_key",
+            "exchange_peer_uid",
+            "exchange_ledger_marker",
+            "matrix_server_name",
+        )
+        if self._config is not None and all(
+            getattr(config, field) == getattr(self._config, field) for field in fields
+        ):
             return
         self.stop()
         if not config.exchange_socket_configured:
@@ -179,29 +211,63 @@ class SocketSupervisor:
             raise ValueError("the ledger marker is required")
         directory = _directory(path)
         server = None
+        lock_fd = None
+        inode = None
         try:
+            # Keep the no-follow lock open for the listener's entire lifetime. Only its
+            # holder may reclaim a stale socket in this owner-controlled directory.
+            lock_fd = os.open(
+                path.name + ".lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600, dir_fd=directory
+            )
+            info = os.fstat(lock_fd)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_uid != os.geteuid()
+                or info.st_nlink != 1
+                or stat.S_IMODE(info.st_mode) & 0o077
+            ):
+                raise OSError("socket lock must be owner-controlled")
+            fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            try:
+                info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.geteuid():
+                    raise OSError("socket leaf must be an owned socket")
+                os.unlink(path.name, dir_fd=directory)
             exchange = Exchange(self.state, self.synapse, signer, marker)
             server = _Server(path, exchange, uid, self.credentials, self.frame_timeout)
-            self._inode = os.stat(path.name, dir_fd=directory, follow_symlinks=False).st_ino
-            # bind refuses an existing leaf; its directory permits no other writer.
+            server.server_bind()
+            inode = os.stat(path.name, dir_fd=directory, follow_symlinks=False).st_ino
             os.chmod(path.name, 0o660, dir_fd=directory)
+            server.server_activate()
+            thread = threading.Thread(
+                target=lambda: server.serve_forever(poll_interval=0.05), daemon=True
+            )
+            thread.start()
         except BaseException:
-            if server is not None:
-                server.server_close()
-                os.unlink(path.name, dir_fd=directory)
-            os.close(directory)
+            try:
+                if server is not None:
+                    server.server_close()
+                if inode is not None:
+                    info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+                    if info.st_ino == inode and stat.S_ISSOCK(info.st_mode):
+                        os.unlink(path.name, dir_fd=directory)
+            finally:
+                if lock_fd is not None:
+                    os.close(lock_fd)
+                os.close(directory)
             raise
         self._directory_fd, self._server, self._config = directory, server, config
-        self._thread = threading.Thread(
-            target=lambda: server.serve_forever(poll_interval=0.05), daemon=True
-        )
-        self._thread.start()
+        self._thread, self._lock_fd, self._inode = thread, lock_fd, inode
 
     def stop(self) -> None:
         server = self._server
         if server is None:
             return
-        server.exchange.enabled = False
+        with self.state.member_gate():
+            server.exchange.enabled = False
         server.shutdown()
         with server.clients_lock:
             for peer in server.clients:
@@ -211,12 +277,18 @@ class SocketSupervisor:
         if self._thread is not None:
             self._thread.join()
         directory = self._directory_fd
-        if directory is not None and self._config is not None:
-            path = self._config.exchange_socket
-            if path is not None:
-                with contextlib.suppress(FileNotFoundError):
-                    info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
-                    if info.st_ino == self._inode and stat.S_ISSOCK(info.st_mode):
-                        os.unlink(path.name, dir_fd=directory)
-            os.close(directory)
-        self._server = self._thread = self._config = self._directory_fd = self._inode = None
+        try:
+            if directory is not None and self._config is not None:
+                path = self._config.exchange_socket
+                if path is not None:
+                    with contextlib.suppress(FileNotFoundError):
+                        info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+                        if info.st_ino == self._inode and stat.S_ISSOCK(info.st_mode):
+                            os.unlink(path.name, dir_fd=directory)
+        finally:
+            if directory is not None:
+                os.close(directory)
+            if self._lock_fd is not None:
+                os.close(self._lock_fd)
+            self._server = self._thread = self._config = self._directory_fd = self._inode = None
+            self._lock_fd = None

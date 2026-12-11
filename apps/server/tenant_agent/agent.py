@@ -31,6 +31,7 @@ class Agent:
     ) -> None:
         self._api, self._handlers, self._state = api, handlers, state
         self.exchange_config = config
+        self._pending_commands: set[str] = set()
 
     def reapply(self) -> Outcome | None:
         outcome = self._handlers.reapply()
@@ -59,8 +60,13 @@ class Agent:
         """Process every command Core returns now. Returns how many were reported."""
         reported = 0
         commands = self._api.commands(self._handlers.kinds, wait_s)
-        if self.exchange_config is not None and self.exchange_config.exchange_socket_configured:
-            self._state.record_pull()
+        # A non-empty page may be truncated. Wait for an empty page before declaring
+        # membership current, and retain failures across turns while Core hides dispatches.
+        self._pending_commands.update(
+            str(command["command_id"])
+            for command in commands
+            if _COMMAND_ID.fullmatch(str(command.get("command_id", "")))
+        )
         for command in commands:
             command_id = str(command.get("command_id", ""))
             if not _COMMAND_ID.fullmatch(command_id):
@@ -74,13 +80,16 @@ class Agent:
                 except CommandGoneError:
                     log.info("command %s already has a terminal result", command_id)
                 reported += 1
+                self._pending_commands.discard(command_id)
                 continue
             try:
                 ack = self._api.ack(command_id)
             except CommandGoneError:
                 log.info("command %s is already terminal, cancelled or expired", command_id)
+                self._pending_commands.discard(command_id)
                 continue
             if ack.get("cancelled"):
+                self._pending_commands.discard(command_id)
                 continue
             payload = command.get("payload")
             if _expired(command):
@@ -98,4 +107,15 @@ class Agent:
                 log.info("command %s already has a terminal result", command_id)
             log.info("command %s %s: %s", command_id, command.get("kind"), outcome.status)
             reported += 1
+            self._pending_commands.discard(command_id)
+        if (
+            not commands
+            and not self._pending_commands
+            and self.exchange_config is not None
+            and self.exchange_config.exchange_socket_configured
+        ):
+            try:
+                self._state.record_pull()
+            except OSError:
+                log.warning("exchange bookkeeping unavailable: pull recording failed")
         return reported
