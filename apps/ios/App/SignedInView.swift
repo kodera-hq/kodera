@@ -334,7 +334,7 @@ struct SignedInView: View {
         case .hidden: "workspace.loading"
         case .loading: "workspace.loading"
         case .targetUnavailable: "workspace.unavailable"
-        case .loaded: "workspace.updated"
+        case .loaded: nil
         case let .unavailable(failure):
             switch failure {
             case .forbidden, .notFound: "workspace.unavailable"
@@ -372,7 +372,6 @@ struct SignedInView: View {
     private var workspaceSection: some View {
         VStack(alignment: .leading, spacing: KoderaTokens.Space.s4) {
             Text("workspace.title").font(NativeTypography.heading).accessibilityAddTraits(.isHeader)
-            Text("workspace.open_channel_hint").font(NativeTypography.caption).foregroundStyle(palette.ink2)
             if isRefreshingWorkspace {
                 ProgressView().accessibilityHidden(true)
             } else if hasWorkspaceFailure {
@@ -438,9 +437,6 @@ struct SignedInView: View {
                                 .font(NativeTypography.emphasis)
                                 .foregroundStyle(palette.ink)
                             Spacer(minLength: KoderaTokens.Space.s2)
-                            Text("workspace.open_channel_action")
-                                .font(NativeTypography.caption)
-                                .foregroundStyle(palette.accentInk)
                         }
                         .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12, alignment: .leading)
                         .contentShape(Rectangle())
@@ -452,9 +448,12 @@ struct SignedInView: View {
                     Spacer(minLength: KoderaTokens.Space.s2)
                 }
             }
-            Text(LocalizedStringKey(channel.kind == .text ? "workspace.channel_text" : "workspace.channel_audio"))
-                .font(NativeTypography.caption).foregroundStyle(palette.ink2)
-            Text(LocalizedStringKey(roomKey(channel.roomState))).font(NativeTypography.caption).foregroundStyle(palette.ink2)
+            if channel.kind == .audio {
+                Text("workspace.channel_audio").font(NativeTypography.caption).foregroundStyle(palette.ink2)
+            }
+            if let key = roomKey(channel.roomState) {
+                Text(LocalizedStringKey(key)).font(NativeTypography.caption).foregroundStyle(palette.ink2)
+            }
             if channel.lifecycle == .archived { Text("workspace.channel_archived").font(NativeTypography.caption).foregroundStyle(palette.ink3) }
         }
         .padding(KoderaTokens.Space.s3)
@@ -462,10 +461,11 @@ struct SignedInView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func roomKey(_ state: WorkspaceChannelRoomState) -> String {
+    /// A ready channel needs no line; only a channel that cannot open yet says so.
+    private func roomKey(_ state: WorkspaceChannelRoomState) -> String? {
         switch state {
         case .pending: "workspace.room_pending"
-        case .ready: "workspace.room_ready"
+        case .ready: nil
         case .failed: "workspace.room_failed"
         }
     }

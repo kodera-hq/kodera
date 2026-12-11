@@ -670,6 +670,7 @@ expect_clean() {
 for language in fr en; do
   fresh
   edit_json Resources/Localizable.xcstrings "d['strings']['fixture.copy'] = {'localizations': {lang: {'stringUnit': {'state': 'translated', 'value': 'Matrix' if lang == '$language' else 'Welcome'}} for lang in ('fr', 'en')}}"
+  printf 'let title = "fixture.copy"\n' > "$work/App/JargonFixture.swift"
   expect_refusal "release jargon integration ($language)" 1 "Localizable.xcstrings: fixture.copy ($language) uses \"Matrix\" [matrix]: Protocol name"
 done
 fresh
@@ -745,9 +746,59 @@ expect_refusal "a referenced key in a subdirectory the catalogue lacks" 1 \
 # The prefixes come from the catalogue: a new one is covered without editing the check.
 fresh; edit_json Resources/Localizable.xcstrings \
   'd["strings"]["signin.title"] = d["strings"]["brand.name"]'
-printf 'let k = "signin.missing"\n' > "$work/App/Sub.swift"
+printf 'let k = "signin.missing"\nlet t = "signin.title"\n' > "$work/App/Sub.swift"
 expect_refusal "a referenced key under a prefix new to the catalogue" 1 \
   "Localizable.xcstrings lacks signin.missing, referenced in App/"
+
+# ── dead keys (p0-copy R2) ─────────────────────────────────────────────────
+# Every Localizable key has a reference, release or DEBUG; a key nothing uses is refused.
+fresh; edit_json Resources/Localizable.xcstrings 'd["strings"]["fixture.unused"] = d["strings"]["brand.name"]'
+expect_refusal "a dead Localizable key" 1 \
+  "Localizable.xcstrings: fixture.unused is referenced nowhere in App/; delete the unused key"
+
+# Removing the last reference of a real key makes it dead: the rule reads the real tree too.
+fresh; python3 - "$work/App/SignedInView.swift" <<'PY_DEAD'
+import sys
+path = sys.argv[1]
+text = open(path, encoding="utf-8").read()
+assert text.count('"workspace.uncategorised"') == 1, "fixture expects one reference"
+open(path, "w", encoding="utf-8").write(text.replace('"workspace.uncategorised"', '"workspace.title"'))
+PY_DEAD
+expect_refusal "a real key whose last reference was removed" 1 \
+  "Localizable.xcstrings: workspace.uncategorised is referenced nowhere in App/; delete the unused key"
+
+# A key named only in a comment, or only inside an interpolated literal, is not referenced.
+fresh; edit_json Resources/Localizable.xcstrings 'd["strings"]["fixture.unused"] = d["strings"]["brand.name"]'
+printf '// "fixture.unused"\n/* let k = "fixture.unused" */\nlet n = 1\nlet s = "fixture.unused\\(n)"\n' > "$work/App/DeadFixture.swift"
+expect_refusal "a key named only in comments and an interpolation" 1 \
+  "Localizable.xcstrings: fixture.unused is referenced nowhere in App/; delete the unused key"
+
+# A DEBUG-only reference keeps a key alive (p0-jargonci §2.3); so does a release one.
+fresh; edit_json Resources/Localizable.xcstrings 'd["strings"]["fixture.unused"] = d["strings"]["brand.name"]'
+printf '#if DEBUG\nlet k = "fixture.unused"\n#endif\n' > "$work/App/DeadFixture.swift"
+expect_clean "a key referenced from DEBUG code only is not dead"
+
+fresh; edit_json Resources/Localizable.xcstrings 'd["strings"]["fixture.unused"] = d["strings"]["brand.name"]'
+printf 'let k = "fixture.unused"\n' > "$work/App/DeadFixture.swift"
+expect_clean "a key referenced from release code is not dead"
+
+# InfoPlist.xcstrings is outside the rule: its three keys have no Swift reference and still pass.
+fresh
+for key in NSBluetoothAlwaysUsageDescription NSLocalNetworkUsageDescription NSMicrophoneUsageDescription; do
+  if grep -rqF --include='*.swift' -e "\"$key\"" "$work/App"; then fail "$key gained a Swift reference; the InfoPlist case no longer proves the exemption"; fi
+done
+expect_clean "the three InfoPlist keys pass with no Swift reference"
+
+# p0-copy R5: the committed allowlist is empty, in canonical form, and the real catalogues still pass.
+python3 - "$here/jargon-allowlist.json" <<'PY_EMPTY' || fail "the committed jargon allowlist is not empty"
+import json, sys
+raw = open(sys.argv[1], "rb").read()
+data = json.loads(raw)
+assert data == {"format": "kodera-mobile-jargon-allowlist/1", "entries": []}, data
+assert raw == (json.dumps(data, ensure_ascii=False, indent=2) + "\n").encode(), raw
+PY_EMPTY
+fresh
+expect_clean "the real catalogues pass with an empty jargon allowlist"
 
 # ── fonts and licences ─────────────────────────────────────────────────────
 fresh; edit_plist Info.plist 'd["UIAppFonts"] = d["UIAppFonts"][:-1]'
@@ -1039,37 +1090,40 @@ with open(path, "w", encoding="utf-8") as destination:
 PY_ALLOWLIST
 }
 
-fresh; set_copy proximity.prepare en 'Upgrade to check in'
+fresh; set_copy proximity.voluntary_activate en 'Upgrade to check in'
 expect_refusal "an upgrade prompt in the English copy" 1 \
-  "Localizable.xcstrings: proximity.prepare (en) carries commercial wording (\"Upgrade\")$SOLD"
+  "Localizable.xcstrings: proximity.voluntary_activate (en) carries commercial wording (\"Upgrade\")$SOLD"
 
-fresh; set_copy proximity.prepare fr 'Passez à un abonnement'
+fresh; set_copy proximity.voluntary_activate fr 'Passez à un abonnement'
 expect_refusal "commercial wording in the French copy" 1 \
-  "Localizable.xcstrings: proximity.prepare (fr) carries commercial wording (\"abonnement\")$SOLD"
+  "Localizable.xcstrings: proximity.voluntary_activate (fr) carries commercial wording (\"abonnement\")$SOLD"
 
 fresh; set_copy session.no_organisation en 'See pricing on the web.'
 expect_refusal "a pricing pointer in the no-organisation copy" 1 \
   "Localizable.xcstrings: session.no_organisation (en) carries commercial wording (\"pricing\")$SOLD"
 
-fresh; set_copy proximity.description en 'Choose a plan to continue.'
+fresh; set_copy proximity.voluntary_pledge en 'Choose a plan to continue.'
 expect_refusal "plan wording in the copy" 1 \
-  "Localizable.xcstrings: proximity.description (en) carries commercial wording (\"plan\")$SOLD"
+  "Localizable.xcstrings: proximity.voluntary_pledge (en) carries commercial wording (\"plan\")$SOLD"
 
-fresh; set_copy proximity.description en 'Manage your subscription.'
+fresh; set_copy proximity.voluntary_pledge en 'Manage your subscription.'
 expect_refusal "subscription wording in the copy" 1 \
-  "Localizable.xcstrings: proximity.description (en) carries commercial wording (\"subscription\")$SOLD"
+  "Localizable.xcstrings: proximity.voluntary_pledge (en) carries commercial wording (\"subscription\")$SOLD"
 
-fresh; set_copy proximity.description fr 'Seulement 9 € par appareil.'
+fresh; set_copy proximity.voluntary_pledge fr 'Seulement 9 € par appareil.'
 expect_refusal "a price in the copy" 1 \
-  "Localizable.xcstrings: proximity.description (fr) states a price (\"9 €\")$SOLD"
+  "Localizable.xcstrings: proximity.voluntary_pledge (fr) states a price (\"9 €\")$SOLD"
 
-fresh; set_copy proximity.description en 'Only $4 each.'
+fresh; set_copy proximity.voluntary_pledge en 'Only $4 each.'
 expect_refusal "a dollar price in the copy" 1 \
-  "Localizable.xcstrings: proximity.description (en) states a price (\"\$4\")$SOLD"
+  "Localizable.xcstrings: proximity.voluntary_pledge (en) states a price (\"\$4\")$SOLD"
 
-fresh; edit_json Resources/Localizable.xcstrings 'd["strings"]["offer.checkout"] = d["strings"]["proximity.cancel"]'
-expect_refusal "a checkout key in the catalogue" 1 \
+# A new key nothing references is also dead (p0-copy R2): two findings, each asserted.
+fresh; edit_json Resources/Localizable.xcstrings 'd["strings"]["offer.checkout"] = d["strings"]["brand.name"]'
+expect_refusal "a checkout key in the catalogue" 2 \
   "Localizable.xcstrings: offer.checkout carries commercial wording (\"checkout\")$SOLD"
+expect_refusal "the unreferenced checkout key is also dead" 2 \
+  "Localizable.xcstrings: offer.checkout is referenced nowhere in App/; delete the unused key"
 
 fresh; edit_plist Info.plist 'd["NSHumanReadableCopyright"] = "Premium features available"'
 expect_refusal "commercial wording in Info.plist" 1 "Info.plist carries commercial wording (\"Premium\")$SOLD"
@@ -1391,6 +1445,6 @@ fresh
 expect_clean "the copy passes again once restored"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=160
+expected_cases=168
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

@@ -4,7 +4,10 @@
 Xcode does not fail a build on any of these, and each ships silently:
 
 - generated tokens edited by hand, or regenerated from an unqualified producer;
-- an untranslated string, or a key the code references that the catalogue lacks;
+- an untranslated string, a key the code references that the catalogue lacks,
+  or a Localizable.xcstrings key that no App/ string literal references, in
+  release or DEBUG code (a dead key; InfoPlist.xcstrings keys are referenced by
+  Info.plist and checked against it instead);
 - a font file that drifted from its manifest, or one that is not registered;
 - a missing font licence notice;
 - an Info.plist that opens a callback scheme (CFBundleURLTypes), relaxes
@@ -718,6 +721,12 @@ def findings(root):
     used = {literal for literal in (references or {}) if key_shape.fullmatch(literal)}
     for key in sorted(used - set(strings)):
         errors.append(f"Localizable.xcstrings lacks {key}, referenced in App/")
+    # Dead keys (p0-copy R2): every Localizable key has at least one reference, release or DEBUG, as the
+    # jargon lexer defines it (p0-jargonci §2.3): a complete string literal in code, never a comment.
+    # InfoPlist.xcstrings is outside this rule: Info.plist, not Swift, names its keys (checked below).
+    if references is not None:
+        for key in sorted(set(strings) - set(references)):
+            errors.append(f"Localizable.xcstrings: {key} is referenced nowhere in App/; delete the unused key")
 
     try:
         info = plistlib.loads(read_bytes(app / "Info.plist"))

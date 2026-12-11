@@ -1009,14 +1009,6 @@ struct ChannelConversationView: View {
                 }
             }
 
-            if model.scope.kind == .audio {
-                Text("conversation.companion_audio_badge")
-                    .font(NativeTypography.caption)
-                    .foregroundStyle(palette.tag2Fg)
-                    .padding(.horizontal, KoderaTokens.Space.s3)
-                    .padding(.vertical, KoderaTokens.Space.s1)
-                    .background(palette.tag2Bg, in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.full))
-            }
             if !model.scope.channelTopic.isEmpty {
                 Text(verbatim: model.scope.channelTopic)
                     .font(NativeTypography.caption)

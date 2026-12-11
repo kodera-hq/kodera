@@ -48,9 +48,9 @@
 	<key>MinimumOSVersion</key>
 	<string>16.0</string>
 	<key>NSBluetoothAlwaysUsageDescription</key>
-	<string>Discover nearby workspace members only during a check-in you start.</string>
+	<string>Kodera uses Bluetooth to find workspace members near you, only while Around me is on.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Discover workspace check-ins on your local network only while you participate.</string>
+	<string>To find workspace members on the same Wi-Fi, only while Around me is on.</string>
 	<key>NSBonjourServices</key>
 	<array>
 		<string>_kodera-prox._udp</string>

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- The app speaks the member's language instead of the engineers': French and English copy now says "Salons" / "Channels", "Espace" / "Workspace", "Autour de moi" / "Around me" and "Vous" / "You" everywhere, and no longer shows words such as Matrix, BLE, LAN, peers, room or token. The channel list drops the "Tap an active channel…" line, the "Open" label (the whole row opens the channel), "Text channel" under every channel, "Room linked" and the "Organisation information updated." status; a voice channel still says "Voice channel". A conversation no longer shows the companion-audio badge. Around me no longer shows the "Ready" badge or the "BLE" and "Workspace" badges on each person; "Same network" stays. The Bluetooth and local network permission prompts explain the feature in plain words. Unused copy was removed from the catalogue, and the resource check now refuses any catalogue key that no code uses and any technical word in member copy, with no exception left in its allowlist.
+
 - Trying again during a slow workspace load now starts a fresh attempt. Channel refresh recovers after a temporary failure, loading indicators restart when returning to the app, and spoken updates explain longer waits.
 
 - Workspace loading and setup now have a full-screen explanation with Sign out always visible. Returning to the app keeps the channel list in place while access is checked again. Around me offers one shared #proximity action only when that channel exists; people no longer have misleading message or call buttons.
