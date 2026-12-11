@@ -4,11 +4,11 @@ import XCTest
 
 /// Verifies byte-level parity between `KoderaDomain` mobile FFI models/codecs and `packages/kodera-rs/vectors/mobile-ffi-v1.txt`.
 final class MobileFfiVectorTests: XCTestCase {
-    private func sharedVectors() throws -> [String: String] {
+    private func sharedVectors(_ filename: String = "mobile-ffi-v1") throws -> [String: String] {
         var url = URL(fileURLWithPath: #filePath)
         for _ in 0..<7 { url.deleteLastPathComponent() }
         let contents = try String(
-            contentsOf: url.appendingPathComponent("packages/kodera-rs/vectors/mobile-ffi-v1.txt"),
+            contentsOf: url.appendingPathComponent("packages/kodera-rs/vectors/\(filename).txt"),
             encoding: .utf8
         )
         var pairs: [String: String] = [:]
@@ -277,5 +277,142 @@ final class MobileFfiVectorTests: XCTestCase {
         XCTAssertThrowsError(try customBridge.invoke(KoderaFfiPacket(payload: Data("{\"op\":\"replay\"}".utf8)))) {
             XCTAssertEqual($0 as? KoderaMobileFfiError, .replayDetected)
         }
+    }
+}
+
+extension MobileFfiVectorTests {
+    func testEveryVaultV2Vector() throws {
+        let vectors = try sharedVectors("mobile-vault-v2")
+        var covered = Set<String>()
+        func value(_ key: String) throws -> String {
+            covered.insert(key)
+            return try XCTUnwrap(vectors[key], key)
+        }
+        func hex(_ key: String) throws -> Data { try KoderaMobileFfiBridge.decodeHex(value(key)) }
+        func json(_ key: String) throws -> Data { try Data(value(key).utf8) }
+
+        let issuer = try value("issuer"), installation = try value("installation_id")
+        let alice = try VaultAccount(serverName: value("server_name"), userId: value("user_id"))
+        let bob = try VaultAccount(serverName: value("server_name_2"), userId: value("user_id_2"))
+        let key = try hex("public_fixture_vault_v2_material")
+        var entry = try IssuerVaultEntry(issuer: issuer, installationId: installation)
+        var withoutId = try IssuerVaultEntry(issuer: issuer, installationId: nil)
+        for (account, suffix, recordName, sealedName) in [
+            (alice, "", "session_record_json", "vault_sealed_kdv2_hex"),
+            (bob, "_2", "session_record_notifications_json", "vault_sealed_notifications_kdv2_hex")
+        ] {
+            let plain = try MatrixSessionRecord.decode(json(recordName)).encoded()
+            let nonce = try hex("public_fixture_vault_v2_nonce" + suffix)
+            XCTAssertEqual(try Kdv2SessionVaultCodec.aad(issuer: issuer, account: account), try hex("vault_v2_aad" + suffix + "_hex"))
+            let sealed = try Kdv2SessionVaultCodec.seal(plain, issuer: issuer, account: account, key: key, nonce: nonce)
+            XCTAssertEqual(sealed, try hex(sealedName))
+            XCTAssertEqual(try Kdv2SessionVaultCodec.open(sealed, issuer: issuer, account: account, key: key), plain)
+            try entry.insert(sealed, for: account)
+            if account == alice {
+                try withoutId.insert(sealed, for: account)
+                XCTAssertEqual(plain, try hex("vault_v2_plaintext_hex"))
+            }
+        }
+        for (actual, name) in [(entry, "issuer_entry_json"), (withoutId, "issuer_entry_without_installation_id_json")] {
+            let expected = try json(name)
+            XCTAssertEqual(try actual.encoded(), expected)
+            XCTAssertEqual(try IssuerVaultEntry.decode(expected).sessions, actual.sessions)
+        }
+
+        let org = try value("migration_kdv1_organisation"), device = try value("migration_kdv1_device_id")
+        let oldKey = try hex("migration_kdv1_material"), newKey = try hex("migration_kdv2_material")
+        let migrated = try Kdv2SessionVaultCodec.migrate(hex("migration_kdv1_sealed_hex"), organisationId: org, deviceId: device,
+            legacyKey: oldKey, issuer: issuer, account: alice, key: newKey, nonce: hex("migration_kdv2_nonce"))
+        XCTAssertEqual(migrated, try hex("migration_expected_kdv2_hex"))
+        XCTAssertEqual(try Kdv2SessionVaultCodec.open(migrated, issuer: issuer, account: alice, key: newKey), try hex("migration_plaintext_hex"))
+        for prefix in ["migration_v1_session_", "migration_escaped_v1_session_"] {
+            let plain = try json(prefix + "json")
+            let old = try Kdv1SessionVaultCodec.seal(organisationId: org, deviceId: device, keyData: oldKey,
+                nonceData: hex(prefix + "kdv1_nonce"), plaintext: plain)
+            XCTAssertEqual(old, try hex(prefix + "kdv1_sealed_hex"))
+            let timestamp = try XCTUnwrap(UInt64(value(prefix + "issued_at_ms")))
+            let sealed = try Kdv2SessionVaultCodec.migrate(old, organisationId: org, deviceId: device, legacyKey: oldKey,
+                issuer: issuer, account: alice, key: newKey, issuedAtMs: timestamp, nonce: hex(prefix + "kdv2_nonce"))
+            XCTAssertEqual(sealed, try hex(prefix + "expected_kdv2_hex"))
+            let opened = try Kdv2SessionVaultCodec.open(sealed, issuer: issuer, account: alice, key: newKey)
+            XCTAssertEqual(opened, try json(prefix + "expected_record_json"))
+            if prefix.contains("escaped") {
+                let record = try MatrixSessionRecord.decode(opened)
+                XCTAssertEqual(record.accessToken, try value("migration_escaped_v1_access_token"))
+                XCTAssertEqual(record.refreshToken, try value("migration_escaped_v1_refresh_token"))
+            }
+        }
+        for name in ["refused_kdv0_hex", "refused_kdv3_hex", "refused_truncated_hex", "migration_kdv1_sealed_hex"] {
+            let bad = try hex(name)
+            XCTAssertThrowsError(try Kdv2SessionVaultCodec.open(bad, issuer: issuer, account: alice, key: key))
+        }
+        for name in ["no_host", "userinfo", "uppercase_host", "http_non_loopback"] {
+            let bad = try value("refused_issuer_" + name)
+            XCTAssertThrowsError(try IssuerVaultEntry(issuer: bad, installationId: nil))
+        }
+        let badId = try value("refused_noncanonical_installation_id"), badHost = try value("refused_server_name_bad_ipv6")
+        XCTAssertThrowsError(try IssuerVaultEntry(issuer: issuer, installationId: badId))
+        XCTAssertThrowsError(try VaultAccount(serverName: badHost, userId: "@a:" + badHost))
+        XCTAssertNoThrow(try IssuerVaultEntry(issuer: value("admitted_dev_loopback_issuer"), installationId: nil))
+        let sealed = try XCTUnwrap(entry.sessions[alice])
+        let otherUser = try VaultAccount(serverName: alice.serverName, userId: "@other:" + alice.serverName)
+        for (iss, acct) in [(issuer + "/other", alice), (issuer, bob), (issuer, otherUser)] {
+            XCTAssertThrowsError(try Kdv2SessionVaultCodec.open(sealed, issuer: iss, account: acct, key: key))
+        }
+        for i in [4, 16, sealed.count - 1] {
+            var tampered = sealed
+            tampered[i] ^= 1
+            XCTAssertThrowsError(try Kdv2SessionVaultCodec.open(tampered, issuer: issuer, account: alice, key: key))
+        }
+        XCTAssertEqual(covered.count, 52)
+        XCTAssertEqual(covered, Set(vectors.keys))
+    }
+
+    func testVaultJSONAdmission() throws {
+        let fixture = try sharedVectors("mobile-vault-v2")
+        for server in ["[1:00000::2]", "[::ffff:192.168.01.1]", "[::1]:00080"] {
+            XCTAssertThrowsError(try VaultAccount(serverName: server, userId: "@a:" + server))
+        }
+        for server in ["[::1]:65535", "[::ffff:192.168.0.1]"] {
+            XCTAssertNoThrow(try VaultAccount(serverName: server, userId: "@a:" + server))
+        }
+        let record = try XCTUnwrap(fixture["session_record_json"])
+        for bad in [" " + record, record.replacingOccurrences(of: "https://", with: "http://"),
+                    record.replacingOccurrences(of: "fixture-pusher-a", with: "fixture-pusher-b"),
+                    record.replacingOccurrences(of: "app", with: "admin"),
+                    record.replacingOccurrences(of: "app", with: #"\u0061pp"#)] {
+            XCTAssertThrowsError(try MatrixSessionRecord.decode(Data(bad.utf8)))
+        }
+        let account = try VaultAccount(serverName: XCTUnwrap(fixture["server_name"]), userId: XCTUnwrap(fixture["user_id"]))
+        let old = try XCTUnwrap(fixture["migration_v1_session_json"])
+        func parse(_ json: String) throws -> MatrixSessionRecord {
+            try MatrixSessionRecord.fromPersistedSession(Data(json.utf8), account: account, issuedAtMs: 1)
+        }
+        XCTAssertNoThrow(try parse(" " + old.replacingOccurrences(of: "https", with: #"\u0068ttps"#)))
+        for replacement in [#""version":1,"\u0076ersion":1"#, #""version":1,"x":"\u06q8""#] {
+            XCTAssertThrowsError(try parse(old.replacingOccurrences(of: #""version":1"#, with: replacement)))
+        }
+    }
+}
+
+extension MobileFfiVectorTests {
+    func testVaultEntryLimitsRejectReplacementWithoutChangingTheEntry() throws {
+        let issuer = "https://id.test"
+        func account(_ n: Int) throws -> VaultAccount { try VaultAccount(serverName: "a.test", userId: "@u\(n):a.test") }
+        let smallest = Data("KDV2".utf8) + Data(repeating: 0, count: 29)
+        let largest = smallest + Data(repeating: 0, count: Kdv1SessionVaultCodec.maxPlaintextByteCount - 1)
+        var entry = try IssuerVaultEntry(issuer: issuer, installationId: nil)
+        for i in 0..<64 { try entry.insert(smallest, for: account(i)) }
+        XCTAssertThrowsError(try entry.insert(smallest, for: account(64)))
+        for i in 0..<7 { try entry.insert(largest, for: account(i)) }
+        let length = try entry.encoded().count
+        let extra = (4 * 1024 * 1024 - length) / 2
+        let last = smallest + Data(repeating: 0, count: extra)
+        try entry.insert(last, for: account(7))
+        let encoded = try entry.encoded()
+        XCTAssertTrue((4 * 1024 * 1024 - 1...4 * 1024 * 1024).contains(encoded.count))
+        XCTAssertThrowsError(try entry.insert(last + Data([0]), for: account(7)))
+        XCTAssertThrowsError(try entry.withInstallationId("AAECAwQFBgcICQoLDA0ODw"))
+        XCTAssertEqual(try entry.encoded(), encoded)
     }
 }

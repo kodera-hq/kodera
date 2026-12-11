@@ -60,7 +60,8 @@ public struct KeychainTokenStore: TokenStore {
         let status = SecItemCopyMatching(request as CFDictionary, &result)
         if status == errSecItemNotFound { return nil }
         guard status == errSecSuccess else { throw .keychain(status) }
-        return result as? Data
+        guard let data = result as? Data else { throw .keychain(errSecDecode) }
+        return data
     }
 
     /// Updates the item in place, and adds it only when there is none: a rotated grant never passes
@@ -71,6 +72,13 @@ public struct KeychainTokenStore: TokenStore {
         guard updated == errSecItemNotFound else { throw .keychain(updated) }
         let added = SecItemAdd(addAttributes(data) as CFDictionary, nil)
         guard added == errSecSuccess else { throw .keychain(added) }
+    }
+
+    static func wipeService(_ service: String) throws(TokenStoreFailure) {
+        var request = Self(service: service).query
+        request.removeValue(forKey: kSecAttrAccount as String)
+        let status = SecItemDelete(request as CFDictionary)
+        guard status == errSecSuccess || status == errSecItemNotFound else { throw .keychain(status) }
     }
 
     public func wipe() throws(TokenStoreFailure) {

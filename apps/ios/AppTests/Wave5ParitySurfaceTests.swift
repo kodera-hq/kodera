@@ -579,6 +579,21 @@ final class Wave5ParitySurfaceTests: XCTestCase {
         await activeConv.retryFailedMessage(transactionId: failedTransaction)
         XCTAssertTrue(activeConv.messages.isEmpty)
 
+        let account = try VaultAccount(serverName: "atelier.kodera.test", userId: "@\(oidcSubject):atelier.kodera.test")
+        let device = try XCTUnwrap(defaults.string(forKey: "io.kodera.app.session.vault_device_id"))
+        let binding = SessionVaultBinding(issuer: "https://auth.kodera.test/realms/atelier", account: account,
+                                          organisationId: orgId, deviceId: device)
+        let beforeSwitch = try vault.open(binding)
+        XCTAssertNotNil(beforeSwitch.session)
+        authority.workspace = .loaded(WorkspaceSnapshot(organisationId: "00000000-0000-4000-8000-000000000002",
+            state: snapshot.state, setup: snapshot.setup, canInitialise: false, id: nil, categories: [], uncategorisedChannels: []))
+        channelsLoader.onChange(authority)
+        authority.workspace = .loaded(snapshot)
+        channelsLoader.onChange(authority)
+        let afterSwitch = try vault.open(binding)
+        XCTAssertEqual(beforeSwitch.installationId, afterSwitch.installationId)
+        XCTAssertEqual(afterSwitch.session?.deviceId, beforeSwitch.session?.deviceId)
+
         // Register payload-free push wakeup and verify strict 4-key JSON body (`platform: "ios"`, no `surface`).
         let pushDeviceId = "01935800-0000-7000-8000-000000000777"
         try await model.registerPushWakeup(

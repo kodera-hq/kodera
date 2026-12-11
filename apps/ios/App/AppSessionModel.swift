@@ -92,6 +92,9 @@ final class AppSessionModel: ObservableObject {
     /// `stopObservingSessionEnds()` ends the queue, or the model goes away. No other task is started for them.
     private(set) var sessionEndObservation: Task<Void, Never>?
     private var sessionEndListenerRegistered = false
+    private static let wipeIssuerKey = "io.kodera.app.session.vault_wipe_issuer"
+    private var vaultIssuer: String?
+    private var vaultSubject: String?
     private var activeVaultOrganisationId: String?
     private var registeredPushDeviceId: String?
     private(set) var nativeCalls: NativeVoIPRuntime?
@@ -187,18 +190,19 @@ final class AppSessionModel: ObservableObject {
             self?.workspace = state.workspace
             if let self, case let .loaded(snapshot) = state.workspace {
                 if let previousOrg = self.activeVaultOrganisationId, previousOrg != snapshot.organisationId {
-                    let retiringFence = self.rotateSessionFence()
+                    self.rotateSessionFence()
                     self.closeChannel()
                     self.activeMatrixSession = nil
+                    self.defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
+                    self.registeredPushDeviceId = nil
+                }
+                if self.activeVaultOrganisationId != snapshot.organisationId {
                     self.activeVaultOrganisationId = snapshot.organisationId
-                    if !self.wipeSessionVaultAndDeviceIds(invalidating: retiringFence) {
-                        self.channels.closeReads()
-                        self.core = nil
-                        self.phase = .signedOut
-                        return
+                    if let binding = self.vaultBinding(), binding.organisationId == snapshot.organisationId {
+                        // First workspace open migrates even if no conversation is opened.
+                        // A storage failure is retried before a Matrix transport can start.
+                        _ = try? self.sessionVault.open(binding)
                     }
-                } else {
-                    self.activeVaultOrganisationId = snapshot.organisationId
                 }
             }
             if let self, let conversation = self.activeConversation {
@@ -337,7 +341,7 @@ final class AppSessionModel: ObservableObject {
             defaults.removeObject(forKey: Self.vaultDeviceIdDefaultsKey)
             defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
             do {
-                try sessionVault.wipe()
+                try retryVaultWipe()
                 vaultUnwiped = false
                 defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
             } catch {
@@ -364,11 +368,13 @@ final class AppSessionModel: ObservableObject {
         let result: Result<Session?, SessionNotWiped>
         do throws(SessionNotWiped) { result = .success(try await service.resume()) }
         catch { result = .failure(error) }
+        let subject: String?
+        if case .success(.some) = result { subject = await service.authenticatedSubject() } else { subject = nil }
         let failed: Bool
         if case .failure = result { failed = true } else { failed = false }
         channels.completeAuthentication(context, failed: failed, notWiped: failed) {
             switch result {
-            case let .success(.some(session)): enter(session)
+            case let .success(.some(session)): enter(session, subject: subject)
             case .success(.none): phase = .signedOut
             case .failure: break // The coordinator synchronously emitted the distinct wipe-required effect.
             }
@@ -382,7 +388,7 @@ final class AppSessionModel: ObservableObject {
         let hasTerminalNotWiped = channels.terminalStrength == .signedOutNotWiped || noticeKey == "session.not_wiped"
         if hasUnwipedVault || hasTerminalNotWiped {
             do {
-                try sessionVault.wipe()
+                try retryVaultWipe()
                 vaultUnwiped = false
                 defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
             } catch {
@@ -412,6 +418,8 @@ final class AppSessionModel: ObservableObject {
             do throws(SignInFailure) {
                 result = .success(try await service.signIn(issuer: issuer, prompt: prompt, attempt: attempt))
             } catch { result = .failure(error) }
+            let subject: String?
+            if case .success = result { subject = await service.authenticatedSubject() } else { subject = nil }
             // A Cancel still waiting for the service's answer decides first: a true answer always wins for
             // its ticket, even when the attempt ended with another failure while the Cancel was in flight.
             if signInAttempt === attempt, isCancellingSignIn, let pendingCancel = signInCancelTask {
@@ -434,7 +442,7 @@ final class AppSessionModel: ObservableObject {
                 // A completion from an invalidated or superseded ticket changes nothing on screen.
                 guard current else { return }
                 switch result {
-                case let .success(session): enter(session)
+                case let .success(session): enter(session, subject: subject)
                 case .failure(.sessionNotWiped): break // Already mapped through the coordinator's terminal reducer.
                 case let .failure(failure):
                     guard let notice = Self.notice(for: failure) else { return }
@@ -743,11 +751,8 @@ final class AppSessionModel: ObservableObject {
         let matrixTransport = activeMatrixTransport
         var matrixSessionToLogout = activeMatrixSession
         if matrixSessionToLogout == nil,
-           let orgId = activeVaultOrganisationId ?? channels.loadedOrganisation?.id,
-           let vaultDeviceId = defaults.string(forKey: Self.vaultDeviceIdDefaultsKey),
-           let rawVault = try? sessionVault.open(organisationId: orgId, deviceId: vaultDeviceId),
-           let decoded = try? PersistedMatrixSession.decodeVaultData(rawVault) {
-            matrixSessionToLogout = decoded
+           let binding = vaultBinding(), let restored = try? persistedSession(binding) {
+            matrixSessionToLogout = restored
         }
         activeMatrixTransport = nil
         activeMatrixSession = nil
@@ -912,19 +917,27 @@ final class AppSessionModel: ObservableObject {
         failedSends = FailedSendStore(fence: activeSessionFence)
     }
 
+    private func retryVaultWipe() throws {
+        let issuer = defaults.string(forKey: Self.wipeIssuerKey) ?? vaultIssuer
+        try sessionVault.retireAndWipe(issuer: issuer) {}
+        defaults.removeObject(forKey: Self.wipeIssuerKey)
+    }
+
     @discardableResult
     private func wipeSessionVaultAndDeviceIds(invalidating retiringFence: SessionFence? = nil) -> Bool {
         defaults.removeObject(forKey: Self.vaultDeviceIdDefaultsKey)
         defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
         registeredPushDeviceId = nil
         do {
-            try sessionVault.retireAndWipe {
+            try sessionVault.retireAndWipe(issuer: vaultIssuer) {
                 retiringFence?.invalidate()
             }
+            defaults.removeObject(forKey: Self.wipeIssuerKey)
             vaultUnwiped = false
             defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
             return true
         } catch {
+            defaults.set(vaultIssuer, forKey: Self.wipeIssuerKey)
             vaultUnwiped = true
             defaults.set(true, forKey: Self.vaultUnwipedDefaultsKey)
             sessionNotWiped()
@@ -944,6 +957,23 @@ final class AppSessionModel: ObservableObject {
         return minted
     }
 
+    private func vaultBinding() -> SessionVaultBinding? {
+        guard let issuer = core?.session.issuer, let subject = vaultSubject,
+              let org = channels.loadedOrganisation, let origin = configuration.coreApiOrigin,
+              let domain = MatrixRoomClient.deriveMatrixDomain(fromCoreApiOrigin: origin, loopback: AppConfiguration.loopback),
+              let deviceId = loadOrMintVaultDeviceId() else { return nil }
+        let server = "\(org.slug.lowercased()).\(domain.lowercased())"
+        guard let account = try? VaultAccount(serverName: server, userId: "@\(subject):\(server)") else { return nil }
+        return SessionVaultBinding(issuer: issuer, account: account, organisationId: org.id, deviceId: deviceId)
+    }
+
+    private func persistedSession(_ binding: SessionVaultBinding) throws -> PersistedMatrixSession? {
+        guard let record = try sessionVault.open(binding).session else { return nil }
+        guard record.role == .app else { throw MatrixClientFailure.protocolViolation }
+        return try PersistedMatrixSession(homeserverOrigin: record.homeserverOrigin, serverName: binding.account.serverName,
+            userId: binding.account.userId, deviceId: record.deviceId, accessToken: record.accessToken, refreshToken: record.refreshToken)
+    }
+
     private func makeProductionConversationTransport(
         scope: ChannelConversationScope,
         fence: SessionFence
@@ -957,9 +987,11 @@ final class AppSessionModel: ObservableObject {
                   fromCoreApiOrigin: coreOrigin,
                   loopback: AppConfiguration.loopback
               ),
-              let vaultDeviceId = loadOrMintVaultDeviceId() else {
+              let binding = vaultBinding(), binding.organisationId == org.id else {
             return nil
         }
+        let restored: Data?
+        do { restored = try persistedSession(binding)?.encodeVaultData() } catch { return nil }
         let vault = sessionVault
         let ssoAuthorizer: MatrixSsoAuthorizer
         if let authorizerFactory = matrixSsoAuthorizerFactory {
@@ -980,7 +1012,7 @@ final class AppSessionModel: ObservableObject {
             organisationId: scope.organisationId,
             organisationSlug: org.slug,
             matrixDomain: matrixDomain,
-            vaultDeviceId: vaultDeviceId,
+            vaultDeviceId: binding.deviceId,
             expectedSubjectProvider: { () async throws(MatrixClientFailure) -> String in
                 try fence.checkActive()
                 guard let sub = await service.authenticatedSubject(),
@@ -991,18 +1023,10 @@ final class AppSessionModel: ObservableObject {
                 return sub
             },
             ssoAuthorizer: ssoAuthorizer,
-            loadVault: { orgId, devId in
-                guard !fence.isInvalidated else { return nil }
-                return try? vault.open(organisationId: orgId, deviceId: devId)
-            },
-            saveVault: { (orgId: String, devId: String, plaintext: Data) throws(MatrixClientFailure) -> Bool in
+            loadVault: { _, _ in fence.isInvalidated ? nil : restored },
+            saveVault: { (_, _, plaintext: Data) throws(MatrixClientFailure) -> Bool in
                 do {
-                    return try vault.sealIfActive(
-                        organisationId: orgId,
-                        deviceId: devId,
-                        plaintext: plaintext,
-                        isActive: { !fence.isInvalidated }
-                    ) != nil
+                    return try vault.sealIfActive(plaintext, binding: binding, isActive: { !fence.isInvalidated })
                 } catch {
                     throw MatrixClientFailure.protocolViolation
                 }
@@ -1019,7 +1043,11 @@ final class AppSessionModel: ObservableObject {
         return transport
     }
 
-    private func enter(_ session: Session) {
+    private func enter(_ session: Session, subject: String?) {
+        vaultIssuer = session.issuer
+        vaultSubject = subject
+        activeVaultOrganisationId = nil
+        activeMatrixSession = nil
         sessionEpoch.advance()
         // A new session never starts with failed sends, whatever path ended the previous one, and nothing of the
         // previous one can write into it: its fence rotates, which releases the previous store for good and

@@ -984,7 +984,7 @@ public struct KoderaMobileFfiBridge: PacketDispatcher {
     }
 }
 
-private enum FfiJsonValue: Equatable, Sendable {
+enum FfiJsonValue: Equatable, Sendable {
     case object([String: FfiJsonValue])
     case array([FfiJsonValue])
     case string(String)
@@ -1016,7 +1016,7 @@ private enum FfiJsonValue: Equatable, Sendable {
 
 /// Strict RFC 8259 JSON parser matching `kodera_rs::mobile_ffi::StrictFfiJson`, rejecting duplicate
 /// keys at every object depth (including `\uXXXX` escapes), trailing tokens, and malformed UTF-8.
-private struct StrictFfiJson {
+struct StrictFfiJson {
     static let maxDepth = 16
 
     private let bytes: [UInt8]
