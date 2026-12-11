@@ -1951,7 +1951,6 @@ def test_partial_batch_sub_budget_rotates_under_existing_gate_without_reacquirin
     assert [t["user"] for t in targets[:2]] == [q2, q1]
     assert targets[1]["offset"] == 160
     clock[0] = 0.0
-    monkeypatch.setattr(s.rig.state, "member_gate", real_gate)
     monkeypatch.setattr(s.rig.synapse, "devices", real_devices)
     assert s.runner.run()
     assert not s.devices[q2] and not s.pushers[q2]
@@ -2007,7 +2006,6 @@ def test_partial_batch_deadline_expiry_during_offset_write_still_rotates(swept, 
     assert targets[1]["offset"] == 16
     clock[0] = 0.0
     monkeypatch.setattr(s.rig.synapse, "devices", real_devices)
-    monkeypatch.setattr(s.rig.state, "keep_sweep_work", real_keep)
     assert s.runner.run()
     assert not s.devices[q2] and not s.pushers[q2]
 
@@ -2030,7 +2028,7 @@ def test_enrollment_lead_slot_cursor_threshold_distinguishes_quarter_from_half_t
     s.rig.state.stamp_resweep(bad)
     s.control.now += 170
     s.runner.admin_call_timeout = 10.0
-    s.runner.pass_budget = 20.0
+    s.runner.deadline_s = 20.0
     s.rig.state.keep_sweep_work({"blocked": True, "recovery": None, "targets": []})
 
     clock = [0.0]
