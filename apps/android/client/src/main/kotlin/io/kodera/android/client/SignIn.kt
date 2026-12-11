@@ -91,11 +91,17 @@ class AcceptedOwner internal constructor(val session: Session, internal val serv
 
 /**
  * One owner's forced refresh: its [accessToken], and the ID token the provider issued with it. The
- * grant recording that ID token is already persisted. [takeIdToken] returns it once, from any thread;
- * every later call returns null, as does a refresh that brought none. Secret.
+ * grant recording that ID token is already persisted. [takeIdToken] returns it once, from any thread,
+ * and only while [owner] is still the service's live owner; every later call returns null, as does a
+ * refresh that brought none or whose owner has since signed out or been replaced. Secret.
  */
-class OwnerRefresh internal constructor(val accessToken: AccessToken, private val fresh: FreshToken?) {
-    fun takeIdToken(): String? = fresh?.takeIdToken()
+class OwnerRefresh internal constructor(
+    val accessToken: AccessToken,
+    private val fresh: FreshToken?,
+    private val owner: AcceptedOwner,
+) {
+    /** The ID token, once, while [owner] still holds the session; a late take destroys it and returns null. */
+    fun takeIdToken(): String? = fresh?.let { owner.service.takeIdTokenFor(owner, it) }
     override fun toString(): String = "OwnerRefresh(<redacted>)"
 }
 

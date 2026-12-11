@@ -993,6 +993,33 @@ class KoderaSignInServiceTests {
         assertEquals("access-4", service.accessToken(true).value)
     }
 
+    /** A refresh taken before its owner signed out never hands its ID token out afterwards, and destroys it. */
+    @Test fun ownerRefreshNeverHandsTheIdTokenOutAfterItsOwnerSignedOut() {
+        val backend = FakeBackend { grant }
+        val service = signedIn(backend, InMemoryTokenStore())
+        val owner = checkNotNull(service.captureAcceptedOwner())
+        val fresh = FreshToken("access-2", rotated, "id-token-2")
+        backend.refreshResults += { fresh }
+        val refresh = owner.refreshWithIdToken()
+        owner.signOut()
+        assertTrue(owner.isRetired)
+        assertNull("a retired owner's refresh handed its ID token out", refresh.takeIdToken())
+        assertNull("the late take destroyed the ID token", fresh.takeIdToken())
+        assertNull(refresh.takeIdToken())
+    }
+
+    /** A refresh whose owner was replaced by a later sign-in never hands its ID token to anyone. */
+    @Test fun ownerRefreshNeverHandsTheIdTokenOutAfterItsOwnerWasReplaced() {
+        val backend = FakeBackend { grant }
+        val service = signedIn(backend, InMemoryTokenStore())
+        val owner = checkNotNull(service.captureAcceptedOwner())
+        backend.refreshResults += { FreshToken("access-2", rotated, "id-token-2") }
+        val refresh = owner.refreshWithIdToken()
+        val replacement = service.signInAccepted(issuer)
+        assertFalse(owner === replacement)
+        assertNull("a replaced owner's refresh handed its ID token out", refresh.takeIdToken())
+    }
+
     /** A rotated grant the store cannot keep signs the owner out, and the ID token that came with it is never handed out. */
     @Test fun ownerRefreshDropsTheIdTokenOfAGrantTheStoreCannotKeep() {
         val backend = FakeBackend { grant }

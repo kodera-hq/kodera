@@ -500,7 +500,9 @@ class RustSessionVaultTests {
 
         val retirement = vault.beginRetirement(binding.issuer, listOf(orgA)) { fenced++ }
         // The sign-out still reads the ending session for its logout; nothing is retired yet.
-        assertEquals("syt_old", vault.sessionBeforeRetirement(retirement, binding)?.accessToken)
+        val withLogout = vault.beginRetirement(binding.issuer, listOf(orgA), binding.account)
+        assertEquals("syt_old", vault.sessionBeforeRetirement(withLogout)?.accessToken)
+        assertNull("a retirement without a logout account reads nothing", vault.sessionBeforeRetirement(retirement))
         assertTrue(entryFile().exists())
         // Another issuer's open does not run it.
         assertEquals("syt_other", vault.open(other)?.session?.accessToken)
@@ -512,7 +514,11 @@ class RustSessionVaultTests {
         assertNull(replacement.session)
         assertNotEquals(oldId, replacement.installationId)
         assertNotEquals(oldKey, keys.issuerKey(binding.issuer))
-        assertNull(vault.sessionBeforeRetirement(retirement, binding))
+        assertNull(vault.sessionBeforeRetirement(retirement))
+        // The open that ran it kept the ending session for its sign-out's logout: handed out once.
+        assertFalse(vault.isPending(withLogout))
+        assertEquals("syt_old", vault.sessionBeforeRetirement(withLogout)?.accessToken)
+        assertNull(vault.sessionBeforeRetirement(withLogout))
         assertTrue(vault.sealIfActive(VaultTestKeys.persisted(binding, "syt_new"), binding) { true })
         val newKey = checkNotNull(keys.issuerKey(binding.issuer))
 
@@ -686,7 +692,9 @@ class RustSessionVaultTests {
         for (failDirectory in listOf(false, true)) {
             val synced = java.util.Collections.synchronizedList(ArrayList<File>())
             val failing = keys.vault(root, sync = { file ->
-                if (file.isDirectory == failDirectory) throw java.io.IOException("sync failed")
+                // A file sync fails at once; a directory sync fails once the entry itself is renamed into place.
+                val fail = if (failDirectory) file.isDirectory && synced.any { it.name.endsWith(".kdv2.pending") } else !file.isDirectory
+                if (fail) throw java.io.IOException("sync failed")
                 synced += file
             })
             assertThrows(TokenStoreException::class.java) { failing.open(binding) }
@@ -705,7 +713,8 @@ class RustSessionVaultTests {
         assertEquals("syt_sync", tracked.open(binding)?.session?.accessToken)
         assertFalse(legacyFile.exists())
 
-        // A fresh vault directory: the entry file, the new directory, and its parent are all synced.
+        // A fresh vault directory: the parents first, then the key announcement, the entry, and their
+        // directory; the announcement goes once the entry is committed.
         val fresh = Files.createTempDirectory("kdv2-sync").toFile()
         try {
             val order = java.util.Collections.synchronizedList(ArrayList<String>())
@@ -714,9 +723,201 @@ class RustSessionVaultTests {
             })
             checkNotNull(created.open(VaultTestKeys.binding(orgA, device, issuer = "https://id.fresh.test/realms/acme")))
             val name = RustSessionVault.accountName("https://id.fresh.test/realms/acme")
-            assertEquals(listOf("dir:${fresh.name}", "dir:session", "file:$name.kdv2.pending", "dir:vault-v2"), order)
+            assertEquals(listOf("dir:${fresh.name}", "dir:session", "file:$name.key-init.pending", "dir:vault-v2",
+                "file:$name.kdv2.pending", "dir:vault-v2", "dir:vault-v2"), order)
+            assertEquals(listOf("$name.kdv2"), File(fresh, "session/vault-v2").list()?.toList())
         } finally {
             fresh.deleteRecursively()
         }
+    }
+
+    /**
+     * A failed sync of the directory that gained `vault-v2` is never forgotten: a retry in the same
+     * process, or a later instance that finds `vault-v2` without a committed file, syncs it again, and
+     * the legacy item is retired only once that sync has succeeded.
+     */
+    @Test fun aRetriedMigrationSyncsTheParentOfTheVaultDirectoryBeforeRetiringTheLegacyItem() {
+        val binding = VaultTestKeys.binding(orgA, device)
+        val legacyKey = writeLegacy(binding, VaultTestKeys.persisted(binding, "syt_parent"))
+        val legacyBytes = legacyFile.readBytes()
+        val session = legacyFile.parentFile
+        var failParent = true
+        var parentSyncedWithLegacy = false
+        val synced = java.util.Collections.synchronizedList(ArrayList<String>())
+        val sync: (File) -> Unit = { file ->
+            if (file == session) {
+                if (failParent) throw java.io.IOException("sync failed")
+                parentSyncedWithLegacy = legacyFile.exists()
+            }
+            synced += if (file.isDirectory) "dir:${file.name}" else "file:${file.name}"
+            RustSessionVault.fsync(file)
+        }
+        val first = keys.vault(root, sync = sync)
+        assertThrows(TokenStoreException::class.java) { first.open(binding) }
+        assertTrue("the vault directory was created", entries.isDirectory)
+        // The sync still fails: neither a retry nor a later instance retires the legacy item.
+        assertThrows(TokenStoreException::class.java) { first.open(binding) }
+        assertThrows(TokenStoreException::class.java) { keys.vault(root, sync = sync).open(binding) }
+        assertArrayEquals(legacyBytes, legacyFile.readBytes())
+        assertEquals(legacyKey, keys.legacy.key)
+        assertFalse(entryFile().exists())
+
+        failParent = false
+        assertEquals("syt_parent", keys.vault(root, sync = sync).open(binding)?.session?.accessToken)
+        assertTrue("session/ was synced while the legacy item was still there", parentSyncedWithLegacy)
+        assertFalse(legacyFile.exists())
+
+        // In one process: a parent whose sync failed when it gained a directory is synced at the retry,
+        // although the directory it gained now exists and holds a committed file.
+        val fresh = Files.createTempDirectory("kdv2-parent").toFile()
+        try {
+            var failRoot = true
+            val order = java.util.Collections.synchronizedList(ArrayList<String>())
+            val vault = keys.vault(fresh, sync = { file ->
+                if (file == fresh && failRoot) throw java.io.IOException("sync failed")
+                order += if (file.isDirectory) "dir:${file.name}" else "file:${file.name}"
+            })
+            val other = VaultTestKeys.binding(orgA, device, issuer = "https://id.parent.test/realms/acme")
+            assertThrows(TokenStoreException::class.java) { vault.open(other) }
+            File(fresh, "session/vault-v2/${"x".repeat(43)}.kdv2").writeText("{}")
+            failRoot = false
+            order.clear()
+            checkNotNull(vault.open(other))
+            assertEquals("the failed parent is synced first", "dir:${fresh.name}", order.first())
+            order.clear()
+            checkNotNull(vault.sealIfActive(VaultTestKeys.persisted(other, "syt_once"), other) { true })
+            assertFalse("once synced, it is not owed again", order.contains("dir:${fresh.name}"))
+        } finally {
+            fresh.deleteRecursively()
+        }
+    }
+
+    /**
+     * A tombstone renamed into place whose directory sync failed is not yet a durable record: the entry
+     * it stands for stays while that sync keeps failing, and is deleted only after a sync succeeds.
+     */
+    @Test fun anUnsyncedTombstoneIsSyncedBeforeTheEntryItStandsForIsDeleted() {
+        val binding = VaultTestKeys.binding(orgA, device)
+        assertTrue(vault.sealIfActive(VaultTestKeys.persisted(binding, "syt_t"), binding) { true })
+        val committed = entryFile().readBytes()
+        val slot = keys.keys(RustSessionVault.accountName(binding.issuer))
+        slot.refuseDestroy = true
+        var failEntries = true
+        var entriesSynced = 0
+        var entryPresentAtSync = false
+        val failing = keys.vault(root, sync = { file ->
+            if (file == entries) {
+                entriesSynced++
+                if (failEntries) throw java.io.IOException("sync failed")
+                entryPresentAtSync = entryFile().exists()
+            }
+            RustSessionVault.fsync(file)
+        })
+        assertThrows(TokenStoreException::class.java) { failing.retireAndWipe(binding.issuer) }
+        assertTrue("the tombstone was renamed into place", tombstone().exists())
+        assertArrayEquals(committed, entryFile().readBytes())
+
+        // The key and the sync are still refused: the existing tombstone is synced again, and fails.
+        val before = entriesSynced
+        assertThrows(TokenStoreException::class.java) { failing.retireAndWipe(binding.issuer) }
+        assertTrue("the existing tombstone's directory was synced again", entriesSynced > before)
+        assertArrayEquals("the entry stays while its tombstone is not durable", committed, entryFile().readBytes())
+        assertThrows(TokenStoreException::class.java) { failing.retireAndWipe() }
+        assertArrayEquals(committed, entryFile().readBytes())
+
+        failEntries = false
+        assertThrows(TokenStoreException::class.java) { failing.retireAndWipe(binding.issuer) }
+        assertTrue("the tombstone was made durable before the entry went", entryPresentAtSync)
+        assertFalse(entryFile().exists())
+        assertTrue(tombstone().exists())
+        assertNotNull(slot.key)
+
+        slot.refuseDestroy = false
+        failing.retireAndWipe()
+        assertNull(slot.key)
+        assertTrue(entries.list().isNullOrEmpty())
+    }
+
+    /**
+     * A legacy item whose retirement is outstanding (`kdv1.key-retire`) is being erased: an open never
+     * migrates it, and fails while its ciphertext cannot be removed.
+     */
+    @Test fun anOpenNeverMigratesALegacyItemWhoseRetirementIsOutstanding() {
+        val a = VaultTestKeys.binding(orgA, device)
+        val other = VaultTestKeys.binding(orgB, device, slug = "beta", issuer = "https://id.beta.test/realms/beta")
+        assertTrue(vault.sealIfActive(VaultTestKeys.persisted(other, "syt_other"), other) { true })
+        writeLegacy(a, VaultTestKeys.persisted(a, "syt_erased"))
+        val legacyBytes = legacyFile.readBytes()
+        val session = checkNotNull(legacyFile.parentFile)
+        keys.legacy.refuseDestroy = true
+        assertTrue(session.setWritable(false))
+        try {
+            org.junit.Assume.assumeFalse("the test runs as a user that permissions apply to", session.canWrite())
+            // A's sign-out owns the item: its key refuses destruction and its ciphertext cannot be deleted.
+            assertThrows(TokenStoreException::class.java) { vault.retireAndWipe(a.issuer, listOf(orgA), device) }
+            assertTrue(legacyTombstone.exists())
+            assertArrayEquals(legacyBytes, legacyFile.readBytes())
+            // Still undeletable: the open fails rather than migrate it.
+            assertThrows(TokenStoreException::class.java) { vault.open(a) }
+            assertArrayEquals(legacyBytes, legacyFile.readBytes())
+        } finally {
+            session.setWritable(true)
+        }
+        assertFalse(entryFile().exists())
+
+        // Directory access recovers before the key: the next open finishes erasing, and migrates nothing.
+        val reopened = checkNotNull(keys.vault(root).open(a))
+        assertNull("the session being erased was restored", reopened.session)
+        assertFalse(legacyFile.exists())
+        assertTrue("the surviving key keeps its record", legacyTombstone.exists())
+        assertNull(IssuerVaultEntry.fromCanonicalJson(entryFile().readBytes()).sealedSession(a.account))
+
+        keys.legacy.refuseDestroy = false
+        assertNull(checkNotNull(keys.vault(root).open(a)).session)
+        assertNull(keys.legacy.key)
+        assertFalse(legacyTombstone.exists())
+        assertEquals("syt_other", vault.open(other)?.session?.accessToken)
+
+        // The key goes first while the ciphertext still resists: the tombstone outlives the ciphertext.
+        writeLegacy(a, VaultTestKeys.persisted(a, "syt_erased_again"))
+        assertTrue(legacyTombstone.createNewFile())
+        assertTrue(session.setWritable(false))
+        try {
+            assertThrows(TokenStoreException::class.java) { keys.vault(root).open(a) }
+            assertNull(keys.legacy.key)
+            assertTrue("the tombstone outlives a ciphertext that resists", legacyTombstone.exists())
+            assertTrue(legacyFile.exists())
+        } finally {
+            session.setWritable(true)
+        }
+        assertNull(checkNotNull(keys.vault(root).open(a)).session)
+        assertFalse(legacyFile.exists())
+        assertFalse(legacyTombstone.exists())
+    }
+
+    /**
+     * A new issuer key is announced before it is created: when its first entry is never committed, a
+     * later global wipe still finds and destroys the alias.
+     */
+    @Test fun aGlobalWipeDestroysAnIssuerKeyWhoseFirstEntryWasNeverCommitted() {
+        val binding = VaultTestKeys.binding(orgA, device)
+        val failing = keys.vault(root, sync = { file ->
+            if (file.name.endsWith(".kdv2.pending")) throw java.io.IOException("sync failed")
+            RustSessionVault.fsync(file)
+        })
+        assertThrows(TokenStoreException::class.java) { failing.open(binding) }
+        assertFalse(entryFile().exists())
+        val created = checkNotNull(keys.issuerKey(binding.issuer))
+        assertNotNull(created)
+        assertTrue(File(entries, RustSessionVault.accountName(binding.issuer) + RustSessionVault.KEY_INIT_SUFFIX).exists())
+
+        keys.vault(root).retireAndWipe()
+        assertNull("the alias created before the failed first write was destroyed", keys.issuerKey(binding.issuer))
+        assertTrue(entries.list().isNullOrEmpty())
+
+        // A committed first write leaves no announcement behind.
+        checkNotNull(vault.open(binding))
+        assertTrue(entryFile().exists())
+        assertEquals(listOf(entryFile().name), entries.list()?.toList())
     }
 }

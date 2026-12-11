@@ -297,7 +297,7 @@ class KoderaSignInService private constructor(
             }
             if (fresh.grant == current) {
                 fresh.takeIdToken()
-                return OwnerRefresh(AccessToken(fresh.accessToken, started), null)
+                return OwnerRefresh(AccessToken(fresh.accessToken, started), null, owner)
             }
             try { persist(fresh.grant) } catch (_: TokenStoreException) {
                 fresh.takeIdToken()
@@ -305,8 +305,17 @@ class KoderaSignInService private constructor(
                 throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
             }
             grant = fresh.grant
-            return OwnerRefresh(AccessToken(fresh.accessToken, started), fresh)
+            return OwnerRefresh(AccessToken(fresh.accessToken, started), fresh, owner)
         }
+    }
+
+    /**
+     * Delivers [fresh]'s ID token only while [owner] still holds the session. The token is consumed
+     * either way, so one taken after a sign-out or a replacement is destroyed, never handed out later.
+     */
+    internal fun takeIdTokenFor(owner: AcceptedOwner, fresh: FreshToken): String? = synchronized(lock) {
+        val idToken = fresh.takeIdToken()
+        if (owns(owner)) idToken else null
     }
 
     /** Callers hold lock. Receipt identity also rejects another service with the same counter. */
