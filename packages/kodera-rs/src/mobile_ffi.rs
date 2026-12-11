@@ -1733,8 +1733,12 @@ impl<'a> StrictFfiJson<'a> {
         if self.bytes.len().saturating_sub(self.pos) < 4 {
             return Err(MobileFfiError::InvalidJson);
         }
-        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| MobileFfiError::InvalidJson)?;
+        let digits = &self.bytes[self.pos..self.pos + 4];
+        // `from_str_radix` alone would admit a leading `+` (`\u+041`), which JSON forbids.
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            return Err(MobileFfiError::InvalidJson);
+        }
+        let hex = std::str::from_utf8(digits).map_err(|_| MobileFfiError::InvalidJson)?;
         self.pos += 4;
         u16::from_str_radix(hex, 16).map_err(|_| MobileFfiError::InvalidJson)
     }
@@ -2094,5 +2098,37 @@ mod tests {
             org.as_str()
         ));
         assert_eq!(bad_gen_status, KODERA_FFI_STATUS_AUTH_FAILED);
+    }
+
+    #[test]
+    fn unicode_escape_requires_four_hex_digits() {
+        for ok in [
+            r#"{"t":"fixture\u0041"}"#,
+            r#"{"t":"\u00e9\uABCD"}"#,
+            r#"{"t":"\ud83d\ude00"}"#,
+        ] {
+            assert!(
+                StrictFfiJson::parse_object(ok.as_bytes(), 1_024).is_ok(),
+                "{ok}"
+            );
+        }
+        assert_eq!(
+            StrictFfiJson::parse_object(br#"{"t":"fixture\u0041"}"#, 1_024).unwrap()["t"].as_str(),
+            Some("fixtureA")
+        );
+        for bad in [
+            r#"{"t":"fixture\u+041"}"#,
+            r#"{"t":"\u-041"}"#,
+            r#"{"t":"\u 041"}"#,
+            r#"{"t":"\u004g"}"#,
+            r#"{"t":"\ud83d\u+e00"}"#,
+            r#"{"t":"\u00"}"#,
+        ] {
+            assert_eq!(
+                StrictFfiJson::parse_object(bad.as_bytes(), 1_024),
+                Err(MobileFfiError::InvalidJson),
+                "{bad}"
+            );
+        }
     }
 }

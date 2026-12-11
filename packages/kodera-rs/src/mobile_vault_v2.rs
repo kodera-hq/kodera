@@ -122,8 +122,8 @@ fn is_visible_ascii(b: u8) -> bool {
     (0x21..=0x7e).contains(&b)
 }
 
-/// Opaque ASCII text stored in the record: visible ASCII without `"` or `\`, so the
-/// canonical JSON needs no escaping on any platform.
+/// Opaque ASCII identifiers (not the tokens, see `validate_token`): visible ASCII without `"`
+/// or `\`, so the canonical JSON needs no escaping for them on any platform.
 fn validate_opaque(value: &str, max: usize, field: &'static str) -> Result<(), VaultV2Error> {
     let ok = !value.is_empty()
         && value.len() <= max
@@ -131,6 +131,24 @@ fn validate_opaque(value: &str, max: usize, field: &'static str) -> Result<(), V
             .bytes()
             .all(|b| is_visible_ascii(b) && b != b'"' && b != b'\\');
     ok.then_some(()).ok_or(VaultV2Error::InvalidInput(field))
+}
+
+/// Matrix access or refresh token: 1 to 4096 bytes of visible ASCII `0x21..=0x7E`, `"` and `\`
+/// included, as both clients' `PersistedMatrixSession` admit. The canonical record JSON escapes
+/// exactly those two bytes.
+#[cfg(feature = "openmls-engine")]
+fn validate_token(value: &str, field: &'static str) -> Result<(), VaultV2Error> {
+    let ok = !value.is_empty()
+        && value.len() <= MAX_VAULT_TOKEN_BYTES
+        && value.bytes().all(is_visible_ascii);
+    ok.then_some(()).ok_or(VaultV2Error::InvalidInput(field))
+}
+
+/// Length of `value` as a canonical JSON string body: `"` and `\` take two bytes, every other
+/// admitted byte one.
+#[cfg(feature = "openmls-engine")]
+fn escaped_len(value: &[u8]) -> usize {
+    value.len() + value.iter().filter(|b| matches!(b, b'"' | b'\\')).count()
 }
 
 /// A port of 1 to 5 ASCII digits, no leading zero, `1..=65_535`.
@@ -504,18 +522,20 @@ impl MatrixSessionRole {
 }
 
 /// One Matrix session. Canonical encoding: JSON, keys sorted, no whitespace, `refresh_token`
-/// omitted (never `null`) when absent, `pusher_ids` sorted and unique:
+/// omitted (never `null`) when absent, `pusher_ids` sorted and unique, and the only escapes
+/// `\"` and `\\` inside the tokens (`/` is never escaped, `\uXXXX` never written):
 /// `{"access_token":…,"device_id":…,"homeserver_origin":…,"issued_at_ms":N,"pusher_ids":[…],"refresh_token":…,"role":…}`.
 /// `homeserver_origin` is the client-API origin the session talks to (for example
-/// `https://matrix.{server_name}`), checked by [`validate_vault_origin`].
+/// `https://matrix.{server_name}`), checked by [`validate_vault_origin`]. The tokens are
+/// `Zeroizing`, so assigning a new token wipes the replaced one at once.
 #[cfg(feature = "openmls-engine")]
 #[derive(PartialEq, Eq)]
 pub struct MatrixSessionRecord {
     pub role: MatrixSessionRole,
     pub homeserver_origin: String,
     pub device_id: String,
-    pub access_token: String,
-    pub refresh_token: Option<String>,
+    pub access_token: zeroize::Zeroizing<String>,
+    pub refresh_token: Option<zeroize::Zeroizing<String>>,
     pub pusher_ids: BTreeSet<String>,
     pub issued_at_ms: u64,
 }
@@ -538,12 +558,10 @@ impl fmt::Debug for MatrixSessionRecord {
 #[cfg(feature = "openmls-engine")]
 impl Drop for MatrixSessionRecord {
     fn drop(&mut self) {
-        let tokens = [
-            Some(std::mem::take(&mut self.access_token)),
-            self.refresh_token.take(),
-        ];
-        for token in tokens.into_iter().flatten() {
-            crate::wipe_bytes(&mut token.into_bytes());
+        use zeroize::Zeroize;
+        self.access_token.zeroize();
+        if let Some(refresh) = self.refresh_token.as_mut() {
+            refresh.zeroize();
         }
     }
 }
@@ -590,9 +608,9 @@ fn validate_record_fields(
 ) -> Result<(), VaultV2Error> {
     validate_vault_origin(homeserver_origin)?;
     validate_opaque(device_id, MAX_VAULT_DEVICE_ID_BYTES, "device_id")?;
-    validate_opaque(access_token, MAX_VAULT_TOKEN_BYTES, "access_token")?;
+    validate_token(access_token, "access_token")?;
     if let Some(refresh) = refresh_token {
-        validate_opaque(refresh, MAX_VAULT_TOKEN_BYTES, "refresh_token")?;
+        validate_token(refresh, "refresh_token")?;
     }
     if issued_at_ms > MAX_UUID_V7_TIMESTAMP_MS {
         return Err(VaultV2Error::InvalidInput("issued_at_ms"));
@@ -620,8 +638,8 @@ impl MatrixSessionRecord {
         validate_record_fields(
             &self.homeserver_origin,
             &self.device_id,
-            &self.access_token,
-            self.refresh_token.as_deref(),
+            self.access_token.as_str(),
+            self.refresh_token.as_ref().map(|t| t.as_str()),
             self.issued_at_ms,
         )?;
         if self.pusher_ids.len() > MAX_VAULT_PUSHERS_PER_SESSION {
@@ -633,42 +651,63 @@ impl MatrixSessionRecord {
         Ok(())
     }
 
-    /// Canonical encoding. The output buffer is allocated once at its exact final length before
-    /// any byte is copied, so it never reallocates: no released allocation ever holds token
-    /// bytes that `Zeroizing` cannot reach.
+    /// Canonical encoding. The output buffer is allocated once at its exact final length, escapes
+    /// included, before any byte is copied, so it never reallocates: no released allocation ever
+    /// holds token bytes that `Zeroizing` cannot reach.
     pub fn to_canonical_json(&self) -> Result<zeroize::Zeroizing<Vec<u8>>, VaultV2Error> {
         self.validate()?;
         let mut digits = [0u8; 20];
         let issued_at_ms = decimal(self.issued_at_ms, &mut digits);
-        // Borrowed pieces only (pointers, never copies), in output order.
-        let mut parts: Vec<&[u8]> = Vec::with_capacity(15 + 3 * self.pusher_ids.len());
-        let head: [&[u8]; 9] = [
-            b"{\"access_token\":\"",
-            self.access_token.as_bytes(),
-            b"\",\"device_id\":\"",
-            self.device_id.as_bytes(),
-            b"\",\"homeserver_origin\":\"",
-            self.homeserver_origin.as_bytes(),
-            b"\",\"issued_at_ms\":",
-            issued_at_ms,
-            b",\"pusher_ids\":[",
+        // Borrowed pieces only (pointers, never copies), in output order; `true` marks a token,
+        // whose `"` and `\` are escaped on output.
+        let mut parts: Vec<(&[u8], bool)> = Vec::with_capacity(15 + 3 * self.pusher_ids.len());
+        let head: [(&[u8], bool); 9] = [
+            (b"{\"access_token\":\"", false),
+            (self.access_token.as_bytes(), true),
+            (b"\",\"device_id\":\"", false),
+            (self.device_id.as_bytes(), false),
+            (b"\",\"homeserver_origin\":\"", false),
+            (self.homeserver_origin.as_bytes(), false),
+            (b"\",\"issued_at_ms\":", false),
+            (issued_at_ms, false),
+            (b",\"pusher_ids\":[", false),
         ];
         parts.extend(head);
         for (i, pusher) in self.pusher_ids.iter().enumerate() {
             let open: &[u8] = if i == 0 { b"\"" } else { b",\"" };
-            parts.extend([open, pusher.as_bytes(), b"\""]);
+            parts.extend([(open, false), (pusher.as_bytes(), false), (b"\"", false)]);
         }
-        parts.push(b"]");
+        parts.push((b"]", false));
         if let Some(refresh) = &self.refresh_token {
-            let refresh: [&[u8]; 3] = [b",\"refresh_token\":\"", refresh.as_bytes(), b"\""];
+            let refresh: [(&[u8], bool); 3] = [
+                (b",\"refresh_token\":\"", false),
+                (refresh.as_bytes(), true),
+                (b"\"", false),
+            ];
             parts.extend(refresh);
         }
-        let tail: [&[u8]; 3] = [b",\"role\":\"", self.role.as_str().as_bytes(), b"\"}"];
+        let tail: [(&[u8], bool); 3] = [
+            (b",\"role\":\"", false),
+            (self.role.as_str().as_bytes(), false),
+            (b"\"}", false),
+        ];
         parts.extend(tail);
-        let exact_len = parts.iter().map(|part| part.len()).sum::<usize>();
+        let exact_len = parts
+            .iter()
+            .map(|&(part, token)| if token { escaped_len(part) } else { part.len() })
+            .sum::<usize>();
         let mut out = zeroize::Zeroizing::new(Vec::with_capacity(exact_len));
-        for part in parts {
-            out.extend_from_slice(part);
+        for (part, token) in parts {
+            if !token {
+                out.extend_from_slice(part);
+                continue;
+            }
+            for &b in part {
+                if matches!(b, b'"' | b'\\') {
+                    out.push(b'\\');
+                }
+                out.push(b);
+            }
         }
         debug_assert_eq!(out.len(), exact_len);
         debug_assert_eq!(out.capacity(), exact_len);
@@ -739,8 +778,8 @@ impl MatrixSessionRecord {
             role,
             homeserver_origin: homeserver_origin.to_owned(),
             device_id: device_id.to_owned(),
-            access_token: access_token.to_owned(),
-            refresh_token: refresh_token.map(str::to_owned),
+            access_token: zeroize::Zeroizing::new(access_token.to_owned()),
+            refresh_token: refresh_token.map(|t| zeroize::Zeroizing::new(t.to_owned())),
             pusher_ids: pusher_ids.into_iter().map(str::to_owned).collect(),
             issued_at_ms,
         };
@@ -754,8 +793,9 @@ impl MatrixSessionRecord {
     /// (`{"access_token","device_id","homeserver_origin","refresh_token"?,"server_name","user_id","version":1}`,
     /// any key order and JSON spelling, `refresh_token` absent or `null` for none) into an `app`
     /// record with no pushers, issued at `issued_at_ms`. The payload's `server_name` and
-    /// `user_id` must equal the expected binding. All fields are checked on borrowed text before
-    /// any owned copy is made.
+    /// `user_id` must equal the expected binding, and `device_id` must pass the `KDV1` rule
+    /// (`validate_vault_device_id`). All fields are checked on borrowed text before any owned
+    /// copy is made.
     pub fn from_kdv1_persisted_session_json(
         raw: &[u8],
         expected_server_name: &str,
@@ -789,6 +829,9 @@ impl MatrixSessionRecord {
         }
         let homeserver_origin = str_field(&map, "homeserver_origin", "homeserver_origin")?;
         let device_id = str_field(&map, "device_id", "device_id")?;
+        // The `KDV1` device rule both clients' decoders apply to this payload field.
+        crate::mobile_ffi::validate_vault_device_id(device_id)
+            .map_err(|_| VaultV2Error::InvalidInput("device_id"))?;
         let access_token = str_field(&map, "access_token", "access_token")?;
         let refresh_token = match map.get("refresh_token") {
             None | Some(FfiJsonValue::Null) => None,
@@ -808,8 +851,8 @@ impl MatrixSessionRecord {
             role: MatrixSessionRole::App,
             homeserver_origin: homeserver_origin.to_owned(),
             device_id: device_id.to_owned(),
-            access_token: access_token.to_owned(),
-            refresh_token: refresh_token.map(str::to_owned),
+            access_token: zeroize::Zeroizing::new(access_token.to_owned()),
+            refresh_token: refresh_token.map(|t| zeroize::Zeroizing::new(t.to_owned())),
             pusher_ids: BTreeSet::new(),
             issued_at_ms,
         };
@@ -1111,6 +1154,11 @@ mod tests {
     #[cfg(feature = "openmls-engine")]
     fn fixed<const N: usize>(v: &str) -> [u8; N] {
         hex(v).try_into().unwrap()
+    }
+
+    #[cfg(feature = "openmls-engine")]
+    fn tok(value: impl Into<String>) -> zeroize::Zeroizing<String> {
+        zeroize::Zeroizing::new(value.into())
     }
 
     const ISS: &str = "https://id.example.test/realms/kodera-fixture";
@@ -1448,8 +1496,8 @@ mod tests {
                 role: MatrixSessionRole::App,
                 homeserver_origin: "https://matrix.example.test".into(),
                 device_id: "KDRFIXTUREFIXTUREFIXTUREFIXTU".into(),
-                access_token: "syt_fixture_access_aaaa".into(),
-                refresh_token: Some("syr_fixture_refresh_aaaa".into()),
+                access_token: tok("syt_fixture_access_aaaa"),
+                refresh_token: Some(tok("syr_fixture_refresh_aaaa")),
                 // Inserted out of order: the encoding sorts them.
                 pusher_ids: ["fixture-pusher-b", "fixture-pusher-a"]
                     .into_iter()
@@ -1464,7 +1512,7 @@ mod tests {
                 role: MatrixSessionRole::Notifications,
                 homeserver_origin: "https://matrix.b.example.test".into(),
                 device_id: "KDRFIXTUREBOB".into(),
-                access_token: "syt_fixture_access_bbbb".into(),
+                access_token: tok("syt_fixture_access_bbbb"),
                 refresh_token: None,
                 pusher_ids: BTreeSet::new(),
                 issued_at_ms: 1_732_320_000_456,
@@ -1811,8 +1859,8 @@ mod tests {
                 role: MatrixSessionRole::App,
                 homeserver_origin: "https://matrix.example.test".into(),
                 device_id: "KDRFIXTUREV1".into(),
-                access_token: "syt_fixture_access_v1".into(),
-                refresh_token: Some("syr_fixture_refresh_v1".into()),
+                access_token: tok("syt_fixture_access_v1"),
+                refresh_token: Some(tok("syr_fixture_refresh_v1")),
                 pusher_ids: BTreeSet::new(),
                 issued_at_ms: issued,
             };
@@ -1855,7 +1903,7 @@ mod tests {
                     restored.homeserver_origin.as_str(),
                     restored.device_id.as_str(),
                     restored.access_token.as_str(),
-                    restored.refresh_token.as_deref(),
+                    restored.refresh_token.as_deref().map(String::as_str),
                     restored.pusher_ids.len(),
                     restored.issued_at_ms,
                 ),
@@ -1928,7 +1976,11 @@ mod tests {
             assert_eq!(convert(&null_refresh).unwrap().refresh_token, None);
             let with_refresh = base.replace("\"syt_a\"", "\"syt_a\",\"refresh_token\":\"syr_a\"");
             assert_eq!(
-                convert(&with_refresh).unwrap().refresh_token.as_deref(),
+                convert(&with_refresh)
+                    .unwrap()
+                    .refresh_token
+                    .as_deref()
+                    .map(String::as_str),
                 Some("syr_a")
             );
             let other_user = base.replace(UID, "@b:matrix.example.test");
@@ -2005,6 +2057,199 @@ mod tests {
         }
 
         #[test]
+        fn escaped_token_typed_migration_matches_vector_and_restores_exact_tokens() {
+            let v = vectors();
+            let org = OrganisationId::parse(&v["migration_kdv1_organisation"]).unwrap();
+            let dev = v["migration_kdv1_device_id"].as_str();
+            let v1_key: [u8; 32] = fixed(&v["migration_kdv1_material"]);
+            let v2_key: [u8; 32] = fixed(&v["migration_kdv2_material"]);
+            let issued: u64 = v["migration_escaped_v1_session_issued_at_ms"]
+                .parse()
+                .unwrap();
+            let access = v["migration_escaped_v1_access_token"].as_str();
+            let refresh = v["migration_escaped_v1_refresh_token"].as_str();
+            for token in [access, refresh] {
+                assert!(token.contains('"') && token.contains('\\'), "{token}");
+            }
+            let v1_json = v["migration_escaped_v1_session_json"].as_str();
+            assert!(
+                v1_json.contains("\\\"") && v1_json.contains("\\\\") && v1_json.contains("\\/")
+            );
+            let v1 = hex(&v["migration_escaped_v1_session_kdv1_sealed_hex"]);
+            assert_eq!(
+                session_vault_seal(
+                    &org,
+                    dev,
+                    &v1_key,
+                    Some(fixed(&v["migration_escaped_v1_session_kdv1_nonce"])),
+                    v1_json.as_bytes(),
+                )
+                .unwrap(),
+                v1
+            );
+            let out = migrate_kdv1_persisted_session_to_kdv2(
+                &v1,
+                &org,
+                dev,
+                &v1_key,
+                ISS,
+                SRV,
+                UID,
+                &v2_key,
+                issued,
+                Some(fixed(&v["migration_escaped_v1_session_kdv2_nonce"])),
+            )
+            .unwrap();
+            assert_eq!(
+                out,
+                hex(&v["migration_escaped_v1_session_expected_kdv2_hex"])
+            );
+            let record_json = v["migration_escaped_v1_session_expected_record_json"].as_str();
+            // Only `\"` and `\\` are escaped; `/` stays literal and no `\u` escape appears.
+            assert!(!record_json.contains("\\/") && !record_json.contains("\\u"));
+            let mut entry = IssuerVaultEntry::new(ISS, None).unwrap();
+            entry.insert_sealed(SRV, UID, out).unwrap();
+            assert_eq!(
+                entry
+                    .open_sealed(SRV, UID, &v2_key)
+                    .unwrap()
+                    .unwrap()
+                    .as_slice(),
+                record_json.as_bytes()
+            );
+            let restored = entry.open_session(SRV, UID, &v2_key).unwrap().unwrap();
+            assert_eq!(restored.access_token.as_str(), access);
+            assert_eq!(
+                restored.refresh_token.as_deref().map(String::as_str),
+                Some(refresh)
+            );
+            assert_eq!(
+                (
+                    restored.role,
+                    restored.device_id.as_str(),
+                    restored.issued_at_ms
+                ),
+                (MatrixSessionRole::App, "KDRFIXTUREV1ESC", issued)
+            );
+            assert_eq!(
+                restored.to_canonical_json().unwrap().as_slice(),
+                record_json.as_bytes()
+            );
+        }
+
+        #[test]
+        fn canonical_record_escapes_only_quote_and_backslash_at_its_exact_length() {
+            let mut rec = record();
+            rec.access_token = tok("a\"b\\c/d!~");
+            rec.refresh_token = Some(tok("\\\"\\\""));
+            let json = rec.to_canonical_json().unwrap();
+            let text = std::str::from_utf8(&json).unwrap();
+            assert!(text.starts_with("{\"access_token\":\"a\\\"b\\\\c/d!~\",\"device_id\""));
+            assert!(text.contains(",\"refresh_token\":\"\\\\\\\"\\\\\\\"\",\"role\""));
+            assert_eq!(json.capacity(), json.len());
+            assert_eq!(
+                MatrixSessionRecord::from_canonical_json(&json).unwrap(),
+                rec
+            );
+
+            // Every visible ASCII byte, `"` and `\` included, at the 4096-byte bound.
+            let all: String = (0x21u8..=0x7e).map(char::from).collect();
+            let mut widest = record();
+            widest.access_token = tok(all.repeat(MAX_VAULT_TOKEN_BYTES / all.len() + 1)
+                [..MAX_VAULT_TOKEN_BYTES]
+                .to_owned());
+            widest.refresh_token = Some(tok("\\".repeat(MAX_VAULT_TOKEN_BYTES)));
+            let json = widest.to_canonical_json().unwrap();
+            assert_eq!(json.capacity(), json.len());
+            assert_eq!(
+                MatrixSessionRecord::from_canonical_json(&json).unwrap(),
+                widest
+            );
+            for (bad, field) in [
+                (String::new(), "access_token"),
+                ("a".repeat(MAX_VAULT_TOKEN_BYTES + 1), "access_token"),
+                ("a b".to_owned(), "access_token"),
+                ("a\u{7f}".to_owned(), "access_token"),
+                ("a\u{e9}".to_owned(), "access_token"),
+            ] {
+                let mut r = record();
+                r.access_token = tok(bad.as_str());
+                assert_eq!(
+                    r.to_canonical_json(),
+                    Err(VaultV2Error::InvalidInput(field))
+                );
+                let mut r = record();
+                r.refresh_token = Some(tok(bad.as_str()));
+                assert_eq!(
+                    r.to_canonical_json(),
+                    Err(VaultV2Error::InvalidInput("refresh_token"))
+                );
+            }
+            // Identifiers other than the tokens still refuse `"` and `\`.
+            let mut device = record();
+            device.device_id = "KDR\\DEV".into();
+            assert_eq!(
+                device.to_canonical_json(),
+                Err(VaultV2Error::InvalidInput("device_id"))
+            );
+            let mut pusher = record();
+            pusher.pusher_ids.insert("p\"q".into());
+            assert_eq!(
+                pusher.to_canonical_json(),
+                Err(VaultV2Error::InvalidInput("pusher_ids"))
+            );
+        }
+
+        #[test]
+        fn typed_conversion_applies_the_kdv1_device_id_rule_to_the_payload() {
+            let v = vectors();
+            let org = OrganisationId::parse(&v["migration_kdv1_organisation"]).unwrap();
+            let dev = v["migration_kdv1_device_id"].as_str();
+            let v1_key: [u8; 32] = fixed(&v["migration_kdv1_material"]);
+            let v2_key: [u8; 32] = fixed(&v["migration_kdv2_material"]);
+            let payload = |device_id: &str| {
+                format!(
+                    "{{\"version\":1,\"homeserver_origin\":\"https://matrix.example.test\",\"server_name\":\"{SRV}\",\"user_id\":\"{UID}\",\"device_id\":\"{device_id}\",\"access_token\":\"syt_a\"}}"
+                )
+            };
+            let long_ok = "D".repeat(128);
+            for ok in ["KDRDEV", "a-b_c.d:e", long_ok.as_str()] {
+                assert!(crate::mobile_ffi::validate_vault_device_id(ok).is_ok());
+                MatrixSessionRecord::from_kdv1_persisted_session_json(
+                    payload(ok).as_bytes(),
+                    SRV,
+                    UID,
+                    7,
+                )
+                .unwrap();
+            }
+            let long_bad = "D".repeat(129);
+            for bad in ["dev/id", "dev id", "dev+id", "dév", long_bad.as_str()] {
+                // The outer KDV1 binding `dev` is valid; only the payload field is refused.
+                assert!(crate::mobile_ffi::validate_vault_device_id(bad).is_err());
+                let json = payload(bad);
+                assert_eq!(
+                    MatrixSessionRecord::from_kdv1_persisted_session_json(
+                        json.as_bytes(),
+                        SRV,
+                        UID,
+                        7
+                    ),
+                    Err(VaultV2Error::InvalidInput("device_id")),
+                    "{bad}"
+                );
+                let sealed = session_vault_seal(&org, dev, &v1_key, None, json.as_bytes()).unwrap();
+                assert_eq!(
+                    migrate_kdv1_persisted_session_to_kdv2(
+                        &sealed, &org, dev, &v1_key, ISS, SRV, UID, &v2_key, 7, None,
+                    ),
+                    Err(VaultV2Error::InvalidInput("device_id")),
+                    "{bad}"
+                );
+            }
+        }
+
+        #[test]
         fn session_record_refuses_non_canonical_or_invalid_encodings() {
             let v = vectors();
             let canonical = v["session_record_json"].clone();
@@ -2069,7 +2314,7 @@ mod tests {
                     "access_token",
                 ),
                 (
-                    canonical.replace("syt_fixture", "syt\\\"fixture"),
+                    canonical.replace("syt_fixture", "syt\u{7f}fixture"),
                     "access_token",
                 ),
                 (
@@ -2092,6 +2337,19 @@ mod tests {
                     canonical.replace("https://", "https:\\/\\/"),
                     "session_record",
                 ),
+                // A token's `"`, `\` and `/` have exactly one spelling: `\"`, `\\` and `/`.
+                (
+                    canonical.replace("syt_fixture", "syt\\u0022fixture"),
+                    "session_record",
+                ),
+                (
+                    canonical.replace("syt_fixture", "syt\\u005cfixture"),
+                    "session_record",
+                ),
+                (
+                    canonical.replace("syt_fixture", "syt\\/fixture"),
+                    "session_record",
+                ),
                 (format!("{canonical}{canonical}"), "json"),
                 (String::new(), "json"),
             ] {
@@ -2106,7 +2364,7 @@ mod tests {
                 VaultV2Error::InvalidInput("pusher_ids")
             );
             let mut long = record();
-            long.access_token = "a".repeat(MAX_VAULT_TOKEN_BYTES + 1);
+            long.access_token = tok("a".repeat(MAX_VAULT_TOKEN_BYTES + 1));
             assert_eq!(
                 long.to_canonical_json().unwrap_err(),
                 VaultV2Error::InvalidInput("access_token")
@@ -2124,9 +2382,9 @@ mod tests {
         #[test]
         fn canonical_record_is_allocated_once_at_its_exact_length() {
             let mut big = record();
-            big.access_token = "a".repeat(200);
+            big.access_token = tok("a".repeat(200));
             big.device_id = "D".repeat(255);
-            big.refresh_token = Some("r".repeat(200));
+            big.refresh_token = Some(tok("r".repeat(200)));
             let json = big.to_canonical_json().unwrap();
             let expected_len = "{\"access_token\":\"\",\"device_id\":\"\",\"homeserver_origin\":\"\",\"issued_at_ms\":,\"pusher_ids\":[],\"refresh_token\":\"\",\"role\":\"app\"}".len()
                 + 200
@@ -2145,8 +2403,8 @@ mod tests {
             );
 
             let mut widest = big;
-            widest.access_token = "a".repeat(MAX_VAULT_TOKEN_BYTES);
-            widest.refresh_token = Some("r".repeat(MAX_VAULT_TOKEN_BYTES));
+            widest.access_token = tok("a".repeat(MAX_VAULT_TOKEN_BYTES));
+            widest.refresh_token = Some(tok("r".repeat(MAX_VAULT_TOKEN_BYTES)));
             widest.pusher_ids = (0..MAX_VAULT_PUSHERS_PER_SESSION)
                 .map(|i| format!("{i:02}{}", "p".repeat(MAX_VAULT_PUSHER_ID_BYTES - 2)))
                 .collect();
