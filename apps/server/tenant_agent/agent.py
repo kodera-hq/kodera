@@ -1,14 +1,18 @@
 """The command loop: fetch, ack, apply, record, report (Agent API, "The loop")."""
 
+import contextlib
 import logging
 import re
 from datetime import UTC, datetime
 from typing import Any
 
+from .assertion import Signer
 from .config import Config
 from .core_api import CommandGoneError, CoreApi
+from .exchange import ExchangeSweeps
 from .handlers import MEMBER_KIND, Handlers, Outcome
-from .state import State
+from .state import State, ledger_marker
+from .synapse import Synapse
 
 log = logging.getLogger("tenant_agent")
 _COMMAND_ID = re.compile(r"[0-9a-fA-F-]{36}")
@@ -34,6 +38,43 @@ class Agent:
         self._pending_commands: set[str] = set()
         self._unapplied_member_sync = False
         self._warned_unapplied = False
+        self.exchange_synapse: Synapse | None = None
+
+    def sweep_exchange(self) -> bool:
+        """Cleanup runs with the flag on or off; no listener is started here."""
+        config, synapse = self.exchange_config, self.exchange_synapse
+        if config is None or synapse is None:
+            return True
+        marker = fingerprint = None
+        key_unavailable = False
+        try:
+            try:
+                # A later marker delivery must still trigger ledger recovery.
+                marker = (
+                    ledger_marker(config.exchange_ledger_marker)
+                    if config.exchange_ledger_marker is not None
+                    else "exchange-unconfigured"
+                )
+                if marker is None:
+                    raise ValueError("exchange marker is absent")
+                if config.exchange_signing_key is not None:
+                    fingerprint = Signer.load(
+                        config.exchange_signing_key, config.matrix_server_name
+                    ).fingerprint
+            except Exception:
+                key_unavailable = True
+                with contextlib.suppress(OSError):
+                    self._state.hold_sweep()
+                log.warning("exchange sweep unavailable: configuration failure")
+            return ExchangeSweeps(
+                self._state, synapse, marker, fingerprint, key_unavailable=key_unavailable
+            ).run()
+        except Exception:
+            # hold_sweep sets the in-memory latch before attempting storage.
+            with contextlib.suppress(Exception):
+                self._state.hold_sweep()
+            log.warning("exchange sweep unavailable: durable state failure")
+            return False
 
     def _exchange_active(self) -> bool:
         return self.exchange_config is not None and self.exchange_config.exchange_socket_configured

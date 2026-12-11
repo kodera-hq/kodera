@@ -78,7 +78,9 @@ def build(config: Config, *, reconcile: bool = True) -> tuple[Agent, RosterGuard
     api = CoreApi(config.core_url, config.token, boot_id=secrets.token_hex(8))
     if reconcile:
         state.prune()
-    return Agent(api, handlers, state), guard, api
+    agent = Agent(api, handlers, state, config)
+    agent.exchange_synapse = synapse
+    return agent, guard, api
 
 
 class Periodic:
@@ -91,6 +93,12 @@ class Periodic:
 
     def run(self, now: float) -> None:
         log = logging.getLogger("tenant_agent")
+        try:
+            # Every pass, independent of the flag and of convergence's longer timers. The
+            # exchange socket deliberately stays dark until A4 adds failure reporting.
+            self._agent.sweep_exchange()
+        except Exception:
+            log.warning("exchange sweep unavailable: cleanup remains pending")
         try:
             if now >= self.next_reapply:
                 self.next_reapply, self.next_sweep = now + REAPPLY_S, now + SWEEP_S
@@ -220,6 +228,7 @@ def main(argv: list[str]) -> int:
                 agent, guard, api = build(config)
             if mode == "once":
                 agent.poll_once()
+                agent.sweep_exchange()
                 return 0
             if mode == "reapply":
                 outcome = agent.reapply()

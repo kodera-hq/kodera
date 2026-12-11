@@ -6,6 +6,8 @@ or invite (the Kodera Synapse module refuses it). A Keycloak subject is the Matr
 Synapse's OIDC mapping uses the realm's stable `sub`.
 """
 
+from __future__ import annotations
+
 import functools
 import hashlib
 import http.client
@@ -21,10 +23,15 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
-from typing import Any
+from contextlib import nullcontext
+from typing import TYPE_CHECKING, Any
 
 from . import federation
+from .docker_exec import ExecError
 from .engines import EngineError
+
+if TYPE_CHECKING:
+    from .state import State
 
 log = logging.getLogger("tenant_agent.synapse")
 # A Matrix user localpart (the spec's historical grammar, which Keycloak's UUID subjects satisfy).
@@ -725,7 +732,7 @@ class Synapse:
         while page is not None:
             _, answer = self._call(
                 "GET",
-                f"/_synapse/admin/v2/users?deactivated=false&guests=false&limit=500&from={page}",
+                f"/_synapse/admin/v2/users?deactivated=false&locked=true&guests=false&limit=500&from={page}",
             )
             found.update(str(user["name"]) for user in answer.get("users", []))
             next_token = answer.get("next_token")
@@ -811,13 +818,21 @@ class Synapse:
             raise EngineError("synapse binding lookup: unreadable answer")
         return str(answer["user_id"])
 
-    def account(self, user_id: str) -> dict[str, Any] | None:
+    def account(
+        self,
+        user_id: str,
+        *,
+        timeout: float | None = None,
+        cancelled: threading.Event | None = None,
+    ) -> dict[str, Any] | None:
         """The account as the admin API reads it (`deactivated` among its fields), or None."""
         status, found = self._call_bounded(
             "GET",
             f"/_synapse/admin/v2/users/{self._q(user_id)}",
             ok=(200, 404),
             max_bytes=_ACCOUNT_RESPONSE_BYTES,
+            timeout=timeout,
+            cancelled=cancelled,
         )
         if status == 200 and not isinstance(found, dict):
             raise EngineError("synapse account lookup: unreadable answer")
@@ -827,6 +842,109 @@ class Synapse:
     # Each call is bounded in size and time: the caller passes what remains of its deadline, and
     # the event it sets once it has stopped waiting. Each reads a 404's body to tell
     # `M_NOT_FOUND` from an unserved route.
+
+    def managed_accounts(
+        self, cursor: int, *, timeout: float, cancelled: threading.Event | None = None
+    ) -> tuple[list[str], int | None, list[str], list[str]]:
+        """One bounded page, including deactivated accounts. Only local canonical subject
+        accounts can have been admitted; service, guest and remote accounts are excluded.
+        """
+        from .assertion import SigningRefusedError, require_signable
+
+        _, answer = self._call_bounded(
+            "GET",
+            f"/_synapse/admin/v2/users?deactivated=true&locked=true&guests=false&limit=25&from={cursor}",
+            max_bytes=_ACCOUNT_RESPONSE_BYTES,
+            timeout=timeout,
+            cancelled=cancelled,
+        )
+        users = answer.get("users") if isinstance(answer, dict) else None
+        if not isinstance(users, list) or len(users) > 25:
+            raise EngineError("synapse account page: unreadable answer")
+        found = []
+        for user in users:
+            name = user.get("name") if isinstance(user, dict) else None
+            if not isinstance(name, str) or not name.startswith("@") or ":" not in name:
+                raise EngineError("synapse account page: unreadable account")
+            localpart, server = name[1:].split(":", 1)
+            try:
+                require_signable(localpart, localpart)
+            except SigningRefusedError:
+                continue
+            if server == self.server_name:
+                found.append(name)
+        next_token = answer.get("next_token")
+        if "total" in answer:
+            total = answer["total"]
+            if (
+                type(total) is not int
+                or total < 0
+                or (users and total < cursor + len(users))
+                or (next_token is None and total > cursor + len(users))
+            ):
+                raise EngineError("synapse account page: incomplete answer")
+        names = [row["name"] for row in users]
+        if next_token is None:
+            return found, None, [], names
+        token = str(next_token)
+        if not token.isascii() or not token.isdigit() or len(token) > 16 or int(token) <= cursor:
+            raise EngineError("synapse account page: invalid cursor")
+        # Overlap raw rows, including filtered accounts. Always advance at least one row.
+        overlap = min(5, len(users), int(token) - cursor - 1)
+        tail = names[len(names) - overlap :]
+        return found, int(token) - overlap, tail, names
+
+    def devices(
+        self, user_id: str, *, timeout: float, cancelled: threading.Event | None = None
+    ) -> list[str]:
+        """A bounded complete listing. An oversized or incomplete answer fails closed."""
+        status, answer = self._call_bounded(
+            "GET",
+            f"/_synapse/admin/v2/users/{self._q(self._exchanged_account(user_id))}/devices",
+            ok=(200, 404),
+            max_bytes=1024 * 1024,
+            timeout=timeout,
+            decode_errors=True,
+            cancelled=cancelled,
+        )
+        if _absent(status, answer, "device listing"):
+            return []
+        devices = answer.get("devices") if isinstance(answer, dict) else None
+        if not isinstance(devices, list) or not all(
+            isinstance(d, dict) and isinstance(d.get("device_id"), str) and d["device_id"]
+            for d in devices
+        ):
+            raise EngineError("synapse device listing: unreadable answer")
+        if "total" in answer and (
+            type(answer["total"]) is not int or answer["total"] != len(devices)
+        ):
+            raise EngineError("synapse device listing: incomplete answer")
+        return sorted({d["device_id"] for d in devices})
+
+    def delete_resweep_devices(
+        self,
+        user_id: str,
+        devices: tuple[str, ...],
+        *,
+        timeout: float,
+        cancelled: threading.Event | None = None,
+    ) -> None:
+        """Internal sweep batch. Ordinary expiry validates exchanged IDs before calling.
+        Deactivation also revokes SSO devices. Socket operations use `delete_device`.
+        """
+        if not 1 <= len(devices) <= 16 or not all(isinstance(d, str) and d for d in devices):
+            raise ValueError("invalid re-sweep device batch")
+        status, answer = self._call_bounded(
+            "POST",
+            f"/_synapse/admin/v2/users/{self._q(self._exchanged_account(user_id))}/delete_devices",
+            {"devices": list(devices)},
+            ok=(200, 404),
+            max_bytes=_ACCOUNT_RESPONSE_BYTES,
+            timeout=timeout,
+            decode_errors=True,
+            cancelled=cancelled,
+        )
+        _absent(status, answer, "re-sweep deletion")
 
     @staticmethod
     def _exchanged_account(user_id: str) -> str:
@@ -962,6 +1080,76 @@ class Synapse:
             ok=(200, 404),
         )
 
+    def _release_devices(self, user: str) -> set[str]:
+        devices = set(self.devices(user, timeout=self._timeout))
+        pushers = self.pushers(user, timeout=self._timeout) or []
+        return devices | {p["device_id"] for p in pushers if p["device_id"]}
+
+    def _still_deactivated(self, user: str, done: State) -> bool:
+        account = self.account(user)
+        if account is None:
+            return False
+        if account.get("deactivated") is False:
+            with done.member_gate():
+                done.cancel_resweep(user)
+            return False
+        if account.get("deactivated") is not True:
+            raise EngineError("release cleanup failed")
+        return True
+
+    def _release(self, user: str, active: set[str], done: State) -> bool:
+        # The account lock orders this transition with a running re-sweep batch. No HTTP
+        # operation needs the tenant-wide member gate.
+        work = done.sweep_work()
+        targets = [t for t in work["targets"] if (t["kind"], t["user"]) == ("resweep", user)]
+        pending = done.pending_resweeps().get(user)
+        if targets or pending:
+            recorded_at = pending.recorded_at if pending else targets[0]["recorded_at"]
+
+            known = {d for t in targets for d in t["devices"]}
+            try:
+                if not self._still_deactivated(user, done):
+                    return False
+            except (EngineError, ExecError):
+                done.keep_release_resweep(user, recorded_at, known)
+                raise
+            # Persist discovery first so a failed listing can be retried before 170 seconds.
+            done.keep_release_resweep(user, recorded_at, known)
+            devices = self._release_devices(user) | known
+            done.keep_release_resweep(user, recorded_at, devices)
+            # Bound a release to its initial snapshot. A device arriving during cleanup
+            # stays durable for the next attempt.
+            scheduled = sorted(devices)
+            for start in range(0, len(scheduled), 16):
+                batch = tuple(d for d in scheduled[start : start + 16] if d in devices)
+                if batch:
+                    # resweep_lock serializes tenant_agent's lifecycle operations (ADR-0016).
+                    # Synapse v2 has no atomic condition on POST delete_devices to guard
+                    # against an out-of-band admin reactivation after GET account.
+                    if not self._still_deactivated(user, done):
+                        return False
+                    self.delete_resweep_devices(user, batch, timeout=self._timeout)
+                devices = self._release_devices(user)
+                done.keep_release_resweep(user, recorded_at, devices)
+                if devices.intersection(batch):
+                    raise EngineError("release cleanup failed")
+            if not scheduled:
+                devices = self._release_devices(user)
+                if devices:
+                    done.keep_release_resweep(user, recorded_at, devices)
+            if devices:
+                raise EngineError("release cleanup failed")
+        elif user in active:
+            with done.member_gate():
+                done.cancel_resweep(user)
+            return False
+
+        if not self.set_deactivated(user, False):
+            return False
+        with done.member_gate():
+            done.cancel_resweep(user)
+        return True
+
     def converge(
         self,
         inactive: list[str],
@@ -969,7 +1157,7 @@ class Synapse:
         *,
         full: bool,
         erased: list[str] | None = None,
-        done: Any = None,
+        done: State | None = None,
     ) -> dict[str, int]:
         """Deactivate each inactive subject's account, reactivate each released one, then erase each
         erased one once (ADR-0016, ADR-0018 "Leaving and erasure"). Deactivation comes first, so a
@@ -977,27 +1165,76 @@ class Synapse:
         or re-application joins a reactivated member back. `done` is the agent's ledger of
         erasures already made, and an erased account is never reactivated: Synapse's reactivation
         could clear its erased flag."""
+        if full and done is not None:
+            current = {u for sub in [*inactive, *(erased or [])] if (u := self.user_id(sub))}
+            with done.member_gate():
+                done.prune_completed_resweeps(current)
         already = done.erased_accounts() if done is not None else set()
-        active = self.active_users()
+        try:
+            active = self.active_users()
+        except (EngineError, ExecError):
+            if released:
+                raise EngineError("release cleanup failed") from None
+            raise
         deactivated = reactivated = 0
         for subject in inactive:
             user = self.user_id(subject)
-            if user is not None and user in active and self.set_deactivated(user, True):
-                deactivated += 1
+            if user is None:
+                continue
+            with done.resweep_lock(user) if done is not None else nullcontext():
+                if done is not None:
+                    with done.member_gate():
+                        if user in active:
+                            # Before the first request, including one whose answer is lost.
+                            done.record_resweep(user)
+                        else:
+                            done.ensure_resweep(user)
+                if user in active and self.set_deactivated(user, True):
+                    active.discard(user)  # a subsequent erase keeps this confirmed stamp
+                    deactivated += 1
+                    if done is not None:
+                        with done.member_gate():
+                            done.stamp_resweep(user)
+                elif done is not None and (
+                    (pending := done.pending_resweeps().get(user)) is not None
+                    and pending.deactivated_at is None
+                ):
+                    account = self.account(user)
+                    if account is None or account.get("deactivated") is True:
+                        with done.member_gate():
+                            done.stamp_resweep(user)
         for subject in released:
             user = self.user_id(subject)
             if user is not None and user in already:
-                log.warning("not reactivating %s: the account was erased", user)
+                log.warning("skipping reactivation of an erased account")
                 continue
-            if user is not None and user not in active and self.set_deactivated(user, False):
-                reactivated += 1
+            if user is None:
+                continue
+            try:
+                if done is None:
+                    if user not in active and self.set_deactivated(user, False):
+                        reactivated += 1
+                else:
+                    with done.resweep_lock(user):
+                        if user in done.erased_accounts():
+                            continue
+                        if self._release(user, active, done):
+                            reactivated += 1
+            except (EngineError, ExecError):
+                raise EngineError("release cleanup failed") from None
         erased_count = 0
         for subject in erased or []:
             user = self.user_id(subject)
             if user is None or user in already:
                 continue
-            self.erase(user)
-            if done is not None:
-                done.record_erased(user)
+            with done.resweep_lock(user) if done is not None else nullcontext():
+                if done is not None and (user in active or user not in done.pending_resweeps()):
+                    with done.member_gate():
+                        done.record_resweep(user)
+                self.erase(user)
+                if done is not None:
+                    with done.member_gate():
+                        done.stamp_resweep(user)
+                        done.record_erased(user)
             erased_count += 1
         return {"deactivated": deactivated, "reactivated": reactivated, "erased": erased_count}
