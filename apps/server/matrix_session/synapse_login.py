@@ -7,8 +7,9 @@ environment proxy and no redirect. One 20 s deadline covers the whole call; past
 after the deadline, or after its caller gave up, sends nothing. A Synapse `429` is always passed on
 as `429`, with Synapse's wait or, when it gives none the contract can carry, a bounded default.
 Every other answer, and any answer outside the contract's fields, is `503`. The base URL names a
-destination on the VM only, so the assertion and the client's address never leave it. No Synapse
-body, header or exception text reaches a log line or a client.
+destination on the VM only, and the connected peer's address is checked on the VM before a byte is
+sent, so the assertion and the client's address never leave it. No Synapse body, header or
+exception text reaches a log line or a client.
 """
 
 from __future__ import annotations
@@ -52,6 +53,8 @@ _VM_NETWORKS = tuple(
     ipaddress.IPv4Network(network)
     for network in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
 )
+# The IPv6 ranges a VM's own network can use: loopback and unique-local (RFC 4193).
+_VM_NETWORKS_V6 = tuple(ipaddress.IPv6Network(network) for network in ("::1/128", "fc00::/7"))
 _TOKEN = re.compile(r"[!-~]{1,4096}")
 
 log = logging.getLogger("matrix_session.synapse")
@@ -90,6 +93,42 @@ def _on_the_vm(host: str) -> bool:
 
 class _LoginUnavailableError(Exception):
     """A fixed cause, never an upstream's text."""
+
+
+def _peer_on_the_vm(peer: object) -> bool:
+    """The connected address itself is loopback or private on the VM: a name that passed
+    `_on_the_vm` but resolved elsewhere (a misconfigured resolver, a rebinding) is refused."""
+    try:
+        address = ipaddress.ip_address(peer) if isinstance(peer, str) else None
+    except ValueError:
+        return False
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            address = address.ipv4_mapped
+        else:
+            return any(address in network for network in _VM_NETWORKS_V6)
+    return address is not None and any(address in network for network in _VM_NETWORKS)
+
+
+def _require_vm_peer(sock: socket.socket | None) -> None:
+    """Checked on the live socket, before a TLS handshake or a request byte is sent."""
+    try:
+        peer = sock.getpeername()[0] if sock is not None else None
+    except OSError:
+        peer = None
+    if not _peer_on_the_vm(peer):
+        raise _LoginUnavailableError("off-vm peer")
+
+
+class _VMConnection(HTTPConnection):
+    def connect(self) -> None:
+        super().connect()
+        _require_vm_peer(self.sock)
+
+
+class _VMSConnection(HTTPSConnection, _VMConnection):
+    """`HTTPSConnection.connect` opens the socket through `super()`, which this order resolves to
+    `_VMConnection.connect`: the peer is checked before the handshake starts."""
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -176,8 +215,8 @@ class SynapseLogin:
 
     def _connection(self, timeout: float) -> HTTPConnection:
         if self._scheme == "https":
-            return HTTPSConnection(self._host, self._port, timeout=timeout, context=self._tls)
-        return HTTPConnection(self._host, self._port, timeout=timeout)
+            return _VMSConnection(self._host, self._port, timeout=timeout, context=self._tls)
+        return _VMConnection(self._host, self._port, timeout=timeout)
 
     def _post(
         self, payload: bytes, client_ip: str, request_id: str
@@ -263,8 +302,10 @@ def _rate_limit_wait(raw: bytes, retry_after: str | None) -> int:
         waited = answer.get("retry_after_ms")
         if type(waited) is int and waited >= 0:
             return min(MAX_RETRY_S, max(1, -(-waited // 1000)))
-    if retry_after is not None and re.fullmatch(r"[0-9]{1,32}", retry_after):
-        return min(MAX_RETRY_S, max(1, int(retry_after)))
+    # Optional whitespace around a field value is not part of it (RFC 9110 §5.5).
+    wait = retry_after.strip(" \t") if retry_after is not None else None
+    if wait is not None and re.fullmatch(r"[0-9]{1,32}", wait):
+        return min(MAX_RETRY_S, max(1, int(wait)))
     return DEFAULT_RETRY_S
 
 

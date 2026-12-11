@@ -51,7 +51,12 @@ _SERVER_NAME = re.compile(rf"({_DNS_LABEL}(?:\.{_DNS_LABEL})*)(?::([1-9][0-9]{{0
 _ADJACENT = ("KODERA_", "SYNAPSE_", "LIVEKIT_")
 _CREDENTIAL = re.compile(
     r"(?:^|_)(?:TOKENS?|KEYS?|SECRETS?|SEEDS?|PASSWORDS?|PASSPHRASES?|CREDENTIALS?|PRIVATE)(?:_|$)"
+    # A connection string carries its password inline, whatever the variable is called.
+    r"|DATABASE_URL|DSN"
 )
+# Published discovery values, credential-shaped by name only: the Web Push public key every
+# browser receives.
+_PUBLIC = frozenset({"KODERA_PUSH_VAPID_PUBLIC_KEY"})
 
 
 class ConfigError(Exception):
@@ -157,7 +162,9 @@ class Config:
         adjacent = sorted(
             name
             for name in env
-            if name.upper().startswith(_ADJACENT) and _CREDENTIAL.search(name.upper())
+            if (name.upper().startswith(_ADJACENT) or name.upper() == "DATABASE_URL")
+            and _CREDENTIAL.search(name.upper())
+            and name.upper() not in _PUBLIC
         )
         if adjacent:
             raise ConfigError(

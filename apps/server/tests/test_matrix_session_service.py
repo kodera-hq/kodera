@@ -633,6 +633,9 @@ def test_the_login_deadline_is_twenty_seconds_in_the_running_process(monkeypatch
         # A valid wait beyond a day is honoured as given, never turned into a `503`.
         ((429, {}, json.dumps({"retry_after_ms": 90_000_000}).encode()), "90000"),
         ((429, {"Retry-After": "172800"}, b"{}"), "172800"),
+        # Optional whitespace around the value is not part of it.
+        ((429, {"Retry-After": " 90000 \t"}, b"{}"), "90000"),
+        ((429, {"Retry-After": "\t7\t"}, b"{}"), "7"),
         ((429, {"Retry-After": "9" * 40}, b"{}"), "15"),
         ((429, {}, json.dumps({"retry_after_ms": 10**30}).encode()), str(2**31 - 1)),
         # No wait, or none this service can read: a `429` still, with the default wait.
@@ -706,6 +709,102 @@ def test_the_login_ignores_proxy_settings_and_an_unreachable_synapse_is_unavaila
         with service(path, unreachable) as port:
             assert exchange(port)[0] == 503
     assert proxy.requests == [] and len(synapse.requests) == 1
+
+
+def _resolved_to(monkeypatch, peer):
+    """Every connection reaches the local fake, but its socket reports `peer` as the address it is
+    connected to: a VM name a misconfigured resolver sent elsewhere."""
+
+    class Elsewhere(socket.socket):
+        def getpeername(self):
+            real = super().getpeername()
+            return (peer, real[1], 0, 0) if ":" in peer else (peer, real[1])
+
+    def create_connection(address, timeout=None, source_address=None, **kwargs):
+        sock = Elsewhere(socket.AF_INET, socket.SOCK_STREAM)
+        sock.settimeout(timeout)
+        sock.connect(("127.0.0.1", address[1]))
+        return sock
+
+    monkeypatch.setattr(socket, "create_connection", create_connection)
+
+
+@pytest.mark.parametrize(
+    "peer",
+    [
+        "203.0.113.10",
+        "::ffff:203.0.113.10",
+        "100.64.0.1",  # carrier-grade NAT
+        "169.254.169.254",
+        "0.0.0.0",  # noqa: S104 - the refused case
+        "224.0.0.1",
+        "2001:db8::1",
+        "fe80::1%lo0",
+        "ff02::1",
+        "::",
+        "::ffff:100.64.0.1",
+    ],
+)
+def test_a_vm_name_connected_to_an_address_off_the_vm_sends_no_login(
+    socket_dir, monkeypatch, caplog, peer
+):
+    synapse = FakeSynapse()
+    path = socket_dir / "agent.sock"
+    with synapse.listen() as url, agent_socket(path, FakeExchange()):
+        _resolved_to(monkeypatch, peer)
+        internal = url.replace("127.0.0.1", "synapse.internal")
+        with service(path, internal) as port:
+            status, doc, headers = exchange(port)
+    assert (status, headers["Retry-After"]) == (503, "15")
+    assert synapse.requests == []
+    assert '"failure": "off-vm peer"' in caplog.text
+
+
+@pytest.mark.parametrize(
+    "peer",
+    ["127.0.0.1", "10.1.2.3", "172.18.0.5", "192.168.1.9", "::ffff:172.18.0.5", "::1", "fd00::5"],
+)
+def test_a_vm_name_connected_to_an_address_on_the_vm_logs_in(socket_dir, monkeypatch, peer):
+    synapse = FakeSynapse()
+    path = socket_dir / "agent.sock"
+    with synapse.listen() as url, agent_socket(path, FakeExchange()):
+        _resolved_to(monkeypatch, peer)
+        with service(path, url.replace("127.0.0.1", "synapse")) as port:
+            assert exchange(port)[0] == 200
+    assert len(synapse.requests) == 1
+
+
+def test_an_https_peer_off_the_vm_is_refused_before_the_handshake(socket_dir, monkeypatch):
+    """Nothing reaches the peer at all, not even a TLS ClientHello carrying the name."""
+    received = []
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    listener.settimeout(5)
+
+    def accept():
+        conn, _ = listener.accept()
+        with conn:
+            conn.settimeout(2)
+            try:
+                while data := conn.recv(4096):
+                    received.append(data)
+            except OSError:
+                pass
+
+    thread = threading.Thread(target=accept)
+    thread.start()
+    path = socket_dir / "agent.sock"
+    try:
+        with agent_socket(path, FakeExchange()):
+            _resolved_to(monkeypatch, "203.0.113.10")
+            url = f"https://synapse.internal:{listener.getsockname()[1]}"
+            with service(path, url) as port:
+                assert exchange(port)[0] == 503
+        thread.join(5)
+    finally:
+        listener.close()
+    assert received == []
 
 
 # ---------------------------------------------------------------------- sign-out ----

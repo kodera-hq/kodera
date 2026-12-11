@@ -210,6 +210,15 @@ def test_one_internal_address_is_bound_in_its_canonical_form(bind, canonical):
         "SYNAPSE_ADMIN_TOKEN",
         "SYNAPSE_REGISTRATION_SHARED_SECRET",
         "LIVEKIT_API_SECRET",
+        "KODERA_PUSH_VAPID_PRIVATE_KEY",
+        # A connection string carries its password inline.
+        "KODERA_API_DATABASE_URL",
+        "KODERA_COLLAB_DATABASE_URL",
+        "kodera_api_database_url",
+        "SYNAPSE_DATABASE_URL",
+        "KODERA_SENTRY_DSN",
+        "LIVEKIT_REDIS_DSN",
+        "DATABASE_URL",
     ],
 )
 def test_an_adjacent_services_credential_is_refused_without_echoing_it(name):
@@ -228,6 +237,8 @@ def test_adjacent_settings_that_are_not_credentials_are_left_alone():
             "KODERA_MATRIX_SESSION_EXCHANGE": "1",
             "KODERA_MATRIX_SERVER_NAME": "tenant.example",
             "KODERA_KEYCLOAK_URL": "https://id.example",
+            # The Web Push public key is published to every browser: not a credential.
+            "KODERA_PUSH_VAPID_PUBLIC_KEY": "BPublicDiscoveryValue",
             "PATH": "/usr/bin",
             "HOME": "/home/matrix-session",
             "PYTHONUNBUFFERED": "1",
@@ -235,6 +246,20 @@ def test_adjacent_settings_that_are_not_credentials_are_left_alone():
     )
     Config.from_env(env)
     assert env.read <= SETTINGS
+
+
+def test_only_the_named_public_key_is_exempt():
+    Config.from_env({**BASE, "KODERA_PUSH_VAPID_PUBLIC_KEY": "BPublicDiscoveryValue"})
+    for name in (
+        "KODERA_EE_AUDIT_SIGNING_SEED",
+        "KODERA_PUSH_VAPID_PRIVATE_KEY",
+        "KODERA_EXCHANGE_SIGNING_KEY",
+        "KODERA_OTHER_PUBLIC_KEY_SECRET",
+    ):
+        with pytest.raises(ConfigError, match="the service holds no credential"):
+            Config.from_env(
+                {**BASE, "KODERA_PUSH_VAPID_PUBLIC_KEY": "BPublicDiscoveryValue", name: "x"}
+            )
 
 
 @pytest.mark.parametrize(
@@ -313,6 +338,8 @@ def _run(environment):
         {"MATRIX_SESSION_ISSUER": ISSUER + " https://id.example/realms/other"},
         {"MATRIX_SESSION_SIGNING_KEY": "/run/agent-key/private.pem"},
         {"KODERA_SYNAPSE_ADMIN_TOKEN": "synthetic-decoy-value"},
+        {"KODERA_API_DATABASE_URL": "postgresql://kodera_api:synthetic-decoy-value@db/kodera"},
+        {"KODERA_COLLAB_DATABASE_URL": "postgresql://kodera_collab:synthetic-decoy-value@db/k"},
         {"MATRIX_SESSION_BIND": "0.0.0.0"},  # noqa: S104 - the refused case
         {"MATRIX_SESSION_SYNAPSE_URL": "https://external.example.org"},
     ],
