@@ -788,10 +788,27 @@ def test_recovery_overlap_survives_purge_before_cursor(swept):
     assert len(set(listings)) == len(listings) == len(ordered)
 
 
-def test_ordinary_expiry_drains_22_devices_in_one_pass(swept, monkeypatch):
+@pytest.mark.parametrize("outage", [False, True])
+def test_ordinary_expiry_drains_22_devices_in_one_pass(swept, monkeypatch, outage):
     s = swept
+    s.control.broken = outage
     for letter in "ABCDEFGHIJKLMNOPQRSTUV":
         s.seed("KDR" + letter * 26, age=DEVICE_LIFETIME_S)
+        if outage:
+            assert not s.runner.run()
+            s.control.now += 1
+    if outage:
+        # Older agents persisted one intent per pass during this outage.
+        work = s.rig.state.sweep_work()
+        queued = [d for t in work["targets"] for d in t["devices"]]
+        assert len(queued) == len(set(queued)) == 22
+        work["targets"] = [{"kind": "stale", "user": USER, "devices": [d]} for d in queued]
+        s.rig.state.keep_sweep_work(work)
+        # The persisted intent must suffice even if a ledger entry is gone on restart.
+        s.rig.state.forget_known_stale_devices({queued[0]}, USER, s.control.now - DEVICE_LIFETIME_S)
+        s.restart()
+        s.control.broken = False
+        s.calls.clear()
     clock = [0.0]
     batches = []
 
@@ -1138,6 +1155,24 @@ def test_due_enrollment_finds_a_pusher_without_a_device(swept):
     assert not s.pushers[USER] and not s.rig.state.pending_resweeps()
 
 
+def test_empty_persisted_resweep_confirms_pushers_before_completion(swept):
+    s = swept
+    s.rig.synapse.converge([SUB], [], full=False, done=s.rig.state)
+    target = {"kind": "resweep", "user": USER, "devices": [], "recorded_at": NOW}
+    s.rig.state.keep_sweep_work({"blocked": True, "recovery": None, "targets": [target]})
+    s.pushers[USER].add(WEB)
+    s.control.now += 170
+    s.restart()
+    assert not s.runner.run()
+    s.restart()
+    assert s.rig.state.sweep_blocked() and USER in s.rig.state.pending_resweeps()
+    assert s.rig.state.sweep_work()["targets"] == [dict(target, devices=[WEB], offset=0)]
+    assert s.runner.run()
+    assert not s.pushers[USER] and USER not in s.rig.state.pending_resweeps()
+    assert s.rig.synapse.converge([], [SUB], full=False, done=s.rig.state)["reactivated"] == 1
+    assert not s.pushers[USER]
+
+
 @pytest.mark.parametrize("vanished", [False, True])
 def test_release_rechecks_account_after_listing(swept, monkeypatch, vanished):
     s = swept
@@ -1207,9 +1242,50 @@ def test_stale_deletion_precedes_two_timed_out_resweep_listings(swept, monkeypat
     assert s.rig.state.sweep_blocked()
 
 
-def test_failed_resweep_listings_rotate_past_call_budget_after_restart(swept, monkeypatch):
+def test_newly_due_resweep_precedes_queued_account_timeouts(swept, monkeypatch):
     s = swept
-    users = [f"@member{i:02}:tenant.test" for i in range(65)]
+    healthy = "@healthy:tenant.test"
+    s.accounts[healthy] = True
+    s.devices[healthy] = {WEB}
+    s.pushers[healthy] = {WEB}
+    s.rig.synapse.converge([SUB, OTHER], [], full=False, done=s.rig.state)
+    for user in (USER, OTHER_USER):
+        s.devices[user].add(WEB)
+    s.control.now += 170
+    s.rig.state.record_resweep(healthy)
+    s.rig.state.stamp_resweep(healthy)
+    clock = [0.0]
+    timeouts = []
+    account = s.rig.synapse.account
+
+    def slow_account(user, **kwargs):
+        if user == healthy:
+            return account(user, **kwargs)
+        timeouts.append(user)
+        clock[0] += kwargs["timeout"]
+        raise EngineError("account timed out")
+
+    monkeypatch.setattr("tenant_agent.exchange.monotonic", lambda: clock[0])
+    monkeypatch.setattr(s.rig.synapse, "account", slow_account)
+    assert not s.runner.run()
+    assert {t["user"] for t in s.rig.state.sweep_work()["targets"]} == {USER, OTHER_USER}
+    s.restart()
+    s.control.now += 170
+    s.seed(age=DEVICE_LIFETIME_S)
+    s.calls.clear()
+    assert not s.runner.run()
+    assert s.calls[0][0] == "DELETE" and s.calls[0][1].endswith(f"/devices/{DEVICE}")
+    assert DEVICE not in s.devices[USER] and DEVICE not in s.pushers[USER]
+    assert not s.devices[healthy] and not s.pushers[healthy]
+    assert set(s.rig.state.pending_resweeps()) == {USER, OTHER_USER}
+    assert len(timeouts) == 4 and set(timeouts[2:]) == {USER, OTHER_USER}
+    assert clock[0] == 40 and s.rig.state.sweep_blocked()
+
+
+@pytest.mark.parametrize("count", [64, 65])
+def test_failed_resweep_listings_rotate_past_call_budget_after_restart(swept, monkeypatch, count):
+    s = swept
+    users = [f"@member{i:02}:tenant.test" for i in range(count)]
     for user in users:
         s.accounts[user] = True
         s.rig.state.record_resweep(user)
@@ -1228,13 +1304,17 @@ def test_failed_resweep_listings_rotate_past_call_budget_after_restart(swept, mo
         return real(user, **kwargs)
 
     monkeypatch.setattr(s.rig.synapse, "devices", listed)
+    assert s.runner.max_calls == 64
     assert not s.runner.run()
-    assert attempts == users[:64]
+    assert attempts == users[:63]
     s.restart()
+    assert s.rig.state.sweep_work()["resweep_after"] == users[62]
     assert not s.runner.run()
-    assert attempts[64] == healthy
+    assert attempts[63:count] == users[63:]
+    routes = [path.rsplit("/", 1)[-1] for _, path, _ in s.calls if "member" in path]
+    assert routes[:2] == ["devices", "pushers"]
     assert not s.devices[healthy] and not s.pushers[healthy]
-    assert set(s.rig.state.pending_resweeps()) == set(users[:64])
+    assert set(s.rig.state.pending_resweeps()) == set(users[:-1])
 
 
 def test_partial_bulk_expiry_forgets_only_confirmed_devices(swept):

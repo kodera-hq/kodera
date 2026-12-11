@@ -1123,6 +1123,9 @@ class Synapse:
             for start in range(0, len(scheduled), 16):
                 batch = tuple(d for d in scheduled[start : start + 16] if d in devices)
                 if batch:
+                    # resweep_lock serializes tenant_agent's lifecycle operations (ADR-0016).
+                    # Synapse v2 has no atomic condition on POST delete_devices to guard
+                    # against an out-of-band admin reactivation after GET account.
                     if not self._still_deactivated(user, done):
                         return False
                     self.delete_resweep_devices(user, batch, timeout=self._timeout)
