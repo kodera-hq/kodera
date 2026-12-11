@@ -899,7 +899,7 @@ PY
 expect_refusal "a cloud-backup exclude for another path" 1 \
   "data_extraction_rules.xml does not exclude the session directory from cloud-backup"
 
-fresh; replace $X/backup_rules.xml 'domain="file"' 'domain="database"'
+fresh; replace $X/backup_rules.xml '<exclude domain="file" path="session" />' '<exclude domain="database" path="session" />'
 expect_refusal "full backup that carries the session" 1 \
   "backup_rules.xml does not exclude the session directory from full backup"
 

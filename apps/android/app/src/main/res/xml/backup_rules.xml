@@ -1,5 +1,15 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- Android 11 and earlier: the sealed session (filesDir/session) is never backed up. -->
+<!-- Android 11 and earlier: nothing under filesDir/session is ever backed up. Each store is also
+     excluded by name, so moving one out of the directory cannot silently opt it into a backup:
+     the KDV2 session vault (each issuer's installation_id and sealed Matrix sessions), the legacy
+     KDV1 item, the local device identifiers and the wipe marker. The Keystore keys that seal them
+     live in the Android Keystore, outside any backup. SessionStorageTests checks this list. -->
 <full-backup-content>
     <exclude domain="file" path="session" />
+    <exclude domain="file" path="session/core-session.bin" />
+    <exclude domain="file" path="session/rust-vault.bin" />
+    <exclude domain="file" path="session/vault-v2" />
+    <exclude domain="file" path="session/vault-device-id.txt" />
+    <exclude domain="file" path="session/push-device-id.txt" />
+    <exclude domain="file" path="session/vault-unwiped.flag" />
 </full-backup-content>

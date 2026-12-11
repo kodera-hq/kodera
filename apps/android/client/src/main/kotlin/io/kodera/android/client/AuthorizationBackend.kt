@@ -10,8 +10,19 @@ class StoredGrant(val issuer: String, val state: String, val subject: String? = 
     override fun toString(): String = "StoredGrant(<redacted>)"
 }
 
-/** A currently valid access token and the grant as it stands after any refresh. Secret. */
-class FreshToken(val accessToken: String, val grant: StoredGrant) {
+/**
+ * A currently valid access token and the grant as it stands after any refresh. Secret.
+ *
+ * A forced refresh may also carry the ID token the provider just issued with it. It is handed out
+ * once: the first [takeIdToken] returns it and every later call, from any thread, returns null. The
+ * caller persists [grant] (which records that this ID token was issued) before using either token.
+ */
+class FreshToken(val accessToken: String, val grant: StoredGrant, idToken: String? = null) {
+    private val idToken = java.util.concurrent.atomic.AtomicReference(idToken)
+
+    /** The fresh ID token, once; null afterwards, or when the refresh brought none. */
+    fun takeIdToken(): String? = idToken.getAndSet(null)
+
     override fun toString(): String = "FreshToken(<redacted>)"
 }
 

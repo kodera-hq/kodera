@@ -16,16 +16,37 @@ import javax.crypto.SecretKey
 internal object SessionStorage {
     /**
      * Under filesDir. res/xml/data_extraction_rules.xml and res/xml/backup_rules.xml exclude this
-     * directory from cloud backup and device-to-device transfer; SessionStorageTests ties the two.
+     * directory, and each store below by name, from Auto Backup, cloud backup and device-to-device
+     * transfer; SessionStorageTests parses both files against [BACKUP_EXCLUDED_STORES].
      */
     const val SESSION_DIRECTORY = "session"
     private const val SESSION_FILE = "core-session.bin"
+    /** The legacy `KDV1` vault of earlier versions, kept only until its one-time migration. */
     const val RUST_VAULT_FILE = "rust-vault.bin"
+    /** The `KDV2` issuer entries: each issuer's `installation_id` and sealed Matrix sessions. */
+    const val VAULT_V2_DIRECTORY = "vault-v2"
     const val VAULT_DEVICE_ID_FILE = "vault-device-id.txt"
     const val PUSH_DEVICE_ID_FILE = "push-device-id.txt"
     const val VAULT_UNWIPED_MARKER_FILE = "vault-unwiped.flag"
     private const val KEY_ALIAS = "io.kodera.app.session"
     private const val RUST_VAULT_KEY_ALIAS = "io.kodera.app.rust_vault"
+    /** One Keystore key per issuer entry: this prefix and the entry's file name. */
+    const val VAULT_V2_KEY_ALIAS_PREFIX = "io.kodera.app.session_vault_v2."
+
+    /**
+     * Every store that holds a session, a vault key's ciphertext, an `installation_id` or a session
+     * identifier, relative to filesDir. None may leave the device: each is excluded from backup and
+     * transfer, and the Keystore keys that open them could not follow anyway.
+     */
+    val BACKUP_EXCLUDED_STORES: List<String> = listOf(
+        SESSION_DIRECTORY,
+        "$SESSION_DIRECTORY/$SESSION_FILE",
+        "$SESSION_DIRECTORY/$RUST_VAULT_FILE",
+        "$SESSION_DIRECTORY/$VAULT_V2_DIRECTORY",
+        "$SESSION_DIRECTORY/$VAULT_DEVICE_ID_FILE",
+        "$SESSION_DIRECTORY/$PUSH_DEVICE_ID_FILE",
+        "$SESSION_DIRECTORY/$VAULT_UNWIPED_MARKER_FILE",
+    )
 
     /** Directory under [filesDir] excluded from cloud backup and device-to-device transfer. */
     fun sessionDirectory(filesDir: File): File = File(filesDir, SESSION_DIRECTORY)
@@ -33,10 +54,13 @@ internal object SessionStorage {
     /** The sealed session file under [filesDir]. */
     fun sessionFile(filesDir: File): File = File(sessionDirectory(filesDir), SESSION_FILE)
 
-    /** The KDV1 AES-256-GCM session vault file under [filesDir], excluded from cloud backup and transfer. */
+    /** The legacy `KDV1` session vault file under [filesDir], excluded from cloud backup and transfer. */
     fun rustVaultFile(filesDir: File): File = File(sessionDirectory(filesDir), RUST_VAULT_FILE)
 
-    /** Device identifier bound as AAD to the active session's KDV1 vault. */
+    /** The `KDV2` issuer entries under [filesDir], excluded from cloud backup and transfer. */
+    fun vaultV2Directory(filesDir: File): File = File(sessionDirectory(filesDir), VAULT_V2_DIRECTORY)
+
+    /** Local device identifier: the Matrix device ID, and the binding that authenticates a legacy `KDV1` item. */
     fun vaultDeviceIdFile(sessionDir: File): File = File(sessionDir, VAULT_DEVICE_ID_FILE)
 
     /** Registered payload-free push wakeup device identifier for explicit revocation on sign-out. */
@@ -47,17 +71,31 @@ internal object SessionStorage {
 
     fun store(context: Context): TokenStore = EncryptedFileTokenStore(sessionFile(context.filesDir), KeystoreSessionKeys(KEY_ALIAS))
 
-    fun rustVault(context: Context): RustSessionVault =
-        RustSessionVault(rustVaultFile(context.filesDir), KeystoreSessionKeys(RUST_VAULT_KEY_ALIAS))
+    fun rustVault(context: Context): RustSessionVault = rustVault(context.filesDir)
+
+    /** The `KDV2` vault under [filesDir]: every key it uses is a non-exportable Android Keystore key. */
+    fun rustVault(filesDir: File): RustSessionVault = RustSessionVault(
+        directory = vaultV2Directory(filesDir),
+        issuerKeys = ::vaultV2Keys,
+        legacyFile = rustVaultFile(filesDir),
+        legacyKeys = legacyVaultKeys(),
+    )
+
+    /** The Keystore key of the issuer entry named [name]. */
+    fun vaultV2Keys(name: String): SessionKeys = KeystoreSessionKeys(VAULT_V2_KEY_ALIAS_PREFIX + name)
+
+    /** The Keystore key of the legacy `KDV1` item. */
+    fun legacyVaultKeys(): SessionKeys = KeystoreSessionKeys(RUST_VAULT_KEY_ALIAS)
 }
 
 /**
  * An AES-256-GCM key generated inside the Android Keystore: it never leaves it, cannot be exported,
  * and is not part of any backup. Usable after the first unlock, like the iOS Keychain item.
  */
-internal class KeystoreSessionKeys(private val alias: String) : SessionKeys {
+internal class KeystoreSessionKeys(val alias: String) : SessionKeys {
     private val lock = Any()
 
+    /** Nothing touches the Keystore until a key is first asked for. */
     private fun keyStore(): KeyStore = KeyStore.getInstance(PROVIDER).apply { load(null) }
 
     override fun existing(): SecretKey? = synchronized(lock) { keyStore().getKey(alias, null) as? SecretKey }
@@ -78,7 +116,7 @@ internal class KeystoreSessionKeys(private val alias: String) : SessionKeys {
         synchronized(lock) { keyStore().run { if (containsAlias(alias)) deleteEntry(alias) } }
     }
 
-    private companion object {
+    companion object {
         const val PROVIDER = "AndroidKeyStore"
     }
 }

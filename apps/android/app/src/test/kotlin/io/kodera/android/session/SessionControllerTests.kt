@@ -390,7 +390,8 @@ class SessionControllerTests {
         val real = KoderaSignInService(configuration, store, backend)
         val session = SessionController(Deployment(null, configuration, null, null), backend, real,
             Executor { mainQueue.add(it) }, { Thread.currentThread() === testThread }, workers,
-            rustSessionVault = io.kodera.android.client.RustSessionVault(java.io.File(directory, "vault.bin"), keys),
+            rustSessionVault = io.kodera.android.client.RustSessionVault(java.io.File(directory, "vault-v2"), { keys },
+                java.io.File(directory, "vault.bin"), keys),
             sessionStateDir = directory)
         try {
             session.start(); runMainUntil("restored") { session.phase == SessionPhase.SignedOut }
@@ -2049,37 +2050,36 @@ class SessionControllerTests {
         f.controller.close()
     }
 
-    @Test fun failedOrganisationWipePurgesNewOrganisationFailedSendsOnForcedSignOut() {
-        val directory = java.nio.file.Files.createTempDirectory("organisation-wipe").toFile()
-        val wiping = CountDownLatch(1)
-        val release = CountDownLatch(1)
+    /**
+     * Each workspace keeps its own `KDV2` slot: switching organisation ends the previous channel and its
+     * failed sends, but destroys no vault key and deletes no vault file.
+     */
+    @Test fun changingOrganisationKeepsEveryWorkspaceSessionInTheVault() {
+        val directory = java.nio.file.Files.createTempDirectory("organisation-switch").toFile()
+        val destroyed = java.util.concurrent.atomic.AtomicInteger()
         val keys = object : io.kodera.android.client.SessionKeys {
-            override fun existing(): javax.crypto.SecretKey? = null
-            override fun getOrCreate(): javax.crypto.SecretKey = error("no write expected")
-            override fun destroy() {
-                wiping.countDown()
-                check(release.await(5, TimeUnit.SECONDS))
-                throw java.security.GeneralSecurityException("wipe refused")
-            }
+            @Volatile private var key: javax.crypto.SecretKey? = null
+            override fun existing(): javax.crypto.SecretKey? = key
+            override fun getOrCreate(): javax.crypto.SecretKey = key
+                ?: javax.crypto.KeyGenerator.getInstance("AES").run { init(256); generateKey() }.also { key = it }
+            override fun destroy() { destroyed.incrementAndGet(); key = null }
         }
+        val entries = java.io.File(directory, "vault-v2")
         val f = ChannelFixture(listOf(ReadStep(profile(organisationA)), ReadStep(profile(organisationB))),
             listOf(ReadStep(loaded("General")), ReadStep(loaded("Other", organisationB))),
-            vault = io.kodera.android.client.RustSessionVault(java.io.File(directory, "vault.bin"), keys))
+            vault = io.kodera.android.client.RustSessionVault(entries, { keys }, java.io.File(directory, "vault.bin"), keys))
         try {
             f.settled()
+            val before = entries.list()?.sorted()
+            val store = seedFailedSend(f.controller)
             f.controller.reloadMember(); f.settled()
-            assertTrue(wiping.await(5, TimeUnit.SECONDS))
-            val store = seedFailedSend(f.controller, organisationB)
-            val channelId = tree("General").categories.first().channels.first().id
-            val entry = store.entries(organisationB, channelId).single()
-            release.countDown()
-            runMainUntil("forced sign-out") { f.controller.phase == SessionPhase.SignedOut }
-            assertTrue(store.entries(organisationB, channelId).isEmpty())
-            store.put(organisationB, channelId, entry)
-            assertTrue(store.entries(organisationB, channelId).isEmpty())
-            assertEquals(R.string.session_not_wiped, f.controller.notice)
+            assertEquals(0, destroyed.get())
+            assertTrue(f.controller.phase is SessionPhase.SignedIn)
+            assertNull(f.controller.notice)
+            assertFailedStoreEmpty(store)
+            // Whatever the first workspace committed is still there.
+            before?.forEach { assertTrue(java.io.File(entries, it).exists()) }
         } finally {
-            release.countDown()
             f.controller.close()
             directory.deleteRecursively()
         }

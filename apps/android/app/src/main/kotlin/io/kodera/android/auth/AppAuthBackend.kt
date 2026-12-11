@@ -36,6 +36,7 @@ import net.openid.appauth.AuthorizationServiceConfiguration
 import net.openid.appauth.EndSessionRequest
 import net.openid.appauth.EndSessionResponse
 import net.openid.appauth.ResponseTypeValues
+import net.openid.appauth.TokenResponse
 import net.openid.appauth.browser.AnyBrowserMatcher
 import net.openid.appauth.browser.BrowserMatcher
 import net.openid.appauth.connectivity.ConnectionBuilder
@@ -43,8 +44,12 @@ import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.MalformedURLException
 import java.net.URL
+import java.security.MessageDigest
+import java.util.Base64
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import org.json.JSONException
+import org.json.JSONObject
 
 /** Starts the browser intent AppAuth prepares; the Activity owns the result launcher. */
 internal fun interface AuthorizationPresenter {
@@ -87,6 +92,7 @@ internal class AppAuthBackend(
     context: Context,
     private val loopback: LoopbackPolicy,
     callbackHandler: MatrixSsoCallbackHandler = AndroidMatrixSsoCallbackHandler(context.applicationContext),
+    private val receipts: IdTokenReceipts = IdTokenReceipts(),
 ) : AuthorizationBackend,
     BrowserAuthorization {
     private val context = context.applicationContext
@@ -188,23 +194,38 @@ internal class AppAuthBackend(
         // Cancelled while the code was being exchanged: the member asked to stop, so nothing is kept.
         browser.ensureLive(claim)
         val subject = extractJwtSubject(state.idToken)
-        return StoredGrant(issuer.issuer, state.jsonSerializeString(), subject)
+        return StoredGrant(issuer.issuer, GrantArchive(withoutIdToken(state).jsonSerializeString(), subject).encode(), subject)
     }
 
+    /**
+     * A forced refresh also yields the ID token the provider issued with it, once (see [IdTokenReceipts]).
+     * The grant returned records that token's receipt; the sign-in service persists it before it returns
+     * the rotated access token. No ID token is ever kept in the grant itself.
+     */
     override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean): FreshToken {
         // A refresh that answered too late for its caller rotated the token; that state is the live one.
-        val state = deserialize(rotations.peek(grant.state) ?: grant.state) ?: throw failure(BackendFailure.PROTOCOL_VIOLATION)
+        val archive = GrantArchive.decode(rotations.peek(grant.state) ?: grant.state) ?: throw failure(BackendFailure.PROTOCOL_VIOLATION)
+        val state = deserialize(archive.state) ?: throw failure(BackendFailure.PROTOCOL_VIOLATION)
+        val previous = state.lastTokenResponse
+        val priorSubject = grant.subject?.takeIf { it.isNotEmpty() } ?: archive.subject ?: subjectOf(state)
         if (forceRefresh) state.needsTokenRefresh = true
         val (token, error) = onMain<Pair<String?, AuthorizationException?>>(late = { (lateToken, lateError) ->
-            if (lateToken != null && lateError == null) rotations.record(grant.state, state.jsonSerializeString())
+            if (lateToken != null && lateError == null) {
+                val lateSubject = extractJwtSubject(state.lastTokenResponse?.idToken) ?: priorSubject
+                rotations.record(grant.state, GrantArchive(withoutIdToken(state).jsonSerializeString(), lateSubject, archive.consumed).encode())
+            }
         }) { call ->
             state.performActionWithFreshTokens(authorizationService()) { accessToken, _, problem -> call.answer(accessToken to problem) }
         }
         if (error != null) throw failure(AppAuthErrors.refreshOutcome(state.isAuthorized, error.error))
-        val subject = extractJwtSubject(state.idToken) ?: grant.subject
+        val response = state.lastTokenResponse
+        val candidate = if (forceRefresh && response !== previous) response?.idToken else null
+        val subject = extractJwtSubject(response?.idToken) ?: priorSubject
+        val (once, consumed) = receipts.admit(candidate, archive.consumed)
         val fresh = FreshToken(
             token ?: throw failure(BackendFailure.REFUSED),
-            StoredGrant(grant.issuer, state.jsonSerializeString(), subject),
+            StoredGrant(grant.issuer, GrantArchive(withoutIdToken(state).jsonSerializeString(), subject, consumed).encode(), subject),
+            once,
         )
         rotations.clear(grant.state)
         return fresh
@@ -212,9 +233,8 @@ internal class AppAuthBackend(
 
     override fun authenticatedSubject(grant: StoredGrant): String? {
         if (!grant.subject.isNullOrEmpty()) return grant.subject
-        val latest = rotations.peek(grant.state) ?: grant.state
-        val state = deserialize(latest) ?: return null
-        return extractJwtSubject(state.idToken)
+        val archive = GrantArchive.decode(rotations.peek(grant.state) ?: grant.state) ?: return null
+        return archive.subject ?: deserialize(archive.state)?.let(::subjectOf)
     }
 
     override fun authorizeMatrixSso(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant {
@@ -283,7 +303,7 @@ internal class AppAuthBackend(
         // A refresh of this grant still with the provider may yet rotate it: what that brings back is
         // dropped, never kept and never revoked (this revocation already ends the client's sessions).
         rotations.retire(grant.state)
-        val state = deserialize(latest) ?: return
+        val state = GrantArchive.decode(latest)?.let { deserialize(it.state) } ?: return
         val token = state.refreshToken ?: return
         val endpoint = state.authorizationServiceConfiguration?.discoveryDoc?.docJson
             ?.optString(REVOCATION_ENDPOINT)?.takeIf { it.isNotEmpty() } ?: return
@@ -373,6 +393,125 @@ internal class AppAuthBackend(
 
         internal fun extractJwtSubject(idToken: String?): String? =
             MatrixRoomClient.extractOidcJwtSubject(idToken)
+
+        /**
+         * The subject of a grant stored before its subject was recorded: its ID token's `sub`, or, when
+         * no ID token is left, the `sub` of its JWT access token.
+         */
+        internal fun subjectOf(state: AuthState): String? =
+            extractJwtSubject(state.idToken) ?: extractJwtSubject(state.accessToken)
+
+        /**
+         * AppAuth keeps its last token response verbatim, ID token included. The stored state keeps the
+         * access token, its exact expiry, the (rotated) refresh token and the scope, never the ID token.
+         */
+        internal fun withoutIdToken(state: AuthState): AuthState {
+            val response = state.lastTokenResponse ?: return state
+            if (response.idToken == null) return state
+            state.update(
+                TokenResponse.Builder(response.request)
+                    .setTokenType(response.tokenType)
+                    .setAccessToken(response.accessToken)
+                    .setAccessTokenExpirationTime(response.accessTokenExpirationTime)
+                    .setRefreshToken(response.refreshToken)
+                    .setScope(response.scope)
+                    .setAdditionalParameters(response.additionalParameters)
+                    .build(),
+                null,
+            )
+            return state
+        }
+    }
+}
+
+/**
+ * What this backend stores as a grant's `state`: AppAuth's `AuthState` JSON without any ID token, the
+ * authenticated subject, and the digests of the unexpired ID tokens a forced refresh already handed
+ * out. Grants stored by earlier versions are the bare `AuthState` JSON; they still decode, and their
+ * subject is read from their tokens.
+ */
+internal class GrantArchive(val state: String, val subject: String?, val consumed: Map<String, Long> = emptyMap()) {
+    fun encode(): String = JSONObject().apply {
+        put(MARKER, VERSION)
+        put(STATE, state)
+        if (subject != null) put(SUBJECT, subject)
+        put(CONSUMED, JSONObject().apply { for ((digest, expiry) in consumed.toSortedMap()) put(digest, expiry) })
+    }.toString()
+
+    override fun toString(): String = "GrantArchive(<redacted>)"
+
+    companion object {
+        private const val MARKER = "kodera_grant"
+        private const val VERSION = 1
+        private const val STATE = "state"
+        private const val SUBJECT = "subject"
+        private const val CONSUMED = "consumed"
+
+        /** The archive, the bare `AuthState` JSON of an earlier version, or null for an unknown or broken archive. */
+        fun decode(raw: String): GrantArchive? {
+            val json = try { JSONObject(raw) } catch (_: JSONException) { return GrantArchive(raw, null) }
+            if (!json.has(MARKER)) return GrantArchive(raw, null)
+            return try {
+                if (json.getInt(MARKER) != VERSION) return null
+                val subject = if (json.has(SUBJECT)) json.getString(SUBJECT).takeIf { it.isNotEmpty() } else null
+                val receipts = json.optJSONObject(CONSUMED)
+                val consumed = HashMap<String, Long>()
+                receipts?.keys()?.forEach { digest -> consumed[digest] = receipts.getLong(digest) }
+                GrantArchive(json.getString(STATE), subject, consumed)
+            } catch (_: JSONException) {
+                null
+            }
+        }
+    }
+}
+
+/**
+ * Hands each ID token out at most once, across this process (concurrent refreshes) and across launches
+ * (the persisted receipts of the grant). A receipt is the SHA-256 digest of the token and its `exp`;
+ * receipts drop once expired, and a token with no future `exp` is never handed out.
+ */
+internal class IdTokenReceipts(private val clockSeconds: () -> Long = { System.currentTimeMillis() / 1000L }) {
+    private val lock = Any()
+    private val handedOut = HashMap<String, Long>()
+
+    /**
+     * Whether [candidate] may be handed out, and the receipts to persist with the grant: [persisted]'s
+     * unexpired ones, plus [candidate]'s.
+     */
+    fun admit(candidate: String?, persisted: Map<String, Long>): Pair<String?, Map<String, Long>> = synchronized(lock) {
+        val now = clockSeconds()
+        val receipts = persisted.filterValues { it > now }.toMutableMap()
+        handedOut.values.removeAll { it <= now }
+        var once: String? = null
+        val expiry = candidate?.let(::expirySeconds)
+        if (candidate != null && expiry != null && expiry > now) {
+            val digest = digest(candidate)
+            if (digest !in receipts && digest !in handedOut) once = candidate
+            receipts[digest] = expiry
+            handedOut[digest] = expiry
+        }
+        once to receipts
+    }
+
+    internal companion object {
+        fun digest(token: String): String =
+            Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(token.toByteArray(Charsets.UTF_8)))
+
+        /** The JWT's integer `exp` claim, or null. */
+        fun expirySeconds(token: String): Long? {
+            val parts = token.split('.')
+            if (parts.size != 3 || parts[1].isEmpty()) return null
+            return try {
+                val payload = Base64.getUrlDecoder().decode(parts[1])
+                if (payload.size > 16_384) return null
+                val exp = JSONObject(String(payload, Charsets.UTF_8)).opt("exp")
+                (exp as? Number)?.takeIf { it is Int || it is Long }?.toLong()
+            } catch (_: IllegalArgumentException) {
+                null
+            } catch (_: JSONException) {
+                null
+            }
+        }
     }
 }
 

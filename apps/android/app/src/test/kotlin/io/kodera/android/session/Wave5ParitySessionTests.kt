@@ -925,7 +925,8 @@ class Wave5ParitySessionTests {
         val tokenStore = InMemoryTokenStore()
         val signInService = KoderaSignInService(signInConfig, tokenStore, fakeBackend)
         val sessionDir = SessionStorage.sessionDirectory(tempDir)
-        val vault = RustSessionVault(SessionStorage.rustVaultFile(tempDir), faultyKeys)
+        val vault = RustSessionVault(SessionStorage.vaultV2Directory(tempDir), { faultyKeys },
+            SessionStorage.rustVaultFile(tempDir), faultyKeys)
 
         val channel = WorkspaceChannel(
             id = "22222222-2222-4222-8222-222222222222",

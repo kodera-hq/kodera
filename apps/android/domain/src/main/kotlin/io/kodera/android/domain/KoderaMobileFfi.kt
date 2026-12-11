@@ -999,7 +999,7 @@ class KoderaMobileFfiBridge(
     }
 }
 
-private sealed interface MiniJsonVal {
+internal sealed interface MiniJsonVal {
     data class Obj(val fields: Map<String, MiniJsonVal>) : MiniJsonVal
     data class Arr(val items: List<MiniJsonVal>) : MiniJsonVal
     data class Str(val value: String) : MiniJsonVal
@@ -1009,7 +1009,7 @@ private sealed interface MiniJsonVal {
     data object Null : MiniJsonVal
 }
 
-private class MiniFfiJson(private val text: String) {
+internal class MiniFfiJson(private val text: String) {
     private var pos = 0
 
     fun parseRootObject(): Map<String, MiniJsonVal> {

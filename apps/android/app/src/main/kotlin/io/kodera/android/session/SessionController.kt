@@ -57,6 +57,7 @@ import io.kodera.android.client.PersistedMatrixSession
 import io.kodera.android.client.ProximityBootstrap
 import io.kodera.android.client.PushWakeupCoordinator
 import io.kodera.android.client.RustSessionVault
+import io.kodera.android.client.SessionVaultBinding
 import io.kodera.android.client.Session
 import io.kodera.android.client.SessionEndCause
 import io.kodera.android.client.SessionEnded
@@ -72,6 +73,10 @@ import io.kodera.android.client.WorkspaceFailure
 import io.kodera.android.client.WorkspaceOutcome
 import io.kodera.android.client.WorkspaceSnapshot
 import io.kodera.android.domain.ChannelRoomState
+import io.kodera.android.domain.MatrixSessionRecord
+import io.kodera.android.domain.MatrixSessionRole
+import io.kodera.android.domain.VaultAccount
+import io.kodera.android.domain.VaultV2Failure
 import io.kodera.android.domain.TrustPolicy
 import io.kodera.android.domain.UuidV7Identifier
 import io.kodera.android.domain.ZeroPayloadWakeupEnvelope
@@ -580,7 +585,8 @@ class SessionController internal constructor(
         val pushDeviceId = registeredPushDeviceId ?: readPersistedPushDeviceId()
         val matrixToLogout = activeMatrixTransport
         val retainedMatrixSession = activeMatrixSession
-        val vaultOrgAtSignOut = activeVaultOrganisationId ?: activeMemberOrganisation?.id ?: targetOrganisation
+        val bindingAtSignOut = if (retainedMatrixSession == null) vaultBinding(activeMemberOrganisation, owner) else null
+        val issuerAtSignOut = owner.session.issuer
         activeMatrixTransport = null
         activeMatrixSession = null
         registeredPushDeviceId = null
@@ -608,7 +614,7 @@ class SessionController internal constructor(
                     runCatching { revokePush(PushWakeupCoordinator(requester), pushDeviceId) }
                 }
             }
-            val sessionFromVault = retainedMatrixSession ?: readPersistedMatrixSessionForLogout(vaultOrgAtSignOut)
+            val sessionFromVault = retainedMatrixSession ?: readPersistedMatrixSessionForLogout(bindingAtSignOut)
             val loggedOutViaTransport = runCatching { matrixToLogout?.logoutIfAuthenticated() ?: false }.getOrDefault(false)
             runCatching { matrixToLogout?.close() }
             if (!loggedOutViaTransport && sessionFromVault != null) {
@@ -621,7 +627,7 @@ class SessionController internal constructor(
                     )
                 }
             }
-            val wiped = wipeVaultBlocking(clearPushDeviceId = true, retiringFence = retiringFence)
+            val wiped = wipeVaultBlocking(clearPushDeviceId = true, retiringFence = retiringFence, issuer = issuerAtSignOut)
             if (!wiped) {
                 main.execute {
                     if (!closed && phase == SessionPhase.SignedOut) {
@@ -643,6 +649,7 @@ class SessionController internal constructor(
         // The sign-in that replaced it speaks for itself: this controller signs in only from signed-out,
         // and that sign-in's own outcome sets the phase.
         if (event.cause == SessionEndCause.REPLACED) {
+            val endedIssuer = event.owner?.session?.issuer
             val matrixToClose = activeMatrixTransport
             activeMatrixTransport = null
             activeMatrixSession = null
@@ -658,7 +665,7 @@ class SessionController internal constructor(
             if (matrixToClose != null || rustSessionVault != null || sessionStateDir != null) {
                 workers.execute {
                     runCatching { matrixToClose?.close() }
-                    if (!wipeVaultBlocking(clearPushDeviceId = true, retiringFence = retiringFence)) {
+                    if (!wipeVaultBlocking(clearPushDeviceId = true, retiringFence = retiringFence, issuer = endedIssuer)) {
                         main.execute {
                             if (!closed) notice = R.string.session_not_wiped
                         }
@@ -673,6 +680,7 @@ class SessionController internal constructor(
     }
 
     private fun leaveEndedSession() {
+        val endedIssuer = generation?.session?.issuer
         val matrixToClose = activeMatrixTransport
         activeMatrixTransport = null
         activeMatrixSession = null
@@ -692,7 +700,7 @@ class SessionController internal constructor(
         if (matrixToClose != null || rustSessionVault != null || sessionStateDir != null) {
             workers.execute {
                 runCatching { matrixToClose?.close() }
-                if (!wipeVaultBlocking(clearPushDeviceId = true, retiringFence = retiringFence)) {
+                if (!wipeVaultBlocking(clearPushDeviceId = true, retiringFence = retiringFence, issuer = endedIssuer)) {
                     main.execute {
                         if (!closed && phase == SessionPhase.SignedOut) {
                             notice = R.string.session_not_wiped
@@ -711,7 +719,11 @@ class SessionController internal constructor(
         if (closed || accepted.isRetired) return false
         // Same-owner rebuilds retain unsent rows and push registration. endCore closes child
         // conversation fences; invalidateRead below separately retires previous member reads.
-        if (generation !== accepted) rotateSessionFence()
+        if (generation !== accepted) {
+            rotateSessionFence()
+            // The first workspace this session opens migrates its legacy vault item.
+            activeVaultOrganisationId = null
+        }
         invalidateRead(retainPresentation = false)
         generation = accepted
         endCore()
@@ -1495,8 +1507,10 @@ class SessionController internal constructor(
         val coreOrigin = deployment.coreApiOrigin ?: return null
         val org = activeMemberOrganisation?.takeIf { it.id == scope.organisationId } ?: return null
         val matrixDomain = MatrixRoomClient.deriveMatrixDomain(coreOrigin, DevelopmentBuild.loopback) ?: return null
-        val vaultDeviceId = loadOrCreateVaultDeviceId()
         val vault = rustSessionVault
+        val binding = vaultBinding(org, owner)
+        if (vault != null && binding == null) return null
+        val vaultDeviceId = binding?.deviceId ?: loadOrCreateVaultDeviceId()
         val roomClient = MatrixRoomClient(
             coreRequester = requester,
             loopback = DevelopmentBuild.loopback,
@@ -1508,6 +1522,10 @@ class SessionController internal constructor(
             backend?.authorizeMatrixSso(request)
                 ?: throw MatrixClientException(MatrixClientError.IDENTITY_UNAVAILABLE)
         }
+        // The transport's load callback cannot fail. A failed vault read is carried to the SSO step, so
+        // storage that cannot be read never leads to a sign-in prompt or to overwriting the session.
+        val vaultReadFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+        val isActive = { !conversationFence.isInvalidated && !owner.isRetired }
         val transport = MatrixChannelConversationTransport(
             roomClient = roomClient,
             fetchWorkspace = { orgId -> this.fetchWorkspace(clients.workspace, orgId) },
@@ -1516,18 +1534,31 @@ class SessionController internal constructor(
             matrixDomain = matrixDomain,
             vaultDeviceId = vaultDeviceId,
             owner = owner,
-            ssoAuthorizer = ssoAuthorizer,
-            loadVault = { orgId, devId ->
-                if (conversationFence.isInvalidated || owner.isRetired) null
-                else vault?.open(orgId, devId)
+            ssoAuthorizer = { request ->
+                if (vaultReadFailed.get()) throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+                ssoAuthorizer.authorize(request)
             },
-            saveVault = { orgId, devId, bytes ->
-                if (vault != null) {
-                    vault.sealIfActive(orgId, devId, bytes) {
-                        !conversationFence.isInvalidated && !owner.isRetired
-                    } != null
-                } else {
-                    !conversationFence.isInvalidated && !owner.isRetired
+            loadVault = { _, _ ->
+                if (vault == null || binding == null || !isActive()) null
+                else try {
+                    // Read live on every load: a session rotated after this transport was built is the one used.
+                    val restored = vault.open(binding, isActive)?.session?.let { persistedSession(it, binding) }
+                    vaultReadFailed.set(false)
+                    if (isActive()) restored?.encodeVaultBytes() else null
+                } catch (_: TokenStoreException) {
+                    vaultReadFailed.set(true); null
+                } catch (_: MatrixClientException) {
+                    vaultReadFailed.set(true); null
+                }
+            },
+            saveVault = { _, _, bytes ->
+                if (vault == null || binding == null) isActive()
+                else try {
+                    vault.sealIfActive(bytes, binding, isActive)
+                } catch (_: TokenStoreException) {
+                    throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
+                } catch (_: VaultV2Failure) {
+                    throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
                 }
             },
             onSessionEstablished = { established ->
@@ -1560,33 +1591,14 @@ class SessionController internal constructor(
         }
         val previousVaultOrg = activeVaultOrganisationId
         if (organisationId != null && previousVaultOrg != null && previousVaultOrg != organisationId) {
-            val retiringFence = rotateSessionFence()
+            // Switching workspace keeps every vault entry: each workspace's session stays sealed in its slot.
+            rotateSessionFence()
             closeChannel()
             activeMatrixSession = null
+        }
+        if (organisationId != null && previousVaultOrg != organisationId) {
             activeVaultOrganisationId = organisationId
-            if (rustSessionVault != null || sessionStateDir != null) {
-                workers.execute {
-                    if (!wipeVaultBlocking(clearPushDeviceId = false, retiringFence = retiringFence)) {
-                        main.execute {
-                            if (!closed) {
-                                if (phase is SessionPhase.SignedIn) {
-                                    val owner = generation
-                                    generation = null
-                                    rotateSessionFence()
-                                    invalidateRead(retainPresentation = false)
-                                    endCore()
-                                    phase = SessionPhase.SignedOut
-                                    member = MemberState.Loading
-                                    if (owner != null) workers.execute { owner.signOut() }
-                                }
-                                notice = R.string.session_not_wiped
-                            }
-                        }
-                    }
-                }
-            }
-        } else if (organisationId != null) {
-            activeVaultOrganisationId = organisationId
+            migrateOnFirstOpen(organisationId)
         }
         runCatching { telecomCoordinator.configureOrganisation(organisationId) }
         runCatching { proximityV2Controller.configureOrganisation(organisationId) }
@@ -1614,25 +1626,33 @@ class SessionController internal constructor(
         core = null
     }
 
-    private fun readPersistedVaultDeviceIdForLogout(): String? = synchronized(vaultStateLock) {
-        val dir = sessionStateDir
-        if (dir != null) {
-            val file = SessionStorage.vaultDeviceIdFile(dir)
-            val existing = runCatching { file.readText(Charsets.UTF_8).trim() }.getOrNull()
-            if (existing != null && TrustPolicy.canonicalNonNilUUID(existing)) {
-                return existing
-            }
-        }
-        inMemoryVaultDeviceId
+    /**
+     * The `KDV2` slot of [owner]'s account in [organisation]: the issuer, the Matrix account
+     * `@{subject}:{slug}.{matrix domain}`, and the local device that authenticates a legacy item. Null
+     * when any part is unknown or invalid.
+     */
+    private fun vaultBinding(organisation: MemberOrganisation?, owner: AcceptedOwner?): SessionVaultBinding? {
+        val issuer = owner?.session?.issuer ?: return null
+        val subject = owner.authenticatedSubject() ?: return null
+        val org = organisation ?: return null
+        val domain = deployment.coreApiOrigin?.let { MatrixRoomClient.deriveMatrixDomain(it, DevelopmentBuild.loopback) } ?: return null
+        val server = "${org.slug.lowercase()}.${domain.lowercase()}"
+        val account = try { VaultAccount(server, "@$subject:$server") } catch (_: VaultV2Failure) { return null }
+        return SessionVaultBinding(issuer, account, org.id, loadOrCreateVaultDeviceId())
     }
 
-    private fun readPersistedMatrixSessionForLogout(organisationId: String?): PersistedMatrixSession? {
-        val orgId = organisationId ?: return null
+    /** The first open of a workspace migrates its legacy item, even if no conversation opens. Storage errors wait for the next open. */
+    private fun migrateOnFirstOpen(organisationId: String) {
+        val vault = rustSessionVault ?: return
+        val binding = vaultBinding(activeMemberOrganisation?.takeIf { it.id == organisationId }, generation) ?: return
+        val fence = activeSessionFence
+        workers.execute { runCatching { vault.open(binding) { !fence.isInvalidated } } }
+    }
+
+    private fun readPersistedMatrixSessionForLogout(binding: SessionVaultBinding?): PersistedMatrixSession? {
         val vault = rustSessionVault ?: return null
-        val deviceId = readPersistedVaultDeviceIdForLogout() ?: return null
-        return runCatching {
-            vault.open(orgId, deviceId)?.let(PersistedMatrixSession::decodeVaultBytes)
-        }.getOrNull()
+        val target = binding ?: return null
+        return runCatching { vault.open(target)?.session?.let { persistedSession(it, target) } }.getOrNull()
     }
 
     private fun loadOrCreateVaultDeviceId(): String = synchronized(vaultStateLock) {
@@ -1701,15 +1721,20 @@ class SessionController internal constructor(
         return true
     }
 
+    /**
+     * Wipes [issuer]'s vault entry, or every entry when it is null (a retry after a failed wipe, whose
+     * issuer this process no longer knows), with the legacy item and the local identifiers.
+     */
     private fun wipeVaultBlocking(
         clearPushDeviceId: Boolean,
         retiringFence: SessionFence? = null,
+        issuer: String? = null,
     ): Boolean = synchronized(vaultStateLock) {
         var ok = true
         val vault = rustSessionVault
         if (vault != null) {
             try {
-                vault.retireAndWipe {
+                vault.retireAndWipe(issuer) {
                     retiringFence?.invalidate()
                 }
             } catch (_: TokenStoreException) {
@@ -1794,6 +1819,19 @@ class SessionController internal constructor(
 
     companion object {
         @Volatile private var instance: SessionController? = null
+
+        /** The transport's `PersistedMatrixSession` view of an `app` record; any other role is refused. */
+        internal fun persistedSession(record: MatrixSessionRecord, binding: SessionVaultBinding): PersistedMatrixSession {
+            if (record.role != MatrixSessionRole.APP) throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
+            return PersistedMatrixSession(
+                homeserverOrigin = record.homeserverOrigin,
+                serverName = binding.account.serverName,
+                userId = binding.account.userId,
+                deviceId = record.deviceId,
+                accessToken = record.accessToken,
+                refreshToken = record.refreshToken,
+            )
+        }
 
         /** The process's one controller, created on first use from the application context. */
         fun get(context: Context): SessionController = instance ?: synchronized(this) {

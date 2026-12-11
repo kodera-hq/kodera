@@ -2,9 +2,6 @@ package io.kodera.android.client
 
 import io.kodera.android.domain.AttachmentMetadataRef
 import io.kodera.android.domain.AttachmentMimeType
-import io.kodera.android.domain.KoderaMobileFfiBridge
-import io.kodera.android.domain.KoderaMobileFfiError
-import io.kodera.android.domain.KoderaMobileFfiFailure
 import io.kodera.android.domain.LoopbackPolicy
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.Interceptor
@@ -25,8 +22,6 @@ import org.junit.Test
 import java.nio.file.Files
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
-import javax.crypto.SecretKey
-import javax.crypto.spec.SecretKeySpec
 
 class MatrixRoomAndWakeupTests {
     private val orgId = "00000000-0000-4000-8000-000000000001"
@@ -390,62 +385,30 @@ class MatrixRoomAndWakeupTests {
         }
     }
 
-    private class SoftwareSessionKeys(initial: ByteArray) : SessionKeys {
-        private var key: SecretKey? = SecretKeySpec(initial, "AES")
-        override fun existing(): SecretKey? = key
-        override fun getOrCreate(): SecretKey = key ?: error("destroyed")
-        override fun destroy() { key = null }
-    }
-
     @Test
-    fun rustSessionVaultPersistsKdv1WireAtomicallyAndWipesCleanly() {
+    fun rustSessionVaultSealsKdv2AtomicallyAndWipesCleanly() {
         val tempDir = Files.createTempDirectory("rust-vault-test").toFile()
         try {
-            val vaultFile = tempDir.resolve("session/rust-vault.bin")
-            val fixtureKey = KoderaMobileFfiBridge.decodeHex(
-                "0303030303030303030303030303030303030303030303030303030303030303"
-            )
-            val fixtureNonce = KoderaMobileFfiBridge.decodeHex("040404040404040404040404")
-            val fixturePlaintext = KoderaMobileFfiBridge.decodeHex(
-                "7b226d61747269785f646576696365223a224445563031222c2273796e635f6261746368223a227337325f31227d"
-            )
-            val expectedSealedHex =
-                "4b4456310404040404040404040404043b057eacd9ec6e66c670e52818375c52ab5ecb2915f376c0044a74e84dedb63ec20d57b46369ca342e00df2d0fc950af88af858d2f28ff54f368dc958396"
-
-            val vault = RustSessionVault(vaultFile, SoftwareSessionKeys(fixtureKey))
-            assertNull(vault.open(orgId, deviceId))
-
-            val sealed = vault.seal(orgId, deviceId, fixturePlaintext, deterministicNonceForTest = fixtureNonce)
-            assertEquals(expectedSealedHex, KoderaMobileFfiBridge.encodeHex(sealed))
-            assertTrue(vaultFile.isFile)
-            assertArrayEquals(fixturePlaintext, vault.open(orgId, deviceId))
-
-            val crossOrg = assertThrows(KoderaMobileFfiFailure::class.java) {
-                vault.open("00000000-0000-4000-8000-000000000002", deviceId)
-            }
-            assertEquals(KoderaMobileFfiError.AUTHENTICATION_FAILED, crossOrg.reason)
+            val keys = VaultTestKeys()
+            val vault = keys.vault(tempDir)
+            val binding = VaultTestKeys.binding(orgId, deviceId)
+            val payload = VaultTestKeys.persisted(binding, "syt_atomic")
+            val opened = checkNotNull(vault.open(binding))
+            assertNull(opened.session)
+            assertTrue(vault.sealIfActive(payload, binding) { true })
+            assertEquals("syt_atomic", vault.open(binding)?.session?.accessToken)
+            assertEquals(opened.installationId, vault.open(binding)?.installationId)
+            val entryFile = tempDir.resolve("session/vault-v2/" + RustSessionVault.accountName(binding.issuer) + RustSessionVault.ENTRY_SUFFIX)
+            assertTrue(entryFile.isFile)
+            assertFalse(java.io.File(entryFile.path + ".pending").exists())
 
             vault.wipe()
-            assertFalse(vaultFile.exists())
-            assertNull(vault.open(orgId, deviceId))
+            assertFalse(entryFile.exists())
+            assertNull(vault.open(binding)?.session)
 
             // Key destruction failure during wipe must surface TokenStoreException ("not wiped"), never be swallowed.
-            val failingVaultFile = tempDir.resolve("session/failing-vault.bin")
-            val failingVault = RustSessionVault(
-                failingVaultFile,
-                object : SessionKeys {
-                    private val inner = SecretKeySpec(fixtureKey, "AES")
-                    override fun existing(): SecretKey = inner
-                    override fun getOrCreate(): SecretKey = inner
-                    override fun destroy() {
-                        throw RuntimeException("keystore locked")
-                    }
-                },
-            )
-            failingVault.seal(orgId, deviceId, fixturePlaintext)
-            assertThrows(TokenStoreException::class.java) {
-                failingVault.wipe()
-            }
+            keys.failDestroy = true
+            assertThrows(TokenStoreException::class.java) { vault.wipe() }
         } finally {
             tempDir.deleteRecursively()
         }
@@ -1249,28 +1212,18 @@ class MatrixRoomAndWakeupTests {
         val tempVaultDir = java.nio.file.Files.createTempDirectory("kodera-vault-race").toFile()
         try {
             repeat(25) { round ->
-                val vaultFile = java.io.File(tempVaultDir, "vault-$round.bin")
-                val inMemKeys = object : SessionKeys {
-                    @Volatile private var k: javax.crypto.SecretKey? = null
-                    override fun existing(): javax.crypto.SecretKey? = k
-                    override fun getOrCreate(): javax.crypto.SecretKey =
-                        k ?: javax.crypto.KeyGenerator.getInstance("AES").run {
-                            init(256)
-                            generateKey().also { k = it }
-                        }
-                    override fun destroy() {
-                        k = null
-                    }
-                }
-                val vault = RustSessionVault(vaultFile, inMemKeys)
+                val roundDir = java.io.File(tempVaultDir, "round-$round")
+                val vault = VaultTestKeys().vault(roundDir)
+                val binding = VaultTestKeys.binding(orgId, deviceId)
+                val vaultFiles = java.io.File(roundDir, "session/vault-v2")
                 val raceFence = SessionFence()
                 val pool = java.util.concurrent.Executors.newFixedThreadPool(8)
                 val tasks = ArrayList<java.util.concurrent.Future<*>>()
-                val sampleBytes = """{"access_token":"mtx_race"}""".toByteArray(Charsets.UTF_8)
+                val sampleBytes = VaultTestKeys.persisted(binding, "mtx_race")
                 repeat(16) {
                     tasks += pool.submit {
                         runCatching {
-                            vault.sealIfActive(orgId, deviceId, sampleBytes) { !raceFence.isInvalidated }
+                            vault.sealIfActive(sampleBytes, binding) { !raceFence.isInvalidated }
                         }
                     }
                 }
@@ -1280,15 +1233,15 @@ class MatrixRoomAndWakeupTests {
                 repeat(16) {
                     tasks += pool.submit {
                         runCatching {
-                            vault.sealIfActive(orgId, deviceId, sampleBytes) { !raceFence.isInvalidated }
+                            vault.sealIfActive(sampleBytes, binding) { !raceFence.isInvalidated }
                         }
                     }
                 }
                 tasks.forEach { it.get(5, java.util.concurrent.TimeUnit.SECONDS) }
                 pool.shutdownNow()
                 assertTrue(raceFence.isInvalidated)
-                assertFalse("Vault file must never remain after retireAndWipe", vaultFile.exists())
-                assertEquals(null, vault.open(orgId, deviceId))
+                assertTrue("Vault entry must never remain after retireAndWipe", vaultFiles.list().isNullOrEmpty())
+                assertEquals(null, vault.open(binding) { !raceFence.isInvalidated })
             }
         } finally {
             tempVaultDir.deleteRecursively()
