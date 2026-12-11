@@ -22,6 +22,7 @@ from service_http import (
     BoundedHeaderStream,
     BoundedServer,
     GrantLimiter,
+    HeaderBoundsError,
     client_ip_key,
     is_proxy_peer,
     read_bounded_body,
@@ -42,6 +43,7 @@ def test_public_api_and_legacy_room_access_defaults():
         "BoundedHeaderStream",
         "BoundedServer",
         "GrantLimiter",
+        "HeaderBoundsError",
         "client_ip_key",
         "is_proxy_peer",
         "read_bounded_body",
@@ -116,6 +118,45 @@ def test_limiter_refuses_nonpositive_limit(limit):
         GrantLimiter(limit)
 
 
+def test_preserved_buckets_expire_in_last_charge_order():
+    now = 0.0
+    limiter = GrantLimiter(2, max_keys=2, clock=lambda: now, preserve_active=True)
+    assert limiter.wait("a") is None
+    now = 1.0
+    assert limiter.wait("b") is None
+    now = 2.0
+    assert limiter.wait("a") is None
+    assert limiter.wait("c") == 59
+    now = 60.0
+    assert limiter.wait("c") == 1
+    now = 61.0
+    assert limiter.wait("c") is None
+    assert limiter.wait("a") is None
+    assert limiter.wait("a") == 1
+
+
+def test_evict_oldest_replaces_the_least_recently_charged_active_bucket():
+    limiter = GrantLimiter(2, max_keys=2, clock=lambda: 0.0, evict_oldest=True)
+    for key in ("a", "b", "b", "a"):
+        assert limiter.wait(key) is None
+    assert limiter.wait("b") == 60  # A refusal does not refresh its position.
+    assert limiter.wait("c") is None
+    assert limiter.wait("a") == 60
+    assert limiter.wait("b") is None
+    assert len(limiter._buckets) == 2
+
+
+@pytest.mark.parametrize("mode", ["preserve_active", "evict_oldest"])
+def test_charge_order_requires_space_for_a_key(mode):
+    with pytest.raises(ValueError, match="at least one key"):
+        GrantLimiter(max_keys=0, **{mode: True})
+
+
+def test_cannot_preserve_and_evict_active_keys():
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        GrantLimiter(preserve_active=True, evict_oldest=True)
+
+
 @pytest.mark.parametrize(
     ("address", "key", "proxy"),
     [
@@ -182,6 +223,13 @@ def test_header_bounds_are_inclusive():
     assert stream._header_bytes == MAX_HEADER_BYTES
     stream = BoundedHeaderStream(io.BytesIO(b"\n" * (MAX_HEADERS + 2)), Mock(), 10)
     assert all(stream.readline() == b"\n" for _ in range(MAX_HEADERS + 2))
+
+
+def test_configured_line_bound_raises_a_distinct_header_error():
+    stream = BoundedHeaderStream(io.BytesIO(b"abc\nlong\n"), Mock(), 10, max_line=4)
+    assert stream.readline(65537) == b"abc\n"
+    with pytest.raises(HeaderBoundsError):
+        stream.readline(65537)
 
 
 def test_header_deadline_covers_all_lines_and_byte_drips(monkeypatch):

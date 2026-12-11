@@ -13,11 +13,18 @@ MAX_HEADERS = 32
 READ_TIMEOUT_S = 10.0
 
 
+class HeaderBoundsError(TimeoutError):
+    """The request exceeded a line, count or aggregate header limit."""
+
+
 class BoundedHeaderStream:
     """Wraps `rfile` so the entire request line + headers must arrive within `deadline_s`
     and within fixed line/count/byte bounds, defeating byte-drip slowloris before `do_POST`."""
 
-    def __init__(self, raw: Any, connection: Any, deadline_s: float) -> None:
+    def __init__(
+        self, raw: Any, connection: Any, deadline_s: float, *, max_line: int = MAX_HEADER_LINE
+    ) -> None:
+        self._max_line = max_line
         self._raw = raw
         self._conn = connection
         self._deadline = time.monotonic() + deadline_s
@@ -26,7 +33,7 @@ class BoundedHeaderStream:
         self._lines = 0
 
     def readline(self, size: int = -1) -> bytes:
-        limit = MAX_HEADER_LINE if size < 0 else min(size, MAX_HEADER_LINE + 1)
+        limit = self._max_line if size < 0 else min(size, self._max_line + 1)
         while b"\n" not in self._buf and len(self._buf) < limit:
             remaining = self._deadline - time.monotonic()
             if remaining <= 0:
@@ -45,12 +52,12 @@ class BoundedHeaderStream:
         self._lines += 1
         self._header_bytes += len(line)
         if (
-            len(line) > MAX_HEADER_LINE
-            or (nl < 0 and line and len(line) >= MAX_HEADER_LINE)
+            len(line) > self._max_line
+            or (nl < 0 and line and len(line) >= self._max_line)
             or self._lines > MAX_HEADERS + 2
             or self._header_bytes > MAX_HEADER_BYTES
         ):
-            raise TimeoutError("header bounds exceeded")
+            raise HeaderBoundsError("header bounds exceeded")
         return line
 
     def read1(self, size: int = -1) -> bytes:
@@ -59,7 +66,8 @@ class BoundedHeaderStream:
             out = bytes(self._buf[:take])
             del self._buf[:take]
             return out
-        return self._raw.read1(size)
+        chunk: bytes = self._raw.read1(size)
+        return chunk
 
     def close(self) -> None:
         self._raw.close()
