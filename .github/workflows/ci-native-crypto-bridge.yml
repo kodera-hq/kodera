@@ -59,14 +59,17 @@ jobs:
         run: cargo +1.94.0 rustc --locked -p kodera-rs --lib --features native-crypto -- --forbid unsafe_code
       - name: Build locked iOS and Android mobile libraries
         run: |
-          cargo +1.94.0 build --locked -p kodera-rs-ffi --lib --no-default-features --profile mobile-ffi --target aarch64-apple-ios
+          cargo +1.94.0 rustc --locked -p kodera-rs-ffi --lib --no-default-features --profile mobile-ffi --target aarch64-apple-ios --crate-type staticlib
           cargo +1.94.0 ndk --version
           cargo +1.94.0 ndk -t arm64-v8a --platform 23 build --locked -p kodera-rs-ffi --lib --no-default-features --profile mobile-ffi
       - name: Strip and enforce the D-G3 artifact size ceiling
         run: |
           ios_archive="$CARGO_TARGET_DIR/aarch64-apple-ios/mobile-ffi/libkodera_rs_ffi.a"
+          ios_stripped="$RUNNER_TEMP/libkodera_rs_ffi.stripped.a"
           android_library="$CARGO_TARGET_DIR/aarch64-linux-android/mobile-ffi/libkodera_rs_ffi.so"
-          xcrun strip -S "$ios_archive"
+          rm -f "$ios_stripped"
+          xcrun strip -S -o "$ios_stripped" "$ios_archive"
+          mv "$ios_stripped" "$ios_archive"
           "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/darwin-x86_64/bin/llvm-strip" --strip-unneeded "$android_library"
           python3 - <<'PY'
           import os
