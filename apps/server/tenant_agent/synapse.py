@@ -26,6 +26,7 @@ POLICY = "io.kodera.room.policy"
 OCCUPANCY = "io.kodera.room.occupancy"
 CONFIDENTIAL = "io.kodera.room.confidential"
 CONFIDENTIAL_ALGORITHMS = frozenset({"io.kodera.mls.v1", "m.megolm.v1.aes-sha2"})
+_ACCOUNT_RESPONSE_BYTES = 64 * 1024
 
 
 def livekit_room(room_id: str) -> str:
@@ -73,6 +74,39 @@ class Synapse:
         ok: tuple[int, ...] = (200,),
         timeout: float | None = None,
     ) -> tuple[int, Any]:
+        return self._request(method, path, body, ok=ok, timeout=timeout, max_bytes=None)
+
+    def _call_bounded(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        ok: tuple[int, ...] = (200,),
+        max_bytes: int,
+    ) -> tuple[int, Any]:
+        if getattr(self._call, "__func__", None) is Synapse._call:
+            return self._request(method, path, body, ok=ok, max_bytes=max_bytes)
+        # Preserve transports supplied by subclasses or instance-level test doubles.
+        status, answer = self._call(method, path, body, ok=ok)
+        try:
+            encoded = json.dumps(answer).encode()
+        except (ValueError, TypeError, RecursionError) as exc:
+            raise EngineError("synapse lookup: unreadable answer") from exc
+        if len(encoded) > max_bytes:
+            raise EngineError("synapse response exceeds size limit")
+        return status, answer
+
+    def _request(
+        self,
+        method: str,
+        path: str,
+        body: Any = None,
+        *,
+        ok: tuple[int, ...] = (200,),
+        timeout: float | None = None,
+        max_bytes: int | None = None,
+    ) -> tuple[int, Any]:
         request = urllib.request.Request(  # noqa: S310 - the VM's own homeserver, from config
             self._url + path,
             data=None if body is None else json.dumps(body).encode(),
@@ -83,7 +117,9 @@ class Synapse:
             with self._opener.open(
                 request, timeout=self._timeout if timeout is None else min(self._timeout, timeout)
             ) as response:
-                raw = response.read()
+                raw = response.read(max_bytes + 1) if max_bytes is not None else response.read()
+                if max_bytes is not None and len(raw) > max_bytes:
+                    raise EngineError("synapse response exceeds size limit")
                 status = response.status
         except urllib.error.HTTPError as exc:  # an answer, redirects included: before URLError
             exc.close()  # its connection, which the error holds open otherwise
@@ -94,7 +130,7 @@ class Synapse:
             raise SynapseUnavailableError(f"synapse {method}: {exc}") from exc
         try:
             return status, json.loads(raw) if raw else {}
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise EngineError(f"synapse {method} {path.split('?')[0]}: unreadable answer") from exc
 
     def erasure_request(
@@ -394,20 +430,44 @@ class Synapse:
         (`oidc-<idp_id>`), read from the login flows it offers. None unless it offers exactly one:
         an account bound to a guessed provider would not be the one the member signs in to."""
         if self._sso_provider is None:
-            _, answer = self._call("GET", "/_matrix/client/v3/login")
+            _, answer = self._call_bounded(
+                "GET", "/_matrix/client/v3/login", max_bytes=_ACCOUNT_RESPONSE_BYTES
+            )
             flows = [f for f in answer.get("flows", []) if f.get("type") == "m.login.sso"]
             providers = [p.get("id") for f in flows for p in f.get("identity_providers", [])]
             if len(providers) != 1 or not isinstance(providers[0], str):
-                log.warning("no account is made ahead of sign-in: sign-in providers %s", providers)
+                log.warning("no account is made ahead of sign-in: ambiguous sign-in providers")
                 return None
             self._sso_provider = providers[0]
         return self._sso_provider
 
+    def bound_user(self, subject: str) -> str | None:
+        """Resolve an existing SSO binding; never create or guess an account."""
+        provider = self.sso_provider()
+        if provider is None:
+            return None
+        status, answer = self._call_bounded(
+            "GET",
+            f"/_synapse/admin/v1/auth_providers/{self._q(provider)}/users/{self._q(subject)}",
+            ok=(200, 404),
+            max_bytes=_ACCOUNT_RESPONSE_BYTES,
+        )
+        if status == 404:
+            return None
+        if not isinstance(answer, dict) or not isinstance(answer.get("user_id"), str):
+            raise EngineError("synapse binding lookup: unreadable answer")
+        return str(answer["user_id"])
+
     def account(self, user_id: str) -> dict[str, Any] | None:
         """The account as the admin API reads it (`deactivated` among its fields), or None."""
-        status, found = self._call(
-            "GET", f"/_synapse/admin/v2/users/{self._q(user_id)}", ok=(200, 404)
+        status, found = self._call_bounded(
+            "GET",
+            f"/_synapse/admin/v2/users/{self._q(user_id)}",
+            ok=(200, 404),
+            max_bytes=_ACCOUNT_RESPONSE_BYTES,
         )
+        if status == 200 and not isinstance(found, dict):
+            raise EngineError("synapse account lookup: unreadable answer")
         return found if status == 200 else None
 
     def create_account(self, user_id: str, subject: str) -> bool:

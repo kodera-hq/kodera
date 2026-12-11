@@ -1765,6 +1765,33 @@ class State:
             stored = self._read_exchange("last_pull.json")
             return None if stored is None else float(stored["at"])
 
+    def member_sync_hold(self) -> int | None:
+        with self._lock:
+            stored = self._read_exchange("member_sync_hold.json")
+            if stored is None and not self._exchange("member_sync_hold.json").exists():
+                return None
+            if not isinstance(stored, dict):
+                raise ValueError("unreadable member sync hold")
+            revision = stored.get("required_revision")
+            if type(revision) is not int or revision < 1:
+                raise ValueError("invalid member sync hold revision")
+            return revision
+
+    def hold_member_sync(self, required_revision: int) -> None:
+        with self._lock:
+            revision = max(1, int(required_revision))
+            # An unreadable hold may contain a higher revision; never overwrite it.
+            existing = self.member_sync_hold()
+            self._write_exchange(
+                "member_sync_hold.json", {"required_revision": max(existing or 0, revision)}
+            )
+
+    def clear_member_sync_hold(self) -> None:
+        with self._lock:
+            path = self._exchange("member_sync_hold.json")
+            path.unlink(missing_ok=True)
+            _fsync_directory(path.parent)
+
     def record_pull(self, *, now: float | None = None) -> None:
         now = time.time() if now is None else now
         with self._lock:

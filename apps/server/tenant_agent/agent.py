@@ -5,8 +5,9 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
+from .config import Config
 from .core_api import CommandGoneError, CoreApi
-from .handlers import Handlers, Outcome
+from .handlers import MEMBER_KIND, Handlers, Outcome
 from .state import State
 
 log = logging.getLogger("tenant_agent")
@@ -25,8 +26,17 @@ def _expired(command: dict[str, Any]) -> bool:
 
 
 class Agent:
-    def __init__(self, api: CoreApi, handlers: Handlers, state: State) -> None:
+    def __init__(
+        self, api: CoreApi, handlers: Handlers, state: State, config: Config | None = None
+    ) -> None:
         self._api, self._handlers, self._state = api, handlers, state
+        self.exchange_config = config
+        self._pending_commands: set[str] = set()
+        self._unapplied_member_sync = False
+        self._warned_unapplied = False
+
+    def _exchange_active(self) -> bool:
+        return self.exchange_config is not None and self.exchange_config.exchange_socket_configured
 
     def reapply(self) -> Outcome | None:
         outcome = self._handlers.reapply()
@@ -54,14 +64,53 @@ class Agent:
     def poll_once(self, wait_s: int = 0) -> int:
         """Process every command Core returns now. Returns how many were reported."""
         reported = 0
-        for command in self._api.commands(self._handlers.kinds, wait_s):
+        commands = self._api.commands(self._handlers.kinds, wait_s)
+        # A non-empty page may be truncated. Wait for an empty page before declaring
+        # membership current, and retain failures across turns while Core hides dispatches.
+        self._pending_commands.update(
+            str(command["command_id"])
+            for command in commands
+            if _COMMAND_ID.fullmatch(str(command.get("command_id", "")))
+        )
+        for command in commands:
             command_id = str(command.get("command_id", ""))
             if not _COMMAND_ID.fullmatch(command_id):
+                if self._exchange_active():
+                    try:
+                        members = self._state.member_set()
+                        self._state.hold_member_sync(
+                            (members.revision + 1) if members is not None else 1
+                        )
+                    except (OSError, ValueError, KeyError, TypeError):
+                        self._unapplied_member_sync = True
                 log.warning("ignored a command without a well-formed command_id")
                 continue
             stored = self._state.result(command_id)
             if stored is not None:
                 # Delivered again: replay the stored result, never act twice.
+                if (
+                    self._exchange_active()
+                    and command.get("kind") == MEMBER_KIND
+                    and stored.get("status") == "failed"
+                    and stored.get("error_code") in ("expired", "invalid_payload", "internal_error")
+                ):
+                    try:
+                        payload = command.get("payload")
+                        target_rev = payload.get("revision") if isinstance(payload, dict) else None
+                        members = self._state.member_set()
+                        if (
+                            members is None
+                            or not isinstance(target_rev, int)
+                            or members.revision < target_rev
+                        ):
+                            self._state.hold_member_sync(
+                                target_rev
+                                if isinstance(target_rev, int) and target_rev >= 1
+                                else ((members.revision + 1) if members is not None else 1)
+                            )
+                    except (OSError, ValueError, KeyError, TypeError):
+                        self._unapplied_member_sync = True
+                self._pending_commands.discard(command_id)
                 try:
                     self._api.result(command_id, stored)
                 except CommandGoneError:
@@ -72,8 +121,10 @@ class Agent:
                 ack = self._api.ack(command_id)
             except CommandGoneError:
                 log.info("command %s is already terminal, cancelled or expired", command_id)
+                self._pending_commands.discard(command_id)
                 continue
             if ack.get("cancelled"):
+                self._pending_commands.discard(command_id)
                 continue
             payload = command.get("payload")
             if _expired(command):
@@ -82,13 +133,54 @@ class Agent:
                 outcome = Outcome("failed", "invalid_payload", "the payload is not an object")
             else:
                 outcome = self._handlers.handle(str(command.get("kind", "")), payload)
+            if self._exchange_active() and command.get("kind") == MEMBER_KIND:
+                try:
+                    target_rev = payload.get("revision") if isinstance(payload, dict) else None
+                    members = self._state.member_set()
+                    if (
+                        outcome.error_code in ("expired", "invalid_payload", "internal_error")
+                        or members is None
+                        or not isinstance(target_rev, int)
+                        or members.revision < target_rev
+                    ):
+                        self._state.hold_member_sync(
+                            target_rev
+                            if isinstance(target_rev, int) and target_rev >= 1
+                            else ((members.revision + 1) if members is not None else 1)
+                        )
+                    else:
+                        held = self._state.member_sync_hold()
+                        if held is None or members.revision >= held:
+                            self._state.clear_member_sync_hold()
+                            self._unapplied_member_sync = False
+                except (OSError, ValueError, KeyError, TypeError):
+                    self._unapplied_member_sync = True
             result = outcome.as_dict()
             # Recorded before it is reported: a crash between the two replays the same result.
             self._state.record(command_id, result)
+            self._pending_commands.discard(command_id)
             try:
                 self._api.result(command_id, result)
             except CommandGoneError:
                 log.info("command %s already has a terminal result", command_id)
             log.info("command %s %s: %s", command_id, command.get("kind"), outcome.status)
             reported += 1
+        if self._exchange_active():
+            try:
+                hold_active = self._state.member_sync_hold() is not None
+            except (OSError, ValueError, KeyError, TypeError):
+                hold_active = True
+                self._unapplied_member_sync = True
+            blocked = bool(self._pending_commands) or self._unapplied_member_sync or hold_active
+            if not commands:
+                if blocked:
+                    if not self._warned_unapplied:
+                        log.warning("exchange bookkeeping unavailable: commands remain unapplied")
+                        self._warned_unapplied = True
+                else:
+                    try:
+                        self._state.record_pull()
+                        self._warned_unapplied = False
+                    except OSError:
+                        log.warning("exchange bookkeeping unavailable: pull recording failed")
         return reported
