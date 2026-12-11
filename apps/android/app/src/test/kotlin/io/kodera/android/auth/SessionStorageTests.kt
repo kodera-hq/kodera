@@ -1,6 +1,7 @@
 package io.kodera.android.auth
 
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.w3c.dom.Element
@@ -55,5 +56,52 @@ class SessionStorageTests {
         val backup = document("backup_rules.xml")
         assertEquals("full-backup-content", backup.tagName)
         assertTrue("full backup carries $excluded", excludes(backup, excluded))
+    }
+
+    /** Every rule section the platform reads: Android 11 and earlier, then Android 12+ cloud and transfer. */
+    private fun sections(): List<Pair<String, Element>> {
+        val extraction = document("data_extraction_rules.xml")
+        return listOf("full-backup-content" to document("backup_rules.xml")) +
+            listOf("cloud-backup", "device-transfer").map { name ->
+                val nodes = extraction.getElementsByTagName(name)
+                assertEquals(name, 1, nodes.length)
+                name to nodes.item(0) as Element
+            }
+    }
+
+    /**
+     * IC-9: the KDV2 vault (each issuer's `installation_id` and sealed sessions), the legacy KDV1 item and
+     * every identifier file stay on this device. Each store is excluded by name in every section, and no
+     * section includes anything, which would turn its excludes into exceptions of an allow-list.
+     */
+    @Test fun everySessionStoreIsExcludedByNameFromBackupAndTransfer() {
+        val stores = listOf(
+            SessionStorage.sessionFile(filesDir),
+            SessionStorage.rustVaultFile(filesDir),
+            SessionStorage.vaultV2Directory(filesDir),
+            SessionStorage.vaultDeviceIdFile(SessionStorage.sessionDirectory(filesDir)),
+            SessionStorage.pushDeviceIdFile(SessionStorage.sessionDirectory(filesDir)),
+            SessionStorage.unwipedMarkerFile(SessionStorage.sessionDirectory(filesDir)),
+        ).map { it.relativeTo(filesDir).invariantSeparatorsPath }
+        assertEquals((listOf(SessionStorage.SESSION_DIRECTORY) + stores).sorted(), SessionStorage.BACKUP_EXCLUDED_STORES.sorted())
+        for ((name, section) in sections()) {
+            assertEquals("$name includes nothing", 0, section.getElementsByTagName("include").length)
+            for (store in SessionStorage.BACKUP_EXCLUDED_STORES) {
+                assertTrue("$name excludes $store", excludes(section, store))
+            }
+        }
+    }
+
+    /** The vault's keys are non-exportable Android Keystore keys, one per issuer entry, never a software key. */
+    @Test fun vaultKeysLiveInTheAndroidKeystore() {
+        val name = io.kodera.android.client.RustSessionVault.accountName(url("https", "id.kodera.test/realms/acme"))
+        val issuer = SessionStorage.vaultV2Keys(name) as KeystoreSessionKeys
+        assertEquals(SessionStorage.VAULT_V2_KEY_ALIAS_PREFIX + name, issuer.alias)
+        assertTrue(issuer.alias.startsWith("io.kodera.app.session_vault_v2."))
+        val legacy = SessionStorage.legacyVaultKeys() as KeystoreSessionKeys
+        assertEquals("io.kodera.app.rust_vault", legacy.alias)
+        assertFalse(issuer.alias == legacy.alias)
+        assertEquals("AndroidKeyStore", KeystoreSessionKeys.PROVIDER)
+        assertEquals("vault-v2", SessionStorage.vaultV2Directory(filesDir).name)
     }
 }

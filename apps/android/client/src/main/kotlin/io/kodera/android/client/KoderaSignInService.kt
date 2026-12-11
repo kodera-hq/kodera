@@ -263,10 +263,18 @@ class KoderaSignInService private constructor(
     }
 
     internal fun accessTokenFor(owner: AcceptedOwner, forceRefresh: Boolean): AccessToken =
-        refreshing.withLock { refreshLocked(owner, forceRefresh) }
+        refreshing.withLock { refreshLocked(owner, forceRefresh).accessToken }
 
-    /** Callers hold refreshing. R is the owner/grant capture under lock, after refresh serialization. */
-    private fun refreshLocked(owner: AcceptedOwner, forceRefresh: Boolean): AccessToken {
+    /** [owner]'s forced refresh, with the ID token it brought: see [OwnerRefresh]. */
+    internal fun refreshWithIdTokenFor(owner: AcceptedOwner): OwnerRefresh =
+        refreshing.withLock { refreshLocked(owner, true) }
+
+    /**
+     * Callers hold refreshing. R is the owner/grant capture under lock, after refresh serialization.
+     * The ID token a refresh brought is passed on only once the grant recording it is persisted; when
+     * nothing was persisted, or the save failed, it is dropped here and never handed out.
+     */
+    private fun refreshLocked(owner: AcceptedOwner, forceRefresh: Boolean): OwnerRefresh {
         admissions.before()
         val (current, started) = synchronized(lock) {
             if (!owns(owner)) throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
@@ -283,16 +291,31 @@ class KoderaSignInService private constructor(
             }
         }
         synchronized(lock) {
-            if (!owns(owner) || generation != started) throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
-            if (fresh.grant != current) {
-                try { persist(fresh.grant) } catch (_: TokenStoreException) {
-                    wipeLocal(SessionEndCause.OTHER)
-                    throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
-                }
-                grant = fresh.grant
+            if (!owns(owner) || generation != started) {
+                fresh.takeIdToken()
+                throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
             }
-            return AccessToken(fresh.accessToken, started)
+            if (fresh.grant == current) {
+                fresh.takeIdToken()
+                return OwnerRefresh(AccessToken(fresh.accessToken, started), null, owner)
+            }
+            try { persist(fresh.grant) } catch (_: TokenStoreException) {
+                fresh.takeIdToken()
+                wipeLocal(SessionEndCause.OTHER)
+                throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
+            }
+            grant = fresh.grant
+            return OwnerRefresh(AccessToken(fresh.accessToken, started), fresh, owner)
         }
+    }
+
+    /**
+     * Delivers [fresh]'s ID token only while [owner] still holds the session. The token is consumed
+     * either way, so one taken after a sign-out or a replacement is destroyed, never handed out later.
+     */
+    internal fun takeIdTokenFor(owner: AcceptedOwner, fresh: FreshToken): String? = synchronized(lock) {
+        val idToken = fresh.takeIdToken()
+        if (owns(owner)) idToken else null
     }
 
     /** Callers hold lock. Receipt identity also rejects another service with the same counter. */

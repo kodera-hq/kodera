@@ -962,6 +962,81 @@ class KoderaSignInServiceTests {
         assertSilent(ended, "one service's listener heard another service's session end")
     }
 
+    /** The owner's forced refresh hands its ID token out once, and only after the grant recording it is saved. */
+    @Test fun ownerRefreshHandsTheIdTokenOutOnceAfterItsGrantIsPersisted() {
+        val backend = FakeBackend { grant }
+        val saved = java.util.concurrent.atomic.AtomicReference<String>()
+        val memory = InMemoryTokenStore()
+        val store = object : TokenStore by memory {
+            override fun save(data: ByteArray) { memory.save(data); saved.set(String(data, Charsets.UTF_8)) }
+        }
+        val service = signedIn(backend, store)
+        val owner = checkNotNull(service.captureAcceptedOwner())
+        backend.refreshResults += {
+            // The backend answers before the service persists anything of this refresh.
+            assertFalse(checkNotNull(saved.get()).contains("grant-2"))
+            FreshToken("access-2", rotated, "id-token-2")
+        }
+        val refresh = owner.refreshWithIdToken()
+        assertTrue("the rotated grant is persisted before the ID token is handed out", saved.get().contains("grant-2"))
+        assertEquals("access-2", refresh.accessToken.value)
+        assertTrue(backend.refreshes.last().second)
+        assertEquals("id-token-2", refresh.takeIdToken())
+        assertNull(refresh.takeIdToken())
+        assertNull(refresh.takeIdToken())
+
+        // A refresh that changed nothing to persist hands no ID token out.
+        backend.refreshResults += { FreshToken("access-3", rotated, "id-token-unrecorded") }
+        assertNull(owner.refreshWithIdToken().takeIdToken())
+        // The plain token path never exposes one.
+        backend.refreshResults += { FreshToken("access-4", StoredGrant(issuer, "grant-3"), "id-token-4") }
+        assertEquals("access-4", service.accessToken(true).value)
+    }
+
+    /** A refresh taken before its owner signed out never hands its ID token out afterwards, and destroys it. */
+    @Test fun ownerRefreshNeverHandsTheIdTokenOutAfterItsOwnerSignedOut() {
+        val backend = FakeBackend { grant }
+        val service = signedIn(backend, InMemoryTokenStore())
+        val owner = checkNotNull(service.captureAcceptedOwner())
+        val fresh = FreshToken("access-2", rotated, "id-token-2")
+        backend.refreshResults += { fresh }
+        val refresh = owner.refreshWithIdToken()
+        owner.signOut()
+        assertTrue(owner.isRetired)
+        assertNull("a retired owner's refresh handed its ID token out", refresh.takeIdToken())
+        assertNull("the late take destroyed the ID token", fresh.takeIdToken())
+        assertNull(refresh.takeIdToken())
+    }
+
+    /** A refresh whose owner was replaced by a later sign-in never hands its ID token to anyone. */
+    @Test fun ownerRefreshNeverHandsTheIdTokenOutAfterItsOwnerWasReplaced() {
+        val backend = FakeBackend { grant }
+        val service = signedIn(backend, InMemoryTokenStore())
+        val owner = checkNotNull(service.captureAcceptedOwner())
+        backend.refreshResults += { FreshToken("access-2", rotated, "id-token-2") }
+        val refresh = owner.refreshWithIdToken()
+        val replacement = service.signInAccepted(issuer)
+        assertFalse(owner === replacement)
+        assertNull("a replaced owner's refresh handed its ID token out", refresh.takeIdToken())
+    }
+
+    /** A rotated grant the store cannot keep signs the owner out, and the ID token that came with it is never handed out. */
+    @Test fun ownerRefreshDropsTheIdTokenOfAGrantTheStoreCannotKeep() {
+        val backend = FakeBackend { grant }
+        val store = RefusesRotationStore()
+        val service = signedIn(backend, store)
+        val owner = checkNotNull(service.captureAcceptedOwner())
+        val ended = listening(service)
+        val fresh = FreshToken("access", rotated, "id-token")
+        backend.refreshResults += { fresh }
+        assertEquals(AccessTokenFailure.SIGNED_OUT, tokenFailure { owner.refreshWithIdToken() })
+        assertNull("the unpersisted ID token was dropped, not left for a later taker", fresh.takeIdToken())
+        assertEnded(ended, SessionEndCause.OTHER, "the dropped rotation")
+        assertNull(store.load())
+        assertTrue(owner.isRetired)
+        assertEquals(AccessTokenFailure.SIGNED_OUT, tokenFailure { owner.refreshWithIdToken() })
+    }
+
     /** A rotated grant the store cannot keep ends the session, as other: the old grant is spent. */
     @Test fun testTheSignalFiresOnceForARotatedGrantTheStoreCannotKeep() {
         val backend = FakeBackend { grant }
