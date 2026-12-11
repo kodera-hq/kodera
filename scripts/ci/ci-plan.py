@@ -34,7 +34,7 @@ AREAS: dict[str, str] = {
     "web": r"\.nvmrc$|package\.json$|package-lock\.json$|apps/web/|apps/server/|packages/design-tokens/"
     r"|packages/api-contract/|packages/create-kodera/|packages/create-kodera-extension/|packages/extension-sdk/|packages/kodera-rs/vectors/"
     r"|extensions/|\.github/workflows/ci-web\.yml$",
-    "rust": r"Cargo\.toml$|Cargo\.lock$|rust-toolchain(\.toml)?$|packages/kodera-rs/|apps/desktop/"
+    "rust": r"Cargo\.toml$|Cargo\.lock$|rust-toolchain(\.toml)?$|packages/kodera-rs/|packages/kodera-rs-ffi/|apps/desktop/"
     r"|apps/web/server/static\.mjs$|deploy/community/docker-compose\.yml$"
     r"|packages/create-kodera/assets/docker-compose\.yml$"
     r"|security/|scripts/ci/qualify-glib-iterator\.py$"
@@ -180,6 +180,10 @@ def selftest() -> None:
         ("orchestrator runs all", [".github/workflows/ci.yml"], dict.fromkeys(AREAS, True)),
         ("plan runs all", ["scripts/ci/ci-plan.py"], dict.fromkeys(AREAS, True)),
         ("license checker runs all", ["scripts/ci/check-licenses.py"], dict.fromkeys(AREAS, True)),
+        ("native bridge source runs Rust", ["packages/kodera-rs-ffi/src/lib.rs"],
+         {"server": False, "web": False, "rust": True, "mobile": False}),
+        ("native bridge lookalike does not run Rust", ["packages/kodera-rs-ffi-other/src/lib.rs"],
+         {"server": False, "web": False, "rust": False, "mobile": False}),
         ("Cargo advisory checker runs Rust", ["scripts/ci/check-cargo-advisories.py"],
          {"server": False, "web": False, "rust": True, "mobile": False}),
         ("Cargo advisory allowlist runs Rust", ["security/cargo-advisory-allowlist.json"],

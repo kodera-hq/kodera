@@ -408,9 +408,11 @@ class GeneratedExportControls(unittest.TestCase):
     def test_native_snapshot_closes_complete_namespace_modes_and_actual_git_blobs(self):
         with tempfile.TemporaryDirectory() as name:
             root = Path(name)
-            values = {'Cargo.toml': ('[workspace]\nmembers=["packages/kodera-rs","apps/desktop/src-tauri"]\n'
+            values = {'Cargo.toml': ('[workspace]\nmembers=["packages/kodera-rs","packages/kodera-rs-ffi","apps/desktop/src-tauri"]\n'
                 '[patch.crates-io]\n' + ''.join(key+'={path="'+path+'"}\n' for key,path in M.NATIVE_PATCHES.items())).encode(),
                 'Cargo.lock': b'version = 3\n', 'apps/desktop/src-tauri/Cargo.toml': b'[package]\nname="public"\n',
+                'packages/kodera-rs-ffi/Cargo.toml': b'[package]\nname="kodera-rs-ffi"\n[dependencies]\nkodera-rs={path="../kodera-rs"}\n',
+                'packages/kodera-rs-ffi/src/lib.rs': b'// public bridge\n',
                 'packages/kodera-rs/Cargo.toml': b'[package]\nname="kodera-rs"\n', 'packages/kodera-rs/src/lib.rs': b'// public\n'}
             for path in M.NATIVE_PATCHES.values(): values[path+'/Cargo.toml'] = b'[package]\nname="public"\n'
             rows = []
@@ -420,6 +422,18 @@ class GeneratedExportControls(unittest.TestCase):
                     'git_blob':hashlib.sha1(b'blob '+str(len(body)).encode()+b'\0'+body).hexdigest()})
             result = M.native_snapshot(root, rows, [], lambda: None)
             self.assertEqual(len(result), len(rows))
+            # Re-hash a valid extra member: refusal must be the closed member list,
+            # not a stale blob or missing path dependency.
+            manifest = root/'Cargo.toml'
+            original = manifest.read_bytes()
+            body = original.replace(b'"apps/desktop/src-tauri"]', b'"apps/desktop/src-tauri","packages/unknown"]')
+            manifest.write_bytes(body)
+            row = next(row for row in rows if row['path'] == 'Cargo.toml')
+            row.update(bytes=len(body), git_blob=hashlib.sha1(b'blob '+str(len(body)).encode()+b'\0'+body).hexdigest())
+            with self.assertRaisesRegex(M.Refused, 'Closed workspace/local patch roots'):
+                M.native_snapshot(root, rows, [], lambda: None)
+            manifest.write_bytes(original)
+            row.update(bytes=len(original), git_blob=hashlib.sha1(b'blob '+str(len(original)).encode()+b'\0'+original).hexdigest())
             (root/'packages/kodera-rs/src/untracked.rs').write_text('// unbound compiler input')
             with self.assertRaises(M.Refused): M.native_snapshot(root, rows, [], lambda: None)
             (root/'packages/kodera-rs/src/untracked.rs').unlink()

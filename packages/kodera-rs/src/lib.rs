@@ -146,6 +146,9 @@ pub use browser_room_bindings::BrowserConfidentialRoom;
 mod megolm_engine;
 #[cfg(feature = "megolm-engine")]
 pub use megolm_engine::{MegolmEpochKey, MegolmEpochReceiver, MegolmEpochSender, MegolmPacket};
+// Native adapters share the core plaintext erasure policy without a second dependency.
+#[cfg(feature = "megolm-engine")]
+pub use zeroize::Zeroizing;
 
 #[cfg(feature = "passkey-bindings")]
 mod passkey_binding;

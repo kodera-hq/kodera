@@ -2,7 +2,7 @@
 
 Shared zero-unsafe Rust engine (`#![forbid(unsafe_code)]`) consumed across **Kodera Web (`@kodera/web` `wasm32-unknown-unknown` `browser-bindings`)**, **Kodera Desktop (`v0.1.0`)**, **Kodera iOS (`SwiftUI`)** and **Kodera Android (`Jetpack Compose`)**.
 
-Status: Deterministic cryptographic engines, wire codecs, `wasm32` browser device-proof bindings and cross-platform golden test vectors implemented; hardware-key attestation, dynamic C-ABI mobile linking (held while `#![forbid(unsafe_code)]` is enforced) and physical radio qualification remain open gates.
+Status: Deterministic cryptographic engines, wire codecs, `wasm32` browser device-proof bindings and cross-platform golden test vectors implemented; a separate [native bridge spike](../kodera-rs-ffi/README.md) qualifies UniFFI without weakening this crate's `#![forbid(unsafe_code)]`. Hardware-key attestation, mobile application integration and physical radio qualification remain open gates.
 
 ## Responsibilities
 

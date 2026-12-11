@@ -1,0 +1,27 @@
+[package]
+name = "kodera-rs-ffi"
+version.workspace = true
+edition.workspace = true
+rust-version = "1.94"
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+description = "Minimal native crypto bridge qualification for Swift and Kotlin."
+
+[lib]
+crate-type = ["rlib", "staticlib", "cdylib"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[[bin]]
+name = "kodera-ffi-bindgen"
+path = "src/bin/bindgen.rs"
+required-features = ["bindgen"]
+
+[dependencies]
+kodera-rs = { path = "../kodera-rs", features = ["native-crypto"] }
+uniffi = { version = "=0.31.1", default-features = false }
+
+[package.metadata.kodera.android]
+jna = "net.java.dev.jna:jna:5.18.1@aar"
