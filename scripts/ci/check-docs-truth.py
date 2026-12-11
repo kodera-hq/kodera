@@ -78,6 +78,7 @@ ADR_SOURCES = (
     ("SRV", "Server control plane", "apps/server/docs/adr"),
     ("WEB", "Web client", "apps/web/docs/adr"),
     ("TOK", "Design tokens", "packages/design-tokens/docs/adr"),
+    ("FFI", "Native crypto bridge", "packages/kodera-rs-ffi/docs/adr"),
 )
 ADR_SUPPORT_FILES = ("README.md", "0000-template.md")
 # The index's targets are link-checked too: a record the index sends a reader to must not lead

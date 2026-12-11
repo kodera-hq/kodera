@@ -91,7 +91,8 @@ REVIEWED_WITH_EXCEPTIONS = frozenset(
         ("Apache-2.0", "LLVM-exception"),
     }
 )
-# Unmodified file-level weak-copyleft MPL-2.0 Cargo crates reviewed under `security/backports/OPENMLS.md`.
+# Unmodified file-level weak-copyleft MPL-2.0 Cargo crates: existing OpenMLS review
+# under `security/backports/OPENMLS.md`, plus the scoped UniFFI review below.
 # Any unreviewed MPL-2.0 crate, npm package, or Maven artifact remains refused by default.
 REVIEWED_MPL20_CARGO_CRATES = frozenset(
     {
@@ -104,6 +105,16 @@ REVIEWED_MPL20_CARGO_CRATES = frozenset(
         "hpke-rs-rust-crypto",
         "option-ext",
         "selectors",
+        # Unmodified UniFFI 0.31.1 and generated-output review: FFI-ADR-0001,
+        # packages/kodera-rs-ffi/docs/adr/0001-isolate-native-crypto-bridge.md.
+        "uniffi",
+        "uniffi_bindgen",
+        "uniffi_core",
+        "uniffi_internal_macros",
+        "uniffi_macros",
+        "uniffi_meta",
+        "uniffi_pipeline",
+        "uniffi_udl",
     }
 )
 
