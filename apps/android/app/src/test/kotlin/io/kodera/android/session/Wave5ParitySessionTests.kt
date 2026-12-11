@@ -272,10 +272,6 @@ class Wave5ParitySessionTests {
         )
         assertTrue(controller.isProvisionedForLocalRadio)
         assertEquals(LocalBleRadioPosture.AwaitingForegroundConsent, controller.localRadioPosture)
-        assertEquals(
-            R.string.proximity_v2_posture_consent_required,
-            proximityPostureLabelRes(controller.localRadioPosture),
-        )
 
         // Online Matrix lane check-in drafts never increment local BLE counters.
         val onlineDraft = controller.recordOnlineMatrixChannelDraft(ProximitySafetyStatus.SAFE)
@@ -337,8 +333,8 @@ class Wave5ParitySessionTests {
         controller.onForeground()
         controller.updateBattery(ProximityBatterySnapshot(batteryLevelPercent = 85, isPowerSaveMode = true))
         assertEquals(
-            R.string.proximity_v2_posture_battery_guard,
-            proximityPostureLabelRes(controller.localRadioPosture),
+            ProximityBeaconV2Error.BATTERY_BUDGET_EXCEEDED,
+            (controller.localRadioPosture as LocalBleRadioPosture.Throttled).reason,
         )
         controller.close()
     }

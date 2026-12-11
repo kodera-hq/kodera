@@ -33,18 +33,17 @@ class ProximityVoluntaryPresentationTests {
     }
 
     @Test
-    fun liveBadgeSaysLiveOrReadyAndHidesWhenPresenceCannotStart() {
+    fun liveBadgeOnlyAppearsDuringActivePresence() {
         assertEquals(R.string.proximity_voluntary_live_active, ProximityVoluntaryPresentation.liveBadgeLabelRes(true))
-        assertEquals(R.string.proximity_voluntary_live_ready, ProximityVoluntaryPresentation.liveBadgeLabelRes(false))
+        assertNull(ProximityVoluntaryPresentation.liveBadgeLabelRes(false))
         assertEquals(R.string.proximity_voluntary_inactive_badge,
             ProximityVoluntaryPresentation.statusBadgeLabelRes(isSessionActive = false, hasRadioWarning = false))
         assertEquals(R.string.proximity_voluntary_active_badge,
             ProximityVoluntaryPresentation.statusBadgeLabelRes(isSessionActive = true, hasRadioWarning = false))
         assertEquals(R.string.proximity_voluntary_network_only_badge,
             ProximityVoluntaryPresentation.statusBadgeLabelRes(isSessionActive = true, hasRadioWarning = true))
-        assertTrue(ProximityVoluntaryPresentation.showsLiveBadge(isSessionActive = true, canPrepare = false))
-        assertTrue(ProximityVoluntaryPresentation.showsLiveBadge(isSessionActive = false, canPrepare = true))
-        assertFalse(ProximityVoluntaryPresentation.showsLiveBadge(isSessionActive = false, canPrepare = false))
+        assertTrue(ProximityVoluntaryPresentation.showsLiveBadge(isSessionActive = true))
+        assertFalse(ProximityVoluntaryPresentation.showsLiveBadge(isSessionActive = false))
     }
 
     @Test

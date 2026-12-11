@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use plain, consistent French and English across entry, channels, conversations and Around me; remove obsolete labels and refuse unreferenced catalogue keys.
+
 - Return to your signed-in account when a retry finishes signing out of a different account.
 
 - Keep your sign-in and saved message access when the app restarts to finish signing out of a different account. Wait for sign-out to finish saving its progress before keeping new message access. Use Retry to check whether messages have become available.

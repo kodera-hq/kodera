@@ -111,7 +111,7 @@ class MessagesNoticeScreenTests : DebugComposeTest() {
     @Test fun accessEndedInALoadedConfidentialChannelIsShownWithNoAction() {
         val (controller, transport) = renderLoadedConfidential(MatrixClientError.ACCESS_ENDED)
         compose.onNodeWithText("Vous n’avez plus accès à cet espace.").assertIsDisplayed()
-        compose.onAllNodesWithText("L’envoi est désactivé", substring = true).assertCountEquals(0)
+        compose.onAllNodesWithText("L’envoi n’est pas encore possible ici sur mobile.", substring = true).assertCountEquals(0)
         compose.onAllNodesWithText("Réessayer").assertCountEquals(0)
         compose.onAllNodesWithText("Actualiser").assertCountEquals(0)
         compose.onAllNodesWithText("Ouvrir les messages").assertCountEquals(0)
@@ -123,7 +123,7 @@ class MessagesNoticeScreenTests : DebugComposeTest() {
     /** "Open messages" in a loaded confidential channel: the header keeps its notice and offers the member's action. */
     @Test fun openMessagesInALoadedConfidentialChannelIsOffered() {
         val (controller, transport) = renderLoadedConfidential(MatrixClientError.OPEN_MESSAGES_REQUIRED)
-        compose.onNodeWithText("L’envoi est désactivé", substring = true).assertIsDisplayed()
+        compose.onNodeWithText("L’envoi n’est pas encore possible ici sur mobile.", substring = true).assertIsDisplayed()
         compose.onNodeWithText("Ouvrir les messages").assertIsDisplayed().performClick()
         compose.waitForIdle()
         assertEquals(1, transport.memberActions)
