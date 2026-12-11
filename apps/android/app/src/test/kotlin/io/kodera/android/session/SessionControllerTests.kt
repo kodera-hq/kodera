@@ -1002,7 +1002,6 @@ class SessionControllerTests {
         try {
             f.settled()
             assertEquals(text, f.controller.proximityTextChannel)
-            assertEquals(audio, f.controller.proximityAudioChannel)
             radio.controller.statusNote = "Scoped note"
             f.controller.retryWorkspace()
             runMainUntil("new workspace") { (f.controller.workspace as? WorkspaceViewState.Loaded)?.snapshot?.id == organisationB }
@@ -1117,7 +1116,7 @@ class SessionControllerTests {
             assertEquals(0, calls.get())
             assertNull(radio.controller.organisationId)
             assertFalse(radio.controller.hasForegroundConsent)
-            assertEquals(WorkspaceViewState.Hidden, f.controller.workspace)
+            assertFalse(f.controller.workspace is WorkspaceViewState.Loaded)
         } finally { f.controller.close() }
     }
 
@@ -1488,6 +1487,46 @@ class SessionControllerTests {
         runQueuedMainTasks()
     }
 
+    @Test fun terminalAnswersRemoveTheRetainedShellAndTransientFailuresKeepIt() {
+        val outcomes = listOf(
+            WorkspaceOutcome.Unavailable(WorkspaceFailure.Forbidden),
+            WorkspaceOutcome.Unavailable(WorkspaceFailure.NotFound),
+            WorkspaceOutcome.Loaded(tree("Private").copy(state = WorkspaceState.NOT_INITIALISED)),
+            WorkspaceOutcome.Unavailable(WorkspaceFailure.ServiceUnavailable),
+            WorkspaceOutcome.Loaded(tree("Fresh pending").copy(setup = WorkspaceSetup(WorkspaceSetupState.PENDING, null))),
+            WorkspaceOutcome.Loaded(tree("Fresh running").copy(setup = WorkspaceSetup(WorkspaceSetupState.RUNNING, null))),
+            WorkspaceOutcome.Loaded(tree("Fresh failed").copy(setup = WorkspaceSetup(WorkspaceSetupState.FAILED, null))),
+        )
+        for ((index, outcome) in outcomes.withIndex()) {
+            val f = ChannelFixture(List(2) { ReadStep(profile(organisationA)) },
+                listOf(ReadStep(loaded("First")), ReadStep(outcome)))
+            try {
+                f.settled(); f.controller.retryWorkspace()
+                runMainUntil("answer") { f.channels.calls.get() == 2 && f.controller.workspace !is WorkspaceViewState.Rereading }
+                val shown = shellPresentation(f.controller.member, f.controller.workspace)
+                assertEquals(index >= 3, shown != null)
+                if (index >= 4) {
+                    assertEquals((outcome as WorkspaceOutcome.Loaded).workspace.categories, shown!!.workspace.snapshot.categories)
+                }
+            } finally { f.controller.close() }
+        }
+    }
+
+    @Test fun member403RemovesShellAndNamedProximityHasNoFallback() {
+        val f = ChannelFixture(listOf(ReadStep(profile(organisationA)), ReadStep(MeOutcome.Unavailable(MeFailure.Forbidden))),
+            listOf(ReadStep(loaded("General"))))
+        try {
+            f.settled()
+            assertNull(f.controller.proximityTextChannel)
+            f.controller.openProximityChannel()
+            assertNull(f.controller.activeConversation)
+            f.controller.onBackground(); f.controller.onForeground()
+            runMainUntil("403") { f.controller.member == MemberState.NoOrganisationYet }
+            assertNull(shellPresentation(f.controller.member, f.controller.workspace))
+            assertNull(f.controller.activeConversation)
+        } finally { f.controller.close() }
+    }
+
     @Test fun testEachSignedInForegroundEntryRevalidatesMeBeforeWorkspace() {
         val secondMe = ReadStep<MeOutcome>(profile(organisationA), held = true)
         val f = ChannelFixture(listOf(ReadStep(profile(organisationA)), secondMe),
@@ -1496,10 +1535,15 @@ class SessionControllerTests {
         f.controller.onForeground()
         assertEquals(1, f.me.calls.get())
         f.controller.onBackground()
-        assertEquals(WorkspaceViewState.Hidden, f.controller.workspace)
+        assertTrue(f.controller.workspace is WorkspaceViewState.Rereading)
         f.controller.onForeground()
         assertEquals(MemberState.Loading, f.controller.member)
-        assertEquals(WorkspaceViewState.Hidden, f.controller.workspace)
+        assertTrue(f.controller.workspace is WorkspaceViewState.Rereading)
+        val retained = requireNotNull(shellPresentation(f.controller.member, f.controller.workspace))
+        assertEquals("First", retained.workspace.snapshot.categories.first().channels.first().name)
+        f.controller.openChannel(retained.workspace.snapshot.categories.first().channels.first(), organisationA)
+        assertNull(f.controller.activeConversation)
+        assertNull(f.controller.proximityTextChannel)
         secondMe.awaitEntered()
         assertEquals(1, f.channels.calls.get())
         secondMe.release.countDown()
@@ -1693,9 +1737,11 @@ class SessionControllerTests {
             f.settled()
             assertEquals("Previously visible", f.label())
             f.controller.onBackground(); f.controller.onForeground()
-            assertEquals(WorkspaceViewState.Hidden, f.controller.workspace)
+            assertTrue(f.controller.workspace is WorkspaceViewState.Rereading)
             f.settled()
-            assertEquals(WorkspaceViewState.Unavailable(message), f.controller.workspace)
+            assertEquals(message, (f.controller.workspace as WorkspaceViewState.Unavailable).message)
+            assertEquals(failure != WorkspaceFailure.Forbidden && failure != WorkspaceFailure.NotFound,
+                shellPresentation(f.controller.member, f.controller.workspace) != null)
             assertTrue(f.controller.member is MemberState.Loaded)
             assertTrue(f.controller.phase is SessionPhase.SignedIn)
             assertEquals(0, f.browser.revocations.get())

@@ -87,7 +87,6 @@ class MainActivity : ComponentActivity() {
                     SessionPhase.Restoring -> RestoringScreen()
                     is SessionPhase.SignedIn -> {
                         val proximityTextChannel = session.proximityTextChannel
-                        val proximityAudioChannel = session.proximityAudioChannel
                         SignedInScreen(
                             member = session.member,
                             workspace = session.workspace,
@@ -96,7 +95,6 @@ class MainActivity : ComponentActivity() {
                             onWorkspaceRetry = session::retryWorkspace,
                             onSignOut = session::signOut,
                             telecomCoordinator = session.telecomCoordinator,
-                            proximityV2Controller = session.proximityV2Controller,
                             voluntaryProximityController = session.voluntaryProximityController,
                             proximityPreparing = session.proximityPreparing,
                             proximityMessage = session.proximityMessage,
@@ -109,10 +107,7 @@ class MainActivity : ComponentActivity() {
                             onActivateProximity = ::activateProximityWithPermissionCheck,
                             onLeaveProximity = session::leaveProximitySession,
                             canActivateProximity = session.canActivateProximity,
-                            proximityTextChannelLabel = proximityTextChannel?.let { "#" + it.name.removePrefix("#").lowercase() },
-                            proximityAudioChannelLabel = proximityAudioChannel?.name,
-                            onOpenProximityThread = proximityTextChannel?.let { { peer -> session.openProximityThread(peer) } },
-                            onStartProximityCall = proximityAudioChannel?.let { { peer -> session.startProximityCall(peer) } },
+                            onOpenProximityChannel = proximityTextChannel?.let { session::openProximityChannel },
                         )
                     }
                     else -> OrganisationEntryScreen(state = model.state, onSlugChanged = model::updateSlug,
