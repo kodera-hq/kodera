@@ -1277,7 +1277,9 @@ N4_OLD_CONTRACT = "5b791133c830278d7210c93d418f699ca176a5a91351c9d783d9d1e37af37
 # Rebound at 0.58.0: Ephemeral AI translation and live call caption conventions; assurance clauses remain checked.
 # Rebound at 0.73.0: the problem registry gains package-unavailable (410); assurance clauses remain checked.
 # Rebound at 0.73.0: CONVENTIONS.md §6 gains the operation-cap row.
-N4_OLD_CONVENTIONS = "56a95a8109b67b9b38a79c7c151f69b57410cd0c7dd0422fce2b5f6dd6f6b739"
+# Rebound for matrix-session 1.0.0: §14 gains the session exchange's registry; no N4 clause changed.
+# Rebound again: the account-not-ready row states the sign-out margin's formula; no N4 clause changed.
+N4_OLD_CONVENTIONS = "1620af1c2007dee194ed569dba88db33e28209609dc6b7e91fc1c3785024e25a"
 # Rebound: FIRST_OWNER_BOOTSTRAP.md §8.2 check 4 and its decision paragraph name the recent
 # `auth_time` requirement and the Console's `max_age`; no N4 clause changed. Rebound again for
 # the 2 s future tolerance, the commit-time bound, `max_age=0` and "narrows"; no N4 clause changed.
