@@ -1,0 +1,135 @@
+"""Operator-side eligibility and realm handoff for native session exchange (SRV-ADR-0027)."""
+
+from datetime import datetime, timedelta
+from socket import inet_aton
+from uuid import UUID
+
+from django.db import IntegrityError, transaction
+from django.db.models import Q
+from django.utils import timezone
+from psycopg.errors import UniqueViolation
+
+from config.environment import MATRIX_DOMAIN_SUFFIX
+
+from .models import Tenant
+from .services import SLUG_PATTERN
+
+STOP_FLOOR = timedelta(minutes=15)
+REPORT_FRESHNESS = timedelta(minutes=5)
+
+
+class ExchangeEligibilityError(ValueError):
+    """The tenant cannot take this realm's exchange."""
+
+
+def validate_client_api_host(client_api_host: str, *, slug: str, suffix: str) -> str:
+    """Return a bare ASCII host. A host without a scheme also denotes HTTPS."""
+    if not all(value.isascii() for value in (client_api_host, slug, suffix)):
+        raise ExchangeEligibilityError("Expected an ASCII hostname")
+    host = client_api_host.lower().removeprefix("https://")
+    server_name = f"{slug}.{suffix}".lower()
+    if not (
+        SLUG_PATTERN.fullmatch(slug.lower())
+        and MATRIX_DOMAIN_SUFFIX.fullmatch(suffix.lower())
+        and MATRIX_DOMAIN_SUFFIX.fullmatch(host)
+        and (host == server_name or host.endswith("." + server_name))
+    ):
+        raise ExchangeEligibilityError("Expected an HTTPS host under the tenant's server name")
+    # The DNS label grammar also admits dotted IPv4 (including shorthand and octal).
+    try:
+        inet_aton(server_name)
+    except OSError:
+        return host
+    raise ExchangeEligibilityError("Expected a DNS name, not an IP address")
+
+
+def _confirmed_stopped(tenant: Tenant, now: datetime) -> bool:
+    disabled = tenant.matrix_session_exchange_disabled_at
+    stopped = tenant.matrix_session_exchange_stopped_at
+    reported = tenant.matrix_session_exchange_reported_at
+    return (
+        disabled is not None
+        and stopped is not None
+        and disabled <= stopped <= now - STOP_FLOOR
+        and tenant.matrix_session_exchange_socket_serving is False
+        and reported is not None
+        and stopped <= reported <= now
+        and now - reported <= REPORT_FRESHNESS
+    )
+
+
+def _require_eligible_tenant(tenant: Tenant) -> None:
+    if tenant.status == "deleted":
+        raise ExchangeEligibilityError("The tenant is deleted")
+    if (
+        tenant.is_default_community
+        or tenant.slug == "community"
+        or tenant.organisation.is_default_community
+    ):
+        raise ExchangeEligibilityError("The default community is ineligible")
+    if tenant.organisation.shared_realm:
+        raise ExchangeEligibilityError("A shared realm is ineligible")
+    if not tenant.realm or tenant.realm != tenant.organisation.realm:
+        raise ExchangeEligibilityError("The tenant must have its organisation's dedicated realm")
+
+
+@transaction.atomic
+def set_matrix_session_exchange(
+    *, tenant_id: UUID, enabled: bool, suffix: str, client_api_host: str | None = None
+) -> None:
+    tenant = (
+        Tenant.objects.select_related("organisation")
+        .select_for_update(of=("self",))
+        .get(pk=tenant_id)
+    )
+    _require_eligible_tenant(tenant)
+    if not enabled and not tenant.matrix_session_exchange:
+        return
+    if enabled:
+        if client_api_host is None:
+            raise ExchangeEligibilityError("A client API host is required")
+        tenant.matrix_client_api_host = validate_client_api_host(
+            client_api_host, slug=tenant.slug, suffix=suffix
+        )
+    else:
+        tenant.matrix_client_api_host = None
+    tenant.matrix_session_exchange = enabled
+    tenant.matrix_session_exchange_disabled_at = None if enabled else timezone.now()
+    tenant.matrix_session_exchange_stopped_at = None
+    # Acquire the partial unique index entry before reading handoff history. If a
+    # competing owner disabled or was deleted while we waited, the next statement
+    # sees its committed state. A refusal rolls the claim and host change back.
+    try:
+        tenant.save(
+            update_fields=[
+                "matrix_session_exchange",
+                "matrix_session_exchange_disabled_at",
+                "matrix_session_exchange_stopped_at",
+                "matrix_client_api_host",
+                "updated_at",
+            ]
+        )
+    except IntegrityError as error:
+        cause = error.__cause__
+        if (
+            isinstance(cause, UniqueViolation)
+            and cause.diag.constraint_name == "tenancy_exchange_realm_unique"
+        ):
+            raise ExchangeEligibilityError("Another tenant has the exchange enabled") from error
+        raise
+
+    if not enabled:
+        return
+    previous = (
+        Tenant.objects.filter(realm=tenant.realm)
+        .exclude(pk=tenant.pk)
+        .filter(
+            Q(matrix_session_exchange=True) | Q(matrix_session_exchange_disabled_at__isnull=False)
+        )
+    )
+    now = timezone.now()
+    for other in previous:
+        if other.matrix_session_exchange:
+            raise ExchangeEligibilityError("Another tenant has the exchange enabled")
+        if not _confirmed_stopped(other, now):
+            raise ExchangeEligibilityError("Another tenant has not confirmed its stop")
