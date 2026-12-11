@@ -421,7 +421,10 @@ def test_trickled_bytes_do_not_extend_the_frame_deadline(rig, serving):
         started = time.monotonic()
         thread.start()
         try:
-            assert peer.recv(1) == b""
+            try:
+                assert peer.recv(1) == b""
+            except ConnectionResetError:
+                pass  # Linux raises ECONNRESET when closing an AF_UNIX socket with unread trickled bytes.
             assert time.monotonic() - started < 0.6
         finally:
             stop.set()
