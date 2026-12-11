@@ -143,9 +143,9 @@ sealed interface WorkspaceViewState {
 
 /** Closed reader enums only: unknown wire states refuse the whole response before reaching the UI. */
 @StringRes
-internal fun workspaceRoomLabel(state: ChannelRoomState): Int = when (state) {
+internal fun workspaceRoomLabel(state: ChannelRoomState): Int? = when (state) {
     ChannelRoomState.PENDING -> R.string.workspace_room_pending
-    ChannelRoomState.READY -> R.string.workspace_room_ready
+    ChannelRoomState.READY -> null
     ChannelRoomState.FAILED -> R.string.workspace_room_failed
 }
 

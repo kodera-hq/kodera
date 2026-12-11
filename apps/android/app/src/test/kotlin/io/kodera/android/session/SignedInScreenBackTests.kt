@@ -19,6 +19,9 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [36], qualifiers = "w393dp-h852dp-notnight-xxhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class SignedInScreenBackTests : DebugComposeTest() {
+    private fun tab(label: String) = compose.onNode(hasText(label) and SemanticsMatcher.expectValue(
+        androidx.compose.ui.semantics.SemanticsProperties.Role, androidx.compose.ui.semantics.Role.Tab))
+
     @Test fun blockingTimerFollowsVirtualClockAndResetsForEveryAttempt() {
         var attempt by mutableLongStateOf(1L)
         var member by mutableStateOf<MemberState>(MemberState.Loading)
@@ -81,22 +84,22 @@ class SignedInScreenBackTests : DebugComposeTest() {
         val resources = org.robolectric.RuntimeEnvironment.getApplication().resources
         val channels = resources.getString(io.kodera.android.R.string.workspace_tab_channels)
         val profile = resources.getString(io.kodera.android.R.string.workspace_tab_profile)
-        compose.onNodeWithText(channels).assertDoesNotExist()
-        compose.onNodeWithText(profile).assertDoesNotExist()
+        tab(channels).assertDoesNotExist()
+        tab(profile).assertDoesNotExist()
         compose.runOnIdle { member = blockingMember; workspace = blockingWorkspace() }
-        compose.onNodeWithText(channels).assertIsDisplayed()
-        compose.onNodeWithText(profile).performClick()
+        tab(channels).assertIsDisplayed()
+        tab(profile).performClick()
         compose.runOnIdle {
             workspace = WorkspaceViewState.Rereading(requireNotNull(shellPresentation(member, workspace)))
             member = MemberState.Loading
         }
-        compose.onNodeWithText(profile).assertIsSelected()
-        compose.onNodeWithText(channels).performClick()
+        tab(profile).assertIsSelected()
+        tab(channels).performClick()
         compose.onNodeWithText("General").assertIsDisplayed()
         compose.onNodeWithText("General").performClick()
         assertEquals(0, opens)
         compose.runOnIdle { member = MemberState.NoOrganisationYet; workspace = WorkspaceViewState.Hidden }
-        compose.onNodeWithText(channels).assertDoesNotExist()
+        tab(channels).assertDoesNotExist()
         compose.onNodeWithText("General").assertDoesNotExist()
     }
 
@@ -121,14 +124,14 @@ class SignedInScreenBackTests : DebugComposeTest() {
         }
         val resources = org.robolectric.RuntimeEnvironment.getApplication().resources
         fun text(id: Int) = resources.getString(id)
-        compose.onNodeWithText(text(io.kodera.android.R.string.workspace_tab_profile)).performClick()
+        tab(text(io.kodera.android.R.string.workspace_tab_profile)).performClick()
         compose.onNodeWithText("Member").assertIsDisplayed()
         compose.runOnIdle {
             workspace = WorkspaceViewState.Rereading(requireNotNull(shellPresentation(member, workspace)))
             member = MemberState.Loading
         }
         compose.onNodeWithText("Member").assertIsDisplayed()
-        compose.onNodeWithText(text(io.kodera.android.R.string.workspace_tab_proximity)).performClick()
+        tab(text(io.kodera.android.R.string.workspace_tab_proximity)).performClick()
         compose.onNodeWithText(text(io.kodera.android.R.string.proximity_voluntary_workspace_pending)).assertDoesNotExist()
         compose.onNodeWithText(text(io.kodera.android.R.string.proximity_voluntary_activate)).assertIsNotEnabled()
         compose.onNodeWithText(text(io.kodera.android.R.string.proximity_voluntary_open_thread)).assertDoesNotExist()
@@ -171,11 +174,11 @@ class SignedInScreenBackTests : DebugComposeTest() {
         val back = resources.getString(io.kodera.android.R.string.conversation_back)
         compose.onNodeWithText("General").performClick()
         compose.onNodeWithText(back).assertIsDisplayed()
-        compose.onNodeWithText(channelTab).assertDoesNotExist()
+        tab(channelTab).assertDoesNotExist()
         compose.runOnIdle { assertNotNull(conversation) }
         compose.runOnIdle { activity.onBackPressedDispatcher.onBackPressed() }
         compose.onNodeWithText("General").assertIsDisplayed()
-        compose.onNodeWithText(channelTab).assertIsDisplayed()
+        tab(channelTab).assertIsDisplayed()
         compose.onNodeWithText(back).assertDoesNotExist()
         compose.runOnIdle {
             assertNull(conversation)

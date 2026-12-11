@@ -89,8 +89,8 @@ internal object ProximityVoluntaryPresentation {
         if (peer.rssiDbm != null) distanceBandLabelRes(peer.distanceBand) else R.string.proximity_voluntary_checked_in_badge
 
     @StringRes
-    fun liveBadgeLabelRes(isSessionActive: Boolean): Int =
-        if (isSessionActive) R.string.proximity_voluntary_live_active else R.string.proximity_voluntary_live_ready
+    fun liveBadgeLabelRes(isSessionActive: Boolean): Int? =
+        if (isSessionActive) R.string.proximity_voluntary_live_active else null
 
     @StringRes
     fun statusBadgeLabelRes(isSessionActive: Boolean, hasRadioWarning: Boolean): Int = when {
@@ -103,8 +103,8 @@ internal object ProximityVoluntaryPresentation {
     fun pulsePeriodMillis(isSessionActive: Boolean, animatorDurationScale: Float): Int? =
         if (isSessionActive && KoderaMotion.shouldAnimate(animatorDurationScale)) KoderaTokens.Motion.gentle.settlingMillis * 4 else null
 
-    /** The live badge says Live or Ready; it is hidden while presence cannot be turned on at all. */
-    fun showsLiveBadge(isSessionActive: Boolean, canPrepare: Boolean): Boolean = isSessionActive || canPrepare
+    /** Only active presence has a live badge. */
+    fun showsLiveBadge(isSessionActive: Boolean): Boolean = isSessionActive
 
     /** Shown while the workspace still has to finish setting up before presence can be turned on. */
     fun showsWorkspacePending(isSessionActive: Boolean, preparing: Boolean, canPrepare: Boolean): Boolean =
@@ -174,7 +174,7 @@ fun ProximityVoluntaryCheckInScreen(
                     style = NativeTypography.heading,
                     modifier = Modifier.weight(1f).semantics { heading() },
                 )
-                if (ProximityVoluntaryPresentation.showsLiveBadge(active, canPrepare)) LiveBadge(active)
+                if (ProximityVoluntaryPresentation.showsLiveBadge(active)) LiveBadge(active)
             }
 
             ProximityRadarBeacon(
@@ -369,6 +369,7 @@ fun ProximityVoluntaryCheckInScreen(
 
 @Composable
 private fun LiveBadge(active: Boolean) {
+    val label = ProximityVoluntaryPresentation.liveBadgeLabelRes(active) ?: return
     val palette = LocalKoderaPalette.current
     Surface(
         color = if (active) palette.okSoft else palette.muted,
@@ -383,7 +384,7 @@ private fun LiveBadge(active: Boolean) {
             horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s1),
         ) {
             Box(Modifier.size(KoderaTokens.Space.s2).background(if (active) palette.ok else palette.ink3, CircleShape))
-            Text(stringResource(ProximityVoluntaryPresentation.liveBadgeLabelRes(active)), style = NativeTypography.caption,
+            Text(stringResource(label), style = NativeTypography.caption,
                 color = if (active) palette.okInk else palette.ink2)
         }
     }

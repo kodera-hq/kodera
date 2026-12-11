@@ -548,13 +548,12 @@ private fun WorkspaceSection(
         ) {
             Text(stringResource(R.string.workspace_title), style = NativeTypography.heading,
                 modifier = Modifier.semantics { heading() })
-            Text(stringResource(R.string.workspace_open_channel_hint), style = NativeTypography.caption, color = palette.ink2)
             val status = when (state) {
                 WorkspaceViewState.Hidden -> null
                 WorkspaceViewState.TargetUnavailable -> R.string.workspace_service_unavailable
                 WorkspaceViewState.Loading, is WorkspaceViewState.Rereading -> R.string.workspace_loading
                 is WorkspaceViewState.Unavailable -> state.message
-                is WorkspaceViewState.Loaded -> R.string.workspace_updated
+                is WorkspaceViewState.Loaded -> null
             }
             if (state == WorkspaceViewState.Loading || state is WorkspaceViewState.Rereading) {
                 CircularProgressIndicator(modifier = Modifier.size(KoderaTokens.Space.s6).clearAndSetSemantics {},
@@ -641,19 +640,13 @@ private fun ChannelMetadata(
                     horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
                 ) {
                     Text(presentation.name, style = if (isActive) NativeTypography.emphasis else NativeTypography.body)
-                    if (isActive && onOpenChannel != null) {
-                        Text(
-                            text = stringResource(R.string.workspace_open_channel_action),
-                            style = NativeTypography.caption,
-                            color = palette.accentInk,
-                        )
-                    }
                 }
-                Text(stringResource(when (channel.kind) {
-                    ChannelKind.TEXT -> R.string.workspace_channel_text
-                    ChannelKind.AUDIO -> R.string.workspace_channel_audio
-                }), style = NativeTypography.caption, color = palette.ink2)
-                Text(stringResource(workspaceRoomLabel(channel.roomState)), style = NativeTypography.caption, color = palette.ink2)
+                if (channel.kind == ChannelKind.AUDIO) {
+                    Text(stringResource(R.string.workspace_channel_audio), style = NativeTypography.caption, color = palette.ink2)
+                }
+                workspaceRoomLabel(channel.roomState)?.let { label ->
+                    Text(stringResource(label), style = NativeTypography.caption, color = palette.ink2)
+                }
                 if (channel.lifecycle == WorkspaceChannelLifecycle.ARCHIVED) {
                     Text(stringResource(R.string.workspace_channel_archived), style = NativeTypography.caption, color = palette.ink3)
                 }
