@@ -175,7 +175,7 @@ private final class HarnessProtocol: URLProtocol, @unchecked Sendable {
             await entry.gate.wait()
             if !stateLock.withLock({ stopped }) {
                 if let url = request.url,
-                   let response = HTTPURLResponse(url: url, statusCode: entry.path == HarnessHTTP.presencePrefix + "checkin" ? 201 : 200, httpVersion: nil,
+                   let response = HTTPURLResponse(url: url, statusCode: scenario.status(for: entry), httpVersion: nil,
                                                   headerFields: ["Content-Type": "application/json"]) {
                     client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
                     client?.urlProtocol(self, didLoad: scenario.body(for: entry))
@@ -206,6 +206,12 @@ private final class HarnessHTTP: @unchecked Sendable {
     private var workers: [Task<Void, Never>] = []
     private var invalid = 0
     private var closing = false
+    private var memberStatus = 200
+    func setMemberStatus(_ status: Int) { lock.withLock { memberStatus = status } }
+    func status(for entry: HarnessRequest) -> Int {
+        if entry.path == Self.memberPath { return lock.withLock { memberStatus } }
+        return entry.path == Self.presencePrefix + "checkin" ? 201 : 200
+    }
     private var hasNamedProximityChannel = true
     func useFallbackChannel() { lock.withLock { hasNamedProximityChannel = false } }
     var all: [HarnessRequest] { lock.withLock { entries } }
@@ -560,6 +566,106 @@ final class AppSessionModelTests: XCTestCase {
         do { try await body(f) }
         catch { try await f.cleanup(); throw error }
         try await f.cleanup()
+    }
+
+    func testShellRetainsOnlyDisplayDataAcrossForegroundReadAndRefusesActions() async throws {
+        try await exercise { f in
+            try await f.start(); try await f.signIn()
+            XCTAssertFalse(f.model.showsWorkspaceShell)
+            try await f.load("G1")
+            let display = try XCTUnwrap(f.model.presentationWorkspace)
+            let channel = try XCTUnwrap(display.uncategorisedChannels.first)
+            XCTAssertTrue(f.model.showsWorkspaceShell)
+            f.model.setForeground(false)
+            XCTAssertEqual(f.model.workspace, .hidden)
+            XCTAssertEqual(f.model.presentationWorkspace, display)
+            f.model.setForeground(true)
+            XCTAssertEqual(f.model.member, .loading)
+            XCTAssertEqual(f.model.presentationWorkspace, display)
+            f.model.openChannel(channel, organisationId: display.organisationId)
+            f.model.openProximityChannel()
+            XCTAssertNil(f.model.activeConversation)
+            let memberRead = try await f.next(HarnessHTTP.memberPath, token: "G1")
+            try await f.complete(memberRead, task: try XCTUnwrap(f.channels.readTask))
+            XCTAssertEqual(f.model.workspace, .loading)
+            f.model.openChannel(channel, organisationId: display.organisationId)
+            f.model.openProximityChannel()
+            XCTAssertNil(f.model.activeConversation)
+            let workspaceRead = try await f.next(HarnessHTTP.workspacePath, token: "G1")
+            try await f.complete(workspaceRead, task: try XCTUnwrap(f.channels.readTask))
+            f.assertLoaded("G1")
+            f.model.openChannel(channel, organisationId: display.organisationId)
+            XCTAssertNotNil(f.model.activeConversation)
+            f.model.closeChannel()
+            f.http.setMemberStatus(503)
+            f.model.retryChannels()
+            let failure = try await f.next(HarnessHTTP.memberPath, token: "G1")
+            try await f.complete(failure, task: try XCTUnwrap(f.channels.readTask))
+            XCTAssertEqual(f.model.member, .unavailable(.coreUnavailable))
+            XCTAssertEqual(f.model.presentationWorkspace, display)
+            XCTAssertTrue(f.model.showsWorkspaceShell)
+            f.model.openChannel(channel, organisationId: display.organisationId)
+            XCTAssertNil(f.model.activeConversation)
+            XCTAssertTrue(f.model.canRetryChannels)
+            f.http.setMemberStatus(200)
+            f.model.retryChannels()
+            XCTAssertFalse(f.model.canRetryChannels)
+            XCTAssertEqual(f.model.member, .loading)
+            try await f.load("G1")
+            XCTAssertTrue(f.model.canRetryChannels)
+            XCTAssertEqual(f.model.presentationWorkspace, display)
+
+        }
+    }
+
+    func testRetainedRowCannotOpenAChannelMissingFromTheCurrentReply() async throws {
+        try await exercise { f in
+            try await f.start(); try await f.signIn(); try await f.load("G1")
+            let old = try XCTUnwrap(f.model.presentationWorkspace)
+            let channel = try XCTUnwrap(old.uncategorisedChannels.first)
+            let current = WorkspaceSnapshot(organisationId: old.organisationId, state: old.state,
+                setup: old.setup, canInitialise: old.canInitialise, id: old.id, categories: old.categories,
+                uncategorisedChannels: old.uncategorisedChannels.filter { $0.id != channel.id })
+            var state = f.channels.state
+            state.workspace = .loaded(current)
+            state.presentationWorkspace = current
+            f.channels.onChange(state)
+            f.model.openChannel(channel, organisationId: old.organisationId)
+            XCTAssertNil(f.model.activeConversation)
+            XCTAssertFalse(f.model.presentationWorkspace?.uncategorisedChannels.contains { $0.id == channel.id } ?? true)
+        }
+    }
+
+    func testShellClearsImmediatelyOnTerminalAnswersAndOrganisationSelection() async throws {
+        try await exercise { f in
+            try await f.start(); try await f.signIn(); try await f.load("G1")
+            f.http.setMemberStatus(403)
+            f.model.retryChannels()
+            let response = try await f.next(HarnessHTTP.memberPath, token: "G1")
+            try await f.complete(response, task: try XCTUnwrap(f.channels.readTask))
+            XCTAssertEqual(f.model.member, .unavailable(.noOrganisationYet))
+            XCTAssertFalse(f.model.showsWorkspaceShell)
+            XCTAssertNil(f.model.presentationOrganisationName)
+            f.http.setMemberStatus(200)
+            f.model.setForeground(false); f.model.setForeground(true)
+            try await f.load("G1")
+            let display = try XCTUnwrap(f.model.presentationWorkspace)
+            let channel = try XCTUnwrap(display.uncategorisedChannels.first)
+            f.model.openChannel(channel, organisationId: display.organisationId)
+            XCTAssertNotNil(f.model.activeConversation)
+            var cleared = f.channels.state
+            cleared.presentationWorkspace = nil
+            cleared.presentationOrganisationName = nil
+            f.channels.onChange(cleared)
+            XCTAssertNil(f.model.activeConversation, "clearing display must close even a currently authorised conversation")
+            f.channels.onChange(f.channels.state)
+            f.model.openChannel(channel, organisationId: display.organisationId)
+            XCTAssertNotNil(f.model.activeConversation)
+            f.model.selectOrganisation(id: "7a1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f", slug: "other")
+            XCTAssertFalse(f.model.showsWorkspaceShell)
+            XCTAssertNil(f.model.presentationWorkspace)
+            XCTAssertNil(f.model.activeConversation)
+        }
     }
 
     func testActualCompositionSmoke() async throws {
@@ -1254,32 +1360,27 @@ final class ProximityCompositionTests: XCTestCase {
         }
     }
 
-    func testProximityActionsOpenNamedTextThenFallbackAndFirstActiveAudio() async throws {
+    func testProximityOpensOnlyNamedTextWithoutFallback() async throws {
         try await exercise { fixture in
             try await fixture.start()
             try await fixture.signIn()
             try await fixture.load("G1")
-            let peer = DiscoveredProximityPeer(id: "fedcba9876543210", handle: "nearby-member", statusNote: "",
-                distanceBand: .near, viaBonjourLan: true, rssiDbm: nil, observedAtUnixSeconds: ProximityBounds.currentUnixSeconds())
             XCTAssertEqual(fixture.model.proximityTextChannel?.name, "PROXIMITY")
-            XCTAssertEqual(fixture.model.proximityAudioChannel?.name, "Audio")
-            fixture.model.openProximityThread(for: peer)
+            fixture.model.openProximityChannel()
             XCTAssertEqual(fixture.model.activeConversation?.scope.channelId, "0192f3a4-5b6c-7d8e-9f01-23456789abd0")
-            fixture.model.startProximityCall(for: peer)
-            XCTAssertEqual(fixture.model.activeConversation?.scope.channelId, "0192f3a4-5b6c-7d8e-9f01-23456789abd2")
+            fixture.model.closeChannel()
             fixture.http.useFallbackChannel()
             fixture.model.retryChannels()
             try await fixture.load("G1")
-            XCTAssertEqual(fixture.model.proximityTextChannel?.name, "General")
-            fixture.model.openProximityThread(for: peer)
-            XCTAssertEqual(fixture.model.activeConversation?.scope.channelId, "0192f3a4-5b6c-7d8e-9f01-23456789abcf")
+            XCTAssertNil(fixture.model.proximityTextChannel)
+            fixture.model.openProximityChannel()
+            XCTAssertNil(fixture.model.activeConversation)
             fixture.model.proximityRadioSession.statusNote = "Switching org"
             fixture.model.selectOrganisation(id: HarnessHTTP.organisation, slug: "example")
             XCTAssertEqual(fixture.model.proximityRadioSession.statusNote, "")
             fixture.model.signOut()
             try await fixture.processed(try XCTUnwrap(fixture.model.signOutTask))
-            fixture.model.openProximityThread(for: peer)
-            fixture.model.startProximityCall(for: peer)
+            fixture.model.openProximityChannel()
             XCTAssertNil(fixture.model.activeConversation)
         }
     }
@@ -1333,6 +1434,9 @@ final class ProximityCompositionTests: XCTestCase {
             driver.phase = .inactive
             let visibleAgain = await Self.waitUntil { fixture.model.isSceneVisible }
             XCTAssertTrue(visibleAgain)
+            // Acknowledging the model happens inside SwiftUI's onChange. Finish that display frame before
+            // changing the input again, so the two environment transitions cannot collapse into one update.
+            await SceneFrameWitness().next()
             driver.phase = .active
             let resumed = await Self.waitUntil { fixture.model.isForegroundActive }
             XCTAssertTrue(resumed)
@@ -1388,5 +1492,23 @@ private struct SceneBridgeHost: View {
         Color.clear
             .modifier(SceneLifecycleBridge(session: session))
             .environment(\.scenePhase, driver.phase)
+    }
+}
+
+/// A real frame boundary, rather than a timing delay, between synthetic scene transitions.
+@MainActor
+private final class SceneFrameWitness: NSObject {
+    private var completion: CheckedContinuation<Void, Never>?
+    func next() async {
+        await withCheckedContinuation { completion in
+            self.completion = completion
+            let link = CADisplayLink(target: self, selector: #selector(frame(_:)))
+            link.add(to: .main, forMode: .common)
+        }
+    }
+    @objc private func frame(_ link: CADisplayLink) {
+        link.invalidate()
+        completion?.resume()
+        completion = nil
     }
 }

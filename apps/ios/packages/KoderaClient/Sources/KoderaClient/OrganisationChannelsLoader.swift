@@ -15,8 +15,12 @@ public final class OrganisationChannelsLoader {
         case unavailable(WorkspaceFailure)
     }
     public struct State: Equatable, Sendable {
+        public var readAttemptID: UInt64 = 0
         public var member: Member = .loading
         public var workspace: Workspace = .hidden
+        /// Display only; never consulted by an action or an authority decision.
+        public var presentationWorkspace: WorkspaceSnapshot?
+        public var presentationOrganisationName: String?
         public init() {}
     }
     public enum Effect: Equatable, Sendable {
@@ -124,6 +128,7 @@ public final class OrganisationChannelsLoader {
                       preferredSlug: String? = nil,
                       fetchMember: (@Sendable () async -> MeOutcome)? = nil,
                       fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)? = nil) {
+        clearPresentation()
         invalidateRead()
         owner?.requester?.invalidate()
         authentication = nil
@@ -136,6 +141,7 @@ public final class OrganisationChannelsLoader {
 
     public func selectOrganisation(id: String? = nil, slug: String? = nil) {
         guard let owner, owner.accepted, owner.terminal == .none else { return }
+        clearPresentation()
         owner.preferredOrganisationId = id
         owner.preferredSlug = slug
         if foreground && !readsClosed { loadMember() }
@@ -148,8 +154,17 @@ public final class OrganisationChannelsLoader {
         if active && !readsClosed && owner?.terminal == TerminalStrength.none { loadMember() }
     }
     /// Data/read teardown does not retire terminal authority or drop an outstanding persistence obligation.
-    public func closeReads() { readsClosed = true; invalidateRead() }
-    public func retry() { if canRetry { loadMember() } }
+    public func closeReads() {
+        readsClosed = true
+        invalidateRead(clearingPresentation: true)
+    }
+    public func retry(supersedingInFlight: Bool = false) {
+        guard owner?.accepted == true, owner?.terminal == TerminalStrength.none,
+              foreground, !readsClosed, !isAuthenticating,
+              supersedingInFlight || !loading else { return }
+        // loadMember cancels the previous worker and advances its ticket before starting anew.
+        loadMember()
+    }
     public func checkAgain() {
         if state.member == .unavailable(.noOrganisationYet) { retry() }
     }
@@ -165,13 +180,29 @@ public final class OrganisationChannelsLoader {
         terminal(notWiped ? .signedOutNotWiped : .signedOut, context: context, explicit: true)
     }
 
-    private func invalidateRead() {
+    private func clearPresentation() {
+        var next = state
+        // Publish the boundary atomically: a new owner must never observe the previous Loaded authority.
+        next.workspace = .hidden
+        next.presentationWorkspace = nil
+        next.presentationOrganisationName = nil
+        state = next
+    }
+
+    private func invalidateRead(clearingPresentation: Bool = false) {
         readTask?.cancel()
         readTask = nil
         ticket = UUID(); target = nil; loading = false
         loadedMemberProfile = nil
         loadedOrganisation = nil
-        state.workspace = .hidden
+        var next = state
+        next.readAttemptID += 1
+        next.workspace = .hidden
+        if clearingPresentation {
+            next.presentationWorkspace = nil
+            next.presentationOrganisationName = nil
+        }
+        state = next
     }
     private func loadMember() {
         guard let owner, owner.accepted, owner.terminal == .none, !readsClosed else { return }
@@ -212,6 +243,9 @@ public final class OrganisationChannelsLoader {
                 preferredOrganisationId: owner.preferredOrganisationId,
                 preferredSlug: owner.preferredSlug
             )
+            if let previous = state.presentationWorkspace, previous.organisationId != organisation?.id {
+                clearPresentation()
+            }
             loadedMemberProfile = profile
             loadedOrganisation = organisation
             state.member = .loaded(name: profile.displayName ?? profile.email, organisation: organisation?.name)
@@ -225,7 +259,14 @@ public final class OrganisationChannelsLoader {
                 let outcome = await fetch(organisation.id)
                 workspaceAnswered(outcome, binding: captured)
             }
-        case let .unavailable(failure): state.member = .unavailable(MemberUnavailable(failure))
+        case let .unavailable(failure):
+            var next = state
+            next.member = .unavailable(MemberUnavailable(failure))
+            if next.member == .unavailable(.noOrganisationYet) {
+                next.presentationWorkspace = nil
+                next.presentationOrganisationName = nil
+            }
+            state = next
         case .signedOut, .signedOutNotWiped: break // Already handled above, never sent through the data fence.
         }
     }
@@ -239,8 +280,26 @@ public final class OrganisationChannelsLoader {
         loading = false
         switch outcome {
         case let .loaded(snapshot):
-            state.workspace = snapshot.organisationId == binding.organisation ? .loaded(snapshot) : .unavailable(.protocolViolation)
-        case let .unavailable(failure): state.workspace = .unavailable(failure)
+            var next = state
+            next.workspace = snapshot.organisationId == binding.organisation ? .loaded(snapshot) : .unavailable(.protocolViolation)
+            if snapshot.organisationId == binding.organisation {
+                if snapshot.state == .notInitialised {
+                    next.presentationWorkspace = nil
+                    next.presentationOrganisationName = nil
+                } else if snapshot.setup.state == .ready || next.presentationWorkspace != nil {
+                    next.presentationWorkspace = snapshot
+                    next.presentationOrganisationName = loadedOrganisation?.name
+                }
+            }
+            state = next
+        case let .unavailable(failure):
+            var next = state
+            next.workspace = .unavailable(failure)
+            if failure == .forbidden || failure == .notFound {
+                next.presentationWorkspace = nil
+                next.presentationOrganisationName = nil
+            }
+            state = next
         case .signedOut, .signedOutNotWiped: break
         }
     }
@@ -254,9 +313,12 @@ public final class OrganisationChannelsLoader {
         current.ended = true
         if warn { current.warned = true }
         if end {
+            clearPresentation()
             invalidateRead()
             current.requester?.invalidate()
-            state = State()
+            var next = State()
+            next.readAttemptID = state.readAttemptID
+            state = next
         }
         // Callback reentry may accept a genuine G2; only that retires this owner, not its closed requester.
         guard owner === current else { return }
