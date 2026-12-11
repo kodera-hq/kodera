@@ -23,3 +23,16 @@ internal data class WorkspaceNavigationState(
         else -> WorkspaceNavigationState()
     }
 }
+
+/** Presentation survives a same-owner read, but cannot be used as channel authority. */
+data class ShellPresentation(val member: MemberState.Loaded, val workspace: WorkspaceViewState.Loaded)
+
+internal fun shellPresentation(member: MemberState, workspace: WorkspaceViewState): ShellPresentation? = when (workspace) {
+    is WorkspaceViewState.Rereading -> workspace.presentation
+    is WorkspaceViewState.Unavailable -> workspace.presentation
+    is WorkspaceViewState.Loaded -> if (member is MemberState.Loaded &&
+        workspace.snapshot.state == io.kodera.android.client.WorkspaceState.INITIALISED &&
+        (workspace.snapshot.setup.state == io.kodera.android.client.WorkspaceSetupState.READY || workspace.shellWasVisible))
+        ShellPresentation(member, workspace) else null
+    else -> null
+}

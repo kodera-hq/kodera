@@ -120,8 +120,7 @@ internal object ProximityVoluntaryPresentation {
 @Composable
 fun ProximityVoluntaryCheckInScreen(
     controller: VoluntaryProximitySessionController,
-    onOpenEphemeralThread: ((DiscoveredProximityPeer) -> Unit)? = null,
-    onStartDirectCall: ((DiscoveredProximityPeer) -> Unit)? = null,
+    onOpenProximityChannel: (() -> Unit)? = null,
     onPrepareConsent: (() -> Unit)? = null,
     preparing: Boolean = false,
     statusMessage: Int? = null,
@@ -130,10 +129,8 @@ fun ProximityVoluntaryCheckInScreen(
     onActivate: (() -> Unit)? = null,
     onLeave: (() -> Unit)? = null,
     canPrepare: Boolean = true,
-    /** The resolved room label for the peer thread action, `#proximity` or `#general` say. */
-    textChannelLabel: String? = null,
-    /** The resolved room label for the peer call action. */
-    audioChannelLabel: String? = null,
+    /** Retained workspace data is display-only until a fresh read grants authority. */
+    actionsEnabled: Boolean = true,
     /** A host that keeps this screen in a tab clears provisioning itself: switching tabs is not leaving. */
     clearsProvisioningOnDisappear: Boolean = true,
 ) {
@@ -213,7 +210,7 @@ fun ProximityVoluntaryCheckInScreen(
                     if (onPrepareConsent != null) {
                         OutlinedButton(
                             onClick = onPrepareConsent,
-                            enabled = !preparing && canPrepare,
+                            enabled = actionsEnabled && !preparing && canPrepare,
                             modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12),
                         ) {
                             Text(
@@ -240,7 +237,7 @@ fun ProximityVoluntaryCheckInScreen(
                         val selected = controller.selectedDuration == preset
                         OutlinedButton(
                             onClick = { controller.selectedDuration = preset },
-                            enabled = !active,
+                            enabled = actionsEnabled && !active,
                             modifier = Modifier.semantics {
                                 this.selected = selected
                                 this.role = Role.RadioButton
@@ -248,6 +245,8 @@ fun ProximityVoluntaryCheckInScreen(
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = if (selected) palette.action else palette.muted,
                                 contentColor = if (selected) palette.onInverse else palette.accentInk,
+                                disabledContainerColor = if (selected) palette.accentSoft else palette.muted,
+                                disabledContentColor = palette.ink2,
                             ),
                         ) {
                             Text(
@@ -268,7 +267,7 @@ fun ProximityVoluntaryCheckInScreen(
                                 controller.statusNote = next
                             }
                         },
-                        enabled = !active,
+                        enabled = actionsEnabled && !active,
                         singleLine = true,
                         label = { Text(stringResource(R.string.proximity_voluntary_note_label)) },
                         placeholder = { Text(stringResource(R.string.proximity_voluntary_note_placeholder)) },
@@ -286,6 +285,7 @@ fun ProximityVoluntaryCheckInScreen(
                 val leaveHint = stringResource(R.string.proximity_voluntary_leave_hint)
                 OutlinedButton(
                     onClick = leave,
+                    enabled = actionsEnabled,
                     modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)
                         .semantics { contentDescription = leaveHint },
                     colors = ButtonDefaults.outlinedButtonColors(
@@ -299,7 +299,7 @@ fun ProximityVoluntaryCheckInScreen(
                 val activateHint = stringResource(R.string.proximity_voluntary_activate_hint)
                 Button(
                     onClick = activate,
-                    enabled = !preparing && canPrepare,
+                    enabled = actionsEnabled && !preparing && canPrepare,
                     modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)
                         .semantics { contentDescription = activateHint },
                 ) {
@@ -344,6 +344,14 @@ fun ProximityVoluntaryCheckInScreen(
                 }
             }
 
+            if (actionsEnabled && onOpenProximityChannel != null) {
+                OutlinedButton(onClick = onOpenProximityChannel,
+                    modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
+                    Text(stringResource(R.string.proximity_voluntary_open_thread), style = NativeTypography.emphasis,
+                        color = palette.accentInk)
+                }
+            }
+
             if (controller.peers.isEmpty()) {
                 Text(
                     text = stringResource(R.string.proximity_voluntary_peers_empty),
@@ -352,13 +360,7 @@ fun ProximityVoluntaryCheckInScreen(
                 )
             } else {
                 for (peer in controller.peers) {
-                    PeerRadarCard(
-                        peer = peer,
-                        onOpenEphemeralThread = onOpenEphemeralThread,
-                        onStartDirectCall = onStartDirectCall,
-                        textChannelLabel = textChannelLabel,
-                        audioChannelLabel = audioChannelLabel,
-                    )
+                    PeerRadarCard(peer)
                 }
             }
         }
@@ -453,13 +455,7 @@ private fun ProximityRadarBeacon(active: Boolean, peerCount: Int, pulsePeriodMil
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun PeerRadarCard(
-    peer: DiscoveredProximityPeer,
-    onOpenEphemeralThread: ((DiscoveredProximityPeer) -> Unit)?,
-    onStartDirectCall: ((DiscoveredProximityPeer) -> Unit)?,
-    textChannelLabel: String?,
-    audioChannelLabel: String?,
-) {
+private fun PeerRadarCard(peer: DiscoveredProximityPeer) {
     val palette = LocalKoderaPalette.current
 
     Surface(color = palette.sunken, shape = RoundedCornerShape(KoderaTokens.Radius.md),
@@ -504,35 +500,6 @@ private fun PeerRadarCard(
                 }
             }
 
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2),
-            ) {
-                OutlinedButton(
-                    onClick = { onOpenEphemeralThread?.invoke(peer) },
-                    enabled = onOpenEphemeralThread != null,
-                    modifier = Modifier.weight(1f).heightIn(min = KoderaTokens.Space.s10),
-                ) {
-                    Text(
-                        text = textChannelLabel ?: stringResource(R.string.proximity_voluntary_open_thread),
-                        style = NativeTypography.caption,
-                        color = palette.accentInk,
-                        maxLines = 1,
-                    )
-                }
-                OutlinedButton(
-                    onClick = { onStartDirectCall?.invoke(peer) },
-                    enabled = onStartDirectCall != null,
-                    modifier = Modifier.weight(1f).heightIn(min = KoderaTokens.Space.s10),
-                ) {
-                    Text(
-                        text = audioChannelLabel ?: stringResource(R.string.proximity_voluntary_start_call),
-                        style = NativeTypography.caption,
-                        color = palette.accentInk,
-                        maxLines = 1,
-                    )
-                }
-            }
         }
     }
 }

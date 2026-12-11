@@ -30,7 +30,6 @@ import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
 import io.kodera.android.entry.KoderaMonogramTile
-import io.kodera.android.proximity.DiscoveredProximityPeer
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
@@ -77,7 +76,6 @@ import io.kodera.android.R
 import io.kodera.android.diagnostics.DeveloperDiagnostics
 import io.kodera.android.client.ChannelPollSession
 import io.kodera.android.client.DocsWorkspaceSession
-import io.kodera.android.client.ProximityCheckInSession
 import io.kodera.android.client.SoundPreferencesSession
 import io.kodera.android.client.VoiceCallDockSession
 import io.kodera.android.client.WorkspaceChannel
@@ -104,7 +102,7 @@ enum class WorkspaceTab(@param:StringRes val label: Int) {
 
 /**
  * Current member and organisation channels. Once the member and workspace are known, a three-tab shell
- * (Channels, Proximity, Profile); before that, one column with the member state and sign-out.
+ * (Channels, Proximity, Profile); before that, one blocking view with sign-out.
  */
 @Composable
 fun SignedInScreen(
@@ -114,14 +112,12 @@ fun SignedInScreen(
     onCheckAgain: () -> Unit,
     onWorkspaceRetry: () -> Unit,
     onSignOut: () -> Unit,
-    proximitySession: ProximityCheckInSession? = null,
     voiceCallSession: VoiceCallDockSession? = null,
     docsSession: DocsWorkspaceSession? = null,
     soundPreferencesSession: SoundPreferencesSession? = null,
     pollSession: ChannelPollSession? = null,
     workspacePreferencesSession: WorkspacePreferencesSession? = null,
     telecomCoordinator: TelecomPushCoordinator? = null,
-    proximityV2Controller: ProximityV2CheckInController? = null,
     voluntaryProximityController: VoluntaryProximitySessionController? = null,
     proximityPreparing: Boolean = false,
     proximityMessage: Int? = null,
@@ -135,10 +131,8 @@ fun SignedInScreen(
     onActivateProximity: (() -> Unit)? = null,
     onLeaveProximity: (() -> Unit)? = null,
     canActivateProximity: Boolean = true,
-    proximityTextChannelLabel: String? = null,
-    proximityAudioChannelLabel: String? = null,
-    onOpenProximityThread: ((DiscoveredProximityPeer) -> Unit)? = null,
-    onStartProximityCall: ((DiscoveredProximityPeer) -> Unit)? = null,
+    readAttemptId: Long = 0L,
+    onOpenProximityChannel: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
     val animatorScale = remember(context) {
@@ -159,13 +153,21 @@ fun SignedInScreen(
         restore = { WorkspaceNavigationState(WorkspaceTab.valueOf(it[0]), WorkspaceTab.valueOf(it[1]),
             it.getOrNull(2)?.toBoolean() == true && DeveloperDiagnostics.available) },
     )) { mutableStateOf(WorkspaceNavigationState()) }
+    val presentation = shellPresentation(member, workspace)
+    if (presentation == null) {
+        BlockingStateScreen(member, workspace, onRetry,
+            if (member == MemberState.NoOrganisationYet) onCheckAgain else onWorkspaceRetry, onSignOut, readAttemptId)
+        return
+    }
+    val actionsEnabled = member is MemberState.Loaded && (workspace as? WorkspaceViewState.Loaded)?.snapshot?.let {
+        it.state == WorkspaceState.INITIALISED && it.setup.state == WorkspaceSetupState.READY
+    } == true
     val conversationTarget = if (activeConversation != null && onCloseChannel != null) activeConversation else null
     val navigateBack: () -> Unit = {
         navigation = navigation.back(conversationTarget != null)
         if (conversationTarget != null) onCloseChannel?.invoke()
     }
-    BackHandler(enabled = navigation.canGoBack(conversationTarget != null) &&
-        (conversationTarget != null || navigation.diagnosticsOpen || (member is MemberState.Loaded && workspace != WorkspaceViewState.Hidden))) {
+    BackHandler(enabled = navigation.canGoBack(conversationTarget != null)) {
         navigateBack()
     }
     AnimatedContent(
@@ -189,7 +191,6 @@ fun SignedInScreen(
             return@AnimatedContent
         }
         val palette = LocalKoderaPalette.current
-        val loadedOrganisationId = (workspace as? WorkspaceViewState.Loaded)?.snapshot?.organisationId
         Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
             if (navigation.diagnosticsOpen && DeveloperDiagnostics.available) {
                 DeveloperDiagnostics.Screen(
@@ -205,14 +206,6 @@ fun SignedInScreen(
                 )
                 return@Surface
             }
-            if (member !is MemberState.Loaded || workspace == WorkspaceViewState.Hidden) {
-                ShellColumn(applyInsets = true) {
-                    ProfileContent(member, onRetry, onCheckAgain, onSignOut) {
-                        navigation = navigation.openDiagnostics()
-                    }
-                }
-                return@Surface
-            }
             Column(modifier = Modifier.fillMaxSize()) {
                 Box(
                     modifier = Modifier.weight(1f).fillMaxWidth()
@@ -222,7 +215,7 @@ fun SignedInScreen(
                 ) {
                     when (navigation.selectedTab) {
                         WorkspaceTab.CHANNELS -> ShellColumn {
-                            WorkspaceHeader(member = member, workspace = workspace, onRefresh = onWorkspaceRetry)
+                            WorkspaceHeader(member = presentation.member, workspace = workspace, onRefresh = onWorkspaceRetry)
                             if (voluntaryProximityController != null) {
                                 ProximityQuickCard(
                                     controller = voluntaryProximityController,
@@ -232,42 +225,35 @@ fun SignedInScreen(
                             WorkspaceSection(
                                 state = workspace,
                                 onRetry = onWorkspaceRetry,
-                                onOpenChannel = onOpenChannel,
+                                onOpenChannel = onOpenChannel.takeIf { actionsEnabled },
+                                presentation = presentation.workspace,
                             )
                         }
                         WorkspaceTab.PROXIMITY -> ShellColumn {
-                            if (workspace is WorkspaceViewState.Loaded && workspace.snapshot.id != null &&
+                            if (presentation.workspace.snapshot.id != null &&
                                 voluntaryProximityController != null && (voluntaryProximityController.organisationId == null ||
-                                    voluntaryProximityController.organisationId == workspace.snapshot.id)) {
+                                    voluntaryProximityController.organisationId == presentation.workspace.snapshot.id)) {
                                 ProximityVoluntaryCheckInScreen(
                                     controller = voluntaryProximityController,
-                                    onOpenEphemeralThread = onOpenProximityThread,
-                                    onStartDirectCall = onStartProximityCall,
+                                    onOpenProximityChannel = onOpenProximityChannel.takeIf { actionsEnabled },
                                     onPrepareConsent = onProximityConsent,
                                     preparing = proximityPreparing,
                                     statusMessage = proximityMessage,
                                     statusNoteIsShared = true,
                                     onActivate = onActivateProximity,
                                     onLeave = onLeaveProximity,
-                                    canPrepare = canActivateProximity,
-                                    textChannelLabel = proximityTextChannelLabel,
-                                    audioChannelLabel = proximityAudioChannelLabel,
+                                    canPrepare = if (actionsEnabled) canActivateProximity else
+                                        presentation.workspace.snapshot.setup.state == WorkspaceSetupState.READY,
+                                    actionsEnabled = actionsEnabled,
                                     clearsProvisioningOnDisappear = false,
                                 )
                             } else {
                                 Text(stringResource(R.string.proximity_voluntary_workspace_pending), style = NativeTypography.body,
                                     color = palette.ink2)
                             }
-                            ProximityCheckInCard(
-                                session = proximitySession?.takeIf {
-                                    workspace is WorkspaceViewState.Loaded && it.organisationId == workspace.snapshot.organisationId
-                                },
-                                organisationId = loadedOrganisationId,
-                                v2Controller = proximityV2Controller,
-                            )
                         }
                         WorkspaceTab.PROFILE -> ShellColumn {
-                            ProfileContent(member, onRetry, onCheckAgain, onSignOut) {
+                            ProfileContent(presentation.member, onRetry, onCheckAgain, onSignOut) {
                                 navigation = navigation.openDiagnostics()
                             }
                         }
@@ -342,7 +328,7 @@ private fun MemberGlassCard(member: MemberState, onRetry: () -> Unit, onCheckAga
 }
 
 @Composable
-private fun SignOutBlock(onSignOut: () -> Unit) {
+internal fun SignOutBlock(onSignOut: () -> Unit) {
     val palette = LocalKoderaPalette.current
     Column(verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s2)) {
         OutlinedButton(onClick = onSignOut, modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
@@ -368,7 +354,7 @@ private fun WorkspaceHeader(member: MemberState.Loaded, workspace: WorkspaceView
                 modifier = Modifier.semantics { heading() })
             Text(stringResource(R.string.workspace_title), style = NativeTypography.caption, color = palette.ink2, maxLines = 1)
         }
-        val refreshing = workspace == WorkspaceViewState.Loading
+        val refreshing = workspace == WorkspaceViewState.Loading || workspace is WorkspaceViewState.Rereading
         OutlinedButton(
             onClick = onRefresh,
             enabled = !refreshing,
@@ -552,6 +538,7 @@ private fun WorkspaceSection(
     state: WorkspaceViewState,
     onRetry: () -> Unit,
     onOpenChannel: ((WorkspaceChannel, String) -> Unit)? = null,
+    presentation: WorkspaceViewState.Loaded? = null,
 ) {
     val palette = LocalKoderaPalette.current
     CielGlassCard {
@@ -564,11 +551,12 @@ private fun WorkspaceSection(
             Text(stringResource(R.string.workspace_open_channel_hint), style = NativeTypography.caption, color = palette.ink2)
             val status = when (state) {
                 WorkspaceViewState.Hidden -> null
-                WorkspaceViewState.Loading -> R.string.workspace_loading
+                WorkspaceViewState.TargetUnavailable -> R.string.workspace_service_unavailable
+                WorkspaceViewState.Loading, is WorkspaceViewState.Rereading -> R.string.workspace_loading
                 is WorkspaceViewState.Unavailable -> state.message
                 is WorkspaceViewState.Loaded -> R.string.workspace_updated
             }
-            if (state == WorkspaceViewState.Loading) {
+            if (state == WorkspaceViewState.Loading || state is WorkspaceViewState.Rereading) {
                 CircularProgressIndicator(modifier = Modifier.size(KoderaTokens.Space.s6).clearAndSetSemantics {},
                     color = palette.accentInk)
             }
@@ -580,8 +568,9 @@ private fun WorkspaceSection(
                 }
                 Text(stringResource(R.string.workspace_retry_hint), style = NativeTypography.caption, color = palette.ink3)
             }
-            if (state is WorkspaceViewState.Loaded) {
-                val snapshot = state.snapshot
+            val displayed = presentation ?: (state as? WorkspaceViewState.Loaded)
+            if (displayed != null) {
+                val snapshot = displayed.snapshot
                 val setupLabel = when (snapshot.setup.state) {
                     WorkspaceSetupState.PENDING -> R.string.workspace_setup_pending
                     WorkspaceSetupState.RUNNING -> R.string.workspace_setup_running
