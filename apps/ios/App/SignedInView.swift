@@ -27,7 +27,10 @@ struct SignedInView: View {
 
     var body: some View {
         ZStack {
-            if let activeConversation = session.activeConversation {
+            if !session.showsWorkspaceShell {
+                BlockingStateContainer(member: session.member, workspace: session.workspace,
+                                       onRetry: session.retryChannels, onSignOut: session.signOut)
+            } else if let activeConversation = session.activeConversation {
                 ChannelConversationView(
                     model: activeConversation,
                     onBack: session.closeChannel
@@ -87,7 +90,7 @@ struct SignedInView: View {
     }
 
     private var organisationName: String? {
-        if case let .loaded(_, organisation) = session.member { organisation } else { nil }
+        session.presentationOrganisationName
     }
 
     private var workspaceHeader: some View {
@@ -137,14 +140,7 @@ struct SignedInView: View {
     // MARK: Proximity
 
     private var proximityTab: some View {
-        let textChannel = session.proximityTextChannel
-        let audioChannel = session.proximityAudioChannel
-        let openThread: ((DiscoveredProximityPeer) -> Void)? = textChannel == nil ? nil : { peer in
-            session.openProximityThread(for: peer)
-        }
-        let startCall: ((DiscoveredProximityPeer) -> Void)? = audioChannel == nil ? nil : { peer in
-            session.startProximityCall(for: peer)
-        }
+        let openProximity: (() -> Void)? = session.proximityTextChannel == nil ? nil : { session.openProximityChannel() }
         return tabPage {
             ProximityVoluntaryCheckInView(
                 session: session.proximityRadioSession,
@@ -155,10 +151,7 @@ struct SignedInView: View {
                 canPrepare: session.canActivateProximity,
                 preparationErrorKey: session.proximityPreparationErrorKey,
                 statusNoteIsShared: true,
-                onOpenEphemeralThread: openThread,
-                onStartDirectCall: startCall,
-                textChannelLabel: textChannel.map { "#\($0.name.lowercased())" },
-                audioChannelLabel: audioChannel?.name,
+                onOpenProximity: openProximity,
                 clearsProvisioningOnDisappear: false
             )
         }
@@ -334,8 +327,9 @@ struct SignedInView: View {
     }
 
     private var workspaceStatusKey: String? {
-        switch session.workspace {
-        case .hidden: nil
+        if session.member == .unavailable(.coreUnavailable) { return "shell.blocked.unavailable_title" }
+        return switch session.workspace {
+        case .hidden: "workspace.loading"
         case .loading: "workspace.loading"
         case .targetUnavailable: "workspace.unavailable"
         case .loaded: "workspace.updated"
@@ -372,7 +366,13 @@ struct SignedInView: View {
             if let key = workspaceStatusKey {
                 Text(LocalizedStringKey(key)).foregroundStyle(palette.ink2)
             }
-            if case let .loaded(snapshot) = session.workspace {
+            if session.member == .unavailable(.coreUnavailable) {
+                Text("shell.blocked.unavailable_body").foregroundStyle(palette.ink2)
+            }
+            if session.workspace != session.presentationWorkspace.map(OrganisationChannelsLoader.Workspace.loaded) || session.member == .unavailable(.coreUnavailable) {
+                Button("session.retry", action: session.retryChannels).disabled(!session.canRetryChannels)
+            }
+            if let snapshot = session.presentationWorkspace {
                 switch snapshot.setup.state {
                 case .pending: Text("workspace.setup_pending")
                 case .running: Text("workspace.setup_running")
@@ -432,6 +432,7 @@ struct SignedInView: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
+                    .disabled(session.workspace != session.presentationWorkspace.map(OrganisationChannelsLoader.Workspace.loaded) || session.member == .loading)
                 } else {
                     Text(verbatim: channel.name).font(NativeTypography.body)
                     Spacer(minLength: KoderaTokens.Space.s2)

@@ -11,6 +11,9 @@ from pathlib import Path
 EXPECTED_METHODS = frozenset(
     {
         "testActualCompositionSmoke",
+        "testRetainedRowCannotOpenAChannelMissingFromTheCurrentReply",
+        "testShellRetainsOnlyDisplayDataAcrossForegroundReadAndRefusesActions",
+        "testShellClearsImmediatelyOnTerminalAnswersAndOrganisationSelection",
         "testNewInstallWipesBeforeRestore",
         "testNewInstallWipeFailureStopsRestore",
         "testMarkedInstallResumesAndLoadsWorkspace",

@@ -119,17 +119,11 @@ final class ProximityVoluntaryCheckInTests: XCTestCase {
         )
         XCTAssertEqual(peer.distanceBand, .immediate)
 
-        var openedThreadPeerId: String?
-        var startedCallPeerId: String?
-        let view = ProximityVoluntaryCheckInView(
-            session: session,
-            onOpenEphemeralThread: { openedThreadPeerId = $0.id },
-            onStartDirectCall: { startedCallPeerId = $0.id }
-        )
-        view.onOpenEphemeralThread?(peer)
-        view.onStartDirectCall?(peer)
-        XCTAssertEqual(openedThreadPeerId, peer.id)
-        XCTAssertEqual(startedCallPeerId, peer.id)
+        var opened = 0
+        let view = ProximityVoluntaryCheckInView(session: session, onOpenProximity: { opened += 1 })
+        view.onOpenProximity?()
+        XCTAssertEqual(opened, 1)
+        XCTAssertNil(ProximityVoluntaryCheckInView(session: session).onOpenProximity)
 
         let gattStopsBeforeLeave = gatt.stopCount
         let bonjourStopsBeforeLeave = bonjour.stopCount
@@ -227,6 +221,37 @@ final class ProximityVoluntaryCheckInTests: XCTestCase {
                     "workspace.proximity_card_title", "workspace.proximity_card_hint", "workspace.tab_channels",
                     "workspace.tab_proximity", "workspace.tab_profile", "workspace.refresh"] {
             XCTAssertNotEqual(NSLocalizedString(key, comment: ""), key, "Missing localization in bundle for \(key)")
+        }
+    }
+}
+
+// The legacy controller still has contract witnesses; its removed card has no production presentation.
+enum ProximitySurfacePresentation {
+    static func localRadioStatusKey(for status: LocalBLERadioStatus) -> String {
+        switch status {
+        case .unprovisioned:
+            "proximity.ble_status_unprovisioned"
+        case .awaitingForegroundConsent:
+            "proximity.ble_status_awaiting_consent"
+        case .suspendedInBackground:
+            "proximity.ble_status_suspended_background"
+        case .throttled(.batteryBudgetExceeded):
+            "proximity.ble_status_battery_paused"
+        case .throttled:
+            "proximity.ble_status_duty_throttled"
+        case .scanningWindowActive:
+            "proximity.ble_status_scanning"
+        case .readyForLocalRadio:
+            "proximity.ble_status_ready"
+        }
+    }
+
+    static func onlineRelayStatusKey(for status: OnlineMatrixRelayStatus) -> String {
+        switch status {
+        case .disconnected:
+            "proximity.online_disconnected"
+        case .connectedRoom:
+            "proximity.online_connected"
         }
     }
 }

@@ -17,6 +17,9 @@ public final class OrganisationChannelsLoader {
     public struct State: Equatable, Sendable {
         public var member: Member = .loading
         public var workspace: Workspace = .hidden
+        /// Display only; never consulted by an action or an authority decision.
+        public var presentationWorkspace: WorkspaceSnapshot?
+        public var presentationOrganisationName: String?
         public init() {}
     }
     public enum Effect: Equatable, Sendable {
@@ -124,6 +127,7 @@ public final class OrganisationChannelsLoader {
                       preferredSlug: String? = nil,
                       fetchMember: (@Sendable () async -> MeOutcome)? = nil,
                       fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)? = nil) {
+        clearPresentation()
         invalidateRead()
         owner?.requester?.invalidate()
         authentication = nil
@@ -136,6 +140,7 @@ public final class OrganisationChannelsLoader {
 
     public func selectOrganisation(id: String? = nil, slug: String? = nil) {
         guard let owner, owner.accepted, owner.terminal == .none else { return }
+        clearPresentation()
         owner.preferredOrganisationId = id
         owner.preferredSlug = slug
         if foreground && !readsClosed { loadMember() }
@@ -163,6 +168,15 @@ public final class OrganisationChannelsLoader {
     }
     public func completeSignOut(_ context: SignOutContext, notWiped: Bool) {
         terminal(notWiped ? .signedOutNotWiped : .signedOut, context: context, explicit: true)
+    }
+
+    private func clearPresentation() {
+        var next = state
+        // Publish the boundary atomically: a new owner must never observe the previous Loaded authority.
+        next.workspace = .hidden
+        next.presentationWorkspace = nil
+        next.presentationOrganisationName = nil
+        state = next
     }
 
     private func invalidateRead() {
@@ -212,6 +226,9 @@ public final class OrganisationChannelsLoader {
                 preferredOrganisationId: owner.preferredOrganisationId,
                 preferredSlug: owner.preferredSlug
             )
+            if let previous = state.presentationWorkspace, previous.organisationId != organisation?.id {
+                clearPresentation()
+            }
             loadedMemberProfile = profile
             loadedOrganisation = organisation
             state.member = .loaded(name: profile.displayName ?? profile.email, organisation: organisation?.name)
@@ -225,7 +242,14 @@ public final class OrganisationChannelsLoader {
                 let outcome = await fetch(organisation.id)
                 workspaceAnswered(outcome, binding: captured)
             }
-        case let .unavailable(failure): state.member = .unavailable(MemberUnavailable(failure))
+        case let .unavailable(failure):
+            var next = state
+            next.member = .unavailable(MemberUnavailable(failure))
+            if next.member == .unavailable(.noOrganisationYet) {
+                next.presentationWorkspace = nil
+                next.presentationOrganisationName = nil
+            }
+            state = next
         case .signedOut, .signedOutNotWiped: break // Already handled above, never sent through the data fence.
         }
     }
@@ -239,8 +263,26 @@ public final class OrganisationChannelsLoader {
         loading = false
         switch outcome {
         case let .loaded(snapshot):
-            state.workspace = snapshot.organisationId == binding.organisation ? .loaded(snapshot) : .unavailable(.protocolViolation)
-        case let .unavailable(failure): state.workspace = .unavailable(failure)
+            var next = state
+            next.workspace = snapshot.organisationId == binding.organisation ? .loaded(snapshot) : .unavailable(.protocolViolation)
+            if snapshot.organisationId == binding.organisation {
+                if snapshot.state == .notInitialised {
+                    next.presentationWorkspace = nil
+                    next.presentationOrganisationName = nil
+                } else if snapshot.setup.state == .ready || next.presentationWorkspace != nil {
+                    next.presentationWorkspace = snapshot
+                    next.presentationOrganisationName = loadedOrganisation?.name
+                }
+            }
+            state = next
+        case let .unavailable(failure):
+            var next = state
+            next.workspace = .unavailable(failure)
+            if failure == .forbidden || failure == .notFound {
+                next.presentationWorkspace = nil
+                next.presentationOrganisationName = nil
+            }
+            state = next
         case .signedOut, .signedOutNotWiped: break
         }
     }
@@ -254,6 +296,7 @@ public final class OrganisationChannelsLoader {
         current.ended = true
         if warn { current.warned = true }
         if end {
+            clearPresentation()
             invalidateRead()
             current.requester?.invalidate()
             state = State()

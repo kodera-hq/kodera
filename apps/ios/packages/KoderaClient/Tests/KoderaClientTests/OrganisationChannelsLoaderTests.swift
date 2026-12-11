@@ -107,6 +107,68 @@ private struct RetiredOwnerTerminalAdmitted: Error {}
 
 @MainActor
 final class OrganisationChannelsLoaderTests: XCTestCase {
+    func testDisplaySnapshotSurvivesReadsButNotTerminalAnswersOrNewOwners() async throws {
+        for failure in [WorkspaceFailure.forbidden, .notFound, .transport(.offline)] {
+            let loader = OrganisationChannelsLoader()
+            loader.setForeground(true)
+            let members = me([.init(value: member()), .init(value: member())])
+            let workspaces = channels([.init(value: .loaded(snapshot("Visible"))), .init(value: .unavailable(failure))])
+            bind(loader, try requester(), members, workspaces)
+            try await until { if case .loaded = loader.state.workspace { true } else { false } }
+            let display = loader.state.presentationWorkspace
+            XCTAssertNotNil(display)
+            loader.setForeground(false)
+            XCTAssertEqual(loader.state.workspace, .hidden)
+            XCTAssertEqual(loader.state.presentationWorkspace, display)
+            loader.setForeground(true)
+            XCTAssertEqual(loader.state.member, .loading)
+            XCTAssertEqual(loader.state.presentationWorkspace, display)
+            try await until { loader.state.workspace == .unavailable(failure) }
+            XCTAssertEqual(loader.state.presentationWorkspace, failure == .transport(.offline) ? display : nil)
+            loader.enter(realm: realm, requester: try requester())
+            XCTAssertNil(loader.state.presentationWorkspace)
+            loader.closeReads()
+        }
+    }
+
+    func testDisplaySnapshotClearsForMember403OrganisationChangeAndNotInitialised() async throws {
+        for mode in 0..<3 {
+            let loader = OrganisationChannelsLoader()
+            loader.setForeground(true)
+            let nextMember: MeOutcome = mode == 0 ? .unavailable(.forbidden) : member(mode == 1 ? [other] : nil)
+            let members = me([.init(value: member()), .init(value: nextMember)])
+            let base = snapshot("Visible", id: mode == 1 ? other : organisation)
+            let next = WorkspaceSnapshot(organisationId: base.organisationId, state: .notInitialised,
+                setup: base.setup, canInitialise: false, id: base.id, categories: [], uncategorisedChannels: [])
+            let workspaces = channels([.init(value: .loaded(snapshot("Visible"))), .init(value: .loaded(next))])
+            bind(loader, try requester(), members, workspaces)
+            try await until { loader.state.presentationWorkspace != nil }
+            loader.retry()
+            try await until { loader.state.member != .loading && loader.state.workspace != .loading }
+            XCTAssertNil(loader.state.presentationWorkspace)
+            XCTAssertNil(loader.state.presentationOrganisationName)
+            loader.closeReads()
+        }
+    }
+
+    func testNewOwnerNeverPublishesOldLoadedAuthorityOrDisplayData() async throws {
+        let loader = OrganisationChannelsLoader()
+        loader.setForeground(true)
+        bind(loader, try requester(), me([.init(value: member())]),
+             channels([.init(value: .loaded(snapshot("Old channel")))]))
+        try await until { loader.state.presentationWorkspace != nil }
+        var publishedOldAuthority = false
+        var publishedOldDisplay = false
+        loader.onChange = { state in
+            if case .loaded = state.workspace { publishedOldAuthority = true }
+            if state.presentationWorkspace != nil { publishedOldDisplay = true }
+        }
+        loader.enter(realm: realm, requester: try requester())
+        XCTAssertFalse(publishedOldAuthority)
+        XCTAssertFalse(publishedOldDisplay)
+        loader.closeReads()
+    }
+
     private let organisation = "6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f"
     private let other = "6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e60"
     private let realm = "example"

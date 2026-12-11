@@ -6016,6 +6016,166 @@
           }
         }
       }
+    },
+    "shell.blocked.failed_body": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Its setup stopped. The Kodera team needs to step in: write to support@kodera.io."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sa préparation s’est arrêtée. L’équipe Kodera doit intervenir : écrivez à support@kodera.io."
+          }
+        }
+      }
+    },
+    "shell.blocked.failed_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your workspace isn’t ready"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Votre espace n’est pas prêt"
+          }
+        }
+      }
+    },
+    "shell.blocked.loading": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Loading your workspace…"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Chargement de votre espace…"
+          }
+        }
+      }
+    },
+    "shell.blocked.no_workspace_body": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your account doesn’t have access to a workspace yet. If you’re setting one up, finish on the web, then check again."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Votre compte n’a encore accès à aucun espace. Si vous êtes en train d’en créer un, terminez sur le web, puis vérifiez à nouveau."
+          }
+        }
+      }
+    },
+    "shell.blocked.no_workspace_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "No workspace yet"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Pas encore d’espace"
+          }
+        }
+      }
+    },
+    "shell.blocked.not_ready_body": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This can take a few minutes. Check again in a moment."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cela peut prendre quelques minutes. Vérifiez à nouveau dans un instant."
+          }
+        }
+      }
+    },
+    "shell.blocked.not_ready_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Your workspace is being set up"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Votre espace se prépare"
+          }
+        }
+      }
+    },
+    "shell.blocked.slow": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This is taking longer than usual. You can try again or sign out."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "C’est plus long que d’habitude. Vous pouvez réessayer ou vous déconnecter."
+          }
+        }
+      }
+    },
+    "shell.blocked.unavailable_body": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "You’re still signed in. Try again in a moment."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Votre session reste active. Réessayez dans un instant."
+          }
+        }
+      }
+    },
+    "shell.blocked.unavailable_title": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kodera isn’t responding"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Kodera ne répond pas"
+          }
+        }
+      }
     }
   },
   "version": "1.0"
