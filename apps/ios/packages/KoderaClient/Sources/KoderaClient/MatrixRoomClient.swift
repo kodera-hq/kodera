@@ -108,6 +108,30 @@ public struct MatrixSsoTokenGrant: Equatable, Sendable {
 /// Injectable Synapse SSO authorizer seam (backed in production by `KoderaAuth` browser authentication).
 public typealias MatrixSsoAuthorizer = @Sendable (MatrixSsoRedirectRequest) async throws(MatrixClientFailure) -> MatrixSsoTokenGrant
 
+/// Why the transport asks for an exchanged session.
+public enum MatrixExchangeReason: Equatable, Sendable {
+    /// No usable session is stored for this homeserver.
+    case noSession
+    /// Synapse refused the stored session's refresh token: a silent re-exchange with a fresh ID token.
+    case refreshRefused
+}
+
+/// What one exchange attempt came to (SRV-ADR-0027 "Availability and fallback").
+public enum MatrixExchangeResult: Equatable, Sendable {
+    /// A checked session for this homeserver, not stored yet.
+    case session(PersistedMatrixSession)
+    /// Core advertises no usable URL (or the exchange is switched off): today's interactive path applies.
+    case notOffered
+    /// The advertised endpoint is unavailable (`3xx`, `404`, `405`, a persistent `502`/`503`/`504`, or
+    /// `409` after its one retry): the interactive fallback, only behind the member's own action.
+    case unavailable
+}
+
+/// The Matrix session exchange seam (backed in production by `KoderaAuth`). Terminal answers throw:
+/// `.forbidden` (`403`, this homeserver only), `.rateLimited` (`429`), `.identityUnavailable` (`401`, or no
+/// fresh ID token); none of them falls back.
+public typealias MatrixSessionExchanger = @Sendable (MatrixExchangeReason) async throws(MatrixClientFailure) -> MatrixExchangeResult
+
 /// Matrix device session credentials sealed inside `KeychainSessionVault` (`KDV1`).
 public struct PersistedMatrixSession: Equatable, Sendable {
     public let homeserverOrigin: String
@@ -1675,6 +1699,11 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         )
     }
 
+    /// `nil` keeps today's path: no exchange is ever attempted.
+    private let sessionExchanger: MatrixSessionExchanger?
+    /// Whether the interactive sign-in may stand in for an unavailable exchange on this platform.
+    private let interactiveFallbackAvailable: Bool
+
     private let userIdBox: UserIdBox
     public nonisolated var ownUserId: String { userIdBox.value }
     private let fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)?
@@ -1702,6 +1731,8 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         self.matrixDomain = matrixDomain
         self.matrixServerName = matrixServerName
         self.authStrategy = .staticToken(accessToken: matrixAccessToken)
+        self.sessionExchanger = nil
+        self.interactiveFallbackAvailable = true
     }
 
     public init(
@@ -1716,8 +1747,12 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         loadVault: @escaping @Sendable (String, String) -> Data?,
         saveVault: @escaping @Sendable (String, String, Data) throws(MatrixClientFailure) -> Bool,
         onSessionEstablished: (@Sendable (PersistedMatrixSession) -> Void)? = nil,
-        fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)? = nil
+        fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)? = nil,
+        sessionExchanger: MatrixSessionExchanger? = nil,
+        interactiveFallbackAvailable: Bool = true
     ) {
+        self.sessionExchanger = sessionExchanger
+        self.interactiveFallbackAvailable = interactiveFallbackAvailable
         let serverName = "\(organisationSlug.lowercased()).\(matrixDomain.lowercased())"
         let initialUser = "@\(initialExpectedSubject ?? "member"):\(serverName)"
         self.userIdBox = UserIdBox(initialUser)
@@ -1779,18 +1814,24 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                 onSessionEstablished?(restored)
                 return (restored.homeserverOrigin, restored.accessToken)
             }
-            guard allowsSignInPrompt else { throw .unauthorized }
-            let discovered = try await roomClient.discoverHomeserverOrigin(
-                organisationSlug: organisationSlug,
-                matrixDomain: matrixDomain
-            )
-            let authenticated = try await roomClient.authenticateWithSso(
-                homeserverOrigin: discovered,
-                serverName: matrixServerName,
-                deviceId: vaultDeviceId,
-                expectedSubject: expectedSubject,
-                ssoAuthorizer: ssoAuthorizer
-            )
+            let authenticated: PersistedMatrixSession
+            if let exchanged = try await exchangedSession(.noSession, expectedSubject: expectedSubject,
+                                                          allowsSignInPrompt: allowsSignInPrompt) {
+                authenticated = exchanged
+            } else {
+                guard allowsSignInPrompt else { throw .unauthorized }
+                let discovered = try await roomClient.discoverHomeserverOrigin(
+                    organisationSlug: organisationSlug,
+                    matrixDomain: matrixDomain
+                )
+                authenticated = try await roomClient.authenticateWithSso(
+                    homeserverOrigin: discovered,
+                    serverName: matrixServerName,
+                    deviceId: vaultDeviceId,
+                    expectedSubject: expectedSubject,
+                    ssoAuthorizer: ssoAuthorizer
+                )
+            }
             let encoded = try authenticated.encodeVaultData()
             let saved = try saveVault(organisationId, vaultDeviceId, encoded)
             guard saved else {
@@ -1805,6 +1846,34 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             userIdBox.value = authenticated.userId
             onSessionEstablished?(authenticated)
             return (authenticated.homeserverOrigin, authenticated.accessToken)
+        }
+    }
+
+    /// An exchanged session for this homeserver, or `nil` when the interactive path applies. Never opens
+    /// the sign-in sheet itself. When the endpoint is unavailable, the interactive fallback is allowed only
+    /// behind the member's own action and only where this platform supports it; otherwise "not available
+    /// yet" (`.serviceUnavailable`), or a lost connection while polling (`.unauthorized`).
+    private func exchangedSession(
+        _ reason: MatrixExchangeReason,
+        expectedSubject: String,
+        allowsSignInPrompt: Bool
+    ) async throws(MatrixClientFailure) -> PersistedMatrixSession? {
+        guard let sessionExchanger else { return nil }
+        switch try await sessionExchanger(reason) {
+        case let .session(session):
+            // Checked again here: the session must be this member's, on this homeserver.
+            guard session.serverName == matrixServerName,
+                  session.userId == "@\(expectedSubject):\(matrixServerName)" else {
+                await roomClient.logout(homeserverOrigin: session.homeserverOrigin, matrixAccessToken: session.accessToken)
+                throw .forbidden
+            }
+            return session
+        case .notOffered:
+            return nil
+        case .unavailable:
+            guard allowsSignInPrompt else { throw .unauthorized }
+            guard interactiveFallbackAvailable else { throw .serviceUnavailable }
+            return nil
         }
     }
 
@@ -1846,15 +1915,23 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                         refreshToken: refreshed.refreshToken ?? refreshToken
                     )
                 } catch let refreshFailure where refreshFailure == .unauthorized || refreshFailure == .forbidden {
-                    guard allowsSignInPrompt else { throw .unauthorized }
-                    recovered = try await roomClient.authenticateWithSso(
-                        homeserverOrigin: current.homeserverOrigin,
-                        serverName: matrixServerName,
-                        deviceId: vaultDeviceId,
-                        expectedSubject: expectedSubject,
-                        ssoAuthorizer: ssoAuthorizer
-                    )
+                    if let exchanged = try await exchangedSession(.refreshRefused, expectedSubject: expectedSubject,
+                                                                  allowsSignInPrompt: allowsSignInPrompt) {
+                        recovered = exchanged
+                    } else {
+                        guard allowsSignInPrompt else { throw .unauthorized }
+                        recovered = try await roomClient.authenticateWithSso(
+                            homeserverOrigin: current.homeserverOrigin,
+                            serverName: matrixServerName,
+                            deviceId: vaultDeviceId,
+                            expectedSubject: expectedSubject,
+                            ssoAuthorizer: ssoAuthorizer
+                        )
+                    }
                 }
+            } else if let exchanged = try await exchangedSession(.refreshRefused, expectedSubject: expectedSubject,
+                                                                 allowsSignInPrompt: allowsSignInPrompt) {
+                recovered = exchanged
             } else {
                 guard allowsSignInPrompt else { throw .unauthorized }
                 recovered = try await roomClient.authenticateWithSso(

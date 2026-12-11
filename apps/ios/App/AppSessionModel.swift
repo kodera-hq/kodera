@@ -76,6 +76,8 @@ final class AppSessionModel: ObservableObject {
     private let conversationTransportFactory: ConversationTransportFactory?
     private let matrixSsoAuthorizerFactory: (@MainActor (SessionFence) -> MatrixSsoAuthorizer)?
     private let matrixProtocolClass: URLProtocol.Type?
+    /// The Matrix session exchange: compiled off in production until IO3 (`MatrixSessionExchangeSwitch`).
+    private let matrixSessionExchange: MatrixSessionExchangeWiring
     private let sessionVault: KeychainSessionVault
     private var vaultUnwiped = false
     private var activeSessionFence: SessionFence
@@ -158,7 +160,8 @@ final class AppSessionModel: ObservableObject {
          matrixSsoAuthorizerFactory: (@MainActor (SessionFence) -> MatrixSsoAuthorizer)? = nil,
          matrixProtocolClass: URLProtocol.Type? = nil,
          fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)? = nil,
-         proximityRadioSession: VoluntaryProximityRadioSession? = nil) {
+         proximityRadioSession: VoluntaryProximityRadioSession? = nil,
+         matrixSessionExchange: MatrixSessionExchangeWiring = .production) {
         self.proximityRadioSession = proximityRadioSession ?? VoluntaryProximityRadioSession(
             gattDriver: CoreBluetoothGattRadioDriver(), bonjourDriver: NetworkBonjourProximityDriver()
         )
@@ -173,6 +176,7 @@ final class AppSessionModel: ObservableObject {
         self.conversationTransportFactory = conversationTransportFactory
         self.matrixSsoAuthorizerFactory = matrixSsoAuthorizerFactory
         self.matrixProtocolClass = matrixProtocolClass
+        self.matrixSessionExchange = matrixSessionExchange
         let sessionFence = SessionFence()
         self.activeSessionFence = sessionFence
         self.failedSends = FailedSendStore(fence: sessionFence)
@@ -968,6 +972,17 @@ final class AppSessionModel: ObservableObject {
         return SessionVaultBinding(issuer: issuer, account: account, organisationId: org.id, deviceId: deviceId)
     }
 
+    /// Plain copy for what the Matrix session exchange could not recover from. `nil` for the failures the
+    /// conversation already explains.
+    nonisolated static func messagesNoticeKey(for failure: MatrixClientFailure) -> String? {
+        switch failure {
+        case .forbidden: "messages.access_ended"
+        case .serviceUnavailable: "messages.not_available"
+        case .rateLimited, .identityUnavailable: "messages.try_again_later"
+        default: nil
+        }
+    }
+
     private nonisolated static func persistedSession(_ record: MatrixSessionRecord?,
                                                      binding: SessionVaultBinding) throws -> PersistedMatrixSession? {
         guard let record else { return nil }
@@ -1011,6 +1026,22 @@ final class AppSessionModel: ObservableObject {
             fence: fence,
             protocolClass: matrixProtocolClass
         )
+        // Nil while the exchange is switched off, or without an ID token source: today's path, and no tenant read.
+        var exchanger: MatrixSessionExchanger?
+        if let idTokens = service as? any ExchangeIDTokenSource {
+            exchanger = matrixSessionExchange.makeExchanger(
+                lookup: { [requester = clients.requester, serverName = binding.account.serverName] in
+                    await CoreTenantClient(requester: requester).exchangeEndpoint(
+                        organisationId: org.id, serverName: serverName, matrixDomain: matrixDomain)
+                },
+                installationId: { try vault.open(binding, isActive: { !fence.isInvalidated }).installationId },
+                idTokens: idTokens,
+                expectedUserId: binding.account.userId,
+                fence: fence,
+                loopback: AppConfiguration.loopback,
+                protocolClass: matrixProtocolClass
+            )
+        }
         let transport = MatrixChannelConversationTransport(
             roomClient: roomClient,
             organisationId: scope.organisationId,
@@ -1054,7 +1085,9 @@ final class AppSessionModel: ObservableObject {
                     self.activeMatrixSession = established
                 }
             },
-            fetchWorkspace: fetchWorkspace ?? { await clients.workspace.fetch(organisationId: $0) }
+            fetchWorkspace: fetchWorkspace ?? { await clients.workspace.fetch(organisationId: $0) },
+            sessionExchanger: exchanger,
+            interactiveFallbackAvailable: matrixSessionExchange.interactiveFallbackAvailable
         )
         activeMatrixTransport = transport
         return transport
