@@ -142,6 +142,12 @@ services:
         read_only: true
         bind:
           create_host_path: false
+      - type: bind
+        source: ${CORE_SRC:-./CORE_SRC-is-unset-name-a-Core-checkout}/service_http
+        target: /srv/service_http
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test:
         [

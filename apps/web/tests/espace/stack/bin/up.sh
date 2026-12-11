@@ -6,6 +6,7 @@ CORE_SRC=$(cd "${CORE_SRC:-$(dirname "$0")/../../../../../server}" && pwd)
 export CORE_SRC COMPOSE_DISABLE_ENV_FILE=1
 cd "$(dirname "$0")/.."
 test -f "$CORE_SRC/room_access/__main__.py" || { echo "CORE_SRC has no room_access/: $CORE_SRC" >&2; exit 1; }
+test -f "$CORE_SRC/service_http/__init__.py" || { echo "CORE_SRC has no service_http/: $CORE_SRC" >&2; exit 1; }
 umask 077
 mkdir -p .runtime
 # Keep this stack's database password when restarting it. Never inspect a developer environment.

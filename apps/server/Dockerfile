@@ -22,6 +22,7 @@ COPY services/ ./services/
 COPY tenant_agent/ ./tenant_agent/
 # So does the room-access service of Espace's audio rooms (ADR-0018): `python -m room_access`.
 COPY room_access/ ./room_access/
+COPY service_http/ ./service_http/
 # Enterprise Edition named context (`--build-context ee_src=ee`); empty in Community builds.
 COPY --from=ee_src / /app/ee/
 USER 10001:10001

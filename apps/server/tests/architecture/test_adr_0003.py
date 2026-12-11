@@ -494,7 +494,16 @@ def test_the_mount_check_fails_on_a_planted_mount(plant, message):
 
 # --------------------------------------------------------------------------- import ----
 
-FIRST_PARTY = ("config", "core", "apps", "services", "worker", "tenant_agent", "room_access")
+FIRST_PARTY = (
+    "config",
+    "core",
+    "apps",
+    "services",
+    "worker",
+    "tenant_agent",
+    "room_access",
+    "service_http",
+)
 CREDENTIALS = "worker.credentials"
 # Client libraries the API must never reach (SETTINGS_AND_SECRETS §3, item 4).
 BANNED_CLIENTS = ("paramiko", "asyncssh", "fabric", "boto3", "botocore", "scaleway", "acme", "hvac")

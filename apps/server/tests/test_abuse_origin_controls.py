@@ -985,30 +985,35 @@ ROOM_MUTATIONS = [
     (
         "the identity limit is removed",
         "room_case_an_identity_is_refused_past_its_grants",
+        "room_access/server.py",
         "        wait = grants.identity(user_id)\n",
         "        wait = None\n",
     ),
     (
         "the limit is per device",
         "room_case_an_identity_is_refused_past_its_grants",
+        "service_http/limiter.py",
         '        return self.wait("identity:" + user_id)\n',
         '        return self.wait("identity:" + user_id + str(self._clock()))\n',
     ),
     (
         "the credential limit is removed",
         "room_case_a_repeated_credential_stops_reaching_synapse",
+        "room_access/server.py",
         "            wait = grants.credential(matrix_token)\n",
         "            wait = None\n",
     ),
     (
         "a listener with no limiter",
         "room_case_a_listener_is_limited_without_being_told",
+        "room_access/server.py",
         "    grants = limiter if limiter is not None else GrantLimiter()\n",
         "    grants = limiter if limiter is not None else GrantLimiter(10**6)\n",
     ),
     (
         "a reflected origin",
         "room_case_cors_names_a_configured_origin_only",
+        "room_access/server.py",
         '            allowed = _cors_origin(self.headers.get("Origin", ""), origins)\n'
         "            if allowed is not None:\n"
         '                self.send_header("Access-Control-Allow-Origin", allowed)\n',
@@ -1019,6 +1024,7 @@ ROOM_MUTATIONS = [
     (
         "a wildcard origin",
         "room_case_cors_names_a_configured_origin_only",
+        "room_access/server.py",
         '            allowed = _cors_origin(self.headers.get("Origin", ""), origins)\n'
         "            if allowed is not None:\n"
         '                self.send_header("Access-Control-Allow-Origin", allowed)\n',
@@ -1027,11 +1033,24 @@ ROOM_MUTATIONS = [
 ]
 
 
-def room_mutant(before: str, after: str) -> SimpleNamespace:
-    source = (ROOT / "room_access/server.py").read_text()
+def room_mutant(path: str, before: str, after: str) -> SimpleNamespace:
+    source = (ROOT / path).read_text()
     assert source.count(before) == 1, f"mutation anchor moved: {before!r}"
-    namespace: dict[str, object] = {"__name__": "room_access.server", "__package__": "room_access"}
+    module = path.removesuffix(".py").replace("/", ".")
+    namespace: dict[str, object] = {"__name__": module, "__package__": module.rpartition(".")[0]}
     exec(compile(source.replace(before, after), "<room-access-mutant>", "exec"), namespace)  # noqa: S102 - owned source mutation only
+    if path == "service_http/limiter.py":
+        # A fresh room module keeps the injected class local to this mutant, including defaults.
+        room_namespace: dict[str, object] = {
+            "__name__": "room_access.server",
+            "__package__": "room_access",
+        }
+        exec(  # noqa: S102 - owned source only
+            compile((ROOT / "room_access/server.py").read_text(), "<room-access>", "exec"),
+            room_namespace,
+        )
+        room_namespace["GrantLimiter"] = namespace["GrantLimiter"]
+        namespace = room_namespace
     return SimpleNamespace(**namespace)
 
 
@@ -1041,12 +1060,14 @@ def test_room_case_holds(name):
 
 
 @pytest.mark.parametrize(
-    ("owner", "before", "after"),
+    ("owner", "path", "before", "after"),
     [m[1:] for m in ROOM_MUTATIONS],
     ids=[m[0] for m in ROOM_MUTATIONS],
 )
-def test_each_room_rule_has_a_case_that_catches_its_mutant(owner, before, after):
-    assert not ROOM_CASES[owner](room_mutant(before, after)), f"{owner} did not catch its mutant"
+def test_each_room_rule_has_a_case_that_catches_its_mutant(owner, path, before, after):
+    assert not ROOM_CASES[owner](room_mutant(path, before, after)), (
+        f"{owner} did not catch its mutant"
+    )
 
 
 def test_a_refused_identity_never_reaches_the_room_or_livekit(world):

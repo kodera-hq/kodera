@@ -6,7 +6,7 @@ What Core answers at its edge before any view runs: which browser origin may rea
 how many writes one principal may send, and how many LiveKit call tokens one member may ask
 room-access for. It complements [`TRUSTED_EDGE.md`](TRUSTED_EDGE.md), which says when Core believes a
 client address and how it keeps a caller's request id apart from its own. The code is
-`core/api/edge.py` and `room_access/server.py`; the acceptance is
+`core/api/edge.py`, `room_access/server.py` and `service_http/limiter.py` (`GrantLimiter`); the acceptance is
 `tests/test_abuse_origin_controls.py`.
 
 ## 1. Order
