@@ -73,13 +73,8 @@ class Synapse:
         *,
         ok: tuple[int, ...] = (200,),
         timeout: float | None = None,
+        max_bytes: int | None = None,
     ) -> tuple[int, Any]:
-        # Bound admission lookups without capping paginated membership/room responses.
-        bounded = method == "GET" and (
-            path == "/_matrix/client/v3/login"
-            or path.startswith("/_synapse/admin/v1/auth_providers/")
-            or path.startswith("/_synapse/admin/v2/users/")
-        )
         request = urllib.request.Request(  # noqa: S310 - the VM's own homeserver, from config
             self._url + path,
             data=None if body is None else json.dumps(body).encode(),
@@ -90,8 +85,8 @@ class Synapse:
             with self._opener.open(
                 request, timeout=self._timeout if timeout is None else min(self._timeout, timeout)
             ) as response:
-                raw = response.read(_ACCOUNT_RESPONSE_BYTES + 1) if bounded else response.read()
-                if bounded and len(raw) > _ACCOUNT_RESPONSE_BYTES:
+                raw = response.read(max_bytes + 1) if max_bytes is not None else response.read()
+                if max_bytes is not None and len(raw) > max_bytes:
                     raise EngineError("synapse response exceeds size limit")
                 status = response.status
         except urllib.error.HTTPError as exc:  # an answer, redirects included: before URLError
@@ -103,7 +98,7 @@ class Synapse:
             raise SynapseUnavailableError(f"synapse {method}: {exc}") from exc
         try:
             return status, json.loads(raw) if raw else {}
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise EngineError(f"synapse {method} {path.split('?')[0]}: unreadable answer") from exc
 
     def erasure_request(
@@ -403,7 +398,9 @@ class Synapse:
         (`oidc-<idp_id>`), read from the login flows it offers. None unless it offers exactly one:
         an account bound to a guessed provider would not be the one the member signs in to."""
         if self._sso_provider is None:
-            _, answer = self._call("GET", "/_matrix/client/v3/login")
+            _, answer = self._call(
+                "GET", "/_matrix/client/v3/login", max_bytes=_ACCOUNT_RESPONSE_BYTES
+            )
             flows = [f for f in answer.get("flows", []) if f.get("type") == "m.login.sso"]
             providers = [p.get("id") for f in flows for p in f.get("identity_providers", [])]
             if len(providers) != 1 or not isinstance(providers[0], str):
@@ -421,6 +418,7 @@ class Synapse:
             "GET",
             f"/_synapse/admin/v1/auth_providers/{self._q(provider)}/users/{self._q(subject)}",
             ok=(200, 404),
+            max_bytes=_ACCOUNT_RESPONSE_BYTES,
         )
         if status == 404:
             return None
@@ -431,7 +429,10 @@ class Synapse:
     def account(self, user_id: str) -> dict[str, Any] | None:
         """The account as the admin API reads it (`deactivated` among its fields), or None."""
         status, found = self._call(
-            "GET", f"/_synapse/admin/v2/users/{self._q(user_id)}", ok=(200, 404)
+            "GET",
+            f"/_synapse/admin/v2/users/{self._q(user_id)}",
+            ok=(200, 404),
+            max_bytes=_ACCOUNT_RESPONSE_BYTES,
         )
         if status == 200 and not isinstance(found, dict):
             raise EngineError("synapse account lookup: unreadable answer")

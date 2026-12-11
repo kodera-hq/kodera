@@ -51,15 +51,18 @@ class Exchange:
         try:
             # Only local checks and publication hold the gate; HTTP must never stall revocations.
             with self.state.member_gate():
-                now = wall_time()
                 last_pull = self.state.last_pull()
+                now = wall_time()
                 if (
                     not self.enabled
                     or last_pull is None
                     or not 0 <= now - last_pull <= PULL_MAX_AGE_S
                 ):
                     return {"status": "unavailable"}
-                if exp + 60 <= now or exp > now + WATERMARK_RETENTION_S:
+                if exp > now + WATERMARK_RETENTION_S:
+                    log.warning("exchange refused: expiry exceeds retention")
+                    return {"status": "not-ready"}
+                if exp + 60 <= now:
                     return {"status": "not-ready"}
                 if not self.state.consume_jti(jti, exp, now=now):
                     return {"status": "replayed"}
@@ -84,8 +87,8 @@ class Exchange:
 
             # A2b/A3 must use this gate for sign-out/deletion before final publication.
             with self.state.member_gate():
-                now = wall_time()
                 last_pull = self.state.last_pull()
+                now = wall_time()
                 if (
                     not self.enabled
                     or last_pull is None
@@ -96,11 +99,14 @@ class Exchange:
                 if watermark is not None and iat <= watermark + 30:
                     return {"status": "signed-out", "watermark": watermark}
                 members = self.state.member_set()
-                # Compare the whole snapshot too: even a same-revision replacement fails closed.
-                if members is None or members != snapshot or self.state.erased_accounts() != erased:
+                current_erased = self.state.erased_accounts()
+                if members is None:
                     return {"status": "unavailable"}
-                if sub in members.inactive or sub in members.erased or user_id in erased:
+                if sub in members.inactive or sub in members.erased or user_id in current_erased:
                     return {"status": "ended"}
+                # Compare the whole snapshot too: even a same-revision replacement fails closed.
+                if members != snapshot or current_erased != erased:
+                    return {"status": "unavailable"}
                 if sub not in members.active or exp + 60 <= now:
                     return {"status": "not-ready"}
                 if bound_user != user_id:

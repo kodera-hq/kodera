@@ -7,7 +7,7 @@ from typing import Any
 
 from .config import Config
 from .core_api import CommandGoneError, CoreApi
-from .handlers import Handlers, Outcome
+from .handlers import MEMBER_KIND, Handlers, Outcome
 from .state import State
 
 log = logging.getLogger("tenant_agent")
@@ -32,6 +32,7 @@ class Agent:
         self._api, self._handlers, self._state = api, handlers, state
         self.exchange_config = config
         self._pending_commands: set[str] = set()
+        self._unapplied_member_sync = False
 
     def reapply(self) -> Outcome | None:
         outcome = self._handlers.reapply()
@@ -70,17 +71,18 @@ class Agent:
         for command in commands:
             command_id = str(command.get("command_id", ""))
             if not _COMMAND_ID.fullmatch(command_id):
+                self._unapplied_member_sync = True
                 log.warning("ignored a command without a well-formed command_id")
                 continue
             stored = self._state.result(command_id)
             if stored is not None:
                 # Delivered again: replay the stored result, never act twice.
+                self._pending_commands.discard(command_id)
                 try:
                     self._api.result(command_id, stored)
                 except CommandGoneError:
                     log.info("command %s already has a terminal result", command_id)
                 reported += 1
-                self._pending_commands.discard(command_id)
                 continue
             try:
                 ack = self._api.ack(command_id)
@@ -98,19 +100,33 @@ class Agent:
                 outcome = Outcome("failed", "invalid_payload", "the payload is not an object")
             else:
                 outcome = self._handlers.handle(str(command.get("kind", "")), payload)
+            if command.get("kind") == MEMBER_KIND:
+                target_rev = payload.get("revision") if isinstance(payload, dict) else None
+                members = self._state.member_set()
+                # Durable results do not prove that the local membership was applied.
+                # Process in delivery order so only a later applied set can recover a failure.
+                self._unapplied_member_sync = (
+                    outcome.status == "failed"
+                    or outcome.error_code in ("expired", "invalid_payload", "internal_error")
+                    or members is None
+                    or (isinstance(target_rev, int) and members.revision < target_rev)
+                )
             result = outcome.as_dict()
             # Recorded before it is reported: a crash between the two replays the same result.
             self._state.record(command_id, result)
+            self._pending_commands.discard(command_id)
             try:
                 self._api.result(command_id, result)
             except CommandGoneError:
                 log.info("command %s already has a terminal result", command_id)
             log.info("command %s %s: %s", command_id, command.get("kind"), outcome.status)
             reported += 1
-            self._pending_commands.discard(command_id)
+        if not commands and (self._pending_commands or self._unapplied_member_sync):
+            log.warning("exchange bookkeeping unavailable: commands remain unapplied")
         if (
             not commands
             and not self._pending_commands
+            and not self._unapplied_member_sync
             and self.exchange_config is not None
             and self.exchange_config.exchange_socket_configured
         ):

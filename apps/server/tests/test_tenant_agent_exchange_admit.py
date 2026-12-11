@@ -28,10 +28,10 @@ from tenant_agent.assertion import Signer, SigningKeyError
 from tenant_agent.config import Config
 from tenant_agent.core_api import CoreApi, CoreUnavailableError
 from tenant_agent.engines import EngineError
-from tenant_agent.exchange import Exchange
+from tenant_agent.exchange import PULL_MAX_AGE_S, Exchange
 from tenant_agent.exchange_socket import SocketSupervisor
 from tenant_agent.guard import RosterGuard
-from tenant_agent.handlers import Outcome
+from tenant_agent.handlers import MEMBER_KIND, Handlers, Outcome
 from tenant_agent.state import MemberSet, State
 from tenant_agent.synapse import Synapse
 
@@ -370,9 +370,17 @@ def test_socket_roundtrip_and_peer_refusal(rig, serving, monkeypatch):
         struct.pack("!I", 8192) + b"{",
     ],
 )
-def test_oversized_and_stalled_peers_do_not_hold_poll_or_sweep(rig, serving, frame):
+def test_oversized_and_stalled_peers_do_not_hold_poll_or_sweep(rig, serving, monkeypatch, frame):
+    entered, release = threading.Event(), threading.Event()
+    read = exchange_socket._read
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(5)
+        return read(*args)
+
+    monkeypatch.setattr(exchange_socket, "_read", blocked)
     with connect(rig) as peer:
-        started = time.monotonic()
         peer.sendall(frame)
         agent = Agent(
             SimpleNamespace(commands=lambda *args: []),
@@ -384,12 +392,16 @@ def test_oversized_and_stalled_peers_do_not_hold_poll_or_sweep(rig, serving, fra
         guard = SimpleNamespace(enforce=sweep)
         periodic = entry.Periodic(agent, guard, 0)
         periodic.next_reapply = 100
-        periodic.run(1)
-        assert agent.poll_once() == 0
-        sweep.assert_called_once()
-        assert time.monotonic() - started < 0.1
+        with ThreadPoolExecutor(1) as pool:
+            try:
+                assert entered.wait(2)
+                pool.submit(periodic.run, 1).result(timeout=2)
+                assert pool.submit(agent.poll_once).result(timeout=2) == 0
+                sweep.assert_called_once()
+                assert not release.is_set()
+            finally:
+                release.set()
         assert peer.recv(1) == b""
-        assert time.monotonic() - started < 0.6
 
 
 def test_trickled_bytes_do_not_extend_the_frame_deadline(rig, serving):
@@ -530,7 +542,7 @@ def test_blocked_lookup_does_not_hold_member_update_or_roster_sweep(rig, monkeyp
             livekit.remove.assert_called_once_with("call", SUB)
         finally:
             release.set()
-        assert admission.result(timeout=1) == {"status": "unavailable"}
+        assert admission.result(timeout=1) == {"status": "ended"}
     assert rig.state.exchanged_devices("test-ledger", rig.signer.fingerprint) == {}
 
 
@@ -549,7 +561,13 @@ def test_final_gate_rechecks_state_after_lookup(rig, monkeypatch, change):
 
     monkeypatch.setattr(rig.synapse, "account", account)
     result = rig.admit()
-    assert result["status"] == ("signed-out" if change == "watermark" else "unavailable")
+    assert result["status"] == (
+        "signed-out"
+        if change == "watermark"
+        else "ended"
+        if change in {"same-revision", "erasure"}
+        else "unavailable"
+    )
     assert rig.state.exchanged_devices("test-ledger", rig.signer.fingerprint) == {}
 
 
@@ -890,3 +908,229 @@ def test_synapse_admission_reads_are_capped(rig, monkeypatch, lookup):
     with pytest.raises(EngineError, match="size limit"):
         getattr(rig.synapse, lookup)(*(() if lookup == "sso_provider" else (SUB,)))
     read.assert_called_once_with(64 * 1024 + 1)
+
+
+def member_command(revision=2, **overrides):
+    return {
+        "command_id": f"c0ffee00-1111-4222-8333-{revision:012d}",
+        "kind": MEMBER_KIND,
+        "expires_at": "2099-01-01T00:00:00Z",
+        "payload": {
+            "revision": revision,
+            "active_subjects": [],
+            "inactive_subjects": [SUB],
+            "released_subjects": [],
+        },
+    } | overrides
+
+
+def member_agent(rig):
+    livekit = Mock()
+    livekit.rooms.return_value = []
+    handlers = Handlers(None, None, RosterGuard(livekit, None, rig.state), rig.state)
+    api = Mock()
+    api.ack.return_value = {"cancelled": False}
+    return Agent(api, handlers, rig.state, rig.config), api
+
+
+@pytest.mark.parametrize("failure", ["keep", "expired", "invalid_payload", "command_id"])
+def test_unapplied_member_sync_blocks_freshness_until_valid_sync(rig, monkeypatch, caplog, failure):
+    agent, api = member_agent(rig)
+    command = member_command()
+    keep = rig.state.keep
+    if failure == "keep":
+        monkeypatch.setattr(rig.state, "keep", Mock(side_effect=OSError("write failed")))
+    elif failure == "expired":
+        command["expires_at"] = "2000-01-01T00:00:00Z"
+    elif failure == "invalid_payload":
+        command["payload"] = {"revision": 2}
+    else:
+        command["command_id"] = "malformed"
+    api.commands.return_value = [command]
+    assert agent.poll_once() == (0 if failure == "command_id" else 1)
+    if failure == "command_id":
+        api.result.assert_not_called()
+    else:
+        result = api.result.call_args.args[1]
+        assert result["status"] == "failed"
+        assert result["error_code"] == ("internal_error" if failure == "keep" else failure)
+    assert rig.state.member_set().revision == 1
+    api.commands.return_value = []
+    for age in (3, 300, PULL_MAX_AGE_S, PULL_MAX_AGE_S + 1):
+        monkeypatch.setattr(
+            "tenant_agent.state.time", SimpleNamespace(time=lambda age=age: NOW + age)
+        )
+        monkeypatch.setattr("tenant_agent.exchange.wall_time", lambda age=age: NOW + age)
+        assert agent.poll_once() == 0
+        assert rig.state.last_pull() == NOW
+        assert rig.admit(exp=NOW + 900)["status"] == (
+            "unavailable" if age > PULL_MAX_AGE_S else "ready"
+        )
+    assert "commands remain unapplied" in caplog.text
+    monkeypatch.setattr(rig.state, "keep", keep)
+    api.commands.return_value = [member_command(3)]
+    assert agent.poll_once() == 1
+    assert rig.state.member_set().revision == 3
+    assert rig.state.last_pull() == NOW
+    api.commands.return_value = []
+    assert agent.poll_once() == 0
+    assert rig.state.last_pull() == NOW + PULL_MAX_AGE_S + 1
+    assert rig.admit(exp=NOW + 900) == {"status": "ended"}
+
+
+@pytest.mark.parametrize("failure_first", [True, False])
+def test_member_sync_recovery_follows_delivery_order(rig, failure_first):
+    agent, api = member_agent(rig)
+    failed = member_command(2, payload={"revision": 2})
+    succeeded = member_command(3)
+    api.commands.return_value = [failed, succeeded] if failure_first else [succeeded, failed]
+    assert agent.poll_once() == 2
+    api.commands.return_value = []
+    rig.state.record_pull(now=NOW - 601)
+    assert agent.poll_once() == 0
+    assert rig.state.last_pull() == (NOW if failure_first else NOW - 601)
+
+
+def test_successful_member_sync_report_outage_does_not_wedge_freshness(rig):
+    agent, api = member_agent(rig)
+    command = member_command()
+    api.commands.return_value = [command]
+    api.result.side_effect = CoreUnavailableError("report unavailable")
+    with pytest.raises(CoreUnavailableError):
+        agent.poll_once()
+    assert rig.state.member_set().revision == 2
+    assert rig.state.result(command["command_id"])["status"] == "succeeded"
+    rig.state.record_pull(now=NOW - 601)
+    api.commands.return_value = []
+    assert agent.poll_once() == 0
+    assert rig.state.last_pull() == NOW
+    assert rig.admit() == {"status": "ended"}
+
+
+@pytest.mark.parametrize("uid", [-1, 2**32 - 1, 2**32])
+def test_socket_rejects_uid_outside_kernel_boundary(rig, uid):
+    supervisor = SocketSupervisor(rig.state, rig.synapse)
+    with pytest.raises(ValueError, match="incomplete socket configuration"):
+        supervisor.reconcile(replace(rig.config, exchange_peer_uid=uid))
+    assert supervisor._server is None
+    assert not rig.config.exchange_socket.exists()
+
+
+@pytest.mark.parametrize("kind", ["symlink", "group-readable", "world-writable", "foreign-owner"])
+def test_socket_refuses_untrusted_lock(rig, monkeypatch, kind):
+    path = rig.config.exchange_socket
+    path.parent.mkdir(mode=0o750)
+    lock = path.with_name(path.name + ".lock")
+    target = path.parent / "target"
+    if kind == "symlink":
+        target.write_text("keep")
+        lock.symlink_to(target)
+    else:
+        lock.write_text("keep")
+        lock.chmod({"group-readable": 0o640, "world-writable": 0o666}.get(kind, 0o600))
+    if kind == "foreign-owner":
+        original = os.fstat
+        lock_inode = lock.stat().st_ino
+
+        def foreign(fd):
+            info = original(fd)
+            if info.st_ino == lock_inode:
+                return SimpleNamespace(
+                    st_mode=info.st_mode, st_uid=os.geteuid() + 1, st_nlink=info.st_nlink
+                )
+            return info
+
+        monkeypatch.setattr(exchange_socket.os, "fstat", foreign)
+    supervisor = SocketSupervisor(rig.state, rig.synapse)
+    with pytest.raises(OSError):
+        supervisor.reconcile(rig.config)
+    assert supervisor._server is None
+    assert not path.exists()
+    assert lock.read_text() == "keep"
+
+
+@pytest.mark.parametrize("removal", ["before-stat", "before-unlink"])
+def test_missing_socket_during_setup_cleanup_preserves_original_error(rig, monkeypatch, removal):
+    path = rig.config.exchange_socket
+    original_unlink = os.unlink
+
+    def activate(_):
+        if removal == "before-stat":
+            path.unlink()
+        raise RuntimeError("activation failed")
+
+    def unlink(*args, **kwargs):
+        original_unlink(*args, **kwargs)
+        raise FileNotFoundError
+
+    monkeypatch.setattr(exchange_socket._Server, "server_activate", activate)
+    if removal == "before-unlink":
+        monkeypatch.setattr(exchange_socket.os, "unlink", unlink)
+    supervisor = SocketSupervisor(rig.state, rig.synapse)
+    with pytest.raises(RuntimeError, match="activation failed"):
+        supervisor.reconcile(rig.config)
+    assert supervisor._server is None
+    assert not path.exists()
+    monkeypatch.undo()
+    supervisor.reconcile(rig.config)
+    supervisor.stop()
+
+
+def test_synapse_device_listing_does_not_inherit_admission_size_limit(rig, monkeypatch):
+    response = io.BytesIO(json.dumps({"devices": [], "padding": " " * (64 * 1024)}).encode())
+    response.status = 200
+    read = Mock(wraps=response.read)
+    monkeypatch.setattr(response, "read", read)
+    monkeypatch.setattr(rig.synapse._opener, "open", lambda *args, **kwargs: response)
+    status, answer = Synapse._call(rig.synapse, "GET", f"/_synapse/admin/v2/users/{USER}/devices")
+    assert status == 200 and answer["devices"] == []
+    read.assert_called_once_with()
+
+
+@pytest.mark.parametrize("lookup", ["sso_provider", "bound_user", "account"])
+def test_synapse_recursive_json_becomes_engine_error(rig, monkeypatch, lookup):
+    response = io.BytesIO(b"{}")
+    response.status = 200
+    monkeypatch.setattr(rig.synapse._opener, "open", lambda *args, **kwargs: response)
+    monkeypatch.setattr(rig.synapse, "_call", Synapse._call.__get__(rig.synapse))
+    monkeypatch.setattr("tenant_agent.synapse.json.loads", Mock(side_effect=RecursionError))
+    if lookup == "bound_user":
+        rig.synapse._sso_provider = "oidc-realm"
+    with pytest.raises(EngineError, match="unreadable answer"):
+        getattr(rig.synapse, lookup)(*(() if lookup == "sso_provider" else (SUB,)))
+
+
+def test_expiry_retention_warning_contains_no_request_values(rig, caplog):
+    assert rig.admit(exp=NOW + 901, jti="private-future-id") == {"status": "not-ready"}
+    assert "exchange refused: expiry exceeds retention" in caplog.text
+    for value in ("private-future-id", SUB, DEVICE, str(NOW + 901)):
+        assert value not in caplog.text
+
+
+@pytest.mark.parametrize("gate", [1, 2])
+def test_pull_is_read_before_wall_clock_at_each_gate(rig, monkeypatch, gate):
+    reads = 0
+    original = rig.state.last_pull
+    current_time = NOW
+
+    def last_pull():
+        nonlocal reads, current_time
+        reads += 1
+        if reads == gate:
+            current_time = NOW + 0.001
+            rig.state.record_pull(now=current_time)
+        return original()
+
+    monkeypatch.setattr(rig.state, "last_pull", last_pull)
+    monkeypatch.setattr("tenant_agent.exchange.wall_time", lambda: current_time)
+    assert rig.admit()["status"] == "ready"
+    assert reads == 2
+
+
+def test_unrelated_snapshot_change_during_lookup_remains_unavailable(rig, monkeypatch):
+    def account(_):
+        rig.state.keep(MemberSet(1, frozenset({SUB, "another"}), frozenset(), frozenset()))
+        return {"deactivated": False}
+
+    monkeypatch.setattr(rig.synapse, "account", account)
+    assert rig.admit() == {"status": "unavailable"}

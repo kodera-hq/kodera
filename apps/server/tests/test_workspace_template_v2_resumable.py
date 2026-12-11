@@ -50,13 +50,13 @@ class FlakyCreateRoomHomeserver(FakeHomeserver):
         self.create_room_attempts = 0
         self.fail_on_create_attempts = set(fail_on_create_attempts or ())
 
-    def _call(self, method, path, body=None, *, ok=(200,)):
+    def _call(self, method, path, body=None, *, ok=(200,), max_bytes=None):
         clean_path, _, _ = path.partition("?")
         if clean_path.endswith("/createRoom"):
             self.create_room_attempts += 1
             if self.create_room_attempts in self.fail_on_create_attempts:
                 raise EngineError("transient synapse 503 during room creation")
-        return super()._call(method, path, body=body, ok=ok)
+        return super()._call(method, path, body=body, ok=ok, max_bytes=max_bytes)
 
 
 def _make_matrix_provisioner(tmp_dir, homeserver: FakeHomeserver, active_subjects: tuple[str, ...]):

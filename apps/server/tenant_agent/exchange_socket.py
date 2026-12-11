@@ -251,9 +251,10 @@ class SocketSupervisor:
                 if server is not None:
                     server.server_close()
                 if inode is not None:
-                    info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
-                    if info.st_ino == inode and stat.S_ISSOCK(info.st_mode):
-                        os.unlink(path.name, dir_fd=directory)
+                    with contextlib.suppress(FileNotFoundError):
+                        info = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+                        if info.st_ino == inode and stat.S_ISSOCK(info.st_mode):
+                            os.unlink(path.name, dir_fd=directory)
             finally:
                 if lock_fd is not None:
                     os.close(lock_fd)

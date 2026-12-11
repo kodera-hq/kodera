@@ -51,7 +51,7 @@ class FakeHomeserver(Synapse):
         self.providers = [{"id": "oidc-keycloak", "name": "Kodera"}]  # the login flow's
         self.external_ids: dict[str, list[dict[str, str]]] = {}  # accounts made by the agent
 
-    def _call(self, method, path, body=None, *, ok=(200,)):
+    def _call(self, method, path, body=None, *, ok=(200,), max_bytes=None):
         self.calls += 1
         (self.writes if method != "GET" else self.reads).append(f"{method} {path}")
         path, _, query = path.partition("?")
@@ -587,10 +587,10 @@ def test_a_pass_that_stops_early_keeps_whoever_was_waiting(tmp_path):
     class Flaky(FakeHomeserver):
         unreachable = False
 
-        def _call(self, method, path, body=None, *, ok=(200,)):
+        def _call(self, method, path, body=None, *, ok=(200,), max_bytes=None):
             if self.unreachable:
                 raise SynapseUnavailableError("synapse: timed out")
-            return super()._call(method, path, body, ok=ok)
+            return super()._call(method, path, body, ok=ok, max_bytes=max_bytes)
 
     homeserver = Flaky(users=(ALICE,))
     homeserver.providers = []  # no account can be made ahead: Bob waits for his first sign-in
