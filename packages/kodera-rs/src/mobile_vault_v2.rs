@@ -1720,9 +1720,11 @@ mod tests {
 
         #[test]
         fn seal_refuses_empty_oversized_and_invalid_bindings() {
-            let k = [5u8; 32];
+            let v = vectors();
+            let k = key(&v);
+            let n: [u8; 12] = fixed(&v["public_fixture_vault_v2_nonce"]);
             let seal = |iss: &str, srv: &str, uid: &str, pt: &[u8]| {
-                session_vault_v2_seal(iss, srv, uid, &k, Some([6; 12]), pt)
+                session_vault_v2_seal(iss, srv, uid, &k, Some(n), pt)
             };
             assert_eq!(seal(ISS, SRV, UID, b""), Err(VaultV2Error::Capacity));
             let big = vec![b'a'; MAX_SESSION_VAULT_PLAINTEXT_BYTES + 1];
@@ -1804,8 +1806,10 @@ mod tests {
                     VaultV2Error::UnknownVersion
                 );
             }
+            let mut wrong_v1_key = v1_key;
+            wrong_v1_key[0] ^= 1;
             assert_eq!(
-                migrate(&v1, &[4u8; 32], UID).unwrap_err(),
+                migrate(&v1, &wrong_v1_key, UID).unwrap_err(),
                 VaultV2Error::AuthenticationFailed
             );
             let mut tampered = v1.clone();
@@ -1949,9 +1953,20 @@ mod tests {
                     found: SessionVaultVersion::V2
                 })
             );
+            let mut wrong_v1_key = v1_key;
+            wrong_v1_key[0] ^= 1;
             assert_eq!(
                 migrate_kdv1_persisted_session_to_kdv2(
-                    &v1, &org, dev, &[4u8; 32], ISS, SRV, UID, &v2_key, issued, None
+                    &v1,
+                    &org,
+                    dev,
+                    &wrong_v1_key,
+                    ISS,
+                    SRV,
+                    UID,
+                    &v2_key,
+                    issued,
+                    None
                 ),
                 Err(VaultV2Error::AuthenticationFailed)
             );
