@@ -1,0 +1,8 @@
+[bindings.kotlin]
+package_name = "io.kodera.crypto.spike"
+cdylib_name = "kodera_rs_ffi"
+android = true
+
+[bindings.swift]
+module_name = "KoderaCryptoSpike"
+ffi_module_name = "KoderaCryptoSpikeFFI"

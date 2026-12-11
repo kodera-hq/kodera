@@ -4,11 +4,11 @@
   "scope": "SHA-256-pinned release WASM/JS/TS artifacts for BrowserMlsDevice, BrowserMlsHttpDevice, BrowserConfidentialDevice, and BrowserConfidentialRoom built from packages/kodera-rs with rustc 1.100.0 (release opt-level=s, codegen-units=1, path-remapped) and wasm-bindgen 0.2.130; CI dev-profile proof cross-verifies source hashes, generated declarations, inline JS bridges, and normalized WebAssembly.Module imports/exports",
   "rustcVersion": "rustc 1.100.0",
   "wasmBindgenVersion": "0.2.130",
-  "cargoLockSha256": "787df3c514f47cada7e1810c72113dc0c6cbc65c464bd6090a1329bc97883bac",
+  "cargoLockSha256": "95f9a8aa915bd4e66bcd0243bed22a95175842057aa88a2858073b9cbc3e421a",
   "nativeSources": [
     {
       "path": "Cargo.toml",
-      "sha256": "413fb772f33ca7535b8b255ff6a0c7c14034d834f256c4608767ecaf5b4a0535"
+      "sha256": "c34c90bd9e7fb90964a844e9d0400215b1e13c196b83dc71f37501a01d1fa701"
     },
     {
       "path": "apps/desktop/src-tauri/Cargo.toml",
@@ -52,7 +52,7 @@
     },
     {
       "path": "packages/kodera-rs/src/lib.rs",
-      "sha256": "0456d5583a9d35547eca4c0397296d9847d19bf03e09f176644b766ebc3a92ab"
+      "sha256": "ba5bd14ae6bbb9c3f7cba72af1584e9f2ea14df1c7a0a1ff31fc4141f2965103"
     },
     {
       "path": "packages/kodera-rs/src/megolm_engine.rs",
@@ -612,8 +612,8 @@
     },
     {
       "path": "kodera_rs_bg.wasm",
-      "bytes": 4030655,
-      "sha256": "be0b7b3f582204941ce95a7e9a5b621e71f1cef94784fc4361f642d8d7182263"
+      "bytes": 4032399,
+      "sha256": "7caaa33db16ce88ffcc92dac2a282cce00ac1e6d4a400ac63ba067780cabc58f"
     },
     {
       "path": "kodera_rs_bg.wasm.d.ts",
