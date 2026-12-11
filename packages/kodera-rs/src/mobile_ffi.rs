@@ -1378,7 +1378,7 @@ fn escape_json_str(value: &str) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct WipingString(String);
+pub(crate) struct WipingString(String);
 
 impl Drop for WipingString {
     fn drop(&mut self) {
@@ -1396,7 +1396,7 @@ impl std::ops::Deref for WipingString {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum FfiJsonValue {
+pub(crate) enum FfiJsonValue {
     Obj(BTreeMap<String, FfiJsonValue>),
     Arr(Vec<FfiJsonValue>),
     Str(WipingString),
@@ -1407,7 +1407,7 @@ enum FfiJsonValue {
 }
 
 impl FfiJsonValue {
-    fn as_str(&self) -> Option<&str> {
+    pub(crate) fn as_str(&self) -> Option<&str> {
         if let Self::Str(s) = self {
             Some(s.0.as_str())
         } else {
@@ -1415,7 +1415,7 @@ impl FfiJsonValue {
         }
     }
 
-    fn as_u64(&self) -> Option<u64> {
+    pub(crate) fn as_u64(&self) -> Option<u64> {
         if let Self::Uint(v) = self {
             Some(*v)
         } else {
@@ -1423,7 +1423,7 @@ impl FfiJsonValue {
         }
     }
 
-    fn as_object(&self) -> Option<&BTreeMap<String, FfiJsonValue>> {
+    pub(crate) fn as_object(&self) -> Option<&BTreeMap<String, FfiJsonValue>> {
         if let Self::Obj(m) = self {
             Some(m)
         } else {
@@ -1431,7 +1431,7 @@ impl FfiJsonValue {
         }
     }
 
-    fn as_array(&self) -> Option<&[FfiJsonValue]> {
+    pub(crate) fn as_array(&self) -> Option<&[FfiJsonValue]> {
         if let Self::Arr(a) = self {
             Some(a.as_slice())
         } else {
@@ -1440,7 +1440,7 @@ impl FfiJsonValue {
     }
 }
 
-struct StrictFfiJson<'a> {
+pub(crate) struct StrictFfiJson<'a> {
     bytes: &'a [u8],
     pos: usize,
 }
@@ -1448,7 +1448,7 @@ struct StrictFfiJson<'a> {
 impl<'a> StrictFfiJson<'a> {
     const MAX_DEPTH: usize = 16;
 
-    fn parse_object(
+    pub(crate) fn parse_object(
         raw: &'a [u8],
         byte_limit: usize,
     ) -> Result<BTreeMap<String, FfiJsonValue>, MobileFfiError> {
@@ -1708,11 +1708,19 @@ impl<'a> StrictFfiJson<'a> {
                     _ => return Err(MobileFfiError::InvalidJson),
                 }
             } else {
-                let remaining = std::str::from_utf8(&self.bytes[self.pos..])
-                    .map_err(|_| MobileFfiError::InvalidJson)?;
-                let ch = remaining
-                    .chars()
-                    .next()
+                // `parse_object` validated the whole input as UTF-8, so decoding only this
+                // scalar's bytes keeps the scan linear.
+                let width = match b {
+                    0x00..=0x7f => 1,
+                    0xc0..=0xdf => 2,
+                    0xe0..=0xef => 3,
+                    _ => 4,
+                };
+                let ch = self
+                    .bytes
+                    .get(self.pos..self.pos + width)
+                    .and_then(|scalar| std::str::from_utf8(scalar).ok())
+                    .and_then(|scalar| scalar.chars().next())
                     .ok_or(MobileFfiError::InvalidJson)?;
                 out.0.push(ch);
                 self.pos += ch.len_utf8();
@@ -1725,8 +1733,12 @@ impl<'a> StrictFfiJson<'a> {
         if self.bytes.len().saturating_sub(self.pos) < 4 {
             return Err(MobileFfiError::InvalidJson);
         }
-        let hex = std::str::from_utf8(&self.bytes[self.pos..self.pos + 4])
-            .map_err(|_| MobileFfiError::InvalidJson)?;
+        let digits = &self.bytes[self.pos..self.pos + 4];
+        // `from_str_radix` alone would admit a leading `+` (`\u+041`), which JSON forbids.
+        if !digits.iter().all(u8::is_ascii_hexdigit) {
+            return Err(MobileFfiError::InvalidJson);
+        }
+        let hex = std::str::from_utf8(digits).map_err(|_| MobileFfiError::InvalidJson)?;
         self.pos += 4;
         u16::from_str_radix(hex, 16).map_err(|_| MobileFfiError::InvalidJson)
     }
@@ -2086,5 +2098,37 @@ mod tests {
             org.as_str()
         ));
         assert_eq!(bad_gen_status, KODERA_FFI_STATUS_AUTH_FAILED);
+    }
+
+    #[test]
+    fn unicode_escape_requires_four_hex_digits() {
+        for ok in [
+            r#"{"t":"fixture\u0041"}"#,
+            r#"{"t":"\u00e9\uABCD"}"#,
+            r#"{"t":"\ud83d\ude00"}"#,
+        ] {
+            assert!(
+                StrictFfiJson::parse_object(ok.as_bytes(), 1_024).is_ok(),
+                "{ok}"
+            );
+        }
+        assert_eq!(
+            StrictFfiJson::parse_object(br#"{"t":"fixture\u0041"}"#, 1_024).unwrap()["t"].as_str(),
+            Some("fixtureA")
+        );
+        for bad in [
+            r#"{"t":"fixture\u+041"}"#,
+            r#"{"t":"\u-041"}"#,
+            r#"{"t":"\u 041"}"#,
+            r#"{"t":"\u004g"}"#,
+            r#"{"t":"\ud83d\u+e00"}"#,
+            r#"{"t":"\u00"}"#,
+        ] {
+            assert_eq!(
+                StrictFfiJson::parse_object(bad.as_bytes(), 1_024),
+                Err(MobileFfiError::InvalidJson),
+                "{bad}"
+            );
+        }
     }
 }
