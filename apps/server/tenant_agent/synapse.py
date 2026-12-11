@@ -811,13 +811,21 @@ class Synapse:
             raise EngineError("synapse binding lookup: unreadable answer")
         return str(answer["user_id"])
 
-    def account(self, user_id: str) -> dict[str, Any] | None:
+    def account(
+        self,
+        user_id: str,
+        *,
+        timeout: float | None = None,
+        cancelled: threading.Event | None = None,
+    ) -> dict[str, Any] | None:
         """The account as the admin API reads it (`deactivated` among its fields), or None."""
         status, found = self._call_bounded(
             "GET",
             f"/_synapse/admin/v2/users/{self._q(user_id)}",
             ok=(200, 404),
             max_bytes=_ACCOUNT_RESPONSE_BYTES,
+            timeout=timeout,
+            cancelled=cancelled,
         )
         if status == 200 and not isinstance(found, dict):
             raise EngineError("synapse account lookup: unreadable answer")
@@ -827,6 +835,104 @@ class Synapse:
     # Each call is bounded in size and time: the caller passes what remains of its deadline, and
     # the event it sets once it has stopped waiting. Each reads a 404's body to tell
     # `M_NOT_FOUND` from an unserved route.
+
+    def managed_accounts(
+        self, cursor: int, *, timeout: float, cancelled: threading.Event | None = None
+    ) -> tuple[list[str], int | None]:
+        """One bounded page, including deactivated accounts. Only local canonical subject
+        accounts can have been admitted; service, guest and remote accounts are excluded.
+        """
+        from .assertion import SigningRefusedError, require_signable
+
+        _, answer = self._call_bounded(
+            "GET",
+            f"/_synapse/admin/v2/users?deactivated=true&guests=false&limit=25&from={cursor}",
+            max_bytes=_ACCOUNT_RESPONSE_BYTES,
+            timeout=timeout,
+            cancelled=cancelled,
+        )
+        users = answer.get("users") if isinstance(answer, dict) else None
+        if not isinstance(users, list) or len(users) > 25:
+            raise EngineError("synapse account page: unreadable answer")
+        found = []
+        for user in users:
+            name = user.get("name") if isinstance(user, dict) else None
+            if not isinstance(name, str) or not name.startswith("@") or ":" not in name:
+                raise EngineError("synapse account page: unreadable account")
+            localpart, server = name[1:].split(":", 1)
+            try:
+                require_signable(localpart, localpart)
+            except SigningRefusedError:
+                continue
+            if server == self.server_name:
+                found.append(name)
+        next_token = answer.get("next_token")
+        if "total" in answer:
+            total = answer["total"]
+            if (
+                type(total) is not int
+                or total < cursor + len(users)
+                or (next_token is None and total > cursor + len(users))
+            ):
+                raise EngineError("synapse account page: incomplete answer")
+        if next_token is None:
+            return found, None
+        token = str(next_token)
+        if not token.isascii() or not token.isdigit() or len(token) > 16 or int(token) <= cursor:
+            raise EngineError("synapse account page: invalid cursor")
+        return found, int(token)
+
+    def devices(
+        self, user_id: str, *, timeout: float, cancelled: threading.Event | None = None
+    ) -> list[str]:
+        """A bounded complete listing. An oversized or incomplete answer fails closed."""
+        status, answer = self._call_bounded(
+            "GET",
+            f"/_synapse/admin/v2/users/{self._q(self._exchanged_account(user_id))}/devices",
+            ok=(200, 404),
+            max_bytes=1024 * 1024,
+            timeout=timeout,
+            decode_errors=True,
+            cancelled=cancelled,
+        )
+        if _absent(status, answer, "device listing"):
+            return []
+        devices = answer.get("devices") if isinstance(answer, dict) else None
+        if not isinstance(devices, list) or not all(
+            isinstance(d, dict) and isinstance(d.get("device_id"), str) and d["device_id"]
+            for d in devices
+        ):
+            raise EngineError("synapse device listing: unreadable answer")
+        if "total" in answer and (
+            type(answer["total"]) is not int or answer["total"] != len(devices)
+        ):
+            raise EngineError("synapse device listing: incomplete answer")
+        return sorted({d["device_id"] for d in devices})
+
+    def delete_resweep_devices(
+        self,
+        user_id: str,
+        devices: tuple[str, ...],
+        *,
+        timeout: float,
+        cancelled: threading.Event | None = None,
+    ) -> None:
+        """Internal deactivation re-sweep only: the ADR requires every account device, including
+        SSO devices. Socket operations still exclusively use `delete_device`'s exact KDR rule.
+        """
+        if not 1 <= len(devices) <= 16 or not all(isinstance(d, str) and d for d in devices):
+            raise ValueError("invalid re-sweep device batch")
+        status, answer = self._call_bounded(
+            "DELETE",
+            f"/_synapse/admin/v2/users/{self._q(self._exchanged_account(user_id))}/devices",
+            {"devices": list(devices)},
+            ok=(200, 404),
+            max_bytes=_ACCOUNT_RESPONSE_BYTES,
+            timeout=timeout,
+            decode_errors=True,
+            cancelled=cancelled,
+        )
+        _absent(status, answer, "re-sweep deletion")
 
     @staticmethod
     def _exchanged_account(user_id: str) -> str:
@@ -982,8 +1088,19 @@ class Synapse:
         deactivated = reactivated = 0
         for subject in inactive:
             user = self.user_id(subject)
-            if user is not None and user in active and self.set_deactivated(user, True):
-                deactivated += 1
+            if user is not None:
+                if done is not None:
+                    if user in active:
+                        # Before the first request, including a request whose answer is lost.
+                        done.record_resweep(user)
+                    else:
+                        done.ensure_resweep(user)
+                if user in active and self.set_deactivated(user, True):
+                    deactivated += 1
+                if done is not None:
+                    account = self.account(user)
+                    if account is None or account.get("deactivated") is True:
+                        done.stamp_resweep(user)
         for subject in released:
             user = self.user_id(subject)
             if user is not None and user in already:
@@ -996,8 +1113,13 @@ class Synapse:
             user = self.user_id(subject)
             if user is None or user in already:
                 continue
+            if done is not None and (user in active or user not in done.pending_resweeps()):
+                done.record_resweep(user)
             self.erase(user)
             if done is not None:
                 done.record_erased(user)
+                account = self.account(user)
+                if account is None or account.get("deactivated") is True:
+                    done.stamp_resweep(user)
             erased_count += 1
         return {"deactivated": deactivated, "reactivated": reactivated, "erased": erased_count}

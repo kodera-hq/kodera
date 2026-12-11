@@ -5,10 +5,13 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
+from .assertion import Signer
 from .config import Config
 from .core_api import CommandGoneError, CoreApi
+from .exchange import ExchangeSweeps
 from .handlers import MEMBER_KIND, Handlers, Outcome
-from .state import State
+from .state import State, ledger_marker
+from .synapse import Synapse
 
 log = logging.getLogger("tenant_agent")
 _COMMAND_ID = re.compile(r"[0-9a-fA-F-]{36}")
@@ -34,6 +37,37 @@ class Agent:
         self._pending_commands: set[str] = set()
         self._unapplied_member_sync = False
         self._warned_unapplied = False
+        self.exchange_synapse: Synapse | None = None
+
+    def sweep_exchange(self) -> bool:
+        """Cleanup runs with the flag on or off; no listener is started here."""
+        config, synapse = self.exchange_config, self.exchange_synapse
+        if config is None or synapse is None:
+            return True
+        try:
+            # Before FL2 delivers a marker, the upgrade's initial scan still runs once. Delivery
+            # later changes the binding and necessarily triggers recovery again. A configured
+            # marker that is missing is a deployment failure, never an alternative binding.
+            marker = (
+                ledger_marker(config.exchange_ledger_marker)
+                if config.exchange_ledger_marker is not None
+                else "exchange-unconfigured"
+            )
+            if marker is None:
+                raise ValueError("exchange marker is absent")
+            fingerprint = (
+                Signer.load(config.exchange_signing_key, config.matrix_server_name).fingerprint
+                if config.exchange_signing_key is not None
+                else None
+            )
+            return ExchangeSweeps(self._state, synapse, marker, fingerprint).run()
+        except Exception:
+            with self._state.member_gate():
+                work = self._state.sweep_work()
+                work["blocked"] = True
+                self._state.keep_sweep_work(work)
+            log.warning("exchange sweep unavailable: configuration or durable state failure")
+            return False
 
     def _exchange_active(self) -> bool:
         return self.exchange_config is not None and self.exchange_config.exchange_socket_configured
