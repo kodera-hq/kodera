@@ -1829,7 +1829,7 @@ def test_prep_overhead_before_pre_enrollment_still_advances_enrollment_cursor(sw
 
 def test_stale_consuming_half_pass_still_gives_queued_resweep_time(swept, monkeypatch):
     s = swept
-    stale_user = "@a00:tenant.test"
+    stale_user = USER
     queued_healthy = "@a01:tenant.test"
     bad_unenrolled = "@a02:tenant.test"
     s.accounts[stale_user] = False
@@ -1854,13 +1854,22 @@ def test_stale_consuming_half_pass_still_gives_queued_resweep_time(swept, monkey
         }
     )
     clock = [0.0]
+    stale_deleted = []
+    queued_timeouts = []
     real_delete = s.rig.synapse.delete_device
+    real_account = s.rig.synapse.account
     real_devices = s.rig.synapse.devices
 
     def slow_stale(user, device, **kwargs):
         if user == stale_user:
+            stale_deleted.append((user, device))
             clock[0] += 10.0
         return real_delete(user, device, **kwargs)
+
+    def timed_account(user, **kwargs):
+        if user == queued_healthy:
+            queued_timeouts.append(kwargs.get("timeout"))
+        return real_account(user, **kwargs)
 
     def slow_enroll(user, **kwargs):
         if user == bad_unenrolled:
@@ -1869,12 +1878,86 @@ def test_stale_consuming_half_pass_still_gives_queued_resweep_time(swept, monkey
 
     monkeypatch.setattr("tenant_agent.exchange.monotonic", lambda: clock[0])
     monkeypatch.setattr(s.rig.synapse, "delete_device", slow_stale)
+    monkeypatch.setattr(s.rig.synapse, "account", timed_account)
     monkeypatch.setattr(s.rig.synapse, "devices", slow_enroll)
     assert not s.runner.run()
+    assert stale_deleted == [(USER, DEVICE)]
+    assert queued_timeouts == [pytest.approx(5.0)]
     assert not s.devices[queued_healthy] and not s.pushers[queued_healthy]
 
 
-def test_partial_batch_sub_budget_rotates_under_existing_gate_without_reacquiring(swept):
+def test_partial_batch_sub_budget_rotates_under_existing_gate_without_reacquiring(
+    swept, monkeypatch
+):
+    s = swept
+    assert s.runner.max_calls == 64
+    q1 = "@a00:tenant.test"
+    q2 = "@a01:tenant.test"
+    u3 = "@a02:tenant.test"
+    for user in (q1, q2, u3):
+        s.accounts[user] = True
+        s.rig.state.record_resweep(user)
+        s.rig.state.stamp_resweep(user)
+    many = [f"DEV{i:03}" for i in range(170)]
+    s.devices[q1] = set(many)
+    s.devices[q2] = {WEB}
+    s.pushers[q2] = {WEB}
+    s.control.now += 170
+    s.rig.state.keep_sweep_work(
+        {
+            "blocked": True,
+            "recovery": None,
+            "targets": [
+                {"kind": "resweep", "user": q1, "devices": many, "recorded_at": NOW},
+                {"kind": "resweep", "user": q2, "devices": [WEB], "recorded_at": NOW},
+            ],
+        }
+    )
+    clock = [0.0]
+    acquires_before_enroll = [0]
+    u3_started = [False]
+    real_gate = s.rig.state.member_gate
+    real_devices = s.rig.synapse.devices
+
+    class ContendedGate:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def acquire(self, *args, **kwargs):
+            acquired = self._inner.acquire(*args, **kwargs)
+            if acquired and not u3_started[0]:
+                acquires_before_enroll[0] += 1
+                if acquires_before_enroll[0] > 11:
+                    clock[0] = max(clock[0], 10.0)
+            return acquired
+
+        def release(self):
+            return self._inner.release()
+
+    def slow_u3_devices(user, **kwargs):
+        if user == u3:
+            u3_started[0] = True
+            clock[0] += 20.0
+        return real_devices(user, **kwargs)
+
+    monkeypatch.setattr("tenant_agent.exchange.monotonic", lambda: clock[0])
+    monkeypatch.setattr(s.rig.state, "member_gate", lambda: ContendedGate(real_gate()))
+    monkeypatch.setattr(s.rig.synapse, "devices", slow_u3_devices)
+    assert not s.runner.run()
+    # 1 gate acquisition in prepare() + 10 for batches 1..10 (30/32 calls); 0 extra acquire.
+    assert acquires_before_enroll[0] == 11
+    s.restart()
+    targets = s.rig.state.sweep_work()["targets"]
+    assert [t["user"] for t in targets[:2]] == [q2, q1]
+    assert targets[1]["offset"] == 160
+    clock[0] = 0.0
+    monkeypatch.setattr(s.rig.state, "member_gate", real_gate)
+    monkeypatch.setattr(s.rig.synapse, "devices", real_devices)
+    assert s.runner.run()
+    assert not s.devices[q2] and not s.pushers[q2]
+
+
+def test_partial_batch_deadline_expiry_during_offset_write_still_rotates(swept, monkeypatch):
     s = swept
     q1 = "@a00:tenant.test"
     q2 = "@a01:tenant.test"
@@ -1888,7 +1971,6 @@ def test_partial_batch_sub_budget_rotates_under_existing_gate_without_reacquirin
     s.devices[q2] = {WEB}
     s.pushers[q2] = {WEB}
     s.control.now += 170
-    s.runner.max_calls = 6
     s.rig.state.keep_sweep_work(
         {
             "blocked": True,
@@ -1899,8 +1981,77 @@ def test_partial_batch_sub_budget_rotates_under_existing_gate_without_reacquirin
             ],
         }
     )
+    clock = [0.0]
+    real_devices = s.rig.synapse.devices
+    real_keep = s.rig.state.keep_sweep_work
+
+    def timed_devices(user, **kwargs):
+        if user == q1 and clock[0] < 9.999:
+            clock[0] = 9.999
+        elif user == u3:
+            clock[0] += 10.0
+        return real_devices(user, **kwargs)
+
+    def delayed_keep(work):
+        real_keep(work)
+        if any(t.get("user") == q1 and t.get("offset") == 16 for t in work["targets"]):
+            clock[0] += 0.002
+
+    monkeypatch.setattr("tenant_agent.exchange.monotonic", lambda: clock[0])
+    monkeypatch.setattr(s.rig.synapse, "devices", timed_devices)
+    monkeypatch.setattr(s.rig.state, "keep_sweep_work", delayed_keep)
     assert not s.runner.run()
     s.restart()
     targets = s.rig.state.sweep_work()["targets"]
     assert [t["user"] for t in targets[:2]] == [q2, q1]
     assert targets[1]["offset"] == 16
+    clock[0] = 0.0
+    monkeypatch.setattr(s.rig.synapse, "devices", real_devices)
+    monkeypatch.setattr(s.rig.state, "keep_sweep_work", real_keep)
+    assert s.runner.run()
+    assert not s.devices[q2] and not s.pushers[q2]
+
+
+@pytest.mark.parametrize(
+    ("lead_remaining", "expected_cursor"),
+    [
+        (4.99, "@a01:tenant.test"),
+        (2.5, "@a01:tenant.test"),
+        (2.49, None),
+    ],
+)
+def test_enrollment_lead_slot_cursor_threshold_distinguishes_quarter_from_half_timeout(
+    swept, monkeypatch, lead_remaining, expected_cursor
+):
+    s = swept
+    bad = "@a01:tenant.test"
+    s.accounts[bad] = True
+    s.rig.state.record_resweep(bad)
+    s.rig.state.stamp_resweep(bad)
+    s.control.now += 170
+    s.runner.admin_call_timeout = 10.0
+    s.runner.pass_budget = 20.0
+    s.rig.state.keep_sweep_work({"blocked": True, "recovery": None, "targets": []})
+
+    clock = [0.0]
+    real_devices = s.rig.synapse.devices
+
+    def timed_bad_devices(user, **kwargs):
+        if user == bad:
+            clock[0] += kwargs.get("timeout", 0.0)
+        return real_devices(user, **kwargs)
+
+    monkeypatch.setattr(s.rig.synapse, "devices", timed_bad_devices)
+
+    def gated_monotonic():
+        # Hold clock at 0 until SweepPass initializes self.deadline = 20.0, then advance to
+        # leave exactly lead_remaining seconds at the start of enroll_resweeps.
+        if gated_monotonic.calls >= 1 and clock[0] < 20.0 - lead_remaining:
+            clock[0] = 20.0 - lead_remaining
+        gated_monotonic.calls += 1
+        return clock[0]
+
+    gated_monotonic.calls = 0
+    monkeypatch.setattr("tenant_agent.exchange.monotonic", gated_monotonic)
+    assert not s.runner.run()
+    assert s.rig.state.sweep_work().get("resweep_after") == expected_cursor

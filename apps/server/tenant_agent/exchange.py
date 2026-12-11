@@ -690,8 +690,12 @@ class _SweepPass:
             return not target["devices"]
 
         paced = kind != "stale"
-        if paced and self.calls + 3 > self.runner.max_calls:
-            raise _SweepPendingError
+        if paced and self.calls + 3 > self._call_limit:
+            raise (
+                _DrainBudgetError
+                if self._call_limit < self.runner.max_calls
+                else _SweepPendingError
+            )
         device = target["devices"][0]
         self.call(self.synapse.delete_device, user, device, paced=paced)
         if self.call(self.synapse.device, user, device, paced=paced) is not None:
@@ -765,6 +769,16 @@ class _SweepPass:
             self.state.complete_resweep(user, recorded_at=target["recorded_at"])
         return True
 
+    @staticmethod
+    def _next_batch_calls(target: dict[str, Any]) -> int:
+        if target["kind"] == "resweep":
+            if target["devices"][target.get("offset", 0) :]:
+                return 3
+            return 2 if target.get("before_release") else 1
+        if target["kind"] == "stale":
+            return 0
+        return 3 if target["devices"] else 0
+
     def drain(
         self,
         targets: list[dict[str, Any]],
@@ -780,13 +794,12 @@ class _SweepPass:
         try:
             for target in targets:
                 while True:
-                    if self.calls >= self._call_limit or monotonic() >= self._deadline:
+                    next_calls = self._next_batch_calls(target)
+                    calls_exhausted = next_calls > 0 and self.calls + next_calls > self._call_limit
+                    if calls_exhausted or monotonic() >= self._deadline:
                         if self._deadline < self.deadline and monotonic() < self.deadline:
                             return False
-                        if (
-                            self._call_limit < self.runner.max_calls
-                            and self.calls >= self._call_limit
-                        ):
+                        if self._call_limit < self.runner.max_calls and calls_exhausted:
                             return False
                         break
                     with ExitStack() as locks:
@@ -824,22 +837,24 @@ class _SweepPass:
                                 work["targets"].remove(target)
                         if completed and self.finish_if_clean(work):
                             return True
-                        sub_stop = not completed and (
-                            (self._deadline < self.deadline and monotonic() >= self._deadline)
-                            or (
-                                self._call_limit < self.runner.max_calls
-                                and self.calls >= self._call_limit
-                            )
-                        )
-                        if sub_stop and target in work["targets"]:
+                        if (
+                            not completed
+                            and target["kind"] != "stale"
+                            and target in work["targets"]
+                        ):
                             work["targets"].append(
                                 work["targets"].pop(work["targets"].index(target))
                             )
                         self.state.keep_sweep_work(work)
-                        if sub_stop:
-                            return False
                         if completed:
                             break
+                        next_calls = self._next_batch_calls(target)
+                        if (self._deadline < self.deadline and monotonic() >= self._deadline) or (
+                            self._call_limit < self.runner.max_calls
+                            and next_calls > 0
+                            and self.calls + next_calls > self._call_limit
+                        ):
+                            return False
             return False
         except _DrainBudgetError:
             return False
