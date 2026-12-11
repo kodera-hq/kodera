@@ -3,6 +3,7 @@ once, its stored result is replayed), the latest member set applied and the Matr
 exchange's durable records (ADR-0027)."""
 
 import contextlib
+import errno
 import hashlib
 import json
 import math
@@ -10,9 +11,10 @@ import os
 import re
 import threading
 import time
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
+from time import monotonic
 from typing import Any
 
 from .synapse import livekit_room
@@ -27,6 +29,11 @@ WATERMARK_RETENTION_S = 15 * 60  # longer than any admissible ID token
 RESWEEP_DELAY_S = 170  # the assertion's 150 s acceptance window plus the login's 20 s timeout
 
 
+class CutoffDeadlineError(Exception):
+    """A sign-out's budget ran out, or its caller stopped waiting, before its cutoff was
+    published: nothing further is written."""
+
+
 def _write(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_suffix(".tmp")
@@ -35,12 +42,18 @@ def _write(path: Path, value: Any) -> None:
     os.replace(temporary, path)  # atomic: a crash leaves the old file or the new one
 
 
-def _write_durable(path: Path, value: Any) -> None:
+def _write_durable(
+    path: Path, value: Any, *, before_replace: Callable[[], None] | None = None
+) -> None:
     """`_write` for the exchange's records, which must survive a power loss as well as a crash:
     the file is created owner-only, flushed to disk before the rename, and the rename is flushed
     with its directory. A consumed `jti` or a sign-out watermark lost to the page cache would
     readmit what it refused. The first write also flushes the new `exchange/` directory's entry
-    in the state directory, or a power loss could take the whole directory with it."""
+    in the state directory, or a power loss could take the whole directory with it.
+
+    `before_replace` runs once the temporary file is flushed, immediately before the rename: if
+    it raises, the temporary file is removed and nothing is published (a sign-out whose caller
+    stopped waiting during a stalled `fsync`)."""
     try:
         path.parent.mkdir(mode=0o700, parents=True)
     except FileExistsError:
@@ -60,6 +73,8 @@ def _write_durable(path: Path, value: Any) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
+        if before_replace is not None:
+            before_replace()
         os.replace(temporary, path)  # atomic: a crash leaves the old file or the new one
     except BaseException:
         temporary.unlink(missing_ok=True)
@@ -67,13 +82,23 @@ def _write_durable(path: Path, value: Any) -> None:
     _fsync_directory(path.parent)
 
 
+# A filesystem that cannot sync a directory says so with one of these; anything else (`EIO`,
+# `ENOSPC`, ...) is the storage failing, and a rename it never flushed may not survive power loss.
+_FSYNC_UNSUPPORTED = frozenset(
+    {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EBADF, errno.EROFS}
+)
+
+
 def _fsync_directory(path: Path) -> None:
-    with contextlib.suppress(OSError):  # best effort: not every filesystem syncs a directory
+    try:
         directory = os.open(path, os.O_RDONLY)
         try:
             os.fsync(directory)
         finally:
             os.close(directory)
+    except OSError as exc:
+        if exc.errno not in _FSYNC_UNSUPPORTED:
+            raise
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1574,15 +1599,63 @@ class State:
     def _exchange(self, name: str) -> Path:
         return self._dir / "exchange" / name
 
-    def _read_exchange(self, name: str) -> Any:
-        path = self._exchange(name)
-        return json.loads(path.read_text()) if path.exists() else None
+    @staticmethod
+    def _parse_bounded_json_int(token: str) -> int | None:
+        """Parse JSON integers that can fit in a finite float; ignore oversized tokens so one
+        corrupt entry does not trip `int_max_str_digits` across the whole ledger."""
+        if len(token.lstrip("-")) > 309:
+            return None
+        return int(token)
 
-    def _write_exchange(self, name: str, value: Any) -> None:
-        _write_durable(self._exchange(name), value)
+    def _read_exchange(self, name: str, *, parse_int: Callable[[str], Any] | None = None) -> Any:
+        path = self._exchange(name)
+        return json.loads(path.read_text(), parse_int=parse_int) if path.exists() else None
+
+    def _write_exchange(
+        self, name: str, value: Any, *, before_replace: Callable[[], None] | None = None
+    ) -> None:
+        if before_replace is None:
+            _write_durable(self._exchange(name), value)
+        else:
+            _write_durable(self._exchange(name), value, before_replace=before_replace)
+
+    def _sign_outs_in_flight(self, now: float) -> dict[str, dict[str, Any]]:
+        """The unexpired in-flight sign-out records (`key -> {sub, devices, exp}`). A file or an
+        entry that is not that shape (a hand edit, a partial restore) is read as absent, never as
+        an exception: no request then resumes from it. A read error still raises."""
+        try:
+            stored = self._read_exchange(
+                "sign_out_inflight.json", parse_int=self._parse_bounded_json_int
+            )
+        except (UnicodeDecodeError, ValueError, RecursionError):
+            return {}
+        if not isinstance(stored, dict):
+            return {}
+        records: dict[str, dict[str, Any]] = {}
+        for key, record in stored.items():
+            if not isinstance(record, dict):
+                continue
+            sub, devices, exp = record.get("sub"), record.get("devices"), record.get("exp")
+            if (
+                not isinstance(sub, str)
+                or not isinstance(devices, list)
+                or not all(isinstance(device, str) for device in devices)
+                or isinstance(exp, bool)
+                or not isinstance(exp, int | float)
+            ):
+                continue
+            try:
+                exp_value = float(exp)
+            except OverflowError:
+                continue
+            if not math.isfinite(exp_value) or exp_value <= now:
+                continue
+            records[key] = {"sub": sub, "devices": devices, "exp": exp_value}
+        return records
 
     def consume_jti(self, jti: str, exp: int, *, now: float | None = None) -> bool:
-        """Record `jti` as used until `exp` plus 60 s; `False` if it was already used. The record
+        """Record `jti` as used until `exp` plus 60 s; `False` if it was already used, or if a
+        sign-out under it is in flight (its own `jti` write may not have landed yet). The record
         is on disk before `True` is returned, so a restart still refuses it."""
         if not isinstance(jti, str) or not jti:
             raise ValueError("jti is required")
@@ -1593,7 +1666,7 @@ class State:
             now = time.time() if now is None else now
             stored = self._read_exchange("jti.json") or {}
             seen = {k: float(v) for k, v in stored.items() if float(v) > now}
-            if key in seen:
+            if key in seen or key in self._sign_outs_in_flight(now):
                 return False
             seen[key] = float(exp + JTI_RETENTION_S)
             self._write_exchange("jti.json", seen)
@@ -1614,6 +1687,113 @@ class State:
             for device in devices:
                 kept[device] = max(kept.get(device, now), now)
             self._write_exchange("watermarks.json", kept)
+
+    def record_sign_out_cutoff(
+        self,
+        jti: str,
+        exp: int,
+        device_ids: Iterable[str],
+        *,
+        sub: str = "",
+        now: float | None = None,
+        deadline: float | None = None,
+        cancelled: threading.Event | None = None,
+    ) -> bool:
+        """A sign-out's cutoff, as a resumable commit: the watermarks (as `write_watermarks`),
+        then an in-flight record of the request, then the consumed `jti`, then the in-flight
+        record's removal, each durable. `jti.json` keeps its `{digest: expiry}` shape for
+        `consume_jti`.
+
+        `False` (`replayed`, nothing written) when `jti` was already consumed or is reserved by
+        an in-flight record, except by an identical sign-out (same `sub` and devices) whose
+        commit was interrupted (a failed write or directory sync, a crash, a cancelled worker):
+        that one is completed and `True`, so its retry reaches Synapse. `admit` meanwhile sees
+        the in-flight record or the `jti` and refuses it.
+
+        With `deadline` (a `time.monotonic()` instant) or `cancelled`, the wait for the lock is
+        bounded, and both are checked before each publication and again immediately before each
+        rename: once either has passed, `CutoffDeadlineError` and nothing further is written. If
+        the in-flight record's removal fails, the record is written back (best effort) before the
+        error is raised, so the identical retry still resumes."""
+        if not isinstance(jti, str) or not jti:
+            raise ValueError("jti is required")
+        if not isinstance(exp, int) or isinstance(exp, bool):
+            raise ValueError("exp must be an integer")
+        if not isinstance(sub, str):
+            raise ValueError("sub must be a string")
+        devices = sorted(_device_id(d) for d in device_ids)
+        if not devices:
+            raise ValueError("a sign-out names at least one device")
+        key = _jti_key(jti)
+
+        def proceed() -> None:
+            if (cancelled is not None and cancelled.is_set()) or (
+                deadline is not None and monotonic() >= deadline
+            ):
+                raise CutoffDeadlineError("sign-out deadline exhausted")
+
+        proceed()
+        if deadline is None:
+            self._lock.acquire()
+        elif not self._lock.acquire(timeout=max(0.0, deadline - monotonic())):
+            raise CutoffDeadlineError("sign-out deadline exhausted")
+        try:
+            now = time.time() if now is None else now
+            stored_jti = self._read_exchange("jti.json") or {}
+            seen = {k: float(v) for k, v in stored_jti.items() if float(v) > now}
+            inflight = self._sign_outs_in_flight(now)
+            pending = inflight.get(key)
+            resuming = key in seen or pending is not None
+            if resuming and (
+                pending is None or pending["sub"] != sub or pending["devices"] != devices
+            ):
+                return False
+            proceed()
+            stored = self._read_exchange("watermarks.json") or {}
+            kept = {
+                d: float(at) for d, at in stored.items() if float(at) + WATERMARK_RETENTION_S > now
+            }
+            for device in devices:
+                kept[device] = max(kept.get(device, now), now)
+            self._write_exchange("watermarks.json", kept, before_replace=proceed)
+            if not resuming:
+                proceed()
+                inflight[key] = {
+                    "sub": sub,
+                    "devices": devices,
+                    "exp": float(exp + JTI_RETENTION_S),
+                }
+                self._write_exchange("sign_out_inflight.json", inflight, before_replace=proceed)
+            if key in seen:
+                # The `jti` was renamed into place; flush that rename before finishing.
+                _fsync_directory(self._exchange("jti.json").parent)
+            else:
+                proceed()
+                seen[key] = float(exp + JTI_RETENTION_S)
+                self._write_exchange("jti.json", seen, before_replace=proceed)
+            # Checked here too: a caller that stopped waiting leaves the record for its retry.
+            proceed()
+            cleared = {k: v for k, v in inflight.items() if k != key}
+            try:
+                self._write_exchange("sign_out_inflight.json", cleared, before_replace=proceed)
+            except OSError:
+                # The rename may have happened before the error (a directory sync after it):
+                # put the record back, so the identical retry still resumes. Best effort: the
+                # rename of the write-back is live even if its own directory sync fails.
+                with contextlib.suppress(OSError):
+                    self._write_exchange("sign_out_inflight.json", inflight)
+                raise
+            try:
+                proceed()
+            except CutoffDeadlineError:
+                # Caller timed out or cancelled while the final directory sync stalled:
+                # restore the saved intent under the lock so the identical retry resumes.
+                with contextlib.suppress(OSError):
+                    self._write_exchange("sign_out_inflight.json", inflight)
+                raise
+            return True
+        finally:
+            self._lock.release()
 
     def watermark(self, device_id: str, *, now: float | None = None) -> float | None:
         device = _device_id(device_id)
