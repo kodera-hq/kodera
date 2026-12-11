@@ -3,6 +3,7 @@ once, its stored result is replayed), the latest member set applied and the Matr
 exchange's durable records (ADR-0027)."""
 
 import contextlib
+import errno
 import hashlib
 import json
 import math
@@ -67,13 +68,23 @@ def _write_durable(path: Path, value: Any) -> None:
     _fsync_directory(path.parent)
 
 
+# A filesystem that cannot sync a directory says so with one of these; anything else (`EIO`,
+# `ENOSPC`, ...) is the storage failing, and a rename it never flushed may not survive power loss.
+_FSYNC_UNSUPPORTED = frozenset(
+    {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EBADF, errno.EROFS}
+)
+
+
 def _fsync_directory(path: Path) -> None:
-    with contextlib.suppress(OSError):  # best effort: not every filesystem syncs a directory
+    try:
         directory = os.open(path, os.O_RDONLY)
         try:
             os.fsync(directory)
         finally:
             os.close(directory)
+    except OSError as exc:
+        if exc.errno not in _FSYNC_UNSUPPORTED:
+            raise
 
 
 def _reject_duplicate_json_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
@@ -1614,6 +1625,39 @@ class State:
             for device in devices:
                 kept[device] = max(kept.get(device, now), now)
             self._write_exchange("watermarks.json", kept)
+
+    def record_sign_out_cutoff(
+        self, jti: str, exp: int, device_ids: Iterable[str], *, now: float | None = None
+    ) -> bool:
+        """A sign-out's cutoff: `False` if `jti` was already used, with nothing written; else the
+        watermarks (as `write_watermarks`) and then the consumed `jti`, both durable. Watermarks
+        come first: a crash or a disk error between the two writes leaves the devices cut off
+        while the `jti` stays unburnt, so a retry of the same request completes instead of
+        answering `replayed`."""
+        if not isinstance(jti, str) or not jti:
+            raise ValueError("jti is required")
+        if not isinstance(exp, int) or isinstance(exp, bool):
+            raise ValueError("exp must be an integer")
+        devices = [_device_id(d) for d in device_ids]
+        if not devices:
+            raise ValueError("a sign-out names at least one device")
+        key = _jti_key(jti)
+        with self._lock:
+            now = time.time() if now is None else now
+            stored_jti = self._read_exchange("jti.json") or {}
+            seen = {k: float(v) for k, v in stored_jti.items() if float(v) > now}
+            if key in seen:
+                return False
+            stored = self._read_exchange("watermarks.json") or {}
+            kept = {
+                d: float(at) for d, at in stored.items() if float(at) + WATERMARK_RETENTION_S > now
+            }
+            for device in devices:
+                kept[device] = max(kept.get(device, now), now)
+            self._write_exchange("watermarks.json", kept)
+            seen[key] = float(exp + JTI_RETENTION_S)
+            self._write_exchange("jti.json", seen)
+            return True
 
     def watermark(self, device_id: str, *, now: float | None = None) -> float | None:
         device = _device_id(device_id)
