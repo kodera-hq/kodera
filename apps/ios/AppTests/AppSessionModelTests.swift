@@ -606,6 +606,15 @@ final class AppSessionModelTests: XCTestCase {
             XCTAssertTrue(f.model.showsWorkspaceShell)
             f.model.openChannel(channel, organisationId: display.organisationId)
             XCTAssertNil(f.model.activeConversation)
+            XCTAssertTrue(f.model.canRetryChannels)
+            f.http.setMemberStatus(200)
+            f.model.retryChannels()
+            XCTAssertFalse(f.model.canRetryChannels)
+            XCTAssertEqual(f.model.member, .loading)
+            try await f.load("G1")
+            XCTAssertTrue(f.model.canRetryChannels)
+            XCTAssertEqual(f.model.presentationWorkspace, display)
+
         }
     }
 
@@ -640,9 +649,22 @@ final class AppSessionModelTests: XCTestCase {
             f.http.setMemberStatus(200)
             f.model.setForeground(false); f.model.setForeground(true)
             try await f.load("G1")
+            let display = try XCTUnwrap(f.model.presentationWorkspace)
+            let channel = try XCTUnwrap(display.uncategorisedChannels.first)
+            f.model.openChannel(channel, organisationId: display.organisationId)
+            XCTAssertNotNil(f.model.activeConversation)
+            var cleared = f.channels.state
+            cleared.presentationWorkspace = nil
+            cleared.presentationOrganisationName = nil
+            f.channels.onChange(cleared)
+            XCTAssertNil(f.model.activeConversation, "clearing display must close even a currently authorised conversation")
+            f.channels.onChange(f.channels.state)
+            f.model.openChannel(channel, organisationId: display.organisationId)
+            XCTAssertNotNil(f.model.activeConversation)
             f.model.selectOrganisation(id: "7a1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f", slug: "other")
             XCTAssertFalse(f.model.showsWorkspaceShell)
             XCTAssertNil(f.model.presentationWorkspace)
+            XCTAssertNil(f.model.activeConversation)
         }
     }
 

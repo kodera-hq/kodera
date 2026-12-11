@@ -29,7 +29,9 @@ struct SignedInView: View {
         ZStack {
             if !session.showsWorkspaceShell {
                 BlockingStateContainer(member: session.member, workspace: session.workspace,
-                                       onRetry: session.retryChannels, onSignOut: session.signOut)
+                                       readAttemptID: session.readAttemptID,
+                                       onRetry: session.retryChannels, onRetrySlow: session.retrySlowChannels,
+                                       onSignOut: session.signOut)
             } else if let activeConversation = session.activeConversation {
                 ChannelConversationView(
                     model: activeConversation,
@@ -358,19 +360,31 @@ struct SignedInView: View {
         UIAccessibility.post(notification: .announcement, argument: NSLocalizedString(key, comment: ""))
     }
 
+    private var isRefreshingWorkspace: Bool { session.member == .loading || session.workspace == .loading }
+    private var hasWorkspaceFailure: Bool {
+        if session.member == .unavailable(.coreUnavailable) { return true }
+        switch session.workspace {
+        case .unavailable, .targetUnavailable: return true
+        default: return false
+        }
+    }
+
     private var workspaceSection: some View {
         VStack(alignment: .leading, spacing: KoderaTokens.Space.s4) {
             Text("workspace.title").font(NativeTypography.heading).accessibilityAddTraits(.isHeader)
             Text("workspace.open_channel_hint").font(NativeTypography.caption).foregroundStyle(palette.ink2)
-            if session.workspace == .loading { ProgressView().accessibilityHidden(true) }
-            if let key = workspaceStatusKey {
-                Text(LocalizedStringKey(key)).foregroundStyle(palette.ink2)
-            }
-            if session.member == .unavailable(.coreUnavailable) {
-                Text("shell.blocked.unavailable_body").foregroundStyle(palette.ink2)
-            }
-            if session.workspace != session.presentationWorkspace.map(OrganisationChannelsLoader.Workspace.loaded) || session.member == .unavailable(.coreUnavailable) {
+            if isRefreshingWorkspace {
+                ProgressView().accessibilityHidden(true)
+            } else if hasWorkspaceFailure {
+                if let key = workspaceStatusKey {
+                    Text(LocalizedStringKey(key)).foregroundStyle(palette.ink2)
+                }
+                if session.member == .unavailable(.coreUnavailable) {
+                    Text("shell.blocked.unavailable_body").foregroundStyle(palette.ink2)
+                }
                 Button("session.retry", action: session.retryChannels).disabled(!session.canRetryChannels)
+            } else if let key = workspaceStatusKey {
+                Text(LocalizedStringKey(key)).foregroundStyle(palette.ink2)
             }
             if let snapshot = session.presentationWorkspace {
                 switch snapshot.setup.state {

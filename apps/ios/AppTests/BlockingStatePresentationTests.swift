@@ -58,4 +58,39 @@ final class BlockingStatePresentationTests: XCTestCase {
         }
         for state in [BlockingViewState.unavailable, .noWorkspace, .notReady, .failed] { XCTAssertTrue(state.isTerminal) }
     }
+    func testRetryAndForegroundAttemptsRestartBothLoadingBoundaries() {
+        var now: TimeInterval = 0
+        var progress = BlockingLoadingProgress()
+        var previous = BlockingReadAttempt(isLoading: true, readAttemptID: 1)
+        for attempt in [previous, BlockingReadAttempt(isLoading: true, readAttemptID: 2),
+                        BlockingReadAttempt(isLoading: false, readAttemptID: 3),
+                        BlockingReadAttempt(isLoading: true, readAttemptID: 4)] {
+            // A new attempt renders a tile before the replacement task starts, even if loading stayed true.
+            if attempt != previous { XCTAssertEqual(progress.elapsed(for: attempt), 0) }
+            progress.reset(for: attempt)
+            let clock = BlockingLoadingTimer(now: { now })
+            for (elapsed, expected): (TimeInterval, BlockingViewState) in [(0, .tile), (0.5, .loading), (6, .slow)] {
+                let start = now
+                now += elapsed
+                progress.advance(to: clock.elapsed, for: attempt)
+                XCTAssertEqual(BlockingViewState.presentation(member: .loading, workspace: .hidden,
+                    elapsedTime: progress.elapsed(for: attempt)), expected)
+                now = start
+            }
+            if previous != attempt {
+                progress.advance(to: 30, for: previous)
+                XCTAssertEqual(progress.elapsed(for: attempt), 6, "an obsolete timer changed the current attempt")
+            }
+            previous = attempt
+            now += 10
+        }
+    }
+
+    func testSlowAnnouncementUsesExplanationAndTerminalAnnouncementsUseTheirTitles() {
+        XCTAssertEqual(BlockingViewState.loading.announcementKey, "shell.blocked.loading")
+        XCTAssertEqual(BlockingViewState.slow.announcementKey, "shell.blocked.slow")
+        XCTAssertEqual(BlockingViewState.notReady.announcementKey, "shell.blocked.not_ready_title")
+        XCTAssertEqual(BlockingViewState.failed.announcementKey, "shell.blocked.failed_title")
+    }
+
 }

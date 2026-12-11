@@ -60,6 +60,7 @@ enum BlockingViewState: String, CaseIterable {
         case .noWorkspace, .notReady, .failed: "session.check_again"
         }
     }
+    var announcementKey: String? { self == .slow ? bodyKey : titleKey }
     var signOutKey: String { "session.sign_out" }
     var isTerminal: Bool { [.unavailable, .noWorkspace, .notReady, .failed].contains(self) }
 }
@@ -75,31 +76,55 @@ struct BlockingLoadingTimer {
     var elapsed: TimeInterval { max(0, now() - start) }
 }
 
+struct BlockingReadAttempt: Hashable {
+    let isLoading: Bool
+    let readAttemptID: UInt64
+}
+
+/// Keep a newly published attempt at the tile even before its task has started.
+struct BlockingLoadingProgress {
+    private var attempt: BlockingReadAttempt?
+    private var elapsed: TimeInterval = 0
+    mutating func reset(for attempt: BlockingReadAttempt) { self.attempt = attempt; elapsed = 0 }
+    mutating func advance(to elapsed: TimeInterval, for attempt: BlockingReadAttempt) {
+        guard self.attempt == attempt else { return }
+        self.elapsed = elapsed
+    }
+    func elapsed(for attempt: BlockingReadAttempt) -> TimeInterval { self.attempt == attempt ? elapsed : 0 }
+}
+
 @MainActor
 struct BlockingStateContainer: View {
     let member: OrganisationChannelsLoader.Member
     let workspace: OrganisationChannelsLoader.Workspace
+    let readAttemptID: UInt64
     let onRetry: () -> Void
+    let onRetrySlow: () -> Void
     let onSignOut: () -> Void
-    @State private var elapsed: TimeInterval = 0
+    @State private var progress = BlockingLoadingProgress()
 
-    private var isLoading: Bool {
-        member == .loading || (memberIsLoaded && (workspace == .hidden || workspace == .loading))
+    private var attempt: BlockingReadAttempt {
+        BlockingReadAttempt(isLoading: member == .loading || (memberIsLoaded && (workspace == .hidden || workspace == .loading)),
+                            readAttemptID: readAttemptID)
     }
     private var memberIsLoaded: Bool { if case .loaded = member { true } else { false } }
 
     var body: some View {
-        BlockingStateView(state: .presentation(member: member, workspace: workspace, elapsedTime: elapsed),
-                          onRetry: onRetry, onSignOut: onSignOut)
-            .task(id: isLoading) {
-                elapsed = 0
-                guard isLoading else { return }
+        let attempt = attempt
+        let state = BlockingViewState.presentation(member: member, workspace: workspace, elapsedTime: progress.elapsed(for: attempt))
+        BlockingStateView(state: state, onRetry: state == .slow ? onRetrySlow : onRetry, onSignOut: onSignOut)
+            .task(id: attempt) {
+                guard !Task.isCancelled else { return }
+                progress.reset(for: attempt)
+                guard attempt.isLoading else { return }
                 let timer = BlockingLoadingTimer()
                 do {
                     try await Task.sleep(for: .milliseconds(400))
-                    elapsed = max(0.4, timer.elapsed)
+                    try Task.checkCancellation()
+                    progress.advance(to: max(0.4, timer.elapsed), for: attempt)
                     try await Task.sleep(for: .seconds(max(0, 5 - timer.elapsed)))
-                    elapsed = max(5, timer.elapsed)
+                    try Task.checkCancellation()
+                    progress.advance(to: max(5, timer.elapsed), for: attempt)
                 } catch { return }
             }
     }
@@ -113,7 +138,7 @@ struct BlockingStateView: View {
     /// Read-only layout evidence for the fixed footer, in viewport coordinates.
     var onSignOutLayout: ((CGRect) -> Void)? = nil
     @Environment(\.colorScheme) private var colorScheme
-    @AccessibilityFocusState private var titleFocused: Bool
+    @AccessibilityFocusState private var focusedTitle: BlockingViewState?
 
     var body: some View {
         let palette = KoderaTokens.activePalette(for: colorScheme)
@@ -129,11 +154,12 @@ struct BlockingStateView: View {
                     Text(LocalizedStringKey(title))
                         .font(NativeTypography.title)
                         .accessibilityAddTraits(.isHeader)
-                        .accessibilityFocused($titleFocused)
+                        .id(state.isTerminal ? state : .loading)
+                        .accessibilityFocused($focusedTitle, equals: state)
                 }
                 if state == .loading { ProgressView().accessibilityHidden(true) }
                 if let body = state.bodyKey {
-                    Text(LocalizedStringKey(body)).font(NativeTypography.body).foregroundStyle(palette.ink2)
+                    Text(verbatim: NSLocalizedString(body, comment: "")).font(NativeTypography.body).foregroundStyle(palette.ink2)
                 }
                 if let action = state.actionKey {
                     Button(action: onRetry) {
@@ -172,16 +198,16 @@ struct BlockingStateView: View {
         .background(palette.page.ignoresSafeArea())
         .coordinateSpace(name: "blockingViewport")
         .task(id: state) {
-            titleFocused = false
-            guard let title = state.titleKey else { return }
+            focusedTitle = nil
+            guard let announcement = state.announcementKey else { return }
             if state.isTerminal {
                 // Moving focus reads the title. A second announcement would read it twice.
                 await Task.yield()
                 guard !Task.isCancelled else { return }
-                titleFocused = true
+                focusedTitle = state
             } else {
                 // Loading speaks once per transition and never takes the member's focus.
-                UIAccessibility.post(notification: .announcement, argument: NSLocalizedString(title, comment: ""))
+                UIAccessibility.post(notification: .announcement, argument: NSLocalizedString(announcement, comment: ""))
             }
         }
     }

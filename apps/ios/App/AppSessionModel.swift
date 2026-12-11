@@ -24,6 +24,7 @@ final class AppSessionModel: ObservableObject {
             }
         }
     }
+    @Published private(set) var readAttemptID: UInt64 = 0
     @Published private(set) var member: Member = .loading
     @Published private(set) var workspace: OrganisationChannelsLoader.Workspace = .hidden
     @Published private(set) var presentationWorkspace: WorkspaceSnapshot?
@@ -178,7 +179,9 @@ final class AppSessionModel: ObservableObject {
             self?.prepareProximity(renewUntil: deadline)
         }
         channels.onChange = { [weak self] state in
+            self?.readAttemptID = state.readAttemptID
             self?.presentationWorkspace = state.presentationWorkspace
+            if state.presentationWorkspace == nil { self?.closeChannel() }
             self?.presentationOrganisationName = state.presentationOrganisationName
             self?.member = state.member
             self?.workspace = state.workspace
@@ -307,9 +310,11 @@ final class AppSessionModel: ObservableObject {
     /// A sign-in runs and can still be cancelled.
     var canCancelSignIn: Bool { phase == .signingIn && signInAttempt != nil && !isCancellingSignIn }
     var canRetryChannels: Bool {
-        guard case .loaded = member else { return false }
+        guard showsWorkspaceShell || member == .unavailable(.coreUnavailable) || memberIsLoaded else { return false }
         return channels.canRetry
     }
+
+    private var memberIsLoaded: Bool { if case .loaded = member { true } else { false } }
 
     /// Launch: a reinstall's leftover Keychain item is wiped first, then the stored session is resumed
     /// with one silent refresh. A refused refresh has purged everything, and the member signs in again.
@@ -511,6 +516,7 @@ final class AppSessionModel: ObservableObject {
     func reloadMember() { channels.retry() }
     func checkMemberAgain() { channels.checkAgain() }
     func retryChannels() { channels.retry() }
+    func retrySlowChannels() { channels.retry(supersedingInFlight: true) }
     func selectOrganisation(id: String? = nil, slug: String? = nil) {
         proximityRadioSession.statusNote = ""
         resetProximity()

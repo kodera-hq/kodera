@@ -8,28 +8,29 @@ import XCTest
 @MainActor
 final class RootAppearanceSnapshotTests: XCTestCase {
     func testChannels() async throws {
-        let fixture = try RootAppearanceFixture(signedIn: true)
-        defer { fixture.cleanUp() }
-        await fixture.start()
-        try await assertVariants(fixture)
+        try await assertVariants(signedIn: true)
     }
 
     func testConversation() async throws {
-        let fixture = try RootAppearanceFixture(signedIn: true)
-        defer { fixture.cleanUp() }
-        await fixture.start()
-        try await fixture.openConversation()
-        try await assertVariants(fixture)
+        try await assertVariants(signedIn: true, showingConversation: true)
     }
 
-    private func assertVariants(_ fixture: RootAppearanceFixture, testName: String = #function) async throws {
+    private func assertVariants(signedIn: Bool, showingConversation: Bool = false,
+                                testName: String = #function) async throws {
         for variant in [("dark", UIUserInterfaceStyle.dark, UIContentSizeCategory.large),
                         ("light", .light, .large), ("large", .light, .accessibilityExtraLarge)] {
+            // A retiring window can deliver onDisappear after the next window appears.
+            // Each variant owns its session so that callback cannot background its replacement.
+            let fixture = try RootAppearanceFixture(signedIn: signedIn)
+            defer { fixture.cleanUp() }
+            await fixture.start()
+            if !signedIn { XCTAssertEqual(fixture.session.phase, .signedOut) }
             let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
             let previous = scene.windows.first(where: \.isKeyWindow)
             let window = UIWindow(windowScene: scene)
             window.overrideUserInterfaceStyle = variant.1
             let controller = UIHostingController(rootView: RootView(session: fixture.session)
+                .environment(\.scenePhase, .active)
                 .environment(\.locale, Locale(identifier: "en"))
                 .environment(\.dynamicTypeSize, variant.2 == .accessibilityExtraLarge ? .accessibility3 : .large))
             window.rootViewController = controller
@@ -43,6 +44,12 @@ final class RootAppearanceSnapshotTests: XCTestCase {
             // a run-loop turn. The synchronous SwiftUI strategy otherwise snapshots the parent trait.
             try await Task.sleep(for: .milliseconds(700))
             fixture.publishWorkspace()
+            // Root foreground entry can clear the presentation before this fixture republishes it.
+            // Open only after that boundary, as a member would from the visible channel list.
+            if showingConversation {
+                try await fixture.openConversation()
+                XCTAssertNotNil(fixture.session.activeConversation)
+            }
             try await Task.sleep(for: .milliseconds(200))
             XCTAssertEqual(controller.traitCollection.userInterfaceStyle, .dark)
             let format = UIGraphicsImageRendererFormat()
@@ -59,10 +66,6 @@ final class RootAppearanceSnapshotTests: XCTestCase {
     }
 
     func testEntry() async throws {
-        let fixture = try RootAppearanceFixture(signedIn: false)
-        defer { fixture.cleanUp() }
-        await fixture.start()
-        XCTAssertEqual(fixture.session.phase, .signedOut)
-        try await assertVariants(fixture)
+        try await assertVariants(signedIn: false)
     }
 }
