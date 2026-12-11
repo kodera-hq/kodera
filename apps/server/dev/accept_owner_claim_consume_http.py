@@ -64,6 +64,183 @@ BASELINES = {
 }
 
 
+# The first member set, recorded last in the claim's own transaction (ADR-0027 IC-4,
+# `apps.orgs.member_set_hooks.owner_claimed`): exactly the columns `emit_member_set` reads and
+# writes for a dedicated-realm organisation, with or without an enrolled agent. A row lock
+# (`SELECT ... FOR UPDATE`) needs one UPDATE column: the member head's is the revision the set
+# writes, the channel head's its revision, which this transaction never writes, and the
+# credential's `last_seen_at`, which every agent request already writes. Nothing grants a change
+# to a recorded set, a subject, a credential's state, secret or organisation, or a command's set,
+# credential or attempt.
+CONSUME_ENGINE_SELECT_COLUMNS = {
+    "engine_intents_head": (
+        "organisation_id",
+        "revision",
+        "refused_at",
+        "refused_problem",
+    ),
+    "engine_intents_channel_head": ("organisation_id", "revision"),
+    "engine_intents_credential": ("id", "organisation_id", "state"),
+    "engine_intents_member_set": (
+        "id",
+        "organisation_id",
+        "revision",
+        "active_subjects",
+        "inactive_subjects",
+        "released_subjects",
+        "erased_subjects",
+        "reason",
+        "unnamed_leavers",
+        "malformed_subjects",
+        "authority_revision",
+        "shared_authority_revision",
+        "created_at",
+    ),
+    "engine_intents_known_subject": ("organisation_id", "user_id", "subject", "erased_at"),
+    "engine_intents_command": (
+        "credential_id",
+        "state",
+        "member_set_id",
+        "channel_set_id",
+    ),
+}
+CONSUME_ENGINE_UPDATE_COLUMNS = {
+    "engine_intents_head": ("revision", "refused_at", "refused_problem"),
+    "engine_intents_channel_head": ("revision",),
+    "engine_intents_credential": ("last_seen_at",),
+    "engine_intents_command": ("state", "finished_at"),
+}
+CONSUME_ENGINE_INSERT_COLUMNS = {
+    "engine_intents_head": ("organisation_id", "revision"),
+    "engine_intents_channel_head": ("organisation_id", "revision"),
+    "engine_intents_known_subject": (
+        "id",
+        "organisation_id",
+        "user_id",
+        "subject",
+        "created_at",
+        "erased_at",
+    ),
+    "engine_intents_member_set": (
+        "id",
+        "organisation_id",
+        "revision",
+        "active_subjects",
+        "inactive_subjects",
+        "released_subjects",
+        "erased_subjects",
+        "reason",
+        "unnamed_leavers",
+        "malformed_subjects",
+        "authority_revision",
+        "shared_authority_revision",
+        "created_at",
+    ),
+    "engine_intents_command": (
+        "id",
+        "member_set_id",
+        "channel_set_id",
+        "credential_id",
+        "state",
+        "attempt",
+        "not_before",
+        "issued_at",
+        "dispatched_at",
+        "accepted_at",
+        "finished_at",
+        "error_code",
+        "artefacts",
+    ),
+}
+
+POLICY_ENGINE_SELECT_COLUMNS = {
+    "engine_intents_head": (
+        "organisation_id",
+        "revision",
+        "refused_at",
+        "refused_problem",
+    ),
+    "engine_intents_channel_head": ("organisation_id", "revision"),
+    "engine_intents_credential": ("id", "organisation_id", "state"),
+    "engine_intents_member_set": (
+        "id",
+        "organisation_id",
+        "revision",
+        "active_subjects",
+        "inactive_subjects",
+        "released_subjects",
+        "erased_subjects",
+        "reason",
+        "unnamed_leavers",
+        "malformed_subjects",
+        "authority_revision",
+        "shared_authority_revision",
+        "created_at",
+    ),
+    "engine_intents_known_subject": ("organisation_id", "user_id", "subject", "erased_at"),
+    "engine_intents_command": (
+        "credential_id",
+        "state",
+        "member_set_id",
+        "channel_set_id",
+    ),
+}
+POLICY_ENGINE_UPDATE_COLUMNS = {
+    "engine_intents_head": ("revision", "refused_at", "refused_problem"),
+    "engine_intents_channel_head": ("revision",),
+    "engine_intents_credential": ("last_seen_at",),
+    "engine_intents_command": ("state", "finished_at"),
+}
+POLICY_ENGINE_INSERT_COLUMNS = {
+    "engine_intents_head": ("organisation_id", "revision"),
+    "engine_intents_channel_head": ("organisation_id", "revision"),
+    "engine_intents_known_subject": (
+        "id",
+        "organisation_id",
+        "user_id",
+        "subject",
+        "created_at",
+        "erased_at",
+    ),
+    "engine_intents_member_set": (
+        "id",
+        "organisation_id",
+        "revision",
+        "active_subjects",
+        "inactive_subjects",
+        "released_subjects",
+        "erased_subjects",
+        "reason",
+        "unnamed_leavers",
+        "malformed_subjects",
+        "authority_revision",
+        "shared_authority_revision",
+        "created_at",
+    ),
+    "engine_intents_command": (
+        "id",
+        "member_set_id",
+        "channel_set_id",
+        "credential_id",
+        "state",
+        "attempt",
+        "not_before",
+        "issued_at",
+        "dispatched_at",
+        "accepted_at",
+        "finished_at",
+        "error_code",
+        "artefacts",
+    ),
+}
+
+# The emitter creates both heads with this one statement each, outside the ORM, before it locks them.
+ENGINE_HEAD_INSERT = (
+    "INSERT INTO {} (organisation_id, revision) VALUES (%s, 0) "
+    "ON CONFLICT (organisation_id) DO NOTHING"
+)
+ENGINE_HEADS = ("engine_intents_head", "engine_intents_channel_head")
+
 CONSUME_SELECT_COLUMNS = {
     "identity_user": ("id", "email", "display_name", "enabled", "deleted_at"),
     "identity_identity": (
@@ -87,6 +264,8 @@ CONSUME_SELECT_COLUMNS = {
         "deleted_at",
         "owner_guard_revision",
         "authority_revision",
+        "shared_realm",
+        "is_default_community",
     ),
     "orgs_membership": (
         "id",
@@ -96,6 +275,8 @@ CONSUME_SELECT_COLUMNS = {
         "state",
         "accepted_at",
         "deleted_at",
+        "created_at",
+        "updated_at",
     ),
     "orgs_ownerbinding": ("identity_id", "organisation_id", "issuer"),
     "orgs_ownerclaim": (
@@ -126,6 +307,7 @@ CONSUME_SELECT_COLUMNS = {
         "job_id",
         "created_at",
     ),
+    **CONSUME_ENGINE_SELECT_COLUMNS,
 }
 
 
@@ -143,6 +325,7 @@ CONSUME_UPDATE_COLUMNS = {
         "membership_id",
     ),
     "orgs_slugreservation": ("state", "protected_at", "updated_at"),
+    **CONSUME_ENGINE_UPDATE_COLUMNS,
 }
 
 
@@ -190,6 +373,7 @@ CONSUME_INSERT_COLUMNS = {
         "etag",
         "job_id",
     ),
+    **CONSUME_ENGINE_INSERT_COLUMNS,
 }
 
 
@@ -216,6 +400,8 @@ ROLE_POLICY_SELECT = {
         "deleted_at",
         "owner_guard_revision",
         "authority_revision",
+        "shared_realm",
+        "is_default_community",
     ),
     "orgs_membership": (
         "id",
@@ -225,6 +411,8 @@ ROLE_POLICY_SELECT = {
         "state",
         "accepted_at",
         "deleted_at",
+        "created_at",
+        "updated_at",
     ),
     "orgs_ownerbinding": ("identity_id", "organisation_id", "issuer"),
     "orgs_ownerclaim": (
@@ -255,6 +443,7 @@ ROLE_POLICY_SELECT = {
         "job_id",
         "created_at",
     ),
+    **POLICY_ENGINE_SELECT_COLUMNS,
 }
 
 
@@ -272,6 +461,7 @@ ROLE_POLICY_UPDATE = {
         "membership_id",
     ),
     "orgs_slugreservation": ("state", "protected_at", "updated_at"),
+    **POLICY_ENGINE_UPDATE_COLUMNS,
 }
 
 
@@ -319,6 +509,7 @@ ROLE_POLICY_INSERT = {
         "etag",
         "job_id",
     ),
+    **POLICY_ENGINE_INSERT_COLUMNS,
 }
 
 
@@ -493,6 +684,11 @@ ROLE_RETURNING = {
     "orgs_membership": (),
     "audit_auditevent": ("occurred_at", "metadata"),
     "idempotency_record": ("created_at",),
+    "engine_intents_head": (),
+    "engine_intents_channel_head": (),
+    "engine_intents_known_subject": (),
+    "engine_intents_member_set": ("unnamed_leavers", "malformed_subjects"),
+    "engine_intents_command": (),
 }
 
 
@@ -538,11 +734,23 @@ def image_source_boundary(root):
 
 
 def insert_shape_capture(records):
-    """Only three source-derived INSERT shapes, after actual driver success; never parameters."""
+    """Only source-derived INSERT shapes, after actual driver success; never parameters."""
 
     def capture(execute, statement, parameters, many, context):
         result = execute(statement, parameters, many, context)
         if not statement.startswith("INSERT INTO "):
+            return result
+        head = next((t for t in ENGINE_HEADS if statement == ENGINE_HEAD_INSERT.format(t)), None)
+        if head is not None:
+            require(not many and head in ROLE_POLICY_INSERT, "consume INSERT shape refused")
+            records.append(
+                {
+                    "table": head,
+                    "insert_columns": list(ROLE_POLICY_INSERT[head]),
+                    "returning_columns": [],
+                    "compiled_default_keyword": False,
+                }
+            )
             return result
         match = re.fullmatch(
             r'INSERT INTO "([a-z_]+)" \(([^)]+)\) VALUES (.+?)(?: RETURNING (.+))?', statement
@@ -584,9 +792,22 @@ def insert_shape_capture(records):
     return capture
 
 
-def assert_insert_shapes(records):
-    require(len(records) == 5, "consume INSERT inventory refused")
-    expected = {"orgs_membership": 1, "audit_auditevent": 3, "idempotency_record": 1}
+def assert_insert_shapes(records, *, agents=0):
+    """The claim's exact inserts: its membership, its three audit rows and the first member set's
+    (ADR-0027 IC-4: both heads, the owner's subject, the set, its audit row and one command per
+    enrolled agent), then its receipt."""
+    require(type(agents) is int and 0 <= agents <= 1, "consume INSERT inventory refused")
+    expected = {
+        "orgs_membership": 1,
+        "audit_auditevent": 4,
+        "idempotency_record": 1,
+        "engine_intents_head": 1,
+        "engine_intents_channel_head": 1,
+        "engine_intents_known_subject": 1,
+        "engine_intents_member_set": 1,
+        "engine_intents_command": agents,
+    }
+    require(len(records) == sum(expected.values()), "consume INSERT inventory refused")
     require(
         {table: sum(row.get("table") == table for row in records) for table in expected}
         == expected,
@@ -1075,6 +1296,7 @@ def qualify_consume_http():
                         "owner_claim.consumed",
                         "membership.created",
                         "organisation.activated",
+                        "engine_member_set.issued",
                     ):
                         cursor.execute(
                             "SELECT count(*) FROM audit_auditevent WHERE organisation_id=%s AND action=%s",

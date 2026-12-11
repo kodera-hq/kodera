@@ -32,6 +32,7 @@ from services.identity.access_tokens import (
     recent_authentication_horizon,
 )
 
+from . import member_set_hooks
 from .claim_readiness import database_now
 from .claim_tokens import claim_id_for_token, verify_claim_secret
 from .models import Membership, Organisation, OwnerClaim, SlugReservation
@@ -391,6 +392,9 @@ class Consumption:
                     actor_id=self.principal.identity_id,
                     request_id=self.request_id,
                 )
+            # Last, as every membership change's hook: the first member set, listing the owner
+            # active, commits or rolls back with the claim (ADR-0027 IC-4).
+            member_set_hooks.owner_claimed(organisation_id=self.principal.organisation_id)
             return ConsumedResult(
                 self.held.organisation,
                 membership.id,
