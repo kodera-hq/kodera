@@ -9,7 +9,6 @@ import io.kodera.android.client.ProximityBrokerPeer
 import io.kodera.android.client.ObservedProximityToken
 import io.kodera.android.client.WorkspaceState
 import io.kodera.android.client.WorkspaceSetupState
-import io.kodera.android.proximity.DiscoveredProximityPeer
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.Future
 import java.util.concurrent.FutureTask
@@ -22,6 +21,7 @@ import android.os.Looper
 import android.os.Build
 import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.kodera.android.DevelopmentBuild
@@ -119,13 +119,17 @@ sealed interface MemberState {
     }
 }
 
-/** UI state holds only the current authorised snapshot, never a last-good cache. */
+/** Only Loaded grants workspace authority; retained presentation is display-only. */
 sealed interface WorkspaceViewState {
     /** Waiting for /me, not in the foreground, or no signed-in member: no second loading announcement. */
     data object Hidden : WorkspaceViewState
     data object Loading : WorkspaceViewState
-    data class Loaded(val snapshot: WorkspaceSnapshot) : WorkspaceViewState
-    data class Unavailable(@param:StringRes val message: Int) : WorkspaceViewState
+    /** A successful member read did not resolve exactly one selected organisation. */
+    data object TargetUnavailable : WorkspaceViewState
+    data class Loaded(val snapshot: WorkspaceSnapshot, val shellWasVisible: Boolean = false) : WorkspaceViewState
+    /** Display-only names and order; this is deliberately never Loaded authority. */
+    data class Rereading(val presentation: ShellPresentation) : WorkspaceViewState
+    data class Unavailable(@param:StringRes val message: Int, val presentation: ShellPresentation? = null) : WorkspaceViewState
 
     companion object {
         internal fun of(failure: WorkspaceFailure): WorkspaceViewState = Unavailable(when (failure) {
@@ -214,6 +218,8 @@ class SessionController internal constructor(
     @Volatile private var activeMatrixSession: PersistedMatrixSession? = null
     private val _isForeground = MutableStateFlow(false)
     val isForeground: StateFlow<Boolean> = _isForeground.asStateFlow()
+    var readAttemptId by mutableLongStateOf(0L)
+        private set
     private var readTicket = Any()
     private var targetOrganisation: String? = null
     private var loading = false
@@ -285,6 +291,8 @@ class SessionController internal constructor(
         voluntaryProximityController?.updateStatusNote("")
         preferredOrganisationId = organisationId
         preferredOrganisationSlug = slug
+        invalidateRead(retainPresentation = false)
+        closeChannel()
         if (phase is SessionPhase.SignedIn) loadMember(refreshFirst = false)
     }
 
@@ -497,6 +505,12 @@ class SessionController internal constructor(
         if (!closed && !loading && phase is SessionPhase.SignedIn) loadMember(refreshFirst = false)
     }
 
+    /** Explicit retry supersedes either in-flight read; its late answer cannot publish. */
+    fun retryMember() {
+        requireMain()
+        if (!closed && resumed && phase is SessionPhase.SignedIn) loadMember(refreshFirst = true)
+    }
+
     /**
      * Explicit Check again from the no-organisation state. Foreground entry has its own single chain.
      * A current chain suppresses repeated taps, and no answer calls this, so it never loops.
@@ -539,7 +553,8 @@ class SessionController internal constructor(
         if (!closed && resumed && !loading && phase is SessionPhase.SignedIn) loadMember(refreshFirst = false)
     }
 
-    private fun invalidateRead() {
+    private fun invalidateRead(retainPresentation: Boolean = true) {
+        val presentation = if (retainPresentation) shellPresentation(member, workspace) else null
         stopProximityRun()
         proximityPermissionPause = null
         proximityScope = null
@@ -552,9 +567,10 @@ class SessionController internal constructor(
         activateAfterProximityConsent = false
         voluntaryProximityController?.clearProvisioning()
         readTicket = Any()
+        readAttemptId++
         targetOrganisation = null
         loading = false
-        workspace = WorkspaceViewState.Hidden
+        workspace = presentation?.let(WorkspaceViewState::Rereading) ?: WorkspaceViewState.Hidden
     }
 
     fun signOut() {
@@ -575,7 +591,7 @@ class SessionController internal constructor(
         activeVaultOrganisationId = null
         generation = null
         val retiringFence = rotateSessionFence()
-        invalidateRead()
+        invalidateRead(retainPresentation = false)
         endCore()
         phase = SessionPhase.SignedOut
         member = MemberState.Loading
@@ -636,7 +652,7 @@ class SessionController internal constructor(
             activeVaultOrganisationId = null
             generation = null
             val retiringFence = rotateSessionFence()
-            invalidateRead()
+            invalidateRead(retainPresentation = false)
             endCore()
             if (phase is SessionPhase.SignedIn) member = MemberState.CoreUnavailable
             if (matrixToClose != null || rustSessionVault != null || sessionStateDir != null) {
@@ -668,7 +684,7 @@ class SessionController internal constructor(
         activeVaultOrganisationId = null
         generation = null
         val retiringFence = rotateSessionFence()
-        invalidateRead()
+        invalidateRead(retainPresentation = false)
         endCore()
         phase = SessionPhase.SignedOut
         member = MemberState.Loading
@@ -696,7 +712,7 @@ class SessionController internal constructor(
         // Same-owner rebuilds retain unsent rows and push registration. endCore closes child
         // conversation fences; invalidateRead below separately retires previous member reads.
         if (generation !== accepted) rotateSessionFence()
-        invalidateRead()
+        invalidateRead(retainPresentation = false)
         generation = accepted
         endCore()
         core = coreClients(accepted)
@@ -732,7 +748,10 @@ class SessionController internal constructor(
                             preferredOrganisationId = preferredOrganisationId,
                             preferredSlug = preferredOrganisationSlug,
                         )
-                        if (activeMemberProfile?.id?.let { it != outcome.profile.id } == true) {
+                        val previous = activeMemberOrganisation
+                        if ((previous != null && previous.id != organisation?.id) ||
+                            activeMemberProfile?.id?.let { it != outcome.profile.id } == true) {
+                            workspace = WorkspaceViewState.Hidden
                             rotateSessionFence()
                             closeChannel()
                         }
@@ -741,7 +760,7 @@ class SessionController internal constructor(
                         configureSessionCoordinators(organisation?.id)
                         member = MemberState.Loaded(outcome.profile.displayName ?: outcome.profile.email, organisation?.name)
                         if (resumed) {
-                            if (organisation == null) workspace = WorkspaceViewState.Unavailable(R.string.workspace_unavailable)
+                            if (organisation == null) workspace = WorkspaceViewState.TargetUnavailable
                             else {
                                 targetOrganisation = organisation.id
                                 loadWorkspace(PublicationBinding(ownerGeneration, ticket, organisation.id, clients.requester), clients.workspace)
@@ -754,10 +773,16 @@ class SessionController internal constructor(
                     is MeOutcome.Unavailable -> {
                         if (outcome.failure == MeFailure.Forbidden) {
                             activeMemberOrganisation = null
+                            workspace = WorkspaceViewState.Hidden
+                            closeChannel()
                             configureSessionCoordinators(null)
                         }
                         member = MemberState.of(outcome.failure)
                     }
+                }
+                if (member == MemberState.CoreUnavailable) {
+                    workspace = WorkspaceViewState.Unavailable(R.string.workspace_service_unavailable,
+                        shellPresentation(member, workspace))
                 }
             }
         }
@@ -768,7 +793,7 @@ class SessionController internal constructor(
 
     private fun loadWorkspace(binding: PublicationBinding, client: CoreWorkspaceClient) {
         loading = true
-        workspace = WorkspaceViewState.Loading
+        workspace = shellPresentation(member, workspace)?.let(WorkspaceViewState::Rereading) ?: WorkspaceViewState.Loading
         workers.execute {
             val outcome = fetchWorkspace(client, binding.organisation)
             main.execute { workspaceAnswered(binding, outcome) }
@@ -796,26 +821,13 @@ class SessionController internal constructor(
         return (snapshot.uncategorisedChannels + snapshot.categories.flatMap { it.channels })
             .filter { it.lifecycle == WorkspaceChannelLifecycle.ACTIVE }
     }
-    val proximityTextChannel: WorkspaceChannel? get() {
-        val text = proximityChannels.filter { it.kind == ChannelKind.TEXT }
-        return text.firstOrNull { it.name.equals("proximity", ignoreCase = true) } ?: text.firstOrNull()
+    val proximityTextChannel: WorkspaceChannel? get() = proximityChannels.firstOrNull {
+        it.kind == ChannelKind.TEXT && it.name.equals("proximity", ignoreCase = true)
     }
-    val proximityAudioChannel: WorkspaceChannel? get() = proximityChannels.firstOrNull { it.kind == ChannelKind.AUDIO }
 
-    fun openProximityThread(peer: DiscoveredProximityPeer) {
+    fun openProximityChannel() {
         requireMain()
-        val radio = voluntaryProximityController ?: return
-        if (!radio.isSessionActive || radio.peers.none { it.id == peer.id }) return
         val channel = proximityTextChannel ?: return
-        val organisation = (workspace as? WorkspaceViewState.Loaded)?.snapshot?.organisationId ?: return
-        openChannel(channel, organisation)
-    }
-
-    fun startProximityCall(peer: DiscoveredProximityPeer) {
-        requireMain()
-        val radio = voluntaryProximityController ?: return
-        if (!radio.isSessionActive || radio.peers.none { it.id == peer.id }) return
-        val channel = proximityAudioChannel ?: return
         val organisation = (workspace as? WorkspaceViewState.Loaded)?.snapshot?.organisationId ?: return
         openChannel(channel, organisation)
     }
@@ -1307,16 +1319,25 @@ class SessionController internal constructor(
     private fun workspaceAnswered(binding: PublicationBinding, outcome: WorkspaceOutcome) {
         if (!isCurrentPublication(binding)) return
         loading = false
+        val presentation = shellPresentation(member, workspace)
         workspace = when (outcome) {
             is WorkspaceOutcome.Loaded -> if (outcome.workspace.organisationId == binding.organisation)
-                WorkspaceViewState.Loaded(outcome.workspace)
+                WorkspaceViewState.Loaded(outcome.workspace,
+                    shellWasVisible = presentation != null && outcome.workspace.state == WorkspaceState.INITIALISED &&
+                        outcome.workspace.setup.state != WorkspaceSetupState.READY)
+                // A wrong-organisation response fails closed, including the retained shell (R4).
                 else WorkspaceViewState.Unavailable(R.string.workspace_invalid_response)
-            is WorkspaceOutcome.Unavailable -> WorkspaceViewState.of(outcome.failure)
+            is WorkspaceOutcome.Unavailable -> {
+                val state = WorkspaceViewState.of(outcome.failure) as WorkspaceViewState.Unavailable
+                if (outcome.failure == WorkspaceFailure.Forbidden || outcome.failure == WorkspaceFailure.NotFound) state
+                else state.copy(presentation = presentation)
+            }
             WorkspaceOutcome.SignedOut -> {
-                if (service?.isSignedIn == true) WorkspaceViewState.Unavailable(R.string.workspace_service_unavailable)
+                if (service?.isSignedIn == true) WorkspaceViewState.Unavailable(R.string.workspace_service_unavailable, presentation)
                 else { leaveEndedSession(); WorkspaceViewState.Hidden }
             }
         }
+        if ((workspace as? WorkspaceViewState.Loaded)?.snapshot?.state == WorkspaceState.NOT_INITIALISED) closeChannel()
         val nextWorkspace = (workspace as? WorkspaceViewState.Loaded)?.snapshot
         val nextKey = nextWorkspace?.let { "${it.organisationId}:${it.id}" }
         if (nextKey != null && nextKey != loadedWorkspaceKey) {
@@ -1347,7 +1368,10 @@ class SessionController internal constructor(
         requireMain()
         if (closed || phase !is SessionPhase.SignedIn || member !is MemberState.Loaded) return
         val snapshot = (workspace as? WorkspaceViewState.Loaded)?.snapshot ?: return
-        if (snapshot.organisationId != organisationId) return
+        if (snapshot.organisationId != organisationId || snapshot.state != WorkspaceState.INITIALISED ||
+            snapshot.setup.state != WorkspaceSetupState.READY) return
+        val visible = snapshot.uncategorisedChannels + snapshot.categories.flatMap { it.channels }
+        if (visible.none { it == channel && it.lifecycle == WorkspaceChannelLifecycle.ACTIVE }) return
         val scope = ChannelConversationScope.fromChannel(organisationId, channel) ?: return
         closeChannel()
         val conversationFence = SessionFence()
@@ -1549,7 +1573,7 @@ class SessionController internal constructor(
                                     val owner = generation
                                     generation = null
                                     rotateSessionFence()
-                                    invalidateRead()
+                                    invalidateRead(retainPresentation = false)
                                     endCore()
                                     phase = SessionPhase.SignedOut
                                     member = MemberState.Loading
@@ -1738,7 +1762,7 @@ class SessionController internal constructor(
         activeMemberOrganisation = null
         activeVaultOrganisationId = null
         rotateSessionFence()
-        invalidateRead()
+        invalidateRead(retainPresentation = false)
         endCore()
         telecomCoordinator.stop()
         proximityV2Controller.close()

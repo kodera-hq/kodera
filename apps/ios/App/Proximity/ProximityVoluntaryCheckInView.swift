@@ -87,13 +87,12 @@ struct ProximityVoluntaryCheckInView: View {
     var canPrepare = false
     var preparationErrorKey: String? = nil
     var statusNoteIsShared = false
-    var onOpenEphemeralThread: ((DiscoveredProximityPeer) -> Void)?
-    var onStartDirectCall: ((DiscoveredProximityPeer) -> Void)?
-    var textChannelLabel: String? = nil
-    var audioChannelLabel: String? = nil
+    var onOpenProximity: (() -> Void)? = nil
     /// A host that keeps this view in a tab clears provisioning itself when the whole shell goes away:
     /// switching tabs is not leaving.
     var clearsProvisioningOnDisappear = true
+    /// A deterministic still radar for local visual witnesses; nil follows the system setting.
+    var reduceMotionOverride: Bool? = nil
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
@@ -111,6 +110,15 @@ struct ProximityVoluntaryCheckInView: View {
             sessionControls
             statusMessages
             peerRadarList
+            if let onOpenProximity {
+                Button(action: onOpenProximity) {
+                    Label("proximity.voluntary_open_thread", systemImage: "bubble.left.and.bubble.right")
+                        .font(NativeTypography.emphasis)
+                        .foregroundStyle(palette.accentInk)
+                        .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
+                }
+                .buttonStyle(.bordered)
+            }
         }
         .foregroundStyle(palette.ink)
         .padding(KoderaTokens.Space.s5)
@@ -165,7 +173,8 @@ struct ProximityVoluntaryCheckInView: View {
                     liveBadge
                 }
             }
-            ProximityRadarBeacon(isActive: session.isSessionActive, peerCount: session.peers.count, palette: palette)
+            ProximityRadarBeacon(isActive: session.isSessionActive, peerCount: session.peers.count, palette: palette,
+                                 reduceMotionOverride: reduceMotionOverride)
                 .frame(maxWidth: .infinity)
             Text(LocalizedStringKey(ProximityVoluntaryPresentation.badgeKey(isSessionActive: session.isSessionActive)))
                 .font(NativeTypography.caption)
@@ -377,43 +386,7 @@ struct ProximityVoluntaryCheckInView: View {
                 Spacer(minLength: 0)
             }
             .accessibilityElement(children: .combine)
-            HStack(spacing: KoderaTokens.Space.s2) {
-                Button {
-                    onOpenEphemeralThread?(peer)
-                } label: {
-                    HStack(spacing: KoderaTokens.Space.s1) {
-                        Image(systemName: "bubble.left.and.bubble.right")
-                        if let textChannelLabel {
-                            Text(verbatim: textChannelLabel)
-                        } else {
-                            Text("proximity.voluntary_open_thread")
-                        }
-                    }
-                    .font(NativeTypography.caption)
-                    .foregroundStyle(palette.accentInk)
-                    .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s10)
-                }
-                .buttonStyle(.bordered)
-                .disabled(onOpenEphemeralThread == nil)
 
-                Button {
-                    onStartDirectCall?(peer)
-                } label: {
-                    HStack(spacing: KoderaTokens.Space.s1) {
-                        Image(systemName: "phone")
-                        if let audioChannelLabel {
-                            Text(verbatim: audioChannelLabel)
-                        } else {
-                            Text("proximity.voluntary_start_call")
-                        }
-                    }
-                    .font(NativeTypography.caption)
-                    .foregroundStyle(palette.accentInk)
-                    .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s10)
-                }
-                .buttonStyle(.bordered)
-                .disabled(onStartDirectCall == nil)
-            }
         }
         .padding(KoderaTokens.Space.s3)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -451,6 +424,7 @@ private struct ProximityRadarBeacon: View {
     let isActive: Bool
     let peerCount: Int
     let palette: KoderaTokens.Palette
+    var reduceMotionOverride: Bool? = nil
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private static let ringCount = 3
@@ -458,7 +432,7 @@ private struct ProximityRadarBeacon: View {
     private var coreDiameter: CGFloat { KoderaTokens.Space.s12 + KoderaTokens.Space.s2 }
 
     var body: some View {
-        let period = ProximityVoluntaryPresentation.pulsePeriod(isSessionActive: isActive, reduceMotion: reduceMotion)
+        let period = ProximityVoluntaryPresentation.pulsePeriod(isSessionActive: isActive, reduceMotion: reduceMotionOverride ?? reduceMotion)
         TimelineView(.animation(minimumInterval: nil, paused: period == nil)) { context in
             let phase = period.map { context.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: $0) / $0 }
             ZStack {

@@ -24,8 +24,12 @@ final class AppSessionModel: ObservableObject {
             }
         }
     }
+    @Published private(set) var readAttemptID: UInt64 = 0
     @Published private(set) var member: Member = .loading
     @Published private(set) var workspace: OrganisationChannelsLoader.Workspace = .hidden
+    @Published private(set) var presentationWorkspace: WorkspaceSnapshot?
+    @Published private(set) var presentationOrganisationName: String?
+    var showsWorkspaceShell: Bool { presentationWorkspace != nil }
     private let channels: OrganisationChannelsLoader
     /// Why the last attempt did not end signed in, as a catalogue key.
     @Published private(set) var noticeKey: String?
@@ -101,6 +105,8 @@ final class AppSessionModel: ObservableObject {
         // client that still holds it sends nothing more, so no bearer outlives the session that owned it.
         didSet {
             if let left = oldValue?.requester, left !== core?.requester {
+                presentationWorkspace = nil
+                presentationOrganisationName = nil
                 left.invalidate()
                 rotateSessionFence()
                 loadedWorkspaceKey = nil
@@ -173,6 +179,10 @@ final class AppSessionModel: ObservableObject {
             self?.prepareProximity(renewUntil: deadline)
         }
         channels.onChange = { [weak self] state in
+            self?.readAttemptID = state.readAttemptID
+            self?.presentationWorkspace = state.presentationWorkspace
+            if state.presentationWorkspace == nil { self?.closeChannel() }
+            self?.presentationOrganisationName = state.presentationOrganisationName
             self?.member = state.member
             self?.workspace = state.workspace
             if let self, case let .loaded(snapshot) = state.workspace {
@@ -300,9 +310,11 @@ final class AppSessionModel: ObservableObject {
     /// A sign-in runs and can still be cancelled.
     var canCancelSignIn: Bool { phase == .signingIn && signInAttempt != nil && !isCancellingSignIn }
     var canRetryChannels: Bool {
-        guard case .loaded = member else { return false }
+        guard showsWorkspaceShell || member == .unavailable(.coreUnavailable) || memberIsLoaded else { return false }
         return channels.canRetry
     }
+
+    private var memberIsLoaded: Bool { if case .loaded = member { true } else { false } }
 
     /// Launch: a reinstall's leftover Keychain item is wiped first, then the stored session is resumed
     /// with one silent refresh. A refused refresh has purged everything, and the member signs in again.
@@ -504,6 +516,7 @@ final class AppSessionModel: ObservableObject {
     func reloadMember() { channels.retry() }
     func checkMemberAgain() { channels.checkAgain() }
     func retryChannels() { channels.retry() }
+    func retrySlowChannels() { channels.retry(supersedingInFlight: true) }
     func selectOrganisation(id: String? = nil, slug: String? = nil) {
         proximityRadioSession.statusNote = ""
         resetProximity()
@@ -714,22 +727,11 @@ final class AppSessionModel: ObservableObject {
         guard case let .loaded(snapshot) = workspace else { return nil }
         let activeText = (snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels))
             .filter { $0.lifecycle == .active && $0.kind == .text }
-        return activeText.first(where: { $0.name.lowercased() == "proximity" }) ?? activeText.first
+        return activeText.first(where: { $0.name.lowercased() == "proximity" })
     }
 
-    var proximityAudioChannel: WorkspaceChannel? {
-        guard case let .loaded(snapshot) = workspace else { return nil }
-        return (snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels))
-            .first(where: { $0.lifecycle == .active && $0.kind == .audio })
-    }
-
-    func openProximityThread(for peer: DiscoveredProximityPeer) {
+    func openProximityChannel() {
         guard case let .loaded(snapshot) = workspace, let channel = proximityTextChannel else { return }
-        openChannel(channel, organisationId: snapshot.organisationId)
-    }
-
-    func startProximityCall(for peer: DiscoveredProximityPeer) {
-        guard case let .loaded(snapshot) = workspace, let channel = proximityAudioChannel else { return }
         openChannel(channel, organisationId: snapshot.organisationId)
     }
 
@@ -824,7 +826,10 @@ final class AppSessionModel: ObservableObject {
               case .loaded = member,
               case let .loaded(snapshot) = workspace,
               snapshot.organisationId == organisationId,
-              let scope = ChannelConversationScope(organisationId: organisationId, channel: channel) else {
+              // A retained row can supply an ID, never the channel's current authority or metadata.
+              let currentChannel = (snapshot.uncategorisedChannels + snapshot.categories.flatMap(\.channels))
+                .first(where: { $0.id == channel.id }),
+              let scope = ChannelConversationScope(organisationId: organisationId, channel: currentChannel) else {
             return
         }
         nativeCalls?.stop(); nativeCalls = nil
