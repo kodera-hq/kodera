@@ -24,6 +24,9 @@ import io.kodera.tokens.KoderaTokens
 internal val LocalKoderaPalette = staticCompositionLocalOf { KoderaTokens.dark }
 internal val LocalKoderaMaterials = staticCompositionLocalOf { KoderaTokens.MaterialSet.dark }
 
+/** The theme the app root renders with, whatever the system setting; dark is the token default. */
+internal val RootTheme: KoderaTokens.Theme = KoderaTokens.Theme.Dark
+
 internal fun resolveActiveTheme(darkTheme: Boolean): KoderaTokens.Theme =
     if (darkTheme) KoderaTokens.Theme.Dark else KoderaTokens.Theme.Light
 
