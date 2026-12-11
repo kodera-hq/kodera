@@ -13,11 +13,18 @@ from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
+from django.conf import settings
 from django.utils import timezone
 
 from apps.billing.switch import UNBILLED_PACK, billing_enabled
 from apps.engine_intents.selectors import last_heartbeat
 from apps.tenancy import selectors as tenancy
+from apps.tenancy.matrix_exchange import (
+    REPORT_FRESHNESS,
+    ExchangeEligibilityError,
+    _require_eligible_tenant,
+    validate_client_api_host,
+)
 from core.links import workspace_destination_url, workspace_hosting_mode
 
 from .pagination import ListQuery
@@ -60,6 +67,31 @@ STALE_AFTER = timedelta(seconds=180)
 default_urls = tenancy.default_urls
 
 
+def _matrix_session_exchange_url(row: Any) -> str | None:
+    if not row.matrix_session_exchange or not row.has_member_set:
+        return None
+    reported = row.matrix_session_exchange_reported_at
+    now = timezone.now()
+    if (
+        row.matrix_session_exchange_socket_serving is not True
+        or reported is None
+        or not now - REPORT_FRESHNESS <= reported <= now
+        or not row.matrix_client_api_host
+    ):
+        return None
+    try:
+        _require_eligible_tenant(row)
+        host = validate_client_api_host(
+            row.matrix_client_api_host, slug=row.slug, suffix=settings.KODERA_MATRIX_DOMAIN_SUFFIX
+        )
+    except ExchangeEligibilityError:
+        return None
+    # Stored hosts are normalized by the setter; refuse an unnormalized or non-bare value.
+    if host != row.matrix_client_api_host:
+        return None
+    return f"https://{host}/_kodera/matrix/session"
+
+
 def _tenant(row: Any) -> JSON:
     return {
         "id": str(row.id),
@@ -73,6 +105,8 @@ def _tenant(row: Any) -> JSON:
         "apps": list(row.apps),
         "region": row.region,
         "realm": row.realm,
+        "matrix_session_exchange": bool(row.matrix_session_exchange),
+        "matrix_session_exchange_url": _matrix_session_exchange_url(row),
         "hosting_mode": workspace_hosting_mode(
             shared_realm=row.organisation.shared_realm,
             profile_ref=row.profile_ref,

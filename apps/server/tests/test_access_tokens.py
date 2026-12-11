@@ -248,6 +248,25 @@ def test_signed_invalid_claims_refuse(signer, changes):
     refused(sign(signer, claims(**changes)), snapshot([signer[2]]))
 
 
+@pytest.mark.parametrize("native_client", ["kodera-ios", "kodera-android", "kodera-desktop"])
+@pytest.mark.parametrize("audience_array", [False, True])
+def test_native_id_token_is_refused_independently_by_type_and_audience(
+    signer, native_client, audience_array
+):
+    audience = [native_client] if audience_array else native_client
+    payload = claims(typ="ID", aud=audience, azp=native_client, jti="synthetic-id-token")
+    admitted = snapshot([signer[2]])
+    refused(sign(signer, payload), admitted)
+    # Repair only the audience: the signed ID profile must still be refused by typ.
+    refused(sign(signer, {**payload, "aud": "kodera-server"}), admitted)
+    # Repair only typ: the native audience must still be refused by Core.
+    refused(sign(signer, {**payload, "typ": "Bearer"}), admitted)
+    # With both Core requirements met, all other signed evidence is valid.
+    assert verify_access_token(
+        sign(signer, {**payload, "typ": "Bearer", "aud": "kodera-server"}), admitted=admitted
+    )
+
+
 @pytest.mark.parametrize(
     "value", [True, "2000000000", 2_000_000_000.0, None, NOW + 31, NOW + 10**6, [NOW]]
 )

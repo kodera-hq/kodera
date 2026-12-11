@@ -40,6 +40,32 @@ function schema(document: Json, name: string): Json {
   return object(object(object(document['components'])['schemas'])[name], `schema ${name}`)
 }
 
+describe('Core 0.74.0 tenant exchange discovery', () => {
+  it('declares both read-only fields and keeps generated examples disabled', () => {
+    const tenant = schema(pinned, 'Tenant')
+    const properties = object(tenant['properties'])
+    expect(properties['matrix_session_exchange']).toMatchObject({
+      type: 'boolean',
+      readOnly: true,
+    })
+    expect(properties['matrix_session_exchange_url']).toMatchObject({
+      type: ['string', 'null'],
+      format: 'uri',
+      readOnly: true,
+    })
+    expect(EXAMPLES.getTenant.body).toMatchObject({
+      matrix_session_exchange: false,
+      matrix_session_exchange_url: null,
+    })
+    for (const tenant of EXAMPLES.listTenants.body.data) {
+      expect(tenant).toMatchObject({
+        matrix_session_exchange: false,
+        matrix_session_exchange_url: null,
+      })
+    }
+  })
+})
+
 function operation(document: Json, path: string, method: string): Json {
   return object(object(object(document['paths'])[path], path)[method], `${method} ${path}`)
 }
@@ -475,9 +501,9 @@ describe('the three workspace copies of each contract', () => {
 
 describe('vertical workspace template vocabulary', () => {
   it.each(['hackathon', 'higher-education', 'nonprofit-foundation'])(
-    'declares and documents %s in contract 0.73.0',
+    'declares and documents %s in contract 0.74.0',
     (templateId) => {
-      expect(object(pinned['info'])['version']).toBe('0.73.0')
+      expect(object(pinned['info'])['version']).toBe('0.74.0')
       const template = schema(pinned, 'WorkspaceTemplateId')
       expect(list(template['enum'], 'template identifiers')).toContain(templateId)
       expect(prose(template['description'], 'template description')).toContain(`\`${templateId}\``)

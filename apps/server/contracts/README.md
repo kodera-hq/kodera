@@ -583,3 +583,9 @@ the error and label-refusal assertions. Every remaining override has a deletion 
 - `core-api.openapi.yaml` 0.72.0 → 0.73.0: `readConfidentialOperation` (a signed POST that only reads) returns Core's outcome (accepted, refused, superseded or unknown) of a device's own epoch Commit or KeyPackage claim from the exact signed request it sent under that operation UUID; `commitConfidentialEpoch` and `claimConfidentialKeyPackage` require a canonical UUID `Idempotency-Key` (`ConfidentialOperationKey`, narrowed from the shared key), record refusals, refuse another request under a decided key with 422 without effect, answer an accepted request again under current admission, add `commitSha256`, make `ConfidentialEpochCommitted.deviceIds` optional (absent without roster evidence: a Megolm room or a carried-over MLS epoch) and answer an accepted claim whose package is gone with 410 `package-unavailable`, a problem type the registry gains.
 - `agent-api.openapi.yaml` 0.13.0 → 0.14.0: adds `reportExchangeStatus`. The credential
   fixes the tenant, and Core timestamps the report used for stop confirmation.
+
+- `core-api.openapi.yaml` 0.73.0 → 0.74.0: `Tenant` gains read-only
+  `matrix_session_exchange` (stored desired state, independent of reports) and
+  `matrix_session_exchange_url` (null until eligible, with a recorded member set and host,
+  and a serving report at most 300 seconds old). The URL is exactly
+  `https://{matrix_client_api_host}/_kodera/matrix/session` (SRV-ADR-0027 IC-3, IC-4).

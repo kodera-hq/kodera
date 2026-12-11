@@ -729,6 +729,8 @@ export function tenant(now: Date): Tenant {
     apps: ['visio'],
     region: 'fr-par',
     realm: DEMO_SLUG,
+    matrix_session_exchange: false,
+    matrix_session_exchange_url: null,
     profile_ref: 'visio/1.4',
     profile_commit: '0000000000000000000000000000000000005eed',
     instance_id: INSTANCE_ID,

@@ -9771,6 +9771,8 @@ export interface components {
          *         ],
          *         "region": "fr-par",
          *         "realm": "acme-sa",
+         *         "matrix_session_exchange": false,
+         *         "matrix_session_exchange_url": null,
          *         "profile_ref": "workspace/1.0",
          *         "locale": "fr",
          *         "created_at": "2026-12-02T16:04:00Z",
@@ -9981,6 +9983,8 @@ export interface components {
          *         ],
          *         "region": "fr-par",
          *         "realm": null,
+         *         "matrix_session_exchange": false,
+         *         "matrix_session_exchange_url": null,
          *         "profile_ref": null,
          *         "profile_commit": null,
          *         "instance_id": null,
@@ -10685,6 +10689,8 @@ export interface components {
          *       ],
          *       "region": "fr-par",
          *       "realm": "acme-sa",
+         *       "matrix_session_exchange": false,
+         *       "matrix_session_exchange_url": null,
          *       "hosting_mode": "dedicated",
          *       "destination_url": "/acme-sa/workspace",
          *       "profile_ref": "visio-docs/1.4",
@@ -10732,6 +10738,18 @@ export interface components {
              */
             region: "fr-par";
             realm?: string | null;
+            /** @description Stored desired state, true immediately while enabled without waiting for an agent report. Fleet reads this flag; clients act only on matrix_session_exchange_url. */
+            readonly matrix_session_exchange?: boolean;
+            /**
+             * Format: uri
+             * @description Null unless the flag is on, the tenant meets the dedicated-realm eligibility rules
+             *     (not shared-realm, default community or deleted), its organisation has a recorded
+             *     member set, and its validated Matrix client-API host is recorded. The latest agent
+             *     report must say socket_serving is true and be at most 5 minutes (300 seconds) old
+             *     on Core's clock. Otherwise https://{matrix_client_api_host}/_kodera/matrix/session;
+             *     the sign-out endpoint is that URL followed by /sign-out (SRV-ADR-0027 IC-3, IC-4).
+             */
+            readonly matrix_session_exchange_url?: string | null;
             /** @enum {string} */
             hosting_mode?: "shared" | "dedicated";
             /**

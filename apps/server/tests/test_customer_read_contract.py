@@ -79,7 +79,8 @@ def test_tenant_and_order_domains_remain_byte_semantically_unchanged(contract):
     ).hexdigest()
     # Re-pinned at 0.64.0: optional Tenant hosting_mode and canonical destination_url.
     # Re-pinned at 0.65.1: OrderCreated.payment_link example expires_at timestamp refreshed.
-    assert digest == "ce195209eaf06dcbf0c6d73a2bea63da653426a4a35dffcad6672edce5df5dd7"
+    # Re-pinned at 0.74.0: read-only Tenant exchange fields and disabled embedded examples.
+    assert digest == "1b3c708de7af4168377720072870b16d0a27ef450c9b183a3dfaa482317e5d62"
 
 
 def test_decommissioning_keeps_only_the_bounded_recovery_export_lane(contract):
@@ -1176,7 +1177,8 @@ N4_PATH = "/organisations/{organisation_id}/bootstrap"
 # Rebound at 0.71.0: channel deletion and category overrides; assurance guards unchanged.
 # Rebound at 0.72.0: publishDeviceVerificationBundle 409 names the next revision; assurance guards unchanged.
 # Rebound at 0.73.0: the confidential relay operation read and its commit and claim answers; assurance guards unchanged.
-N4_VERSION = "0.73.0"
+# Rebound at 0.74.0: Tenant exchange discovery fields; assurance guards unchanged.
+N4_VERSION = "0.74.0"
 # Rebound at 0.19.0 (2026-10-21, on top of 0.18.1): the notice-contacts delta and the Plan example's EU hosting.
 # Rebound at 0.22.0: the ten structure operations, their schemas and Problem.reason's first value;
 # then room_state on WorkspaceChannel, the starter's lounge (template version 2) and AppCode messaging;
@@ -1249,7 +1251,8 @@ N4_VERSION = "0.73.0"
 # Rebound at 0.72.0: publishDeviceVerificationBundle 409 names the next revision; N4 assurance guards unchanged.
 # Rebound at 0.73.0: the confidential relay operation read, its outcome schemas and the commit and claim answers; N4 assurance guards unchanged.
 # Rebound at 0.73.0: key binding (422), current admission on accepted retries, an optional commit roster and a lock-free read; N4 assurance guards unchanged.
-N4_OLD_CONTRACT = "5b791133c830278d7210c93d418f699ca176a5a91351c9d783d9d1e37af37fbe"
+# Rebound at 0.74.0: only Tenant exchange fields and disabled tenant examples added.
+N4_OLD_CONTRACT = "5502e4e6d40c02bc1975ef6918cbe296a2aee323b255ff3f20d4496768fc1b15"
 # Rebound at 0.20.0 (2026-10-22): CONVENTIONS.md §6 gains the order-in-progress and invoice-issued rows and a changelog line.
 # Rebound at 0.24.0 (2026-10-22): CONVENTIONS.md §6's invoice-issued row narrowed, and a changelog line.
 # Rebound at 0.28.0: CONVENTIONS.md §6 gains the identity-unknown row and a changelog line.
