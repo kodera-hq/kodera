@@ -56,6 +56,7 @@ class BlockingStatePresentationTests {
         val cases = blockingCases()
         check(MemberState.CoreUnavailable, WorkspaceViewState.Hidden, cases.getValue("unavailable"))
         check(MemberState.NoOrganisationYet, WorkspaceViewState.Hidden, cases.getValue("no-workspace"))
+        check(blockingMember, WorkspaceViewState.TargetUnavailable, cases.getValue("unavailable"))
         for (setup in listOf(WorkspaceSetupState.PENDING, WorkspaceSetupState.RUNNING))
             check(blockingMember, blockingWorkspace(setup), cases.getValue("not-ready"))
         check(blockingMember, blockingWorkspace(state = WorkspaceState.NOT_INITIALISED), cases.getValue("not-ready"))

@@ -1,6 +1,5 @@
 package io.kodera.android.session
 
-import android.os.SystemClock
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
@@ -14,6 +13,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.*
 import io.kodera.android.R
@@ -51,6 +51,7 @@ internal fun blockingViewState(member: MemberState, workspace: WorkspaceViewStat
         MemberState.NoOrganisationYet -> noWorkspace()
         is MemberState.Loaded -> when (workspace) {
             WorkspaceViewState.Hidden, WorkspaceViewState.Loading, is WorkspaceViewState.Rereading -> loading()
+            WorkspaceViewState.TargetUnavailable -> unavailable()
             is WorkspaceViewState.Unavailable -> if (workspace.message == R.string.workspace_unavailable) noWorkspace() else unavailable()
             is WorkspaceViewState.Loaded -> when {
                 workspace.snapshot.setup.state == WorkspaceSetupState.FAILED -> BlockingViewState(
@@ -66,18 +67,17 @@ internal fun blockingViewState(member: MemberState, workspace: WorkspaceViewStat
 
 @Composable
 internal fun BlockingStateScreen(member: MemberState, workspace: WorkspaceViewState,
-    onRetry: () -> Unit, onCheckAgain: () -> Unit, onSignOut: () -> Unit) {
+    onRetry: () -> Unit, onCheckAgain: () -> Unit, onSignOut: () -> Unit, readAttemptId: Long = 0L) {
     val loading = member == MemberState.Loading || (member is MemberState.Loaded &&
         (workspace == WorkspaceViewState.Hidden || workspace == WorkspaceViewState.Loading))
-    var elapsed by remember { mutableLongStateOf(0) }
-    LaunchedEffect(loading) {
+    var elapsed by remember(loading, readAttemptId) { mutableLongStateOf(0L) }
+    LaunchedEffect(loading, readAttemptId) {
         elapsed = 0
         if (loading) {
-            val start = SystemClock.elapsedRealtime()
-            delay(400)
-            elapsed = SystemClock.elapsedRealtime() - start
-            delay((5_000 - elapsed).coerceAtLeast(0))
-            elapsed = SystemClock.elapsedRealtime() - start
+            delay(400L)
+            elapsed = 400L
+            delay(4_600L)
+            elapsed = 5_000L
         }
     }
     BlockingStateContent(blockingViewState(member, workspace, elapsed), onRetry, onCheckAgain, onSignOut)
@@ -88,9 +88,11 @@ internal fun BlockingStateContent(state: BlockingViewState, onRetry: () -> Unit 
     onCheckAgain: () -> Unit = {}, onSignOut: () -> Unit = {}) {
     val palette = LocalKoderaPalette.current
     val titleFocus = remember { FocusRequester() }
-    // Loading announcements never take focus. Keying only the title avoids repeating it for a slow body.
+    val focusManager = LocalFocusManager.current
+    // Terminal focus announces the title; only loading uses a live region, avoiding two announcements.
     LaunchedEffect(state.title, state.terminal) {
         if (state.terminal && state.title != null) titleFocus.requestFocus()
+        else focusManager.clearFocus(force = true)
     }
     Surface(Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
         Column(Modifier.fillMaxSize().windowInsetsPadding(WindowInsets.safeDrawing)
@@ -102,8 +104,9 @@ internal fun BlockingStateContent(state: BlockingViewState, onRetry: () -> Unit 
                 KoderaMonogramTile(tileSize = KoderaTokens.Space.s12)
                 state.title?.let { title ->
                     Text(stringResource(title), style = NativeTypography.title,
-                        modifier = Modifier.focusRequester(titleFocus).focusable().semantics {
-                            heading(); liveRegion = LiveRegionMode.Polite
+                        modifier = Modifier.focusRequester(titleFocus).focusable(enabled = state.terminal).semantics {
+                            heading()
+                            if (!state.terminal) liveRegion = LiveRegionMode.Polite
                         })
                 }
                 state.body?.let { Text(stringResource(it), style = NativeTypography.body, color = palette.ink2) }

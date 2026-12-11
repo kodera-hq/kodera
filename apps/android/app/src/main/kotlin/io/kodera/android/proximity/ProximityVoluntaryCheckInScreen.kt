@@ -129,6 +129,8 @@ fun ProximityVoluntaryCheckInScreen(
     onActivate: (() -> Unit)? = null,
     onLeave: (() -> Unit)? = null,
     canPrepare: Boolean = true,
+    /** Retained workspace data is display-only until a fresh read grants authority. */
+    actionsEnabled: Boolean = true,
     /** A host that keeps this screen in a tab clears provisioning itself: switching tabs is not leaving. */
     clearsProvisioningOnDisappear: Boolean = true,
 ) {
@@ -208,7 +210,7 @@ fun ProximityVoluntaryCheckInScreen(
                     if (onPrepareConsent != null) {
                         OutlinedButton(
                             onClick = onPrepareConsent,
-                            enabled = !preparing && canPrepare,
+                            enabled = actionsEnabled && !preparing && canPrepare,
                             modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12),
                         ) {
                             Text(
@@ -235,7 +237,7 @@ fun ProximityVoluntaryCheckInScreen(
                         val selected = controller.selectedDuration == preset
                         OutlinedButton(
                             onClick = { controller.selectedDuration = preset },
-                            enabled = !active,
+                            enabled = actionsEnabled && !active,
                             modifier = Modifier.semantics {
                                 this.selected = selected
                                 this.role = Role.RadioButton
@@ -243,6 +245,8 @@ fun ProximityVoluntaryCheckInScreen(
                             colors = ButtonDefaults.outlinedButtonColors(
                                 containerColor = if (selected) palette.action else palette.muted,
                                 contentColor = if (selected) palette.onInverse else palette.accentInk,
+                                disabledContainerColor = if (selected) palette.accentSoft else palette.muted,
+                                disabledContentColor = palette.ink2,
                             ),
                         ) {
                             Text(
@@ -263,7 +267,7 @@ fun ProximityVoluntaryCheckInScreen(
                                 controller.statusNote = next
                             }
                         },
-                        enabled = !active,
+                        enabled = actionsEnabled && !active,
                         singleLine = true,
                         label = { Text(stringResource(R.string.proximity_voluntary_note_label)) },
                         placeholder = { Text(stringResource(R.string.proximity_voluntary_note_placeholder)) },
@@ -281,6 +285,7 @@ fun ProximityVoluntaryCheckInScreen(
                 val leaveHint = stringResource(R.string.proximity_voluntary_leave_hint)
                 OutlinedButton(
                     onClick = leave,
+                    enabled = actionsEnabled,
                     modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)
                         .semantics { contentDescription = leaveHint },
                     colors = ButtonDefaults.outlinedButtonColors(
@@ -294,7 +299,7 @@ fun ProximityVoluntaryCheckInScreen(
                 val activateHint = stringResource(R.string.proximity_voluntary_activate_hint)
                 Button(
                     onClick = activate,
-                    enabled = !preparing && canPrepare,
+                    enabled = actionsEnabled && !preparing && canPrepare,
                     modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)
                         .semantics { contentDescription = activateHint },
                 ) {
@@ -339,7 +344,7 @@ fun ProximityVoluntaryCheckInScreen(
                 }
             }
 
-            if (onOpenProximityChannel != null) {
+            if (actionsEnabled && onOpenProximityChannel != null) {
                 OutlinedButton(onClick = onOpenProximityChannel,
                     modifier = Modifier.fillMaxWidth().heightIn(min = KoderaTokens.Space.s12)) {
                     Text(stringResource(R.string.proximity_voluntary_open_thread), style = NativeTypography.emphasis,

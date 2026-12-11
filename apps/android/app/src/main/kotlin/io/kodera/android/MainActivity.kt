@@ -90,7 +90,8 @@ class MainActivity : ComponentActivity() {
                         SignedInScreen(
                             member = session.member,
                             workspace = session.workspace,
-                            onRetry = session::reloadMember,
+                            onRetry = session::retryMember,
+                            readAttemptId = session.readAttemptId,
                             onCheckAgain = session::checkMemberAgain,
                             onWorkspaceRetry = session::retryWorkspace,
                             onSignOut = session::signOut,

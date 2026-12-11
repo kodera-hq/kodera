@@ -21,6 +21,7 @@ import android.os.Looper
 import android.os.Build
 import androidx.annotation.StringRes
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.kodera.android.DevelopmentBuild
@@ -123,6 +124,8 @@ sealed interface WorkspaceViewState {
     /** Waiting for /me, not in the foreground, or no signed-in member: no second loading announcement. */
     data object Hidden : WorkspaceViewState
     data object Loading : WorkspaceViewState
+    /** A successful member read did not resolve exactly one selected organisation. */
+    data object TargetUnavailable : WorkspaceViewState
     data class Loaded(val snapshot: WorkspaceSnapshot, val shellWasVisible: Boolean = false) : WorkspaceViewState
     /** Display-only names and order; this is deliberately never Loaded authority. */
     data class Rereading(val presentation: ShellPresentation) : WorkspaceViewState
@@ -215,6 +218,8 @@ class SessionController internal constructor(
     @Volatile private var activeMatrixSession: PersistedMatrixSession? = null
     private val _isForeground = MutableStateFlow(false)
     val isForeground: StateFlow<Boolean> = _isForeground.asStateFlow()
+    var readAttemptId by mutableLongStateOf(0L)
+        private set
     private var readTicket = Any()
     private var targetOrganisation: String? = null
     private var loading = false
@@ -286,6 +291,8 @@ class SessionController internal constructor(
         voluntaryProximityController?.updateStatusNote("")
         preferredOrganisationId = organisationId
         preferredOrganisationSlug = slug
+        invalidateRead(retainPresentation = false)
+        closeChannel()
         if (phase is SessionPhase.SignedIn) loadMember(refreshFirst = false)
     }
 
@@ -498,6 +505,12 @@ class SessionController internal constructor(
         if (!closed && !loading && phase is SessionPhase.SignedIn) loadMember(refreshFirst = false)
     }
 
+    /** Explicit retry supersedes either in-flight read; its late answer cannot publish. */
+    fun retryMember() {
+        requireMain()
+        if (!closed && resumed && phase is SessionPhase.SignedIn) loadMember(refreshFirst = true)
+    }
+
     /**
      * Explicit Check again from the no-organisation state. Foreground entry has its own single chain.
      * A current chain suppresses repeated taps, and no answer calls this, so it never loops.
@@ -554,6 +567,7 @@ class SessionController internal constructor(
         activateAfterProximityConsent = false
         voluntaryProximityController?.clearProvisioning()
         readTicket = Any()
+        readAttemptId++
         targetOrganisation = null
         loading = false
         workspace = presentation?.let(WorkspaceViewState::Rereading) ?: WorkspaceViewState.Hidden
@@ -734,7 +748,8 @@ class SessionController internal constructor(
                             preferredOrganisationId = preferredOrganisationId,
                             preferredSlug = preferredOrganisationSlug,
                         )
-                        if (activeMemberOrganisation?.id != organisation?.id ||
+                        val previous = activeMemberOrganisation
+                        if ((previous != null && previous.id != organisation?.id) ||
                             activeMemberProfile?.id?.let { it != outcome.profile.id } == true) {
                             workspace = WorkspaceViewState.Hidden
                             rotateSessionFence()
@@ -745,7 +760,7 @@ class SessionController internal constructor(
                         configureSessionCoordinators(organisation?.id)
                         member = MemberState.Loaded(outcome.profile.displayName ?: outcome.profile.email, organisation?.name)
                         if (resumed) {
-                            if (organisation == null) workspace = WorkspaceViewState.Unavailable(R.string.workspace_unavailable)
+                            if (organisation == null) workspace = WorkspaceViewState.TargetUnavailable
                             else {
                                 targetOrganisation = organisation.id
                                 loadWorkspace(PublicationBinding(ownerGeneration, ticket, organisation.id, clients.requester), clients.workspace)
@@ -1310,6 +1325,7 @@ class SessionController internal constructor(
                 WorkspaceViewState.Loaded(outcome.workspace,
                     shellWasVisible = presentation != null && outcome.workspace.state == WorkspaceState.INITIALISED &&
                         outcome.workspace.setup.state != WorkspaceSetupState.READY)
+                // A wrong-organisation response fails closed, including the retained shell (R4).
                 else WorkspaceViewState.Unavailable(R.string.workspace_invalid_response)
             is WorkspaceOutcome.Unavailable -> {
                 val state = WorkspaceViewState.of(outcome.failure) as WorkspaceViewState.Unavailable

@@ -3,6 +3,7 @@ package io.kodera.android.session
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.Surface
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
@@ -16,6 +17,8 @@ import io.kodera.android.proximity.*
 import io.kodera.android.snapshots.DebugComposeTest
 import io.kodera.android.snapshots.SnapshotReference
 import io.kodera.android.ui.theme.KoderaTheme
+import io.kodera.android.ui.theme.RootTheme
+import io.kodera.android.ui.theme.LocalKoderaPalette
 import org.junit.Assert.*
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -46,7 +49,7 @@ class BlockingStateSnapshotTests : DebugComposeTest() {
         var signOuts = 0
         compose.setContent {
             assertEquals(scale, LocalDensity.current.fontScale)
-            KoderaTheme { Box(Modifier.fillMaxSize().testTag("screen")) {
+            KoderaTheme(themeOverride = RootTheme) { Box(Modifier.fillMaxSize().testTag("screen")) {
                 BlockingStateContent(state, onSignOut = { signOuts++ })
             } }
         }
@@ -55,9 +58,12 @@ class BlockingStateSnapshotTests : DebugComposeTest() {
             value.title?.let { title ->
                 val text = org.robolectric.RuntimeEnvironment.getApplication().getString(title)
                 val node = compose.onNodeWithText(text)
-                node.assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.LiveRegion,
+                if (!value.terminal) node.assert(SemanticsMatcher.expectValue(androidx.compose.ui.semantics.SemanticsProperties.LiveRegion,
                     androidx.compose.ui.semantics.LiveRegionMode.Polite))
-                if (value.terminal) node.assertIsFocused() else node.assertIsNotFocused()
+                if (value.terminal) {
+                    node.assertIsFocused()
+                    node.assert(SemanticsMatcher.keyNotDefined(androidx.compose.ui.semantics.SemanticsProperties.LiveRegion))
+                } else compose.onAllNodes(isFocused()).assertCountEquals(0)
             }
             compose.onNodeWithText("Se déconnecter").assertIsDisplayed()
             // Its bottom edge must fit the viewport without any scroll action.
@@ -102,14 +108,18 @@ class ProximityPeopleSnapshotTests : DebugComposeTest() {
         var opens = 0
         var available by mutableStateOf(true)
         compose.setContent {
-            KoderaTheme { Box(Modifier.fillMaxSize().testTag("screen")) {
-                Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
-                    ProximityVoluntaryCheckInScreen(radio,
-                        onOpenProximityChannel = if (available) ({ opens++ }) else null,
-                        clearsProvisioningOnDisappear = false)
+            KoderaTheme(themeOverride = RootTheme) { Box(Modifier.fillMaxSize().testTag("screen")) {
+                Surface(color = LocalKoderaPalette.current.page) {
+                    Column(Modifier.fillMaxSize().verticalScroll(rememberScrollState())) {
+                        ProximityVoluntaryCheckInScreen(radio,
+                            onOpenProximityChannel = if (available) ({ opens++ }) else null,
+                            clearsProvisioningOnDisappear = false)
+                    }
                 }
             } }
         }
+        for (duration in listOf("15 min", "30 min", "1 h", "2 h"))
+            compose.onNodeWithText(duration).assertExists()
         compose.onNodeWithText("Sam").performScrollTo().assertIsDisplayed()
         compose.onNodeWithText("Ada").assertIsDisplayed()
         val resources = org.robolectric.RuntimeEnvironment.getApplication().resources

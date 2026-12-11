@@ -131,6 +131,7 @@ fun SignedInScreen(
     onActivateProximity: (() -> Unit)? = null,
     onLeaveProximity: (() -> Unit)? = null,
     canActivateProximity: Boolean = true,
+    readAttemptId: Long = 0L,
     onOpenProximityChannel: (() -> Unit)? = null,
 ) {
     val context = LocalContext.current
@@ -155,9 +156,12 @@ fun SignedInScreen(
     val presentation = shellPresentation(member, workspace)
     if (presentation == null) {
         BlockingStateScreen(member, workspace, onRetry,
-            if (member == MemberState.NoOrganisationYet) onCheckAgain else onWorkspaceRetry, onSignOut)
+            if (member == MemberState.NoOrganisationYet) onCheckAgain else onWorkspaceRetry, onSignOut, readAttemptId)
         return
     }
+    val actionsEnabled = member is MemberState.Loaded && (workspace as? WorkspaceViewState.Loaded)?.snapshot?.let {
+        it.state == WorkspaceState.INITIALISED && it.setup.state == WorkspaceSetupState.READY
+    } == true
     val conversationTarget = if (activeConversation != null && onCloseChannel != null) activeConversation else null
     val navigateBack: () -> Unit = {
         navigation = navigation.back(conversationTarget != null)
@@ -221,24 +225,26 @@ fun SignedInScreen(
                             WorkspaceSection(
                                 state = workspace,
                                 onRetry = onWorkspaceRetry,
-                                onOpenChannel = onOpenChannel.takeIf { workspace is WorkspaceViewState.Loaded },
+                                onOpenChannel = onOpenChannel.takeIf { actionsEnabled },
                                 presentation = presentation.workspace,
                             )
                         }
                         WorkspaceTab.PROXIMITY -> ShellColumn {
-                            if (workspace is WorkspaceViewState.Loaded && workspace.snapshot.id != null &&
+                            if (presentation.workspace.snapshot.id != null &&
                                 voluntaryProximityController != null && (voluntaryProximityController.organisationId == null ||
-                                    voluntaryProximityController.organisationId == workspace.snapshot.id)) {
+                                    voluntaryProximityController.organisationId == presentation.workspace.snapshot.id)) {
                                 ProximityVoluntaryCheckInScreen(
                                     controller = voluntaryProximityController,
-                                    onOpenProximityChannel = onOpenProximityChannel,
+                                    onOpenProximityChannel = onOpenProximityChannel.takeIf { actionsEnabled },
                                     onPrepareConsent = onProximityConsent,
                                     preparing = proximityPreparing,
                                     statusMessage = proximityMessage,
                                     statusNoteIsShared = true,
                                     onActivate = onActivateProximity,
                                     onLeave = onLeaveProximity,
-                                    canPrepare = canActivateProximity,
+                                    canPrepare = if (actionsEnabled) canActivateProximity else
+                                        presentation.workspace.snapshot.setup.state == WorkspaceSetupState.READY,
+                                    actionsEnabled = actionsEnabled,
                                     clearsProvisioningOnDisappear = false,
                                 )
                             } else {
@@ -247,7 +253,7 @@ fun SignedInScreen(
                             }
                         }
                         WorkspaceTab.PROFILE -> ShellColumn {
-                            ProfileContent(member, onRetry, onCheckAgain, onSignOut) {
+                            ProfileContent(presentation.member, onRetry, onCheckAgain, onSignOut) {
                                 navigation = navigation.openDiagnostics()
                             }
                         }
@@ -545,6 +551,7 @@ private fun WorkspaceSection(
             Text(stringResource(R.string.workspace_open_channel_hint), style = NativeTypography.caption, color = palette.ink2)
             val status = when (state) {
                 WorkspaceViewState.Hidden -> null
+                WorkspaceViewState.TargetUnavailable -> R.string.workspace_service_unavailable
                 WorkspaceViewState.Loading, is WorkspaceViewState.Rereading -> R.string.workspace_loading
                 is WorkspaceViewState.Unavailable -> state.message
                 is WorkspaceViewState.Loaded -> R.string.workspace_updated

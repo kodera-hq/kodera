@@ -831,7 +831,8 @@ class SessionControllerTests {
             runMainUntil("signed in for channels") { controller.phase is SessionPhase.SignedIn }
         }
         fun settled() = runMainUntil("channels settled") {
-            controller.workspace is WorkspaceViewState.Loaded || controller.workspace is WorkspaceViewState.Unavailable
+            controller.workspace is WorkspaceViewState.Loaded || controller.workspace is WorkspaceViewState.Unavailable ||
+                controller.workspace == WorkspaceViewState.TargetUnavailable
         }
         fun label(): String = (controller.workspace as WorkspaceViewState.Loaded).snapshot.categories.first().channels.first().name
         fun reenter() = controller.enter(checkNotNull(service.captureAcceptedOwner()), refreshFirst = false)
@@ -1487,6 +1488,116 @@ class SessionControllerTests {
         runQueuedMainTasks()
     }
 
+    @Test fun slowRetrySupersedesEitherReadAndDropsItsLateAnswer() {
+        for (holdMember in listOf(true, false)) {
+            val oldMe = ReadStep<MeOutcome>(profile(organisationB), held = holdMember)
+            val oldWorkspace = ReadStep(loaded("Abandoned"), held = true)
+            val f = ChannelFixture(
+                if (holdMember) listOf(oldMe, ReadStep(profile(organisationA)))
+                else List(2) { ReadStep<MeOutcome>(profile(organisationA)) },
+                if (holdMember) listOf(ReadStep(loaded("Fresh")))
+                else listOf(oldWorkspace, ReadStep(loaded("Fresh"))))
+            try {
+                val abandoned = if (holdMember) oldMe else oldWorkspace
+                if (!holdMember) runMainUntil("workspace in flight") { f.controller.workspace == WorkspaceViewState.Loading }
+                abandoned.awaitEntered()
+                assertEquals(R.string.session_retry,
+                    blockingViewState(f.controller.member, f.controller.workspace, 5_000L).action)
+                val attempt = f.controller.readAttemptId
+                f.controller.retryMember()
+                assertTrue(f.controller.readAttemptId > attempt)
+                f.settled()
+                assertEquals(2, f.me.calls.get())
+                assertEquals("Fresh", f.label())
+                releaseAndPublish(abandoned)
+                assertEquals("Fresh", f.label())
+                assertEquals(organisationA, (f.controller.workspace as WorkspaceViewState.Loaded).snapshot.organisationId)
+            } finally { oldMe.release.countDown(); oldWorkspace.release.countDown(); f.controller.close() }
+        }
+    }
+
+    @Test fun selectingOrganisationImmediatelyClearsShellAndConversation() {
+        val next = ReadStep<MeOutcome>(profile(organisationB), held = true)
+        val f = ChannelFixture(listOf(ReadStep(profile(organisationA)), next),
+            listOf(ReadStep(loaded("General")), ReadStep(loaded("Other", organisationB))))
+        try {
+            f.settled()
+            f.controller.openChannel(tree("General").categories.first().channels.first(), organisationA)
+            assertTrue(f.controller.activeConversation != null)
+            f.controller.selectOrganisation(organisationB)
+            assertNull(f.controller.activeConversation)
+            assertNull(shellPresentation(f.controller.member, f.controller.workspace))
+            next.awaitEntered()
+            releaseAndPublish(next); f.settled()
+            assertEquals("Other", f.label())
+        } finally { next.release.countDown(); f.controller.close() }
+    }
+
+    @Test fun memberOrganisationChangeDropsRetainedShellBeforeWorkspaceAnswers() {
+        val next = ReadStep(loaded("Other", organisationB), held = true)
+        val f = ChannelFixture(listOf(ReadStep(profile(organisationA)), ReadStep(profile(organisationB))),
+            listOf(ReadStep(loaded("General")), next))
+        try {
+            f.settled(); f.controller.retryWorkspace()
+            runMainUntil("new organisation workspace") { f.channels.calls.get() == 2 }
+            assertNull(shellPresentation(f.controller.member, f.controller.workspace))
+            next.awaitEntered(); releaseAndPublish(next); f.settled()
+            assertEquals("Other", f.label())
+        } finally { next.release.countDown(); f.controller.close() }
+    }
+
+    @Test fun coreUnavailableRetainsOnlyDisplayAndRefusesChannelActions() {
+        val f = ChannelFixture(listOf(ReadStep(profile(organisationA)), ReadStep(MeOutcome.Unavailable(MeFailure.ServiceUnavailable))),
+            listOf(ReadStep(loaded("General"))))
+        try {
+            f.settled(); f.controller.retryWorkspace()
+            runMainUntil("member unavailable") { f.controller.member == MemberState.CoreUnavailable }
+            val retained = requireNotNull(shellPresentation(f.controller.member, f.controller.workspace))
+            assertEquals("General", retained.workspace.snapshot.categories.first().channels.first().name)
+            assertTrue(f.controller.workspace is WorkspaceViewState.Unavailable)
+            f.controller.openChannel(tree("General").categories.first().channels.first(), organisationA)
+            assertNull(f.controller.activeConversation)
+            assertNull(f.controller.proximityTextChannel)
+        } finally { f.controller.close() }
+    }
+
+    @Test fun staleChannelIsRefusedAfterFreshSnapshotRemovesIt() {
+        val fresh = tree("Other").copy(categories = emptyList())
+        val f = ChannelFixture(List(2) { ReadStep<MeOutcome>(profile(organisationA)) },
+            listOf(ReadStep(loaded("General")), ReadStep(WorkspaceOutcome.Loaded(fresh))))
+        try {
+            f.settled()
+            val stale = tree("General").categories.first().channels.first()
+            f.controller.openChannel(stale, organisationA)
+            assertTrue(f.controller.activeConversation != null)
+            f.controller.retryWorkspace(); f.settled()
+            assertNull(f.controller.activeConversation)
+            f.controller.openChannel(stale, organisationA)
+            assertNull(f.controller.activeConversation)
+        } finally { f.controller.close() }
+    }
+
+    @Test fun initialOrganisationDoesNotReplaceTheSessionFailedSendStore() {
+        val first = ReadStep<MeOutcome>(profile(organisationA), held = true)
+        val f = ChannelFixture(listOf(first), listOf(ReadStep(loaded("General"))))
+        try {
+            first.awaitEntered()
+            val store = f.controller.failedSendStore
+            releaseAndPublish(first); f.settled()
+            assertSame(store, f.controller.failedSendStore)
+        } finally { first.release.countDown(); f.controller.close() }
+    }
+
+    @Test fun wrongOrganisationWorkspaceResponseFailsClosedAfterShellWasVisible() {
+        val f = ChannelFixture(List(2) { ReadStep<MeOutcome>(profile(organisationA)) },
+            listOf(ReadStep(loaded("General")), ReadStep(loaded("Wrong", organisationB))))
+        try {
+            f.settled(); f.controller.retryWorkspace(); f.settled()
+            assertNull(shellPresentation(f.controller.member, f.controller.workspace))
+            assertEquals(WorkspaceViewState.Unavailable(R.string.workspace_invalid_response), f.controller.workspace)
+        } finally { f.controller.close() }
+    }
+
     @Test fun terminalAnswersRemoveTheRetainedShellAndTransientFailuresKeepIt() {
         val outcomes = listOf(
             WorkspaceOutcome.Unavailable(WorkspaceFailure.Forbidden),
@@ -1505,6 +1616,8 @@ class SessionControllerTests {
                 runMainUntil("answer") { f.channels.calls.get() == 2 && f.controller.workspace !is WorkspaceViewState.Rereading }
                 val shown = shellPresentation(f.controller.member, f.controller.workspace)
                 assertEquals(index >= 3, shown != null)
+                if (index < 2) assertEquals(blockingCases().getValue("no-workspace"),
+                    blockingViewState(f.controller.member, f.controller.workspace, 0L))
                 if (index >= 4) {
                     assertEquals((outcome as WorkspaceOutcome.Loaded).workspace.categories, shown!!.workspace.snapshot.categories)
                 }
@@ -1534,10 +1647,14 @@ class SessionControllerTests {
         f.settled()
         f.controller.onForeground()
         assertEquals(1, f.me.calls.get())
+        val beforeBackground = f.controller.readAttemptId
         f.controller.onBackground()
+        assertTrue(f.controller.readAttemptId > beforeBackground)
+        val beforeForeground = f.controller.readAttemptId
         assertTrue(f.controller.workspace is WorkspaceViewState.Rereading)
         f.controller.onForeground()
         assertEquals(MemberState.Loading, f.controller.member)
+        assertTrue(f.controller.readAttemptId > beforeForeground)
         assertTrue(f.controller.workspace is WorkspaceViewState.Rereading)
         val retained = requireNotNull(shellPresentation(f.controller.member, f.controller.workspace))
         assertEquals("First", retained.workspace.snapshot.categories.first().channels.first().name)
@@ -1625,7 +1742,9 @@ class SessionControllerTests {
             assertEquals(if (ids.size == 1) 1 else 0, f.channels.calls.get())
             if (ids.size != 1) {
                 assertEquals(MemberState.Loaded("Synthetic Member", null), f.controller.member)
-                assertEquals(WorkspaceViewState.Unavailable(R.string.workspace_unavailable), f.controller.workspace)
+                assertEquals(WorkspaceViewState.TargetUnavailable, f.controller.workspace)
+                assertEquals(blockingCases().getValue("unavailable"),
+                    blockingViewState(f.controller.member, f.controller.workspace, 0L))
             } else assertEquals(listOf(organisationA), f.requestedIds)
             f.controller.close()
         }
