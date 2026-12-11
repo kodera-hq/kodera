@@ -1,5 +1,6 @@
 """The agent's settings, read once from its environment. Secrets stay in that environment."""
 
+import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -14,6 +15,10 @@ class ConfigError(Exception):
 # The La Suite apps whose accounts the agent converges, named as the tenant record's `apps` names
 # them (deployment profiles): `meet` is the app Kodera sells as Visio.
 APPS = frozenset({"docs", "meet", "matrix"})
+
+# `(uid_t)-1`: the 32-bit sentinel for "no user", and one past the largest real user ID.
+_UID_INVALID = 2**32 - 1
+_UID_DIGITS = len(str(_UID_INVALID))
 
 
 @dataclass(frozen=True)
@@ -41,6 +46,22 @@ class Config:
     matrix_server_name: str = ""
     room_access_user: str = ""
     partner_channels: tuple[tuple[str, tuple[str, ...]], ...] = ()
+    # The Matrix session exchange (ADR-0027), the names Fleet delivers (FL2). The ledger marker is
+    # on the VM whether the exchange is on or off; the other three arrive only while it is on.
+    exchange_ledger_marker: Path | None = None
+    exchange_signing_key: Path | None = None
+    exchange_socket: Path | None = None
+    # The user ID `matrix-session` runs under, which no other process on the VM shares.
+    exchange_peer_uid: int | None = None
+
+    @property
+    def exchange_socket_configured(self) -> bool:
+        """The socket serves only with its path, the signing key and the peer identity all set."""
+        return (
+            self.exchange_socket is not None
+            and self.exchange_signing_key is not None
+            and self.exchange_peer_uid is not None
+        )
 
     @classmethod
     def from_env(cls, env: Mapping[str, str]) -> "Config":
@@ -90,6 +111,31 @@ class Config:
         if partners and "matrix" not in apps:
             raise ConfigError("KODERA_MATRIX_PARTNER_CHANNELS requires the matrix app")
 
+        def exchange_path(name: str) -> Path | None:
+            value = env.get(name, "")
+            if not value:
+                return None
+            path = Path(value)
+            if not path.is_absolute() or ".." in path.parts:
+                raise ConfigError(f"{name} must be an absolute path")
+            return path
+
+        peer = env.get("KODERA_EXCHANGE_PEER_UID", "")
+        peer_uid: int | None = None
+        if peer:
+            # The length is checked before `int()`: a 32-bit `uid_t` has at most ten digits, and
+            # a huge digit string would otherwise escape as a ValueError, not a ConfigError.
+            if not peer.isascii() or not peer.isdigit() or len(peer) > _UID_DIGITS:
+                raise ConfigError("KODERA_EXCHANGE_PEER_UID must be a numeric user ID")
+            peer_uid = int(peer)
+            # A socket peer presents a 32-bit `uid_t`, and `(uid_t)-1` is no user at all.
+            if not 0 <= peer_uid < _UID_INVALID:
+                raise ConfigError("KODERA_EXCHANGE_PEER_UID is outside the 32-bit user ID range")
+            # Root and the agent's own user ID are shared with other processes: neither tells
+            # `matrix-session` apart.
+            if peer_uid == 0 or peer_uid == os.geteuid():
+                raise ConfigError("KODERA_EXCHANGE_PEER_UID must be a dedicated user ID")
+
         return cls(
             apps=apps,
             core_url=need("KODERA_CORE_URL").rstrip("/"),
@@ -109,4 +155,8 @@ class Config:
             matrix_server_name=env.get("KODERA_MATRIX_SERVER_NAME", ""),
             room_access_user=env.get("KODERA_ROOM_ACCESS_USER", ""),
             partner_channels=partners,
+            exchange_ledger_marker=exchange_path("KODERA_EXCHANGE_LEDGER_MARKER"),
+            exchange_signing_key=exchange_path("KODERA_EXCHANGE_SIGNING_KEY"),
+            exchange_socket=exchange_path("KODERA_EXCHANGE_SOCKET"),
+            exchange_peer_uid=peer_uid,
         )

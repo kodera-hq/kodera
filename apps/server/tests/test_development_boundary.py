@@ -284,6 +284,7 @@ def assert_image_boundary(ignore):
         "!tenant_agent/__init__.py",
         "!tenant_agent/__main__.py",
         "!tenant_agent/agent.py",
+        "!tenant_agent/assertion.py",
         "!tenant_agent/channels.py",
         "!tenant_agent/config.py",
         "!tenant_agent/core_api.py",
