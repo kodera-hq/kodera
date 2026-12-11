@@ -6,16 +6,18 @@ and verifies the result. Shared-realm/default-community organisations skip realm
 disabling; Core/worker outages therefore carry no synchronous disable guarantee.
 """
 
+import bisect
 import functools
 import hashlib
 import logging
 import threading
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from time import monotonic, time as wall_time
 from typing import Any
 
 from .assertion import Signer, SigningKeyError, SigningRefusedError, require_signable
+from .docker_exec import ExecError
 from .engines import EngineError
 from .state import (
     DEVICE_ID,
@@ -429,13 +431,14 @@ class ExchangeSweeps:
 
     def run(self) -> bool:
         deadline = monotonic() + self.deadline_s
+        generation = self.state.sweep_generation()
+        owned = False
         try:
-            if not self.state.sweep_lock.acquire(timeout=max(0.0, deadline - monotonic())):
-                raise _SignOutDeadlineError
-            try:
-                return _SweepPass(self, deadline).run()
-            finally:
-                self.state.sweep_lock.release()
+            owned = self.state.sweep_lock.acquire(timeout=max(0.0, deadline - monotonic()))
+            if not owned:
+                self.state.hold_sweep(generation=generation)
+                return False
+            return _SweepPass(self, deadline).run()
         except Exception:
             # Even a gate timeout must outlive the non-sweep owner and a process restart.
             try:
@@ -444,6 +447,9 @@ class ExchangeSweeps:
                 pass  # hold_sweep sets the in-memory latch before attempting storage
             log.warning("exchange sweep unavailable: cleanup remains pending")
             return False
+        finally:
+            if owned:
+                self.state.sweep_lock.release()
 
 
 class _SweepPass:
@@ -452,6 +458,7 @@ class _SweepPass:
         self.state, self.synapse = runner.state, runner.synapse
         self.calls = 0
         self.failed = runner.key_unavailable
+        self.enrolling = False
         self.cutoff = wall_time() - DEVICE_LIFETIME_S
 
     @contextmanager
@@ -515,10 +522,14 @@ class _SweepPass:
         queued = {
             (t["user"], d) for t in work["targets"] if t["kind"] == "stale" for d in t["devices"]
         }
+        by_user: dict[str, list[str]] = {}
+        for device, user in stale.items():
+            if (user, device) not in queued:
+                by_user.setdefault(user, []).append(device)
         new = [
-            {"kind": "stale", "user": u, "devices": [d]}
-            for d, u in stale.items()
-            if (u, d) not in queued
+            {"kind": "stale", "user": user, "devices": devices[start : start + 16]}
+            for user, devices in by_user.items()
+            for start in range(0, len(devices), 16)
         ]
         if new or recovery != work["recovery"]:
             work["targets"].extend(new)
@@ -528,14 +539,22 @@ class _SweepPass:
         return pending
 
     def enroll_resweeps(self, pending: dict[str, Resweep]) -> None:
-        queued = {
-            (t["user"], t["recorded_at"])
-            for t in self.state.sweep_work()["targets"]
-            if t["kind"] == "resweep"
-        }
-        for user, entry in pending.items():
-            if (user, entry.recorded_at) in queued:
-                continue
+        work = self.state.sweep_work()
+        queued = {(t["user"], t["recorded_at"]) for t in work["targets"] if t["kind"] == "resweep"}
+        current = self.state.pending_resweeps() if pending else {}
+        users = sorted(
+            u
+            for u, entry in pending.items()
+            if current.get(u) == entry and (u, entry.recorded_at) not in queued
+        )
+        start = bisect.bisect_right(users, work.get("resweep_after", ""))
+        last = None
+        for user in users[start:] + users[:start]:
+            entry = pending[user]
+            if self.calls >= self.runner.max_calls or monotonic() >= self.deadline:
+                self.failed = True
+                break
+            last = user
             try:
                 if entry.deactivated_at is None:
                     account = self.call(self.synapse.account, user)
@@ -543,25 +562,39 @@ class _SweepPass:
                         continue
                     devices = None
                 else:
-                    devices = self.call(self.synapse.devices, user)
-            except (EngineError, _SweepPendingError):
+                    listed = self.call(self.synapse.devices, user)
+                    pushers = self.call(self.synapse.pushers, user) or []
+                    devices = sorted(
+                        set(listed) | {p["device_id"] for p in pushers if p["device_id"]}
+                    )
+            except (EngineError, ExecError, _SweepPendingError, _SignOutDeadlineError):
                 self.failed = True
                 continue
             with self.locked() as work:
                 # A release or a new deactivation may have overtaken the listing.
-                if self.state.pending_resweeps().get(user) != entry:
+                if self.state.pending_resweeps().get(user) != entry or any(
+                    t["kind"] == "resweep"
+                    and t["user"] == user
+                    and t["recorded_at"] == entry.recorded_at
+                    for t in work["targets"]
+                ):
                     continue
                 if devices is None:
                     self.state.stamp_resweep(user, now=wall_time())
-                else:
-                    work["targets"].append(
-                        {
-                            "kind": "resweep",
-                            "user": user,
-                            "devices": devices,
-                            "recorded_at": entry.recorded_at,
-                        }
-                    )
+                    continue
+                target = {
+                    "kind": "resweep",
+                    "user": user,
+                    "devices": devices,
+                    "recorded_at": entry.recorded_at,
+                }
+                work["targets"].append(target)
+                self.state.keep_sweep_work(work)
+            self.drain([target])
+        if self.failed and last is not None:
+            with self.locked() as work:
+                if work.get("resweep_after") != last:
+                    work["resweep_after"] = last
                     self.state.keep_sweep_work(work)
 
     def delete_batch(self, target: dict[str, Any]) -> bool:
@@ -578,6 +611,21 @@ class _SweepPass:
 
         if not target["devices"]:
             return True
+        if kind == "stale" and len(target["devices"]) > 1:
+            batch = tuple(target["devices"][:16])
+            if not all(DEVICE_ID.fullmatch(device) for device in batch):
+                raise ValueError("invalid expiry batch")
+            self.call(self.synapse.delete_resweep_devices, user, batch, paced=False)
+            remaining = set(self.call(self.synapse.devices, user, paced=False))
+            pushers = self.call(self.synapse.pushers, user, paced=False) or []
+            remaining.update(p["device_id"] for p in pushers)
+            clean = set(batch) - remaining
+            self.state.forget_known_stale_devices(clean, user, self.cutoff)
+            target["devices"] = [d for d in target["devices"] if d not in clean]
+            if remaining.intersection(batch):
+                raise EngineError("sweep cleanup remains pending")
+            return not target["devices"]
+
         paced = kind != "stale"
         if paced and self.calls + 3 > self.runner.max_calls:
             raise _SweepPendingError
@@ -589,14 +637,16 @@ class _SweepPass:
         if any(p["device_id"] == device for p in pushers):
             raise EngineError("sweep pusher remains")
         if kind == "stale":
-            self.state.forget_known_stale_device(device, user, self.cutoff)
+            self.state.forget_known_stale_devices({device}, user, self.cutoff)
         del target["devices"][0]
         return not target["devices"]
 
     def resweep_batch(self, user: str, target: dict[str, Any]) -> bool:
         # Keep the entire device list until the final pusher check, including across restart.
         entry = self.state.pending_resweeps().get(user)
-        if entry is None or entry.recorded_at != target["recorded_at"]:
+        if entry is None and not target.get("before_release"):
+            return True
+        if entry is not None and entry.recorded_at != target["recorded_at"]:
             return True
         offset = target.get("offset", 0)
         batch = tuple(target["devices"][offset : offset + 16])
@@ -616,19 +666,40 @@ class _SweepPass:
                 raise EngineError("re-sweep device remains")
             target["offset"] = offset + len(batch)
             return False
-        if target["devices"]:
+        if target.get("before_release"):
+            # Release discovery or confirmation may itself have failed. A fresh listing
+            # retries it. Completing this snapshot never consumes the scheduled listing.
+            if self.calls + 2 > self.runner.max_calls:
+                raise _SweepPendingError
+            remaining = set(self.call(self.synapse.devices, user))
             pushers = self.call(self.synapse.pushers, user) or []
-            lingering = {p["device_id"] for p in pushers}.intersection(target["devices"])
-            if lingering:
-                target.update(devices=sorted(lingering), offset=0)
-                raise EngineError("re-sweep pusher remains")
-        self.state.complete_resweep(user, recorded_at=target["recorded_at"])
+            remaining.update(p["device_id"] for p in pushers if p["device_id"])
+            if remaining:
+                target.update(devices=sorted(remaining), offset=0)
+                if offset == 0:
+                    # Save newly discovered devices for a guarded deletion.
+                    return False
+                raise EngineError("re-sweep before release remains pending")
+        else:
+            if target["devices"]:
+                pushers = self.call(self.synapse.pushers, user) or []
+                lingering = {p["device_id"] for p in pushers}.intersection(target["devices"])
+                if lingering:
+                    target.update(devices=sorted(lingering), offset=0)
+                    raise EngineError("re-sweep pusher remains")
+            self.state.complete_resweep(user, recorded_at=target["recorded_at"])
         return True
 
     def drain(self, targets: list[dict[str, Any]]) -> bool:
         for target in targets:
             while True:
-                with self.locked() as work:
+                with ExitStack() as locks:
+                    if target["kind"] == "resweep":
+                        account_lock = self.state.resweep_lock(target["user"])
+                        if not account_lock.acquire(blocking=False):
+                            break  # converge owns this account; other targets can still run
+                        locks.callback(account_lock.release)
+                    work = locks.enter_context(self.locked())
                     if target not in work["targets"]:
                         break  # cancelled by release between batches
                     index = work["targets"].index(target)
@@ -637,7 +708,7 @@ class _SweepPass:
                         completed = self.delete_batch(target)
                     except _SweepPendingError:
                         break
-                    except (EngineError, ValueError, SigningRefusedError):
+                    except (EngineError, ExecError, ValueError, SigningRefusedError):
                         self.failed = True
                         # Give other paced targets first access to the next pass's budget.
                         work["targets"].append(work["targets"].pop(index))
@@ -687,12 +758,23 @@ class _SweepPass:
                     self.state.keep_sweep_work(work)
                 return
             else:
-                users, cursor, tail = self.call(self.synapse.managed_accounts, recovery["cursor"])
-                recovery["accounts"] = [u for u in users if u not in recovery["tail"]]
-                recovery["tail"] = tail
-                recovery["end"] = cursor is None
-                if cursor is not None:
-                    recovery["cursor"] = cursor
+                users, cursor, tail, names = self.call(
+                    self.synapse.managed_accounts, recovery["cursor"]
+                )
+                boundary = recovery["tail"]
+                if boundary and not set(boundary).intersection(names):
+                    # An offset can move past unseen accounts when earlier rows are purged.
+                    # Discard this page and fetch again at the rewound offset, including zero.
+                    recovery["cursor"] = max(0, recovery["cursor"] - 25)
+                    recovery["end"] = False
+                    if recovery["cursor"] == 0:
+                        recovery["tail"] = []
+                else:
+                    recovery["accounts"] = [u for u in users if u not in boundary]
+                    recovery["tail"] = tail
+                    recovery["end"] = cursor is None
+                    if cursor is not None:
+                        recovery["cursor"] = cursor
             with self.locked() as work:
                 work["recovery"] = recovery
                 work["targets"].extend(targets)
@@ -700,9 +782,10 @@ class _SweepPass:
             self.drain(targets)
 
     def finish_if_clean(self, work: dict[str, Any]) -> bool:
-        if self.failed or work["targets"] or work["recovery"]:
+        if self.failed or self.enrolling or work["targets"] or work["recovery"]:
             return False
         if work["blocked"]:
+            work.pop("resweep_after", None)
             work["blocked"] = False
             self.state.keep_sweep_work(work)
         self.state.finish_sweep()
@@ -711,9 +794,12 @@ class _SweepPass:
     def run(self) -> bool:
         with self.locked() as work:
             pending = self.prepare(work)
-        self.enroll_resweeps(pending)
-        if self.drain(self.state.sweep_work()["targets"]):
+        self.enrolling = bool(pending)
+        targets = sorted(self.state.sweep_work()["targets"], key=lambda t: t["kind"] != "stale")
+        if self.drain(targets):
             return True
+        self.enroll_resweeps(pending)
+        self.enrolling = False
         if not self.runner.key_unavailable:
             try:
                 self.recover()
