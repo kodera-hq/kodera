@@ -5,6 +5,7 @@ import re
 from datetime import UTC, datetime
 from typing import Any
 
+from .config import Config
 from .core_api import CommandGoneError, CoreApi
 from .handlers import Handlers, Outcome
 from .state import State
@@ -25,8 +26,11 @@ def _expired(command: dict[str, Any]) -> bool:
 
 
 class Agent:
-    def __init__(self, api: CoreApi, handlers: Handlers, state: State) -> None:
+    def __init__(
+        self, api: CoreApi, handlers: Handlers, state: State, config: Config | None = None
+    ) -> None:
         self._api, self._handlers, self._state = api, handlers, state
+        self.exchange_config = config
 
     def reapply(self) -> Outcome | None:
         outcome = self._handlers.reapply()
@@ -54,7 +58,10 @@ class Agent:
     def poll_once(self, wait_s: int = 0) -> int:
         """Process every command Core returns now. Returns how many were reported."""
         reported = 0
-        for command in self._api.commands(self._handlers.kinds, wait_s):
+        commands = self._api.commands(self._handlers.kinds, wait_s)
+        if self.exchange_config is not None and self.exchange_config.exchange_socket_configured:
+            self._state.record_pull()
+        for command in commands:
             command_id = str(command.get("command_id", ""))
             if not _COMMAND_ID.fullmatch(command_id):
                 log.warning("ignored a command without a well-formed command_id")

@@ -403,11 +403,29 @@ class Synapse:
             self._sso_provider = providers[0]
         return self._sso_provider
 
+    def bound_user(self, subject: str) -> str | None:
+        """Resolve an existing SSO binding; never create or guess an account."""
+        provider = self.sso_provider()
+        if provider is None:
+            return None
+        status, answer = self._call(
+            "GET",
+            f"/_synapse/admin/v1/auth_providers/{self._q(provider)}/users/{self._q(subject)}",
+            ok=(200, 404),
+        )
+        if status == 404:
+            return None
+        if not isinstance(answer, dict) or not isinstance(answer.get("user_id"), str):
+            raise EngineError("synapse binding lookup: unreadable answer")
+        return str(answer["user_id"])
+
     def account(self, user_id: str) -> dict[str, Any] | None:
         """The account as the admin API reads it (`deactivated` among its fields), or None."""
         status, found = self._call(
             "GET", f"/_synapse/admin/v2/users/{self._q(user_id)}", ok=(200, 404)
         )
+        if status == 200 and not isinstance(found, dict):
+            raise EngineError("synapse account lookup: unreadable answer")
         return found if status == 200 else None
 
     def create_account(self, user_id: str, subject: str) -> bool:
