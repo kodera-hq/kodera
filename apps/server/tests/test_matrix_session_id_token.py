@@ -516,6 +516,7 @@ def test_deadline_interrupts_tls_read(monkeypatch, stage):
     monkeypatch.setattr(jwks, "HTTP_TIMEOUT", 0.2)
     client, peer = socket.socketpair()
     context = ssl.create_default_context()
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     with (
         peer,
         context.wrap_socket(
