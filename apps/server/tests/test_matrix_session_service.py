@@ -169,7 +169,11 @@ class FakeSynapse:
                 self.end_headers()
                 self.wfile.write(data)
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        class Quiet(ThreadingHTTPServer):
+            def handle_error(self, request, client_address):
+                pass  # A reply to a login the service abandoned meets a closed socket.
+
+        server = Quiet(("127.0.0.1", 0), Handler)
         server.daemon_threads = True
         thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.02})
         thread.start()
@@ -387,6 +391,54 @@ def test_an_answer_outside_the_agents_vocabulary_is_unavailable(stack, answer):
     assert synapse.requests == []
 
 
+@pytest.mark.parametrize(
+    "user_id",
+    [
+        "@x:]",
+        "@x:[",
+        "@x:[]",
+        "@x:[zz::1]",
+        "@x:[::1",
+        "@x:-tenant.example",
+        "@x:tenant-.example",
+        "@x:tenant..example",
+        "@x:.tenant.example",
+        "@x:tenant.example.",
+        "@x:tenant.example:0",
+        "@x:tenant.example:08448",
+        "@x:tenant.example:99999",
+        "@x:tenant.example:",
+        "@x:tenant_example",
+        "@X:tenant.example",
+        "@:tenant.example",
+        "x:tenant.example",
+        f"@x:{'a' * 260}",
+    ],
+)
+def test_a_malformed_user_id_is_unavailable_before_the_login_budget_is_charged(
+    stack, monkeypatch, user_id
+):
+    port, agent, synapse = stack
+    charged = Mock()
+    monkeypatch.setattr(Limits, "login", charged)
+    agent.answers["admit"] = {**READY, "user_id": user_id}
+    status, doc, headers = exchange(port)
+    assert (status, headers["Retry-After"]) == (503, "15")
+    assert synapse.requests == [] and not charged.called
+
+
+@pytest.mark.parametrize(
+    "user_id",
+    [USER, "@x:tenant.example:8448", "@x:10.0.0.7", "@x:[::1]", "@x:[2001:db8::7]:8448", "@x:a"],
+)
+def test_a_well_formed_user_id_is_admitted(socket_dir, user_id):
+    path = socket_dir / "agent.sock"
+    exchange_ = FakeExchange()
+    exchange_.answers["admit"] = {**READY, "user_id": user_id}
+    with agent_socket(path, exchange_):
+        assert AgentClient(str(path)).admit(CLAIMS, APP, "r").user_id == user_id
+
+
 def _frame(data):
     return lambda peer: peer.sendall(struct.pack("!I", len(data)) + data)
 
@@ -514,6 +566,36 @@ def test_a_login_past_its_deadline_is_unavailable_and_delivers_no_token(socket_d
     assert len(synapse.requests) == 1
 
 
+def test_a_worker_that_connects_after_its_deadline_never_sends_the_login(socket_dir, monkeypatch):
+    """`connect()` held past the deadline: the exchange answers `503`, and when `connect()` returns,
+    the abandoned worker sends nothing, before or after a sign-out releases the device."""
+    entered, release = threading.Event(), threading.Event()
+
+    class Held(HTTPConnection):
+        def connect(self):
+            entered.set()
+            assert release.wait(10)
+            super().connect()
+
+    def connection(login, timeout):
+        return Held(login._host, login._port, timeout=timeout)
+
+    monkeypatch.setattr(SynapseLogin, "_connection", connection)
+    synapse = FakeSynapse()
+    path = socket_dir / "agent.sock"
+    with synapse.listen() as url, agent_socket(path, FakeExchange()):
+        with service(path, url, timeout_s=0.3) as port:
+            status, doc, headers = exchange(port)
+            assert (status, headers["Retry-After"]) == (503, "15")
+            assert entered.is_set()
+            assert exchange(port, sign_out=True)[0] == 204
+            release.set()
+            for worker in [t for t in threading.enumerate() if t.name == "synapse-login"]:
+                worker.join(5)
+                assert not worker.is_alive()
+            assert synapse.requests == []
+
+
 def test_the_login_deadline_is_twenty_seconds_in_the_running_process(monkeypatch):
     built = []
 
@@ -548,14 +630,28 @@ def test_the_login_deadline_is_twenty_seconds_in_the_running_process(monkeypatch
         ((429, {}, json.dumps({"retry_after_ms": 0, "error": UPSTREAM_SECRET}).encode()), "1"),
         ((429, {"Retry-After": "7"}, b"{}"), "7"),
         ((429, {"Retry-After": "7"}, json.dumps({"retry_after_ms": 12000}).encode()), "12"),
+        # A valid wait beyond a day is honoured as given, never turned into a `503`.
+        ((429, {}, json.dumps({"retry_after_ms": 90_000_000}).encode()), "90000"),
+        ((429, {"Retry-After": "172800"}, b"{}"), "172800"),
+        ((429, {"Retry-After": "9" * 40}, b"{}"), "15"),
+        ((429, {}, json.dumps({"retry_after_ms": 10**30}).encode()), str(2**31 - 1)),
+        # No wait, or none this service can read: a `429` still, with the default wait.
+        ((429, {}, json.dumps({"error": UPSTREAM_SECRET}).encode()), "15"),
+        ((429, {}, b""), "15"),
+        ((429, {}, b"not json " + UPSTREAM_SECRET.encode()), "15"),
+        ((429, {"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, b"{}"), "15"),
+        ((429, {"Retry-After": "-5"}, json.dumps({"retry_after_ms": -1}).encode()), "15"),
+        ((429, {}, json.dumps({"retry_after_ms": "1500"}).encode()), "15"),
+        ((429, {}, json.dumps({"retry_after_ms": True}).encode()), "15"),
     ],
 )
-def test_a_synapse_rate_limit_is_passed_on_with_its_wait(stack, answer, retry):
+def test_a_synapse_rate_limit_is_passed_on_with_its_wait(stack, caplog, answer, retry):
     port, _, synapse = stack
     synapse.respond = lambda request: answer
     status, doc, headers = exchange(port)
     assert (status, headers["Retry-After"]) == (429, retry)
     assert doc["type"] == "https://kodera.io/problems/rate-limited"
+    assert UPSTREAM_SECRET not in caplog.text
 
 
 def _session(**changes):
@@ -565,8 +661,6 @@ def _session(**changes):
 @pytest.mark.parametrize(
     "answer",
     [
-        (429, {}, json.dumps({"error": UPSTREAM_SECRET}).encode()),
-        (429, {"Retry-After": "Wed, 21 Oct 2026 07:28:00 GMT"}, b"{}"),
         (500, {}, json.dumps({"error": UPSTREAM_SECRET}).encode()),
         (401, {}, json.dumps({"errcode": "M_UNKNOWN_TOKEN", "error": UPSTREAM_SECRET}).encode()),
         (403, {}, json.dumps({"errcode": "M_FORBIDDEN", "error": UPSTREAM_SECRET}).encode()),
@@ -637,7 +731,8 @@ def test_sign_out_answers_204_only_on_done(stack):
     ("answer", "status"),
     [
         ({"status": "unavailable"}, 503),
-        ({"status": "replayed"}, 401),
+        # The agent did not confirm the devices gone: retryable, never a `401` that ends retrying.
+        ({"status": "replayed"}, 503),
         ({"status": "done", "extra": True}, 503),
         ({"status": "ready"}, 503),
         ({"status": "not-ready"}, 503),

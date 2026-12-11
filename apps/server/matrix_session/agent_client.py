@@ -2,14 +2,21 @@
 socket"). One connection per operation: a `!I`-length-prefixed UTF-8 JSON request, then one
 answer framed the same way, both at most 8 KiB, all inside one deadline.
 
-The agent's answers map to the contract: `ready` to the login; `not-ready` and `signed-out` to
-`409`; `ended` to `403`; `replayed` to `401`; `unavailable`, and any transport failure or answer
-outside the agent's vocabulary, to `503`. Nothing of the socket path, the request, the answer or an
-exception's text reaches a log line or a client.
+`admit`'s answers map to the contract: `ready` to the login; `not-ready` and `signed-out` to `409`;
+`ended` to `403`; `replayed` to `401`; `unavailable`, a `ready` whose user ID or assertion is
+malformed, and any transport failure or answer outside the agent's vocabulary, to `503`.
+
+`sign_out()` returns `True` only on `done`. On the agent's other sign-out states, `replayed` and
+`unavailable`, it returns `False`: the sign-out is unconfirmed and `server.py` answers `503` with
+`Retry-After`, which the client retries once with a fresh ID token (ADR-0027). A transport failure
+or any other answer raises `503` directly. A sign-out's `401` comes only from the ID-token
+verification that runs before the agent is reached. Nothing of the socket path, the request, the
+answer or an exception's text reaches a log line or a client.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import math
@@ -38,7 +45,13 @@ ANSWER_TIMEOUT_S = 22.0
 SIGNED_OUT_MARGIN_S = 31
 _MAX_TIME = 2**53
 
-_USER_ID = re.compile(r"@[a-z0-9._=/+-]{1,200}:[A-Za-z0-9.:\[\]-]{1,255}")
+_LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+# A Matrix user ID: a historical-safe localpart, then a server name: a DNS name, an IPv4 literal
+# or a bracketed IPv6 literal, with an optional port.
+_USER_ID = re.compile(
+    rf"@[a-z0-9._=/+-]{{1,200}}:({_LABEL}(?:\.{_LABEL})*|\[([0-9A-Fa-f:.]{{2,45}})\])"
+    r"(?::([1-9][0-9]{0,4}))?"
+)
 _ASSERTION = re.compile(r"[A-Za-z0-9_-]{1,2048}\.[A-Za-z0-9_-]{1,2048}\.[A-Za-z0-9_-]{1,512}")
 
 log = logging.getLogger("matrix_session.agent")
@@ -107,7 +120,7 @@ class AgentClient:
             user_id, assertion = answer["user_id"], answer["assertion"]
             if (
                 isinstance(user_id, str)
-                and _USER_ID.fullmatch(user_id)
+                and _matrix_user_id(user_id)
                 and isinstance(assertion, str)
                 and _ASSERTION.fullmatch(assertion)
             ):
@@ -138,9 +151,9 @@ class AgentClient:
         if set(answer) == {"status"}:
             if answer["status"] == "done":
                 return True
-            if answer["status"] == "replayed":
-                raise ProblemError(401)
-            if answer["status"] == "unavailable":
+            # `replayed` included: the agent did not confirm the devices gone, so the answer is
+            # `503` with `Retry-After` and one retry, never a `401` that ends the retry.
+            if answer["status"] in ("replayed", "unavailable"):
                 return False
         _unavailable("sign_out", request_id, "unexpected answer")
 
@@ -182,6 +195,20 @@ class AgentClient:
             _unavailable(op, request_id, "transport")
         except (ValueError, RecursionError, struct.error):
             _unavailable(op, request_id, "unreadable answer")
+
+
+def _matrix_user_id(value: str) -> bool:
+    match = _USER_ID.fullmatch(value)
+    if match is None or len(value) > 255:
+        return False
+    if match.group(3) is not None and int(match.group(3)) > 65535:
+        return False
+    if match.group(2) is not None:
+        try:
+            ipaddress.IPv6Address(match.group(2))
+        except ValueError:
+            return False
+    return True
 
 
 def _unavailable(op: str, request_id: str, cause: str) -> NoReturn:

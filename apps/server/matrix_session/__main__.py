@@ -23,7 +23,7 @@ from .agent_client import AgentClient
 from .config import Config, ConfigError
 from .id_token import verify_id_token
 from .jwks import JwksCache
-from .server import make_server
+from .server import InternalServer, make_server
 from .synapse_login import SynapseLogin
 
 HEALTH_PATH = "/health"
@@ -69,13 +69,8 @@ class _HealthHandler(BaseHTTPRequestHandler):
             self.close_connection = True
 
 
-class _HealthServer(BoundedServer):
-    def handle_error(self, request: object, client_address: object) -> None:
-        pass  # Never print a traceback.
-
-
 def make_health_server(address: tuple[str, int]) -> BoundedServer:
-    return _HealthServer(address, _HealthHandler, workers=4)
+    return InternalServer(address, _HealthHandler, workers=4)
 
 
 def build(config: Config) -> list[BoundedServer]:

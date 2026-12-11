@@ -3,9 +3,12 @@
 `POST /_matrix/client/v3/login` on the internal listener that trusts `X-Forwarded-For`, with the
 agent's assertion, `refresh_token: true` and the derived `device_id`. Direct HTTP(S): no
 environment proxy and no redirect. One 20 s deadline covers the whole call; past it the answer is
-`503` and no token is delivered, whatever Synapse does later. A Synapse `429` is passed on with its
-wait. Every other answer, and any answer outside the contract's fields, is `503`. No Synapse body,
-header or exception text reaches a log line or a client.
+`503` and no token is delivered, whatever Synapse does later; a worker that reaches Synapse only
+after the deadline, or after its caller gave up, sends nothing. A Synapse `429` is always passed on
+as `429`, with Synapse's wait or, when it gives none the contract can carry, a bounded default.
+Every other answer, and any answer outside the contract's fields, is `503`. The base URL names a
+destination on the VM only, so the assertion and the client's address never leave it. No Synapse
+body, header or exception text reaches a log line or a client.
 """
 
 from __future__ import annotations
@@ -32,26 +35,57 @@ MAX_RESPONSE = 64 * 1024
 # A login worker abandoned at its deadline ends when its socket is shut down; a stalled resolver
 # can keep one alive longer. Past this many, a login answers `503` instead of starting another.
 MAX_IN_FLIGHT = 64
-# A Synapse wait longer than a day is not a rate limit this service relays.
-MAX_RETRY_S = 24 * 60 * 60
+# A Synapse wait is relayed as given, however long; only a value no client timer can hold (more
+# than a signed 32-bit count of seconds) is capped, never dropped.
+MAX_RETRY_S = 2**31 - 1
+# The wait relayed when Synapse's `429` carries none this service can read: the contract's default
+# retry interval, so the client retries instead of taking an outage back-off or a fallback.
+DEFAULT_RETRY_S = 15
 _LABEL = r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
 _HOST = rf"{_LABEL}(?:\.{_LABEL})*"
-_BASE_URL = re.compile(rf"(https?)://({_HOST})(?::([0-9]{{1,5}}))?/?")
+_BASE_URL = re.compile(rf"(https?)://({_HOST})(?::([1-9][0-9]{{0,4}}))?")
+# Names that only resolve on the VM's own network: a Compose service name or `localhost` (one
+# label), or a reserved internal suffix.
+_INTERNAL_SUFFIXES = (".internal", ".local", ".localhost")
+# Loopback and the RFC 1918 ranges a VM's Docker or private network uses; nothing else.
+_VM_NETWORKS = tuple(
+    ipaddress.IPv4Network(network)
+    for network in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
 _TOKEN = re.compile(r"[!-~]{1,4096}")
 
 log = logging.getLogger("matrix_session.synapse")
 
 
 def synapse_base_url(value: object) -> tuple[str, str, int]:
-    """`http(s)://host[:port]`, no user information, path, query or fragment."""
+    """`http(s)://host[:port]` on the VM, no user information, path, query or fragment."""
     match = _BASE_URL.fullmatch(value) if isinstance(value, str) else None
     if match is None:
         raise ValueError("invalid Synapse URL")
     scheme, host, port = match.group(1), match.group(2), match.group(3)
     number = int(port) if port is not None else (443 if scheme == "https" else 80)
-    if not 1 <= number <= 65535:
+    if not 1 <= number <= 65535 or not _on_the_vm(host):
         raise ValueError("invalid Synapse URL")
     return scheme, host, number
+
+
+def _on_the_vm(host: str) -> bool:
+    """A loopback or private IP literal, or a name that resolves only on the VM's network."""
+    try:
+        address = ipaddress.IPv4Address(host)
+    except ValueError:
+        pass
+    else:
+        return any(address in network for network in _VM_NETWORKS)
+    try:
+        # A legacy numeric form (`2130706433`, `0x7f.1`) the resolver would read as an address.
+        socket.inet_aton(host)
+    except OSError:
+        pass
+    else:
+        return False
+    name = host.lower()
+    return "." not in name or name.endswith(_INTERNAL_SUFFIXES)
 
 
 class _LoginUnavailableError(Exception):
@@ -110,15 +144,13 @@ class SynapseLogin:
         if status == 200:
             return self._session(raw, admission, device, request_id)
         if status == 429:
-            wait = _rate_limit_wait(raw, retry_after)
-            if wait is not None:
-                log.warning(
-                    json.dumps(
-                        {"event": "synapse_login", "request_id": request_id, "upstream_status": 429}
-                    )
+            # Always `429`: a `503` would send the client into outage back-off and the fallback.
+            log.warning(
+                json.dumps(
+                    {"event": "synapse_login", "request_id": request_id, "upstream_status": 429}
                 )
-                raise ProblemError(429, retry_after=wait)
-            _unavailable(request_id, "rate limit without a wait", status)
+            )
+            raise ProblemError(429, retry_after=_rate_limit_wait(raw, retry_after))
         _unavailable(request_id, "refused", status)
 
     def _session(self, raw: bytes, admission: Ready, device: str, request_id: str) -> Session:
@@ -155,18 +187,27 @@ class SynapseLogin:
             _unavailable(request_id, "capacity", None)
         result: Future[tuple[int, str | None, bytes]] = Future()
         live: list[socket.socket] = []
+        # Set by the caller when it stops waiting: the worker then never sends the login.
+        abandoned = threading.Event()
+
+        def remaining() -> float:
+            left = deadline - time.monotonic()
+            if left <= 0 or abandoned.is_set():
+                raise _LoginUnavailableError("timeout")
+            return left
 
         def run() -> None:
             try:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    raise _LoginUnavailableError("timeout")
                 # http.client neither follows a redirect nor reads proxy settings.
-                conn = self._connection(remaining)
+                conn = self._connection(remaining())
                 with closing(conn):
                     conn.connect()
                     if conn.sock is not None:
                         live.append(conn.sock)
+                    # A resolver or handshake can outlast the deadline: check before sending.
+                    left = remaining()
+                    if conn.sock is not None:
+                        conn.sock.settimeout(left)
                     conn.putrequest("POST", LOGIN_PATH, skip_accept_encoding=True)
                     conn.putheader("Content-Type", "application/json")
                     conn.putheader("Accept", "application/json")
@@ -196,6 +237,7 @@ class SynapseLogin:
         try:
             answer = result.result(timeout=max(0.0, deadline - time.monotonic()))
         except TimeoutError:
+            abandoned.set()
             for active in live:
                 with suppress(OSError):
                     # Interrupt the descriptor without touching an SSLSocket's TLS state.
@@ -210,21 +252,20 @@ class SynapseLogin:
         return answer
 
 
-def _rate_limit_wait(raw: bytes, retry_after: str | None) -> int | None:
-    """Synapse's `retry_after_ms` rounded up to whole seconds, else its `Retry-After`, at least 1."""
+def _rate_limit_wait(raw: bytes, retry_after: str | None) -> int:
+    """Synapse's `retry_after_ms` rounded up to whole seconds, else its `Retry-After` in seconds,
+    at least 1 and at most `MAX_RETRY_S`; `DEFAULT_RETRY_S` when Synapse gives neither in a readable form."""
     try:
         answer = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique)
     except (ValueError, RecursionError):
         answer = None
     if isinstance(answer, dict):
         waited = answer.get("retry_after_ms")
-        if type(waited) is int and 0 <= waited <= MAX_RETRY_S * 1000:
-            return max(1, -(-waited // 1000))
-    if retry_after is not None and re.fullmatch(r"[0-9]{1,6}", retry_after):
-        seconds = int(retry_after)
-        if seconds <= MAX_RETRY_S:
-            return max(1, seconds)
-    return None
+        if type(waited) is int and waited >= 0:
+            return min(MAX_RETRY_S, max(1, -(-waited // 1000)))
+    if retry_after is not None and re.fullmatch(r"[0-9]{1,32}", retry_after):
+        return min(MAX_RETRY_S, max(1, int(retry_after)))
+    return DEFAULT_RETRY_S
 
 
 def _unavailable(request_id: str, cause: str, status: int | None) -> NoReturn:

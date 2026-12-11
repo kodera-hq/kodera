@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import socket
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -87,7 +88,16 @@ def _fields(raw: bytes, sign_out: bool) -> tuple[str, tuple[str, ...], str | Non
         raise ProblemError(400) from None
 
 
-class _SessionServer(BoundedServer):
+class InternalServer(BoundedServer):
+    """A bounded listener on one internal IPv4 or IPv6 address, which never prints a traceback."""
+
+    def __init__(
+        self, address: tuple[str, int], handler: type[BaseHTTPRequestHandler], workers: int
+    ) -> None:
+        if ":" in address[0]:
+            self.address_family = socket.AF_INET6
+        super().__init__(address, handler, workers)
+
     def handle_error(self, request: object, client_address: object) -> None:
         # The default traceback can include credentials from a chained adapter error.
         pass
@@ -284,4 +294,4 @@ def make_server(
                 raise ProblemError(503)
             return session
 
-    return _SessionServer(address, Handler, workers)
+    return InternalServer(address, Handler, workers)
