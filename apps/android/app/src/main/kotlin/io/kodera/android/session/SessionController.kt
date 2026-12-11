@@ -1834,7 +1834,7 @@ class SessionController internal constructor(
 
     private fun unwipedMarkerExists(): Boolean = synchronized(vaultStateLock) {
         val dir = sessionStateDir ?: return false
-        SessionStorage.unwipedMarkerFile(dir).exists()
+        !java.nio.file.Files.notExists(SessionStorage.unwipedMarkerFile(dir).toPath())
     }
 
     private fun markVaultUnwipedLocked() {
@@ -1852,12 +1852,22 @@ class SessionController internal constructor(
             return true
         }
         val marker = SessionStorage.unwipedMarkerFile(dir)
-        if (marker.exists() && !marker.delete()) {
+        if (!deleteFileStrict(marker)) {
             vaultNotWiped = true
             return false
         }
         vaultNotWiped = false
         return true
+    }
+
+    /** Deletes [file] if present; false when deletion or parent lookup fails (e.g. EACCES). */
+    private fun deleteFileStrict(file: File): Boolean = try {
+        java.nio.file.Files.deleteIfExists(file.toPath())
+        true
+    } catch (_: java.io.IOException) {
+        false
+    } catch (_: SecurityException) {
+        false
     }
 
     /**
@@ -1902,12 +1912,12 @@ class SessionController internal constructor(
             val deviceFile = SessionStorage.vaultDeviceIdFile(dir)
             val deviceIdUnused = vault?.holdsLegacyItem() != true &&
                 (retirement == null || (unchangedSinceEnd && vault?.hasEntries() != true))
-            if (deviceIdUnused && deviceFile.exists() && !deviceFile.delete()) {
+            if (deviceIdUnused && !deleteFileStrict(deviceFile)) {
                 identifiersCleared = false
             }
             if (clearPushDeviceId && (retirement == null || unchangedSinceEnd)) {
                 val pushFile = SessionStorage.pushDeviceIdFile(dir)
-                if (pushFile.exists() && !pushFile.delete()) {
+                if (!deleteFileStrict(pushFile)) {
                     identifiersCleared = false
                 }
             }

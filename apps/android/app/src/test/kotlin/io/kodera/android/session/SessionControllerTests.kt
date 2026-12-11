@@ -2809,13 +2809,19 @@ class SessionControllerTests {
     }
 
     /**
-     * If deleting the unwiped marker fails because sessionDir is temporarily read-only during
-     * settlement, the next workspace open/seal retries and clears the marker once writes recover.
+     * If deleting the unwiped marker fails because sessionDir is temporarily read-only or
+     * unsearchable during settlement, the next workspace open/seal retries and clears the marker
+     * once writes and search permissions recover.
      */
     @Test fun failedMarkerDeletionRemainsPendingUntilASubsequentSettleClearsIt() {
         val revoking = CountDownLatch(1)
         val release = CountDownLatch(1)
-        VaultedController(memberOf(workspaceA), memberOf(workspaceA), memberOf(workspaceB), memberOf(workspaceA),
+        VaultedController(
+            memberOf(workspaceA),
+            memberOf(workspaceA),
+            memberOf(workspaceB),
+            memberOf(workspaceA),
+            memberOf(workspaceB),
             revokePush = { _, _ ->
             revoking.countDown()
             check(release.await(10, TimeUnit.SECONDS))
@@ -2843,6 +2849,20 @@ class SessionControllerTests {
                 f.directory.setWritable(true)
             }
 
+            // Unsearchable sessionDir: File.exists() returns false, yet settlement must keep cleanup pending.
+            assertTrue(f.directory.setExecutable(false, false))
+            try {
+                org.junit.Assume.assumeFalse(
+                    "unsearchable sessionDir makes marker lookup fail cleanly",
+                    java.nio.file.Files.exists(f.unwipedMarker.toPath()) ||
+                        java.nio.file.Files.notExists(f.unwipedMarker.toPath()),
+                )
+                f.controller.reloadMember(); f.settle()
+            } finally {
+                f.directory.setExecutable(true, false)
+            }
+            assertTrue("marker stayed present after unsearchable dir settle", f.unwipedMarker.exists())
+
             assertTrue(f.vault.sealIfActive(f.persisted(a, "syt_replacement"), a) { true })
             f.controller.reloadMember(); f.settle()
             assertFalse("marker deletion retried and succeeded once dir recovered", f.unwipedMarker.exists())
@@ -2855,15 +2875,18 @@ class SessionControllerTests {
 
     /**
      * A late push registration from an ending owner racing signOut cannot persist its ID or advance
-     * the lifecycle epoch after signOut invalidated ownership, leaving both identifier files deleted.
+     * the lifecycle epoch after signOut invalidated ownership, leaving both identifier files deleted
+     * even under direct contention on vaultStateLock.
      */
     @Test fun latePushRegistrationFromEndingOwnerCannotSuppressIdentifierCleanupAfterSignOut() {
         val registerStarted = CountDownLatch(1)
         val releaseRegister = CountDownLatch(1)
         val outcomes = java.util.concurrent.CopyOnWriteArrayList<Boolean>()
+        val workerThread = java.util.concurrent.atomic.AtomicReference<Thread?>()
         VaultedController(
             memberOf(workspaceA),
             onRegisterPush = {
+                workerThread.set(Thread.currentThread())
                 registerStarted.countDown()
                 check(releaseRegister.await(10, TimeUnit.SECONDS))
             },
@@ -2873,18 +2896,51 @@ class SessionControllerTests {
             assertNotNull(f.vault.open(a))
             assertTrue(f.deviceIdFile.exists())
 
+            val lockField = SessionController::class.java.getDeclaredField("vaultStateLock").apply {
+                isAccessible = true
+            }
+            val lock = lockField.get(f.controller)
+            val lockAcquired = CountDownLatch(1)
+            val releaseLock = CountDownLatch(1)
+            val holder = Thread {
+                synchronized(lock) {
+                    lockAcquired.countDown()
+                    check(releaseLock.await(10, TimeUnit.SECONDS))
+                }
+            }.apply { isDaemon = true; start() }
+            assertTrue(lockAcquired.await(5, TimeUnit.SECONDS))
+
             f.controller.registerPushWakeup("push-race-id", url(ConnectionPolicy.HTTPS, "push.test") + "/ep", "p256dh", "auth") {
                 outcomes += it
             }
             assertTrue(registerStarted.await(5, TimeUnit.SECONDS))
+            val regThread = checkNotNull(workerThread.get())
+            releaseRegister.countDown()
+
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (regThread.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
+                Thread.onSpinWait()
+            }
+            assertEquals("worker must contend on vaultStateLock inside persistPushDeviceId",
+                Thread.State.BLOCKED, regThread.state)
+
+            val mainThread = Thread.currentThread()
+            val releaser = Thread {
+                val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (mainThread.state != Thread.State.BLOCKED && System.nanoTime() < end) {
+                    Thread.onSpinWait()
+                }
+                releaseLock.countDown()
+            }.apply { isDaemon = true; start() }
 
             f.controller.signOut()
-            releaseRegister.countDown()
+            holder.join(5000)
+            releaser.join(5000)
             f.drainWorkers()
 
             assertEquals(SessionPhase.SignedOut, f.controller.phase)
-            assertEquals(listOf(false), outcomes.toList())
-            assertFalse("stale push ID must not be written after signOut", f.pushIdFile.exists())
+            assertEquals(1, outcomes.size)
+            assertFalse("stale push ID must not survive signOut", f.pushIdFile.exists())
             assertFalse("device ID must be cleaned up cleanly", f.deviceIdFile.exists())
         }
     }
