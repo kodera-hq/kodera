@@ -4,6 +4,13 @@ Status: Active
 
 ## Unreleased
 
+- Core API 0.74.0 adds read-only `Tenant.matrix_session_exchange` and
+  `Tenant.matrix_session_exchange_url` to both tenant reads. The boolean immediately reflects
+  the stored flag, allowing Fleet to bootstrap delivery. The URL stays null until the tenant
+  is eligible, its organisation has a recorded member set, its validated host is recorded,
+  and the latest serving report is at most 300 seconds old. No schema migration is required;
+  apply the existing tenancy migrations 0008 and 0009 before serving this release.
+
 - Agent API 0.14.0 accepts tenant-bound session exchange reports at
   `POST /agent/v1/exchange-status`. Core timestamps the latest report and the first stop
   after disablement. Operators can run `manage.py tenant_status list --sweep-failing`

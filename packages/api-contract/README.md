@@ -2,7 +2,7 @@
 
 Canonical OpenAPI specifications shared across `apps/server`, `apps/web`, `apps/desktop`, `apps/ios`, and `apps/android`.
 
-Status: Active. `core-api.openapi.yaml` is at `0.73.0`, `agent-api.openapi.yaml` at `0.14.0` and `matrix-session.openapi.yaml` at `1.0.0`.
+Status: Active. `core-api.openapi.yaml` is at `0.74.0`, `agent-api.openapi.yaml` at `0.14.0` and `matrix-session.openapi.yaml` at `1.0.0`.
 
 - `core-api.openapi.yaml`: Kodera Control Plane & Workspace HTTP API.
 - `agent-api.openapi.yaml`: Kodera Tenant Agent internal reconciliation contract.
@@ -22,6 +22,17 @@ Every `409`, `429` and `503` carries a required `Retry-After`. Its four
 problem types, `account-not-ready`, `access-ended`, `exchange-unavailable` and `header-too-large`,
 are registered in their own table of `apps/server/docs/api/CONVENTIONS.md` §14, not in §6. Neither
 the Core nor the Agent API changes.
+
+## Native Matrix session discovery 0.74.0
+
+`Tenant` gains two read-only fields on `getTenant` and `listTenants`.
+`matrix_session_exchange` is the stored desired state, immediately true when enabled so Fleet
+can deliver the service before an agent reports. Clients use only `matrix_session_exchange_url`:
+it is null until the tenant is eligible for dedicated-realm exchange, its organisation has a
+recorded member set, a validated client-API host is recorded, and the latest agent report says
+the socket is serving within the last 300 seconds. Then its exact value is
+`https://{matrix_client_api_host}/_kodera/matrix/session`; append `/sign-out` for sign-out.
+The default example remains disabled (`false`, `null`). Core continues to refuse ID tokens.
 
 ## Confidential relay operation outcomes 0.73.0
 

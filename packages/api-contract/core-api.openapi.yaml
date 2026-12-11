@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Kodera Core API
-  version: 0.73.0
+  version: 0.74.0
   summary: Control plane of kodera.io, consumed by kodera-web and by staff operators.
   description: |
     The Core API is the only backend of `kodera-web` (console ADR-0003) and the system of
@@ -21821,6 +21821,8 @@ components:
             apps: [visio, messaging]
             region: fr-par
             realm: acme-sa
+            matrix_session_exchange: false
+            matrix_session_exchange_url: null
             profile_ref: workspace/1.0
             locale: fr
             created_at: '2026-12-02T16:04:00Z'
@@ -22006,6 +22008,8 @@ components:
             - docs
             region: fr-par
             realm: null
+            matrix_session_exchange: false
+            matrix_session_exchange_url: null
             profile_ref: null
             profile_commit: null
             instance_id: null
@@ -22566,6 +22570,21 @@ components:
         apps: { type: array, items: { $ref: '#/components/schemas/AppCode' } }
         region: { type: string, enum: [fr-par], description: 'Hosting in the European Union is a product promise, not a setting; `fr-par` is the only region until a provider decision adds one (ADR-0017).' }
         realm: { type: [string, 'null'], maxLength: 64 }
+        matrix_session_exchange:
+          type: boolean
+          readOnly: true
+          description: Stored desired state, true immediately while enabled without waiting for an agent report. Fleet reads this flag; clients act only on matrix_session_exchange_url.
+        matrix_session_exchange_url:
+          type: [string, 'null']
+          format: uri
+          readOnly: true
+          description: |
+            Null unless the flag is on, the tenant meets the dedicated-realm eligibility rules
+            (not shared-realm, default community or deleted), its organisation has a recorded
+            member set, and its validated Matrix client-API host is recorded. The latest agent
+            report must say socket_serving is true and be at most 5 minutes (300 seconds) old
+            on Core's clock. Otherwise https://{matrix_client_api_host}/_kodera/matrix/session;
+            the sign-out endpoint is that URL followed by /sign-out (SRV-ADR-0027 IC-3, IC-4).
         hosting_mode: { type: string, enum: [shared, dedicated] }
         destination_url: { type: string, format: uri-reference, description: 'Canonical workspace web destination: an HTTPS URL when a public origin is configured, otherwise an absolute path.' }
         profile_ref: { type: [string, 'null'], maxLength: 100, description: 'Tenant profile as app/version.' }
@@ -22591,6 +22610,8 @@ components:
           apps: [visio, docs]
           region: fr-par
           realm: acme-sa
+          matrix_session_exchange: false
+          matrix_session_exchange_url: null
           hosting_mode: dedicated
           destination_url: /acme-sa/workspace
           profile_ref: visio-docs/1.4
