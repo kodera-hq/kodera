@@ -34,8 +34,9 @@ from service_http import (
     BoundedHeaderStream as _BoundedHeaderStream,
     BoundedServer as _BoundedServer,
     GrantLimiter as GrantLimiter,
-    client_ip_key as _client_ip_key,  # noqa: F401 - compatibility for existing admission tests
-    is_proxy_peer as _is_proxy_peer,  # noqa: F401 - retain the existing module hook
+    # Re-exported aliases; patch service_http.bounded to change BoundedServer behaviour.
+    client_ip_key as _client_ip_key,  # noqa: F401 - compatibility alias
+    is_proxy_peer as _is_proxy_peer,  # noqa: F401 - compatibility alias
     read_bounded_body as _read,
 )
 

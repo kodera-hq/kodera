@@ -103,7 +103,7 @@ A red night is a red run on `main`'s Actions page and an email to the workflow's
 
 ## Audio rooms and removal, locally
 
-Audio rooms need Core's room-access service, and removal is Core's tenant agent's work. Neither is in this repository, so both run from a Core checkout:
+Audio rooms need Core's room-access service, and removal is Core's tenant agent's work. `bin/up.sh` uses this monorepo's `apps/server/` by default; `CORE_SRC` can select another Core checkout:
 
 ```bash
 CORE_SRC=../kodera-core bash tests/espace/stack/bin/up.sh
@@ -117,8 +117,8 @@ node tests/espace/stack/closure.mjs
 bash tests/espace/stack/closure.selftest.sh
 ```
 
-With `CORE_SRC`, `bin/up.sh` also starts the `audio` profile:
-- `room-access`, Core's `room_access/`;
+`bin/up.sh` also starts the `audio` profile:
+- `room-access`, Core's `room_access/` and its shared `service_http/` package, both mounted read-only under `/srv/`; startup checks that both packages exist in `CORE_SRC`;
 - `edge`, an nginx serving the token call `POST /_kodera/rooms/token` on the homeserver's origin (127.0.0.1:8009), as Fleet's edge does, with everything else proxied to Synapse;
 - the agent's administrator account (`@kodera-agent`) and room-access's own account (`@kodera-rooms`, the name Core and Fleet give it), through `bin/audio-accounts.mjs`.
 

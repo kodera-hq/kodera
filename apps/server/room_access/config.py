@@ -84,7 +84,9 @@ class Config:
     webhook_port: int = 8096
     reconcile_s: float = 2.0
     token_ttl_s: int = 600
-    # One identity's token requests per rolling minute (room_access/server.py GrantLimiter).
+    # One identity's token requests per rolling minute (service_http/limiter.py GrantLimiter).
+    # Default 30 unless ROOM_ACCESS_GRANTS_PER_MINUTE says otherwise: a call needs one token
+    # per device and a refresh every ten minutes.
     grants_per_minute: int = 30
     ai_users: frozenset[str] = frozenset()
     core_authority_origin: str = ""

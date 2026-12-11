@@ -270,7 +270,16 @@ def test_the_supervision_check_refuses_a_worker_left_down_or_unreaped(change, me
 
 def context(tmp_path: Path, dockerfile: str, extra_rule: str | None = None) -> Path:
     """A copy of the tree's sources under `tmp_path`, with one ignore rule appended."""
-    for top in ("config", "core", "apps", "services", "worker", "tenant_agent", "room_access"):
+    for top in (
+        "config",
+        "core",
+        "apps",
+        "services",
+        "worker",
+        "tenant_agent",
+        "room_access",
+        "service_http",
+    ):
         shutil.copytree(ROOT / top, tmp_path / top, ignore=shutil.ignore_patterns("__pycache__"))
     for name in ("manage.py", "pyproject.toml", "uv.lock", "Dockerfile", ".dockerignore"):
         shutil.copy2(ROOT / name, tmp_path / name)

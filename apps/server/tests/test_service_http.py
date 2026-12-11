@@ -272,6 +272,60 @@ def test_global_worker_bound_applies_to_proxy_peers_and_releases_after_failure(m
         listener.server_close()
 
 
+@pytest.mark.parametrize("address", ["192.0.2.1", "::ffff:192.0.2.1"])
+def test_per_ip_cap_refuses_ninth_connection_and_releases_capacity(monkeypatch, address):
+    monkeypatch.setattr(BoundedServer, "server_bind", lambda self: None)
+    monkeypatch.setattr(BoundedServer, "server_activate", lambda self: None)
+    dispatch = Mock()
+    monkeypatch.setattr(ThreadingHTTPServer, "process_request", dispatch)
+    monkeypatch.setattr(ThreadingHTTPServer, "process_request_thread", Mock())
+    listener = BoundedServer(("127.0.0.1", 0), BaseHTTPRequestHandler, 64, max_per_ip=8)
+    listener.shutdown_request = Mock()
+    try:
+        for port in range(1000, 1008):
+            listener.process_request(Mock(), (address, port))
+        assert dispatch.call_count == 8
+        listener.shutdown_request.assert_not_called()
+        refused = Mock()
+        listener.process_request(refused, (address, 1008))
+        assert dispatch.call_count == 8
+        listener.shutdown_request.assert_called_once_with(refused)
+        # A different public IP still has capacity; releasing one slot admits a retry.
+        listener.process_request(Mock(), ("192.0.2.2", 1000))
+        assert dispatch.call_count == 9
+        listener.process_request_thread(Mock(), (address, 1000))
+        listener.process_request(Mock(), (address, 1009))
+        assert dispatch.call_count == 10
+    finally:
+        listener.server_close()
+
+
+def test_ipv6_addresses_in_one_64_share_slots_but_other_prefixes_do_not(monkeypatch):
+    monkeypatch.setattr(BoundedServer, "server_bind", lambda self: None)
+    monkeypatch.setattr(BoundedServer, "server_activate", lambda self: None)
+    dispatch = Mock()
+    monkeypatch.setattr(ThreadingHTTPServer, "process_request", dispatch)
+    monkeypatch.setattr(ThreadingHTTPServer, "process_request_thread", Mock())
+    listener = BoundedServer(("127.0.0.1", 0), BaseHTTPRequestHandler, 64)
+    listener.shutdown_request = Mock()
+    try:
+        for host in range(1, 9):
+            listener.process_request(Mock(), (f"2001:db8:1:2::{host}", 1000))
+        assert dispatch.call_count == 8
+        listener.shutdown_request.assert_not_called()
+        refused = Mock()
+        listener.process_request(refused, ("2001:db8:1:2::9", 1000))
+        assert dispatch.call_count == 8
+        listener.shutdown_request.assert_called_once_with(refused)
+        listener.process_request(Mock(), ("2001:db8:1:3::1", 1000))
+        assert dispatch.call_count == 9
+        listener.process_request_thread(Mock(), ("2001:db8:1:2::1", 1000))
+        listener.process_request(Mock(), ("2001:db8:1:2::a", 1000))
+        assert dispatch.call_count == 10
+    finally:
+        listener.server_close()
+
+
 def test_shared_package_has_only_standard_library_and_own_imports():
     package = Path(service_http.__file__).parent
     for source in package.rglob("*.py"):

@@ -45,7 +45,16 @@ def test_community_edition_refuses_ee_prefix_without_affecting_core_routes(monke
 
 def test_server_contains_zero_static_imports_of_ee() -> None:
     offenders: list[str] = []
-    for folder in ("apps", "config", "core", "services", "worker", "tenant_agent", "room_access"):
+    for folder in (
+        "apps",
+        "config",
+        "core",
+        "services",
+        "worker",
+        "tenant_agent",
+        "room_access",
+        "service_http",
+    ):
         base = SERVER_ROOT / folder
         if not base.is_dir():
             continue
