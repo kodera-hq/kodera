@@ -6,6 +6,7 @@ and verifies the result. Shared-realm/default-community organisations skip realm
 disabling; Core/worker outages therefore carry no synchronous disable guarantee.
 """
 
+import functools
 import logging
 import threading
 from collections.abc import Callable
@@ -337,24 +338,45 @@ class Exchange:
                 raise _SignOutDeadlineError
             return result
 
-        # The account `admit` would admit to: a subject bound to another account is refused
-        # before any deletion. Only a binding Synapse confirms missing (never signed in, or the
-        # account is gone) proceeds; an ambiguous provider or an inconclusive lookup does not.
-        if call(self.synapse.sso_provider) is None:
+        # The account `admit` would admit to, under the provider Synapse offers now (never the
+        # one cached for `admit`): only an exact binding authorises a deletion. An ambiguous
+        # provider, an inconclusive lookup or another account refuses before any deletion.
+        provider = call(functools.partial(self.synapse.sso_provider, fresh=True))
+        if provider is None:
             log.warning("exchange sign-out unavailable: no single sign-in provider")
             return False
-        bound = call(self.synapse.bound_user_strict, sub)
+        bound = call(self.synapse.bound_user_strict, sub, provider)
         if bound is not None and bound != user_id:
             log.warning("exchange sign-out refused: mismatched account binding")
             return False
+        if bound is None:
+            # Synapse confirms no binding (never signed in, or the account is gone): nothing is
+            # deleted, since the requester's ownership is unproven. `done` only if no listed
+            # device and no pusher of one is there to delete.
+            if self._remaining_target(call, user_id, devices) is not None:
+                log.warning("exchange sign-out unavailable: a target remains without a binding")
+                return False
+            return True
         for device in devices:
             call(self.synapse.delete_device, user_id, device)
-        for device in devices:
-            if call(self.synapse.device, user_id, device) is not None:
-                log.warning("exchange sign-out unavailable: a device remains")
-                return False
-        pushers = call(self.synapse.pushers, user_id)
-        if pushers is not None and any(pusher["device_id"] in devices for pusher in pushers):
+        remaining = self._remaining_target(call, user_id, devices)
+        if remaining == "device":
+            log.warning("exchange sign-out unavailable: a device remains")
+            return False
+        if remaining == "pusher":
             log.warning("exchange sign-out unavailable: a pusher remains")
             return False
         return True
+
+    def _remaining_target(
+        self, call: Callable[..., Any], user_id: str, devices: tuple[str, ...]
+    ) -> str | None:
+        """Read-only: `"device"` if a listed device is still on the account, `"pusher"` if a
+        pusher one of them registered is, otherwise None."""
+        for device in devices:
+            if call(self.synapse.device, user_id, device) is not None:
+                return "device"
+        pushers = call(self.synapse.pushers, user_id)
+        if pushers is not None and any(pusher["device_id"] in devices for pusher in pushers):
+            return "pusher"
+        return None

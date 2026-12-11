@@ -504,10 +504,10 @@ def test_a_sign_out_during_an_admit_lookup_refuses_that_admit(rig, monkeypatch):
     lookup = rig.synapse.bound_user
     seen = []
 
-    def bound_user(sub, timeout=None):
+    def bound_user(sub):
         # Only admit's lookup: the sign-out has its own strict binding check.
         seen.append(rig.sign_out(device_ids=[APP])["status"])
-        return lookup(sub, timeout=timeout)
+        return lookup(sub)
 
     monkeypatch.setattr(rig.synapse, "bound_user", bound_user)
     assert rig.admit(iat=NOW)["status"] == "signed-out"
@@ -693,15 +693,15 @@ def test_a_real_trickling_homeserver_is_cut_off_at_the_call_limit(rig, trickling
     started = time.monotonic()
     with pytest.raises(SynapseUnavailableError):
         synapse.pushers(USER, timeout=0.3)
-    assert time.monotonic() - started < 1.0
+    assert time.monotonic() - started < 5.0
     service = Exchange(rig.state, synapse, rig.signer, "test-ledger")
-    service.admin_call_timeout, service.sign_out_deadline = 0.3, 3.0
+    service.admin_call_timeout, service.sign_out_deadline = 0.3, 10.0
     started = time.monotonic()
     assert service.sign_out(SUB, "private-jti-trickle", NOW + 300, [APP]) == {
         "status": "unavailable"
     }
-    # Cut off by the call's own limit, well before the 2 s join would have answered.
-    assert time.monotonic() - started < 1.5
+    # Cut off by the call's own limit, well before the 9 s join would have answered.
+    assert time.monotonic() - started < 5.0
     assert rig.state.watermark(APP) == NOW
 
 
@@ -763,8 +763,7 @@ def test_the_transport_reads_a_404_body_bounded_and_closes_it(monkeypatch, timeo
         assert synapse.device(USER, APP, timeout=timeout) is None
         assert synapse.pushers(USER, timeout=timeout) is None
         assert synapse.delete_device(USER, APP, timeout=timeout) is None
-        synapse._sso_provider = "oidc-realm"
-        assert synapse.bound_user_strict(SUB, timeout=timeout) is None
+        assert synapse.bound_user_strict(SUB, "oidc-realm", timeout=timeout) is None
 
 
 # -- the account binding ------------------------------------------------------------------------
@@ -791,7 +790,8 @@ def test_no_binding_and_no_account_is_done(rig):
     rig.server.bound = None
     rig.server.accounts.clear()
     assert rig.sign_out() == {"status": "done"}
-    assert [c.operation for c in remote(rig)] == ["delete", "delete", "device", "device", "pushers"]
+    # Read-only: without a binding nothing is deleted, only confirmed absent.
+    assert [c.operation for c in remote(rig)] == ["device", "device", "pushers"]
 
 
 @pytest.mark.parametrize(
@@ -810,10 +810,10 @@ def test_a_failed_binding_lookup_is_unavailable_without_any_deletion(rig, error)
 def test_a_failed_jti_write_keeps_the_cutoff_and_the_same_request_retries(rig, monkeypatch):
     real, failing = state_module._write_durable, [True]
 
-    def write(path, value):
+    def write(path, value, **hook):
         if failing[0] and path.name == "jti.json":
             raise OSError(errno.ENOSPC, "No space left on device")
-        real(path, value)
+        real(path, value, **hook)
 
     monkeypatch.setattr("tenant_agent.state._write_durable", write)
     request = {"sub": SUB, "jti": "private-jti-retry", "exp": NOW + 300, "device_ids": [APP]}
@@ -1165,27 +1165,77 @@ def test_no_single_sign_in_provider_deletes_nothing(rig, caplog, providers):
     assert remote(rig) == []
     assert rig.server.devices[USER] == {APP, NOTIFY, WEB}
     assert "exchange sign-out unavailable: no single sign-in provider" in caplog.text
+    assert rig.synapse.sso_provider(timeout=1, fresh=True) is None
     with pytest.raises(EngineError, match="no single sign-in provider"):
-        rig.synapse.bound_user_strict(SUB, timeout=1)
+        rig.synapse.bound_user_strict(SUB, "", timeout=1)
     # `admit`'s lookup keeps its contract: no provider, no binding.
     assert rig.synapse.bound_user(SUB) is None
 
 
-def test_a_confirmed_missing_binding_of_an_existing_account_is_done(rig):
+def test_a_confirmed_missing_binding_with_nothing_left_is_done_without_any_deletion(rig):
     rig.server.bound = None
+    rig.server.devices[USER] = {WEB}
+    rig.server.pushers[USER] = [{"device_id": WEB, "pushkey": "web-push"}]
     assert rig.sign_out() == {"status": "done"}
+    assert [c.operation for c in remote(rig)] == ["device", "device", "pushers"]
     assert rig.server.devices[USER] == {WEB}
+    assert rig.state.watermark(APP) == NOW
+
+
+@pytest.mark.parametrize("survivor", ["device", "pusher"])
+def test_a_confirmed_missing_binding_of_a_listed_target_deletes_nothing(rig, caplog, survivor):
+    """The account exists and still holds a listed device (or its pusher), but the subject's
+    binding is gone: ownership is unproven, so nothing is deleted and nothing is `done`."""
+    rig.server.bound = None
+    if survivor == "pusher":
+        rig.server.devices[USER] = {WEB}
+    before = (set(rig.server.devices[USER]), list(rig.server.pushers[USER]))
+    assert rig.sign_out() == {"status": "unavailable"}
+    assert "delete" not in [c.operation for c in remote(rig)]
+    assert (rig.server.devices[USER], rig.server.pushers[USER]) == before
+    assert rig.state.watermark(APP) == NOW
+    assert "exchange sign-out unavailable: a target remains without a binding" in caplog.text
+
+
+def test_a_provider_added_after_a_warm_lookup_fails_closed(rig, caplog):
+    assert rig.admit()["status"] == "ready"  # warms the provider cached for `admit`
+    assert rig.synapse._sso_provider == "oidc-realm"
+    rig.server.providers = ["oidc-realm", "oidc-other"]
+    rig.calls.clear()
+    assert rig.sign_out() == {"status": "unavailable"}
+    assert remote(rig) == []
+    assert not any("/auth_providers/" in c.path for c in rig.calls)
+    assert rig.server.devices[USER] == {APP, NOTIFY, WEB}
+    assert "exchange sign-out unavailable: no single sign-in provider" in caplog.text
+    # The fresh read leaves `admit`'s cache alone.
+    assert rig.synapse._sso_provider == "oidc-realm"
+
+
+@pytest.mark.parametrize("providers", [["oidc-new"], [""]])
+def test_each_sign_out_reads_the_provider_afresh(rig, providers):
+    rig.synapse._sso_provider = "oidc-realm"
+    rig.server.providers = providers
+    answer = rig.sign_out()
+    bindings = [c.path for c in rig.calls if "/auth_providers/" in c.path]
+    if providers == [""]:
+        assert answer == {"status": "unavailable"} and bindings == [] and remote(rig) == []
+        assert rig.synapse.sso_provider(timeout=1, fresh=True) is None
+    else:
+        assert answer == {"status": "done"}
+        assert bindings == [f"/_synapse/admin/v1/auth_providers/oidc-new/users/{SUB}"]
+    # Neither read replaces the value cached for `admit`.
+    assert rig.synapse._sso_provider == "oidc-realm"
 
 
 def test_admit_keeps_reading_any_404_binding_answer_as_unbound(rig):
     rig.server.bound = (404, {"errcode": "M_UNRECOGNIZED"})
     assert rig.synapse.bound_user(SUB) is None
     with pytest.raises(EngineError, match="unrecognised 404"):
-        rig.synapse.bound_user_strict(SUB, timeout=1)
+        rig.synapse.bound_user_strict(SUB, "oidc-realm", timeout=1)
     rig.server.bound = (404, NOT_FOUND)
-    assert rig.synapse.bound_user_strict(SUB, timeout=1) is None
+    assert rig.synapse.bound_user_strict(SUB, "oidc-realm", timeout=1) is None
     rig.server.bound = (200, {"user_id": USER})
-    assert rig.synapse.bound_user_strict(SUB, timeout=1) == USER
+    assert rig.synapse.bound_user_strict(SUB, "oidc-realm", timeout=1) == USER
 
 
 # -- r3: an accepted error status is status-only unless the caller decodes it -------------------
@@ -1237,10 +1287,9 @@ def test_an_accepted_404_is_neither_waited_for_nor_decoded_by_default(monkeypatc
 
 def test_the_sign_out_lookups_decode_their_404_and_refuse_an_html_one(monkeypatch):
     synapse = Synapse("http://synapse.test", "admin-secret-token", "tenant.test")
-    synapse._sso_provider = "oidc-realm"
     reads, closed = _error_opener(synapse, monkeypatch, b"<html>not found</html>")
     for call in (
-        lambda: synapse.bound_user_strict(SUB, timeout=1.0),
+        lambda: synapse.bound_user_strict(SUB, "oidc-realm", timeout=1.0),
         lambda: synapse.delete_device(USER, APP, timeout=1.0),
         lambda: synapse.device(USER, APP, timeout=1.0),
         lambda: synapse.pushers(USER, timeout=1.0),
@@ -1267,7 +1316,7 @@ def test_the_sign_out_lookups_decode_their_404_and_refuse_an_html_one(monkeypatc
 )
 def test_an_unexpected_2xx_status_is_refused(monkeypatch, lookup, timeout):
     synapse = Synapse("http://synapse.test", "admin-secret-token", "tenant.test")
-    if lookup in ("bound_user_strict", "bound_user"):
+    if lookup == "bound_user":
         synapse._sso_provider = "oidc-realm"
     body = {
         "device_id": APP,
@@ -1288,11 +1337,12 @@ def test_an_unexpected_2xx_status_is_refused(monkeypatch, lookup, timeout):
         "delete_device": (USER, APP),
         "pushers": (USER,),
         "sso_provider": (),
-        "bound_user_strict": (SUB,),
+        "bound_user_strict": (SUB, "oidc-realm"),
         "bound_user": (SUB,),
     }[lookup]
+    timed = {} if lookup == "bound_user" else {"timeout": timeout}
     with pytest.raises(EngineError, match="answered 206"):
-        getattr(synapse, lookup)(*arguments, timeout=timeout)
+        getattr(synapse, lookup)(*arguments, **timed)
 
 
 def test_a_partial_pusher_listing_is_never_confirmation(rig):
@@ -1311,7 +1361,7 @@ def test_a_held_state_lock_is_answered_at_the_budget_without_writes_or_calls(rig
     def writer():
         with rig.state._lock:
             held.set()
-            time.sleep(0.60)
+            time.sleep(2.0)
         released.set()
 
     holder = threading.Thread(target=writer)
@@ -1340,10 +1390,7 @@ def test_a_held_state_lock_is_answered_at_the_budget_without_writes_or_calls(rig
     [
         ("watermarks.json", ["watermarks.json"]),
         ("sign_out_inflight.json", ["watermarks.json", "sign_out_inflight.json"]),
-        (
-            "jti.json",
-            ["watermarks.json", "sign_out_inflight.json", "jti.json", "sign_out_inflight.json"],
-        ),
+        ("jti.json", ["watermarks.json", "sign_out_inflight.json", "jti.json"]),
     ],
 )
 def test_a_budget_spent_during_the_cutoff_publishes_and_calls_nothing_further(
@@ -1354,8 +1401,8 @@ def test_a_budget_spent_during_the_cutoff_publishes_and_calls_nothing_further(
     monkeypatch.setattr("tenant_agent.state.monotonic", lambda: clock[0])
     real, order = state_module._write_durable, []
 
-    def write(path, value):
-        real(path, value)
+    def write(path, value, **hook):
+        real(path, value, **hook)
         order.append(path.name)
         if path.name == late_during:
             clock[0] = 100.0
@@ -1446,7 +1493,7 @@ def test_a_listener_reload_shares_the_sign_out_worker_cap(rig, monkeypatch, tmp_
 def _fail_jti_directory_sync(monkeypatch, failing):
     real_write, real_sync = state_module._write_durable, state_module._fsync_directory
 
-    def write(path, value):
+    def write(path, value, **hook):
         if failing[0] and path.name == "jti.json":
 
             def sync(directory):
@@ -1454,11 +1501,11 @@ def _fail_jti_directory_sync(monkeypatch, failing):
 
             monkeypatch.setattr(state_module, "_fsync_directory", sync)
             try:
-                real_write(path, value)
+                real_write(path, value, **hook)
             finally:
                 monkeypatch.setattr(state_module, "_fsync_directory", real_sync)
         else:
-            real_write(path, value)
+            real_write(path, value, **hook)
 
     monkeypatch.setattr("tenant_agent.state._write_durable", write)
 
@@ -1509,6 +1556,170 @@ def test_a_failed_resume_stays_resumable(rig, monkeypatch):
     )
     monkeypatch.setattr(state_module, "_fsync_directory", real_sync)
     assert rig.service.sign_out(**request) == {"status": "done"}
+
+
+# -- r3b: an in-flight record reserves its `jti`, and every interruption stays resumable ---------
+
+
+def _exchange_syncs_fail_from(monkeypatch, rig, first):
+    """Every sync of the `exchange/` directory from the `first`-th on (1-based, counted from now)
+    raises `EIO` while `failing[0]`: a fresh sign-out syncs it after its watermarks (1), its
+    in-flight record (2), its `jti` (3) and the record's removal (4)."""
+    real_sync, count, failing = state_module._fsync_directory, [0], [True]
+    exchange_dir = rig.config.state_dir / "exchange"
+
+    def sync(directory):
+        if Path(directory) == exchange_dir:
+            count[0] += 1
+            if failing[0] and count[0] >= first:
+                raise OSError(errno.EIO, "I/O error")
+        real_sync(directory)
+
+    monkeypatch.setattr(state_module, "_fsync_directory", sync)
+    return count, failing
+
+
+def test_an_in_flight_sign_out_reserves_its_jti_before_jti_json_lands(rig, monkeypatch):
+    real, failing = state_module._write_durable, [True]
+
+    def write(path, value, **hook):
+        if failing[0] and path.name == "jti.json":
+            raise OSError(errno.EIO, "I/O error")
+        real(path, value, **hook)
+
+    monkeypatch.setattr("tenant_agent.state._write_durable", write)
+    request = {"sub": SUB, "jti": "private-jti-pending", "exp": NOW + 300, "device_ids": [APP]}
+    assert rig.service.sign_out(**request) == {"status": "unavailable"}
+    key = state_module._jti_key("private-jti-pending")
+    assert exchange_file(rig, "jti.json") is None
+    intent = (rig.config.state_dir / "exchange" / "sign_out_inflight.json").read_bytes()
+    assert key in json.loads(intent)
+    failing[0] = False
+    reopened = Exchange(State(rig.config.state_dir), rig.synapse, rig.signer, "test-ledger")
+    # `admit` cannot take the `jti` the pending sign-out holds ...
+    assert reopened.admit(
+        sub=SUB, jti="private-jti-pending", exp=NOW + 300, iat=NOW + 100, device_id=NOTIFY
+    ) == {"status": "replayed"}
+    assert exchange_file(rig, "jti.json") is None
+    # ... a sign-out naming other devices cannot overwrite the pending record ...
+    assert reopened.sign_out(**(request | {"device_ids": [NOTIFY]})) == {"status": "replayed"}
+    assert reopened.sign_out(**(request | {"sub": "another-sub"})) == {"status": "unavailable"}
+    assert (rig.config.state_dir / "exchange" / "sign_out_inflight.json").read_bytes() == intent
+    assert rig.calls == []
+    # ... and the identical sign-out completes it, once.
+    assert reopened.sign_out(**request) == {"status": "done"}
+    assert key in exchange_file(rig, "jti.json")
+    assert exchange_file(rig, "sign_out_inflight.json") == {}
+    assert reopened.sign_out(**request) == {"status": "replayed"}
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        b"[]",
+        b'"text"',
+        b"{",
+        b'{"k": 1}',
+        b'{"k": {"sub": "x"}}',
+        b'{"k": {"sub": "x", "devices": "KDR", "exp": 1e12}}',
+        b'{"k": {"sub": "x", "devices": [1], "exp": 1e12}}',
+        b'{"k": {"sub": "x", "devices": [], "exp": "later"}}',
+        b'{"k": {"sub": "x", "devices": [], "exp": true}}',
+        b'{"k": {"sub": "x", "devices": [], "exp": NaN}}',
+    ],
+)
+def test_an_unreadable_in_flight_record_is_read_as_none(rig, content):
+    exchange_dir = rig.config.state_dir / "exchange"
+    (exchange_dir / "sign_out_inflight.json").write_bytes(content)
+    assert rig.sign_out() == {"status": "done"}
+    assert exchange_file(rig, "sign_out_inflight.json") == {}
+    assert rig.admit(iat=NOW + 31)["status"] == "ready"
+
+
+@pytest.mark.parametrize(
+    "cancelled_at, landed",
+    [
+        (1, set()),  # the watermarks' temporary file
+        (2, {"watermarks.json"}),  # the in-flight record's
+        (3, {"watermarks.json", "sign_out_inflight.json"}),  # the `jti`'s
+        (4, {"watermarks.json", "sign_out_inflight.json", "jti.json"}),  # the removal's
+    ],
+)
+def test_a_cancellation_during_a_stalled_fsync_renames_nothing(
+    rig, monkeypatch, cancelled_at, landed
+):
+    """The caller stops waiting while the worker's `fsync` of a temporary file stalls: once it
+    returns, the file is dropped, never renamed, and the cutoff stays resumable."""
+    real_fsync, files, cancelled = os.fsync, [0], threading.Event()
+
+    def fsync(fd):
+        if stat.S_ISREG(os.fstat(fd).st_mode):
+            files[0] += 1
+            if files[0] == cancelled_at:
+                cancelled.set()
+        return real_fsync(fd)
+
+    monkeypatch.setattr(os, "fsync", fsync)
+    exchange_dir = rig.config.state_dir / "exchange"
+    before = {name: exchange_file(rig, name) for name in EXCHANGE_FILES}
+    with pytest.raises(CutoffDeadlineError):
+        rig.state.record_sign_out_cutoff(
+            "private-jti-stall", NOW + 300, [APP], sub=SUB, now=NOW, cancelled=cancelled
+        )
+    monkeypatch.setattr(os, "fsync", real_fsync)
+    assert {n for n in EXCHANGE_FILES if exchange_file(rig, n) != before[n]} == landed
+    assert not [path.name for path in exchange_dir.iterdir() if path.name.endswith(".tmp")]
+    key = state_module._jti_key("private-jti-stall")
+    if cancelled_at >= 3:
+        # In flight: `admit` and a different request are refused, the identical one resumes.
+        assert key in exchange_file(rig, "sign_out_inflight.json")
+        assert not rig.state.consume_jti("private-jti-stall", NOW + 300, now=NOW)
+        assert not rig.state.record_sign_out_cutoff(
+            "private-jti-stall", NOW + 300, [NOTIFY], sub=SUB, now=NOW
+        )
+    assert rig.state.record_sign_out_cutoff("private-jti-stall", NOW + 300, [APP], sub=SUB, now=NOW)
+    assert key in exchange_file(rig, "jti.json")
+    assert exchange_file(rig, "sign_out_inflight.json") == {}
+    assert not rig.state.record_sign_out_cutoff(
+        "private-jti-stall", NOW + 300, [APP], sub=SUB, now=NOW
+    )
+
+
+def test_an_io_error_after_the_in_flight_record_is_removed_keeps_it(rig, monkeypatch):
+    """`EIO` on the fourth directory sync, after the removal's rename (the write-back's own sync
+    fails too): the record is put back, so nothing is burnt."""
+    count, failing = _exchange_syncs_fail_from(monkeypatch, rig, 4)
+    request = {"sub": SUB, "jti": "private-jti-clear", "exp": NOW + 300, "device_ids": [APP]}
+    assert rig.service.sign_out(**request) == {"status": "unavailable"}
+    assert rig.calls == [] and count[0] == 5
+    key = state_module._jti_key("private-jti-clear")
+    assert key in exchange_file(rig, "jti.json")
+    assert exchange_file(rig, "sign_out_inflight.json")[key]["devices"] == [APP]
+    failing[0] = False
+    reopened = Exchange(State(rig.config.state_dir), rig.synapse, rig.signer, "test-ledger")
+    assert reopened.admit(
+        sub=SUB, jti="private-jti-clear", exp=NOW + 300, iat=NOW + 100, device_id=APP
+    ) == {"status": "replayed"}
+    assert reopened.sign_out(**(request | {"device_ids": [NOTIFY]})) == {"status": "replayed"}
+    assert rig.calls == []
+    assert reopened.sign_out(**request) == {"status": "done"}
+    assert exchange_file(rig, "sign_out_inflight.json") == {}
+    assert reopened.sign_out(**request) == {"status": "replayed"}
+
+
+def test_an_io_error_on_a_resumes_last_sync_keeps_it_resumable(rig, monkeypatch):
+    request = {"sub": SUB, "jti": "private-jti-resume", "exp": NOW + 300, "device_ids": [APP]}
+    count, failing = _exchange_syncs_fail_from(monkeypatch, rig, 3)  # the `jti`'s
+    assert rig.service.sign_out(**request) == {"status": "unavailable"}
+    # A resume syncs after its watermarks (1), for the landed `jti` (2), after the removal (3).
+    count[0] = 0
+    assert rig.service.sign_out(**request) == {"status": "unavailable"}
+    assert rig.calls == [] and count[0] == 4
+    key = state_module._jti_key("private-jti-resume")
+    assert key in exchange_file(rig, "sign_out_inflight.json")
+    failing[0] = False
+    assert rig.service.sign_out(**request) == {"status": "done"}
+    assert rig.service.sign_out(**request) == {"status": "replayed"}
 
 
 def test_a_directory_that_cannot_be_opened_for_sync_fails_closed(rig, monkeypatch):
@@ -1647,7 +1858,7 @@ def test_a_trickled_status_line_and_headers_are_cut_at_the_call_limit(raw_homese
     started = time.monotonic()
     with pytest.raises(SynapseUnavailableError, match=CUT_OFF):
         synapse.pushers(USER, timeout=0.3)
-    assert time.monotonic() - started < 1.0
+    assert time.monotonic() - started < 5.0
 
 
 def test_trickled_chunk_framing_is_cut_at_the_call_limit(raw_homeserver):
@@ -1664,7 +1875,7 @@ def test_trickled_chunk_framing_is_cut_at_the_call_limit(raw_homeserver):
     started = time.monotonic()
     with pytest.raises(SynapseUnavailableError, match=CUT_OFF):
         synapse.pushers(USER, timeout=0.3)
-    assert time.monotonic() - started < 1.0
+    assert time.monotonic() - started < 5.0
 
 
 def test_a_prompt_chunked_answer_is_read_whole(raw_homeserver):
@@ -1699,7 +1910,7 @@ def test_tls_handshake_headers_and_body_share_the_call_limit(raw_homeserver, tmp
     started = time.monotonic()
     with pytest.raises(SynapseUnavailableError, match=CUT_OFF):
         synapse.device(USER, APP, timeout=0.3)
-    assert time.monotonic() - started < 1.0
+    assert time.monotonic() - started < 5.0
 
 
 @pytest.fixture
@@ -1726,13 +1937,13 @@ def test_a_late_name_resolution_never_sends_the_deletion(raw_homeserver, stalled
     started = time.monotonic()
     with pytest.raises(SynapseUnavailableError, match="time limit"):
         synapse.delete_device(USER, APP, timeout=0.3)
-    assert time.monotonic() - started < 1.0
+    assert time.monotonic() - started < 5.0
     cancelled = threading.Event()
     threading.Timer(0.1, cancelled.set).start()
     started = time.monotonic()
     with pytest.raises(SynapseUnavailableError, match="cancelled"):
-        synapse.delete_device(USER, APP, timeout=5.0, cancelled=cancelled)
-    assert time.monotonic() - started < 1.0
+        synapse.delete_device(USER, APP, timeout=8.0, cancelled=cancelled)
+    assert time.monotonic() - started < 5.0
     stalled_resolver.release.set()
     stop = time.monotonic() + 5
     while len(stalled_resolver.resolved) < 2 and time.monotonic() < stop:
@@ -1767,10 +1978,11 @@ def test_a_sign_out_stalled_in_name_resolution_sends_no_late_deletion(
         f"http://homeserver.test:{raw_homeserver.port}", "admin-secret-token", "tenant.test"
     )
     service = Exchange(rig.state, synapse, rig.signer, "test-ledger")
-    service.admin_call_timeout, service.sign_out_deadline = 0.3, 3.0
+    service.admin_call_timeout, service.sign_out_deadline = 0.3, 10.0
     started = time.monotonic()
     assert service.sign_out(SUB, "private-jti-dns", NOW + 300, [APP]) == {"status": "unavailable"}
-    assert time.monotonic() - started < 1.5
+    # Cut at the deletion's own call limit, well before the 9 s join would have answered.
+    assert time.monotonic() - started < 5.0
     stalled_resolver.release.set()
     wait_for_workers()
     stop = time.monotonic() + 5

@@ -733,12 +733,20 @@ class Synapse:
         return found
 
     def sso_provider(
-        self, timeout: float | None = None, *, cancelled: threading.Event | None = None
+        self,
+        timeout: float | None = None,
+        *,
+        cancelled: threading.Event | None = None,
+        fresh: bool = False,
     ) -> str | None:
         """The homeserver's one sign-in provider, as Synapse names it in `user_external_ids`
-        (`oidc-<idp_id>`), read from the login flows it offers. None unless it offers exactly one:
-        an account bound to a guessed provider would not be the one the member signs in to."""
-        if self._sso_provider is None:
+        (`oidc-<idp_id>`), read from the login flows it offers. None unless it offers exactly one,
+        with a non-empty ID: an account bound to a guessed provider would not be the one the
+        member signs in to.
+
+        `fresh` (sign-out) reads the flows again, ignoring and leaving alone the value cached for
+        `admit`: a provider added since the first lookup makes that sign-out ambiguous."""
+        if fresh or self._sso_provider is None:
             _, answer = self._call_bounded(
                 "GET",
                 "/_matrix/client/v3/login",
@@ -748,15 +756,17 @@ class Synapse:
             )
             flows = [f for f in answer.get("flows", []) if f.get("type") == "m.login.sso"]
             providers = [p.get("id") for f in flows for p in f.get("identity_providers", [])]
-            if len(providers) != 1 or not isinstance(providers[0], str):
+            if len(providers) != 1 or not isinstance(providers[0], str) or not providers[0]:
                 log.warning("no account is made ahead of sign-in: ambiguous sign-in providers")
                 return None
+            if fresh:
+                return providers[0]
             self._sso_provider = providers[0]
         return self._sso_provider
 
-    def bound_user(self, subject: str, timeout: float | None = None) -> str | None:
+    def bound_user(self, subject: str) -> str | None:
         """Resolve an existing SSO binding; never create or guess an account."""
-        provider = self.sso_provider(timeout=timeout)
+        provider = self.sso_provider()
         if provider is None:
             return None
         status, answer = self._call_bounded(
@@ -764,7 +774,6 @@ class Synapse:
             f"/_synapse/admin/v1/auth_providers/{self._q(provider)}/users/{self._q(subject)}",
             ok=(200, 404),
             max_bytes=_ACCOUNT_RESPONSE_BYTES,
-            timeout=timeout,
         )
         if status == 404:
             return None
@@ -773,14 +782,19 @@ class Synapse:
         return str(answer["user_id"])
 
     def bound_user_strict(
-        self, subject: str, *, timeout: float, cancelled: threading.Event | None = None
+        self,
+        subject: str,
+        provider: str,
+        *,
+        timeout: float,
+        cancelled: threading.Event | None = None,
     ) -> str | None:
         """Sign-out's binding lookup, which fails closed: None only when Synapse confirms that the
-        subject has no binding (`404 M_NOT_FOUND`). No single identified provider, any other 404
-        (an unserved route answers `M_UNRECOGNIZED`) or an unreadable answer raises `EngineError`:
-        an unresolved subject never authorises a deletion. `admit` keeps `bound_user`."""
-        provider = self.sso_provider(timeout=timeout, cancelled=cancelled)
-        if provider is None:
+        subject has no binding (`404 M_NOT_FOUND`) under `provider`, the one the caller has just
+        read with `sso_provider(fresh=True)`. An empty provider, any other 404 (an unserved route
+        answers `M_UNRECOGNIZED`) or an unreadable answer raises `EngineError`: an unresolved
+        subject never authorises a deletion. `admit` keeps `bound_user`."""
+        if not isinstance(provider, str) or not provider:
             raise EngineError("synapse binding lookup: no single sign-in provider")
         status, answer = self._call_bounded(
             "GET",
