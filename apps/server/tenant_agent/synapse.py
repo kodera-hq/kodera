@@ -21,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from collections.abc import Callable
+from contextlib import nullcontext
 from typing import Any
 
 from . import federation
@@ -725,7 +726,7 @@ class Synapse:
         while page is not None:
             _, answer = self._call(
                 "GET",
-                f"/_synapse/admin/v2/users?deactivated=false&guests=false&limit=500&from={page}",
+                f"/_synapse/admin/v2/users?deactivated=false&locked=true&guests=false&limit=500&from={page}",
             )
             found.update(str(user["name"]) for user in answer.get("users", []))
             next_token = answer.get("next_token")
@@ -838,7 +839,7 @@ class Synapse:
 
     def managed_accounts(
         self, cursor: int, *, timeout: float, cancelled: threading.Event | None = None
-    ) -> tuple[list[str], int | None]:
+    ) -> tuple[list[str], int | None, list[str]]:
         """One bounded page, including deactivated accounts. Only local canonical subject
         accounts can have been admitted; service, guest and remote accounts are excluded.
         """
@@ -846,7 +847,7 @@ class Synapse:
 
         _, answer = self._call_bounded(
             "GET",
-            f"/_synapse/admin/v2/users?deactivated=true&guests=false&limit=25&from={cursor}",
+            f"/_synapse/admin/v2/users?deactivated=true&locked=true&guests=false&limit=25&from={cursor}",
             max_bytes=_ACCOUNT_RESPONSE_BYTES,
             timeout=timeout,
             cancelled=cancelled,
@@ -876,11 +877,14 @@ class Synapse:
             ):
                 raise EngineError("synapse account page: incomplete answer")
         if next_token is None:
-            return found, None
+            return found, None, []
         token = str(next_token)
         if not token.isascii() or not token.isdigit() or len(token) > 16 or int(token) <= cursor:
             raise EngineError("synapse account page: invalid cursor")
-        return found, int(token)
+        # Overlap raw rows, including filtered accounts. Always advance at least one row.
+        overlap = min(5, len(users), int(token) - cursor - 1)
+        tail = [row["name"] for row in users[len(users) - overlap :]]
+        return found, int(token) - overlap, tail
 
     def devices(
         self, user_id: str, *, timeout: float, cancelled: threading.Event | None = None
@@ -923,8 +927,8 @@ class Synapse:
         if not 1 <= len(devices) <= 16 or not all(isinstance(d, str) and d for d in devices):
             raise ValueError("invalid re-sweep device batch")
         status, answer = self._call_bounded(
-            "DELETE",
-            f"/_synapse/admin/v2/users/{self._q(self._exchanged_account(user_id))}/devices",
+            "POST",
+            f"/_synapse/admin/v2/users/{self._q(self._exchanged_account(user_id))}/delete_devices",
             {"devices": list(devices)},
             ok=(200, 404),
             max_bytes=_ACCOUNT_RESPONSE_BYTES,
@@ -1068,6 +1072,21 @@ class Synapse:
             ok=(200, 404),
         )
 
+    def _clean_before_release(self, user: str) -> None:
+        # A previous attempt can have removed a device while its pusher survived.
+        devices = set(self.devices(user, timeout=self._timeout))
+        pushers = self.pushers(user, timeout=self._timeout) or []
+        devices.update(p["device_id"] for p in pushers if p["device_id"])
+        targets = sorted(devices)
+        for start in range(0, len(targets), 16):
+            self.delete_resweep_devices(
+                user, tuple(targets[start : start + 16]), timeout=self._timeout
+            )
+        if self.devices(user, timeout=self._timeout) or any(
+            p["device_id"] in devices for p in self.pushers(user, timeout=self._timeout) or []
+        ):
+            raise EngineError("re-sweep before reactivation remains pending")
+
     def converge(
         self,
         inactive: list[str],
@@ -1088,7 +1107,9 @@ class Synapse:
         deactivated = reactivated = 0
         for subject in inactive:
             user = self.user_id(subject)
-            if user is not None:
+            if user is None:
+                continue
+            with done.member_gate() if done is not None else nullcontext():
                 if done is not None:
                     if user in active:
                         # Before the first request, including a request whose answer is lost.
@@ -1096,8 +1117,14 @@ class Synapse:
                     else:
                         done.ensure_resweep(user)
                 if user in active and self.set_deactivated(user, True):
+                    active.discard(user)  # a subsequent erase keeps this confirmed stamp
                     deactivated += 1
-                if done is not None:
+                    if done is not None:
+                        done.stamp_resweep(user)
+                elif done is not None and (
+                    (pending := done.pending_resweeps().get(user)) is not None
+                    and pending.deactivated_at is None
+                ):
                     account = self.account(user)
                     if account is None or account.get("deactivated") is True:
                         done.stamp_resweep(user)
@@ -1106,20 +1133,26 @@ class Synapse:
             if user is not None and user in already:
                 log.warning("not reactivating %s: the account was erased", user)
                 continue
-            if user is not None and user not in active and self.set_deactivated(user, False):
-                reactivated += 1
+            if user is None:
+                continue
+            with done.member_gate() if done is not None else nullcontext():
+                if done is not None:
+                    if user not in active and user in done.pending_resweeps():
+                        self._clean_before_release(user)
+                    done.cancel_resweep(user)
+                if user not in active and self.set_deactivated(user, False):
+                    reactivated += 1
         erased_count = 0
         for subject in erased or []:
             user = self.user_id(subject)
             if user is None or user in already:
                 continue
-            if done is not None and (user in active or user not in done.pending_resweeps()):
-                done.record_resweep(user)
-            self.erase(user)
-            if done is not None:
-                done.record_erased(user)
-                account = self.account(user)
-                if account is None or account.get("deactivated") is True:
+            with done.member_gate() if done is not None else nullcontext():
+                if done is not None and (user in active or user not in done.pending_resweeps()):
+                    done.record_resweep(user)
+                self.erase(user)
+                if done is not None:
                     done.stamp_resweep(user)
+                    done.record_erased(user)
             erased_count += 1
         return {"deactivated": deactivated, "reactivated": reactivated, "erased": erased_count}

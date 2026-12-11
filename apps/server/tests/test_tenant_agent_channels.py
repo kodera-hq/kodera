@@ -51,7 +51,7 @@ class FakeHomeserver(Synapse):
         self.providers = [{"id": "oidc-keycloak", "name": "Kodera"}]  # the login flow's
         self.external_ids: dict[str, list[dict[str, str]]] = {}  # accounts made by the agent
 
-    def _call(self, method, path, body=None, *, ok=(200,)):
+    def _call(self, method, path, body=None, *, ok=(200,), timeout=None):
         self.calls += 1
         (self.writes if method != "GET" else self.reads).append(f"{method} {path}")
         path, _, query = path.partition("?")
@@ -142,6 +142,18 @@ class FakeHomeserver(Synapse):
         if "/admin/v2/users" in route and route.endswith("/users"):
             active = sorted(u for u, gone in self.accounts.items() if not gone)
             return answer(200, {"users": [{"name": u} for u in active]})
+        if (
+            method == "GET"
+            and parts[:5] == ["", "_synapse", "admin", "v2", "users"]
+            and parts[-1] == "devices"
+        ):
+            return answer(200, {"devices": []})
+        if (
+            method == "GET"
+            and parts[:5] == ["", "_synapse", "admin", "v1", "users"]
+            and parts[-1] == "pushers"
+        ):
+            return answer(200, {"pushers": []})
         if "/admin/v2/users/" in route:
             user = parts[-1]
             if user not in self.accounts and method == "PUT" and set(body) == {"external_ids"}:

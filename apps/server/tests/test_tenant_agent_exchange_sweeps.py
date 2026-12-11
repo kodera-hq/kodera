@@ -1,5 +1,6 @@
 """ADR-0027 A3: cleanup, durable failure holds and the dark entry-point boundary."""
 
+import errno
 import json
 import logging
 import threading
@@ -31,6 +32,7 @@ def swept(rig, monkeypatch):  # noqa: F811 - registers the shared fixture
     devices = {USER: set(), OTHER_USER: set()}
     pushers = {USER: set(), OTHER_USER: set()}
     accounts = {USER: False, OTHER_USER: True}
+    locked = set()
     calls = []
     control = SimpleNamespace(
         now=NOW, broken=False, keep_device=False, keep_pusher=False, hook=None, lost_answer=False
@@ -43,61 +45,94 @@ def swept(rig, monkeypatch):  # noqa: F811 - registers the shared fixture
                 "private-admin-token private-assertion private-installation private-jti"
             )
         parts = [urllib.parse.unquote(p) for p in path.partition("?")[0].split("/")]
-        if path == "/_matrix/client/v3/login":
+        unsupported = (405, {"errcode": "M_UNRECOGNIZED"})
+        if method == "GET" and path == "/_matrix/client/v3/login":
             return 200, {"flows": [{"type": "m.login.sso", "identity_providers": [{"id": "oidc"}]}]}
-        if "/auth_providers/" in path:
+        if method == "GET" and parts == [
+            "",
+            "_synapse",
+            "admin",
+            "v1",
+            "auth_providers",
+            "oidc",
+            "users",
+            SUB,
+        ]:
             return 200, {"user_id": USER}
-        if parts[-1] == "users":
+        users = ["", "_synapse", "admin", "v2", "users"]
+        if method == "GET" and parts == users:
             query = urllib.parse.parse_qs(path.partition("?")[2])
             cursor = int(query.get("from", ["0"])[0])
             names = sorted(accounts)
+            if query.get("locked") != ["true"]:
+                names = [u for u in names if u not in locked]
             if query.get("deactivated") == ["false"]:
                 names = [u for u in names if accounts[u] is False]
             page = names[cursor : cursor + 25]
-            result = {"users": [{"name": u} for u in page]}
+            result = {"users": [{"name": u, "locked": u in locked} for u in page]}
             if cursor + 25 < len(names):
                 result["next_token"] = str(cursor + 25)
             return 200, result
-        user = next((p for p in parts if p.startswith("@")), USER)
-        if "devices" in parts:
-            if method == "DELETE":
-                targets = body["devices"] if body else [parts[-1]]
-                # Observe the durable intent before any external deletion starts.
+        if len(parts) < 6 or not parts[5].startswith("@"):
+            return unsupported
+        user, suffix = parts[5], parts[6:]
+        if (
+            parts[:5] == ["", "_synapse", "admin", "v1", "users"]
+            and suffix == ["pushers"]
+            and method == "GET"
+        ):
+            return 200, {"pushers": [{"device_id": d} for d in sorted(pushers.get(user, set()))]}
+        erase = (
+            parts[:5] == ["", "_synapse", "admin", "v1", "deactivate"]
+            and not suffix
+            and method == "POST"
+        )
+        if parts[:5] != users and not erase:
+            return unsupported
+        single = len(suffix) == 2 and suffix[0] == "devices" and bool(suffix[1])
+        if (method == "POST" and suffix == ["delete_devices"]) or (method == "DELETE" and single):
+            targets = body["devices"] if method == "POST" else [suffix[1]]
+            if rig.state.sweep_work()["targets"]:
                 assert rig.state.sweep_blocked()
-                assert rig.state.sweep_work()["targets"]
-                if control.hook:
-                    control.hook()
-                for device in targets:
-                    if not control.keep_device:
-                        devices.setdefault(user, set()).discard(device)
-                    if not control.keep_pusher:
-                        pushers.setdefault(user, set()).discard(device)
-                return 200, {}
-            if parts[-1] == "devices":
-                return 200, {
-                    "devices": [{"device_id": d} for d in sorted(devices.get(user, set()))]
-                }
-            device = parts[-1]
+            else:
+                assert method == "POST" and accounts[user] and user in rig.state.pending_resweeps()
+            if control.hook:
+                control.hook()
+            for device in targets:
+                if not control.keep_device:
+                    devices.setdefault(user, set()).discard(device)
+                if not control.keep_pusher and device != getattr(
+                    control, "persistent_pusher", None
+                ):
+                    pushers.setdefault(user, set()).discard(device)
+            return 200, {}
+        if method == "GET" and suffix == ["devices"]:
+            return 200, {"devices": [{"device_id": d} for d in sorted(devices.get(user, set()))]}
+        if method == "GET" and single:
+            device = suffix[1]
             return (
                 (200, {"device_id": device})
                 if device in devices.get(user, set())
                 else (404, {"errcode": "M_NOT_FOUND"})
             )
-        if parts[-1] == "pushers":
-            return 200, {"pushers": [{"device_id": d} for d in sorted(pushers.get(user, set()))]}
-        if method in ("PUT", "POST"):
-            assert user in rig.state.pending_resweeps()
+        if not suffix and (method == "PUT" or erase):
+            if body.get("deactivated", True):
+                assert user in rig.state.pending_resweeps()
+                devices.setdefault(user, set()).clear()
+                pushers.setdefault(user, set()).clear()
+            else:
+                assert user not in rig.state.pending_resweeps()
             accounts[user] = body.get("deactivated", True)
-            devices.setdefault(user, set()).clear()
-            pushers.setdefault(user, set()).clear()
             if control.lost_answer:
                 raise EngineError("private-admin-token lost deactivation answer")
             return 200, {}
-        return (
-            (200, {"deactivated": accounts[user]})
-            if user in accounts
-            else (404, {"errcode": "M_NOT_FOUND"})
-        )
+        if method == "GET" and not suffix:
+            return (
+                (200, {"deactivated": accounts[user]})
+                if user in accounts
+                else (404, {"errcode": "M_NOT_FOUND"})
+            )
+        return unsupported
 
     monkeypatch.setattr(rig.synapse, "_call", call)
     monkeypatch.setattr("tenant_agent.exchange.wall_time", lambda: control.now)
@@ -638,15 +673,15 @@ def test_resweep_device_batches_are_bounded_and_resume_after_restart(swept):
     s.pushers[USER] = set(s.devices[USER])
     s.control.now += 170
     s.runner.max_calls = 4
-    assert not s.runner.run()
-    assert len(s.devices[USER]) == 24
-    assert USER in s.rig.state.pending_resweeps()
-    s.restart()
-    assert not s.runner.run()
-    assert len(s.devices[USER]) == 8
-    s.restart()
-    assert s.runner.run()
-    assert not s.devices[USER] and not s.pushers[USER]
+    for remaining in (24, 8, 0):
+        before = len(s.calls)
+        assert s.runner.run() is (remaining == 0)
+        assert len(s.calls) - before <= 4
+        assert len(s.devices[USER]) == remaining
+        if remaining:
+            assert USER in s.rig.state.pending_resweeps()
+            s.restart()
+    assert not s.pushers[USER]
 
 
 def test_configuration_failure_holds_admission_and_periodic_work_continues(
@@ -678,6 +713,7 @@ def test_old_failed_resweep_batch_cannot_complete_a_new_deactivation(swept):
     s.control.keep_pusher = True
     assert not s.runner.run()
     s.control.now = NOW + 180
+    s.control.keep_pusher = False  # release retries the outstanding cleanup before activation
     s.rig.synapse.converge(inactive=[], released=[SUB], full=False, done=s.rig.state)
     s.control.now = NOW + 200
     s.rig.synapse.converge(inactive=[SUB], released=[], full=False, done=s.rig.state)
@@ -691,3 +727,320 @@ def test_old_failed_resweep_batch_cannot_complete_a_new_deactivation(swept):
     assert s.runner.run()
     assert not s.devices[USER]
     assert USER not in s.rig.state.pending_resweeps()
+
+
+@pytest.mark.parametrize(
+    "status,code,complete",
+    [(405, "M_UNRECOGNIZED", False), (404, "M_UNRECOGNIZED", False), (404, "M_NOT_FOUND", True)],
+)
+def test_resweep_pins_batch_route_and_only_tolerates_absence(
+    swept, monkeypatch, status, code, complete
+):
+    s = swept
+    s.rig.synapse.converge([SUB], [], full=False, done=s.rig.state)
+    s.devices[USER].add(WEB)
+    s.control.now += 170
+    user_path = f"/_synapse/admin/v2/users/{urllib.parse.quote(USER, safe='')}"
+    batch = []
+
+    def refused(method, path, body=None, **kwargs):
+        if path == user_path + "/delete_devices":
+            batch.append((method, path, body))
+            if complete:
+                s.devices[USER].clear()  # account disappeared between lookup and deletion
+            return status, {"errcode": code}
+        return s.call(method, path, body, **kwargs)
+
+    assert s.call("DELETE", user_path + "/devices") == (405, {"errcode": "M_UNRECOGNIZED"})
+    monkeypatch.setattr(s.rig.synapse, "_call", refused)
+    assert s.runner.run() is complete
+    assert batch == [("POST", user_path + "/delete_devices", {"devices": [WEB]})]
+    assert s.rig.state.sweep_blocked() is (not complete)
+
+
+def test_recovery_finds_locked_and_unlocked_accounts(swept):
+    s = swept
+    s.locked.add(USER)
+    (s.rig.config.state_dir / "exchange/devices.json").unlink()
+    s.devices[USER].add(DEVICE)
+    s.devices[OTHER_USER].add(NOTIFY)
+    assert s.runner.run()
+    assert not s.devices[USER] and not s.devices[OTHER_USER]
+
+
+def test_recovery_overlap_survives_purge_before_cursor(swept):
+    s = swept
+    (s.rig.config.state_dir / "exchange/devices.json").unlink()
+    for i in range(40):
+        s.accounts[f"@{i:08x}-1111-4111-8111-111111111111:tenant.test"] = False
+    ordered = sorted(s.accounts)
+    s.devices[ordered[25]] = {DEVICE}
+    s.runner.max_calls = 26
+    assert not s.runner.run()
+    progress = s.rig.state.sweep_work()["recovery"]
+    assert progress["tail"] == ordered[20:25] and progress["cursor"] == 20
+    del s.accounts[ordered[0]]
+    s.restart()
+    assert s.runner.run()
+    assert not s.devices[ordered[25]]
+    listings = [
+        path for method, path, _ in s.calls if method == "GET" and path.endswith("/devices")
+    ]
+    assert len(set(listings)) == len(listings) == len(ordered)
+
+
+def test_ordinary_expiry_drains_22_devices_in_one_pass(swept):
+    s = swept
+    for letter in "ABCDEFGHIJKLMNOPQRSTUV":
+        s.seed("KDR" + letter * 26, age=DEVICE_LIFETIME_S)
+    assert s.runner.max_calls == 64
+    assert s.runner.run()
+    assert not s.devices[USER] and not s.pushers[USER]
+    assert s.rig.state.exchanged_devices("test-ledger", s.runner.key_fingerprint) == {}
+
+
+def test_persistent_target_allows_new_stale_and_resweep_revocations(swept):
+    s = swept
+    s.seed(age=DEVICE_LIFETIME_S)
+    s.control.persistent_pusher = DEVICE
+    assert not s.runner.run()
+    s.rig.synapse.converge([OTHER], [], full=False, done=s.rig.state)
+    s.devices[OTHER_USER].add(WEB)
+    s.pushers[OTHER_USER].add(WEB)
+    s.control.now += 170
+    s.seed(NOTIFY, age=DEVICE_LIFETIME_S)
+    assert not s.runner.run()
+    assert not s.devices[USER] and not s.devices[OTHER_USER]
+    assert s.pushers[USER] == {DEVICE} and not s.pushers[OTHER_USER]
+    assert not s.rig.state.pending_resweeps()
+    assert s.rig.state.sweep_work()["targets"] == [
+        {"kind": "stale", "user": USER, "devices": [DEVICE]}
+    ]
+    assert s.fresh_admit()["status"] == "unavailable"
+
+
+def test_release_cleans_old_session_before_new_sso_login(swept):
+    s = swept
+    s.rig.synapse.converge([SUB], [], full=False, done=s.rig.state)
+    s.devices[USER].add(WEB)
+    s.pushers[USER].add(WEB)
+    s.control.keep_pusher = True
+    with pytest.raises(EngineError):
+        s.rig.synapse.converge([], [SUB], full=False, done=s.rig.state)
+    assert s.accounts[USER] is True and USER in s.rig.state.pending_resweeps()
+    s.control.keep_pusher = False
+    s.rig.synapse.converge([], [SUB], full=False, done=s.rig.state)
+    assert s.accounts[USER] is False and not s.devices[USER] and not s.pushers[USER]
+    s.devices[USER].add("NEWSSO")
+    s.control.now += 170
+    s.restart()
+    assert s.runner.run() and s.devices[USER] == {"NEWSSO"}
+
+
+def test_resumed_batch_cancels_when_account_is_already_active(swept):
+    s = swept
+    s.rig.synapse.converge([SUB], [], full=False, done=s.rig.state)
+    s.devices[USER].add(WEB)
+    s.control.now += 170
+    s.control.keep_device = True
+    assert not s.runner.run()
+    s.control.keep_device = False
+    s.accounts[USER] = False
+    s.restart()
+    assert s.runner.run()
+    assert s.devices[USER] == {WEB}
+    assert not s.rig.state.pending_resweeps() and not s.rig.state.sweep_work()["targets"]
+
+
+@pytest.mark.parametrize("erase", [True, False])
+def test_success_starts_deadline_without_another_account_lookup(swept, monkeypatch, erase):
+    s = swept
+    with monkeypatch.context() as m:
+        unavailable = Mock(side_effect=EngineError("account unavailable"))
+        m.setattr(s.rig.synapse, "account", unavailable)
+        s.rig.synapse.converge(
+            [] if erase else [SUB], [], erased=[SUB] if erase else [], full=False, done=s.rig.state
+        )
+        s.rig.synapse.converge([SUB], [], full=True, done=s.rig.state)
+        unavailable.assert_not_called()
+    s.devices[USER].add(WEB)
+    s.control.now += 170
+    assert s.rig.state.due_resweeps() == [USER]
+    assert s.runner.run() and not s.devices[USER]
+
+
+@pytest.mark.parametrize("setting", ["exchange_signing_key", "exchange_ledger_marker"])
+def test_configuration_outage_drains_local_expiry_without_rebinding(swept, setting):
+    s = swept
+    config = replace(s.rig.config, **{setting: s.rig.tmp_path / "absent"})
+    s.seed(age=DEVICE_LIFETIME_S)
+    s.seed(NOTIFY)
+    agent = Agent(Mock(), Mock(), s.rig.state, config)
+    agent.exchange_synapse = s.rig.synapse
+    assert not agent.sweep_exchange()
+    assert s.devices[USER] == s.pushers[USER] == {NOTIFY}
+    assert set(s.rig.state.exchanged_devices("test-ledger", s.runner.key_fingerprint)) == {NOTIFY}
+    assert s.rig.state.sweep_work()["recovery"] is None
+    s.restart()
+    assert s.fresh_admit()["status"] == "unavailable"
+
+
+@pytest.mark.parametrize("writable", [True, False])
+def test_corrupt_work_returns_agent_failure(swept, monkeypatch, writable):
+    s = swept
+    (s.rig.config.state_dir / "exchange/sweep.json").write_text("{")
+    if not writable:
+        monkeypatch.setattr(
+            s.rig.state, "_write_exchange", Mock(side_effect=OSError(errno.EIO, "sync failed"))
+        )
+    agent = Agent(Mock(), Mock(), s.rig.state, s.rig.config)
+    agent.exchange_synapse = s.rig.synapse
+    assert not agent.sweep_exchange() and s.rig.state.sweep_blocked()
+
+
+def test_non_sweep_gate_contention_persists_hold_across_restart(swept):
+    s = swept
+    s.seed(age=DEVICE_LIFETIME_S)
+    s.runner.deadline_s = 0.05
+    with ThreadPoolExecutor(1) as pool:
+        with s.rig.state.member_gate():
+            assert not pool.submit(s.runner.run).result(timeout=2)
+    assert s.fresh_admit()["status"] == "unavailable"
+    s.restart()
+    assert s.fresh_admit()["status"] == "unavailable"
+    s.runner.deadline_s = 20
+    assert s.runner.run() and not s.devices[USER]
+    assert s.fresh_admit()["status"] == "ready"
+
+
+def test_parent_directory_sync_retries_after_eio(tmp_path, monkeypatch):
+    from tenant_agent import state as state_module
+
+    state = State(tmp_path)
+    calls = []
+    sync = state_module._fsync_directory
+
+    def flaky(path):
+        calls.append(path)
+        if path == tmp_path:
+            assert not (tmp_path / "exchange/resweeps.json").exists()
+        if len(calls) == 1:
+            raise OSError(errno.EIO, "directory sync failed")
+        sync(path)
+
+    monkeypatch.setattr(state_module, "_fsync_directory", flaky)
+    with pytest.raises(OSError):
+        state.record_resweep(USER)
+    assert calls == [tmp_path]
+    assert not (tmp_path / "exchange/resweeps.json").exists()
+    state.record_resweep(USER)
+    assert calls == [tmp_path, tmp_path, tmp_path / "exchange"]
+
+
+def test_recovery_key_cannot_decode_oversized_integer_as_null(swept):
+    s = swept
+    path = s.rig.config.state_dir / "exchange/sweep.json"
+    path.write_text(
+        '{"blocked":true,"recovery":{"marker":"m","key":'
+        + "9" * 5000
+        + ',"cursor":2,"accounts":[],"end":true,"tail":[]},"targets":[]}'
+    )
+    with pytest.raises(ValueError, match="unbounded"):
+        s.rig.state.sweep_work()
+
+
+def test_idle_pass_avoids_durable_writes(swept, monkeypatch):
+    s = swept
+    s.seed(age=DEVICE_LIFETIME_S)
+    assert s.runner.run()
+    write = Mock(wraps=s.rig.state._write_exchange)
+    monkeypatch.setattr(s.rig.state, "_write_exchange", write)
+    assert s.runner.run() and s.runner.run()
+    write.assert_not_called()
+
+
+def test_release_overtaking_listing_cannot_rearm_old_target(swept, monkeypatch):
+    s = swept
+    s.rig.synapse.converge([SUB], [], full=False, done=s.rig.state)
+    s.control.now += 170
+    s.devices[USER].add(WEB)
+    listing, resume = threading.Event(), threading.Event()
+    real = s.rig.synapse.devices
+
+    def listed(*args, **kwargs):
+        answer = real(*args, **kwargs)
+        if not listing.is_set():
+            listing.set()
+            assert resume.wait(3)
+        return answer
+
+    monkeypatch.setattr(s.rig.synapse, "devices", listed)
+    with ThreadPoolExecutor(2) as pool:
+        sweep = pool.submit(s.runner.run)
+        try:
+            assert listing.wait(2)
+            release = pool.submit(s.rig.synapse.converge, [], [SUB], full=False, done=s.rig.state)
+            assert release.result(timeout=2)["reactivated"] == 1
+            s.devices[USER].add(WEB)  # SSO reuses the device ID seen by the delayed listing
+        finally:
+            resume.set()
+        assert sweep.result(timeout=2)
+    assert s.devices[USER] == {WEB} and not s.rig.state.sweep_blocked()
+
+
+def test_key_outage_preserves_recovery_cursor_while_draining_queued_target(swept):
+    s = swept
+    (s.rig.config.state_dir / "exchange/devices.json").unlink()
+    s.devices[USER].add(DEVICE)
+    s.runner.max_calls = 2
+    assert not s.runner.run()
+    before = s.rig.state.sweep_work()
+    assert before["recovery"] and before["targets"]
+    config = replace(s.rig.config, exchange_signing_key=s.rig.tmp_path / "absent-key")
+    agent = Agent(Mock(), Mock(), s.rig.state, config)
+    agent.exchange_synapse = s.rig.synapse
+    assert not agent.sweep_exchange()
+    assert not s.devices[USER]
+    after = s.rig.state.sweep_work()
+    assert not after["targets"] and before["recovery"] == after["recovery"]
+    assert s.rig.state.exchanged_devices("test-ledger", s.runner.key_fingerprint) is None
+
+
+def test_release_removes_completed_resweep(swept):
+    s = swept
+    s.rig.synapse.converge([SUB], [], full=False, done=s.rig.state)
+    s.control.now += 170
+    assert s.runner.run()
+    record = s.rig.config.state_dir / "exchange/resweeps_completed.json"
+    assert json.loads(record.read_text()) == [USER]
+    s.rig.synapse.converge([], [SUB], full=False, done=s.rig.state)
+    assert json.loads(record.read_text()) == []
+
+
+@pytest.mark.parametrize("tail", [None, "bad", [USER] * 6, [1]])
+def test_recovery_tail_is_bounded_and_typed(swept, tail):
+    s = swept
+    work = {
+        "blocked": True,
+        "targets": [],
+        "recovery": {
+            "marker": "m",
+            "key": None,
+            "cursor": 2,
+            "accounts": [],
+            "end": False,
+            "tail": tail,
+        },
+    }
+    (s.rig.config.state_dir / "exchange/sweep.json").write_text(json.dumps(work))
+    with pytest.raises(ValueError, match="recovery progress"):
+        s.rig.state.sweep_work()
+
+
+def test_failed_erasure_preserves_confirmed_deactivation_time(swept, monkeypatch):
+    s = swept
+    monkeypatch.setattr(s.rig.synapse, "erase", Mock(side_effect=EngineError("erase unavailable")))
+    with pytest.raises(EngineError):
+        s.rig.synapse.converge([SUB], [], erased=[SUB], full=False, done=s.rig.state)
+    s.control.now += 170
+    assert s.rig.state.due_resweeps() == [USER]

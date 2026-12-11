@@ -42,6 +42,9 @@ def _write(path: Path, value: Any) -> None:
     os.replace(temporary, path)  # atomic: a crash leaves the old file or the new one
 
 
+_synced_exchange_dirs: set[Path] = set()
+
+
 def _write_durable(
     path: Path, value: Any, *, before_replace: Callable[[], None] | None = None
 ) -> None:
@@ -57,9 +60,13 @@ def _write_durable(
     try:
         path.parent.mkdir(mode=0o700, parents=True)
     except FileExistsError:
-        pass
+        # After a restart a finalized record proves that a writer passed the parent sync.
+        if path.parent not in _synced_exchange_dirs and not any(path.parent.glob("*.json")):
+            _fsync_directory(path.parent.parent)
     else:
+        _synced_exchange_dirs.discard(path.parent)
         _fsync_directory(path.parent.parent)
+    _synced_exchange_dirs.add(path.parent)
     encoded = json.dumps(value).encode("utf-8")
     temporary = path.with_name(f".{path.name}.tmp")
     flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
@@ -214,6 +221,7 @@ class State:
         self._dir = directory
         self._member_gate = threading.RLock()
         self._lock = threading.RLock()
+        self.sweep_lock = threading.Lock()
         self._sweep_unavailable = False
         self._room_locks_guard = threading.Lock()
         self._room_locks: dict[str, threading.RLock] = {}
@@ -1608,6 +1616,13 @@ class State:
             return None
         return int(token)
 
+    @staticmethod
+    def _parse_strict_bounded_json_int(token: str) -> int:
+        value = State._parse_bounded_json_int(token)
+        if value is None:
+            raise ValueError("unbounded exchange integer")
+        return value
+
     def _read_exchange(
         self,
         name: str,
@@ -1855,6 +1870,25 @@ class State:
                 for device, entry in doc["devices"].items()
             }
 
+    def known_stale_devices(self, cutoff: float) -> dict[str, str]:
+        """During a configuration outage the local ledger still identifies due revocations."""
+        with self._lock:
+            doc = self._ledger_doc()
+            if doc is None:
+                return {}
+            return {
+                d: e["user_id"] for d, e in doc["devices"].items() if e["admitted_at"] <= cutoff
+            }
+
+    def forget_known_stale_device(self, device: str, user: str, cutoff: float) -> None:
+        with self._lock:
+            doc = self._ledger_doc()
+            if doc is not None:
+                entry = doc["devices"].get(device)
+                if entry and entry["user_id"] == user and entry["admitted_at"] <= cutoff:
+                    del doc["devices"][device]
+                    self._write_exchange("devices.json", doc)
+
     def bind_exchanged_devices(self, marker: str, key_fingerprint: str | None) -> None:
         """Start an empty ledger bound to this marker and key: only once a lost ledger's devices
         are recovered, since it forgets every entry. The only write that sets the stored key
@@ -1949,15 +1983,9 @@ class State:
             }
 
     def _resweeps(self) -> dict[str, Any]:
-        def parse_int(token: str) -> int:
-            value = self._parse_bounded_json_int(token)
-            # Unlike a corrupt device entry, None here means a valid, unstamped intent.
-            # An oversized integer must never be converted into that meaningful null.
-            if value is None:
-                raise ValueError("unbounded re-sweep timestamp")
-            return value
-
-        stored = self._read_exchange("resweeps.json", parse_int=parse_int, reject_duplicates=True)
+        stored = self._read_exchange(
+            "resweeps.json", parse_int=self._parse_strict_bounded_json_int, reject_duplicates=True
+        )
         if stored is None and not self._exchange("resweeps.json").exists():
             return {}
         if not isinstance(stored, dict) or not all(
@@ -2001,6 +2029,21 @@ class State:
             if stored.pop(user_id, None) is not None:
                 self._write_exchange("resweeps.json", stored)
 
+    def cancel_resweep(self, user_id: str) -> None:
+        """Disarm old batches before releasing the account. The caller holds the member gate."""
+        with self._lock:
+            work = self.sweep_work()
+            targets = [t for t in work["targets"] if (t["kind"], t["user"]) != ("resweep", user_id)]
+            if targets != work["targets"]:
+                work["targets"] = targets
+                self.keep_sweep_work(work)
+            completed = self._completed_resweeps()
+            if user_id in completed:
+                self._write_exchange("resweeps_completed.json", sorted(completed - {user_id}))
+            stored = self._resweeps()
+            if stored.pop(user_id, None) is not None:
+                self._write_exchange("resweeps.json", stored)
+
     def sweep_work(self) -> dict[str, Any]:
         """Durable scan progress and deletion intents. An unreadable record blocks admission;
         it is never interpreted as an empty queue. Oversized JSON integers stay bounded.
@@ -2008,7 +2051,7 @@ class State:
         """
         with self._lock:
             doc = self._read_exchange(
-                "sweep.json", parse_int=self._parse_bounded_json_int, reject_duplicates=True
+                "sweep.json", parse_int=self._parse_strict_bounded_json_int, reject_duplicates=True
             )
             if doc is None and not self._exchange("sweep.json").exists():
                 return {"blocked": False, "recovery": None, "targets": []}
@@ -2020,16 +2063,22 @@ class State:
             ):
                 raise ValueError("unreadable sweep work")
             for target in doc["targets"]:
+                if not isinstance(target, dict):
+                    raise ValueError("unreadable sweep target")
+                fields = {"user", "devices", "kind"}
+                if target.get("kind") == "resweep":
+                    fields.add("recorded_at")
+                    if "offset" in target:  # older batches start at their first device
+                        fields.add("offset")
                 if (
-                    not isinstance(target, dict)
-                    or set(target)
-                    != {"user", "devices", "kind"}
-                    | ({"recorded_at"} if target.get("kind") == "resweep" else set())
+                    set(target) != fields
                     or not isinstance(target["user"], str)
                     or not target["user"]
                     or target["kind"] not in ("stale", "recovery", "resweep")
                     or (target["kind"] == "resweep" and not _finite_number(target["recorded_at"]))
                     or not isinstance(target["devices"], list)
+                    or type(target.get("offset", 0)) is not int
+                    or not 0 <= target.get("offset", 0) <= len(target["devices"])
                     or not all(isinstance(d, str) and d for d in target["devices"])
                     or (
                         target["kind"] != "resweep"
@@ -2038,16 +2087,23 @@ class State:
                 ):
                     raise ValueError("unreadable sweep target")
             recovery = doc["recovery"]
+            if isinstance(recovery, dict):
+                recovery.setdefault("tail", [])  # legacy cursor, before overlapping pages
             if recovery is not None and (
                 not isinstance(recovery, dict)
-                or set(recovery) != {"marker", "key", "cursor", "accounts", "end"}
+                or set(recovery) != {"marker", "key", "cursor", "accounts", "end", "tail"}
                 or not isinstance(recovery["marker"], str)
                 or not (recovery["key"] is None or isinstance(recovery["key"], str))
                 or type(recovery["cursor"]) is not int
-                or recovery["cursor"] < 0
+                or not 0 <= recovery["cursor"] < 10**16
                 or type(recovery["end"]) is not bool
                 or not isinstance(recovery["accounts"], list)
-                or not all(isinstance(u, str) and u for u in recovery["accounts"])
+                or len(recovery["accounts"]) > 25
+                or not isinstance(recovery["tail"], list)
+                or len(recovery["tail"]) > 5
+                or not all(
+                    isinstance(u, str) and u for u in recovery["accounts"] + recovery["tail"]
+                )
             ):
                 raise ValueError("unreadable recovery progress")
             return doc
@@ -2057,14 +2113,27 @@ class State:
             # A failed durable write must also close admission in this process.
             self._sweep_unavailable = True
             self._write_exchange("sweep.json", doc)
-            self._sweep_unavailable = bool(doc["blocked"])
+
+    def hold_sweep(self) -> None:
+        """Independent of the member gate, including when a roster request owns it."""
+        with self._lock:
+            self._sweep_unavailable = True
+            self._write_exchange("sweep_hold.json", True)
+
+    def finish_sweep(self) -> None:
+        with self._lock:
+            path = self._exchange("sweep_hold.json")
+            if path.exists():
+                path.unlink()
+                _fsync_directory(path.parent)
+            self._sweep_unavailable = False
 
     def sweep_blocked(self) -> bool:
         with self._lock:
+            if self._sweep_unavailable or self._exchange("sweep_hold.json").exists():
+                return True
             doc = self.sweep_work()
-            return bool(
-                self._sweep_unavailable or doc["blocked"] or doc["recovery"] or doc["targets"]
-            )
+            return bool(doc["blocked"] or doc["recovery"] or doc["targets"])
 
     def last_pull(self) -> float | None:
         """When the agent last pulled from Core successfully; `None` before any is recorded."""

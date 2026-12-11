@@ -10,13 +10,22 @@ import functools
 import hashlib
 import logging
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from time import monotonic, time as wall_time
 from typing import Any
 
 from .assertion import Signer, SigningKeyError, SigningRefusedError, require_signable
 from .engines import EngineError
-from .state import DEVICE_ID, JTI_RETENTION_S, WATERMARK_RETENTION_S, CutoffDeadlineError, State
+from .state import (
+    DEVICE_ID,
+    JTI_RETENTION_S,
+    RESWEEP_DELAY_S,
+    WATERMARK_RETENTION_S,
+    CutoffDeadlineError,
+    Resweep,
+    State,
+)
 from .synapse import Synapse
 
 log = logging.getLogger("tenant_agent")
@@ -34,8 +43,7 @@ SIGN_OUT_MAX_DEVICES = 2
 # answers `unavailable` instead of starting another. The socket supervisor shares one limiter
 # across its listeners, so a reconfiguration does not grant another 16.
 SIGN_OUT_MAX_WORKERS = 16
-# Each periodic pass has one elapsed-time budget and a call-count ceiling. Recovery progress
-# and deletion intents survive a stop at either bound; no scan restarts at account zero.
+# All calls share one deadline. Discovery, recovery and re-sweeps also share a call budget.
 SWEEP_DEADLINE_S = 20.0
 SWEEP_MAX_CALLS = 64
 DEVICE_LIFETIME_S = 24 * 3600
@@ -404,176 +412,312 @@ class ExchangeSweeps:
     """
 
     def __init__(
-        self, state: State, synapse: Synapse, marker: str, key_fingerprint: str | None
+        self,
+        state: State,
+        synapse: Synapse,
+        marker: str | None,
+        key_fingerprint: str | None,
+        *,
+        key_unavailable: bool = False,
     ) -> None:
         self.state, self.synapse = state, synapse
         self.marker, self.key_fingerprint = marker, key_fingerprint
+        self.key_unavailable = key_unavailable
         self.admin_call_timeout = ADMIN_CALL_TIMEOUT_S
         self.deadline_s = SWEEP_DEADLINE_S
         self.max_calls = SWEEP_MAX_CALLS
 
     def run(self) -> bool:
         deadline = monotonic() + self.deadline_s
-        calls = 0
-
-        def call(operation: Callable[..., Any], *args: Any) -> Any:
-            nonlocal calls
-            if calls >= self.max_calls:
-                raise _SweepPendingError
-            limit = min(self.admin_call_timeout, Exchange._remaining(deadline, None))
-            calls += 1
-            started = monotonic()
-            result = operation(*args, timeout=limit, cancelled=None)
-            if monotonic() - started > limit:
-                raise _SignOutDeadlineError
-            Exchange._remaining(deadline, None)
-            return result
-
-        def reserve_deletion() -> None:
-            # Never spend the last calls deleting without enough calls left to confirm it.
-            if calls + 3 > self.max_calls:
-                raise _SweepPendingError
-            Exchange._remaining(deadline, None)
-
-        gate = self.state.member_gate()
-        if not gate.acquire(timeout=max(0.0, deadline - monotonic())):
-            return False  # an earlier pass still owns the gate and its durable hold
         try:
-            work = self.state.sweep_work()
-            work["blocked"] = True
-            self.state.keep_sweep_work(work)
-
-            def save() -> None:
-                Exchange._remaining(deadline, None)
-                self.state.keep_sweep_work(work)
-
-            def drain() -> None:
-                while work["targets"]:
-                    target = work["targets"][0]
-                    user, kind = target["user"], target["kind"]
-                    # Even a corrupted ledger must not authorise a service/foreign account.
-                    localpart, _, server = user.removeprefix("@").partition(":")
-                    self.synapse._exchanged_account(user)
-                    if kind != "resweep":
-                        require_signable(localpart, localpart)
-                    if (
-                        user != self.synapse.user_id(localpart)
-                        or server != self.synapse.server_name
-                    ):
-                        raise ValueError("sweep account is not managed")
-                    while target["devices"]:
-                        reserve_deletion()
-                        devices = tuple(target["devices"][: 16 if kind == "resweep" else 1])
-                        if kind == "resweep":
-                            call(self.synapse.delete_resweep_devices, user, devices)
-                            remaining = call(self.synapse.devices, user)
-                            if any(d in remaining for d in devices):
-                                raise EngineError("re-sweep device remains")
-                        else:
-                            call(self.synapse.delete_device, user, devices[0])
-                            if call(self.synapse.device, user, devices[0]) is not None:
-                                raise EngineError("sweep device remains")
-                        pushers = call(self.synapse.pushers, user)
-                        if pushers is not None and any(p["device_id"] in devices for p in pushers):
-                            raise EngineError("sweep pusher remains")
-                        if (
-                            kind == "stale"
-                            and self.state.exchanged_devices(self.marker, self.key_fingerprint)
-                            is not None
-                        ):
-                            self.state.forget_exchanged_device(
-                                devices[0], marker=self.marker, key_fingerprint=self.key_fingerprint
-                            )
-                        del target["devices"][: len(devices)]
-                        save()
-                    if kind == "resweep":
-                        self.state.complete_resweep(user, recorded_at=target["recorded_at"])
-                    work["targets"].pop(0)
-                    save()
-
-            # A device whose DELETE succeeded but confirmation failed remains here even if the
-            # next listing no longer contains it. A lingering pusher can never disappear from work.
-            drain()
-            # Lost deactivation answers are observed here after restart. Once stamped, no
-            # repeated account read or converge call can push the 170-second floor forward.
-            for user, resweep in self.state.pending_resweeps().items():
-                if resweep.deactivated_at is None:
-                    account = call(self.synapse.account, user)
-                    if account is None or account.get("deactivated") is True:
-                        self.state.stamp_resweep(user, now=wall_time())
-            for user in self.state.due_resweeps(now=wall_time()):
-                recorded_at = self.state.pending_resweeps()[user].recorded_at
-                devices = call(self.synapse.devices, user)
-                work["targets"].append(
-                    {
-                        "user": user,
-                        "devices": devices,
-                        "kind": "resweep",
-                        "recorded_at": recorded_at,
-                    }
-                )
-                save()
-                drain()
-            ledger = self.state.exchanged_devices(self.marker, self.key_fingerprint)
-            identity = hashlib.sha256(self.marker.encode()).hexdigest()
-            recovery = work["recovery"]
-            if (ledger is None or recovery is not None) and (
-                recovery is None
-                or recovery["marker"] != identity
-                or recovery["key"] != self.key_fingerprint
-            ):
-                recovery = work["recovery"] = {
-                    "marker": identity,
-                    "key": self.key_fingerprint,
-                    "cursor": 0,
-                    "accounts": [],
-                    "end": False,
-                }
-                save()
-            if recovery is not None:
-                while True:
-                    if recovery["accounts"]:
-                        user = recovery["accounts"][0]
-                        devices = call(self.synapse.devices, user)
-                        exchanged = [d for d in devices if DEVICE_ID.fullmatch(d) is not None]
-                        if exchanged:
-                            work["targets"].append(
-                                {"user": user, "devices": exchanged, "kind": "recovery"}
-                            )
-                        recovery["accounts"].pop(0)
-                        save()  # the listing's intent and cursor advance are one durable write
-                        drain()
-                    elif recovery["end"]:
-                        # The hold remains durable through binding and clearing scan progress.
-                        self.state.bind_exchanged_devices(self.marker, self.key_fingerprint)
-                        work["recovery"] = None
-                        save()
-                        break
-                    else:
-                        users, cursor = call(self.synapse.managed_accounts, recovery["cursor"])
-                        recovery["accounts"] = users
-                        recovery["end"] = cursor is None
-                        recovery["cursor"] = cursor if cursor is not None else recovery["cursor"]
-                        save()
-                ledger = self.state.exchanged_devices(self.marker, self.key_fingerprint)
-            if ledger is None:
-                raise ValueError("sweep ledger is not bound")
-            now = wall_time()
-            for device, entry in ledger.items():
-                if now - entry.admitted_at >= DEVICE_LIFETIME_S:
-                    work["targets"].append(
-                        {"user": entry.user_id, "devices": [device], "kind": "stale"}
-                    )
-            save()
-            drain()
-            work["blocked"] = False
-            save()
-            return True
-        except _SweepPendingError:
-            return False
+            if not self.state.sweep_lock.acquire(timeout=max(0.0, deadline - monotonic())):
+                raise _SignOutDeadlineError
+            try:
+                return _SweepPass(self, deadline).run()
+            finally:
+                self.state.sweep_lock.release()
         except Exception:
-            # No exception, subject, device, provider answer, key or request material is logged.
+            # Even a gate timeout must outlive the non-sweep owner and a process restart.
+            try:
+                self.state.hold_sweep()
+            except OSError:
+                pass  # hold_sweep sets the in-memory latch before attempting storage
             log.warning("exchange sweep unavailable: cleanup remains pending")
             return False
+
+
+class _SweepPass:
+    def __init__(self, runner: ExchangeSweeps, deadline: float) -> None:
+        self.runner, self.deadline = runner, deadline
+        self.state, self.synapse = runner.state, runner.synapse
+        self.calls = 0
+        self.failed = runner.key_unavailable
+        self.cutoff = wall_time() - DEVICE_LIFETIME_S
+
+    @contextmanager
+    def locked(self) -> Iterator[dict[str, Any]]:
+        gate = self.state.member_gate()
+        if not gate.acquire(timeout=max(0.0, self.deadline - monotonic())):
+            raise _SignOutDeadlineError
+        try:
+            yield self.state.sweep_work()
         finally:
             gate.release()
+
+    def call(self, operation: Callable[..., Any], *args: Any, paced: bool = True) -> Any:
+        if paced:
+            if self.calls >= self.runner.max_calls:
+                raise _SweepPendingError
+            self.calls += 1
+        limit = min(self.runner.admin_call_timeout, Exchange._remaining(self.deadline, None))
+        started = monotonic()
+        result = operation(*args, timeout=limit, cancelled=None)
+        Exchange._remaining(self.deadline, None)
+        if monotonic() - started > limit:
+            raise EngineError("sweep call timed out")
+        return result
+
+    def prepare(self, work: dict[str, Any]) -> dict[str, Resweep]:
+        marker, key = self.runner.marker, self.runner.key_fingerprint
+        recovery = work["recovery"]
+        if self.runner.key_unavailable:
+            stale = self.state.known_stale_devices(self.cutoff)
+        else:
+            if marker is None:
+                raise ValueError("missing ledger marker")
+            ledger = self.state.exchanged_devices(marker, key)
+            stale = {
+                d: e.user_id for d, e in (ledger or {}).items() if e.admitted_at <= self.cutoff
+            }
+            identity = hashlib.sha256(marker.encode()).hexdigest()
+            if (ledger is None or recovery is not None) and (
+                recovery is None or recovery["marker"] != identity or recovery["key"] != key
+            ):
+                recovery = {
+                    "marker": identity,
+                    "key": key,
+                    "cursor": 0,
+                    "accounts": [],
+                    "tail": [],
+                    "end": False,
+                }
+
+        now = wall_time()
+        pending = {
+            u: r
+            for u, r in self.state.pending_resweeps().items()
+            if r.deactivated_at is None or now - r.deactivated_at >= RESWEEP_DELAY_S
+        }
+        if stale or recovery or work["targets"] or self.failed or pending:
+            if not work["blocked"]:
+                work["blocked"] = True
+                self.state.keep_sweep_work(work)
+        queued = {
+            (t["user"], d) for t in work["targets"] if t["kind"] == "stale" for d in t["devices"]
+        }
+        new = [
+            {"kind": "stale", "user": u, "devices": [d]}
+            for d, u in stale.items()
+            if (u, d) not in queued
+        ]
+        if new or recovery != work["recovery"]:
+            work["targets"].extend(new)
+            work["recovery"] = recovery
+            self.state.keep_sweep_work(work)
+
+        return pending
+
+    def enroll_resweeps(self, pending: dict[str, Resweep]) -> None:
+        queued = {
+            (t["user"], t["recorded_at"])
+            for t in self.state.sweep_work()["targets"]
+            if t["kind"] == "resweep"
+        }
+        for user, entry in pending.items():
+            if (user, entry.recorded_at) in queued:
+                continue
+            try:
+                if entry.deactivated_at is None:
+                    account = self.call(self.synapse.account, user)
+                    if account is not None and account.get("deactivated") is not True:
+                        continue
+                    devices = None
+                else:
+                    devices = self.call(self.synapse.devices, user)
+            except (EngineError, _SweepPendingError):
+                self.failed = True
+                continue
+            with self.locked() as work:
+                # A release or a new deactivation may have overtaken the listing.
+                if self.state.pending_resweeps().get(user) != entry:
+                    continue
+                if devices is None:
+                    self.state.stamp_resweep(user, now=wall_time())
+                else:
+                    work["targets"].append(
+                        {
+                            "kind": "resweep",
+                            "user": user,
+                            "devices": devices,
+                            "recorded_at": entry.recorded_at,
+                        }
+                    )
+                    self.state.keep_sweep_work(work)
+
+    def delete_batch(self, target: dict[str, Any]) -> bool:
+        """Under the member gate, confirm one bounded batch. True completes the target."""
+        user, kind = target["user"], target["kind"]
+        localpart, _, server = user.removeprefix("@").partition(":")
+        self.synapse._exchanged_account(user)
+        if kind != "resweep":
+            require_signable(localpart, localpart)
+        if user != self.synapse.user_id(localpart) or server != self.synapse.server_name:
+            raise ValueError("sweep account is not managed")
+        if kind == "resweep":
+            return self.resweep_batch(user, target)
+
+        if not target["devices"]:
+            return True
+        paced = kind != "stale"
+        if paced and self.calls + 3 > self.runner.max_calls:
+            raise _SweepPendingError
+        device = target["devices"][0]
+        self.call(self.synapse.delete_device, user, device, paced=paced)
+        if self.call(self.synapse.device, user, device, paced=paced) is not None:
+            raise EngineError("sweep device remains")
+        pushers = self.call(self.synapse.pushers, user, paced=paced) or []
+        if any(p["device_id"] == device for p in pushers):
+            raise EngineError("sweep pusher remains")
+        if kind == "stale":
+            self.state.forget_known_stale_device(device, user, self.cutoff)
+        del target["devices"][0]
+        return not target["devices"]
+
+    def resweep_batch(self, user: str, target: dict[str, Any]) -> bool:
+        # Keep the entire device list until the final pusher check, including across restart.
+        entry = self.state.pending_resweeps().get(user)
+        if entry is None or entry.recorded_at != target["recorded_at"]:
+            return True
+        offset = target.get("offset", 0)
+        batch = tuple(target["devices"][offset : offset + 16])
+        if batch:
+            if self.calls + 3 > self.runner.max_calls:
+                raise _SweepPendingError
+            account = self.call(self.synapse.account, user)
+            if account is not None and account.get("deactivated") is False:
+                self.state.cancel_resweep(user)
+                return True
+            if account is not None and account.get("deactivated") is not True:
+                raise EngineError("re-sweep account state is unknown")
+            if account is not None:
+                self.call(self.synapse.delete_resweep_devices, user, batch)
+            remaining = self.call(self.synapse.devices, user)
+            if any(d in remaining for d in batch):
+                raise EngineError("re-sweep device remains")
+            target["offset"] = offset + len(batch)
+            return False
+        if target["devices"]:
+            pushers = self.call(self.synapse.pushers, user) or []
+            lingering = {p["device_id"] for p in pushers}.intersection(target["devices"])
+            if lingering:
+                target.update(devices=sorted(lingering), offset=0)
+                raise EngineError("re-sweep pusher remains")
+        self.state.complete_resweep(user, recorded_at=target["recorded_at"])
+        return True
+
+    def drain(self, targets: list[dict[str, Any]]) -> bool:
+        for target in targets:
+            while True:
+                with self.locked() as work:
+                    if target not in work["targets"]:
+                        break  # cancelled by release between batches
+                    index = work["targets"].index(target)
+                    target = work["targets"][index]
+                    try:
+                        completed = self.delete_batch(target)
+                    except _SweepPendingError:
+                        break
+                    except (EngineError, ValueError, SigningRefusedError):
+                        self.failed = True
+                        # Give other paced targets first access to the next pass's budget.
+                        work["targets"].append(work["targets"].pop(index))
+                        self.state.keep_sweep_work(work)
+                        log.warning("exchange sweep unavailable: cleanup remains pending")
+                        break
+                    if completed:
+                        # Active-account cancellation also removed any older batches on disk.
+                        if target["kind"] == "resweep":
+                            work = self.state.sweep_work()
+                        if target in work["targets"]:
+                            work["targets"].remove(target)
+                    if completed and self.finish_if_clean(work):
+                        return True
+                    self.state.keep_sweep_work(work)
+                    if completed:
+                        break
+        return False
+
+    def recover(self) -> None:
+        # Only the sweep owner changes scan progress. Discovery HTTP runs outside the member
+        # gate; re-read work under the gate to preserve cancellations between calls.
+        while True:
+            recovery = self.state.sweep_work()["recovery"]
+            if recovery is None:
+                return
+            accounts = recovery["accounts"]
+            targets = []
+            if accounts:
+                user = accounts.pop(0)
+                devices = self.call(self.synapse.devices, user)
+                targets = [
+                    {"kind": "recovery", "user": user, "devices": [d]}
+                    for d in devices
+                    if DEVICE_ID.fullmatch(d)
+                ]
+            elif recovery["end"]:
+                with self.locked() as work:
+                    if any(t["kind"] == "recovery" for t in work["targets"]):
+                        return
+                    if self.runner.marker is None:
+                        raise ValueError("missing ledger marker")
+                    self.state.bind_exchanged_devices(
+                        self.runner.marker, self.runner.key_fingerprint
+                    )
+                    work["recovery"] = None
+                    self.state.keep_sweep_work(work)
+                return
+            else:
+                users, cursor, tail = self.call(self.synapse.managed_accounts, recovery["cursor"])
+                recovery["accounts"] = [u for u in users if u not in recovery["tail"]]
+                recovery["tail"] = tail
+                recovery["end"] = cursor is None
+                if cursor is not None:
+                    recovery["cursor"] = cursor
+            with self.locked() as work:
+                work["recovery"] = recovery
+                work["targets"].extend(targets)
+                self.state.keep_sweep_work(work)
+            self.drain(targets)
+
+    def finish_if_clean(self, work: dict[str, Any]) -> bool:
+        if self.failed or work["targets"] or work["recovery"]:
+            return False
+        if work["blocked"]:
+            work["blocked"] = False
+            self.state.keep_sweep_work(work)
+        self.state.finish_sweep()
+        return True
+
+    def run(self) -> bool:
+        with self.locked() as work:
+            pending = self.prepare(work)
+        self.enroll_resweeps(pending)
+        if self.drain(self.state.sweep_work()["targets"]):
+            return True
+        if not self.runner.key_unavailable:
+            try:
+                self.recover()
+            except _SweepPendingError:
+                return False
+        with self.locked() as work:
+            return self.finish_if_clean(work)
