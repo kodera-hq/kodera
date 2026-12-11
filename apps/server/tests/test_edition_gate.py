@@ -53,6 +53,7 @@ def test_server_contains_zero_static_imports_of_ee() -> None:
         "worker",
         "tenant_agent",
         "room_access",
+        "matrix_session",
         "service_http",
     ):
         base = SERVER_ROOT / folder
