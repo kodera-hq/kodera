@@ -458,6 +458,7 @@ class _SweepPass:
         self.state, self.synapse = runner.state, runner.synapse
         self.calls = 0
         self.failed = runner.key_unavailable
+        self.failed_targets: list[dict[str, Any]] = []
         self.enrolling = False
         self.cutoff = wall_time() - DEVICE_LIFETIME_S
 
@@ -564,6 +565,8 @@ class _SweepPass:
             if self.calls + needed > self.runner.max_calls or monotonic() >= self.deadline:
                 self.failed = True
                 break
+            remaining_at_start = self.deadline - monotonic()
+            devices_listed = False
             try:
                 if entry.deactivated_at is None:
                     account = self.call(self.synapse.account, user)
@@ -573,6 +576,7 @@ class _SweepPass:
                     devices = None
                 else:
                     listed = self.call(self.synapse.devices, user)
+                    devices_listed = True
                     pushers = self.call(self.synapse.pushers, user) or []
                     devices = sorted(
                         set(listed) | {p["device_id"] for p in pushers if p["device_id"]}
@@ -580,7 +584,14 @@ class _SweepPass:
             except _SweepPendingError:
                 self.failed = True
                 break
-            except (EngineError, ExecError, _SignOutDeadlineError):
+            except _SignOutDeadlineError:
+                self.failed = True
+                # Only advance past a user whose own first request consumed an admin timeout;
+                # never skip a healthy account truncated mid-enrollment after devices() succeeded.
+                if remaining_at_start >= self.runner.admin_call_timeout and not devices_listed:
+                    last = user
+                break
+            except (EngineError, ExecError):
                 self.failed = True
                 last = user
                 continue
@@ -710,9 +721,19 @@ class _SweepPass:
             self.state.complete_resweep(user, recorded_at=target["recorded_at"])
         return True
 
-    def drain(self, targets: list[dict[str, Any]]) -> bool:
+    def drain(
+        self,
+        targets: list[dict[str, Any]],
+        *,
+        call_limit: int | None = None,
+        deadline: float | None = None,
+    ) -> bool:
         for target in targets:
             while True:
+                if call_limit is not None and self.calls >= call_limit:
+                    break
+                if deadline is not None and monotonic() >= deadline:
+                    break
                 with ExitStack() as locks:
                     if target["kind"] == "resweep":
                         account_lock = self.state.resweep_lock(target["user"])
@@ -730,6 +751,7 @@ class _SweepPass:
                         break
                     except (EngineError, ExecError, ValueError, SigningRefusedError):
                         self.failed = True
+                        self.failed_targets.append(target)
                         # Give other paced targets first access to the next pass's budget.
                         work["targets"].append(work["targets"].pop(index))
                         self.state.keep_sweep_work(work)
@@ -818,9 +840,27 @@ class _SweepPass:
         targets = self.state.sweep_work()["targets"]
         if self.drain([t for t in targets if t["kind"] == "stale"]):
             return True
+        queued_other = [t for t in targets if t["kind"] != "stale"]
+        queued_resweep = {
+            (t["user"], t["recorded_at"])
+            for t in queued_other
+            if t["kind"] == "resweep" and not t.get("before_release")
+        }
+        has_unenrolled = any((u, e.recorded_at) not in queued_resweep for u, e in pending.items())
+        if queued_other and has_unenrolled:
+            now_m = monotonic()
+            half_calls = self.calls + max(4, (self.runner.max_calls - self.calls) // 2)
+            half_deadline = now_m + max(0.0, (self.deadline - now_m) / 2)
+            if self.drain(queued_other, call_limit=half_calls, deadline=half_deadline):
+                return True
         self.enroll_resweeps(pending)
         self.enrolling = False
-        if self.drain([t for t in targets if t["kind"] != "stale"]):
+        remaining = [
+            t
+            for t in self.state.sweep_work()["targets"]
+            if t["kind"] != "stale" and t not in self.failed_targets
+        ]
+        if self.drain(remaining):
             return True
         if not self.runner.key_unavailable:
             try:

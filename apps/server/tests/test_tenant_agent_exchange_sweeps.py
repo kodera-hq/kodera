@@ -1457,3 +1457,80 @@ def test_filtered_boundary_rows_verify_recovery_overlap(swept):
     pages = [path for _, path, _ in s.calls if "limit=25" in path]
     assert len(pages) == 2
     assert all(s.devices[name] == {DEVICE} for name in names)
+
+
+def test_deadline_truncated_enrollment_does_not_skip_healthy_account(swept, monkeypatch):
+    s = swept
+    users = ["@a00:tenant.test", "@a01:tenant.test", "@a02:tenant.test"]
+    for user in users:
+        s.accounts[user] = True
+        s.rig.state.record_resweep(user)
+        s.rig.state.stamp_resweep(user)
+    healthy = users[2]
+    s.devices[healthy] = {WEB}
+    s.pushers[healthy] = {WEB}
+    s.control.now += 170
+    clock = [0.0]
+    real_devices = s.rig.synapse.devices
+    real_pushers = s.rig.synapse.pushers
+    attempts = []
+
+    def slow_devices(user, **kwargs):
+        attempts.append(("devices", user))
+        if user == users[0]:
+            clock[0] += 10.0
+            raise EngineError("first timeout")
+        if user == users[1]:
+            clock[0] += 9.75
+            raise EngineError("second slow failure")
+        clock[0] += 0.25
+        return real_devices(user, **kwargs)
+
+    def interrupted_pushers(user, **kwargs):
+        attempts.append(("pushers", user))
+        return real_pushers(user, **kwargs)
+
+    monkeypatch.setattr("tenant_agent.exchange.monotonic", lambda: clock[0])
+    monkeypatch.setattr(s.rig.synapse, "devices", slow_devices)
+    monkeypatch.setattr(s.rig.synapse, "pushers", interrupted_pushers)
+    assert not s.runner.run()
+    assert attempts == [("devices", users[0]), ("devices", users[1]), ("devices", healthy)]
+    s.restart()
+    assert s.rig.state.sweep_work()["resweep_after"] == users[1]
+    clock[0] = 20.0
+    monkeypatch.setattr(s.rig.synapse, "pushers", real_pushers)
+    attempts.clear()
+    assert not s.runner.run()
+    assert attempts[0] == ("devices", healthy)
+    assert not s.devices[healthy] and not s.pushers[healthy]
+    assert set(s.rig.state.pending_resweeps()) == {users[0], users[1]}
+
+
+def test_queued_healthy_resweep_drains_even_with_62_failing_enrollments(swept, monkeypatch):
+    s = swept
+    users = [f"@member{i:02}:tenant.test" for i in range(63)]
+    for user in users:
+        s.accounts[user] = True
+        s.rig.state.record_resweep(user)
+        s.rig.state.stamp_resweep(user)
+    healthy = users[-1]
+    s.devices[healthy] = {WEB}
+    s.pushers[healthy] = {WEB}
+    s.control.now += 170
+    real = s.rig.synapse.devices
+
+    def listed(user, **kwargs):
+        if user != healthy:
+            raise EngineError("listing unavailable")
+        return real(user, **kwargs)
+
+    monkeypatch.setattr(s.rig.synapse, "devices", listed)
+    assert s.runner.max_calls == 64
+    assert not s.runner.run()
+    assert any(t["user"] == healthy for t in s.rig.state.sweep_work()["targets"])
+    assert s.devices[healthy] == {WEB}
+    s.restart()
+    s.calls.clear()
+    assert not s.runner.run()
+    assert not s.devices[healthy] and not s.pushers[healthy]
+    assert set(s.rig.state.pending_resweeps()) == set(users[:-1])
