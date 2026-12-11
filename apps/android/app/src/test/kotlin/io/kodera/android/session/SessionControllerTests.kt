@@ -2158,6 +2158,12 @@ class SessionControllerTests {
             if (controller.phase is SessionPhase.SignedIn) settle() else drainWorkers()
         }
 
+        fun replaceColdStartController(): SessionController {
+            drainWorkers()
+            controller.close()
+            return build().also { controller = it }
+        }
+
         fun signIn(grant: String, signInIssuer: String = issuer) {
             controller.signIn(signInIssuer)
             browser.awaitOpened()
@@ -2857,7 +2863,10 @@ class SessionControllerTests {
                     java.nio.file.Files.exists(f.unwipedMarker.toPath()) ||
                         java.nio.file.Files.notExists(f.unwipedMarker.toPath()),
                 )
-                f.controller.reloadMember(); f.settle()
+                SessionController::class.java.getDeclaredMethod(
+                    "settleDrainedRetirements",
+                    io.kodera.android.client.RustSessionVault::class.java,
+                ).apply { isAccessible = true }.invoke(f.controller, f.vault)
             } finally {
                 f.directory.setExecutable(true, false)
             }
@@ -2870,6 +2879,50 @@ class SessionControllerTests {
             f.restart()
             assertTrue("replacement session survived cold start", f.controller.phase is SessionPhase.SignedIn)
             assertEquals("syt_replacement", f.vault.open(a)?.session?.accessToken)
+        }
+    }
+
+    /**
+     * When sessionStateDir is temporarily unsearchable at cold start, marker inspection yields
+     * UNAVAILABLE and startup defers with session_not_wiped without setting vaultNotWiped or
+     * scheduling a destructive wipe; once directory searchability returns, a subsequent start()
+     * restores the intact saved session cleanly.
+     */
+    @Test fun anUnsearchableSessionDirectoryDuringStartupDefersRestoreWithoutWipingSavedSession() {
+        VaultedController(
+            memberOf(workspaceA),
+            memberOf(workspaceA),
+            memberOf(workspaceA),
+        ).use { f ->
+            f.signIn("grant-keep")
+            val a = f.binding(workspaceA)
+            assertTrue(f.vault.sealIfActive(f.persisted(a, "syt_keep"), a) { true })
+
+            val restarted = f.replaceColdStartController()
+            assertTrue(f.directory.setExecutable(false, false))
+            try {
+                org.junit.Assume.assumeFalse(
+                    "unsearchable sessionDir makes marker lookup fail cleanly",
+                    java.nio.file.Files.exists(f.unwipedMarker.toPath()) ||
+                        java.nio.file.Files.notExists(f.unwipedMarker.toPath()),
+                )
+                restarted.start()
+                runMainUntil("deferred restore") { restarted.phase == SessionPhase.SignedOut }
+                f.drainWorkers()
+                assertEquals(R.string.session_not_wiped, restarted.notice)
+            } finally {
+                f.directory.setExecutable(true, false)
+            }
+
+            restarted.start()
+            runMainUntil("recovered restore") { restarted.phase !is SessionPhase.Restoring }
+            restarted.onForeground()
+            f.settle()
+
+            assertTrue("saved session must restore once dir becomes searchable", restarted.phase is SessionPhase.SignedIn)
+            assertNull(restarted.notice)
+            assertFalse(f.unwipedMarker.exists())
+            assertEquals("syt_keep", f.vault.open(a)?.session?.accessToken)
         }
     }
 
@@ -2899,47 +2952,28 @@ class SessionControllerTests {
             val lockField = SessionController::class.java.getDeclaredField("vaultStateLock").apply {
                 isAccessible = true
             }
-            val lock = lockField.get(f.controller)
-            val lockAcquired = CountDownLatch(1)
-            val releaseLock = CountDownLatch(1)
-            val holder = Thread {
-                synchronized(lock) {
-                    lockAcquired.countDown()
-                    check(releaseLock.await(10, TimeUnit.SECONDS))
+            val lock = requireNotNull(lockField.get(f.controller))
+            synchronized(lock) {
+                f.controller.registerPushWakeup("push-race-id", url(ConnectionPolicy.HTTPS, "push.test") + "/ep", "p256dh", "auth") {
+                    outcomes += it
                 }
-            }.apply { isDaemon = true; start() }
-            assertTrue(lockAcquired.await(5, TimeUnit.SECONDS))
+                assertTrue(registerStarted.await(5, TimeUnit.SECONDS))
+                val regThread = checkNotNull(workerThread.get())
+                releaseRegister.countDown()
 
-            f.controller.registerPushWakeup("push-race-id", url(ConnectionPolicy.HTTPS, "push.test") + "/ep", "p256dh", "auth") {
-                outcomes += it
-            }
-            assertTrue(registerStarted.await(5, TimeUnit.SECONDS))
-            val regThread = checkNotNull(workerThread.get())
-            releaseRegister.countDown()
-
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-            while (regThread.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
-                Thread.onSpinWait()
-            }
-            assertEquals("worker must contend on vaultStateLock inside persistPushDeviceId",
-                Thread.State.BLOCKED, regThread.state)
-
-            val mainThread = Thread.currentThread()
-            val releaser = Thread {
-                val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
-                while (mainThread.state != Thread.State.BLOCKED && System.nanoTime() < end) {
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (regThread.state != Thread.State.BLOCKED && System.nanoTime() < deadline) {
                     Thread.onSpinWait()
                 }
-                releaseLock.countDown()
-            }.apply { isDaemon = true; start() }
+                assertEquals("worker must contend on vaultStateLock inside persistPushDeviceId",
+                    Thread.State.BLOCKED, regThread.state)
 
-            f.controller.signOut()
-            holder.join(5000)
-            releaser.join(5000)
+                f.controller.signOut()
+            }
             f.drainWorkers()
 
             assertEquals(SessionPhase.SignedOut, f.controller.phase)
-            assertEquals(1, outcomes.size)
+            assertEquals(listOf(false), outcomes.toList())
             assertFalse("stale push ID must not survive signOut", f.pushIdFile.exists())
             assertFalse("device ID must be cleaned up cleanly", f.deviceIdFile.exists())
         }

@@ -209,6 +209,7 @@ class SessionController internal constructor(
     @Volatile private var activeSessionFence = SessionFence()
     @Volatile internal var failedSendStore = FailedSendStore(activeSessionFence)
         private set
+    private enum class MarkerState { ABSENT, PRESENT, UNAVAILABLE }
     private val vaultStateLock = Any()
     @Volatile private var vaultNotWiped = false
     /**
@@ -425,35 +426,53 @@ class SessionController internal constructor(
             phase = SessionPhase.Restoring
         }
         val owner = service ?: run {
-            if (vaultNotWiped || unwipedMarkerExists()) {
-                workers.execute {
-                    val wiped = wipeVaultBlocking(clearPushDeviceId = true)
-                    main.execute {
-                        if (!closed) {
-                            if (!wiped) started = false
-                            phase = SessionPhase.SignedOut
-                            notice = if (wiped) null else R.string.session_not_wiped
+            when (effectiveMarkerState()) {
+                MarkerState.UNAVAILABLE -> {
+                    started = false
+                    phase = SessionPhase.SignedOut
+                    notice = R.string.session_not_wiped
+                }
+                MarkerState.PRESENT -> {
+                    workers.execute {
+                        val wiped = wipeVaultBlocking(clearPushDeviceId = true)
+                        main.execute {
+                            if (!closed) {
+                                if (!wiped) started = false
+                                phase = SessionPhase.SignedOut
+                                notice = if (wiped) null else R.string.session_not_wiped
+                            }
                         }
                     }
                 }
-            } else {
-                phase = SessionPhase.SignedOut
+                MarkerState.ABSENT -> phase = SessionPhase.SignedOut
             }
             return
         }
         workers.execute {
-            if (vaultNotWiped || unwipedMarkerExists()) {
-                val wiped = wipeVaultBlocking(clearPushDeviceId = true)
-                if (wiped) {
-                    runCatching { owner.signOut() }
+            when (effectiveMarkerState()) {
+                MarkerState.UNAVAILABLE -> {
+                    main.execute {
+                        if (closed || phase != SessionPhase.Restoring) return@execute
+                        started = false
+                        phase = SessionPhase.SignedOut
+                        notice = R.string.session_not_wiped
+                    }
+                    return@execute
                 }
-                main.execute {
-                    if (closed || phase != SessionPhase.Restoring) return@execute
-                    if (!wiped) started = false
-                    phase = SessionPhase.SignedOut
-                    notice = if (wiped) null else R.string.session_not_wiped
+                MarkerState.PRESENT -> {
+                    val wiped = wipeVaultBlocking(clearPushDeviceId = true)
+                    if (wiped) {
+                        runCatching { owner.signOut() }
+                    }
+                    main.execute {
+                        if (closed || phase != SessionPhase.Restoring) return@execute
+                        if (!wiped) started = false
+                        phase = SessionPhase.SignedOut
+                        notice = if (wiped) null else R.string.session_not_wiped
+                    }
+                    return@execute
                 }
-                return@execute
+                MarkerState.ABSENT -> Unit
             }
             val session = owner.restoreAccepted()
             main.execute {
@@ -1832,9 +1851,17 @@ class SessionController internal constructor(
         return raw.takeIf { it.isNotEmpty() }
     }
 
-    private fun unwipedMarkerExists(): Boolean = synchronized(vaultStateLock) {
-        val dir = sessionStateDir ?: return false
-        !java.nio.file.Files.notExists(SessionStorage.unwipedMarkerFile(dir).toPath())
+    private fun effectiveMarkerState(): MarkerState =
+        if (vaultNotWiped) MarkerState.PRESENT else unwipedMarkerState()
+
+    private fun unwipedMarkerState(): MarkerState = synchronized(vaultStateLock) {
+        val dir = sessionStateDir ?: return MarkerState.ABSENT
+        val marker = SessionStorage.unwipedMarkerFile(dir).toPath()
+        when {
+            java.nio.file.Files.exists(marker) -> MarkerState.PRESENT
+            java.nio.file.Files.notExists(marker) -> MarkerState.ABSENT
+            else -> MarkerState.UNAVAILABLE
+        }
     }
 
     private fun markVaultUnwipedLocked() {
@@ -1940,9 +1967,10 @@ class SessionController internal constructor(
         }
     }
 
-    private fun ensurePreviousSessionWipedOnWorker(): Boolean {
-        if (!vaultNotWiped && !unwipedMarkerExists()) return true
-        return wipeVaultBlocking(clearPushDeviceId = true)
+    private fun ensurePreviousSessionWipedOnWorker(): Boolean = when (effectiveMarkerState()) {
+        MarkerState.ABSENT -> true
+        MarkerState.PRESENT -> wipeVaultBlocking(clearPushDeviceId = true)
+        MarkerState.UNAVAILABLE -> false
     }
 
     /** The current session's requester, for host tests. */
