@@ -350,6 +350,7 @@ def assert_image_boundary(ignore):
         "!apps/legal/api/views.py",
         "!apps/tenancy/__init__.py",
         "!apps/tenancy/apps.py",
+        "!apps/tenancy/matrix_exchange.py",
         "!apps/tenancy/models.py",
         "!apps/tenancy/services.py",
         "!apps/tenancy/selectors.py",

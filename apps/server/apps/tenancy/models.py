@@ -78,11 +78,29 @@ class Tenant(StoredModel):
     apps = models.JSONField()
     region = models.TextField(default="fr-par")
     realm = models.TextField(null=True, blank=True)  # noqa: DJ001 - the contract's null
+    matrix_session_exchange = models.BooleanField(default=False, db_default=False)
+    matrix_client_api_host = models.TextField(null=True, blank=True)  # noqa: DJ001 - unset until enabled
+    matrix_session_exchange_disabled_at = models.DateTimeField(null=True, blank=True)
+    # Core receipt times: the start of uninterrupted non-serving and the latest report.
+    matrix_session_exchange_stopped_at = models.DateTimeField(null=True, blank=True)
+    matrix_session_exchange_reported_at = models.DateTimeField(null=True, blank=True)
+    matrix_session_exchange_socket_serving = models.BooleanField(null=True, blank=True)
     profile_ref = models.TextField(null=True, blank=True)  # noqa: DJ001 - the contract's null
     locale = models.TextField(default="fr")
 
     class Meta:
         constraints = [
+            models.UniqueConstraint(
+                name="tenancy_exchange_realm_unique",
+                fields=["realm"],
+                condition=Q(matrix_session_exchange=True, realm__isnull=False)
+                & ~Q(status="deleted"),
+            ),
+            models.CheckConstraint(
+                name="tenancy_exchange_host_required",
+                condition=Q(matrix_session_exchange=False)
+                | Q(matrix_client_api_host__isnull=False),
+            ),
             models.CheckConstraint(name="tenancy_tenant_slug_valid", condition=Q(slug__regex=SLUG)),
             models.CheckConstraint(
                 name="tenancy_tenant_slug_not_reserved",
