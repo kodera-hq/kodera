@@ -52,7 +52,7 @@
     },
     {
       "path": "packages/kodera-rs/src/lib.rs",
-      "sha256": "ba5bd14ae6bbb9c3f7cba72af1584e9f2ea14df1c7a0a1ff31fc4141f2965103"
+      "sha256": "6182fac397bd0c58ef7693f42078718630a59e8e1cc9c13c58d39ac77fb48d62"
     },
     {
       "path": "packages/kodera-rs/src/megolm_engine.rs",
@@ -88,7 +88,11 @@
     },
     {
       "path": "packages/kodera-rs/src/mobile_ffi.rs",
-      "sha256": "3339d9783db20b1fa1853c2408ae56f557e493e24710dda49f6d2b4e02a322dc"
+      "sha256": "72ea8b65976beeebf25b76f98c211db775fb09ebbece441ba465cc29cb7d5921"
+    },
+    {
+      "path": "packages/kodera-rs/src/mobile_vault_v2.rs",
+      "sha256": "c42c8272b3e34990ff39b93b67fd7e44f99b4e78c9030a588140a0f4891af3e3"
     },
     {
       "path": "packages/kodera-rs/src/native_scope.rs",
