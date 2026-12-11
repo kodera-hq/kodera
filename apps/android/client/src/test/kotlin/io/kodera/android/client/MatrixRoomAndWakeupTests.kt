@@ -1240,7 +1240,7 @@ class MatrixRoomAndWakeupTests {
                 tasks.forEach { it.get(5, java.util.concurrent.TimeUnit.SECONDS) }
                 pool.shutdownNow()
                 assertTrue(raceFence.isInvalidated)
-                assertTrue("Vault entry must never remain after retireAndWipe", vaultFiles.list().isNullOrEmpty())
+                assertTrue("Vault entry must never remain after retireAndWipe: ${vaultFiles.list()?.toList()}", vaultFiles.list().isNullOrEmpty())
                 assertEquals(null, vault.open(binding) { !raceFence.isInvalidated })
             }
         } finally {

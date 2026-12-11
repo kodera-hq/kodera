@@ -74,11 +74,29 @@ class AcceptedOwner internal constructor(val session: Session, internal val serv
     internal fun retire() { isRetired = true }
     /** Launch's forced refresh, scoped to this exact owner. Call off the main thread. */
     fun refresh() { service.accessTokenFor(this, true) }
+    /**
+     * A forced refresh scoped to this exact owner that also carries the ID token the provider issued
+     * with it, once, and only after the grant recording that ID token was persisted. Blocks; call off
+     * the main thread.
+     * @throws AccessTokenException as [AccessTokenProvider.accessToken]; a grant that cannot be saved
+     * ends the session with [AccessTokenFailure.SIGNED_OUT] and its ID token is never handed out.
+     */
+    fun refreshWithIdToken(): OwnerRefresh = service.refreshWithIdTokenFor(this)
     /** Explicit sign-out of this owner only; a replacement is left untouched. Blocks. */
     fun signOut() { service.signOutFor(this) }
     /** Returns the authenticated OIDC `sub` identity bound to this exact owner, or null if retired/absent. */
     fun authenticatedSubject(): String? = service.authenticatedSubjectFor(this)
     override fun toString(): String = "AcceptedOwner(<redacted>)"
+}
+
+/**
+ * One owner's forced refresh: its [accessToken], and the ID token the provider issued with it. The
+ * grant recording that ID token is already persisted. [takeIdToken] returns it once, from any thread;
+ * every later call returns null, as does a refresh that brought none. Secret.
+ */
+class OwnerRefresh internal constructor(val accessToken: AccessToken, private val fresh: FreshToken?) {
+    fun takeIdToken(): String? = fresh?.takeIdToken()
+    override fun toString(): String = "OwnerRefresh(<redacted>)"
 }
 
 enum class SignInFailure {

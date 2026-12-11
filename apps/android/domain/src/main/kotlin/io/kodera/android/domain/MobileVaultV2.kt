@@ -5,6 +5,7 @@ import java.security.GeneralSecurityException
 import java.security.SecureRandom
 import java.util.Base64
 import java.util.TreeMap
+import javax.crypto.AEADBadTagException
 import javax.crypto.Cipher
 import javax.crypto.SecretKey
 import javax.crypto.spec.GCMParameterSpec
@@ -47,6 +48,15 @@ class VaultV2Failure(val reason: VaultV2Error, val field: String? = null) :
     Exception(if (field != null) "${reason.name}:$field" else reason.name)
 
 private fun invalid(field: String): Nothing = throw VaultV2Failure(VaultV2Error.INVALID_INPUT, field)
+
+/**
+ * The key or the cipher provider failed to run an operation: a Keystore or provider error, an
+ * unusable key handle, or a cipher that cannot be built or initialised. It says nothing about the
+ * stored bytes, so it is never a [VaultV2Failure]: a caller must not treat the slot as corrupt or
+ * absent, and must not overwrite it. A wrong key, a wrong binding or modified bytes fail the GCM tag
+ * check instead, as [VaultV2Error.AUTHENTICATION_FAILED].
+ */
+class VaultKeyOperationException(cause: Throwable) : Exception("vault key operation failed", cause)
 
 /** The identifier rules of the Rust reference, shared by the codec, the record and the issuer entry. */
 object VaultIdentifiers {
@@ -493,6 +503,7 @@ object Kdv2SessionVaultCodec {
     /**
      * Seals one session for `(issuer, account)`. [nonce] is null in production: the cipher draws it,
      * as the Android Keystore requires. A fixed nonce exists for the vectors only.
+     * @throws VaultKeyOperationException when the key or the cipher provider fails.
      */
     fun seal(plaintext: ByteArray, issuer: String, account: VaultAccount, key: SecretKey, nonce: ByteArray? = null): ByteArray {
         if (plaintext.isEmpty() || plaintext.size > MAX_PLAINTEXT_BYTES) throw VaultV2Failure(VaultV2Error.CAPACITY)
@@ -507,42 +518,65 @@ object Kdv2SessionVaultCodec {
             cipher.updateAAD(aad)
             val body = cipher.doFinal(plaintext)
             return ByteBuffer.allocate(4 + NONCE_BYTES + body.size).put(MAGIC).put(iv).put(body).array()
-        } catch (_: GeneralSecurityException) {
-            throw VaultV2Failure(VaultV2Error.AUTHENTICATION_FAILED)
-        } catch (_: RuntimeException) {
-            throw VaultV2Failure(VaultV2Error.AUTHENTICATION_FAILED)
+        } catch (error: GeneralSecurityException) {
+            throw VaultKeyOperationException(error)
+        } catch (error: RuntimeException) {
+            throw VaultKeyOperationException(error)
         }
     }
 
-    /** Opens a `KDV2` blob under `(issuer, account)`. `KDV1` is refused as a version mismatch. */
+    /**
+     * Opens a `KDV2` blob under `(issuer, account)`. `KDV1` is refused as a version mismatch.
+     * @throws VaultV2Failure when the frame is refused or the tag does not authenticate.
+     * @throws VaultKeyOperationException when the key or the cipher provider fails.
+     */
     fun open(sealed: ByteArray, issuer: String, account: VaultAccount, key: SecretKey): ByteArray {
         checkFrame(sealed)
-        val aad = aad(issuer, account)
-        try {
-            val cipher = Cipher.getInstance(TRANSFORMATION)
-            cipher.init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, sealed, 4, NONCE_BYTES))
-            cipher.updateAAD(aad)
-            return cipher.doFinal(sealed, 4 + NONCE_BYTES, sealed.size - 4 - NONCE_BYTES)
-        } catch (_: GeneralSecurityException) {
+        return decrypt(sealed, aad(issuer, account), key)
+    }
+
+    /**
+     * AES-256-GCM decryption of `magic || nonce || ciphertext || tag` under [aad]. Only a failed tag
+     * check is [VaultV2Error.AUTHENTICATION_FAILED]. Any other failure (no cipher, a key the provider
+     * refuses at initialisation, a Keystore or provider error during the operation) is a
+     * [VaultKeyOperationException]: the Android Keystore reports an operation error that is not a tag
+     * mismatch as `IllegalBlockSizeException`, `ProviderException` or `InvalidKeyException`.
+     */
+    private fun decrypt(sealed: ByteArray, aad: ByteArray, key: SecretKey): ByteArray {
+        val cipher = try {
+            Cipher.getInstance(TRANSFORMATION).apply {
+                init(Cipher.DECRYPT_MODE, key, GCMParameterSpec(TAG_BYTES * 8, sealed, 4, NONCE_BYTES))
+                updateAAD(aad)
+            }
+        } catch (error: GeneralSecurityException) {
+            throw VaultKeyOperationException(error)
+        } catch (error: RuntimeException) {
+            throw VaultKeyOperationException(error)
+        }
+        return try {
+            cipher.doFinal(sealed, 4 + NONCE_BYTES, sealed.size - 4 - NONCE_BYTES)
+        } catch (_: AEADBadTagException) {
             throw VaultV2Failure(VaultV2Error.AUTHENTICATION_FAILED)
-        } catch (_: RuntimeException) {
-            throw VaultV2Failure(VaultV2Error.AUTHENTICATION_FAILED)
+        } catch (error: GeneralSecurityException) {
+            throw VaultKeyOperationException(error)
+        } catch (error: RuntimeException) {
+            throw VaultKeyOperationException(error)
         }
     }
 
-    /** Opens a `KDV1` blob, refusing `KDV2` as a version mismatch and any other prefix as unknown. */
+    /**
+     * Opens a `KDV1` blob, refusing `KDV2` as a version mismatch and any other prefix as unknown. Errors
+     * are classified as in [open].
+     */
     fun openV1Checked(sealed: ByteArray, organisationId: String, deviceId: String, legacyKey: SecretKey): ByteArray {
         if (version(sealed) != Version.V1) throw VaultV2Failure(VaultV2Error.VERSION_MISMATCH)
-        return try {
-            Kdv1SessionVaultCodec.openWithSecretKey(organisationId, deviceId, legacyKey, sealed)
-        } catch (failure: KoderaMobileFfiFailure) {
-            throw when {
-                failure.reason == KoderaMobileFfiError.AUTHENTICATION_FAILED -> VaultV2Failure(VaultV2Error.AUTHENTICATION_FAILED)
-                failure.reason == KoderaMobileFfiError.CAPACITY_EXCEEDED -> VaultV2Failure(VaultV2Error.CAPACITY)
-                sealed.size < OVERHEAD + 1 -> VaultV2Failure(VaultV2Error.TRUNCATED)
-                else -> VaultV2Failure(VaultV2Error.INVALID_INPUT, "kdv1")
-            }
+        // The `KDV1` frame has the same layout and bounds; its AAD binds the organisation and local device.
+        if (sealed.size > OVERHEAD + MAX_PLAINTEXT_BYTES) throw VaultV2Failure(VaultV2Error.CAPACITY)
+        if (sealed.size < OVERHEAD + 1) throw VaultV2Failure(VaultV2Error.TRUNCATED)
+        val aad = try { Kdv1SessionVaultCodec.aad(organisationId, deviceId) } catch (_: KoderaMobileFfiFailure) {
+            throw VaultV2Failure(VaultV2Error.INVALID_INPUT, "kdv1")
         }
+        return decrypt(sealed, aad, legacyKey)
     }
 
     /**

@@ -1,5 +1,6 @@
 package io.kodera.android.session
 
+import io.kodera.android.DevelopmentBuild
 import io.kodera.android.client.ProximityCheckInReceipt
 import io.kodera.android.client.ProximityBrokerPeer
 import io.kodera.android.client.ProximityRefusedException
@@ -36,6 +37,7 @@ import io.kodera.android.client.InMemoryTokenStore
 import io.kodera.android.client.KoderaSignInService
 import io.kodera.android.client.MeFailure
 import io.kodera.android.client.MeOutcome
+import io.kodera.android.client.MatrixRoomClient
 import io.kodera.android.client.MemberOrganisation
 import io.kodera.android.client.MemberProfile
 import io.kodera.android.client.SignInConfiguration
@@ -54,8 +56,11 @@ import io.kodera.android.proximity.RuntimeProximityPermissionChecker
 import io.kodera.android.proximity.VoluntaryProximitySessionController
 import io.kodera.android.entry.Deployment
 import org.junit.After
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
@@ -96,11 +101,14 @@ private class FakeBrowser : AuthorizationBackend, BrowserAuthorization {
             exchanging.countDown()
             exchangeGate?.await(5, TimeUnit.SECONDS)
             step.ensureLive(claim)
-            return StoredGrant(issuer.issuer, state)
+            return StoredGrant(issuer.issuer, state, subject)
         } finally {
             step.release(claim)
         }
     }
+
+    /** The OIDC `sub` the grants it issues carry; null like a grant without a verified ID token. */
+    @Volatile var subject: String? = null
 
     @Volatile var refreshAnswer: ((StoredGrant, Boolean) -> FreshToken)? = null
     override fun freshAccessToken(grant: StoredGrant, forceRefresh: Boolean): FreshToken =
@@ -2050,38 +2058,260 @@ class SessionControllerTests {
         f.controller.close()
     }
 
-    /**
-     * Each workspace keeps its own `KDV2` slot: switching organisation ends the previous channel and its
-     * failed sends, but destroys no vault key and deletes no vault file.
-     */
-    @Test fun changingOrganisationKeepsEveryWorkspaceSessionInTheVault() {
-        val directory = java.nio.file.Files.createTempDirectory("organisation-switch").toFile()
-        val destroyed = java.util.concurrent.atomic.AtomicInteger()
-        val keys = object : io.kodera.android.client.SessionKeys {
-            @Volatile private var key: javax.crypto.SecretKey? = null
+    /** Software stand-ins for the vault's Keystore keys, counting every destruction. */
+    private class ControllerVaultKeys {
+        val destroyed = AtomicInteger()
+        val legacy = Soft()
+        private val issuers = java.util.concurrent.ConcurrentHashMap<String, Soft>()
+        fun issuer(name: String): Soft = issuers.getOrPut(name) { Soft() }
+
+        inner class Soft : io.kodera.android.client.SessionKeys {
+            @Volatile var key: javax.crypto.SecretKey? = null
             override fun existing(): javax.crypto.SecretKey? = key
-            override fun getOrCreate(): javax.crypto.SecretKey = key
-                ?: javax.crypto.KeyGenerator.getInstance("AES").run { init(256); generateKey() }.also { key = it }
+            override fun getOrCreate(): javax.crypto.SecretKey = key ?: generate().also { key = it }
             override fun destroy() { destroyed.incrementAndGet(); key = null }
         }
+
+        companion object {
+            fun generate(): javax.crypto.SecretKey =
+                javax.crypto.KeyGenerator.getInstance("AES").run { init(256); generateKey() }
+        }
+    }
+
+    private val vaultSubject = "01935800-0000-7000-8000-0000000000aa"
+    private val workspaceA = MemberOrganisation(organisationA, "acme-sa", "Acme", realm, "org_owner", "active")
+    private val workspaceB = MemberOrganisation(organisationB, "beta-sa", "Beta", realm, "org_owner", "active")
+    private fun memberOf(vararg organisations: MemberOrganisation) = MeOutcome.Member(MemberProfile(
+        "11111111-2222-4333-8444-555555555555", "member@example.test", "Synthetic Member", organisations.toList()))
+
+    /**
+     * A controller over a file-backed `KDV2` vault and session directory, signed in with a real OIDC
+     * subject. `/me` answers come from [members] in order, the last one repeating. Every worker task is
+     * tracked, so a test can wait until all of them, a held one included, have finished.
+     */
+    private inner class VaultedController(
+        vararg members: MeOutcome,
+        revokePush: (io.kodera.android.client.PushWakeupCoordinator, String) -> Unit = { _, _ -> },
+    ) : AutoCloseable {
+        val directory: java.io.File = java.nio.file.Files.createTempDirectory("vaulted-controller").toFile()
+        val keys = ControllerVaultKeys()
         val entries = java.io.File(directory, "vault-v2")
-        val f = ChannelFixture(listOf(ReadStep(profile(organisationA)), ReadStep(profile(organisationB))),
-            listOf(ReadStep(loaded("General")), ReadStep(loaded("Other", organisationB))),
-            vault = io.kodera.android.client.RustSessionVault(entries, { keys }, java.io.File(directory, "vault.bin"), keys))
-        try {
-            f.settled()
-            val before = entries.list()?.sorted()
+        val legacyFile = java.io.File(directory, "rust-vault.bin")
+        val vault = io.kodera.android.client.RustSessionVault(entries, keys::issuer, legacyFile, keys.legacy)
+        val browser = FakeBrowser().apply { subject = vaultSubject }
+        val service = KoderaSignInService(configuration, InMemoryTokenStore(), browser)
+        private val answers = LinkedBlockingQueue(members.toList())
+        @Volatile private var lastAnswer: MeOutcome = members.last()
+        private val submitted = java.util.concurrent.CopyOnWriteArrayList<java.util.concurrent.FutureTask<Unit>>()
+        private val core = url(ConnectionPolicy.HTTPS, "core.kodera.test")
+        val controller = SessionController(Deployment(null, configuration, core, null), browser, service,
+            Executor { mainQueue.add(it) }, { Thread.currentThread() === testThread }, Executor { task ->
+                val future = java.util.concurrent.FutureTask(java.util.concurrent.Callable { task.run() })
+                submitted += future
+                workers.execute(future)
+            },
+            fetchMember = { (answers.poll() ?: lastAnswer).also { lastAnswer = it } },
+            fetchWorkspace = { _, id -> loaded("General", id) },
+            rustSessionVault = vault, sessionStateDir = directory, revokePush = revokePush)
+
+        init {
+            controller.start()
+            runMainUntil("vaulted restore") { controller.phase == SessionPhase.SignedOut }
+            controller.onForeground()
+        }
+
+        fun signIn(grant: String) {
+            controller.signIn(issuer)
+            browser.awaitOpened()
+            assertTrue(browser.answer(grant))
+            runMainUntil("vaulted sign-in") { controller.phase is SessionPhase.SignedIn }
+            settle()
+        }
+
+        /** The member and its workspace are loaded, and every worker task queued so far has finished. */
+        fun settle() {
+            runMainUntil("vaulted member") { controller.member is MemberState.Loaded }
+            runMainUntil("vaulted workspace") { controller.workspace is WorkspaceViewState.Loaded }
+            drainWorkers()
+        }
+
+        fun drainWorkers() {
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (true) {
+                runQueuedMainTasks()
+                val open = submitted.filter { !it.isDone }
+                if (open.isEmpty()) { runQueuedMainTasks(); if (submitted.all { it.isDone }) return else continue }
+                check(System.nanoTime() < end) { "worker tasks still running" }
+                mainQueue.poll(20, TimeUnit.MILLISECONDS)?.run()
+            }
+        }
+
+        fun binding(organisation: MemberOrganisation, deviceId: String = "01935800-0000-7000-8000-000000000042"):
+            io.kodera.android.client.SessionVaultBinding {
+            val domain = checkNotNull(MatrixRoomClient.deriveMatrixDomain(core, DevelopmentBuild.loopback))
+            val server = "${organisation.slug}.$domain"
+            return io.kodera.android.client.SessionVaultBinding(issuer,
+                io.kodera.android.domain.VaultAccount(server, "@$vaultSubject:$server"), organisation.id, deviceId)
+        }
+
+        fun persisted(binding: io.kodera.android.client.SessionVaultBinding, access: String) =
+            io.kodera.android.client.PersistedMatrixSession(url(ConnectionPolicy.HTTPS, "matrix.${binding.account.serverName}"),
+                binding.account.serverName, binding.account.userId, "DEV01", access, "syr_$access").encodeVaultBytes()
+
+        val entryFile get() = java.io.File(entries,
+            io.kodera.android.client.RustSessionVault.accountName(issuer) + io.kodera.android.client.RustSessionVault.ENTRY_SUFFIX)
+
+        val deviceIdFile get() = io.kodera.android.auth.SessionStorage.vaultDeviceIdFile(directory)
+
+        /** Writes the `KDV1` item an earlier version left for [binding]'s workspace on [deviceId]. */
+        fun writeLegacy(binding: io.kodera.android.client.SessionVaultBinding, access: String, deviceId: String): ByteArray {
+            deviceIdFile.writeText(deviceId)
+            keys.legacy.key = ControllerVaultKeys.generate()
+            val sealed = io.kodera.android.domain.Kdv1SessionVaultCodec.sealWithSecretKey(binding.organisationId, deviceId,
+                checkNotNull(keys.legacy.key), plaintext = persisted(binding, access))
+            legacyFile.writeBytes(sealed)
+            return sealed
+        }
+
+        override fun close() {
+            controller.close()
+            directory.setReadable(true)
+            directory.walk().forEach { it.setReadable(true) }
+            directory.deleteRecursively()
+        }
+    }
+
+    /**
+     * Each workspace keeps its own `KDV2` slot: switching organisation A -> B -> A ends the previous
+     * channel and its failed sends, but destroys no vault key and deletes no session. Both workspaces'
+     * sessions and the issuer's `installation_id` survive intact.
+     */
+    @Test fun changingOrganisationKeepsEveryWorkspaceSessionInTheVault() {
+        VaultedController(memberOf(workspaceA), memberOf(workspaceB), memberOf(workspaceA)).use { f ->
+            f.signIn("grant-switch")
+            // The first open of A has created the issuer's entry under the real subject's binding.
+            assertTrue(f.entryFile.exists())
+            val a = f.binding(workspaceA)
+            val b = f.binding(workspaceB)
+            assertNotEquals(a.account, b.account)
+            assertTrue(f.vault.sealIfActive(f.persisted(a, "syt_alpha"), a) { true })
+            assertTrue(f.vault.sealIfActive(f.persisted(b, "syt_beta"), b) { true })
+            val installationId = checkNotNull(f.vault.open(a)).installationId
+            val key = checkNotNull(f.keys.issuer(io.kodera.android.client.RustSessionVault.accountName(issuer)).key)
             val store = seedFailedSend(f.controller)
-            f.controller.reloadMember(); f.settled()
-            assertEquals(0, destroyed.get())
+
+            f.controller.reloadMember(); f.settle()
+            assertEquals(MemberState.Loaded("Synthetic Member", "Beta"), f.controller.member)
+            assertFailedStoreEmpty(store)
+            f.controller.reloadMember(); f.settle()
+            assertEquals(MemberState.Loaded("Synthetic Member", "Acme"), f.controller.member)
+
             assertTrue(f.controller.phase is SessionPhase.SignedIn)
             assertNull(f.controller.notice)
-            assertFailedStoreEmpty(store)
-            // Whatever the first workspace committed is still there.
-            before?.forEach { assertTrue(java.io.File(entries, it).exists()) }
-        } finally {
-            f.controller.close()
-            directory.deleteRecursively()
+            assertEquals(0, f.keys.destroyed.get())
+            assertSame(key, f.keys.issuer(io.kodera.android.client.RustSessionVault.accountName(issuer)).key)
+            val alpha = checkNotNull(f.vault.open(a))
+            val beta = checkNotNull(f.vault.open(b))
+            assertEquals("syt_alpha", alpha.session?.accessToken)
+            assertEquals("syt_beta", beta.session?.accessToken)
+            assertEquals(installationId, alpha.installationId)
+            assertEquals(installationId, beta.installationId)
+        }
+    }
+
+    /**
+     * A sign-out whose clean-up stalls (push revocation held) while the member signs back in and opens
+     * the same workspace on the same issuer: the old worker, once released, leaves the replacement's
+     * session, its `installation_id` and its Keystore key intact.
+     */
+    @Test fun aDelayedSignOutNeverWipesTheReplacementSessionOfTheSameIssuer() {
+        val revoking = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        VaultedController(memberOf(workspaceA), revokePush = { _, _ ->
+            revoking.countDown()
+            check(release.await(5, TimeUnit.SECONDS))
+        }).use { f ->
+            f.signIn("grant-old")
+            val a = f.binding(workspaceA)
+            assertTrue(f.vault.sealIfActive(f.persisted(a, "syt_old"), a) { true })
+            val oldId = checkNotNull(f.vault.open(a)).installationId
+            io.kodera.android.auth.SessionStorage.pushDeviceIdFile(f.directory).writeText("push-device-old")
+
+            f.controller.signOut()
+            assertTrue("the old sign-out worker is held in push revocation", revoking.await(5, TimeUnit.SECONDS))
+            assertEquals(SessionPhase.SignedOut, f.controller.phase)
+
+            f.signIn("grant-new")
+            val replacement = checkNotNull(f.vault.open(a))
+            assertNull("the replacement starts from a retired issuer entry", replacement.session)
+            assertNotEquals(oldId, replacement.installationId)
+            assertTrue(f.vault.sealIfActive(f.persisted(a, "syt_new"), a) { true })
+            val name = io.kodera.android.client.RustSessionVault.accountName(issuer)
+            val newKey = checkNotNull(f.keys.issuer(name).key)
+            val destroyedBefore = f.keys.destroyed.get()
+
+            release.countDown()
+            f.drainWorkers()
+            assertEquals(destroyedBefore, f.keys.destroyed.get())
+            assertSame(newKey, f.keys.issuer(name).key)
+            val after = checkNotNull(f.vault.open(a))
+            assertEquals("syt_new", after.session?.accessToken)
+            assertEquals(replacement.installationId, after.installationId)
+            assertTrue(f.controller.phase is SessionPhase.SignedIn)
+            assertNull(f.controller.notice)
+        }
+    }
+
+    /**
+     * open A, sign out A, open B: A's sign-out keeps B's unmatched legacy item and the local device ID
+     * that authenticates it, and B's first open then migrates it intact.
+     */
+    @Test fun signingOutKeepsAnotherWorkspacesLegacyItemAndItsDeviceId() {
+        VaultedController(memberOf(workspaceA), memberOf(workspaceB)).use { f ->
+            val device = "01935800-0000-7000-8000-0000000000d1"
+            val b = f.binding(workspaceB, device)
+            val legacy = f.writeLegacy(b, "syt_beta_legacy", device)
+            f.signIn("grant-a")
+            assertArrayEquals(legacy, f.legacyFile.readBytes())
+
+            f.controller.signOut()
+            f.drainWorkers()
+            assertNull(f.controller.notice)
+            assertArrayEquals("B's legacy item survives A's sign-out", legacy, f.legacyFile.readBytes())
+            assertNotNull(f.keys.legacy.key)
+            assertEquals("its device binding survives too", device, f.deviceIdFile.readText())
+
+            f.signIn("grant-b")
+            assertFalse("B's first open migrated it", f.legacyFile.exists())
+            assertEquals("syt_beta_legacy", f.vault.open(b)?.session?.accessToken)
+            assertEquals(device, f.deviceIdFile.readText())
+        }
+    }
+
+    /**
+     * A device ID that cannot be read is never replaced: nothing migrates and nothing is minted while it
+     * fails, and once it reads again the legacy item it authenticates migrates intact.
+     */
+    @Test fun anUnreadableDeviceIdIsNeverReplacedAndTheLegacyItemMigratesOnceItReads() {
+        VaultedController(memberOf(workspaceA), memberOf(workspaceB), memberOf(workspaceA)).use { f ->
+            val device = "01935800-0000-7000-8000-0000000000d2"
+            val a = f.binding(workspaceA, device)
+            val legacy = f.writeLegacy(a, "syt_alpha_legacy", device)
+            assertTrue(f.deviceIdFile.setReadable(false))
+            org.junit.Assume.assumeFalse("the test runs as a user that permissions apply to", f.deviceIdFile.canRead())
+            f.signIn("grant-unreadable")
+            assertArrayEquals(legacy, f.legacyFile.readBytes())
+            assertFalse("nothing was opened without the device binding", f.entryFile.exists())
+            assertTrue(f.deviceIdFile.setReadable(true))
+            assertEquals("the stored ID was not replaced", device, f.deviceIdFile.readText())
+
+            // A -> B -> A: the next first open of A reads the ID again and migrates.
+            f.controller.reloadMember(); f.settle()
+            assertArrayEquals("B's open leaves A's item", legacy, f.legacyFile.readBytes())
+            f.controller.reloadMember(); f.settle()
+            assertFalse(f.legacyFile.exists())
+            assertEquals("syt_alpha_legacy", f.vault.open(a)?.session?.accessToken)
+            assertEquals(device, f.deviceIdFile.readText())
         }
     }
 
