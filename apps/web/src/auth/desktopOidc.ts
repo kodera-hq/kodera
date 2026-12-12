@@ -124,12 +124,16 @@ export async function desktopOidcRefreshSession(params: {
   return validateSessionPayload(raw)
 }
 
-export async function desktopOidcClearSession(params: { realm: string }): Promise<void> {
+export async function desktopOidcClearSession(params: {
+  realm: string
+  issuerOrigin?: string
+}): Promise<void> {
   retireSessionGeneration()
   const bridge = getDesktopBridge()
   if (bridge === undefined) return
   await bridge.invoke('desktop_oidc_clear_session', {
     realm: params.realm,
+    ...(params.issuerOrigin === undefined ? {} : { issuer_origin: params.issuerOrigin }),
   })
 }
 

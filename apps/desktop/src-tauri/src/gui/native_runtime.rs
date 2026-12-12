@@ -460,8 +460,16 @@ pub fn launch_desktop_gui(options: DesktopGuiOptions) -> Result<(), DesktopShell
         visible: true,
     };
 
+    bridge.native_oidc.schedule_matrix_maintenance();
+    let interval = std::time::Duration::from_secs(30);
+    let mut next_maintenance = std::time::Instant::now() + interval;
     event_loop.run(move |event, _, control_flow| {
-        *control_flow = ControlFlow::Wait;
+        let now = std::time::Instant::now();
+        if now >= next_maintenance {
+            bridge.native_oidc.schedule_matrix_maintenance();
+            next_maintenance = now + interval;
+        }
+        *control_flow = ControlFlow::WaitUntil(next_maintenance);
 
         match event {
             Event::WindowEvent {
@@ -487,6 +495,9 @@ pub fn launch_desktop_gui(options: DesktopGuiOptions) -> Result<(), DesktopShell
                 event: WindowEvent::Focused(focused),
                 ..
             } => {
+                if focused {
+                    bridge.native_oidc.schedule_matrix_maintenance();
+                }
                 for js in bridge.set_window_focused(focused) {
                     let _ = webview.evaluate_script(&js);
                 }

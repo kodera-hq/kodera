@@ -1019,6 +1019,7 @@ struct LocalExchangeRunner {
     values: Mutex<BTreeMap<String, Zeroizing<Vec<u8>>>>,
     calls: Mutex<Vec<LocalExchangeCall>>,
     fail_write: AtomicBool,
+    fail_account: Mutex<Option<String>>,
     unseal_error: Mutex<Option<KeychainError>>,
 }
 impl OsKeychainProcessRunner for LocalExchangeRunner {
@@ -1105,7 +1106,9 @@ impl OsKeychainProcessRunner for LocalExchangeRunner {
             };
             match args[0].as_str() {
                 "store" => {
-                    if self.fail_write.load(Ordering::SeqCst) {
+                    if self.fail_write.load(Ordering::SeqCst)
+                        || self.fail_account.lock().unwrap().as_ref() == Some(&account)
+                    {
                         return Err(KeychainError::BackendFailure);
                     }
                     values.insert(account, Zeroizing::new(input.into()));
@@ -1176,6 +1179,9 @@ fn local_exchange_store(
         runner,
         Arc::new(TestMachine("M1")),
     ))
+}
+pub(crate) fn test_exchange_store() -> IssuerExchangeStore {
+    local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, Arc::default())
 }
 fn exchange_session(id: &str, user: &str) -> ExchangeMatrixSession {
     ExchangeMatrixSession::new(
@@ -2300,6 +2306,11 @@ fn ended_messaging_access_clears_only_the_refused_subject_on_the_same_server() {
     use crate::matrix_exchange::{exchange_with_gate, Request, Response, Runtime};
     struct Refused;
     impl Runtime for Refused {
+        fn reserve_issuer(&self) -> Result<impl Drop, &'static str> {
+            static LOCK: Mutex<()> = Mutex::new(());
+            LOCK.lock().map_err(|_| "matrix_storage")
+        }
+
         fn clear_cooldown(&self) -> Result<(), &'static str> {
             Ok(())
         }
@@ -2344,6 +2355,8 @@ fn ended_messaging_access_clears_only_the_refused_subject_on_the_same_server() {
         issuer: EXCHANGE_ISSUER,
         server: "chat.example.org",
         subject: "bob",
+        tenant_id: None,
+        renewal_of: None,
     };
     assert!(matches!(
         exchange_with_gate(true, &request, &Refused, &store),
@@ -2382,6 +2395,11 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
         posts: Cell<u8>,
     }
     impl Runtime for Replies {
+        fn reserve_issuer(&self) -> Result<impl Drop, &'static str> {
+            static LOCK: Mutex<()> = Mutex::new(());
+            LOCK.lock().map_err(|_| "matrix_storage")
+        }
+
         fn clear_cooldown(&self) -> Result<(), &'static str> {
             Ok(())
         }
@@ -2438,19 +2456,21 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
         issuer: EXCHANGE_ISSUER,
         server: "chat.example.org",
         subject: "alice",
+        tenant_id: None,
+        renewal_of: None,
     };
     assert!(matches!(
         matrix_exchange::exchange_with_gate(true, &request, &runtime, &store),
         Ok(Outcome::Ready(_))
     ));
-    let raw = runner
+    let key = runner
         .values
         .lock()
         .unwrap()
-        .values()
-        .next()
-        .unwrap()
-        .clone();
+        .iter()
+        .find_map(|(key, value)| value.starts_with(b"{\"version\":").then(|| key.clone()))
+        .unwrap();
+    let raw = runner.values.lock().unwrap()[&key].clone();
     let other_origin = Request {
         url: Some("https://matrix-b.chat.example.org/_kodera/matrix/session"),
         ..request
@@ -2461,7 +2481,7 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
         Err("matrix_protocol")
     ));
     assert_eq!(runtime.posts.get() - posts_before, 0);
-    assert_eq!(*runner.values.lock().unwrap().values().next().unwrap(), raw);
+    assert_eq!(runner.values.lock().unwrap()[&key], raw);
 
     // Prior entries without an origin and entries with an invalid origin cannot be renewed.
     let origin_field = r#""origin":"https://matrix-a.chat.example.org","#;
@@ -2477,18 +2497,19 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
                 .replace(origin_field, replacement)
                 .into_bytes(),
         );
-        *runner.values.lock().unwrap().values_mut().next().unwrap() = stored.clone();
+        runner
+            .values
+            .lock()
+            .unwrap()
+            .insert(key.clone(), stored.clone());
         assert!(matches!(
             matrix_exchange::refresh_with_gate(true, &request, &runtime, &store),
             Err("matrix_protocol")
         ));
         assert_eq!(runtime.posts.get() - posts_before, 0);
-        assert_eq!(
-            *runner.values.lock().unwrap().values().next().unwrap(),
-            stored
-        );
+        assert_eq!(runner.values.lock().unwrap()[&key], stored);
     }
-    *runner.values.lock().unwrap().values_mut().next().unwrap() = raw;
+    runner.values.lock().unwrap().insert(key, raw);
     assert!(matches!(
         matrix_exchange::refresh_with_gate(true, &request, &runtime, &store),
         Ok(Outcome::Ready(_))
@@ -2542,4 +2563,118 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
         ));
     }
     assert_eq!(runtime.ids.get(), 5);
+}
+
+#[test]
+fn issuer_refusal_survives_a_failed_seal_and_restart_without_blocking_another_realm() {
+    use crate::keychain::IntentBinding;
+    const OTHER: &str = "https://auth.example.org/realms/beta";
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let reopen = || local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let store = reopen();
+    let original = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    let other = store.ensure_issuer(OTHER).unwrap();
+    store
+        .store_session(
+            EXCHANGE_ISSUER,
+            exchange_session(original.installation_id(), "@alice:chat.example.org"),
+        )
+        .unwrap();
+    store
+        .store_session(
+            OTHER,
+            exchange_session(other.installation_id(), "@bob:chat.example.org"),
+        )
+        .unwrap();
+    let binding = IntentBinding {
+        subject: "bob".into(),
+        server: "chat.example.org".into(),
+        origin: "https://chat.example.org".into(),
+        tenant_id: None,
+        fallback_device: None,
+    };
+    let failed_account = runner
+        .values
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|(key, value)| {
+            std::str::from_utf8(value)
+                .unwrap()
+                .contains(EXCHANGE_ISSUER)
+                .then(|| key.clone())
+        })
+        .unwrap();
+    *runner.fail_account.lock().unwrap() = Some(failed_account);
+    assert_eq!(
+        store.seal_sign_out(EXCHANGE_ISSUER).unwrap_err(),
+        KeychainError::BackendFailure
+    );
+    assert!(reopen().blocked(EXCHANGE_ISSUER).unwrap());
+    assert!(!reopen().blocked(OTHER).unwrap());
+    assert!(reopen()
+        .admit(OTHER, other.installation_id(), &binding)
+        .unwrap());
+    assert!(reopen()
+        .admit(EXCHANGE_ISSUER, original.installation_id(), &binding)
+        .is_err());
+    *runner.fail_account.lock().unwrap() = None;
+
+    let resumed = reopen();
+    assert!(resumed.seal_sign_out(EXCHANGE_ISSUER).unwrap());
+    let sealed = resumed.load(EXCHANGE_ISSUER).unwrap().unwrap();
+    assert!(sealed.sessions().is_empty());
+    assert_eq!(sealed.installation_id(), original.installation_id());
+    assert_eq!(sealed.intents().len(), 1);
+    assert_eq!(sealed.intents()[0].binding.subject, "alice");
+    assert!(sealed.intents()[0].access().is_some());
+    assert!(sealed.intents()[0].refresh().is_none());
+    assert!(resumed.finish_sign_out(EXCHANGE_ISSUER).is_err());
+    assert!(resumed.blocked(EXCHANGE_ISSUER).unwrap());
+
+    resumed
+        .update_intent(EXCHANGE_ISSUER, &sealed.intents()[0].binding, None)
+        .unwrap();
+    resumed.finish_sign_out(EXCHANGE_ISSUER).unwrap();
+    let replacement = reopen().ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    assert_ne!(replacement.installation_id(), original.installation_id());
+    assert_eq!(
+        reopen().load(OTHER).unwrap().unwrap().installation_id(),
+        other.installation_id()
+    );
+}
+
+#[test]
+fn fallback_refresh_rotates_the_durable_access_used_for_offline_sign_out() {
+    let store = test_exchange_store();
+    let binding = IntentBinding {
+        subject: "alice".into(),
+        server: "chat.example.org".into(),
+        origin: "https://api.chat.example.org".into(),
+        tenant_id: None,
+        fallback_device: Some("DESKTOP".into()),
+    };
+    let mut record = MatrixSignOutIntent::new(binding.clone(), ReplayState::Logout);
+    record.set_access("fallback_access_fixture").unwrap();
+    record.set_refresh("fallback_refresh_fixture").unwrap();
+    store.remember_fallback(EXCHANGE_ISSUER, record).unwrap();
+
+    let mut record = store
+        .load_fallback(EXCHANGE_ISSUER, &binding)
+        .unwrap()
+        .unwrap();
+    record.set_access("fallback_access_successor").unwrap();
+    store.remember_fallback(EXCHANGE_ISSUER, record).unwrap();
+    store.seal_sign_out(EXCHANGE_ISSUER).unwrap();
+    assert!(store
+        .load_fallback(EXCHANGE_ISSUER, &binding)
+        .unwrap()
+        .is_none());
+    let sealed = store.load(EXCHANGE_ISSUER).unwrap().unwrap();
+    assert!(sealed.intents()[0].state == ReplayState::Logout);
+    assert_eq!(
+        sealed.intents()[0].access(),
+        Some("fallback_access_successor")
+    );
+    assert!(sealed.intents()[0].refresh().is_none());
 }

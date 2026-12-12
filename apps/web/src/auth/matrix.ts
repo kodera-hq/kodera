@@ -77,6 +77,7 @@ export interface MatrixSession {
   deviceId: string
   accessToken: string
   refreshToken: string
+  signOutInHost?: boolean
   refresh: (
     refreshToken: string,
     options?: MatrixRefreshOptions
@@ -194,7 +195,7 @@ export function prepareMatrixSessionForSignOut(): () =>
   let captured = activeSession
   let stamp: object | undefined = registrationStamp
   let target =
-    captured === undefined
+    captured === undefined || captured.signOutInHost
       ? undefined
       : { baseUrl: captured.baseUrl, accessToken: captured.accessToken }
   let spent = false
@@ -224,6 +225,7 @@ interface Dependencies {
   consoleOrigin?: string
   sessionStorage?: Storage
   localStorage?: Storage
+  beforeRegister?: (session: MatrixSession) => Promise<void>
 }
 
 const network = (deps: Dependencies): typeof fetch =>
@@ -431,11 +433,6 @@ export async function completeMatrixSignIn(
     return refuse('other-person')
   }
   if (typeof body['refresh_token'] !== 'string') return refuse('not-refreshable')
-  try {
-    local.setItem(deviceKey, device)
-  } catch {
-    // Storage blocked: the next reload adds a device.
-  }
   const baseUrl = pending.baseUrl
   const session: MatrixSession = {
     baseUrl,
@@ -465,6 +462,19 @@ export async function completeMatrixSignIn(
         throw err
       }
     },
+  }
+  if (deps.beforeRegister !== undefined) {
+    try {
+      await deps.beforeRegister(session)
+    } catch {
+      return refuse('refused')
+    }
+    if (sessionGeneration !== generation) return refuse('unexpected-callback')
+  }
+  try {
+    local.setItem(deviceKey, device)
+  } catch {
+    // Storage blocked: the next reload adds a device.
   }
   registerMatrixSession(session)
   return {

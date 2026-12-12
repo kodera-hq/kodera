@@ -1,4 +1,4 @@
-//! Dark storage seam: no caller exchanges or migrates an organisation credential here.
+//! Device-local messaging sessions and sealed sign-out state.
 use super::{os_backend::LocalExchangeBackend, *};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -9,7 +9,7 @@ pub const MAX_EXCHANGE_ENTRY_BYTES: usize = 1600;
 // Also serializes distinct store handles targeting the same local item in this process.
 static EXCHANGE_IO: Mutex<()> = Mutex::new(());
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ExchangeSecret(#[serde(with = "secret_wire")] RedactedSessionSecret);
 mod secret_wire {
     use super::*;
@@ -61,6 +61,10 @@ pub struct ExchangeMatrixSession {
     installation_id: ExchangeSecret,
     access_token: ExchangeSecret,
     refresh_token: ExchangeSecret,
+    #[serde(default, rename = "at", skip_serializing_if = "is_zero")]
+    exchanged_at: u64,
+    #[serde(default, rename = "tenant", skip_serializing_if = "Option::is_none")]
+    tenant_id: Option<String>,
 }
 
 fn deserialize_homeserver_origin<'de, D: serde::Deserializer<'de>>(
@@ -88,6 +92,10 @@ pub struct IssuerExchangeEntry {
     machine_fingerprint: String,
     installation_id: ExchangeSecret,
     sessions: Vec<ExchangeMatrixSession>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    admissions: Vec<MatrixSignOutIntent>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retired: bool,
 }
 macro_rules! redacted {
     ($($t:ty),+) => {$(
@@ -187,11 +195,16 @@ impl ExchangeMatrixSession {
             installation_id: ExchangeSecret(RedactedSessionSecret::new(installation)?),
             access_token: ExchangeSecret(RedactedSessionSecret::new(access)?),
             refresh_token: ExchangeSecret(RedactedSessionSecret::new(refresh)?),
+            exchanged_at: 0,
+            tenant_id: None,
         };
         value.validate(installation, "")?;
         Ok(value)
     }
     fn validate(&self, installation: &str, issuer: &str) -> Result<(), KeychainError> {
+        if self.tenant_id().is_some_and(|id| !valid_tenant_id(id)) {
+            return Err(KeychainError::InvalidOrganisation);
+        }
         validate_docs_host(&self.server_name)
             .map_err(|_| KeychainError::InvalidHomeserverDomain)?;
         if self
@@ -237,6 +250,22 @@ impl ExchangeMatrixSession {
         }
         Ok(())
     }
+    pub(crate) fn bind_exchange(&mut self, tenant: Option<&str>, exchanged_at: u64) {
+        self.tenant_id = tenant.map(str::to_owned);
+        self.exchanged_at = exchanged_at;
+    }
+    pub(crate) fn tenant_id(&self) -> Option<&str> {
+        self.tenant_id.as_deref()
+    }
+    pub(crate) fn exchanged_at(&self) -> u64 {
+        self.exchanged_at
+    }
+    pub(crate) fn subject(&self) -> &str {
+        self.user_id[1..]
+            .split_once(':')
+            .expect("validated user ID")
+            .0
+    }
     pub fn server_name(&self) -> &str {
         &self.server_name
     }
@@ -267,7 +296,19 @@ impl IssuerExchangeEntry {
             issuer: issuer.into(),
             installation_id: ExchangeSecret(RedactedSessionSecret::new(&id)?),
             sessions: Vec::new(),
+            admissions: Vec::new(),
+            retired: false,
         })
+    }
+    pub(crate) fn sessions(&self) -> &[ExchangeMatrixSession] {
+        &self.sessions
+    }
+    pub(crate) fn intents(&self) -> &[MatrixSignOutIntent] {
+        if self.retired {
+            &self.admissions
+        } else {
+            &[]
+        }
     }
     pub fn installation_id(&self) -> &str {
         self.installation_id.0.expose_for_keychain_write()
@@ -282,6 +323,8 @@ impl IssuerExchangeEntry {
             || self.issuer != issuer
             || !installation_valid(self.installation_id())
             || self.sessions.len() > MAX_KEYCHAIN_SLOTS_PER_ORG
+            || self.admissions.len() > MAX_KEYCHAIN_SLOTS_PER_ORG
+            || (self.retired && !self.sessions.is_empty())
         {
             return Err(KeychainError::InvalidInstallation);
         }
@@ -308,6 +351,9 @@ impl IssuerExchangeEntry {
             {
                 return Err(KeychainError::SecretLeakedInMetadata);
             }
+        }
+        for intent in &self.admissions {
+            intent.validate()?;
         }
         let mut keys = std::collections::BTreeSet::new();
         for session in &self.sessions {
@@ -407,6 +453,9 @@ impl IssuerExchangeStore {
         let mut entry = self
             .read(&issuer, &fingerprint)?
             .ok_or(KeychainError::InvalidInstallation)?;
+        if entry.retired {
+            return Err(KeychainError::InvalidInstallation);
+        }
         session.validate(entry.installation_id(), &issuer)?;
         entry
             .sessions
@@ -477,6 +526,10 @@ impl Drop for IssuerExchangeEntry {
         self.machine_fingerprint.zeroize();
     }
 }
+
+mod sign_out;
+use sign_out::is_zero;
+pub(crate) use sign_out::{valid_tenant_id, IntentBinding, MatrixSignOutIntent, ReplayState};
 
 fn serialization_error(error: serde_json::Error) -> KeychainError {
     if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {

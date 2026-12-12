@@ -208,7 +208,10 @@ describe('native desktop OIDC sessions', () => {
     expect(expiring).toHaveBeenCalledTimes(1)
     expect(current.getAccessToken()).toBe('timer-renewed')
     await current.signOut()
-    expect(invoke).toHaveBeenLastCalledWith('desktop_oidc_clear_session', { realm: 'community' })
+    expect(invoke).toHaveBeenLastCalledWith('desktop_oidc_clear_session', {
+      realm: 'community',
+      issuer_origin: 'https://auth.kodera.io',
+    })
     expect(current.getSnapshot().status).toBe('unauthenticated')
     expect(current.getAccessToken()).toBeUndefined()
     expect(current.getExpiresAt()).toBeUndefined()

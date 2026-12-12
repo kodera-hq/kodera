@@ -1,4 +1,5 @@
 {
+  "console.login._.sign-out-finishing": "Finishing sign-out for all workspaces that use this sign-in.",
   "console.login.handoff.a11y-redirecting": "Redirecting.",
   "console.login.handoff.action-continue": "Continue",
   "console.login.handoff.android-return-failed": "Sign-in did not finish in Kodera. Close this tab, return to the Kodera app and try again. If you did not cancel sign-in, check that Kodera can open supported links in your device settings.",

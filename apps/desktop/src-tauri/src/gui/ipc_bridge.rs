@@ -720,8 +720,15 @@ impl DesktopWebViewBridge {
             "desktop_oidc_exchange_loopback"
             | "desktop_oidc_refresh_session"
             | "desktop_oidc_clear_session"
+            | "desktop_matrix_refresh_fallback"
+            | "desktop_matrix_remember_fallback"
+            | "desktop_matrix_sign_out_retry"
+            | "desktop_matrix_sign_out_status"
             | "desktop_matrix_sso_loopback"
             | "desktop_matrix_exchange_session" => {
+                let clear_fence = (cmd_raw == "desktop_oidc_clear_session")
+                    .then(|| self.native_oidc.fence_matrix_clear(json_body))
+                    .flatten();
                 let global_clear = cmd_raw == "desktop_oidc_clear_session"
                     && self.native_oidc.prepare_clear_session(json_body) == Ok(true);
                 if global_clear {
@@ -743,10 +750,11 @@ impl DesktopWebViewBridge {
                 };
                 return Ok(dispatch(NativeIpcTask::Oidc(NativeOidcTask {
                     interactive_slot,
+                    clear_fence,
                     services: self.native_oidc.clone(),
                     policy: self.policy.clone(),
                     command: cmd_raw.to_owned(),
-                    body: json_body.to_owned(),
+                    body: zeroize::Zeroizing::new(json_body.to_owned()),
                     document_id: document_id.to_owned(),
                     request_id: req_id,
                     epoch: self

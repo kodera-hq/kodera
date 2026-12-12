@@ -2464,8 +2464,19 @@ mod native_core_api {
 }
 
 #[test]
-fn messaging_exchange_requires_current_internal_document_authority_and_a_worker() {
-    let command = "desktop_matrix_exchange_session";
+fn messaging_lifecycle_requires_current_internal_document_authority_and_a_worker() {
+    for command in [
+        "desktop_matrix_exchange_session",
+        "desktop_matrix_refresh_fallback",
+        "desktop_matrix_remember_fallback",
+        "desktop_matrix_sign_out_retry",
+        "desktop_matrix_sign_out_status",
+    ] {
+        check_messaging_command_authority(command);
+    }
+}
+
+fn check_messaging_command_authority(command: &str) {
     for dev in [false, true] {
         let mut bridge = DesktopWebViewBridge::new(dev, None);
         bridge.begin_document(7);
@@ -2514,7 +2525,12 @@ fn messaging_exchange_requires_current_internal_document_authority_and_a_worker(
             .unwrap();
         assert!(outcome.eval_scripts.is_empty());
         let outcome = task.unwrap().run();
-        assert!(outcome.eval_scripts[0].contains("disabled"));
+        let expected = if command.starts_with("desktop_matrix_sign_out_") {
+            r#""pending":false"#
+        } else {
+            "matrix_invalid_args"
+        };
+        assert!(outcome.eval_scripts[0].contains(expected));
         assert!(outcome.window_action.is_none());
         bridge.document_capability = None;
         assert_eq!(

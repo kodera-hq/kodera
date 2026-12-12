@@ -6,6 +6,7 @@ import { consumeReturnTo } from '../../auth/return-to'
 import { consumeDesktopWorkspaceCreation } from '../../auth/desktopWorkspaceCreation'
 import { SessionLoading } from '../../app/SessionLoading'
 import { LoginScreen } from './LoginScreen'
+import { DesktopSignOutNotice } from './DesktopSignOutNotice'
 import { shouldRenderCommunityWelcome } from './routes'
 
 // The Community welcome has no callback tokens or entry state to capture. Fetch
@@ -41,12 +42,19 @@ export function LoginRoute() {
     return unsubscribe
   }, [navigate])
   const { org, mode } = useSearch({ from: '/login' })
+  const notice = isDesktopBundledOrigin() ? <DesktopSignOutNotice /> : null
   if (import.meta.env.VITE_AUTH_MODE === 'oidc' && shouldRenderCommunityWelcome(org, mode)) {
     return (
       <Suspense fallback={<SessionLoading />}>
+        {notice}
         <CommunityWelcome />
       </Suspense>
     )
   }
-  return <LoginScreen {...(org === undefined ? {} : { initialSlug: org })} />
+  return (
+    <>
+      {notice}
+      <LoginScreen {...(org === undefined ? {} : { initialSlug: org })} />
+    </>
+  )
 }

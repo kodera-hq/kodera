@@ -1875,7 +1875,19 @@ impl LocalExchangeBackend {
             Some(bytes),
         )?
         .ok_or(KeychainError::BackendFailure)
-        .map(|_| ())
+        .map(|_| ())?;
+        // The interactive macOS command can exit successfully after an individual command
+        // failed. Confirm the item before a caller relies on its durable admission or seal.
+        if self.platform == OsKeychainPlatform::MacOsSecurity
+            && self
+                .read(issuer, fingerprint)?
+                .as_deref()
+                .map(Vec::as_slice)
+                != Some(bytes)
+        {
+            return Err(KeychainError::BackendFailure);
+        }
+        Ok(())
     }
     pub(super) fn delete(&self, issuer: &str, fingerprint: &str) -> Result<(), KeychainError> {
         if self.platform == OsKeychainPlatform::WindowsPasswordVault {

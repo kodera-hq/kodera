@@ -26,6 +26,7 @@ import { authAdapter } from '../../auth/oidc'
 import type { MatrixSession } from '../../auth/matrix'
 import { espaceDevHomeserver, espaceDevServerName, matrixDomain } from '../../config'
 import type { MessageKey } from '../../i18n'
+import { DesktopSignOutNotice } from '../login/DesktopSignOutNotice'
 import { Button } from '../../ui/Button/Button'
 import { InlineAlert } from '../../ui/InlineAlert/InlineAlert'
 import {
@@ -71,14 +72,25 @@ export function espaceSessionFor(serverSlug: string): MatrixSession | undefined 
   return sessionBelongsTo(session, serverSlug, options) ? session : undefined
 }
 
-export function updateEspaceExchangeTarget(serverSlug: string, url?: string | null): void {
+export function updateEspaceExchangeTarget(
+  serverSlug: string,
+  url?: string | null,
+  tenantId?: string
+): void {
   const options = serverNameOptions()
   if (options === undefined || serverSlug.length === 0) return
   const issuer = authAdapter.getSnapshot().user?.identity?.issuer
   const serverName = serverNameFor(serverSlug, options)
   updateDesktopMatrixExchangeTarget(
     serverName,
-    url && issuer ? { issuer, serverName, matrixSessionExchangeUrl: url } : undefined
+    url && issuer
+      ? {
+          issuer,
+          serverName,
+          matrixSessionExchangeUrl: url,
+          ...(tenantId === undefined ? {} : { tenantId }),
+        }
+      : undefined
   )
 }
 
@@ -152,13 +164,17 @@ function currentPath(): string {
 }
 
 /** `serverSlug`: the tenant's slug, from which its homeserver is found (`espaceSessionFor`). */
-export function useOpenEspace(serverSlug: string, matrixSessionExchangeUrl?: string | null) {
+export function useOpenEspace(
+  serverSlug: string,
+  matrixSessionExchangeUrl?: string | null,
+  tenantId?: string
+) {
   const [state, setState] = useState<'idle' | 'opening' | MessageKey>('idle')
   // Set in the click itself: two clicks before React draws « opening » start one sign-in.
   const opening = useRef(false)
   useEffect(
-    () => updateEspaceExchangeTarget(serverSlug, matrixSessionExchangeUrl),
-    [serverSlug, matrixSessionExchangeUrl]
+    () => updateEspaceExchangeTarget(serverSlug, matrixSessionExchangeUrl, tenantId),
+    [serverSlug, matrixSessionExchangeUrl, tenantId]
   )
 
   useEffect(() => {
@@ -208,12 +224,20 @@ export function useOpenEspace(serverSlug: string, matrixSessionExchangeUrl?: str
                 issuer,
                 serverName: serverNameFor(serverSlug, options),
                 matrixSessionExchangeUrl,
+                ...(tenantId === undefined ? {} : { tenantId }),
               },
               async () => (await resolveHomeserver(serverSlug, options)).baseUrl
             )
           } else {
             const { baseUrl } = await resolveHomeserver(serverSlug, options)
-            await signInToMatrixDesktop(baseUrl, returnTo ?? currentPath(), expectedSub)
+            await signInToMatrixDesktop(
+              baseUrl,
+              returnTo ?? currentPath(),
+              expectedSub,
+              undefined,
+              undefined,
+              issuer
+            )
           }
           opening.current = false
           setState('idle')
@@ -230,18 +254,22 @@ export function useOpenEspace(serverSlug: string, matrixSessionExchangeUrl?: str
         await recoverMatrixRealmSignIn(error, expected)
         opening.current = false
         setState(
-          error instanceof DesktopMatrixExchangeRefused && error.problem === 'matrix_access_ended'
-            ? 'console.workspace.live.problem-access-ended'
+          error instanceof DesktopMatrixExchangeRefused &&
+            error.problem === 'matrix_sign_out_pending'
+            ? 'console.login._.sign-out-finishing'
             : error instanceof DesktopMatrixExchangeRefused &&
-                error.problem === 'matrix_rate_limited'
-              ? 'console.workspace.live.problem-try-later'
-              : error instanceof HomeserverUnresolved
-                ? PROBLEM_COPY[error.problem]
-                : 'console.workspace.live.problem-unavailable'
+                error.problem === 'matrix_access_ended'
+              ? 'console.workspace.live.problem-access-ended'
+              : error instanceof DesktopMatrixExchangeRefused &&
+                  error.problem === 'matrix_rate_limited'
+                ? 'console.workspace.live.problem-try-later'
+                : error instanceof HomeserverUnresolved
+                  ? PROBLEM_COPY[error.problem]
+                  : 'console.workspace.live.problem-unavailable'
         )
       }
     },
-    [serverSlug, matrixSessionExchangeUrl]
+    [serverSlug, matrixSessionExchangeUrl, tenantId]
   )
 
   return {
@@ -274,7 +302,15 @@ export function OpenEspaceButton({
 
 export function OpenEspaceProblem({ entry }: { entry: ReturnType<typeof useOpenEspace> }) {
   const { t } = useTranslation()
-  return entry.problem === undefined ? null : (
-    <InlineAlert kind="error">{t(entry.problem)}</InlineAlert>
+  const issuer = authAdapter.getSnapshot().user?.identity?.issuer
+  return (
+    <>
+      {isDesktopBundledOrigin() && issuer !== undefined ? (
+        <DesktopSignOutNotice issuer={issuer} />
+      ) : null}
+      {entry.problem !== undefined && entry.problem !== 'console.login._.sign-out-finishing' ? (
+        <InlineAlert kind="error">{t(entry.problem)}</InlineAlert>
+      ) : null}
+    </>
   )
 }

@@ -2,6 +2,8 @@ import {
   DesktopMatrixExchangeRefused,
   desktopMatrixExchangeSession,
   matrixExchangeOrigin,
+  desktopSignOutPending,
+  desktopFallbackSession,
 } from './desktopMatrixExchange'
 import type { DesktopMatrixExchangeTarget } from './desktopMatrixExchange'
 import { desktopMatrixSsoLoopback, isDesktopBundledOrigin } from './desktopOidc'
@@ -77,7 +79,8 @@ export async function signInToMatrixDesktop(
   returnTo: string,
   expectedSub: string,
   exchangeTarget?: DesktopMatrixExchangeTarget,
-  resolveInteractiveOrigin?: () => Promise<string>
+  resolveInteractiveOrigin?: () => Promise<string>,
+  fallbackIssuer = exchangeTarget?.tenantId === undefined ? undefined : exchangeTarget.issuer
 ): Promise<{ session: MatrixSession; returnTo: string }> {
   if (expectedSub.length === 0) throw new MatrixSignInFailed('other-person')
   let origin = homeserverOrigin(baseUrl)
@@ -173,6 +176,7 @@ export async function signInToMatrixDesktop(
         getMatrixSession() === session && getMatrixRegistrationStamp() === sessionStamp
       const session: MatrixSession = {
         ...bootstrap,
+        signOutInHost: true,
         // An opaque local marker satisfies the store interface; the host owns rotation.
         refreshToken: 'desktop-host-owned',
         refresh: async (_token, options) => {
@@ -216,6 +220,8 @@ export async function signInToMatrixDesktop(
       return { session, returnTo }
     }
   }
+  if (fallbackIssuer !== undefined && (await desktopSignOutPending(fallbackIssuer)))
+    throw new DesktopMatrixExchangeRefused('matrix_sign_out_pending')
   if (resolveInteractiveOrigin !== undefined)
     origin = homeserverOrigin(await resolveInteractiveOrigin())
   const state = randomMatrixState()
@@ -230,7 +236,39 @@ export async function signInToMatrixDesktop(
       storage.getItem(MATRIX_PENDING_KEY) !== serialized
     )
       throw new MatrixSignInFailed('unexpected-callback')
-    return await completeMatrixSignIn(callbackUri, expectedSub, { replaceUrl: () => {} })
+    const issuer = fallbackIssuer
+    return await completeMatrixSignIn(callbackUri, expectedSub, {
+      replaceUrl: () => {},
+      ...(issuer === undefined
+        ? {}
+        : {
+            beforeRegister: async (session: MatrixSession) => {
+              await desktopFallbackSession(issuer, expectedSub, session, true)
+              session.signOutInHost = true
+              session.refreshToken = 'desktop-host-owned'
+              session.refresh = async () => {
+                if (getMatrixSession() !== session) throw new RefreshRefused()
+                let result
+                try {
+                  result = await desktopFallbackSession(issuer, expectedSub, session, false)
+                } catch (error) {
+                  if (String(error).includes('matrix_refused')) throw new RefreshRefused()
+                  throw error
+                }
+                if (
+                  getMatrixSession() !== session ||
+                  typeof result !== 'object' ||
+                  result === null ||
+                  !('access_token' in result) ||
+                  typeof result.access_token !== 'string'
+                )
+                  throw new RefreshRefused()
+                session.accessToken = result.access_token
+                return { accessToken: result.access_token }
+              }
+            },
+          }),
+    })
   } finally {
     if (storage.getItem(MATRIX_PENDING_KEY) === serialized) storage.removeItem(MATRIX_PENDING_KEY)
   }
