@@ -109,3 +109,7 @@ check-first-slice-fault-points: ## G1.4: every fault point has one reach() where
 .PHONY: mutate-first-slice-fault-points
 mutate-first-slice-fault-points: ## Prove each fault-point guard refuses its weakening by its own message, with a control that stays green
 	$(UV) run python dev/mutate_first_slice_fault_points.py
+
+.PHONY: exchange-live
+exchange-live: ## Run the disposable Synapse and Keycloak exchange proofs
+	$(UV) run --locked python -m dev.exchange_live.run --compose "$(COMPOSE)" $(EXCHANGE_LIVE_ARGS)
