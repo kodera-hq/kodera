@@ -7,6 +7,8 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import okio.buffer
+import okio.source
 import java.util.concurrent.CopyOnWriteArrayList
 
 /** The transport's exchange mode, with the exchange and the vault scripted and Matrix answered by a stub. */
@@ -1985,9 +1987,13 @@ class MatrixExchangeTransportTests {
         fun parked() = thread.get()?.state.let { it == Thread.State.TIMED_WAITING || it == Thread.State.WAITING }
         while (System.nanoTime() < deadline && !parked()) Thread.sleep(5)
         Thread.sleep(settle)
-        // A timed wait wakes briefly every few milliseconds: it is parked again right after.
-        while (System.nanoTime() < deadline && !parked()) Thread.sleep(1)
-        assertTrue("the waiter parked", parked())
+        // A timed wait wakes briefly every few milliseconds: it is parked again right after. One sample decides.
+        var observed = false
+        while (System.nanoTime() < deadline) {
+            if (parked()) { observed = true; break }
+            Thread.sleep(1)
+        }
+        assertTrue("the waiter parked", observed)
     }
 
     /**
@@ -2177,5 +2183,192 @@ class MatrixExchangeTransportTests {
                 f.requests.count { it.endsWith("/sync Bearer syt-rot") })
             assertEquals(1, f.refreshBodies.size)
         }
+    }
+
+    // ---- Round 12 ----
+
+    /**
+     * Switched off, with no shared spend record: a sibling rotated the row from `syt-old/syr-old` to `syt-rot/syr-rot`
+     * and its flight ended, while this transport (which still holds `syt-old`) had already refused `syt-rot`. The row
+     * no longer holds the held session, so `syr-old` is never sent again; with no usable replacement, it signs in.
+     */
+    @Test fun aLateTransportNeverResendsARotatedTokenWhenItRefusedTheRowsReplacement() {
+        Fixture().use { f ->
+            f.legacySave = { bytes -> f.legacySaved += bytes; f.legacyStored = PersistedMatrixSession.decodeVaultBytes(bytes); true }
+            val late = f.newTransport(exchanged = false, strip = realmStrip(f))
+            // The late transport once held `syt-rot` and refused it: its `/refresh` answer was unusable.
+            f.legacyStored = session("syt-rot", refresh = "syr-b", server = orgServer)
+            assertEquals("s-syt-rot", late.syncWorkspaceLegacy())
+            f.refusedTokens = setOf("syt-rot")
+            f.refreshReply = unusableRotation
+            assertEquals(MatrixClientError.PROTOCOL_VIOLATION, f.failure { late.syncWorkspaceLegacy() })
+            // It then holds `syt-old/syr-old` from the row.
+            f.refusedTokens = emptySet()
+            f.legacyStored = session("syt-old", refresh = "syr-old", server = orgServer)
+            assertEquals("s-syt-old", late.syncWorkspaceLegacy())
+            // A sibling rotates `syt-old/syr-old` to `syt-rot/syr-rot`; its flight is over before the late `401`.
+            val sibling = f.newTransport(exchanged = false, strip = realmStrip(f))
+            assertEquals("s-syt-old", sibling.syncWorkspaceLegacy())
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = rotated
+            assertEquals("s-syt-rot", sibling.syncWorkspaceLegacy())
+            assertEquals("syt-rot", f.legacyStored?.accessToken)
+            val refreshesBefore = f.refreshBodies.toList()
+            assertEquals(MatrixClientError.SSO_CALLBACK_UNAVAILABLE, f.failure { late.syncWorkspaceLegacy() })
+            assertEquals("no /refresh is sent for syr-old again", refreshesBefore, f.refreshBodies.toList())
+            assertEquals(1, f.refreshBodies.count { "syr-old" in it })
+            assertEquals("the late transport signs in again", 1, f.ssoRequests.size)
+        }
+    }
+
+    /**
+     * Switched off, the member leaves (the channel's fence closes) while a sibling's rotation is being adopted, on the
+     * waiter path and on the saved-row path. The adoption is atomic with the fence: the close waits until the session
+     * announcement completed, so whatever was announced is in place before the sign-out ends; nothing is sent after.
+     */
+    @Test fun aFenceClosedDuringAnAdoptionWaitsForItsAnnouncement() {
+        for (path in listOf("waiter", "row")) Fixture().use { f ->
+            f.legacyStored = session("syt-old", refresh = "syr-old", server = orgServer)
+            f.legacySave = { bytes -> f.legacySaved += bytes; f.legacyStored = PersistedMatrixSession.decodeVaultBytes(bytes); true }
+            val channel = SessionFence()
+            val announced = java.util.concurrent.atomic.AtomicBoolean(false)
+            val announcedBeforeCloseReturned = java.util.concurrent.atomic.AtomicReference<Boolean>()
+            val closer = java.util.concurrent.atomic.AtomicReference<Thread>()
+            val calls = java.util.concurrent.atomic.AtomicInteger()
+            val first = f.newTransport(exchanged = false, strip = realmStrip(f))
+            val second = f.newTransport(channel, exchanged = false, strip = realmStrip(f), established = { established ->
+                if (established.accessToken == "syt-rot") {
+                    calls.incrementAndGet()
+                    // The member leaves while the session is being announced.
+                    closer.set(Thread { channel.invalidate(); announcedBeforeCloseReturned.set(announced.get()) }.also { it.start() })
+                    Thread.sleep(150)
+                    announced.set(true)
+                }
+            })
+            assertEquals("s-syt-old", first.syncWorkspaceLegacy())
+            assertEquals("s-syt-old", second.syncWorkspaceLegacy())
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = rotated
+            val two: java.util.concurrent.Future<String>
+            if (path == "waiter") {
+                val entered = java.util.concurrent.CountDownLatch(1)
+                val release = java.util.concurrent.CountDownLatch(1)
+                f.onRefresh = { entered.countDown(); release.await(10, java.util.concurrent.TimeUnit.SECONDS) }
+                val one = async { first.syncWorkspaceLegacy() }
+                val waiter = java.util.concurrent.atomic.AtomicReference<Thread>()
+                try {
+                    assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                    two = async { waiter.set(Thread.currentThread()); second.syncWorkspaceLegacy() }
+                    awaitParked(waiter)
+                } finally {
+                    release.countDown()
+                }
+                assertEquals(path, "s-syt-rot", outcomeOf(one))
+            } else {
+                val late = java.util.concurrent.atomic.AtomicReference<Thread>()
+                val held = java.util.concurrent.CountDownLatch(1)
+                val release = java.util.concurrent.CountDownLatch(1)
+                f.onSync = { bearer ->
+                    if (Thread.currentThread() === late.get() && bearer == "syt-old") {
+                        held.countDown(); release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                }
+                two = async { late.set(Thread.currentThread()); second.syncWorkspaceLegacy() }
+                try {
+                    assertTrue(held.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                    assertEquals(path, "s-syt-rot", first.syncWorkspaceLegacy())
+                } finally {
+                    release.countDown()
+                }
+            }
+            assertEquals(path, MatrixClientError.SIGNED_OUT, outcomeOf(two))
+            closer.get()!!.join(10_000)
+            assertEquals("$path: announced once", 1, calls.get())
+            assertEquals("$path: the close returned only once the announcement completed", true, announcedBeforeCloseReturned.get())
+            assertEquals("$path: only the owner synced with the rotation", 1, f.requests.count { it.endsWith("/sync Bearer syt-rot") })
+            assertEquals(1, f.refreshBodies.size)
+        }
+    }
+
+    /**
+     * Switched off, the channel's fence closes before the late transport adopts the saved rotation (as it reads the
+     * row): the adoption refuses with [MatrixClientError.SIGNED_OUT], announces nothing, and sends nothing more.
+     */
+    @Test fun aFenceClosedBeforeTheAdoptionAnnouncesNothing() {
+        Fixture().use { f ->
+            f.legacyStored = session("syt-old", refresh = "syr-old", server = orgServer)
+            f.legacySave = { bytes -> f.legacySaved += bytes; f.legacyStored = PersistedMatrixSession.decodeVaultBytes(bytes); true }
+            val channel = SessionFence()
+            val established = CopyOnWriteArrayList<String>()
+            val first = f.newTransport(exchanged = false, strip = realmStrip(f))
+            val second = f.newTransport(channel, exchanged = false, strip = realmStrip(f), established = { established += it.accessToken })
+            assertEquals("s-syt-old", first.syncWorkspaceLegacy())
+            assertEquals("s-syt-old", second.syncWorkspaceLegacy())
+            established.clear()
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = rotated
+            assertEquals("s-syt-rot", first.syncWorkspaceLegacy())
+            val late = java.util.concurrent.atomic.AtomicReference<Thread>()
+            val load = f.legacyLoad
+            f.legacyLoad = { if (Thread.currentThread() === late.get()) channel.invalidate(); load() }
+            val two = async { late.set(Thread.currentThread()); second.syncWorkspaceLegacy() }
+            assertEquals(MatrixClientError.SIGNED_OUT, outcomeOf(two))
+            assertTrue("nothing announced", established.isEmpty())
+            assertEquals(1, f.requests.count { it.endsWith("/sync Bearer syt-rot") })
+            assertEquals(1, f.refreshBodies.size)
+        }
+    }
+
+    /**
+     * `/refresh` answers `200` and the fence closes while its body is still being read (the read is paused mid-body
+     * until the close returned, then the rest arrives): the call is [MatrixClientError.SIGNED_OUT] and the issued
+     * access token is handed over to be logged out, never returned as a usable rotation.
+     */
+    @Test fun aFenceClosedMidBodyHandsTheRotationOverDeterministically() {
+        val requester = CoreRequester("https://core.test", LoopbackPolicy.REFUSE, FakeTokens())
+        val fence = SessionFence()
+        val midBody = java.util.concurrent.CountDownLatch(1)
+        val resume = java.util.concurrent.CountDownLatch(1)
+        val chunks = listOf("""{"access_token":"syt-rot",""", """"refresh_token":"syr-rot"}""").map { it.toByteArray() }
+        val body = object : java.io.InputStream() {
+            private var next = 0
+            private var current = java.io.ByteArrayInputStream(ByteArray(0))
+            override fun read(): Int {
+                val one = ByteArray(1)
+                return if (read(one, 0, 1) < 0) -1 else one[0].toInt() and 0xff
+            }
+            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                if (current.available() == 0) {
+                    if (next == chunks.size) return -1
+                    if (next == 1) { midBody.countDown(); check(resume.await(10, java.util.concurrent.TimeUnit.SECONDS)) }
+                    current = java.io.ByteArrayInputStream(chunks[next++])
+                }
+                return current.read(b, off, len)
+            }
+        }
+        val interceptor = okhttp3.Interceptor { chain ->
+            okhttp3.Response.Builder().request(chain.request()).protocol(okhttp3.Protocol.HTTP_1_1).code(200).message("OK")
+                .body(object : okhttp3.ResponseBody() {
+                    private val source = body.source().buffer()
+                    override fun contentType(): okhttp3.MediaType? = null
+                    override fun contentLength(): Long = -1L
+                    override fun source(): okio.BufferedSource = source
+                }).build()
+        }
+        val client = MatrixRoomClient(requester, LoopbackPolicy.REFUSE, interceptor, fence)
+        try {
+            val discarded = CopyOnWriteArrayList<String>()
+            val closer = Thread {
+                check(midBody.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                fence.invalidate()
+                resume.countDown()
+            }.also { it.start() }
+            val error = assertThrows(MatrixClientException::class.java) {
+                client.refreshSession("https://$orgServer", "syr-old", discardRotation = { discarded += it })
+            }.reason
+            closer.join(10_000)
+            assertEquals(MatrixClientError.SIGNED_OUT, error)
+            assertEquals(listOf("syt-rot"), discarded.toList())
+        } finally { client.close(); requester.close() }
     }
 }

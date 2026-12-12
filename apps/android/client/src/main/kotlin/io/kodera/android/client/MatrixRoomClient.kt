@@ -100,6 +100,16 @@ class SessionFence {
         }
     }
 
+    /**
+     * Runs [block] holding this fence's lock, refusing with `SIGNED_OUT` once it is invalidated: [invalidate] never
+     * returns while [block] runs, so whatever [block] publishes is in place before the sign-out it races with ends.
+     * [block] must never invalidate a fence itself.
+     */
+    fun <T> runIfActive(block: () -> T): T = synchronized(lock) {
+        if (invalidated) throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+        block()
+    }
+
     fun registerCancellation(handler: () -> Unit): Long? {
         var runImmediately = false
         val token = synchronized(lock) {
@@ -468,6 +478,16 @@ class MatrixRoomClient private constructor(
     )
 
     internal val isFenceInvalidated: Boolean get() = fence.isInvalidated
+
+    /**
+     * Runs [block] while this client's fence (and [extra], when given) is still active, holding both fence locks.
+     * Locks are always taken by ascending immutable [SessionFence.generation], so two callers never deadlock.
+     */
+    internal fun <T> runIfFenceActive(extra: SessionFence? = null, block: () -> T): T {
+        val other = extra?.takeIf { it !== fence } ?: return fence.runIfActive(block)
+        val (first, second) = if (fence.generation <= other.generation) fence to other else other to fence
+        return first.runIfActive { second.runIfActive(block) }
+    }
 
     override fun close() {
         fence.invalidate()
@@ -2583,7 +2603,7 @@ class MatrixChannelConversationTransport private constructor(
                 // No flight in the air: one that ended already saved its outcome (its entry goes only after the
                 // save), so the row is read here before anything is sent.
                 stored = storedLegacyRow(strategy)
-                if (legacyRefreshIsUnsendable(current, rawRefresh, stored, expectedSub)) return@synchronized null
+                if (legacyRefreshIsUnsendable(current, rawRefresh, stored)) return@synchronized null
                 LegacyRefreshFlight().also { legacyRefreshFlights[key] = it; mine = true }
             }
             if (existing == null) {
@@ -2591,8 +2611,7 @@ class MatrixChannelConversationTransport private constructor(
                 synchronized(stateLock) { refusedLegacyTokens += current.accessToken }
                 // Spent with nothing kept in its place: the member signs in again.
                 if (replacement == null) break
-                checkLegacyFences(syncFence)
-                adoptLegacy(strategy, withoutSpentRefresh(replacement))
+                adoptLegacy(strategy, withoutSpentRefresh(replacement), syncFence)
                 return block(replacement.homeserverOrigin, replacement.accessToken, syncFence, null)
             }
             if (mine) { flight = existing; flightKey = key; refreshToken = rawRefresh; break }
@@ -2601,7 +2620,7 @@ class MatrixChannelConversationTransport private constructor(
             checkLegacyFences(syncFence)
             existing.kept?.takeIf { it.serverName == current.serverName && it.userId == current.userId }?.let { kept ->
                 synchronized(stateLock) { refusedLegacyTokens += current.accessToken }
-                adoptLegacy(strategy, kept)
+                adoptLegacy(strategy, kept, syncFence)
                 return block(kept.homeserverOrigin, kept.accessToken, syncFence, null)
             }
             if (!existing.spent) throw MatrixClientException(existing.failure ?: MatrixClientError.TRANSPORT)
@@ -2627,7 +2646,7 @@ class MatrixChannelConversationTransport private constructor(
             }
         }
         if (kept != null) {
-            adoptLegacy(strategy, kept)
+            adoptLegacy(strategy, kept, syncFence)
             return block(kept.homeserverOrigin, kept.accessToken, syncFence, null)
         }
         // No refresh token left, or Matrix refused it: the member signs in again.
@@ -2639,7 +2658,8 @@ class MatrixChannelConversationTransport private constructor(
             ssoAuthorizer = strategy.ssoAuthorizer,
         )
         keepSignInOrLogOut(strategy, authenticated)
-        adoptLegacy(strategy, authenticated)
+        // A fresh sign-in belongs to no sync cycle: only this transport's fence gates its adoption.
+        adoptLegacy(strategy, authenticated, null)
         return block(authenticated.homeserverOrigin, authenticated.accessToken, null, null)
     }
 
@@ -2747,20 +2767,19 @@ class MatrixChannelConversationTransport private constructor(
     }.getOrNull()
 
     /**
-     * Whether [current]'s [rawRefresh] must not be sent, with no flight in the air for it: it was spent (here, by a
-     * sibling transport, or in the row, which no longer holds it), or the row already holds a newer usable session
-     * for the same account (adopted instead). A row that cannot be read leaves only what this process knows.
+     * Whether [current]'s [rawRefresh] must not be sent, with no flight in the air for it: it was spent (here, or by
+     * a sibling transport), or the row no longer holds [current]'s exact access and refresh tokens, whatever holds
+     * it now (a usable replacement is adopted by the caller; a refused one means a sign-in). A row that cannot be
+     * read leaves only what this process knows.
      */
     private fun legacyRefreshIsUnsendable(
         current: PersistedMatrixSession,
         rawRefresh: String,
         stored: PersistedMatrixSession?,
-        expectedSub: String,
     ): Boolean {
         if (withoutSpentRefresh(current).refreshToken == null) return true
         if (stored == null) return false
-        if (stored.accessToken == current.accessToken) return stored.refreshToken != rawRefresh
-        return usableLegacyReplacement(current, rawRefresh, stored, expectedSub)
+        return stored.refreshToken != rawRefresh || stored.accessToken != current.accessToken
     }
 
     /** [stored] replaced [current] in the row for the same member, without its refresh token, and is not refused. */
@@ -2776,13 +2795,24 @@ class MatrixChannelConversationTransport private constructor(
             synchronized(stateLock) { stored.accessToken !in refusedLegacyTokens } &&
             (authStrategy as? AuthStrategy.SsoVault)?.spentRefreshTokens?.isSpent(stored.accessToken) != true
 
-    private fun adoptLegacy(strategy: AuthStrategy.SsoVault, session: PersistedMatrixSession) {
-        synchronized(stateLock) {
-            cachedSession = session
-            cachedHomeserverOrigin = session.homeserverOrigin
-            currentOwnUserId = session.userId
+    /**
+     * Caches and publishes [session] only while this transport's fence and [syncFence] are active, holding their
+     * locks (then [stateLock]): a sign-out racing it either waits until the session is published, or the adoption
+     * throws `SIGNED_OUT` with nothing cached or published.
+     */
+    private fun adoptLegacy(
+        strategy: AuthStrategy.SsoVault,
+        session: PersistedMatrixSession,
+        syncFence: SessionFence?,
+    ) {
+        roomClient.runIfFenceActive(syncFence) {
+            synchronized(stateLock) {
+                cachedSession = session
+                cachedHomeserverOrigin = session.homeserverOrigin
+                currentOwnUserId = session.userId
+            }
+            strategy.onSessionEstablished?.invoke(session)
         }
-        strategy.onSessionEstablished?.invoke(session)
     }
 
     /**
