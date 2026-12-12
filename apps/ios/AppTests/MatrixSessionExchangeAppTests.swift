@@ -1630,7 +1630,7 @@ extension MatrixSessionExchangeAppTests {
         XCTAssertEqual(harness.model.workspaceMessages, .failed(.accessEnded))
         XCTAssertEqual(accounts.state(key), .removalPending, "a refused removal is held back, never forgotten")
         XCTAssertTrue(accounts.isPersisted)
-        XCTAssertTrue(try store.load().contains(key), "and kept across a relaunch")
+        try assertOwedSlotKept(store, key: key, binding: atelier)
         XCTAssertEqual(try vault.open(atelier).session?.accessToken, "mat_exchanged", "the row is still stored")
 
         // The next untapped start is refused, and retries the removal first.
@@ -1746,6 +1746,22 @@ extension MatrixSessionExchangeAppTests {
         XCTAssertNil(refused.generation)
     }
 
+    /// The unkept row's removal is kept across a relaunch for its own vault slot alone (the organisation and
+    /// installation of `binding`), never as the whole account's.
+    private func assertOwedSlotKept(_ store: some MatrixAccessEndedStore, key: String, binding: SessionVaultBinding,
+                                    file: StaticString = #filePath, line: UInt = #line) throws {
+        XCTAssertEqual(MatrixAccessEndedAccounts(store: store).state(key), .removalPending, "kept across a relaunch",
+                       file: file, line: line)
+        // The installation half of the slot is the app's own (minted at sign-in), not the fixture binding's.
+        let entries = try store.load().map { try JSONDecoder().decode([String].self, from: Data($0.utf8)) }
+        XCTAssertEqual(entries.map { Array($0.prefix(3)) }, [[binding.issuer, binding.account.serverName,
+                                                              binding.account.userId]],
+                       "one entry, for this account", file: file, line: line)
+        XCTAssertEqual(entries.first?.count, 4, "a slot's entry, never the whole account's", file: file, line: line)
+        XCTAssertEqual(entries.first?.last?.split(separator: "\n").first.map(String.init), binding.organisationId,
+                       "this organisation's slot", file: file, line: line)
+    }
+
     func testAnUnkeptRowWhoseRecordWasRepairedBeforeItsRemovalStartedIsHeldBackUntilItIsRemoved() async throws {
         let store = ScriptedEndedStore()
         let (atelier, key) = try atelierKey()
@@ -1771,7 +1787,7 @@ extension MatrixSessionExchangeAppTests {
         XCTAssertFalse(removed)
         XCTAssertEqual(accounts.state(key), .removalPending, "the unkept row is held back, never forgotten")
         XCTAssertTrue(accounts.isPersisted)
-        XCTAssertTrue(try store.load().contains(key), "and kept across a relaunch")
+        try assertOwedSlotKept(store, key: key, binding: atelier)
         XCTAssertEqual(try harness.vault.open(atelier).session?.accessToken, "mat_exchanged", "the row is still stored")
 
         // The next untapped start is refused, and removes the row first; nothing is synced with it.

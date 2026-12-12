@@ -1283,6 +1283,16 @@ final class AppSessionModel: ObservableObject {
         "\(binding.organisationId)\n\(binding.deviceId)"
     }
 
+    /// The binding of the vault row `slot` names (`vaultSlotKey`) on `binding`'s account: the row a pending
+    /// removal owes, whichever organisation's transport retries it. `nil` for a slot that names no row (an
+    /// organisation ID never holds a line break): nothing is removed, and the removal stays pending.
+    private nonisolated static func owedBinding(_ binding: SessionVaultBinding, slot: String) -> SessionVaultBinding? {
+        let parts = slot.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
+        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
+        return SessionVaultBinding(issuer: binding.issuer, account: binding.account, organisationId: parts[0],
+                                   deviceId: parts[1])
+    }
+
     /// Removes the stored session of an account whose access ended, for the removal that started at
     /// `generation`. `false` when the Keychain refused the removal, the session already ended, or that removal
     /// is no longer the account's current one (checked under the vault lock, right before anything is removed:
@@ -1593,25 +1603,23 @@ final class AppSessionModel: ObservableObject {
                 guard let binding = box.binding else { return false }
                 let stored: PersistedMatrixSession
                 do { stored = try PersistedMatrixSession.decodeVaultData(plaintext) } catch { throw .protocolViolation }
-                let key = Self.accountKey(binding), slot = Self.vaultSlotKey(binding)
+                let key = Self.accountKey(binding)
                 do {
                     // Checked under the vault lock, on entry and right before the write. With the exchange wired,
                     // a caller that gave up while waiting for the lock stores nothing, and neither does one whose
                     // account heard a `403` meanwhile: the transport logs the session out.
-                    // `onSaved` (a tapped try's recovery) runs under the same lock, right after the write, and
-                    // so does the record of the device and token now stored: a sibling's losing session on
-                    // that device is then never logged out over it, `403` or not. Stored while the record is
-                    // unconfirmed, that row is marked unkept in the same step: no reader restores it.
+                    // `onSaved` runs under the same lock, right after the write: the transport's `recordStored`
+                    // then tries a tapped try's recovery and records the device and token now stored, as one
+                    // step of the record. A sibling's losing session on that device is then never logged out
+                    // over it, `403` or not. Stored while the record is unconfirmed, or by an ended account's
+                    // try whose recovery did not commit, that row is marked unkept in that same step: no
+                    // reader restores it, whatever repairs the record afterwards.
                     // Nothing is stored onto a device whose logout is in flight (a sibling's losing session):
                     // that logout would end the stored session too.
                     return try vault.sealIfActive(plaintext, binding: binding, isActive: {
                         !fence.isInvalidated && !(exchangeWired && Task.isCancelled) && admissionHolds()
                             && !endedAccounts.hasActiveDeviceLogout(key, deviceId: stored.deviceId)
-                    }, onSaved: {
-                        onSaved()
-                        endedAccounts.sessionStored(key, slot: slot, deviceId: stored.deviceId,
-                                                    accessToken: stored.accessToken)
-                    })
+                    }, onSaved: onSaved)
                 } catch {
                     throw MatrixClientFailure.protocolViolation
                 }
@@ -1637,9 +1645,18 @@ final class AppSessionModel: ObservableObject {
                 guard let binding = box.binding else {
                     return MatrixAccountAdmission(generation: 0, memberTapped: memberTapped)
                 }
-                return endedAccounts.admission(Self.accountKey(binding), memberTapped: memberTapped) { generation in
-                    Self.removeEndedSession(vault, binding: binding, fence: accountFence, endedAccounts: endedAccounts,
-                                            generation: generation)
+                // A removal owed by a slot removes that slot's row, whichever organisation's transport retries it:
+                // never this transport's own row in its place.
+                return endedAccounts.admission(Self.accountKey(binding), memberTapped: memberTapped) { generation, owed in
+                    let target: SessionVaultBinding
+                    if let owed {
+                        guard let owedBinding = Self.owedBinding(binding, slot: owed) else { return false }
+                        target = owedBinding
+                    } else {
+                        target = binding
+                    }
+                    return Self.removeEndedSession(vault, binding: target, fence: accountFence,
+                                                   endedAccounts: endedAccounts, generation: generation)
                 }
             },
             admissionCurrent: { admission in
@@ -1704,6 +1721,14 @@ final class AppSessionModel: ObservableObject {
             markUnkept: { accessToken in
                 guard let binding = box.binding else { return }
                 endedAccounts.markUnkeptStoredSession(Self.accountKey(binding), accessToken: accessToken)
+            },
+            recordStored: { _, _, deviceId, accessToken, recovering in
+                // Under the vault lock, in the seal's `onSaved`: the recovery, the slot's record and the unkept
+                // mark of a row whose ended account did not recover, as one step of the record.
+                guard let binding = box.binding else { return nil }
+                return endedAccounts.recoverAndStoreSession(Self.accountKey(binding), slot: Self.vaultSlotKey(binding),
+                                                            deviceId: deviceId, accessToken: accessToken,
+                                                            recovering: recovering)
             },
             beginPresentation: { admission, lease in
                 guard let binding = box.binding else { return true }

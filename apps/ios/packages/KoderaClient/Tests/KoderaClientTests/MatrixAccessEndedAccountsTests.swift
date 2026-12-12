@@ -673,6 +673,135 @@ extension MatrixAccessEndedAccountsTests {
         XCTAssertFalse(accounts.wasSupersededByRecovery(account, admission: afterWipe, deviceId: Self.device,
                                                         accessToken: "mat_a"))
     }
+
+    // MARK: Slot-scoped pending removals
+
+    private static let slotA = "00000000-0000-4000-8000-00000000000a\nINSTALL"
+    private static let slotB = "00000000-0000-4000-8000-00000000000b\nINSTALL"
+    private static let slotC = "00000000-0000-4000-8000-00000000000c\nINSTALL"
+
+    /// A stores an unkept row in its slot and its removal fails: only that slot is owed.
+    private func owe(_ accounts: MatrixAccessEndedAccounts, _ account: String, slot: String, token: String) {
+        accounts.sessionStored(account, slot: slot, deviceId: Self.device, accessToken: token)
+        accounts.markUnkeptStoredSession(account, accessToken: token)
+        XCTAssertTrue(accounts.recordUnkeptRemovalFailed(account, generation: accounts.generation(account),
+                                                         accessToken: token, slot: slot) { true })
+    }
+
+    func testOwedSlotsArePersistedApartAndARelaunchRemovesOnlyThoseRows() throws {
+        let store = FlakyEndedStore()
+        let account = key(issuerA)
+        let accounts = MatrixAccessEndedAccounts(store: store)
+        accounts.sessionStored(account, slot: Self.slotB, deviceId: Self.device, accessToken: "mat_b")
+        owe(accounts, account, slot: Self.slotA, token: "mat_a")
+        // A second slot's failure is recorded too, although the account is already pending.
+        owe(accounts, account, slot: Self.slotC, token: "mat_c")
+        XCTAssertEqual(accounts.state(account), .removalPending)
+        XCTAssertEqual(store.keys, [MatrixAccessEndedAccounts.slotEntry(account, slot: Self.slotA),
+                                    MatrixAccessEndedAccounts.slotEntry(account, slot: Self.slotC)])
+        let parts = try JSONDecoder().decode([String].self, from: Data(XCTUnwrap(store.keys.first).utf8))
+        XCTAssertEqual(parts.count, 4, "issuer, server name, user ID and slot")
+        XCTAssertEqual(MatrixAccessEndedAccounts.issuerOfEntry(try XCTUnwrap(store.keys.first)), issuerA)
+
+        // Relaunch: C's row is still refused once; A's goes, and only C stays owed.
+        let relaunched = MatrixAccessEndedAccounts(store: store)
+        var asked: [String?] = []
+        XCTAssertNil(relaunched.admission(account, memberTapped: true) { _, slot in
+            asked.append(slot)
+            return slot != Self.slotC
+        })
+        XCTAssertEqual(asked, [Self.slotA, Self.slotC], "never the sibling's slot, never the whole account")
+        XCTAssertEqual(relaunched.state(account), .removalPending)
+        XCTAssertEqual(store.keys, [MatrixAccessEndedAccounts.slotEntry(account, slot: Self.slotC)])
+        asked = []
+        let admission = try XCTUnwrap(relaunched.admission(account, memberTapped: true) { _, slot in
+            asked.append(slot)
+            return true
+        })
+        XCTAssertEqual(asked, [Self.slotC])
+        XCTAssertTrue(admission.wasEnded)
+        XCTAssertEqual(relaunched.state(account), .ended)
+        XCTAssertEqual(store.keys, [])
+    }
+
+    func testAWholeAccountRemovalTakesPrecedenceOverOwedSlotsAndLegacyKeysStayWhole() throws {
+        let store = FlakyEndedStore()
+        let account = key(issuerA)
+        let accounts = MatrixAccessEndedAccounts(store: store)
+        owe(accounts, account, slot: Self.slotA, token: "mat_a")
+        // A `403` then ends every session of the account: every row goes, whichever slot.
+        XCTAssertFalse(accounts.end(account) { _ in false })
+        XCTAssertEqual(store.keys, [account])
+        var asked: [String?] = []
+        _ = MatrixAccessEndedAccounts(store: store).admission(account, memberTapped: false) { _, slot in
+            asked.append(slot)
+            return false
+        }
+        XCTAssertEqual(asked, [nil])
+        // A second slot failing under it never narrows it.
+        accounts.sessionStored(account, slot: Self.slotC, deviceId: Self.device, accessToken: "mat_c")
+        XCTAssertFalse(accounts.recordUnkeptRemovalFailed(account, generation: accounts.generation(account),
+                                                          accessToken: "mat_c", slot: Self.slotC) { true })
+        XCTAssertEqual(store.keys, [account])
+        // A legacy newline-joined key is the whole account's too.
+        let legacy = FlakyEndedStore()
+        legacy.keys = ["\(issuerA)\natelier.kodera.test\n@member:atelier.kodera.test"]
+        asked = []
+        _ = MatrixAccessEndedAccounts(store: legacy).admission(account, memberTapped: false) { _, slot in
+            asked.append(slot)
+            return true
+        }
+        XCTAssertEqual(asked, [nil])
+        // A sign-out of the issuer drops the owed slots with the rest.
+        let wiped = FlakyEndedStore()
+        let both = MatrixAccessEndedAccounts(store: wiped)
+        owe(both, account, slot: Self.slotA, token: "mat_a")
+        owe(both, key(issuerB), slot: Self.slotB, token: "mat_b")
+        XCTAssertTrue(both.vaultWiped(issuer: issuerA))
+        XCTAssertEqual(wiped.keys, [MatrixAccessEndedAccounts.slotEntry(key(issuerB), slot: Self.slotB)])
+    }
+
+    func testCompletingAnOwedSlotsRemovalKeepsEverySiblingSlotProtectedFromALogout() throws {
+        let accounts = MatrixAccessEndedAccounts(store: FlakyEndedStore())
+        let account = key(issuerA)
+        let before = try XCTUnwrap(accounts.admission(account, memberTapped: false) { _ in true })
+        // B's row (D, mat_b) is in its own slot; A's unkept row's removal fails and is owed.
+        accounts.sessionStored(account, slot: Self.slotB, deviceId: Self.device, accessToken: "mat_b")
+        owe(accounts, account, slot: Self.slotA, token: "mat_a")
+        // The retry removes A's slot only; B's slot stays recorded.
+        let tapped = try XCTUnwrap(accounts.admission(account, memberTapped: true) { _, slot in slot == Self.slotA })
+        XCTAssertEqual(accounts.state(account), .ended)
+        // A's tapped try recovers on another device E, in A's slot.
+        XCTAssertNotNil(accounts.recoverAndStoreSession(account, slot: Self.slotA, deviceId: "KDREEEEEEEEEEEE",
+                                                        accessToken: "mat_e", recovering: tapped))
+        XCTAssertNil(accounts.state(account))
+        // A delayed malformed answer from before names D: B's device is never logged out.
+        XCTAssertNil(accounts.beginDeviceLogout(account, deviceId: Self.device, admission: before, accessToken: "mat_x"),
+                     "B's row on D is still in the vault")
+        XCTAssertFalse(accounts.hasActiveDeviceLogout(account, deviceId: Self.device))
+    }
+
+    func testAnEndedAccountsWriteWhoseRecoveryDidNotCommitIsMarkedUnkeptInTheSameStep() throws {
+        let store = FlakyEndedStore()
+        let accounts = MatrixAccessEndedAccounts(store: store)
+        let account = key(issuerA)
+        accounts.record(account, removed: true)
+        let a = try XCTUnwrap(accounts.admission(account, memberTapped: true) { _ in true })
+        let b = try XCTUnwrap(accounts.admission(account, memberTapped: true) { _ in true })
+        // B recovers first; A's write then finds a healthy record but loses its recovery.
+        XCTAssertNotNil(accounts.recoverAndStoreSession(account, slot: Self.slotB, deviceId: Self.device,
+                                                        accessToken: "mat_b", recovering: b))
+        XCTAssertTrue(accounts.isPersisted)
+        XCTAssertNil(accounts.recoverAndStoreSession(account, slot: Self.slotA, deviceId: Self.device,
+                                                     accessToken: "mat_a", recovering: a))
+        XCTAssertTrue(accounts.isUnkeptStoredSession(account, accessToken: "mat_a"), "never restorable")
+        XCTAssertFalse(accounts.isUnkeptStoredSession(account, accessToken: "mat_b"))
+        // A write on a clear account asks no recovery and is kept as before.
+        let clear = try XCTUnwrap(accounts.admission(account, memberTapped: false) { _ in true })
+        XCTAssertNil(accounts.recoverAndStoreSession(account, slot: Self.slotC, deviceId: Self.device,
+                                                     accessToken: "mat_c", recovering: clear))
+        XCTAssertFalse(accounts.isUnkeptStoredSession(account, accessToken: "mat_c"))
+    }
 }
 
 /// A record whose next reads or writes fail, as many times as asked.

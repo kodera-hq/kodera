@@ -511,12 +511,9 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
                 calls.save(data, slot: slot)
                 calls.takeAfterWrite()?()
                 if calls.runsOnSaved {
+                    // As the app's vault does under its lock: the transport's `recordStored` tries the recovery
+                    // and records the device and token now stored, as one step.
                     onSaved()
-                    // As the app's vault does under its lock: the device and token now stored.
-                    if let stored = try? PersistedMatrixSession.decodeVaultData(data) {
-                        calls.ended.sessionStored(Self.userId, slot: slot, deviceId: stored.deviceId,
-                                                  accessToken: stored.accessToken)
-                    }
                 }
                 calls.takeAfterSaved()?()
                 return true
@@ -539,8 +536,9 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
                 return ended.generation
             },
             admitAccount: { tapped in
-                calls.ended.admission(Self.userId, memberTapped: tapped) { _ in
-                    calls.remove(slot: Self.slot(organisationId: organisationId))
+                // As the app does: a removal owed by a slot removes that slot's row, never this transport's own.
+                calls.ended.admission(Self.userId, memberTapped: tapped) { _, owed in
+                    calls.remove(slot: owed ?? Self.slot(organisationId: organisationId))
                 }
             },
             admissionCurrent: { admission in
@@ -570,6 +568,13 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
             confirmStored: { calls.ended.confirmStoredSession(Self.userId, admission: $0, accessToken: $1) },
             restoredSessionUnkept: { calls.ended.isUnkeptStoredSession(Self.userId, accessToken: $0) },
             markUnkept: { calls.ended.markUnkeptStoredSession(Self.userId, accessToken: $0) },
+            recordStored: { org, vaultDevice, deviceId, accessToken, recovering in
+                if recovering != nil { calls.takeAtRecovery()?() }
+                return calls.ended.recoverAndStoreSession(Self.userId,
+                                                          slot: Self.slot(organisationId: org, vaultDeviceId: vaultDevice),
+                                                          deviceId: deviceId, accessToken: accessToken,
+                                                          recovering: recovering)
+            },
             beginPresentation: { calls.ended.beginPresentation(Self.userId, admission: $0, lease: $1) },
             sessionFence: fence)
     }
@@ -2658,12 +2663,12 @@ extension MatrixSessionExchangeClientSideTests {
         XCTAssertEqual(Self.syncAuthorizations(), ["Bearer mat_b"])
     }
 
-    func testAnUnkeptRowTheKeychainKeptStaysPendingAcrossARelaunchWhileAnotherOrganisationsSlotSparesItsDevice() async throws {
-        let store = SwitchableEndedStore()
-        let calls = Calls(store: store)
-        let mine = try session(access: "mat_a")
-        let siblings = try session(access: "mat_b")
-        XCTAssertEqual(siblings.deviceId, mine.deviceId, "both on device D")
+    /// A's unkept row is stored while another account's marker write failed, and the Keychain refuses its
+    /// removal; meanwhile the record is repaired and B stores (D, mat_b) in its own organisation's slot. Ends
+    /// with A's slot owed a removal and B's row in place.
+    private func keychainKeptUnkeptRowBesideASibling(_ calls: Calls, _ store: SwitchableEndedStore,
+                                                     mine: PersistedMatrixSession,
+                                                     siblings: PersistedMatrixSession) async throws {
         // B, in another organisation's slot, is admitted before anything fails and waits on its exchange.
         let bAnswer = OneShotGate()
         let b = try transport(calls, organisationId: Self.otherOrgId) { _ in
@@ -2702,6 +2707,17 @@ extension MatrixSessionExchangeClientSideTests {
         XCTAssertEqual(calls.ended.state(Self.userId), .removalPending)
         XCTAssertNotNil(calls.saved(in: Self.defaultSlot), "the Keychain kept A's row")
         XCTAssertEqual(try PersistedMatrixSession.decodeVaultData(XCTUnwrap(calls.saved(in: Self.otherSlot))), siblings)
+        XCTAssertEqual(try store.load(), [MatrixAccessEndedAccounts.slotEntry(Self.userId, slot: Self.defaultSlot)],
+                       "only A's slot is owed")
+    }
+
+    func testAnUnkeptRowTheKeychainKeptStaysPendingAcrossARelaunchWhileAnotherOrganisationsSlotSparesItsDevice() async throws {
+        let store = SwitchableEndedStore()
+        let calls = Calls(store: store)
+        let mine = try session(access: "mat_a")
+        let siblings = try session(access: "mat_b")
+        XCTAssertEqual(siblings.deviceId, mine.deviceId, "both on device D")
+        try await keychainKeptUnkeptRowBesideASibling(calls, store, mine: mine, siblings: siblings)
         // A relaunch reads the pending removal back: A's row is removed before anything is restored.
         let relaunched = MatrixAccessEndedAccounts(store: store)
         XCTAssertEqual(relaunched.state(Self.userId), .removalPending)
@@ -2714,6 +2730,162 @@ extension MatrixSessionExchangeClientSideTests {
         XCTAssertFalse(Self.bearers().contains { $0.hasPrefix("/_matrix/client/v3/logout") },
                        "no `/logout` for D: \(Self.bearers())")
         XCTAssertEqual(Self.syncAuthorizations(), ["Bearer mat_b"])
+    }
+
+    func testARelaunchedRetryThroughASiblingsTransportRemovesOnlyTheOwedSlot() async throws {
+        let store = SwitchableEndedStore()
+        let calls = Calls(store: store)
+        let mine = try session(access: "mat_a")
+        let siblings = try session(access: "mat_b")
+        try await keychainKeptUnkeptRowBesideASibling(calls, store, mine: mine, siblings: siblings)
+        // Relaunch with both rows still in the vault; B's organisation is the first opened.
+        let relaunched = Calls(store: store)
+        relaunched.preload(try XCTUnwrap(calls.saved(in: Self.defaultSlot)), slot: Self.defaultSlot)
+        relaunched.preload(try XCTUnwrap(calls.saved(in: Self.otherSlot)), slot: Self.otherSlot)
+        XCTAssertEqual(relaunched.ended.state(Self.userId), .removalPending)
+        let opener = try transport(relaunched, organisationId: Self.otherOrgId) { _ in
+            XCTFail("an ended account is never exchanged for without a tap")
+            return .notOffered
+        }
+        let opened = await Self.untappedSync(opener)
+        XCTAssertNotNil(opened, "the account ended: nothing is restored without a tap")
+        XCTAssertNil(relaunched.saved(in: Self.defaultSlot), "A's owed row is removed")
+        XCTAssertEqual(try PersistedMatrixSession.decodeVaultData(XCTUnwrap(relaunched.saved(in: Self.otherSlot))),
+                       siblings, "B's row is never removed in its place")
+        XCTAssertEqual(relaunched.forgotten, 1)
+        XCTAssertEqual(relaunched.ended.state(Self.userId), .ended)
+        XCTAssertEqual(try store.load(), [], "nothing is owed any more")
+    }
+
+    func testCompletingAnOwedSlotsRemovalInTheSameRunNeverLetsADelayedAnswerLogOutTheSiblingsDevice() async throws {
+        let store = SwitchableEndedStore()
+        let calls = Calls(store: store)
+        let mine = try session(access: "mat_a")
+        let siblings = try session(access: "mat_b")
+        let before = MatrixAccountAdmission(generation: 0, memberTapped: true)
+        try await keychainKeptUnkeptRowBesideASibling(calls, store, mine: mine, siblings: siblings)
+        // B's organisation opens first: A's owed row goes, B's stays.
+        let opener = try transport(calls, organisationId: Self.otherOrgId) { _ in
+            XCTFail("an ended account is never exchanged for without a tap")
+            return .notOffered
+        }
+        _ = await Self.untappedSync(opener)
+        XCTAssertNil(calls.saved(in: Self.defaultSlot))
+        XCTAssertNotNil(calls.saved(in: Self.otherSlot))
+        XCTAssertEqual(calls.ended.state(Self.userId), .ended)
+        // A's tapped try recovers on another device E, in A's slot.
+        let onE = try PersistedMatrixSession(homeserverOrigin: "https://atelier.kodera.test", serverName: Self.server,
+                                             userId: Self.userId, deviceId: Self.otherDeviceId, accessToken: "mat_e",
+                                             refreshToken: "mar_e")
+        URLProtocolFixture.install(sequence: [
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2"}"#.utf8)]),
+        ])
+        let a = try transport(calls) { _ in .session(onE) }
+        let recovered = await tappedSync(a)
+        XCTAssertNil(recovered, "A recovered on E")
+        XCTAssertNil(calls.ended.state(Self.userId))
+        // A delayed malformed answer from before names D: B's device is never logged out.
+        XCTAssertNil(calls.ended.beginDeviceLogout(Self.userId, deviceId: Self.deviceId, admission: before,
+                                                   accessToken: "mat_x"),
+                     "B's row on D is still in the vault")
+        XCTAssertFalse(Self.bearers().contains { $0.hasPrefix("/_matrix/client/v3/logout") },
+                       "no `/logout`: \(Self.bearers())")
+    }
+
+    /// A's second recovery lost while the record was unconfirmed, so A claims its row's removal at the ended
+    /// generation; before A takes the vault lock, the record is repaired and B recovers on D in its own slot.
+    private func unkeptClaimRacedByASiblingsRecovery(keychainFails: Bool) throws -> (Calls, SwitchableEndedStore, Bool) {
+        let store = SwitchableEndedStore()
+        let calls = Calls(store: store)
+        calls.ended.record(Self.userId, removed: true)
+        let a = try XCTUnwrap(calls.ended.admission(Self.userId, memberTapped: true) { _ in true })
+        let b = try XCTUnwrap(calls.ended.admission(Self.userId, memberTapped: true) { _ in true })
+        Self.failOtherAccountsMarkerWrite(calls, store)
+        // A's write: its recovery is refused while the record is unconfirmed, and its row is marked unkept.
+        calls.save(try session(access: "mat_a").encodeVaultData(), slot: Self.defaultSlot)
+        XCTAssertNil(calls.ended.recoverAndStoreSession(Self.userId, slot: Self.defaultSlot, deviceId: Self.deviceId,
+                                                        accessToken: "mat_a", recovering: a))
+        XCTAssertNil(calls.ended.recovered(Self.userId, admission: a, deviceId: Self.deviceId), "the second one too")
+        let siblings = try session(access: "mat_b")
+        calls.atNextUnkeptRemoval {
+            Self.repairMarkerWrite(calls, store)
+            calls.save(try! siblings.encodeVaultData(), slot: Self.otherSlot)
+            XCTAssertNotNil(calls.ended.recoverAndStoreSession(Self.userId, slot: Self.otherSlot, deviceId: Self.deviceId,
+                                                               accessToken: "mat_b", recovering: b))
+            calls.removeFails = keychainFails
+        }
+        let removed = calls.removeUnkept(a, accessToken: "mat_a", slot: Self.defaultSlot)
+        calls.removeFails = false
+        XCTAssertNotNil(calls.saved(in: Self.otherSlot), "B's slot is never touched")
+        XCTAssertNil(calls.ended.beginDeviceLogout(Self.userId, deviceId: Self.deviceId, admission: a, accessToken: "mat_a"),
+                     "no logout of D over B's recovery")
+        return (calls, store, removed)
+    }
+
+    func testAnUnkeptRowWhoseClaimASiblingsRecoveryOvertookIsStillRemovedFromItsOwnSlot() throws {
+        let (calls, _, removed) = try unkeptClaimRacedByASiblingsRecovery(keychainFails: false)
+        XCTAssertTrue(removed, "A's own unkept row goes, under the vault lock")
+        XCTAssertNil(calls.saved(in: Self.defaultSlot))
+        XCTAssertNil(calls.ended.state(Self.userId), "B's recovery stands")
+        XCTAssertEqual(Self.bearers().filter { $0.hasPrefix("/_matrix/client/v3/logout") }, [])
+    }
+
+    func testAnUnkeptRowWhoseClaimASiblingsRecoveryOvertookIsOwedWhenTheKeychainKeepsIt() throws {
+        let (calls, store, removed) = try unkeptClaimRacedByASiblingsRecovery(keychainFails: true)
+        XCTAssertFalse(removed)
+        XCTAssertEqual(calls.unkeptFailuresRecorded, [true], "the failed removal of A's slot is recorded")
+        XCTAssertEqual(calls.ended.state(Self.userId), .removalPending)
+        XCTAssertEqual(try store.load(), [MatrixAccessEndedAccounts.slotEntry(Self.userId, slot: Self.defaultSlot)])
+        // A relaunch removes A's row, and only it, before anything is restored.
+        let relaunched = MatrixAccessEndedAccounts(store: store)
+        XCTAssertNil(relaunched.admission(Self.userId, memberTapped: false) { _, owed in
+            calls.remove(slot: owed ?? Self.otherSlot)
+        })
+        XCTAssertNil(calls.saved(in: Self.defaultSlot), "A's row never restorable")
+        XCTAssertNotNil(calls.saved(in: Self.otherSlot), "B's row stays")
+        XCTAssertEqual(relaunched.state(Self.userId), .ended)
+    }
+
+    func testARowWhoseEndedAccountDidNotRecoverIsNeverRestoredBeforeItsWriterMarksIt() async throws {
+        let store = SwitchableEndedStore()
+        let calls = Calls(store: store)
+        calls.ended.record(Self.userId, removed: true)
+        let b = try XCTUnwrap(calls.ended.admission(Self.userId, memberTapped: true) { _ in true })
+        let mine = try session(access: "mat_a")
+        let a = try transport(calls) { _ in .session(mine) }
+        URLProtocolFixture.install(sequence: [
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2"}"#.utf8)]),
+        ])
+        let siblingsRow = try session(access: "mat_b").encodeVaultData()
+        let restorer = try transport(calls) { _ in
+            XCTFail("the reader never exchanges")
+            return .notOffered
+        }
+        // Right after A's write, before its recovery is asked: the record is unconfirmed and then repaired by
+        // other accounts, and B (admitted at the same ended generation) recovers on D in its own slot.
+        calls.atNextWrite {
+            Self.failOtherAccountsMarkerWrite(calls, store)
+            Self.repairMarkerWrite(calls, store)
+            calls.save(siblingsRow, slot: Self.otherSlot)
+            XCTAssertNotNil(calls.ended.recoverAndStoreSession(Self.userId, slot: Self.otherSlot, deviceId: Self.deviceId,
+                                                               accessToken: "mat_b", recovering: b))
+        }
+        let reader = ReaderOutcome()
+        calls.atNextSaved {
+            // Still under the vault lock: A's row is already marked, with the record healthy.
+            XCTAssertTrue(calls.ended.isPersisted)
+            XCTAssertTrue(calls.ended.isUnkeptStoredSession(Self.userId, accessToken: "mat_a"))
+            // Once the lock is released, before A's writer marks anything itself, a reader of A's slot runs.
+            calls.atNextRecovery {
+                Self.runAndWait { reader.set(await Self.untappedSync(restorer)) }
+            }
+        }
+        let failure = await tappedSync(a)
+        XCTAssertEqual(failure, .accessEnded)
+        XCTAssertEqual(reader.value, .serviceUnavailable, "A's row is refused")
+        XCTAssertFalse(Self.syncAuthorizations().contains("Bearer mat_a"), "never synced with A's token")
+        XCTAssertNil(calls.saved(in: Self.defaultSlot), "A's row is removed from its own slot")
+        XCTAssertNotNil(calls.saved(in: Self.otherSlot))
     }
 }
 
