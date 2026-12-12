@@ -175,4 +175,139 @@ class AppAuthBackendTests {
         assertNull(FreshToken("access", StoredGrant(url("https", "id.kodera.test/realms/acme"), "{}")).takeIdToken())
         assertNotNull(fresh.grant)
     }
+
+    /**
+     * The Matrix sign-in's browser launch waits its turn on the main thread; an end recorded meanwhile stops it
+     * there, right before it would show: nothing is presented, access ended surfaces, and the step is free again.
+     */
+    @Test fun anEndRecordedWhileTheLaunchWaitsOnTheMainThreadPresentsNothing() {
+        val backend = AppAuthBackend(org.robolectric.RuntimeEnvironment.getApplication(),
+            io.kodera.android.domain.LoopbackPolicy.REFUSE, callbackHandler = { true })
+        val presented = AtomicInteger()
+        backend.attach { presented.incrementAndGet(); false }
+        val request = io.kodera.android.client.MatrixRoomClient.buildSsoRedirectRequest(url("https", "atelier.kodera.test"),
+            loopback = io.kodera.android.domain.LoopbackPolicy.REFUSE)
+        val ended = java.util.concurrent.atomic.AtomicBoolean(false)
+        val checkedOnMain = java.util.concurrent.atomic.AtomicBoolean(false)
+        val checks = AtomicInteger()
+        val pool = Executors.newSingleThreadExecutor()
+        fun launch() = pool.submit<io.kodera.android.client.MatrixClientError?> {
+            try {
+                backend.authorizeMatrixSso(request) {
+                    checks.incrementAndGet()
+                    checkedOnMain.set(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+                    if (ended.get()) throw io.kodera.android.client.MatrixClientException(io.kodera.android.client.MatrixClientError.ACCESS_ENDED)
+                }
+                null
+            } catch (error: io.kodera.android.client.MatrixClientException) { error.reason }
+        }
+        val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        fun finish(future: java.util.concurrent.Future<io.kodera.android.client.MatrixClientError?>): io.kodera.android.client.MatrixClientError? {
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!future.isDone && System.nanoTime() < end) { main.idle(); Thread.sleep(5) }
+            return future.get(1, TimeUnit.SECONDS)
+        }
+        try {
+            val stopped = launch()
+            // Queued for the main thread; the end is recorded before it runs.
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (main.isIdle && System.nanoTime() < end) Thread.sleep(5)
+            ended.set(true)
+            assertEquals(io.kodera.android.client.MatrixClientError.ACCESS_ENDED, finish(stopped))
+            assertTrue(checkedOnMain.get())
+            assertEquals(0, presented.get())
+
+            // The step was released: the next launch claims it and runs its check on the main thread again (with no
+            // browser installed here, it then ends as unavailable).
+            ended.set(false)
+            checkedOnMain.set(false)
+            assertEquals(io.kodera.android.client.MatrixClientError.IDENTITY_UNAVAILABLE, finish(launch()))
+            assertEquals(2, checks.get())
+            assertTrue(checkedOnMain.get())
+        } finally {
+            pool.shutdownNow()
+            backend.close()
+        }
+    }
+
+    /**
+     * The Matrix sign-in's step is cancelled (or timed out) while its launch waits on the main thread, the
+     * caller's own check still passing: the launch, when it runs, presents nothing and the call fails.
+     */
+    @Test fun aMatrixLaunchWhoseStepEndedWhileQueuedPresentsNothing() {
+        val backend = AppAuthBackend(org.robolectric.RuntimeEnvironment.getApplication(),
+            io.kodera.android.domain.LoopbackPolicy.REFUSE, callbackHandler = { true })
+        val presented = AtomicInteger()
+        backend.attach { presented.incrementAndGet(); true }
+        val request = io.kodera.android.client.MatrixRoomClient.buildSsoRedirectRequest(url("https", "atelier.kodera.test"),
+            loopback = io.kodera.android.domain.LoopbackPolicy.REFUSE)
+        val checks = AtomicInteger()
+        val pool = Executors.newSingleThreadExecutor()
+        val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        try {
+            val launch = pool.submit<io.kodera.android.client.MatrixClientError?> {
+                try {
+                    backend.authorizeMatrixSso(request) { checks.incrementAndGet() }
+                    null
+                } catch (error: io.kodera.android.client.MatrixClientException) { error.reason }
+            }
+            val queued = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (main.isIdle && System.nanoTime() < queued) Thread.sleep(5)
+            assertFalse("the launch is queued on the main thread", main.isIdle)
+            // The step ends before the main thread runs the launch.
+            assertTrue(backend.cancelAuthorization())
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!launch.isDone && System.nanoTime() < end) { main.idle(); Thread.sleep(5) }
+            assertNotNull("the call fails", launch.get(1, TimeUnit.SECONDS))
+            assertEquals("no browser for a dead step", 0, presented.get())
+            assertEquals(0, checks.get())
+        } finally {
+            pool.shutdownNow()
+            backend.close()
+        }
+    }
+
+    /**
+     * The worker's wait for the queued Matrix launch times out. The main thread runs the launch right after the
+     * timeout, before the worker's failure surfaces: nothing is presented, and the step is already free.
+     */
+    @Test fun aMatrixLaunchThatTimedOutWhileQueuedNeverPresentsAndFreesTheStep() {
+        val timedOut = CountDownLatch(1)
+        val proceed = CountDownLatch(1)
+        val backend = AppAuthBackend(org.robolectric.RuntimeEnvironment.getApplication(),
+            io.kodera.android.domain.LoopbackPolicy.REFUSE, callbackHandler = { true }, callMillis = 200L,
+            afterMainTimeout = { timedOut.countDown(); proceed.await(10, TimeUnit.SECONDS) })
+        val presented = AtomicInteger()
+        backend.attach { presented.incrementAndGet(); true }
+        val request = io.kodera.android.client.MatrixRoomClient.buildSsoRedirectRequest(url("https", "atelier.kodera.test"),
+            loopback = io.kodera.android.domain.LoopbackPolicy.REFUSE)
+        val checks = AtomicInteger()
+        val pool = Executors.newSingleThreadExecutor()
+        val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        try {
+            val launch = pool.submit<io.kodera.android.client.MatrixClientError?> {
+                try {
+                    backend.authorizeMatrixSso(request) { checks.incrementAndGet() }
+                    null
+                } catch (error: io.kodera.android.client.MatrixClientException) { error.reason }
+            }
+            val queued = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (main.isIdle && System.nanoTime() < queued) Thread.sleep(5)
+            assertFalse("the launch is queued on the main thread", main.isIdle)
+            // The wait gives up with the launch still queued; the worker is held right after its timeout.
+            assertTrue(timedOut.await(10, TimeUnit.SECONDS))
+            assertFalse("the step is released before the timeout surfaces", backend.cancelAuthorization())
+            main.idle()
+            assertEquals("a launch the worker gave up on presents nothing", 0, presented.get())
+            assertEquals(0, checks.get())
+            proceed.countDown()
+            assertNotNull("the call fails", launch.get(10, TimeUnit.SECONDS))
+            main.idle()
+            assertEquals(0, presented.get())
+        } finally {
+            proceed.countDown()
+            pool.shutdownNow()
+            backend.close()
+        }
+    }
 }

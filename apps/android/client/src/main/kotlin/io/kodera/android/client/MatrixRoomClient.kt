@@ -43,6 +43,8 @@ import java.security.MessageDigest
 import java.security.SecureRandom
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 import javax.net.ssl.SSLException
 
 enum class MatrixClientError {
@@ -59,6 +61,14 @@ enum class MatrixClientError {
     IDENTITY_UNAVAILABLE,
     SSO_CALLBACK_UNAVAILABLE,
     TRANSPORT,
+    /** The exchange answered `access-ended`: this homeserver's session and pushers are gone. Terminal. */
+    ACCESS_ENDED,
+    /** No exchanged session, and the interactive fallback does not work on this device: Retry tries again. */
+    MESSAGES_UNAVAILABLE,
+    /** No exchanged session; the interactive fallback works, but opens only behind the member's "Open messages". */
+    OPEN_MESSAGES_REQUIRED,
+    /** The exchange asked to wait, or no fresh identity was at hand: try again in a moment. Never a fallback. */
+    TRY_LATER,
 }
 
 class MatrixClientException(
@@ -80,10 +90,24 @@ class SessionFence {
     val isInvalidated: Boolean
         get() = synchronized(lock) { invalidated }
 
+    /** How many cancellations are registered and not yet unregistered or run: for leak checks. */
+    val pendingCancellations: Int
+        get() = synchronized(lock) { cancelHandlers.size }
+
     fun checkActive() {
         if (isInvalidated) {
             throw MatrixClientException(MatrixClientError.SIGNED_OUT)
         }
+    }
+
+    /**
+     * Runs [block] holding this fence's lock, refusing with `SIGNED_OUT` once it is invalidated: [invalidate] never
+     * returns while [block] runs, so whatever [block] publishes is in place before the sign-out it races with ends.
+     * [block] must never invalidate a fence itself.
+     */
+    fun <T> runIfActive(block: () -> T): T = synchronized(lock) {
+        if (invalidated) throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+        block()
     }
 
     fun registerCancellation(handler: () -> Unit): Long? {
@@ -143,6 +167,16 @@ data class MatrixSsoTokenGrant(
 /** Injectable Synapse SSO authorizer seam (backed in production by `AppAuthBackend` Custom Tabs callback handling). */
 fun interface MatrixSsoAuthorizer {
     fun authorize(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant
+
+    /**
+     * [authorize], with [beforePresent] run immediately before the browser is shown, on the thread that shows
+     * it; a throw from it stops the sign-in with nothing shown. It must not block. An authorizer that presents
+     * nothing itself runs it first.
+     */
+    fun authorize(request: MatrixSsoRedirectRequest, beforePresent: () -> Unit): MatrixSsoTokenGrant {
+        beforePresent()
+        return authorize(request)
+    }
 }
 
 /** Pure-JVM HTTP inspection seam allowing `:app` host tests to assert real OkHttp Matrix calls without importing OkHttp. */
@@ -289,6 +323,11 @@ data class BootstrappedMatrixRoom(
 
 /** High-level conversation transport consumed by `:app` without exposing raw URLs in `:app`. */
 interface ChannelConversationTransport {
+    /**
+     * Runs [block] as the member's own action ("Open messages", Retry): only then may the exchange's
+     * interactive fallback open. Polls, start-up and the return to the foreground never run through it.
+     */
+    fun <T> asMemberAction(block: () -> T): T = block()
     val ownUserId: String
     fun updateChannelSecurity(organisationId: String, channelId: String, isConfidential: Boolean?) {}
     fun bootstrapRoom(organisationId: String, channelId: String): BootstrappedMatrixRoom
@@ -399,10 +438,11 @@ class MatrixRoomClient private constructor(
     }
 
 
-    fun joinRoom(homeserverOrigin: String, matrixAccessToken: String, roomId: String) {
+    fun joinRoom(homeserverOrigin: String, matrixAccessToken: String, roomId: String, beforeDispatch: (() -> Unit)? = null) {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         if (runCatching { MatrixRoomId.parse(roomId) }.isFailure) throw MatrixClientException(MatrixClientError.INVALID_INPUT)
-        val root = matrixJsonRequest("$homeserverOrigin/_matrix/client/v3/rooms/${percentEncodeSegment(roomId)}/join", "POST", matrixAccessToken, "{}".toByteArray())
+        val root = matrixJsonRequest("$homeserverOrigin/_matrix/client/v3/rooms/${percentEncodeSegment(roomId)}/join", "POST", matrixAccessToken,
+            "{}".toByteArray(), beforeDispatch = beforeDispatch)
         if ((root["room_id"] as? JsonValue.StringValue)?.value != roomId) throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
     }
 
@@ -436,6 +476,18 @@ class MatrixRoomClient private constructor(
         httpClient = buildHardenedHttpClient(testInterceptor = testInterceptor, timeoutMillis = timeoutMillis),
         ssoCallbackUri = DEFAULT_SSO_CALLBACK_URI,
     )
+
+    internal val isFenceInvalidated: Boolean get() = fence.isInvalidated
+
+    /**
+     * Runs [block] while this client's fence (and [extra], when given) is still active, holding both fence locks.
+     * Locks are always taken by ascending immutable [SessionFence.generation], so two callers never deadlock.
+     */
+    internal fun <T> runIfFenceActive(extra: SessionFence? = null, block: () -> T): T {
+        val other = extra?.takeIf { it !== fence } ?: return fence.runIfActive(block)
+        val (first, second) = if (fence.generation <= other.generation) fence to other else other to fence
+        return first.runIfActive { second.runIfActive(block) }
+    }
 
     override fun close() {
         fence.invalidate()
@@ -516,6 +568,7 @@ class MatrixRoomClient private constructor(
         channelId: String,
         serverName: String,
         extraFence: SessionFence? = null,
+        beforeDispatch: (() -> Unit)? = null,
     ): MatrixRoomId {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         if (!TrustPolicy.canonicalNonNilUUID(channelId)) {
@@ -538,6 +591,7 @@ class MatrixRoomClient private constructor(
             matrixAccessToken = matrixAccessToken,
             jsonBody = null,
             extraFence = extraFence,
+            beforeDispatch = beforeDispatch,
         )
         val rawRoomId = (root["room_id"] as? JsonValue.StringValue)?.value
             ?: throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
@@ -548,13 +602,17 @@ class MatrixRoomClient private constructor(
         }
     }
 
-    /** Runs a bounded Matrix `/sync` (`timeline.limit: 25`, security state limit 16, `<= 262,144` bytes). */
+    /**
+     * Runs a bounded Matrix `/sync` (`timeline.limit: 25`, security state limit 16, `<= 262,144` bytes).
+     * [beforeDispatch] runs inside the sync lock, immediately before the request is sent; a throw sends nothing.
+     */
     fun sync(
         homeserverOrigin: String,
         matrixAccessToken: String,
         since: String? = null,
         roomId: String,
         extraFence: SessionFence? = null,
+        beforeDispatch: (() -> Unit)? = null,
     ): MatrixSyncBatch = synchronized(syncLock) {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         if (since != null && (since.isEmpty() || since.length > 256 || !TrustPolicy.isVisibleASCII(since))) {
@@ -582,6 +640,7 @@ class MatrixRoomClient private constructor(
                 jsonBody = null,
                 extraFence = extraFence,
                 responseByteLimit = SYNC_RESPONSE_BYTE_LIMIT,
+                beforeDispatch = beforeDispatch,
             )
             val nextBatch = (root["next_batch"] as? JsonValue.StringValue)?.value
             if (nextBatch.isNullOrEmpty()) {
@@ -681,13 +740,15 @@ class MatrixRoomClient private constructor(
         fromToken: String,
         limit: Int = SYNC_TIMELINE_LIMIT,
         extraFence: SessionFence? = null,
+        beforeDispatch: (() -> Unit)? = null,
     ): List<MatrixRawTimelineEvent> {
-        return fetchRoomMessagePage(homeserverOrigin, matrixAccessToken, roomId, fromToken, null, limit, extraFence).events
+        return fetchRoomMessagePage(homeserverOrigin, matrixAccessToken, roomId, fromToken, null, limit, extraFence, beforeDispatch).events
     }
 
     fun fetchRoomMessagePage(
         homeserverOrigin: String, matrixAccessToken: String, roomId: String,
         fromToken: String, toToken: String?, limit: Int, extraFence: SessionFence? = null,
+        beforeDispatch: (() -> Unit)? = null,
     ): MatrixTimelinePage {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         fun validToken(value: String) = value.isNotEmpty() && value.length <= 256 && TrustPolicy.isVisibleASCII(value)
@@ -700,7 +761,7 @@ class MatrixRoomClient private constructor(
         val root = matrixJsonRequest(
             url = "$homeserverOrigin/_matrix/client/v3/rooms/$encodedRoom/messages?$query",
             method = "GET", matrixAccessToken = matrixAccessToken, jsonBody = null,
-            extraFence = extraFence, responseByteLimit = SYNC_RESPONSE_BYTE_LIMIT,
+            extraFence = extraFence, responseByteLimit = SYNC_RESPONSE_BYTE_LIMIT, beforeDispatch = beforeDispatch,
         )
         val chunk = (root["chunk"] as? JsonValue.ArrayValue)?.values
             ?: throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
@@ -718,6 +779,9 @@ class MatrixRoomClient private constructor(
      *
      * Bound strictly to [fence] (session/conversation lifetime), never a foreground-only `/sync` cycle fence,
      * because opening the SSO Custom Tab backgrounds the host Activity before returning the callback URI.
+     *
+     * [beforeLogin] is the caller's last check once the browser returned, before the single-use `loginToken` is
+     * redeemed: when it throws, no `/login` is sent, so no session is issued that would then need a `/logout`.
      */
     fun authenticateWithSso(
         homeserverOrigin: String,
@@ -726,6 +790,7 @@ class MatrixRoomClient private constructor(
         expectedSubject: String,
         ssoAuthorizer: MatrixSsoAuthorizer,
         callbackBaseUri: String = ssoCallbackUri,
+        beforeLogin: (() -> Unit)? = null,
     ): PersistedMatrixSession {
         fence.checkActive()
         if (runCatching { MatrixServerName.parse(serverName) }.isFailure ||
@@ -742,6 +807,7 @@ class MatrixRoomClient private constructor(
         )
         val grant = ssoAuthorizer.authorize(redirectRequest)
         fence.checkActive()
+        beforeLogin?.invoke()
         if (grant.loginToken.isEmpty() || grant.loginToken.length > 4096 || !TrustPolicy.isVisibleASCII(grant.loginToken)) {
             throw MatrixClientException(MatrixClientError.INVALID_INPUT)
         }
@@ -873,10 +939,33 @@ class MatrixRoomClient private constructor(
         }
     }
 
-    /** Rotates an expired Matrix access token via `/_matrix/client/v3/refresh`. */
+    /**
+     * One workspace-wide `/sync` with a minimal filter (no timeline, state, presence or account data), so
+     * the session is proven on the homeserver before any channel opens. Returns `next_batch`.
+     */
+    fun syncWorkspace(homeserverOrigin: String, matrixAccessToken: String, beforeDispatch: (() -> Unit)? = null): String = synchronized(syncLock) {
+        validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
+        val query = "filter=" + percentEncodeSegment(WORKSPACE_SYNC_FILTER) + "&timeout=0"
+        val root = matrixJsonRequest("$homeserverOrigin/_matrix/client/v3/sync?$query", "GET", matrixAccessToken, null,
+            beforeDispatch = beforeDispatch)
+        val next = (root["next_batch"] as? JsonValue.StringValue)?.value
+        if (next.isNullOrEmpty() || next.length > 256 || !TrustPolicy.isVisibleASCII(next)) {
+            throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
+        }
+        next
+    }
+
+    /**
+     * Rotates an expired Matrix access token via `/_matrix/client/v3/refresh`. [onResponseReceived] runs once
+     * Matrix answered `200`, before its body is read or checked: the single-use refresh token is spent from
+     * then on, whatever the body turns out to be. A rotation whose refresh token is unusable is logged out here,
+     * or handed to [discardRotation] (its access token) for a caller that holds locks and logs it out later.
+     */
     fun refreshSession(
         homeserverOrigin: String,
         refreshToken: String,
+        discardRotation: ((String) -> Unit)? = null,
+        onResponseReceived: (() -> Unit)? = null,
     ): Pair<String, String?> {
         fence.checkActive()
         try {
@@ -890,18 +979,45 @@ class MatrixRoomClient private constructor(
         val bodyBytes = JsonObject().apply {
             addProperty("refresh_token", refreshToken)
         }.toString().toByteArray(Charsets.UTF_8)
-        val root = matrixJsonRequestInternal(
-            url = "$homeserverOrigin/_matrix/client/v3/refresh",
-            method = "POST",
-            bearerToken = null,
-            jsonBody = bodyBytes,
-        )
+        // A rotation Matrix issued in a `200` that arrived as the fence closed: logged out, never left live.
+        var fencedRotation: String? = null
+        val root = try {
+            matrixJsonRequestInternal(
+                url = "$homeserverOrigin/_matrix/client/v3/refresh",
+                method = "POST",
+                bearerToken = null,
+                jsonBody = bodyBytes,
+                // The refresh token is single-use: OkHttp's follow-up logic must never send it a second time.
+                oneShot = true,
+                onResponseReceived = onResponseReceived,
+                onAnsweredAfterFence = { answered ->
+                    fencedRotation = (answered["access_token"] as? JsonValue.StringValue)?.value?.takeIf(::isValidMatrixToken)
+                },
+            )
+        } catch (error: MatrixClientException) {
+            fencedRotation?.let { issued -> if (discardRotation != null) discardRotation(issued) else logout(homeserverOrigin, issued) }
+            throw error
+        }
         val newAccess = (root["access_token"] as? JsonValue.StringValue)?.value
-        if (newAccess.isNullOrEmpty()) {
+        if (newAccess.isNullOrEmpty() || !isValidMatrixToken(newAccess)) {
             throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
         }
-        return newAccess to (root["refresh_token"] as? JsonValue.StringValue)?.value
+        // Only an omitted (or `null`) refresh token keeps the current one; any other non-token value is a
+        // violation, never a reason to keep the spent token. The rotated access is logged out with it.
+        val newRefresh = when (val value = root["refresh_token"]) {
+            null, JsonValue.NullValue -> null
+            is JsonValue.StringValue -> value.value.takeIf(::isValidMatrixToken)
+            else -> null
+        }
+        if (newRefresh == null && root["refresh_token"].let { it != null && it != JsonValue.NullValue }) {
+            if (discardRotation != null) discardRotation(newAccess) else logout(homeserverOrigin, newAccess)
+            throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
+        }
+        return newAccess to newRefresh
     }
+
+    private fun isValidMatrixToken(value: String): Boolean =
+        value.isNotEmpty() && value.length <= 4096 && TrustPolicy.isVisibleASCII(value)
 
     /** Best-effort Matrix device logout (`/logout`) on explicit sign-out. */
     fun logout(homeserverOrigin: String, matrixAccessToken: String) {
@@ -931,6 +1047,7 @@ class MatrixRoomClient private constructor(
         body: String,
         replyToEventId: String? = null,
         attachments: List<AttachmentMetadataRef> = emptyList(),
+        beforeDispatch: (() -> Unit)? = null,
     ): String {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         if (runCatching { MatrixRoomId.parse(roomId) }.isFailure ||
@@ -979,7 +1096,7 @@ class MatrixRoomClient private constructor(
                 add(AttachmentMetadataRef.MATRIX_FIELD_NAME, arr)
             }
         }
-        return putRoomEvent(homeserverOrigin, matrixAccessToken, roomId, "m.room.message", transactionId, payload)
+        return putRoomEvent(homeserverOrigin, matrixAccessToken, roomId, "m.room.message", transactionId, payload, beforeDispatch)
     }
 
     fun editMessage(
@@ -989,6 +1106,7 @@ class MatrixRoomClient private constructor(
         transactionId: String,
         targetEventId: String,
         newBody: String,
+        beforeDispatch: (() -> Unit)? = null,
     ): String {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         if (runCatching { MatrixRoomId.parse(roomId) }.isFailure ||
@@ -1016,7 +1134,7 @@ class MatrixRoomClient private constructor(
                 },
             )
         }
-        return putRoomEvent(homeserverOrigin, matrixAccessToken, roomId, "m.room.message", transactionId, payload)
+        return putRoomEvent(homeserverOrigin, matrixAccessToken, roomId, "m.room.message", transactionId, payload, beforeDispatch)
     }
 
     fun redactEvent(
@@ -1026,6 +1144,7 @@ class MatrixRoomClient private constructor(
         transactionId: String,
         targetEventId: String,
         reason: String? = null,
+        beforeDispatch: (() -> Unit)? = null,
     ): String {
         requirePlaintextAllowed(homeserverOrigin, roomId)
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
@@ -1052,6 +1171,7 @@ class MatrixRoomClient private constructor(
             method = "PUT",
             matrixAccessToken = matrixAccessToken,
             jsonBody = bodyBytes,
+            beforeDispatch = beforeDispatch,
         )
         val eventId = (root["event_id"] as? JsonValue.StringValue)?.value
         if (eventId == null || !isValidMatrixEventId(eventId)) {
@@ -1067,6 +1187,7 @@ class MatrixRoomClient private constructor(
         transactionId: String,
         targetEventId: String,
         emojiKey: String,
+        beforeDispatch: (() -> Unit)? = null,
     ): String {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         if (runCatching { MatrixRoomId.parse(roomId) }.isFailure ||
@@ -1086,7 +1207,7 @@ class MatrixRoomClient private constructor(
                 },
             )
         }
-        return putRoomEvent(homeserverOrigin, matrixAccessToken, roomId, "m.reaction", transactionId, payload)
+        return putRoomEvent(homeserverOrigin, matrixAccessToken, roomId, "m.reaction", transactionId, payload, beforeDispatch)
     }
 
     /** Executes the 3-step Core-scoped attachment upload (`POST .../uploads` -> credential-free `PUT` -> `POST .../complete`). */
@@ -1170,6 +1291,7 @@ class MatrixRoomClient private constructor(
         eventType: String,
         transactionId: String,
         payload: JsonObject,
+        beforeDispatch: (() -> Unit)?,
     ): String {
         requirePlaintextAllowed(homeserverOrigin, roomId)
         val bodyBytes = payload.toString().toByteArray(Charsets.UTF_8)
@@ -1183,6 +1305,7 @@ class MatrixRoomClient private constructor(
             method = "PUT",
             matrixAccessToken = matrixAccessToken,
             jsonBody = bodyBytes,
+            beforeDispatch = beforeDispatch,
         )
         val eventId = (root["event_id"] as? JsonValue.StringValue)?.value
         if (eventId == null || !isValidMatrixEventId(eventId)) {
@@ -1198,6 +1321,8 @@ class MatrixRoomClient private constructor(
         jsonBody: ByteArray?,
         extraFence: SessionFence? = null,
         responseByteLimit: Int = JSON_BYTE_LIMIT,
+        oneShot: Boolean = false,
+        beforeDispatch: (() -> Unit)? = null,
     ): Map<String, JsonValue> = matrixJsonRequestInternal(
         url = url,
         method = method,
@@ -1205,6 +1330,8 @@ class MatrixRoomClient private constructor(
         jsonBody = jsonBody,
         extraFence = extraFence,
         responseByteLimit = responseByteLimit,
+        oneShot = oneShot,
+        beforeDispatch = beforeDispatch,
     )
 
     private fun matrixJsonRequestInternal(
@@ -1214,6 +1341,17 @@ class MatrixRoomClient private constructor(
         jsonBody: ByteArray?,
         extraFence: SessionFence? = null,
         responseByteLimit: Int = JSON_BYTE_LIMIT,
+        /** A body OkHttp may never replay (a `503` with `Retry-After: 0`, a `408`): for single-use credentials. */
+        oneShot: Boolean = false,
+        /** The caller's last check, run immediately before the request is sent (inside any lock the caller holds). */
+        beforeDispatch: (() -> Unit)? = null,
+        /** Runs on a `200`, before its body is read or parsed. */
+        onResponseReceived: (() -> Unit)? = null,
+        /**
+         * Set: a `200` whose fence closed as it arrived is still read, and its parsed body handed here before
+         * [MatrixClientError.SIGNED_OUT] is thrown, so a credential Matrix issued in it is never left live.
+         */
+        onAnsweredAfterFence: ((Map<String, JsonValue>) -> Unit)? = null,
     ): Map<String, JsonValue> {
         val builder = Request.Builder()
             .url(url)
@@ -1225,12 +1363,19 @@ class MatrixRoomClient private constructor(
         when (method) {
             "GET" -> builder.get()
             "PUT" -> builder.put((jsonBody ?: ByteArray(0)).toRequestBody("application/json".toMediaType()))
-            "POST" -> builder.post((jsonBody ?: ByteArray(0)).toRequestBody("application/json".toMediaType()))
+            "POST" -> builder.post(if (oneShot) MatrixSessionExchangeClient.oneShotBody(jsonBody ?: ByteArray(0))
+                else (jsonBody ?: ByteArray(0)).toRequestBody("application/json".toMediaType()))
             else -> throw MatrixClientException(MatrixClientError.INVALID_INPUT)
         }
 
+        val request = builder.build()
+        beforeDispatch?.invoke()
         return try {
-            executeFencedCall(builder.build(), extraFence) { response ->
+            // A `200` is recorded before the fences are checked: a single-use credential it spent stays spent
+            // even when the member leaves as the answer arrives.
+            // Only a readable `200` reaches [onAnsweredAfterFence]: every other answer throws in the reader below.
+            executeFencedCall(request, extraFence, onResponse = { if (it.code == 200) onResponseReceived?.invoke() },
+                onFenceLost = onAnsweredAfterFence) { response ->
                 if (response.code in 300..399) {
                     throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
                 }
@@ -1266,6 +1411,16 @@ class MatrixRoomClient private constructor(
     private inline fun <T> executeFencedCall(
         request: Request,
         extraFence: SessionFence? = null,
+        /** Runs as soon as the answer arrives, before the fences are checked again. */
+        onResponse: (Response) -> Unit = {},
+        /**
+         * Null for every ordinary call. Otherwise the answer, once it arrived, is no longer cancelled by the fences
+         * and is read exactly once, with no fence check between [onResponse] and [reader]: when a fence has closed
+         * by the time it is read (in [onResponse], before or after it), what [reader] returned is handed here
+         * before [MatrixClientError.SIGNED_OUT] is thrown, so what Matrix issued in it can be logged out. A reader
+         * failure on a closed fence is [MatrixClientError.SIGNED_OUT] too.
+         */
+        noinline onFenceLost: ((T) -> Unit)? = null,
         reader: (Response) -> T,
     ): T {
         fence.checkActive()
@@ -1275,9 +1430,28 @@ class MatrixRoomClient private constructor(
         val token2 = extraFence?.registerCancellation { call.cancel() }
         try {
             call.execute().use { response ->
-                fence.checkActive()
-                extraFence?.checkActive()
-                return reader(response)
+                if (onFenceLost == null) {
+                    onResponse(response)
+                    fence.checkActive()
+                    extraFence?.checkActive()
+                    return reader(response)
+                }
+                fence.unregisterCancellation(token1)
+                extraFence?.unregisterCancellation(token2)
+                onResponse(response)
+                val parsed = try {
+                    reader(response)
+                } catch (error: Exception) {
+                    if (fence.isInvalidated || extraFence?.isInvalidated == true) {
+                        throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+                    }
+                    throw error
+                }
+                if (fence.isInvalidated || extraFence?.isInvalidated == true) {
+                    runCatching { onFenceLost(parsed) }
+                    throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+                }
+                return parsed
             }
         } finally {
             fence.unregisterCancellation(token1)
@@ -1328,6 +1502,10 @@ class MatrixRoomClient private constructor(
         const val SYNC_TIMELINE_LIMIT: Int = 25
         const val JSON_BYTE_LIMIT: Int = 65_536
         const val DEFAULT_SSO_CALLBACK_URI: String = MatrixSsoCallback.APP_LINK_URI
+        internal const val WORKSPACE_SYNC_FILTER: String = "{\"presence\":{\"not_types\":[\"*\"]}," +
+            "\"account_data\":{\"not_types\":[\"*\"]},\"room\":{\"timeline\":{\"limit\":0}," +
+            "\"state\":{\"not_types\":[\"*\"]},\"ephemeral\":{\"not_types\":[\"*\"]}," +
+            "\"account_data\":{\"not_types\":[\"*\"]}}}"
         const val SYNC_RESPONSE_BYTE_LIMIT = 262_144
         fun boundedSyncFilterJson(roomId: String): String = JsonObject().apply {
             add("room", JsonObject().apply {
@@ -1484,7 +1662,7 @@ class MatrixRoomClient private constructor(
             }
         }
 
-        private fun stubToInterceptor(stub: MatrixHttpStub): Interceptor = Interceptor { chain ->
+        internal fun stubToInterceptor(stub: MatrixHttpStub): Interceptor = Interceptor { chain ->
             val req = chain.request()
             val bodyUtf8 = req.body?.let { body ->
                 val buffer = Buffer()
@@ -1779,6 +1957,311 @@ class MatrixRoomClient private constructor(
     }
 }
 
+/** Why the transport asks for an exchanged session. */
+enum class MatrixExchangeReason {
+    /** Nothing usable is stored for this homeserver. */
+    NO_SESSION,
+    /** Matrix refused the stored session's refresh, or it has no refresh token: a silent re-exchange. */
+    REFRESH_REFUSED,
+}
+
+/**
+ * Where one [MatrixExchangeAccount] keeps its terminal state beyond the process, and how it removes its stored
+ * session when an earlier process left that removal pending (no tenant binding is needed for it).
+ * [read] and [write] throw [MatrixExchangeStorageException]; [write] is refused (false) once the realm
+ * session ended.
+ */
+class MatrixExchangeAccountRecord(
+    val read: () -> MatrixExchangeAccountState,
+    val write: (MatrixExchangeAccountState) -> Boolean,
+    val remove: () -> Boolean,
+    /** The refused access tokens' digests kept for this account, oldest first; throws like [read]. */
+    val readRefused: () -> List<String> = { emptyList() },
+    /** Keeps the refused digests; false once the realm session ended. Throws like [write]. */
+    val writeRefused: (List<String>) -> Boolean = { true },
+)
+
+/**
+ * One homeserver account's state (the realm's issuer, its subject and the homeserver), shared by every
+ * transport on it: the lock that serialises their vault read, exchange, Matrix refresh and seal, and the
+ * terminal `access-ended` that every one of them observes. With a [record], `access-ended` and a pending
+ * removal are also kept on disk, written before the removal starts, and read before the first use in a
+ * process, so no restart or rebuild restores or sends a session whose access ended.
+ */
+class MatrixExchangeAccount(private val record: MatrixExchangeAccountRecord? = null) {
+    /** Held around each step of the account's sequences, never across a back-off wait. */
+    val lock = ReentrantLock()
+
+    @Volatile private var ended = false
+    @Volatile private var loaded = record == null
+    private var pendingRemoval: (() -> Boolean)? = null
+    private val refusedTokens = LinkedHashSet<String>()
+
+    /**
+     * Set by the first `403 access-ended`, here or in an earlier process: no transport uses, restores,
+     * exchanges or signs in again.
+     * @throws MatrixClientException [MatrixClientError.SERVICE_UNAVAILABLE] when the kept state cannot be read.
+     */
+    val isAccessEnded: Boolean get() { load(); return ended }
+
+    /** Whether the vault removal of an ended account still has to succeed; true when that cannot be read. */
+    val isRemovalPending: Boolean get() = try {
+        load(); synchronized(this) { pendingRemoval != null }
+    } catch (_: MatrixClientException) { true }
+
+    /**
+     * Ends the account and removes its session with [remove], true once the vault no longer holds it. The
+     * end and the pending removal are recorded first; a removal that throws or returns false stays pending and
+     * is tried again by every later use, in this process or the next.
+     */
+    fun endAccess(remove: () -> Boolean) = lock.withLock {
+        ended = true
+        synchronized(this) { pendingRemoval = remove }
+        persist(MatrixExchangeAccountState(accessEnded = true, removalPending = true))
+        retryRemoval()
+    }
+
+    /**
+     * Publishes the end in memory at once, before anything about it is written: every check, the non-blocking
+     * [checkNotEndedNow] included, sees it from now on. [endAccess] still records it and removes the session.
+     */
+    fun markEndedNow() { ended = true }
+
+    /**
+     * The end as this process already knows it, without reading the record, taking a lock or retrying the
+     * removal: for a check that must not block (the main thread, just before the browser shows).
+     * @throws MatrixClientException [MatrixClientError.ACCESS_ENDED] once ended.
+     */
+    fun checkNotEndedNow() {
+        if (ended) throw MatrixClientException(MatrixClientError.ACCESS_ENDED)
+    }
+
+    /**
+     * @throws MatrixClientException [MatrixClientError.ACCESS_ENDED] once ended, after retrying a pending removal.
+     * An end already published with no removal pending throws at once, never waiting for [lock]: a writer
+     * holding it (the exchange that saw the `403`) does not hold this check back.
+     */
+    fun checkNotEnded() {
+        if (ended) {
+            // A removal an earlier process left pending is still found; an unreadable record changes nothing here.
+            try { load() } catch (_: MatrixClientException) { }
+        } else if (!isAccessEnded) return
+        if (synchronized(this) { pendingRemoval } != null) retryRemoval()
+        throw MatrixClientException(MatrixClientError.ACCESS_ENDED)
+    }
+
+    /**
+     * Matrix refused this access token and its refresh, or its refresh token was spent: no transport restores
+     * it, in this process or (with a [record]) a later one. Known in memory at once, then kept on disk.
+     * @throws MatrixClientException [MatrixClientError.SERVICE_UNAVAILABLE] when the kept state cannot be read
+     * or the refusal cannot be written (it still holds for this process: the caller must make sure no later
+     * process finds the refused session usable), [MatrixClientError.SIGNED_OUT] once the realm session ended.
+     */
+    fun markRefused(accessToken: String) {
+        load()
+        val kept = synchronized(this) {
+            refusedTokens += digest(accessToken)
+            while (refusedTokens.size > MAX_REFUSED) refusedTokens.remove(refusedTokens.first())
+            refusedTokens.toList()
+        }
+        val source = record ?: return
+        val written = try { source.writeRefused(kept) } catch (_: MatrixExchangeStorageException) {
+            throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+        }
+        if (!written) throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+    }
+
+    /** @throws MatrixClientException [MatrixClientError.SERVICE_UNAVAILABLE] when the kept state cannot be read. */
+    fun isRefused(accessToken: String): Boolean {
+        load()
+        return synchronized(this) { digest(accessToken) in refusedTokens }
+    }
+
+    private fun load() {
+        if (loaded) return
+        val source = record ?: return
+        val (state, refused) = try { source.read() to source.readRefused() } catch (_: MatrixExchangeStorageException) {
+            // Fail closed: nothing is restored or sent while the account's state cannot be read.
+            throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+        }
+        synchronized(this) {
+            if (loaded) return
+            if (state.isEnded) ended = true
+            if (state.removalPending && pendingRemoval == null) pendingRemoval = source.remove
+            // What an earlier process refused comes first; what this one refused meanwhile stays the newest.
+            val merged = LinkedHashSet(refused).apply { addAll(refusedTokens) }
+            refusedTokens.clear()
+            refusedTokens.addAll(merged.toList().takeLast(MAX_REFUSED))
+            loaded = true
+        }
+    }
+
+    private fun persist(state: MatrixExchangeAccountState) {
+        // A write that fails is still honoured by the record's store for the process.
+        try { record?.write?.invoke(state) } catch (_: MatrixExchangeStorageException) { }
+    }
+
+    private fun retryRemoval() = lock.withLock {
+        val remove = synchronized(this) { pendingRemoval } ?: return@withLock
+        val removed = try { remove() } catch (_: Exception) { false }
+        if (removed) {
+            synchronized(this) { if (pendingRemoval === remove) pendingRemoval = null }
+            persist(MatrixExchangeAccountState(accessEnded = true, removalPending = false))
+        }
+    }
+
+    private companion object {
+        const val MAX_REFUSED = MAX_REFUSED_TOKEN_DIGESTS
+        fun digest(token: String): String = MessageDigest.getInstance("SHA-256")
+            .digest(token.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+}
+
+/**
+ * The process's [MatrixExchangeAccount]s, one per key, and the tenant slug each organisation last resolved to.
+ *
+ * [tenantPublishLock] orders a tenant's publication (or the whole clear) against a seal: a writer remembers or
+ * clears under its write lock, and a transport holds its read lock from the moment it compares the accounts it
+ * locked with the tenants remembered now until its seal is committed, so no tenant appears (or ends unseen)
+ * in between. The order is fixed: the app's per-owner tenant lock, then the accounts' locks (by server name),
+ * then [tenantPublishLock], then the app's own state lock. Its read lock is never held across a network call.
+ */
+class MatrixExchangeAccounts {
+    val tenantPublishLock = java.util.concurrent.locks.ReentrantReadWriteLock()
+    fun <T> withTenantPublishReadLock(block: () -> T): T = tenantPublishLock.readLock().withLock(block)
+    private val accounts = java.util.concurrent.ConcurrentHashMap<String, MatrixExchangeAccount>()
+    /** Per key: the slug, or [KNOWN_ABSENT] once a read found none; no entry while nothing was read from disk. */
+    private val tenants = java.util.concurrent.ConcurrentHashMap<String, String>()
+    fun account(key: String, create: () -> MatrixExchangeAccount = { MatrixExchangeAccount() }): MatrixExchangeAccount =
+        accounts.computeIfAbsent(key) { create() }
+    fun rememberTenant(key: String, slug: String) {
+        require(slug != KNOWN_ABSENT)
+        tenants[key] = slug
+    }
+    /** The slug this process holds for [key]; null when none is known (absent, or not read yet). */
+    fun tenant(key: String): String? = tenants[key]?.takeIf { it != KNOWN_ABSENT }
+
+    /** What this process holds for [key]: a slug, a read that found none, or nothing read from disk yet. */
+    fun tenantLookup(key: String): MatrixTenantLookup = when (val held = tenants[key]) {
+        null -> MatrixTenantLookup.Unloaded
+        KNOWN_ABSENT -> MatrixTenantLookup.KnownAbsent
+        else -> MatrixTenantLookup.Found(held)
+    }
+
+    /**
+     * Records what a disk read found for [key] ([slug], or none), only while nothing is held for it yet, and
+     * returns what is held now: a slug published meanwhile wins over the read. From then on every lookup answers
+     * from memory, so a slug written to disk but not yet published (under the publication write lock) stays
+     * unseen until it is.
+     */
+    fun cacheTenantIfUnloaded(key: String, slug: String?): String? {
+        val held = tenants.putIfAbsent(key, slug ?: KNOWN_ABSENT) ?: return slug
+        return held.takeIf { it != KNOWN_ABSENT }
+    }
+    /** The account of [key] if this process has one: a map lookup only, never a read, a lock or a creation. */
+    fun existingAccount(key: String): MatrixExchangeAccount? = accounts[key]
+    fun clear() { accounts.clear(); tenants.clear() }
+
+    private companion object {
+        /** No slug is empty: an empty value stands for a read that found none. */
+        const val KNOWN_ABSENT = ""
+    }
+}
+
+/** What [MatrixExchangeAccounts] holds for one organisation's remembered tenant. */
+sealed interface MatrixTenantLookup {
+    data class Found(val slug: String) : MatrixTenantLookup
+    /** Read from disk, and none was kept. */
+    data object KnownAbsent : MatrixTenantLookup
+    /** Not read from disk yet in this process. */
+    data object Unloaded : MatrixTenantLookup
+}
+
+/**
+ * Without exchange mode: the access tokens whose single-use refresh token Matrix already answered for, shared by
+ * every transport of one realm session. A transport built (a channel reopened) while a sibling's clean-up of the
+ * stored row is still running, or blocked, never refreshes with the spent token it reads back from that row.
+ * Memory only, digests only, thread-safe.
+ */
+class MatrixSpentRefreshTokens {
+    private val digests = LinkedHashSet<String>()
+
+    fun markSpent(accessToken: String) = synchronized(this) {
+        digests += digest(accessToken)
+        while (digests.size > MAX_KEPT) digests.remove(digests.first())
+    }
+
+    fun isSpent(accessToken: String): Boolean = synchronized(this) { digest(accessToken) in digests }
+
+    private companion object {
+        const val MAX_KEPT = 256
+        fun digest(token: String): String = MessageDigest.getInstance("SHA-256")
+            .digest(token.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
+    }
+}
+
+/**
+ * The workspace homeserver as Core's tenant read resolved it, with everything the transport needs there.
+ * Built by the app on a worker; every closure is fenced by the app's own session checks.
+ */
+class MatrixExchangeBinding(
+    /** The tenant's slug: the homeserver is `{serverSlug}.{matrix domain}`, never the organisation's slug. */
+    val serverSlug: String,
+    /**
+     * Null when Core advertises no URL, or one that failed the check: no credential is sent anywhere. Its second
+     * argument publishes a `403 access-ended` in memory; it runs before anything about the end is written. Its
+     * third collects the logouts of issued sessions that cannot be kept: the caller runs them once its locks are
+     * released, never inside the exchange.
+     */
+    val exchange: ((MatrixExchangeReason, onAccessEnded: () -> Unit, owedLogouts: MutableList<() -> Unit>) -> MatrixExchangeOutcome)?,
+    /**
+     * The `PersistedMatrixSession` bytes stored for this homeserver's account, or null when none is.
+     * Throws [MatrixClientException] [MatrixClientError.SERVICE_UNAVAILABLE] when the vault cannot be read.
+     */
+    val loadVault: () -> ByteArray?,
+    /** Seals the session; false when the session it belongs to has ended. May throw [MatrixClientException]. */
+    val saveVault: (ByteArray) -> Boolean,
+    /**
+     * `403 access-ended`: forgets this homeserver's session and pushers, in memory and in the vault. True once
+     * the vault no longer holds it; false or a throw leaves the removal pending (see [MatrixExchangeAccount]).
+     */
+    val endAccess: () -> Boolean,
+    /** Logs an issued session out with its own token, outside any fence. */
+    val logout: (PersistedMatrixSession) -> Unit,
+    /** A back-off wait the exchange asked for, taken with no lock held; ends early (throwing) with the fence. */
+    val pause: (Long) -> Unit = { millis -> Thread.sleep(millis) },
+)
+
+/**
+ * Exchange mode of [MatrixChannelConversationTransport]. [resolve] reads Core's tenant on a worker and is
+ * null when that read failed; the interactive fallback then keeps today's homeserver, behind both gates,
+ * unless the tenant this organisation last resolved to ([rememberedTenant]) has ended the member's access.
+ * The fallback opens only where [fallbackAvailable] (the device's handler for the Matrix callback) holds and
+ * the member asked. [accountFor] gives the process's one [MatrixExchangeAccount] of a homeserver (by server
+ * name) for this member: every transport of the session shares it. [rememberTenant] keeps each slug [resolve]
+ * gave before the transport uses it: false once the realm session ended, and a [MatrixExchangeStorageException]
+ * when it could not be made durable (neither is used then). [rememberedTenant] may throw [MatrixClientException]
+ * or [MatrixExchangeStorageException] when the kept slug cannot be read.
+ */
+class MatrixExchangeMode(
+    val resolve: () -> MatrixExchangeBinding?,
+    val fallbackAvailable: () -> Boolean,
+    val accountFor: (String) -> MatrixExchangeAccount = MatrixExchangeAccounts().let { accounts -> { accounts.account(it) } },
+    val rememberTenant: (String) -> Boolean = { true },
+    val rememberedTenant: () -> String? = { null },
+    /**
+     * The remembered tenant's account as this process already holds it, or null: never reads, locks or creates
+     * anything, so the main thread may ask it just before the browser shows.
+     */
+    val rememberedTenantNow: () -> MatrixExchangeAccount? = { null },
+    /**
+     * The read side of [MatrixExchangeAccounts.tenantPublishLock] where tenants are remembered: held from the
+     * comparison of the locked accounts with the remembered tenants to the commit of the seal. Null: tenants are
+     * never published concurrently (a transport on its own).
+     */
+    val tenantPublishReadLock: java.util.concurrent.locks.Lock? = null,
+)
+
 /**
  * Live `ChannelConversationTransport` backed by `MatrixRoomClient`, supporting both pre-authenticated
  * tokens and production Synapse OIDC SSO (`m.login.token`) sessions sealed in `RustSessionVault`.
@@ -1786,9 +2269,9 @@ class MatrixRoomClient private constructor(
 class MatrixChannelConversationTransport private constructor(
     initialOwnUserId: String,
     private val roomClient: MatrixRoomClient,
-    private val organisationSlug: String,
+    organisationSlug: String,
     private val matrixDomain: String,
-    private val matrixServerName: String,
+    matrixServerName: String,
     private val authStrategy: AuthStrategy,
     private val fetchWorkspace: ((String) -> WorkspaceOutcome)?,
 ) : ChannelConversationTransport, AutoCloseable {
@@ -1803,13 +2286,43 @@ class MatrixChannelConversationTransport private constructor(
             val loadVault: (String, String) -> ByteArray?,
             val saveVault: (String, String, ByteArray) -> Boolean,
             val onSessionEstablished: ((PersistedMatrixSession) -> Unit)?,
+            val exchange: MatrixExchangeMode? = null,
+            /**
+             * Drops the stored refresh token of the session whose access token is the third argument, only while
+             * the realm session holds (never bound to one channel) and only while the stored row is still that
+             * session; true once no such refresh token is stored. Null: a load and compare-and-save stands in.
+             */
+            val stripSpentRefreshToken: ((String, String, String) -> Boolean)? = null,
+            /** Spent refresh tokens known to every transport of the realm session; null: this transport's only. */
+            val spentRefreshTokens: MatrixSpentRefreshTokens? = null,
         ) : AuthStrategy
     }
+
+    /** The organisation's slug, until exchange mode resolves the tenant's. */
+    @Volatile private var organisationSlug: String = organisationSlug
+    @Volatile private var matrixServerName: String = matrixServerName
+    @Volatile private var exchangeBinding: MatrixExchangeBinding? = null
+    /** The last exchange was unavailable: only the member's action leads on, to the fallback or a new try. */
+    @Volatile private var exchangeFallbackPending = false
+    private val memberAction = ThreadLocal<Boolean>()
 
     private val stateLock = Any()
     @Volatile private var currentOwnUserId: String = initialOwnUserId
     private var cachedHomeserverOrigin: String? = null
     private var cachedSession: PersistedMatrixSession? = null
+    /**
+     * Without exchange mode: access tokens whose single-use refresh token Matrix answered for but the answer was
+     * unusable. A session read back with one of them (a row the clean-up has not reached yet) never refreshes.
+     * Guarded by [stateLock].
+     */
+    private val refusedLegacyTokens = HashSet<String>()
+
+    /** [session] without its refresh token when that token was already spent, here or by a sibling transport. */
+    private fun withoutSpentRefresh(session: PersistedMatrixSession): PersistedMatrixSession = synchronized(stateLock) {
+        val shared = (authStrategy as? AuthStrategy.SsoVault)?.spentRefreshTokens
+        val spent = session.accessToken in refusedLegacyTokens || shared?.isSpent(session.accessToken) == true
+        if (session.refreshToken != null && spent) session.copy(refreshToken = null) else session
+    }
 
     override val ownUserId: String
         get() = currentOwnUserId
@@ -1845,6 +2358,9 @@ class MatrixChannelConversationTransport private constructor(
         saveVault: (String, String, ByteArray) -> Boolean,
         onSessionEstablished: ((PersistedMatrixSession) -> Unit)? = null,
         fetchWorkspace: ((String) -> WorkspaceOutcome)? = null,
+        exchange: MatrixExchangeMode? = null,
+        stripSpentRefreshToken: ((String, String, String) -> Boolean)? = null,
+        spentRefreshTokens: MatrixSpentRefreshTokens? = null,
     ) : this(
         initialOwnUserId = "@${initialExpectedSubject ?: "member"}:${organisationSlug.lowercase()}.${matrixDomain.lowercase()}",
         roomClient = roomClient,
@@ -1859,6 +2375,9 @@ class MatrixChannelConversationTransport private constructor(
             loadVault = loadVault,
             saveVault = saveVault,
             onSessionEstablished = onSessionEstablished,
+            exchange = exchange,
+            stripSpentRefreshToken = stripSpentRefreshToken,
+            spentRefreshTokens = spentRefreshTokens,
         ),
         fetchWorkspace = fetchWorkspace,
     )
@@ -1875,6 +2394,9 @@ class MatrixChannelConversationTransport private constructor(
         saveVault: (String, String, ByteArray) -> Boolean,
         onSessionEstablished: ((PersistedMatrixSession) -> Unit)? = null,
         fetchWorkspace: ((String) -> WorkspaceOutcome)? = null,
+        exchange: MatrixExchangeMode? = null,
+        stripSpentRefreshToken: ((String, String, String) -> Boolean)? = null,
+        spentRefreshTokens: MatrixSpentRefreshTokens? = null,
     ) : this(
         roomClient = roomClient,
         organisationId = organisationId,
@@ -1892,6 +2414,9 @@ class MatrixChannelConversationTransport private constructor(
         saveVault = saveVault,
         onSessionEstablished = onSessionEstablished,
         fetchWorkspace = fetchWorkspace,
+        exchange = exchange,
+        stripSpentRefreshToken = stripSpentRefreshToken,
+        spentRefreshTokens = spentRefreshTokens,
     )
 
     fun logoutIfAuthenticated(): Boolean {
@@ -1921,14 +2446,16 @@ class MatrixChannelConversationTransport private constructor(
         }
         is AuthStrategy.SsoVault -> {
             val inMem = synchronized(stateLock) { cachedSession }
-            if (inMem != null) {
+            if (strategy.exchange != null) {
+                exchangedContext(strategy, strategy.exchange, inMem)
+            } else if (inMem != null) {
                 inMem.homeserverOrigin to inMem.accessToken
             } else {
                 val expectedSub = strategy.expectedSubjectProvider()
                 val restored = runCatching {
                     strategy.loadVault(strategy.organisationId, strategy.vaultDeviceId)
                         ?.let(PersistedMatrixSession::decodeVaultBytes)
-                }.getOrNull()
+                }.getOrNull()?.let(::withoutSpentRefresh)
                 if (restored != null &&
                     restored.serverName == matrixServerName &&
                     restored.userId == "@$expectedSub:$matrixServerName"
@@ -1949,15 +2476,7 @@ class MatrixChannelConversationTransport private constructor(
                         expectedSubject = expectedSub,
                         ssoAuthorizer = strategy.ssoAuthorizer,
                     )
-                    val saved = strategy.saveVault(
-                        strategy.organisationId,
-                        strategy.vaultDeviceId,
-                        authenticated.encodeVaultBytes(),
-                    )
-                    if (!saved) {
-                        roomClient.logout(authenticated.homeserverOrigin, authenticated.accessToken)
-                        throw MatrixClientException(MatrixClientError.SIGNED_OUT)
-                    }
+                    keepSignInOrLogOut(strategy, authenticated)
                     synchronized(stateLock) {
                         cachedSession = authenticated
                         cachedHomeserverOrigin = authenticated.homeserverOrigin
@@ -1970,71 +2489,891 @@ class MatrixChannelConversationTransport private constructor(
         }
     }
 
+    /**
+     * Exchange mode: the session this transport holds, unless its homeserver ended the member's access (here,
+     * in a sibling or in an earlier process) or Matrix refused it to a sibling; otherwise one established on
+     * the tenant's homeserver. The access is checked on the held session's own homeserver: before the tenant
+     * is known, the organisation slug's homeserver is never checked in its place.
+     */
+    private fun exchangedContext(
+        strategy: AuthStrategy.SsoVault,
+        mode: MatrixExchangeMode,
+        inMem: PersistedMatrixSession?,
+    ): Pair<String, String> {
+        if (inMem != null) {
+            // A session restored without the tenant read still answers to the tenant last resolved.
+            rememberedGuard(mode)?.let { checkAccount(it) }
+            val account = mode.accountFor(inMem.serverName)
+            checkAccount(account)
+            if (!account.isRefused(inMem.accessToken)) return inMem.homeserverOrigin to inMem.accessToken
+            synchronized(stateLock) { if (cachedSession === inMem) cachedSession = null }
+        }
+        return establishExchanged(strategy, mode, refused = inMem).session.let { it.homeserverOrigin to it.accessToken }
+    }
+
+    /**
+     * Exchange mode: the last check before a request with [token] is sent, run inside the Matrix client's lock
+     * (a `/sync` queued behind another one runs it once it gets the lock). The request is not sent once the
+     * token's homeserver ended the member's access, or once the token was refused or replaced meanwhile.
+     */
+    private fun dispatchGuard(token: String): (() -> Unit)? {
+        val mode = (authStrategy as? AuthStrategy.SsoVault)?.exchange ?: return null
+        val server = synchronized(stateLock) { cachedSession?.takeIf { it.accessToken == token }?.serverName } ?: matrixServerName
+        return {
+            rememberedGuard(mode)?.let { checkAccount(it) }
+            val account = mode.accountFor(server)
+            checkAccount(account)
+            val current = synchronized(stateLock) { cachedSession }
+            if (account.isRefused(token) || current?.accessToken != token) throw MatrixClientException(MatrixClientError.UNAUTHORIZED)
+        }
+    }
+
     private fun <T> withAuthenticatedRetry(
         syncFence: SessionFence? = null,
-        block: (String, String, SessionFence?) -> T,
+        block: (String, String, SessionFence?, (() -> Unit)?) -> T,
     ): T {
         val (origin, token) = resolveAuthenticatedContext()
         return try {
-            block(origin, token, syncFence)
+            block(origin, token, syncFence, dispatchGuard(token))
         } catch (err: MatrixClientException) {
             val strategy = authStrategy as? AuthStrategy.SsoVault ?: throw err
             val current = synchronized(stateLock) { cachedSession }
             if (err.reason != MatrixClientError.UNAUTHORIZED || current == null) {
                 throw err
             }
-            val expectedSub = strategy.expectedSubjectProvider()
-            val refreshToken = current.refreshToken
-            var reauthenticatedViaSso = false
-            val recovered: PersistedMatrixSession = if (refreshToken != null) {
-                try {
-                    val (newAccess, newRefresh) = roomClient.refreshSession(current.homeserverOrigin, refreshToken)
-                    PersistedMatrixSession(
-                        homeserverOrigin = current.homeserverOrigin,
-                        serverName = current.serverName,
-                        userId = current.userId,
-                        deviceId = current.deviceId,
-                        accessToken = newAccess,
-                        refreshToken = newRefresh ?: refreshToken,
-                    )
-                } catch (refreshErr: MatrixClientException) {
-                    if (refreshErr.reason != MatrixClientError.UNAUTHORIZED &&
-                        refreshErr.reason != MatrixClientError.FORBIDDEN
-                    ) {
-                        throw refreshErr
-                    }
-                    reauthenticatedViaSso = true
-                    roomClient.authenticateWithSso(
-                        homeserverOrigin = current.homeserverOrigin,
-                        serverName = matrixServerName,
-                        deviceId = strategy.vaultDeviceId,
-                        expectedSubject = expectedSub,
-                        ssoAuthorizer = strategy.ssoAuthorizer,
-                    )
+            if (strategy.exchange != null) {
+                if (current.accessToken != token) {
+                    // Another transport already replaced the session this request held: it is used as it is,
+                    // with no refresh, and still checked at dispatch.
+                    return block(current.homeserverOrigin, current.accessToken, syncFence, dispatchGuard(current.accessToken))
                 }
-            } else {
-                reauthenticatedViaSso = true
-                roomClient.authenticateWithSso(
-                    homeserverOrigin = current.homeserverOrigin,
-                    serverName = matrixServerName,
-                    deviceId = strategy.vaultDeviceId,
-                    expectedSubject = expectedSub,
-                    ssoAuthorizer = strategy.ssoAuthorizer,
-                )
+                val recovered = recoverExchanged(strategy, strategy.exchange, current)
+                // A silent recovery keeps the caller's fence; only the interactive sign-in outlives it.
+                return block(recovered.session.homeserverOrigin, recovered.session.accessToken,
+                    if (recovered.interactive) null else syncFence, dispatchGuard(recovered.session.accessToken))
             }
-            val saved = strategy.saveVault(strategy.organisationId, strategy.vaultDeviceId, recovered.encodeVaultBytes())
-            if (!saved) {
-                roomClient.logout(recovered.homeserverOrigin, recovered.accessToken)
+            return recoverLegacy(strategy, current, syncFence, block)
+        }
+    }
+
+    /** One switch-off `/refresh` of a stored row's refresh token, as every transport waiting on it sees its end. */
+    private class LegacyRefreshFlight {
+        val done = java.util.concurrent.CountDownLatch(1)
+        /** The session the row holds once it ended: the rotation kept, or a sibling's newer sign-in. */
+        @Volatile var kept: PersistedMatrixSession? = null
+        /** Matrix answered or refused the refresh token: no transport ever submits it again. */
+        @Volatile var spent = false
+        /** Neither (nothing reached Matrix, or the answer never came): what a waiter reports, sending nothing. */
+        @Volatile var failure: MatrixClientError? = null
+    }
+
+    /** What [keepLegacyRotation] found in the row. */
+    private sealed interface RotationKept {
+        data object Saved : RotationKept
+        data object Refused : RotationKept
+        /** The row no longer holds the refreshed session (a sibling's newer sign-in, or none): left as it is. */
+        class Replaced(val stored: PersistedMatrixSession?) : RotationKept
+    }
+
+    /**
+     * Without exchange mode, Matrix refused [current]. Its refresh token is submitted once for every transport of
+     * the process: the first to get here owns the `/refresh` (and the save of its rotation); a sibling that gets
+     * here for the same row and token meanwhile waits for that outcome and adopts it, or signs in again once the
+     * token is spent. No logout runs while the `/refresh` is still owned.
+     */
+    private fun <T> recoverLegacy(
+        strategy: AuthStrategy.SsoVault,
+        current: PersistedMatrixSession,
+        syncFence: SessionFence?,
+        block: (String, String, SessionFence?, (() -> Unit)?) -> T,
+    ): T {
+        val expectedSub = strategy.expectedSubjectProvider()
+        var flight: LegacyRefreshFlight? = null
+        var flightKey: String? = null
+        var refreshToken: String? = null
+        while (true) {
+            // The flight is looked up by the held refresh token, spent or not: a sibling's flight still in the air
+            // for it is joined even once Matrix answered it, so its saved rotation is adopted here as well.
+            val rawRefresh = current.refreshToken ?: break
+            val key = legacyFlightKey(strategy, rawRefresh)
+            var mine = false
+            var stored: PersistedMatrixSession? = null
+            val existing = synchronized(legacyRefreshFlights) {
+                legacyRefreshFlights[key]?.let { return@synchronized it }
+                // No flight in the air: one that ended already saved its outcome (its entry goes only after the
+                // save), so the row is read here before anything is sent.
+                stored = storedLegacyRow(strategy)
+                if (legacyRefreshIsUnsendable(current, rawRefresh, stored)) return@synchronized null
+                LegacyRefreshFlight().also { legacyRefreshFlights[key] = it; mine = true }
+            }
+            if (existing == null) {
+                val replacement = stored?.takeIf { usableLegacyReplacement(current, rawRefresh, it, expectedSub) }
+                synchronized(stateLock) { refusedLegacyTokens += current.accessToken }
+                // Spent with nothing kept in its place: the member signs in again.
+                if (replacement == null) break
+                adoptLegacy(strategy, withoutSpentRefresh(replacement), syncFence)
+                return block(replacement.homeserverOrigin, replacement.accessToken, syncFence, null)
+            }
+            if (mine) { flight = existing; flightKey = key; refreshToken = rawRefresh; break }
+            awaitLegacyFlight(existing, syncFence)
+            // The wait may have ended with the sibling's outcome as this transport's own fence closed.
+            checkLegacyFences(syncFence)
+            existing.kept?.takeIf { it.serverName == current.serverName && it.userId == current.userId }?.let { kept ->
+                synchronized(stateLock) { refusedLegacyTokens += current.accessToken }
+                adoptLegacy(strategy, kept, syncFence)
+                return block(kept.homeserverOrigin, kept.accessToken, syncFence, null)
+            }
+            if (!existing.spent) throw MatrixClientException(existing.failure ?: MatrixClientError.TRANSPORT)
+            // Spent by the sibling: this transport never sends it; the next turn finds it unsendable.
+            synchronized(stateLock) { refusedLegacyTokens += current.accessToken }
+        }
+
+        var kept: PersistedMatrixSession? = null
+        if (refreshToken != null) {
+            val owner = checkNotNull(flight)
+            // Rotations that cannot be kept: logged out once the flight is over, so no sibling waits on a logout.
+            val owedLogouts = ArrayList<String>()
+            try {
+                kept = refreshLegacy(strategy, current, refreshToken, expectedSub, owner, owedLogouts)
+                owner.kept = kept
+            } catch (error: Exception) {
+                if (!owner.spent) owner.failure = (error as? MatrixClientException)?.reason ?: MatrixClientError.SERVICE_UNAVAILABLE
+                throw error
+            } finally {
+                synchronized(legacyRefreshFlights) { if (legacyRefreshFlights[flightKey] === owner) legacyRefreshFlights.remove(flightKey) }
+                owner.done.countDown()
+                for (access in owedLogouts) runCatching { roomClient.logout(current.homeserverOrigin, access) }
+            }
+        }
+        if (kept != null) {
+            adoptLegacy(strategy, kept, syncFence)
+            return block(kept.homeserverOrigin, kept.accessToken, syncFence, null)
+        }
+        // No refresh token left, or Matrix refused it: the member signs in again.
+        val authenticated = roomClient.authenticateWithSso(
+            homeserverOrigin = current.homeserverOrigin,
+            serverName = matrixServerName,
+            deviceId = strategy.vaultDeviceId,
+            expectedSubject = expectedSub,
+            ssoAuthorizer = strategy.ssoAuthorizer,
+        )
+        keepSignInOrLogOut(strategy, authenticated)
+        // A fresh sign-in belongs to no sync cycle: only this transport's fence gates its adoption.
+        adoptLegacy(strategy, authenticated, null)
+        return block(authenticated.homeserverOrigin, authenticated.accessToken, null, null)
+    }
+
+    /**
+     * The owned `/refresh` of [current]'s [refreshToken]. Returns the session the row now holds (the rotation, or a
+     * sibling's newer sign-in that replaced it meanwhile), or null when Matrix refused the token (a sign-in follows).
+     * A rotation that cannot be kept, or arrives as the fence closes, is put in [owedLogouts] and never stored.
+     */
+    private fun refreshLegacy(
+        strategy: AuthStrategy.SsoVault,
+        current: PersistedMatrixSession,
+        refreshToken: String,
+        expectedSub: String,
+        flight: LegacyRefreshFlight,
+        owedLogouts: MutableList<String>,
+    ): PersistedMatrixSession? {
+        var answered = false
+        val (newAccess, newRefresh) = try {
+            roomClient.refreshSession(current.homeserverOrigin, refreshToken, discardRotation = { owedLogouts += it }) {
+                // Matrix answered: the single-use refresh token is spent from now on, whatever the body is. The
+                // refusal is published (here and to every sibling transport) and the stored row loses the token
+                // before anything else runs, the logout of an unusable rotation included: a channel reopened
+                // while that logout is blocked never reads the spent token back and sends it again.
+                answered = true
+                flight.spent = true
+                spendLegacyRefresh(strategy, current)
+            }
+        } catch (refreshErr: MatrixClientException) {
+            // Answered but unusable: the held session and the stored row already lost the token, and the next `401`
+            // signs in again instead.
+            if (answered) throw refreshErr
+            if (refreshErr.reason != MatrixClientError.UNAUTHORIZED && refreshErr.reason != MatrixClientError.FORBIDDEN) {
+                throw refreshErr
+            }
+            flight.spent = true
+            return null
+        }
+        val rotation = PersistedMatrixSession(
+            homeserverOrigin = current.homeserverOrigin,
+            serverName = current.serverName,
+            userId = current.userId,
+            deviceId = current.deviceId,
+            accessToken = newAccess,
+            refreshToken = newRefresh ?: refreshToken,
+        )
+        // The member left as the rotation arrived: it is logged out, and never stored.
+        if (roomClient.isFenceInvalidated) {
+            owedLogouts += newAccess
+            throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+        }
+        val outcome = try {
+            keepLegacyRotation(strategy, current, rotation)
+        } catch (error: Exception) {
+            owedLogouts += newAccess
+            runCatching { stripSpentLegacyRefresh(strategy, current) }
+            throw error
+        }
+        when (outcome) {
+            RotationKept.Saved -> if (roomClient.isFenceInvalidated) {
+                // Stored as the member left: logged out, and its refresh token never sent.
+                owedLogouts += newAccess
+                spendLegacyRefresh(strategy, rotation)
                 throw MatrixClientException(MatrixClientError.SIGNED_OUT)
             }
-            synchronized(stateLock) {
-                cachedSession = recovered
-                cachedHomeserverOrigin = recovered.homeserverOrigin
-                currentOwnUserId = recovered.userId
+            RotationKept.Refused -> {
+                owedLogouts += newAccess
+                runCatching { stripSpentLegacyRefresh(strategy, current) }
+                throw MatrixClientException(MatrixClientError.SIGNED_OUT)
             }
-            strategy.onSessionEstablished?.invoke(recovered)
-            block(recovered.homeserverOrigin, recovered.accessToken, if (reauthenticatedViaSso) null else syncFence)
+            is RotationKept.Replaced -> {
+                // A sibling's newer sign-in (or none) holds the row: never overwritten; the rotation is logged out.
+                owedLogouts += newAccess
+                val sibling = outcome.stored?.takeIf {
+                    it.serverName == matrixServerName && it.userId == "@$expectedSub:$matrixServerName" &&
+                        synchronized(stateLock) { it.accessToken !in refusedLegacyTokens }
+                } ?: throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+                return withoutSpentRefresh(sibling)
+            }
         }
+        return rotation
+    }
+
+    /** Waits, with no lock held, for a sibling's `/refresh` of the same row; either fence ends the wait. */
+    private fun awaitLegacyFlight(flight: LegacyRefreshFlight, syncFence: SessionFence?) {
+        try {
+            while (!flight.done.await(50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
+                checkLegacyFences(syncFence)
+            }
+        } catch (_: InterruptedException) {
+            Thread.currentThread().interrupt()
+            throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+        }
+    }
+
+    /** The transport's own fence and the sync cycle's: a closed one adopts nothing and reports nothing. */
+    private fun checkLegacyFences(syncFence: SessionFence?) {
+        if (roomClient.isFenceInvalidated || syncFence?.isInvalidated == true) {
+            throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+        }
+    }
+
+    /** The switch-off vault row as it is now; null when there is none or it cannot be read. */
+    private fun storedLegacyRow(strategy: AuthStrategy.SsoVault): PersistedMatrixSession? = runCatching {
+        strategy.loadVault(strategy.organisationId, strategy.vaultDeviceId)?.let(PersistedMatrixSession::decodeVaultBytes)
+    }.getOrNull()
+
+    /**
+     * Whether [current]'s [rawRefresh] must not be sent, with no flight in the air for it: it was spent (here, or by
+     * a sibling transport), or the row no longer holds [current]'s exact access and refresh tokens, whatever holds
+     * it now (a usable replacement is adopted by the caller; a refused one means a sign-in). A row that cannot be
+     * read leaves only what this process knows.
+     */
+    private fun legacyRefreshIsUnsendable(
+        current: PersistedMatrixSession,
+        rawRefresh: String,
+        stored: PersistedMatrixSession?,
+    ): Boolean {
+        if (withoutSpentRefresh(current).refreshToken == null) return true
+        if (stored == null) return false
+        return stored.refreshToken != rawRefresh || stored.accessToken != current.accessToken
+    }
+
+    /** [stored] replaced [current] in the row for the same member, without its refresh token, and is not refused. */
+    private fun usableLegacyReplacement(
+        current: PersistedMatrixSession,
+        rawRefresh: String,
+        stored: PersistedMatrixSession,
+        expectedSub: String,
+    ): Boolean =
+        stored.accessToken != current.accessToken && stored.refreshToken != rawRefresh &&
+            stored.serverName == current.serverName && stored.userId == current.userId &&
+            stored.serverName == matrixServerName && stored.userId == "@$expectedSub:$matrixServerName" &&
+            synchronized(stateLock) { stored.accessToken !in refusedLegacyTokens } &&
+            (authStrategy as? AuthStrategy.SsoVault)?.spentRefreshTokens?.isSpent(stored.accessToken) != true
+
+    /**
+     * Caches and publishes [session] only while this transport's fence and [syncFence] are active, holding their
+     * locks (then [stateLock]): a sign-out racing it either waits until the session is published, or the adoption
+     * throws `SIGNED_OUT` with nothing cached or published.
+     */
+    private fun adoptLegacy(
+        strategy: AuthStrategy.SsoVault,
+        session: PersistedMatrixSession,
+        syncFence: SessionFence?,
+    ) {
+        roomClient.runIfFenceActive(syncFence) {
+            synchronized(stateLock) {
+                cachedSession = session
+                cachedHomeserverOrigin = session.homeserverOrigin
+                currentOwnUserId = session.userId
+            }
+            strategy.onSessionEstablished?.invoke(session)
+        }
+    }
+
+    /**
+     * Without exchange mode, stores a fresh sign-in; one that cannot be kept (refused, or the save throws) is
+     * logged out before the failure surfaces, so no session is left live on Matrix.
+     */
+    private fun keepSignInOrLogOut(strategy: AuthStrategy.SsoVault, authenticated: PersistedMatrixSession) {
+        val saved = try {
+            saveLegacyVault(strategy, authenticated)
+        } catch (error: Exception) {
+            runCatching { roomClient.logout(authenticated.homeserverOrigin, authenticated.accessToken) }
+            throw error
+        }
+        if (!saved) {
+            runCatching { roomClient.logout(authenticated.homeserverOrigin, authenticated.accessToken) }
+            throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+        }
+    }
+
+    /**
+     * Without exchange mode, Matrix answered [current]'s `/refresh`: its single-use refresh token is spent. Recorded
+     * here and for every sibling transport (under [stateLock]), the held session dropped, then the stored row
+     * stripped of the token, all before the caller does anything else with the answer.
+     */
+    private fun spendLegacyRefresh(strategy: AuthStrategy.SsoVault, current: PersistedMatrixSession) {
+        synchronized(stateLock) {
+            refusedLegacyTokens += current.accessToken
+            strategy.spentRefreshTokens?.markSpent(current.accessToken)
+            if (cachedSession === current) cachedSession = null
+        }
+        runCatching { stripSpentLegacyRefresh(strategy, current) }
+    }
+
+    /**
+     * Without exchange mode, stores [session] as the vault's row, under the process's [fallbackVaultLock]: a
+     * sibling's load and compare-and-save ([stripSpentLegacyRefresh], [keepLegacyRotation]) never interleaves with
+     * it (and never writes an older row over this one). Never held across a network call.
+     */
+    private fun saveLegacyVault(strategy: AuthStrategy.SsoVault, session: PersistedMatrixSession): Boolean {
+        val bytes = session.encodeVaultBytes()
+        return synchronized(fallbackVaultLock) { strategy.saveVault(strategy.organisationId, strategy.vaultDeviceId, bytes) }
+    }
+
+    /**
+     * Stores [rotation] only while the row still holds [refreshed], the session whose refresh token rotated: a
+     * sibling's newer sign-in stored meanwhile, or a row removed, is never overwritten. Compared and saved under
+     * [fallbackVaultLock], where every switch-off save runs.
+     */
+    private fun keepLegacyRotation(
+        strategy: AuthStrategy.SsoVault,
+        refreshed: PersistedMatrixSession,
+        rotation: PersistedMatrixSession,
+    ): RotationKept = synchronized(fallbackVaultLock) {
+        val stored = strategy.loadVault(strategy.organisationId, strategy.vaultDeviceId)
+            ?.let { runCatching { PersistedMatrixSession.decodeVaultBytes(it) }.getOrNull() }
+        when {
+            stored?.accessToken != refreshed.accessToken -> RotationKept.Replaced(stored)
+            strategy.saveVault(strategy.organisationId, strategy.vaultDeviceId, rotation.encodeVaultBytes()) -> RotationKept.Saved
+            else -> RotationKept.Refused
+        }
+    }
+
+    /**
+     * Drops [spent]'s refresh token from the stored row, only while that row is still [spent]'s session: a row a
+     * later sign-in or rotation stored is never touched. The app's hook runs it under the vault lock and the realm
+     * session's fence; without one, a load and compare-and-save stands in, serialised with every transport's
+     * switch-off save by [fallbackVaultLock] (one per process, as the vault is), with no network call under it.
+     */
+    private fun stripSpentLegacyRefresh(strategy: AuthStrategy.SsoVault, spent: PersistedMatrixSession): Boolean {
+        strategy.stripSpentRefreshToken?.let { return it(strategy.organisationId, strategy.vaultDeviceId, spent.accessToken) }
+        return synchronized(fallbackVaultLock) {
+            val stored = strategy.loadVault(strategy.organisationId, strategy.vaultDeviceId)
+                ?.let(PersistedMatrixSession::decodeVaultBytes)
+            if (stored?.accessToken != spent.accessToken || stored.refreshToken == null) true
+            else strategy.saveVault(strategy.organisationId, strategy.vaultDeviceId, stored.copy(refreshToken = null).encodeVaultBytes())
+        }
+    }
+
+    private companion object {
+        /** Serialises the switch-off vault row's saves, compare-and-saves and stand-in strip, across every transport. */
+        val fallbackVaultLock = Any()
+
+        /** The process's switch-off `/refresh` calls in flight, by vault row and refresh token (digested). */
+        val legacyRefreshFlights = HashMap<String, LegacyRefreshFlight>()
+
+        fun legacyFlightKey(strategy: AuthStrategy.SsoVault, refreshToken: String): String =
+            MessageDigest.getInstance("SHA-256")
+                .digest("${strategy.organisationId}\n${strategy.vaultDeviceId}\n$refreshToken".toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+    }
+
+    override fun <T> asMemberAction(block: () -> T): T {
+        val previous = memberAction.get()
+        memberAction.set(true)
+        try { return block() } finally { if (previous == null) memberAction.remove() else memberAction.set(previous) }
+    }
+
+    private fun isMemberAction(): Boolean = memberAction.get() == true
+
+    /**
+     * Exchange mode only: establishes the workspace's session silently (never a prompt or a browser) and
+     * runs one workspace-wide `/sync` before any channel opens. Returns `next_batch`.
+     */
+    fun syncWorkspace(): String {
+        if ((authStrategy as? AuthStrategy.SsoVault)?.exchange == null) throw MatrixClientException(MatrixClientError.INVALID_INPUT)
+        return withAuthenticatedRetry { origin, token, _, guard -> roomClient.syncWorkspace(origin, token, guard) }
+    }
+
+    /**
+     * The tenant's homeserver, read once per transport; a failed read is not kept, so the next call reads
+     * again. One read without a usable URL is read again on the member's own action, so a Retry finds a URL
+     * Core advertised since.
+     */
+    private fun resolvedBinding(mode: MatrixExchangeMode): MatrixExchangeBinding? {
+        val known = exchangeBinding
+        if (known != null && (known.exchange != null || !isMemberAction())) return known
+        return mode.resolve()?.also { binding ->
+            // Kept, durably, before it is used: a later failed read (in this process or the next) never offers
+            // the organisation slug's homeserver in place of this tenant. A slug that cannot be kept is not used.
+            val kept = try { mode.rememberTenant(binding.serverSlug) } catch (_: MatrixExchangeStorageException) {
+                throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+            }
+            if (!kept) throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+            synchronized(stateLock) {
+                organisationSlug = binding.serverSlug
+                matrixServerName = "${binding.serverSlug}.$matrixDomain"
+                exchangeBinding = binding
+            }
+        } ?: known
+    }
+
+    private class Established(val session: PersistedMatrixSession, val interactive: Boolean)
+
+    /** The process's shared state of the homeserver this transport is on now. */
+    private fun account(mode: MatrixExchangeMode): MatrixExchangeAccount = mode.accountFor(matrixServerName)
+
+    /** Once the account's access ended, this transport forgets its session and sends nothing. */
+    private fun checkAccess(mode: MatrixExchangeMode) = checkAccount(account(mode))
+
+    private fun checkAccount(account: MatrixExchangeAccount) {
+        try {
+            account.checkNotEnded()
+        } catch (error: MatrixClientException) {
+            if (error.reason == MatrixClientError.ACCESS_ENDED) synchronized(stateLock) { cachedSession = null }
+            throw error
+        }
+    }
+
+    /**
+     * Core's tenant read failed: the tenant this organisation resolved to before (in this process or an
+     * earlier one) still decides. Its account, with its server name; null when none was kept.
+     */
+    private fun rememberedTenant(mode: MatrixExchangeMode): Pair<String, MatrixExchangeAccount>? {
+        val slug = try { mode.rememberedTenant() } catch (_: MatrixExchangeStorageException) {
+            throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+        } ?: return null
+        val server = "$slug.$matrixDomain"
+        return server to mode.accountFor(server)
+    }
+
+    /**
+     * Without the tenant read (the session came from the fallback), the account of the tenant this organisation
+     * last resolved to: its end stops this transport's session too. Null once the tenant is read, or where none
+     * was kept. @throws MatrixClientException [MatrixClientError.SERVICE_UNAVAILABLE] when it cannot be read.
+     */
+    private fun rememberedGuard(mode: MatrixExchangeMode): MatrixExchangeAccount? =
+        if (exchangeBinding != null) null else rememberedTenant(mode)?.second
+
+    /** Runs [block] under the locks of [accounts] (by server name), always taken in server-name order. */
+    private fun <T> withAccountLocks(accounts: List<Pair<String, MatrixExchangeAccount>>, block: () -> T): T {
+        val ordered = accounts.sortedBy { it.first }.map { it.second }.distinct()
+        fun locked(index: Int): T = if (index == ordered.size) block() else ordered[index].lock.withLock { locked(index + 1) }
+        return locked(0)
+    }
+
+    /** Runs [block] holding [mode]'s tenant-publication read lock: no tenant is remembered or cleared meanwhile. */
+    private fun <T> withPublishedTenants(mode: MatrixExchangeMode, block: () -> T): T {
+        // Never `lock?.withLock(block) ?: block()`: a block that returns null would run a second time, unlocked.
+        val readLock = mode.tenantPublishReadLock
+        return if (readLock != null) readLock.withLock(block) else block()
+    }
+
+    /**
+     * Runs [block] holding the lock of every account [resolveGuards] names, read again under those locks: when a
+     * tenant was remembered (or forgotten) between the read and the locks, they are released and taken again, in
+     * server-name order, until the set read under them is the set held. [block] gets that set. With [published],
+     * [block] also runs under the tenant-publication read lock taken for that comparison, so no tenant is
+     * remembered or cleared until it returns: only for short sections, never across a network call.
+     */
+    private fun <T> withLiveAccountLocks(
+        mode: MatrixExchangeMode,
+        resolveGuards: () -> List<Pair<String, MatrixExchangeAccount>>,
+        published: Boolean = true,
+        block: (List<Pair<String, MatrixExchangeAccount>>) -> T,
+    ): T {
+        fun read() = resolveGuards().distinctBy { it.first }.sortedBy { it.first }
+        fun matches(locked: List<Pair<String, MatrixExchangeAccount>>) = read().map { it.first } == locked.map { it.first }
+        while (true) {
+            val locked = read()
+            var stable = false
+            val result = withAccountLocks(locked) {
+                if (published) withPublishedTenants(mode) { if (matches(locked)) { stable = true; block(locked) } else null }
+                else if (!withPublishedTenants(mode) { matches(locked) }) null
+                else { stable = true; block(locked) }
+            }
+            @Suppress("UNCHECKED_CAST")
+            if (stable) return result as T
+        }
+    }
+
+    /**
+     * A session for the tenant's homeserver, by the exchange where Core advertises it. [refused] is the stored
+     * session Matrix just refused (its refresh too): it is never restored or sent again, by any transport.
+     * Each exchange step runs under the account's lock, re-reading the vault first (another transport may have
+     * stored a session meanwhile); a back-off wait runs with the lock released.
+     */
+    private fun establishExchanged(
+        strategy: AuthStrategy.SsoVault,
+        mode: MatrixExchangeMode,
+        refused: PersistedMatrixSession?,
+    ): Established {
+        val expectedSub = strategy.expectedSubjectProvider()
+        val binding = resolvedBinding(mode) ?: return gatedFallback(strategy, mode, expectedSub, null, refused)
+        checkAccess(mode)
+        val exchange = binding.exchange ?: return gatedFallback(strategy, mode, expectedSub, binding, refused)
+        if (exchangeFallbackPending) {
+            // No new token is sent on a poll; the member's action opens the fallback, or tries again where it cannot.
+            if (!isMemberAction() || mode.fallbackAvailable()) return gatedFallback(strategy, mode, expectedSub, binding, refused)
+            exchangeFallbackPending = false
+        }
+        val account = account(mode)
+        val reason = if (refused == null) MatrixExchangeReason.NO_SESSION else MatrixExchangeReason.REFRESH_REFUSED
+        while (true) {
+            // An issued session that could not be sealed: logged out once the account's lock is released.
+            var owedLogout: PersistedMatrixSession? = null
+            // Issued tokens the exchange could not hand over (contract failures, a member who left): the same.
+            val exchangeLogouts = ArrayList<() -> Unit>()
+            val step: Any? = try { account.lock.withLock {
+                account.checkNotEnded()
+                usable(binding.loadVault, expectedSub, account, refused)?.let { return@withLock it }
+                when (val outcome = exchange(reason, { account.markEndedNow() }, exchangeLogouts)) {
+                    is MatrixExchangeOutcome.Issued -> outcome.session.also { issued ->
+                        owedLogout = issued
+                        persistIssued(binding, issued)
+                        owedLogout = null
+                    }
+                    is MatrixExchangeOutcome.Wait -> outcome
+                    MatrixExchangeOutcome.Unavailable -> { exchangeFallbackPending = true; null }
+                    MatrixExchangeOutcome.RequestRejected -> throw MatrixClientException(MatrixClientError.MESSAGES_UNAVAILABLE)
+                    // The endpoint's recorded state is unreadable: nothing was sent, and no fallback opens over it.
+                    MatrixExchangeOutcome.StorageUnavailable -> throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+                    MatrixExchangeOutcome.AccessEnded -> {
+                        synchronized(stateLock) { cachedSession = null }
+                        account.endAccess(binding.endAccess)
+                        throw MatrixClientException(MatrixClientError.ACCESS_ENDED)
+                    }
+                    MatrixExchangeOutcome.IdentityUnavailable, MatrixExchangeOutcome.RateLimited, is MatrixExchangeOutcome.Deferred ->
+                        throw MatrixClientException(MatrixClientError.TRY_LATER)
+                    is MatrixExchangeOutcome.Transport -> throw MatrixClientException(MatrixClientError.TRANSPORT, outcome.reason)
+                }
+            } } finally {
+                owedLogout?.let { issued -> runCatching { binding.logout(issued) } }
+                for (logout in exchangeLogouts) runCatching { logout() }
+            }
+            when (step) {
+                is PersistedMatrixSession -> return Established(adopt(strategy, step), interactive = false)
+                is MatrixExchangeOutcome.Wait -> binding.pause(step.millis)
+                else -> return gatedFallback(strategy, mode, expectedSub, binding, refused)
+            }
+        }
+    }
+
+    /**
+     * A stored session of this transport's homeserver and member, or null. A vault that cannot be read
+     * surfaces as [MatrixClientError.SERVICE_UNAVAILABLE], never as an empty slot.
+     */
+    private fun restored(load: () -> ByteArray?, expectedSub: String): PersistedMatrixSession? {
+        val bytes = load() ?: return null
+        return runCatching { PersistedMatrixSession.decodeVaultBytes(bytes) }.getOrNull()
+            ?.takeIf { it.serverName == matrixServerName && it.userId == "@$expectedSub:$matrixServerName" }
+    }
+
+    /** [restored], unless Matrix already refused it: [refused] here, or any transport on [account]. */
+    private fun usable(load: () -> ByteArray?, expectedSub: String, account: MatrixExchangeAccount,
+        refused: PersistedMatrixSession?): PersistedMatrixSession? {
+        // An ended account is never restored, whichever process or transport saw it end.
+        checkAccount(account)
+        return restored(load, expectedSub)?.takeIf { stored ->
+            stored.accessToken != refused?.accessToken && !account.isRefused(stored.accessToken)
+        }
+    }
+
+    /**
+     * Seals an issued session; one that cannot be kept, or arrives after the member left, throws. Its caller logs
+     * it out, once the account's lock is released (a logout is a network call).
+     */
+    private fun persistIssued(binding: MatrixExchangeBinding, session: PersistedMatrixSession) {
+        val saved = !roomClient.isFenceInvalidated && binding.saveVault(session.encodeVaultBytes())
+        if (!saved || roomClient.isFenceInvalidated) throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+    }
+
+    private fun adopt(strategy: AuthStrategy.SsoVault, session: PersistedMatrixSession): PersistedMatrixSession {
+        synchronized(stateLock) {
+            cachedSession = session
+            cachedHomeserverOrigin = session.homeserverOrigin
+            currentOwnUserId = session.userId
+        }
+        exchangeFallbackPending = false
+        strategy.onSessionEstablished?.invoke(session)
+        return session
+    }
+
+    /**
+     * The interactive SSO path, only where the device can receive its callback and only as the member's
+     * own action. [binding] is the tenant's homeserver: a stored session there (other than [refused]) is used
+     * as is. Without it (Core could not be read), nothing of today's homeserver is restored, synced or signed
+     * in to unless both gates pass.
+     */
+    private fun gatedFallback(
+        strategy: AuthStrategy.SsoVault,
+        mode: MatrixExchangeMode,
+        expectedSub: String,
+        binding: MatrixExchangeBinding?,
+        refused: PersistedMatrixSession?,
+    ): Established {
+        // Without the tenant read, the tenant this organisation resolved to before ends this path too, at every
+        // step: an end recorded for it meanwhile (a sibling's `403`) stops the sign-in on today's homeserver. It
+        // is read again at each step, so a tenant remembered (or ended) while the browser was open still counts.
+        val serverName = matrixServerName
+        val account = mode.accountFor(serverName)
+        fun guards(): List<Pair<String, MatrixExchangeAccount>> =
+            listOfNotNull(if (binding == null) rememberedTenant(mode) else null, serverName to account)
+        /** The accounts the last [checkAll] read: the main thread checks these without reading anything. */
+        val lastGuarded = java.util.concurrent.atomic.AtomicReference(listOf(serverName to account))
+        fun checkAll() { guards().also { lastGuarded.set(it) }.forEach { checkAccount(it.second) } }
+        checkAll()
+        val load = binding?.loadVault ?: { strategy.loadVault(strategy.organisationId, strategy.vaultDeviceId) }
+        if (binding != null) usable(load, expectedSub, account, refused)?.let { return Established(adopt(strategy, it), false) }
+        if (!mode.fallbackAvailable()) throw MatrixClientException(MatrixClientError.MESSAGES_UNAVAILABLE)
+        if (!isMemberAction()) throw MatrixClientException(MatrixClientError.OPEN_MESSAGES_REQUIRED)
+        if (binding == null) usable(load, expectedSub, account, refused)?.let {
+            checkAll()
+            return Established(adopt(strategy, it), false)
+        }
+        // Discovery takes time, and so does the browser: a sibling's `403` meanwhile stops both.
+        checkAll()
+        val discovered = roomClient.discoverHomeserverOrigin(organisationSlug, matrixDomain)
+        checkAll()
+        val authenticated = roomClient.authenticateWithSso(
+            homeserverOrigin = discovered,
+            serverName = serverName,
+            deviceId = strategy.vaultDeviceId,
+            expectedSubject = expectedSub,
+            ssoAuthorizer = object : MatrixSsoAuthorizer {
+                override fun authorize(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant = authorize(request) {}
+
+                override fun authorize(request: MatrixSsoRedirectRequest, beforePresent: () -> Unit): MatrixSsoTokenGrant {
+                    checkAll()
+                    // The browser is shown later, on the main thread: an end recorded while it was queued there
+                    // still stops it, with a check that never blocks that thread.
+                    return strategy.ssoAuthorizer.authorize(request) {
+                        lastGuarded.get().forEach { it.second.checkNotEndedNow() }
+                        // A tenant remembered (and ended) after the last check, seen without reading or locking.
+                        mode.rememberedTenantNow()?.checkNotEndedNow()
+                        beforePresent()
+                    }
+                }
+            },
+            // The browser was open for a while: an end recorded meanwhile stops the login token's redemption.
+            beforeLogin = { checkAll() },
+        )
+        val bytes = authenticated.encodeVaultBytes()
+        val saved = try {
+            withLiveAccountLocks(mode, ::guards) { locked ->
+                // The access may have ended while the browser was open: the new session is not kept then. Every
+                // account checked here is locked, a tenant remembered meanwhile included, so none ends mid-seal, and
+                // no other tenant is remembered until the seal is committed.
+                locked.none { it.second.isAccessEnded } &&
+                    (if (binding != null) binding.saveVault(bytes) else strategy.saveVault(strategy.organisationId, strategy.vaultDeviceId, bytes))
+            }
+        } catch (error: Exception) {
+            runCatching { roomClient.logout(authenticated.homeserverOrigin, authenticated.accessToken) }
+            throw error
+        }
+        if (!saved) {
+            runCatching { roomClient.logout(authenticated.homeserverOrigin, authenticated.accessToken) }
+            checkAll()
+            throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+        }
+        return Established(adopt(strategy, authenticated), interactive = true)
+    }
+
+    /**
+     * Matrix refused [current]. Under the locks of every account that ends it: a session another transport stored
+     * meanwhile (a rotation, a new exchange) is used with no `/refresh`; otherwise [current] is recorded as refused
+     * first (in memory and on disk) and only then is its single-use refresh token spent, once, so no restart,
+     * sibling or later process ever sends it again, whatever happens to the answer or to the seal. A refusal that
+     * cannot be written fails closed with nothing sent. The rotation is sealed under the same locks, re-taken when
+     * a tenant was remembered while `/refresh` was in flight. When Matrix refuses the refresh too (or there is
+     * none), a silent re-exchange follows. Without the tenant read (the session came from the fallback), the
+     * tenant this organisation last resolved to ends it too: read again before the refresh and before the seal.
+     */
+    private fun recoverExchanged(
+        strategy: AuthStrategy.SsoVault,
+        mode: MatrixExchangeMode,
+        current: PersistedMatrixSession,
+    ): Established {
+        val expectedSub = strategy.expectedSubjectProvider()
+        val account = mode.accountFor(current.serverName)
+        val binding = exchangeBinding
+        val load = binding?.loadVault ?: { strategy.loadVault(strategy.organisationId, strategy.vaultDeviceId) }
+        val save: (ByteArray) -> Boolean = { bytes ->
+            if (binding != null) binding.saveVault(bytes) else strategy.saveVault(strategy.organisationId, strategy.vaultDeviceId, bytes)
+        }
+        /** The remembered tenant's account, read live; null once the tenant is read or where none was kept. */
+        fun remembered(): Pair<String, MatrixExchangeAccount>? = if (binding == null) rememberedTenant(mode) else null
+        fun guards(): List<Pair<String, MatrixExchangeAccount>> = listOfNotNull(remembered(), current.serverName to account)
+        /**
+         * Every account of [accounts] that ends this session, checked without retrying a removal (other locks are
+         * held). Only accounts whose lock the caller holds: a tenant remembered meanwhile is never read unlocked.
+         */
+        fun checkEnded(accounts: Collection<MatrixExchangeAccount>) {
+            accounts.forEach { guard ->
+                if (guard.isAccessEnded) {
+                    synchronized(stateLock) { cachedSession = null }
+                    throw MatrixClientException(MatrixClientError.ACCESS_ENDED)
+                }
+            }
+        }
+        fun dropCurrent() = synchronized(stateLock) { if (cachedSession === current) cachedSession = null }
+        /**
+         * The rotation last logged out here: each is logged out once, whichever step failed. Only ever called with
+         * no account lock and no tenant-publication read lock held: a logout is a network call, and a sign-out
+         * (which takes the publication write lock) never waits for one.
+         */
+        var discarded: PersistedMatrixSession? = null
+        fun discard(rotation: PersistedMatrixSession) {
+            if (discarded === rotation) return
+            discarded = rotation
+            runCatching { roomClient.logout(rotation.homeserverOrigin, rotation.accessToken) }
+        }
+        /**
+         * Seals [refreshed]; callers hold the lock of every account of [locked] and the tenant-publication read
+         * lock, so no tenant is remembered, or ends unseen, until the seal is committed. A rotation that cannot be
+         * kept is logged out.
+         */
+        fun seal(refreshed: PersistedMatrixSession, locked: List<Pair<String, MatrixExchangeAccount>>): PersistedMatrixSession {
+            // The tenant may have ended while `/refresh` was in flight: the rotation is not kept then.
+            checkEnded(locked.map { it.second })
+            if (!save(refreshed.encodeVaultBytes())) throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+            return refreshed
+        }
+        remembered()?.let { checkAccount(it.second) }
+        checkAccount(account)
+        // The account locks are held across `/refresh` (siblings wait instead of spending the token again); the
+        // tenant-publication read lock is not, so a slow refresh never holds back a tenant's publication.
+        // What a failure under the locks leaves to log out, once they are all released.
+        var owedRotation: PersistedMatrixSession? = null
+        var owedRawAccess: String? = null
+        val step: Any? = try { withLiveAccountLocks(mode, ::guards, published = false) { locked ->
+            checkAccount(account)
+            checkEnded(locked.map { it.second })
+            restored(load, expectedSub)?.takeIf { it.accessToken != current.accessToken && !account.isRefused(it.accessToken) }
+                ?.let { return@withLiveAccountLocks it }
+            // A sibling already had this session refused: its single-use refresh token is not spent again.
+            val alreadyRefused = account.isRefused(current.accessToken)
+            val refreshToken = current.refreshToken?.takeUnless { alreadyRefused }
+            if (!alreadyRefused) {
+                // Written ahead: once the refusal is kept, the refresh token may go out; never the other way round.
+                try { account.markRefused(current.accessToken) } catch (error: MatrixClientException) {
+                    dropCurrent()
+                    throw error
+                }
+            }
+            if (refreshToken == null) return@withLiveAccountLocks null
+            var answered = false
+            val refreshed = try {
+                // An unusable rotation is logged out once every lock is released, never under them.
+                val (newAccess, newRefresh) = roomClient.refreshSession(current.homeserverOrigin, refreshToken,
+                    discardRotation = { owedRawAccess = it }) { answered = true }
+                if (newAccess == current.accessToken) {
+                    // The refused token handed back as its own rotation: never used, never logged out by this path.
+                    throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
+                }
+                try {
+                    current.copy(accessToken = newAccess, refreshToken = newRefresh ?: refreshToken)
+                } catch (invalid: MatrixClientException) {
+                    // A rotation that cannot be kept is logged out with its own token (once the locks are released),
+                    // and the spent session goes.
+                    owedRawAccess = newAccess
+                    throw invalid
+                }
+            } catch (refreshErr: MatrixClientException) {
+                if (answered || refreshErr.reason != MatrixClientError.UNAUTHORIZED && refreshErr.reason != MatrixClientError.FORBIDDEN) {
+                    // Spent or not, the held session is already refused: it goes, and the failure surfaces.
+                    dropCurrent()
+                    throw refreshErr
+                }
+                null
+            } ?: return@withLiveAccountLocks null
+            // From here on the rotation is live at Matrix: any failure before it is sealed logs it out.
+            try {
+                withPublishedTenants(mode) {
+                    // A tenant remembered while `/refresh` was in flight: its lock is taken (in order) before the seal.
+                    if (guards().distinctBy { it.first }.sortedBy { it.first }.map { it.first } != locked.map { it.first }) Reseal(refreshed)
+                    else seal(refreshed, locked)
+                }
+            } catch (error: Throwable) {
+                owedRotation = refreshed
+                throw error
+            }
+        } } finally {
+            // Every account lock and the publication read lock are released here: the owed logouts go out now.
+            owedRawAccess?.let { token -> runCatching { roomClient.logout(current.homeserverOrigin, token) } }
+            owedRotation?.let(::discard)
+        }
+        val recovered = if (step !is Reseal) step as PersistedMatrixSession? else {
+            val outcome = try {
+                withLiveAccountLocks(mode, ::guards) { locked ->
+                    val stored = restored(load, expectedSub)
+                    if (stored?.accessToken != current.accessToken) {
+                        // Another transport replaced (or purged) the slot while the locks were released: it is not
+                        // overwritten. The rotation is logged out only after every lock is released.
+                        val ended = try { checkEnded(locked.map { it.second }); null } catch (error: MatrixClientException) { error }
+                        ResealOutcome.Replace(step.session,
+                            candidate = if (ended != null) null else stored?.takeIf { !account.isRefused(it.accessToken) },
+                            endedError = ended)
+                    } else {
+                        ResealOutcome.Keep(seal(step.session, locked))
+                    }
+                }
+            } catch (error: Throwable) {
+                // The live locks could not be taken (a remembered tenant that cannot be read), or the seal failed.
+                discard(step.session)
+                throw error
+            }
+            when (outcome) {
+                is ResealOutcome.Keep -> outcome.session
+                is ResealOutcome.Replace -> {
+                    discard(outcome.toDiscard)
+                    outcome.endedError?.let { throw it }
+                    outcome.candidate
+                }
+            }
+        }
+        if (recovered != null) return Established(adopt(strategy, recovered), interactive = false)
+        dropCurrent()
+        return establishExchanged(strategy, mode, refused = current)
+    }
+
+    /** A rotation refreshed under one set of locks, to be sealed under the set that is live now. */
+    private class Reseal(val session: PersistedMatrixSession)
+
+    /** What a [Reseal] decided under the live locks; its logout, if any, runs only once they are released. */
+    private sealed class ResealOutcome {
+        class Keep(val session: PersistedMatrixSession) : ResealOutcome()
+        class Replace(
+            val toDiscard: PersistedMatrixSession,
+            val candidate: PersistedMatrixSession?,
+            val endedError: MatrixClientException?,
+        ) : ResealOutcome()
     }
 
     override fun updateChannelSecurity(organisationId: String, channelId: String, isConfidential: Boolean?) {
@@ -2057,11 +3396,11 @@ class MatrixChannelConversationTransport private constructor(
         // backgrounding during the SSO Custom Tab never invalidates the single-use `loginToken`.
         val confidential = if (fetchWorkspace != null) workspaceChannelConfidentiality(fetchWorkspace.invoke(organisationId), channelId)
             else roomClient.channelConfidentiality(organisationId, channelId)
-        return withAuthenticatedRetry(syncFence = null) { origin, token, _ ->
-            val roomId = roomClient.resolveChannelRoomId(origin, token, channelId, matrixServerName, extraFence = null)
+        return withAuthenticatedRetry(syncFence = null) { origin, token, _, guard ->
+            val roomId = roomClient.resolveChannelRoomId(origin, token, channelId, matrixServerName, extraFence = null, beforeDispatch = guard)
             roomClient.bindChannelSecurity(organisationId, channelId, origin, roomId.rawValue, confidential)
-            roomClient.joinRoom(origin, token, roomId.rawValue)
-            val batch = roomClient.sync(origin, token, since = null, roomId = roomId.rawValue, extraFence = null)
+            roomClient.joinRoom(origin, token, roomId.rawValue, guard)
+            val batch = roomClient.sync(origin, token, since = null, roomId = roomId.rawValue, extraFence = null, beforeDispatch = guard)
             BootstrappedMatrixRoom(roomId.rawValue, batch)
         }
     }
@@ -2073,13 +3412,13 @@ class MatrixChannelConversationTransport private constructor(
         roomId: String,
         since: String?,
         syncFence: SessionFence?,
-    ): MatrixSyncBatch = withAuthenticatedRetry(syncFence) { origin, token, activeSyncFence ->
-        roomClient.sync(origin, token, since, roomId = roomId, extraFence = activeSyncFence)
+    ): MatrixSyncBatch = withAuthenticatedRetry(syncFence) { origin, token, activeSyncFence, guard ->
+        roomClient.sync(origin, token, since, roomId = roomId, extraFence = activeSyncFence, beforeDispatch = guard)
     }
 
     override fun backfillRoomPage(roomId: String, fromToken: String, toToken: String?, limit: Int): MatrixTimelinePage =
-        withAuthenticatedRetry { origin, token, activeSyncFence ->
-            roomClient.fetchRoomMessagePage(origin, token, roomId, fromToken, toToken, limit, activeSyncFence)
+        withAuthenticatedRetry { origin, token, activeSyncFence, guard ->
+            roomClient.fetchRoomMessagePage(origin, token, roomId, fromToken, toToken, limit, activeSyncFence, guard)
         }
 
     override fun backfillRoomMessages(roomId: String, fromToken: String, limit: Int): List<MatrixRawTimelineEvent> =
@@ -2090,11 +3429,11 @@ class MatrixChannelConversationTransport private constructor(
         fromToken: String,
         limit: Int,
         syncFence: SessionFence?,
-    ): List<MatrixRawTimelineEvent> = withAuthenticatedRetry(syncFence) { origin, token, activeSyncFence ->
-        roomClient.fetchRoomMessages(origin, token, roomId, fromToken, limit, extraFence = activeSyncFence)
+    ): List<MatrixRawTimelineEvent> = withAuthenticatedRetry(syncFence) { origin, token, activeSyncFence, guard ->
+        roomClient.fetchRoomMessages(origin, token, roomId, fromToken, limit, extraFence = activeSyncFence, beforeDispatch = guard)
     }
 
-    private fun <T> withPlaintextRoom(roomId: String, block: (String, String, SessionFence?) -> T): T {
+    private fun <T> withPlaintextRoom(roomId: String, block: (String, String, SessionFence?, (() -> Unit)?) -> T): T {
         val origin = synchronized(stateLock) { cachedHomeserverOrigin } ?: throw MatrixClientException(MatrixClientError.PLAINTEXT_FORBIDDEN)
         roomClient.requirePlaintextAllowed(origin, roomId)
         return withAuthenticatedRetry(block = block)
@@ -2106,23 +3445,23 @@ class MatrixChannelConversationTransport private constructor(
         body: String,
         replyToEventId: String?,
         attachments: List<AttachmentMetadataRef>,
-    ): String = withPlaintextRoom(roomId) { origin, token, _ ->
-        roomClient.sendTextMessage(origin, token, roomId, transactionId, body, replyToEventId, attachments)
+    ): String = withPlaintextRoom(roomId) { origin, token, _, guard ->
+        roomClient.sendTextMessage(origin, token, roomId, transactionId, body, replyToEventId, attachments, guard)
     }
 
     override fun editMessage(roomId: String, transactionId: String, targetEventId: String, newBody: String): String =
-        withPlaintextRoom(roomId) { origin, token, _ ->
-            roomClient.editMessage(origin, token, roomId, transactionId, targetEventId, newBody)
+        withPlaintextRoom(roomId) { origin, token, _, guard ->
+            roomClient.editMessage(origin, token, roomId, transactionId, targetEventId, newBody, guard)
         }
 
     override fun redactEvent(roomId: String, transactionId: String, targetEventId: String): String =
-        withPlaintextRoom(roomId) { origin, token, _ ->
-            roomClient.redactEvent(origin, token, roomId, transactionId, targetEventId)
+        withPlaintextRoom(roomId) { origin, token, _, guard ->
+            roomClient.redactEvent(origin, token, roomId, transactionId, targetEventId, beforeDispatch = guard)
         }
 
     override fun sendReaction(roomId: String, transactionId: String, targetEventId: String, emojiKey: String): String =
-        withPlaintextRoom(roomId) { origin, token, _ ->
-            roomClient.sendReaction(origin, token, roomId, transactionId, targetEventId, emojiKey)
+        withPlaintextRoom(roomId) { origin, token, _, guard ->
+            roomClient.sendReaction(origin, token, roomId, transactionId, targetEventId, emojiKey, guard)
         }
 
     override fun uploadAttachment(

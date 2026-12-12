@@ -20,7 +20,13 @@ internal interface BrowserAuthorization {
     /** Cancels the sign-in in flight, at whatever step it is. False when there is none. */
     fun cancelAuthorization(): Boolean
     /** Launches the Synapse OIDC SSO browser flow and returns the single-use `loginToken` grant. */
-    fun authorizeMatrixSso(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant {
+    fun authorizeMatrixSso(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant = authorizeMatrixSso(request) {}
+
+    /**
+     * [authorizeMatrixSso], with [beforePresent] run on the main thread immediately before the browser shows:
+     * a throw from it stops the sign-in with nothing shown. It must not block.
+     */
+    fun authorizeMatrixSso(request: MatrixSsoRedirectRequest, beforePresent: () -> Unit): MatrixSsoTokenGrant {
         throw MatrixClientException(MatrixClientError.IDENTITY_UNAVAILABLE)
     }
 }
@@ -124,6 +130,20 @@ internal class BrowserStep<T : Any>(private val limitMillis: Long = LIMIT_MILLIS
     /** Between a sign-in's steps: refuses to go on once [claim] was cancelled. */
     fun ensureLive(claim: Claim<T>) {
         if (claim.cancelled) throw BackendException(BackendFailure.CANCELLED)
+    }
+
+    /**
+     * The worker stopped waiting for [claim]'s queued launch: unless [unanswered] says the launch already ran,
+     * the claim is cancelled and released here, under the lock [presentIfLive] checks it under, so the launch
+     * shows nothing when it runs. False when the launch already answered (its answer stands).
+     */
+    fun abandon(claim: Claim<T>, unanswered: () -> Boolean): Boolean = synchronized(lock) {
+        if (!unanswered()) return false
+        claim.cancelled = true
+        claim.awaiting = false
+        claim.answered.countDown()
+        if (current === claim) current = null
+        true
     }
 
     /** The sign-in is over, whatever its outcome: the step is free for the next one. */

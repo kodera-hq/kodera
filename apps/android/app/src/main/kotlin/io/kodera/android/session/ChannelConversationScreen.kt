@@ -254,9 +254,25 @@ class ChannelConversationController internal constructor(
     private var hasLoadedTimeline by mutableStateOf(false)
     private var refreshFailures by mutableIntStateOf(0)
 
+    /**
+     * What the Matrix session exchange last answered, when it decides what the member sees: access ended,
+     * messages not available yet, try again in a moment, or "Open messages". Null otherwise.
+     */
+    var messagesNotice by mutableStateOf<MatrixClientError?>(null)
+        private set
+
     val timelineErrorRes: Int
-        get() = if (syncStatusRes == R.string.conversation_signin_return_failed)
+        get() = noticeRes(messagesNotice) ?: if (syncStatusRes == R.string.conversation_signin_return_failed)
             R.string.conversation_signin_return_failed else R.string.conversation_load_error
+
+    /** The failed timeline's action: "Open messages", Try again, or none once access has ended. */
+    @get:StringRes
+    val messagesActionRes: Int?
+        get() = when (messagesNotice) {
+            MatrixClientError.OPEN_MESSAGES_REQUIRED -> R.string.messages_open
+            MatrixClientError.ACCESS_ENDED -> null
+            else -> R.string.conversation_retry_send
+        }
 
     val hasRefreshFailure: Boolean
         get() = refreshFailures > 0 || signInRetryRequired
@@ -282,10 +298,15 @@ class ChannelConversationController internal constructor(
     val composerEnabled: Boolean
         get() = timelineState != ConversationTimelineState.FAILED
 
+    /**
+     * The loaded timeline's status line. An exchange notice (access ended above all) comes before the
+     * confidential channel's own notice, so an ended access is never hidden behind it.
+     */
     @get:StringRes
     val headerStatusRes: Int?
         get() = if (!hasLoadedTimeline || timelineState == ConversationTimelineState.FAILED) null
-            else if (isConfidential != false) R.string.conversation_status_secure_transport_required else syncStatusRes
+            else noticeRes(messagesNotice)
+                ?: if (isConfidential != false) R.string.conversation_status_secure_transport_required else syncStatusRes
 
     val canRetrySend: Boolean
         get() = !isCleared && _isForeground.value && isConfidential == false && (transport == null || plaintextAllowed)
@@ -398,7 +419,22 @@ class ChannelConversationController internal constructor(
         }
     }
 
-    fun bootstrap() {
+    fun bootstrap() = bootstrap(asMember = false)
+
+    /**
+     * The member's own "Open messages" or Try again: the only path on which the exchange's interactive
+     * fallback may open. Automatic polls and the return to the foreground never come through here.
+     */
+    fun retryByMember() = refreshSync(asMember = true)
+
+    private fun <T> transportCall(transport: ChannelConversationTransport, asMember: Boolean, block: () -> T): T =
+        if (asMember) transport.asMemberAction(block) else block()
+
+    private fun noteFailure(failure: Throwable?) {
+        messagesNotice = (failure as? MatrixClientException)?.reason?.takeIf { it in EXCHANGE_NOTICES }
+    }
+
+    private fun bootstrap(asMember: Boolean) {
         if (isCleared || !_isForeground.value) return
         val activeTransport = transport
         if (activeTransport == null) {
@@ -421,7 +457,7 @@ class ChannelConversationController internal constructor(
                 return@execute
             }
             val result = runCatching {
-                activeTransport.bootstrapRoom(scope.organisationId, scope.channelId, null)
+                transportCall(activeTransport, asMember) { activeTransport.bootstrapRoom(scope.organisationId, scope.channelId, null) }
             }
             mainExecutor.execute {
                 val (wasCleared, shouldCatchUpAfterSso) = synchronized(lock) {
@@ -432,6 +468,7 @@ class ChannelConversationController internal constructor(
                 }
                 if (wasCleared) return@execute
                 isSyncing = false
+                noteFailure(result.exceptionOrNull())
                 result.onSuccess { boot ->
                     onAuthenticatedSync(boot.roomId, boot.initialBatch)
                     val snapshot = synchronized(lock) {
@@ -468,12 +505,18 @@ class ChannelConversationController internal constructor(
         }
     }
 
-    /** Missing browser returns require an explicit Retry, rather than reopening sign-in on each poll. */
+    /**
+     * Missing browser returns require an explicit Retry, rather than reopening sign-in on each poll. So do
+     * "Open messages" and an ended access: a poll never sends the exchange another token for them.
+     */
     fun refreshAutomatically() {
-        if (!signInRetryRequired) refreshSync()
+        if (!signInRetryRequired && messagesNotice != MatrixClientError.OPEN_MESSAGES_REQUIRED &&
+            messagesNotice != MatrixClientError.ACCESS_ENDED) refreshSync()
     }
 
-    fun refreshSync() {
+    fun refreshSync() = refreshSync(asMember = false)
+
+    private fun refreshSync(asMember: Boolean) {
         if (isCleared || !_isForeground.value) return
         val activeTransport = transport
         if (activeTransport == null) {
@@ -492,7 +535,7 @@ class ChannelConversationController internal constructor(
         }
         signInRetryRequired = false
         if (currentRoom == null) {
-            bootstrap()
+            bootstrap(asMember)
             return
         }
         timelineLoadFailed = false
@@ -506,7 +549,7 @@ class ChannelConversationController internal constructor(
                 return@execute
             }
             val result = runCatching {
-                val batch = activeTransport.syncRoom(currentRoom, currentSince, cycleFence)
+                val batch = transportCall(activeTransport, asMember) { activeTransport.syncRoom(currentRoom, currentSince, cycleFence) }
                 // Deliver authority and answer events before optional backfill can block.
                 mainExecutor.execute {
                     if (!isCleared && !cycleFence.isInvalidated) onAuthenticatedSync(currentRoom, batch)
@@ -557,6 +600,7 @@ class ChannelConversationController internal constructor(
                     return@execute
                 }
                 isSyncing = false
+                noteFailure(failure)
                 result.onSuccess { (batch, backfilled) ->
                     val snapshot = synchronized(lock) {
                         reducer.updateOwnUserId(activeTransport.ownUserId)
@@ -584,7 +628,7 @@ class ChannelConversationController internal constructor(
                     refreshFailures = (refreshFailures + 1).coerceAtMost(4)
                     // Keep the same status through subsequent attempts so the header and its
                     // polite announcement do not flicker while the last loaded messages remain.
-                    syncStatusRes = R.string.conversation_status_refresh_failed
+                    syncStatusRes = noticeRes(messagesNotice) ?: R.string.conversation_status_refresh_failed
                 }
             }
         }
@@ -854,6 +898,18 @@ class ChannelConversationController internal constructor(
         const val SYNC_POLL_INTERVAL_MS: Long = 4_000L
 
         /** Reactions are permitted only on unredacted messages acknowledged by the homeserver. */
+        /** The exchange's answers the member is told about in their own words. */
+        internal val EXCHANGE_NOTICES = setOf(MatrixClientError.ACCESS_ENDED, MatrixClientError.MESSAGES_UNAVAILABLE,
+            MatrixClientError.OPEN_MESSAGES_REQUIRED, MatrixClientError.TRY_LATER)
+
+        @StringRes
+        internal fun noticeRes(notice: MatrixClientError?): Int? = when (notice) {
+            MatrixClientError.ACCESS_ENDED -> R.string.messages_access_ended
+            MatrixClientError.MESSAGES_UNAVAILABLE -> R.string.messages_not_available
+            MatrixClientError.TRY_LATER -> R.string.messages_try_again_later
+            else -> null
+        }
+
         fun canReact(message: MatrixTimelineMessage): Boolean =
             !message.isRedacted &&
                 message.deliveryStatus == MatrixDeliveryStatus.SENT &&
@@ -963,9 +1019,11 @@ fun ChannelConversationScreen(
                             Text(stringResource(controller.timelineErrorRes), style = NativeTypography.body,
                                 color = palette.ink2, textAlign = TextAlign.Center,
                                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                            OutlinedButton(onClick = controller::refreshSync, enabled = !controller.isSyncing,
-                                modifier = Modifier.heightIn(min = KoderaTokens.Space.s12)) {
-                                Text(stringResource(R.string.conversation_retry_send), color = palette.accentInk)
+                            controller.messagesActionRes?.let { actionRes ->
+                                OutlinedButton(onClick = controller::retryByMember, enabled = !controller.isSyncing,
+                                    modifier = Modifier.heightIn(min = KoderaTokens.Space.s12)) {
+                                    Text(stringResource(actionRes), color = palette.accentInk)
+                                }
                             }
                         }
                     }
@@ -1100,14 +1158,17 @@ private fun ConversationTopBar(
                     )
                 }
             }
-            if (controller.headerStatusRes != null) OutlinedButton(
-                onClick = controller::refreshSync,
+            if (controller.headerStatusRes != null && controller.messagesNotice != MatrixClientError.ACCESS_ENDED) OutlinedButton(
+                onClick = controller::retryByMember,
                 enabled = !controller.isSyncing,
                 modifier = Modifier.heightIn(min = KoderaTokens.Space.s12),
             ) {
                 Text(
-                    text = stringResource(if (controller.hasRefreshFailure) R.string.conversation_retry_send
-                        else R.string.conversation_sync_refresh),
+                    text = stringResource(when {
+                        controller.messagesNotice == MatrixClientError.OPEN_MESSAGES_REQUIRED -> R.string.messages_open
+                        controller.hasRefreshFailure -> R.string.conversation_retry_send
+                        else -> R.string.conversation_sync_refresh
+                    }),
                     style = NativeTypography.caption,
                     color = palette.accentInk,
                 )

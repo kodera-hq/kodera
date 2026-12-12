@@ -48,12 +48,18 @@ internal fun admitsMatrixSsoHandler(
 
 /** No browser work runs until admission succeeds. Only the debug private scheme bypasses it. */
 internal class MatrixSsoCallbackGuard(private val handler: MatrixSsoCallbackHandler) {
-    fun <T> beforeBrowser(callbackUri: String, loopback: LoopbackPolicy, openBrowser: () -> T): T {
+    /**
+     * Whether the browser step may open for [callbackUri]: the debug private scheme, or a verified handler.
+     * The Matrix session exchange asks this before it offers its interactive fallback at all.
+     */
+    fun admits(callbackUri: String, loopback: LoopbackPolicy): Boolean {
         val privateDevelopmentCallback = loopback.admitsLoopback &&
             callbackUri.substringBefore('?') == SignInConfiguration.REDIRECT_URI
-        if (!privateDevelopmentCallback && !handler.isAvailable(callbackUri)) {
-            throw MatrixClientException(MatrixClientError.SSO_CALLBACK_UNAVAILABLE)
-        }
+        return privateDevelopmentCallback || handler.isAvailable(callbackUri)
+    }
+
+    fun <T> beforeBrowser(callbackUri: String, loopback: LoopbackPolicy, openBrowser: () -> T): T {
+        if (!admits(callbackUri, loopback)) throw MatrixClientException(MatrixClientError.SSO_CALLBACK_UNAVAILABLE)
         return openBrowser()
     }
 }

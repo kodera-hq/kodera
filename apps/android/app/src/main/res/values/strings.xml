@@ -366,6 +366,10 @@
     <string name="conversation_delivery_sending">Envoi…</string>
     <string name="conversation_delivery_failed">Échec de l’envoi. Touchez pour réessayer.</string>
     <string name="conversation_sync_refresh">Actualiser</string>
+    <string name="messages_open">Ouvrir les messages</string>
+    <string name="messages_not_available">Les messages ne sont pas encore disponibles.</string>
+    <string name="messages_access_ended">Vous n’avez plus accès à cet espace.</string>
+    <string name="messages_try_again_later">Réessayez dans un instant.</string>
     <string name="conversation_status_secure_transport_required">L’envoi est désactivé tant qu’un salon public n’est pas vérifié. Les salons confidentiels et chiffrés nécessitent la messagerie sécurisée.</string>
     <string name="native_call_channel">Appels</string>
     <string name="native_call_answer">Répondre</string>

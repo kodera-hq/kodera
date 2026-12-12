@@ -126,6 +126,43 @@ class RustSessionVault(
         true
     }
 
+    /**
+     * Drops the refresh token of the binding's session, in one read-modify-write under the vault lock, only
+     * while [isActive] and only when the stored session is still the one whose access token is
+     * [spentAccessToken]: a session a later sign-in or rotation stored in its place is never touched. True
+     * when the stored session holds no refresh token of [spentAccessToken] any more (it was dropped now, or
+     * the slot holds another session or none).
+     *
+     * @throws TokenStoreException when the entry cannot be read or written.
+     */
+    fun stripRefreshTokenIfMatching(binding: SessionVaultBinding, spentAccessToken: String, isActive: () -> Boolean): Boolean =
+        synchronized(GATE) {
+            if (!isActive()) return false
+            drain(binding)
+            if (!isActive()) return false
+            val (entry, key) = prepare(binding)
+            val stored = readable(entry, binding.account, key)
+            if (stored == null || stored.accessToken != spentAccessToken || stored.refreshToken == null) return true
+            codec { entry.sealSession(binding.account, key, stored.withTokens(stored.accessToken, null)) }
+            write(entryFile(accountName(binding.issuer)), entry.toCanonicalBytes())
+            true
+        }
+
+    /**
+     * Removes the binding's one Matrix session, with the pushers it recorded, while [isActive]; the issuer's
+     * other sessions, its `installation_id` and its key stay. Used when a homeserver ends the member's access.
+     *
+     * @throws TokenStoreException when the entry cannot be read or written.
+     */
+    fun removeSessionIfActive(binding: SessionVaultBinding, isActive: () -> Boolean): Boolean = synchronized(GATE) {
+        if (!isActive()) return false
+        drain(binding)
+        if (!isActive()) return false
+        val (entry, _) = prepare(binding)
+        if (entry.removeSession(binding.account)) write(entryFile(accountName(binding.issuer)), entry.toCanonicalBytes())
+        true
+    }
+
     fun wipe() = retireAndWipe()
 
     /**
