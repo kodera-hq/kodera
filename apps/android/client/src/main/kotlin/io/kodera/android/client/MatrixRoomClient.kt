@@ -3054,21 +3054,22 @@ class MatrixChannelConversationTransport private constructor(
         existingOnly: Boolean,
     ): Established? {
         val expectedSub = strategy.expectedSubjectProvider()
-        val binding = resolvedBinding(mode, revalidate = refused != null)
-        val exchange = binding?.exchange
-        if (binding == null || exchange == null) {
-            return if (existingOnly) null else gatedFallback(strategy, mode, expectedSub, binding, refused)
-        }
-        checkAccess(mode)
-        if (exchangeFallbackPending) {
-            // No new token is sent on a poll; the member's action opens the fallback, or tries again where it cannot.
-            if (existingOnly) return null
-            if (!isMemberAction() || mode.fallbackAvailable()) return gatedFallback(strategy, mode, expectedSub, binding, refused)
-            exchangeFallbackPending = false
-        }
-        val account = account(mode)
         val reason = if (refused == null) MatrixExchangeReason.NO_SESSION else MatrixExchangeReason.REFRESH_REFUSED
+        var retryRevalidate = false
         while (true) {
+            val binding = resolvedBinding(mode, revalidate = refused != null || retryRevalidate)
+            val exchange = binding?.exchange
+            if (binding == null || exchange == null) {
+                return if (existingOnly) null else gatedFallback(strategy, mode, expectedSub, binding, refused)
+            }
+            checkAccess(mode)
+            if (exchangeFallbackPending) {
+                // No new token is sent on a poll; the member's action opens the fallback, or tries again where it cannot.
+                if (existingOnly) return null
+                if (!isMemberAction() || mode.fallbackAvailable()) return gatedFallback(strategy, mode, expectedSub, binding, refused)
+                exchangeFallbackPending = false
+            }
+            val account = account(mode)
             // An issued session that could not be sealed: logged out once the account's lock is released.
             var owedLogout: PersistedMatrixSession? = null
             // Issued tokens the exchange could not hand over (contract failures, a member who left): the same.
@@ -3104,7 +3105,10 @@ class MatrixChannelConversationTransport private constructor(
             }
             when (step) {
                 is PersistedMatrixSession -> return Established(adopt(strategy, step), interactive = false)
-                is MatrixExchangeOutcome.Wait -> binding.pause(step.millis)
+                is MatrixExchangeOutcome.Wait -> {
+                    binding.pause(step.millis)
+                    retryRevalidate = true
+                }
                 else -> return if (existingOnly) null else gatedFallback(strategy, mode, expectedSub, binding, refused)
             }
         }
@@ -3275,7 +3279,10 @@ class MatrixChannelConversationTransport private constructor(
                 }
             }
         }
-        fun dropCurrent() = synchronized(stateLock) { if (cachedSession === current) cachedSession = null }
+        fun dropCurrent() = synchronized(stateLock) {
+            if (cachedSession === current) cachedSession = null
+            exchangeBinding = null
+        }
         /**
          * The rotation last logged out here: each is logged out once, whichever step failed. Only ever called with
          * no account lock and no tenant-publication read lock held: a logout is a network call, and a sign-out

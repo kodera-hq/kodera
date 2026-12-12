@@ -762,7 +762,7 @@ class RustSessionVault(
  */
 class VaultRetirement internal constructor(
     val issuer: String?,
-    internal val legacyOrganisationIds: List<String>,
+    val legacyOrganisationIds: List<String>,
     internal val logoutAccount: VaultAccount?,
     internal val beforeWipe: () -> Unit,
     internal val sealSignOut: ((String, List<Pair<VaultAccount, MatrixSessionRecord>>) -> Unit)? = null,

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Finish an interrupted sign-out without affecting another sign-in. If the service changes where messages connect, open them using the current connection details.
+
 - Explain that signing out of a shared sign-in covers all workspaces. Keep Retry visible while sign-out is finishing, and allow signing in again once this device has cleared the previous sign-in.
 
 - Keep unfinished sign-outs visible with Retry on every screen, and allow signing out of a single workspace. Preserve offline cleanup across restarts without interrupting messages on routine connection changes.

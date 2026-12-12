@@ -375,14 +375,14 @@ class SessionController internal constructor(
     }
 
     private fun replaySignOuts(owner: AcceptedOwner? = generation, grantDefinitelyAbsent: Boolean = false,
-        fence: SessionFence = SessionFence(), issuerFilter: String? = null): Boolean = try {
+        fence: SessionFence = SessionFence(), issuerFilter: String? = null, waitForRetry: Boolean = true): Boolean = try {
         val store = signOutIntents
         val owners = (pendingSignOutOwners.filterValues { it }.keys + listOfNotNull(owner)).distinct().filter { !it.isRetired }
         val grants = owners.mapNotNull(::signOutGrant).associateBy { it.issuer to it.subject }
         val unidentifiedIssuers = owners.filter { it.authenticatedSubject() == null }.map { it.session.issuer }.toSet()
         for (binding in store?.pending(issuerFilter).orEmpty().map { it.issuer to it.subject }.distinct()) {
             val grant = grants[binding]
-            store?.replay(binding.first, grant, waitForRetry = true,
+            store?.replay(binding.first, grant, waitForRetry = waitForRetry,
                 grantDefinitelyAbsent = grantDefinitelyAbsent && grant == null && binding.first !in unidentifiedIssuers, subject = binding.second, fence = fence)
         }
         for ((accepted, ready) in pendingSignOutOwners.entries.toList()) {
@@ -2851,8 +2851,20 @@ class SessionController internal constructor(
         return runCatching {
             dir.mkdirs()
             val marker = SessionStorage.unwipedMarkerFile(dir)
-            val content = if (issuer != null) (listOf("v2", issuer) + legacyOrganisations).joinToString("\n")
-                else if (marker.isFile) marker.readText() else "1"
+            val existing = if (java.nio.file.Files.notExists(marker.toPath())) emptyMap() else readRecoveryMarkerLocked()
+            val scopes = if (issuer == null || existing.containsKey(null)) existing
+                else existing + (issuer to (existing[issuer].orEmpty() + legacyOrganisations).distinct())
+            val content = when {
+                scopes.isEmpty() -> "1"
+                scopes.size == 1 -> {
+                    val (scope, organisations) = scopes.entries.single()
+                    (if (scope == null) listOf("1") + organisations else listOf("v2", scope) + organisations).joinToString("\n")
+                }
+                // One tab-separated issuer and its legacy organisation IDs per line.
+                else -> (listOf("v3") + scopes.map { (scope, organisations) ->
+                    (listOf(checkNotNull(scope)) + organisations).joinToString("\t")
+                }).joinToString("\n")
+            }
             val pending = File(dir, marker.name + ".pending")
             java.io.FileOutputStream(pending).use { it.write(content.toByteArray()); it.fd.sync() }
             java.nio.file.Files.move(pending.toPath(), marker.toPath(), java.nio.file.StandardCopyOption.ATOMIC_MOVE,
@@ -2904,7 +2916,7 @@ class SessionController internal constructor(
         retiringEpoch: Long? = null,
     ): Boolean = synchronized(vaultStateLock) {
         var vaultWiped = true
-        var issuer = retirement?.issuer
+        var globalWipe = retirement?.issuer == null
         val vault = rustSessionVault
         if (vault != null) {
             try {
@@ -2912,7 +2924,7 @@ class SessionController internal constructor(
                     if (!vault.retire(retirement, storedVaultDeviceIdLocked()) &&
                         sessionLifecycleEpoch.get() != retiringEpoch) return@synchronized true
                 } else {
-                    val recovery: List<String>
+                    val recovery: Map<String?, List<String>>
                     val legacyDeviceId: String?
                     try {
                         recovery = readRecoveryMarkerLocked()
@@ -2921,18 +2933,18 @@ class SessionController internal constructor(
                         vaultNotWiped = true
                         return@synchronized false
                     }
-                    issuer = when (recovery.firstOrNull()) {
-                        "1" -> null
-                        "v2" -> recovery.getOrNull(1)?.takeIf(String::isNotBlank)
-                            ?: return@synchronized false
-                        else -> return@synchronized false
+                    globalWipe = recovery.containsKey(null)
+                    for ((issuer, organisations) in recovery) {
+                        signOutIntents?.let { intents -> for (admission in intents.admissions(issuer)) {
+                            intents.seal(admission)
+                            intents.forgetAdmission(admission)
+                        } }
+                        // A retry in this process still owns the original scoped retirements.
+                        for (pending in pendingMarkerRetirements.filter { it.issuer == issuer }) {
+                            vault.retire(pending, legacyDeviceId)
+                        }
+                        vault.retireAndWipe(issuer, organisations, legacyDeviceId) { retiringFence?.invalidate() }
                     }
-                    signOutIntents?.let { intents -> for (admission in intents.admissions(issuer)) {
-                        intents.seal(admission)
-                        intents.forgetAdmission(admission)
-                    } }
-                    val organisations = recovery.drop(if (issuer == null) 1 else 2).filter(TrustPolicy::canonicalNonNilUUID)
-                    vault.retireAndWipe(issuer, organisations, legacyDeviceId) { retiringFence?.invalidate() }
                 }
             } catch (_: TokenStoreException) {
                 vaultWiped = false
@@ -2945,15 +2957,15 @@ class SessionController internal constructor(
         var identifiersCleared = true
         val unchangedSinceEnd = retiringEpoch == null || sessionLifecycleEpoch.get() == retiringEpoch
         val dir = sessionStateDir
-        if (issuer == null || unchangedSinceEnd) inMemoryVaultDeviceId = null
+        if (globalWipe || unchangedSinceEnd) inMemoryVaultDeviceId = null
         if (dir != null) {
             val deviceFile = SessionStorage.vaultDeviceIdFile(dir)
             val deviceIdUnused = vault?.holdsLegacyItem() != true &&
-                (issuer == null || (unchangedSinceEnd && vault?.hasEntries() != true))
+                (globalWipe || (unchangedSinceEnd && vault?.hasEntries() != true))
             if (deviceIdUnused && !deleteFileStrict(deviceFile)) {
                 identifiersCleared = false
             }
-            if (clearPushDeviceId && (issuer == null || unchangedSinceEnd)) {
+            if (clearPushDeviceId && (globalWipe || unchangedSinceEnd)) {
                 val pushFile = SessionStorage.pushDeviceIdFile(dir)
                 if (!deleteFileStrict(pushFile)) {
                     identifiersCleared = false
@@ -2961,7 +2973,7 @@ class SessionController internal constructor(
             }
         }
         if (vaultWiped && identifiersCleared) {
-            if (issuer == null) {
+            if (globalWipe) {
                 globalWipeFailed = false
                 pendingMarkerRetirements.clear()
                 markerCleanupPending = false
@@ -2973,21 +2985,34 @@ class SessionController internal constructor(
         } else {
             markerCleanupPending = false
             if (retirement != null && identifiersCleared) pendingMarkerRetirements += retirement
-            else if (issuer == null) globalWipeFailed = true
-            markVaultUnwipedLocked()
+            else if (globalWipe) globalWipeFailed = true
+            markVaultUnwipedLocked(retirement?.legacyOrganisationIds.orEmpty(), retirement?.issuer)
             false
         }
     }
 
     /** Callers hold [vaultStateLock]. A read failure leaves the recovery metadata intact. */
-    private fun readRecoveryMarkerLocked(): List<String> {
-        val dir = sessionStateDir ?: return emptyList()
-        return try {
+    private fun readRecoveryMarkerLocked(): Map<String?, List<String>> {
+        val dir = sessionStateDir ?: throw TokenStoreException("sign-out marker unavailable")
+        val lines = try {
             java.nio.file.Files.readAllLines(SessionStorage.unwipedMarkerFile(dir).toPath())
         } catch (_: java.io.IOException) {
             throw TokenStoreException("sign-out marker unreadable")
         } catch (_: SecurityException) {
             throw TokenStoreException("sign-out marker unreadable")
+        }
+        fun scope(fields: List<String>): Pair<String?, List<String>> {
+            val issuer = fields.firstOrNull()?.takeIf(String::isNotBlank)
+                ?: throw TokenStoreException("sign-out marker issuer missing")
+            return issuer to fields.drop(1).filter(TrustPolicy::canonicalNonNilUUID)
+        }
+        return when (lines.firstOrNull()) {
+            "1" -> mapOf(null to lines.drop(1).filter(TrustPolicy::canonicalNonNilUUID))
+            "v2" -> mapOf(scope(lines.drop(1)))
+            "v3" -> lines.drop(1).associate { scope(it.split('\t')) }
+                .takeIf { it.size == lines.size - 1 && it.isNotEmpty() }
+                ?: throw TokenStoreException("invalid sign-out marker scopes")
+            else -> throw TokenStoreException("invalid sign-out marker")
         }
     }
 
@@ -3016,7 +3041,8 @@ class SessionController internal constructor(
             return SignOutRecovery(false)
         }
         // Keep a readable grant available across another restart until device revocations finish.
-        if (accepted != null && !replaySignOuts(accepted, grantDefinitelyAbsent = true, fence = fence))
+        if (accepted != null && !replaySignOuts(accepted, grantDefinitelyAbsent = true, fence = fence,
+                issuerFilter = accepted.session.issuer))
             return SignOutRecovery(false)
         try {
             if (accepted?.finishRecoveredSignOut() != true) recoveryService.forgetStoredGrantForSignOut()
@@ -3026,8 +3052,8 @@ class SessionController internal constructor(
             grantRemovalPending = false
             pendingMarkerRetirements.isEmpty() && !globalWipeFailed && clearVaultUnwipedMarkerLocked()
         }
-        // With no grant, local cleanup finishes before replay, which may need the next sign-in.
-        val replayComplete = accepted != null || replaySignOuts(null, grantDefinitelyAbsent = true, fence = fence)
+        // Other issuers can finish bearer logout now or wait for their own sign-in.
+        val replayComplete = replaySignOuts(null, grantDefinitelyAbsent = true, fence = fence, waitForRetry = accepted == null)
         return SignOutRecovery(cleared, cleared && replayComplete)
     }
 

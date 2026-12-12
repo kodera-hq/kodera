@@ -47,6 +47,8 @@ import io.kodera.android.client.SignInAttempt
 import io.kodera.android.client.SignInException
 import io.kodera.android.client.SignInFailure
 import io.kodera.android.client.SignInService
+import io.kodera.android.client.SignOutIntent
+import io.kodera.android.client.SignOutPendingException
 import io.kodera.android.client.StoredGrant
 import io.kodera.android.client.TokenStore
 import io.kodera.android.domain.AdmittedIssuer
@@ -66,6 +68,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNotSame
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.concurrent.CountDownLatch
@@ -74,6 +77,7 @@ import java.util.concurrent.Executors
 import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 /**
  * The browser step over the real [BrowserStep], answered by the test. No AppAuth, no Activity: the
@@ -4743,6 +4747,104 @@ class SessionControllerTests {
         }
     }
 
+    @Test fun anotherIssuersTokenlessIntentDoesNotBlockWipingTheRecoveredGrant() {
+        val world = ExchangeWorld()
+        val origin = url(ConnectionPolicy.HTTPS, tenantServer)
+        val oldInstallation = "01935800-0000-7000-8000-000000000043"
+        world.controller(memberOf(workspaceOfIssuerB), memberOf(workspaceA), durableSignOut = true).use { f ->
+            val intents = checkNotNull(f.intents)
+            intents.seal(SignOutIntent(issuer, vaultSubject, origin, tenantServer, "$exchangeUrl/sign-out", oldInstallation))
+            f.signIn("grant-issuer-b", signInIssuer = issuerB)
+            assertEquals(issuerB, checkNotNull(f.service.captureAcceptedOwner()).session.issuer)
+            assertEquals(1, world.exchangeRequests.size)
+            // Stop after sealing B's retirement but before the stored grant is deleted.
+            f.failGrantWipe = true
+            f.controller.signOut()
+            f.drainWorkers()
+            assertNotNull(f.coreStore.load())
+            assertTrue(f.unwipedMarker.exists())
+            assertTrue(intents.pending(issuerB).isNotEmpty())
+            intents.seal(SignOutIntent(issuer, vaultSubject, origin, tenantServer, accessToken = "syt_detached"))
+
+            f.failGrantWipe = false
+            f.browser.restoredSubject = vaultSubject
+            f.restart(freshService = true)
+            assertEquals(SessionPhase.SignedOut, f.controller.phase)
+            assertFalse(f.unwipedMarker.exists())
+            assertNull(f.coreStore.load())
+            assertNull(f.controller.notice)
+            assertTrue(f.controller.signOutFinishing)
+            assertTrue(intents.pending(issuerB).isEmpty())
+            assertTrue("Bearer syt_detached" in world.logouts)
+            assertEquals(oldInstallation, intents.pending().single().installationId)
+            assertThrows(SignOutPendingException::class.java) {
+                intents.beforeExchange(issuer, grant = null) { error("exchange started before replay") }
+            }
+
+            world.events.clear()
+            world.signOutReply = {
+                world.events += "sign-out"
+                io.kodera.android.client.MatrixHttpReply(204)
+            }
+            f.signIn("grant-issuer-a")
+            assertEquals(2, f.browser.openCount.get())
+            assertEquals(listOf("sign-out", "exchange", "ready"), world.events.toList())
+            assertTrue(world.revocations.last().bodyUtf8.orEmpty().contains(oldInstallation))
+            assertTrue(intents.pending().isEmpty())
+            assertFalse(f.controller.signOutFinishing)
+        }
+    }
+
+    @Test fun sessionEndedRetirementKeepsUnrelatedVaultEntriesOnRetryAndRestart() {
+        val earlierIssuer = url(ConnectionPolicy.HTTPS, "auth.kodera.test/realms/earlier-sa")
+        val earlierWorkspace = MemberOrganisation("01935800-0000-7000-8000-000000000044", "earlier-sa", "Earlier",
+            "earlier-sa", "org_owner", "active")
+        for ((hasEarlierMarker, coldRestart) in listOf(false to true, true to true, false to false)) {
+            VaultedController(memberOf(workspaceA)).use { f ->
+                f.signIn("grant-ended")
+                val a = f.binding(workspaceA)
+                val b = f.binding(workspaceOfIssuerB, bindingIssuer = issuerB)
+                val earlier = f.binding(earlierWorkspace, bindingIssuer = earlierIssuer)
+                assertTrue(f.vault.sealIfActive(f.persisted(a, "syt_ended"), a) { true })
+                assertTrue(f.vault.sealIfActive(f.persisted(b, "syt_other"), b) { true })
+                val otherKey = checkNotNull(f.issuerKey(issuerB))
+                val otherEntry = f.entryFileOf(issuerB).readBytes()
+                assertFalse(f.unwipedMarker.exists())
+                if (hasEarlierMarker) {
+                    assertTrue(f.vault.sealIfActive(f.persisted(earlier, "syt_earlier"), earlier) { true })
+                    f.unwipedMarker.writeText("v2\n$earlierIssuer\n${earlierWorkspace.id}")
+                }
+
+                f.keys.refuseDestroy = true
+                workers.submit { f.service.signOut() }.get(5, TimeUnit.SECONDS)
+                runMainUntil("the session ended") { f.controller.phase == SessionPhase.SignedOut }
+                f.drainWorkers()
+                assertEquals(R.string.session_not_wiped, f.controller.notice)
+                assertNotNull(f.issuerKey())
+                val expectedMarker = if (hasEarlierMarker) {
+                    listOf("v3", "$earlierIssuer\t${earlierWorkspace.id}", "$issuer\t${workspaceA.id}")
+                } else listOf("v2", issuer, workspaceA.id)
+                assertEquals(expectedMarker, f.unwipedMarker.readLines())
+
+                f.keys.refuseDestroy = false
+                if (coldRestart) {
+                    f.restart(freshService = true)
+                } else {
+                    f.controller.retrySignOuts()
+                    f.drainWorkers()
+                }
+                assertFalse(f.unwipedMarker.exists())
+                assertNull(f.issuerKey())
+                assertFalse(f.entryFile.exists())
+                assertNull(f.issuerKey(earlierIssuer))
+                assertFalse(f.entryFileOf(earlierIssuer).exists())
+                assertSame(otherKey, f.issuerKey(issuerB))
+                assertArrayEquals(otherEntry, f.entryFileOf(issuerB).readBytes())
+                assertEquals("syt_other", f.vault.open(b)?.session?.accessToken)
+            }
+        }
+    }
+
     @Test fun retryingAnIssuerRetirementKeepsAnotherIssuersSessionAndKey() {
         for (coldRestart in listOf(false, true)) {
             val world = ExchangeWorld()
@@ -4986,6 +5088,61 @@ class SessionControllerTests {
                 assertEquals(1, world.refreshBodies.size)
                 assertEquals(listOfNotNull(replacement), world.exchangeRequests.drop(before).map { it.url })
                 assertEquals(0, world.ssoOpens.get())
+            }
+        }
+    }
+
+    @Test fun channelPollRechecksTheAdvertisementAfterARefreshTransportError() {
+        val world = ExchangeWorld()
+        val advertisement = AtomicReference<String?>(exchangeUrl)
+        world.controller(memberOf(workspaceA), clockMs = { world.clock.get() }, tenants = {
+            io.kodera.android.client.TenantResolution.Tenant(io.kodera.android.client.ResolvedTenant("atelier", advertisement.get()))
+        }).use { f ->
+            f.signIn("grant-refresh-interrupted")
+            val conversation = f.openExchangeChannel()
+            assertEquals(listOf(exchangeUrl), world.exchangeRequests.map { it.url })
+            val freshTokens = world.forcedRefreshes.get()
+            advertisement.set(null)
+            world.refusedTokens = setOf("syt_exchanged_1")
+            world.refreshReply = { throw java.io.IOException("offline") }
+
+            conversation.refreshAutomatically()
+            f.drainWorkers()
+            assertEquals(1, world.refreshBodies.size)
+            val reads = f.tenantReads.get()
+            conversation.refreshAutomatically()
+            f.drainWorkers()
+            assertTrue(f.tenantReads.get() > reads)
+            assertEquals(1, world.refreshBodies.size)
+            assertEquals(listOf(exchangeUrl), world.exchangeRequests.map { it.url })
+            assertEquals(freshTokens, world.forcedRefreshes.get())
+        }
+    }
+
+    @Test fun aChannelExchangeRetryUsesTheAdvertisementAfterItsWait() {
+        val rotated = url(ConnectionPolicy.HTTPS, "matrix.$tenantServer/_kodera/matrix/session")
+        for (replacement in listOf(null, rotated)) {
+            val world = ExchangeWorld()
+            val advertisement = AtomicReference<String?>(exchangeUrl)
+            world.controller(memberOf(workspaceA), clockMs = { world.clock.get() }, tenants = {
+                io.kodera.android.client.TenantResolution.Tenant(io.kodera.android.client.ResolvedTenant("atelier", advertisement.get()))
+            }).use { f ->
+                f.signIn("grant-rate-limited-channel")
+                val conversation = f.openExchangeChannel()
+                assertEquals(listOf(exchangeUrl), world.exchangeRequests.map { it.url })
+                world.refusedTokens = setOf("syt_exchanged_1")
+                world.statusScript += 429
+                val pauses = AtomicInteger()
+                world.beforePause = { pauses.incrementAndGet(); advertisement.set(replacement) }
+
+                conversation.refreshAutomatically()
+                f.drainWorkers()
+                assertEquals(1, world.refreshBodies.size)
+                assertEquals(1, pauses.get())
+                assertEquals(listOfNotNull(exchangeUrl, exchangeUrl, replacement), world.exchangeRequests.map { it.url })
+                val sent = world.exchangeRequests.map { it.authorizationHeader }
+                assertTrue(sent.all { it?.startsWith("Bearer idt-") == true })
+                assertEquals(sent.size, sent.distinct().size)
             }
         }
     }
