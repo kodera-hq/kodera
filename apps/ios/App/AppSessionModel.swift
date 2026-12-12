@@ -1277,32 +1277,21 @@ final class AppSessionModel: ObservableObject {
                                              userId: binding.account.userId)
     }
 
-    /// The vault row `binding` stores into: one per organisation and installation, so two organisations on
-    /// the same homeserver account keep two rows, tracked apart (`MatrixAccessEndedAccounts.sessionStored`).
-    private nonisolated static func vaultSlotKey(_ binding: SessionVaultBinding) -> String {
-        "\(binding.organisationId)\n\(binding.deviceId)"
-    }
-
-    /// The binding of the vault row `slot` names (`vaultSlotKey`) on `binding`'s account: the row a pending
-    /// removal owes, whichever organisation's transport retries it. `nil` for a slot that names no row (an
-    /// organisation ID never holds a line break): nothing is removed, and the removal stays pending.
-    private nonisolated static func owedBinding(_ binding: SessionVaultBinding, slot: String) -> SessionVaultBinding? {
-        let parts = slot.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false).map(String.init)
-        guard parts.count == 2, !parts[0].isEmpty, !parts[1].isEmpty else { return nil }
-        return SessionVaultBinding(issuer: binding.issuer, account: binding.account, organisationId: parts[0],
-                                   deviceId: parts[1])
-    }
+    /// The vault slot `binding` stores into, for `MatrixAccessEndedAccounts`: always `""`. `KeychainSessionVault`
+    /// (KDV2) keys one physical row per `(issuer, account)`, whichever organisation stored it, so two
+    /// organisations on the same homeserver account share that row: a sibling's replacement supersedes an
+    /// unkept row of another organisation, and a removal it owes is always the whole account's. The record
+    /// itself stays slot-generic, for transports whose vault keeps more than one row per account.
+    nonisolated static func vaultSlotKey(_ binding: SessionVaultBinding) -> String { "" }
 
     /// Removes the stored session of an account whose access ended, for the removal that started at
     /// `generation`. `false` when the Keychain refused the removal, the session already ended, or that removal
     /// is no longer the account's current one (checked under the vault lock, right before anything is removed:
     /// a session stored after it is never deleted). The account then stays held back, and the removal is
     /// retried before anything else for it. Never `try?`: a failed removal must not read as a removed session.
-    /// `slot` is the owed slot's binding (`owedBinding`); `nil` removes every row of `binding`'s account, as a
-    /// whole account's removal owes (a `403`, or an unkept row whose slot is not known), whichever organisation
-    /// stored it: never only the row of the organisation whose transport retries it.
+    /// The account's one KDV2 row goes (`vaultSlotKey`), whichever organisation stored it.
     private nonisolated static func removeEndedSession(_ vault: KeychainSessionVault, binding: SessionVaultBinding,
-                                                       slot: SessionVaultBinding?, fence: SessionFence,
+                                                       fence: SessionFence,
                                                        endedAccounts: MatrixAccessEndedAccounts,
                                                        generation: UInt64) -> Bool {
         guard !fence.isInvalidated else { return false }
@@ -1314,14 +1303,21 @@ final class AppSessionModel: ObservableObject {
             return active
         }
         do {
-            if let slot {
-                _ = try vault.removeSession(slot, isActive: isActive)
-            } else {
-                _ = try vault.removeAccountSession(issuer: binding.issuer, account: binding.account, isActive: isActive)
-            }
+            _ = try vault.removeAccountSession(issuer: binding.issuer, account: binding.account, isActive: isActive)
             return !refused && !fence.isInvalidated
         } catch {
             return false
+        }
+    }
+
+    /// Whether `binding`'s account may be restored, synced or exchanged now (`MatrixAccessEndedAccounts.admission`).
+    /// A pending removal is retried first and removes the account's one KDV2 row, whichever organisation's
+    /// transport retries it.
+    nonisolated static func admitAccount(_ vault: KeychainSessionVault, binding: SessionVaultBinding,
+                                         memberTapped: Bool, fence: SessionFence,
+                                         endedAccounts: MatrixAccessEndedAccounts) -> MatrixAccountAdmission? {
+        endedAccounts.admission(accountKey(binding), memberTapped: memberTapped) { generation, _ in
+            removeEndedSession(vault, binding: binding, fence: fence, endedAccounts: endedAccounts, generation: generation)
         }
     }
 
@@ -1343,7 +1339,7 @@ final class AppSessionModel: ObservableObject {
         guard !fence.isInvalidated else { return (false, nil) }
         return endedAccounts.endRecordingGeneration(accountKey(binding), shouldEnd: { !fence.isInvalidated }) { generation in
             // A `403` ends every session of the account: every row goes, whichever organisation stored it.
-            removeEndedSession(vault, binding: binding, slot: nil, fence: fence, endedAccounts: endedAccounts,
+            removeEndedSession(vault, binding: binding, fence: fence, endedAccounts: endedAccounts,
                                generation: generation)
         }
     }
@@ -1655,18 +1651,8 @@ final class AppSessionModel: ObservableObject {
                 guard let binding = box.binding else {
                     return MatrixAccountAdmission(generation: 0, memberTapped: memberTapped)
                 }
-                // A removal owed by a slot removes that slot's row, whichever organisation's transport retries it:
-                // never this transport's own row in its place. A whole account's removal (`nil`) removes every
-                // row of the account, never only this transport's.
-                return endedAccounts.admission(Self.accountKey(binding), memberTapped: memberTapped) { generation, owed in
-                    var slot: SessionVaultBinding?
-                    if let owed {
-                        guard let owedBinding = Self.owedBinding(binding, slot: owed) else { return false }
-                        slot = owedBinding
-                    }
-                    return Self.removeEndedSession(vault, binding: binding, slot: slot, fence: accountFence,
-                                                   endedAccounts: endedAccounts, generation: generation)
-                }
+                return Self.admitAccount(vault, binding: binding, memberTapped: memberTapped, fence: accountFence,
+                                         endedAccounts: endedAccounts)
             },
             admissionCurrent: { admission in
                 guard let binding = box.binding else { return true }

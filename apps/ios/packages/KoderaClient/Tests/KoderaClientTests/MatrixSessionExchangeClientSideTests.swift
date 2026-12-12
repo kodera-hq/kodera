@@ -2831,13 +2831,14 @@ extension MatrixSessionExchangeClientSideTests {
             XCTFail("an ended account is never exchanged for without a tap")
             return .notOffered
         }
+        let beforeRelaunchSyncs = Self.syncAuthorizations()
         let opened = await Self.untappedSync(opener)
         XCTAssertNotNil(opened, "the account ended: nothing is restored without a tap")
         XCTAssertNil(relaunched.saved(in: Self.defaultSlot), "A's unkept row is removed too, not only B's")
         XCTAssertNil(relaunched.saved(in: Self.otherSlot), "B's row ended with the account")
         XCTAssertEqual(relaunched.ended.state(Self.userId), .ended)
         XCTAssertEqual(try store.load(), [], "the marker clears only once every row is gone")
-        XCTAssertTrue(Self.syncAuthorizations().allSatisfy { $0 == "Bearer mat_b" }, "nothing restored after the relaunch")
+        XCTAssertEqual(Self.syncAuthorizations(), beforeRelaunchSyncs, "nothing synced after the relaunch")
     }
 
     func testAnUnkeptRowWhoseSlotIsUnknownTurnsAnOwedSlotsRemovalIntoTheWholeAccounts() async throws {

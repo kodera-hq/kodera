@@ -1746,20 +1746,16 @@ extension MatrixSessionExchangeAppTests {
         XCTAssertNil(refused.generation)
     }
 
-    /// The unkept row's removal is kept across a relaunch for its own vault slot alone (the organisation and
-    /// installation of `binding`), never as the whole account's.
+    /// The unkept row's removal is kept across a relaunch as the whole account's: KDV2 keeps one row per
+    /// `(issuer, account)`, whichever organisation stored it, so the entry is the account key itself.
     private func assertOwedSlotKept(_ store: some MatrixAccessEndedStore, key: String, binding: SessionVaultBinding,
                                     file: StaticString = #filePath, line: UInt = #line) throws {
         XCTAssertEqual(MatrixAccessEndedAccounts(store: store).state(key), .removalPending, "kept across a relaunch",
                        file: file, line: line)
-        // The installation half of the slot is the app's own (minted at sign-in), not the fixture binding's.
+        XCTAssertEqual(try store.load(), [key], "one entry, the account's own", file: file, line: line)
         let entries = try store.load().map { try JSONDecoder().decode([String].self, from: Data($0.utf8)) }
-        XCTAssertEqual(entries.map { Array($0.prefix(3)) }, [[binding.issuer, binding.account.serverName,
-                                                              binding.account.userId]],
-                       "one entry, for this account", file: file, line: line)
-        XCTAssertEqual(entries.first?.count, 4, "a slot's entry, never the whole account's", file: file, line: line)
-        XCTAssertEqual(entries.first?.last?.split(separator: "\n").first.map(String.init), binding.organisationId,
-                       "this organisation's slot", file: file, line: line)
+        XCTAssertEqual(entries, [[binding.issuer, binding.account.serverName, binding.account.userId]],
+                       "the account's three parts, never narrowed to an organisation", file: file, line: line)
     }
 
     func testAnUnkeptRowWhoseRecordWasRepairedBeforeItsRemovalStartedIsHeldBackUntilItIsRemoved() async throws {
@@ -1865,6 +1861,118 @@ extension MatrixSessionExchangeAppTests {
                 await harness.model.stopObservingSessionEnds()
             }
         }
+    }
+}
+
+// MARK: Round 3p
+
+extension MatrixSessionExchangeAppTests {
+    /// Two organisations' bindings on the same homeserver account: KDV2 keeps one row for both.
+    private func sharedAccountBindings() throws -> (orgA: SessionVaultBinding, orgB: SessionVaultBinding, key: String) {
+        let (orgA, key) = try atelierKey()
+        let orgB = SessionVaultBinding(issuer: orgA.issuer, account: orgA.account, organisationId: secondOrgId,
+                                       deviceId: orgA.deviceId)
+        return (orgA, orgB, key)
+    }
+
+    /// Seals `accessToken` for `binding`, recording the row under the vault lock as the app's transport does.
+    private func storeRow(_ accessToken: String, device: String, binding: SessionVaultBinding, in vault: KeychainSessionVault,
+                       key: String, accounts: MatrixAccessEndedAccounts,
+                       recovering: MatrixAccountAdmission? = nil) throws -> MatrixAccountAdmission? {
+        let data = try PersistedMatrixSession(homeserverOrigin: "https://atelier.kodera.test",
+            serverName: binding.account.serverName, userId: binding.account.userId, deviceId: device,
+            accessToken: accessToken, refreshToken: "mar_\(accessToken)").encodeVaultData()
+        var recovered: MatrixAccountAdmission?
+        XCTAssertTrue(try vault.sealIfActive(data, binding: binding, isActive: { true }, onSaved: {
+            recovered = accounts.recoverAndStoreSession(key, slot: AppSessionModel.vaultSlotKey(binding), deviceId: device,
+                                                        accessToken: accessToken, recovering: recovering)
+        }))
+        return recovered
+    }
+
+    func testAnotherOrganisationsReplacementInTheSameKDV2RowIsNeverRemovedByAnUnkeptRowsCleanup() throws {
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
+        let store = ScriptedEndedStore()
+        let accounts = MatrixAccessEndedAccounts(store: store)
+        let (orgA, orgB, key) = try sharedAccountBindings()
+        let other = MatrixAccessEndedAccounts.accountKey(issuer: "https://auth.kodera.test/realms/b",
+                                                         serverName: orgA.account.serverName, userId: orgA.account.userId)
+        let admission = try XCTUnwrap(accounts.admission(key, memberTapped: false) { _ in false })
+        // A's row is written while another account's marker write failed: A's row is unkept.
+        store.failsSaves = true
+        XCTAssertTrue(accounts.end(other) { _ in true })
+        XCTAssertFalse(accounts.isPersisted)
+        _ = try storeRow("mat_a", device: "KDRAAAAAAAAAAAAAAAAAAAAAAAAA", binding: orgA, in: vault, key: key, accounts: accounts)
+        XCTAssertTrue(accounts.isUnkeptStoredSession(key, accessToken: "mat_a"))
+        // The record is repaired, and B stores its own healthy session: KDV2's one row for the account is B's now.
+        store.failsSaves = false
+        accounts.record(other, removed: true)
+        XCTAssertTrue(accounts.isPersisted)
+        _ = try storeRow("mat_b", device: "KDRBBBBBBBBBBBBBBBBBBBBBBBBB", binding: orgB, in: vault, key: key, accounts: accounts)
+        XCTAssertFalse(accounts.isUnkeptStoredSession(key, accessToken: "mat_b"))
+        XCTAssertEqual(try vault.open(orgA).session?.accessToken, "mat_b", "one row per account, whichever organisation")
+
+        // A's delayed cleanup of its unkept row: B's replacement superseded it, so nothing is removed or owed.
+        let removed = AppSessionModel.removeStoredSessionOfUnkeptWrite(vault, binding: orgA, admission: admission,
+                                                                       accessToken: "mat_a", fence: SessionFence(),
+                                                                       endedAccounts: accounts)
+        XCTAssertFalse(removed)
+        XCTAssertNil(accounts.state(key), "no removal is owed over B's row")
+        XCTAssertEqual(try store.load(), [], "nothing is kept for a relaunch")
+        XCTAssertEqual(try vault.open(orgB).session?.accessToken, "mat_b", "B's row stays")
+        // A later admission, from either organisation, retries nothing and keeps B's row.
+        XCTAssertNotNil(AppSessionModel.admitAccount(vault, binding: orgA, memberTapped: false, fence: SessionFence(),
+                                                     endedAccounts: accounts))
+        XCTAssertEqual(try vault.open(orgB).session?.accessToken, "mat_b")
+    }
+
+    func testAnUnkeptRowWhoseRemovalFailedIsRemovedByASiblingOrganisationsRetryWhichThenRecoversCleanly() throws {
+        let items = FlakyVaultItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe)
+        let store = ScriptedEndedStore()
+        let accounts = MatrixAccessEndedAccounts(store: store)
+        let (orgA, orgB, key) = try sharedAccountBindings()
+        let other = MatrixAccessEndedAccounts.accountKey(issuer: "https://auth.kodera.test/realms/b",
+                                                         serverName: orgA.account.serverName, userId: orgA.account.userId)
+        let admission = try XCTUnwrap(accounts.admission(key, memberTapped: false) { _ in false })
+        store.failsSaves = true
+        XCTAssertTrue(accounts.end(other) { _ in true })
+        _ = try storeRow("mat_a", device: "KDRAAAAAAAAAAAAAAAAAAAAAAAAA", binding: orgA, in: vault, key: key, accounts: accounts)
+        XCTAssertTrue(accounts.isUnkeptStoredSession(key, accessToken: "mat_a"))
+
+        // A's removal of its unkept row fails in the Keychain: the whole account's removal is owed, persisted.
+        store.failsSaves = false
+        items.failSaves = true
+        XCTAssertFalse(AppSessionModel.removeStoredSessionOfUnkeptWrite(vault, binding: orgA, admission: admission,
+                                                                        accessToken: "mat_a", fence: SessionFence(),
+                                                                        endedAccounts: accounts))
+        XCTAssertEqual(accounts.state(key), .removalPending)
+        try assertOwedSlotKept(store, key: key, binding: orgA)
+        XCTAssertEqual(try vault.open(orgB).session?.accessToken, "mat_a", "the Keychain kept the row")
+
+        // B's untapped retry removes the account's one row and ends it, with no slot left recorded.
+        items.failSaves = false
+        XCTAssertNil(AppSessionModel.admitAccount(vault, binding: orgB, memberTapped: false, fence: SessionFence(),
+                                                  endedAccounts: accounts))
+        XCTAssertEqual(accounts.state(key), .ended)
+        XCTAssertEqual(try store.load(), [])
+        XCTAssertNil(try vault.open(orgA).session)
+        XCTAssertNil(try vault.open(orgB).session)
+        let probe = MatrixAccountAdmission(generation: accounts.generation(key), memberTapped: true)
+        XCTAssertFalse(accounts.wasSupersededByRecovery(key, admission: probe, deviceId: "KDRAAAAAAAAAAAAAAAAAAAAAAAAA",
+                                                        accessToken: "mat_b"), "no phantom row is left recorded")
+
+        // B's tap is admitted and recovers the account cleanly with its own session.
+        let tapped = try XCTUnwrap(AppSessionModel.admitAccount(vault, binding: orgB, memberTapped: true,
+                                                               fence: SessionFence(), endedAccounts: accounts))
+        XCTAssertTrue(tapped.wasEnded)
+        XCTAssertNotNil(try storeRow("mat_b", device: "KDRBBBBBBBBBBBBBBBBBBBBBBBBB", binding: orgB, in: vault, key: key,
+                                     accounts: accounts, recovering: tapped))
+        XCTAssertTrue(accounts.isClear(key))
+        XCTAssertFalse(accounts.isUnkeptStoredSession(key, accessToken: "mat_b"))
+        XCTAssertEqual(try store.load(), [])
+        XCTAssertEqual(try vault.open(orgB).session?.accessToken, "mat_b")
     }
 }
 
