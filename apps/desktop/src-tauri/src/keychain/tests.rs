@@ -1012,3 +1012,1252 @@ fn process_runner_enforces_timeout_drains_concurrent_pipes_and_pins_windows_powe
         assert!(matches!(oversized, Err(KeychainError::SecretTooLarge)));
     }
 }
+
+type LocalExchangeCall = (String, Vec<String>, Zeroizing<Vec<u8>>);
+#[derive(Default)]
+struct LocalExchangeRunner {
+    values: Mutex<BTreeMap<String, Zeroizing<Vec<u8>>>>,
+    calls: Mutex<Vec<LocalExchangeCall>>,
+    fail_write: AtomicBool,
+    unseal_error: Mutex<Option<KeychainError>>,
+}
+impl OsKeychainProcessRunner for LocalExchangeRunner {
+    fn run_piped(
+        &self,
+        program: &str,
+        args: &[String],
+        input: Option<&[u8]>,
+    ) -> Result<OsKeychainExecOutput, KeychainError> {
+        let input = input.unwrap_or_default();
+        self.calls.lock().unwrap().push((
+            program.into(),
+            args.into(),
+            Zeroizing::new(input.to_vec()),
+        ));
+        let mut output = Zeroizing::new(Vec::new());
+        let mut status = 0;
+        let mut stderr_has_bytes = false;
+        let mut values = self.values.lock().unwrap();
+        if args
+            .last()
+            .is_some_and(|s| s == os_backend::WINDOWS_LOCAL_DPAPI)
+        {
+            let (op, rest) = input.split_at(6);
+            let (entropy, payload) = rest.split_at(64);
+            if op == b"seal  " {
+                if self.fail_write.load(Ordering::SeqCst) {
+                    return Err(KeychainError::BackendFailure);
+                }
+                output.extend_from_slice(mock_seal_encoding(rest).as_bytes());
+            } else {
+                if let Some(error) = *self.unseal_error.lock().unwrap() {
+                    return match error {
+                        KeychainError::BackendTimeout | KeychainError::BackendUnavailable => {
+                            Ok(OsKeychainExecOutput {
+                                status_code: None,
+                                stdout: Zeroizing::new(Vec::new()),
+                                stderr_has_bytes: false,
+                                missing_program: error == KeychainError::BackendUnavailable,
+                                timed_out: error == KeychainError::BackendTimeout,
+                            })
+                        }
+                        _ => Err(error),
+                    };
+                }
+                let decoded = mock_unseal_encoding(payload);
+                if decoded.get(..64) != Some(entropy) {
+                    return Err(KeychainError::BackendFailure);
+                }
+                output.extend_from_slice(&decoded[64..]);
+                output.extend_from_slice(b"\r\n");
+            }
+            stderr_has_bytes = true; // Harmless progress output must not turn success into failure.
+        } else if args == ["-i"] {
+            let line = core::str::from_utf8(input).unwrap();
+            let account = line
+                .split(" -a ")
+                .nth(1)
+                .unwrap()
+                .split(' ')
+                .next()
+                .unwrap();
+            let raw = line
+                .split(" -w \"")
+                .nth(1)
+                .unwrap()
+                .rsplit_once("\" \"")
+                .unwrap()
+                .0;
+            if self.fail_write.load(Ordering::SeqCst) {
+                return Err(KeychainError::BackendFailure);
+            }
+            values.insert(
+                account.into(),
+                Zeroizing::new(unescape_macos_interactive_arg(raw).into_bytes()),
+            );
+        } else {
+            let mac = program == "/usr/bin/security";
+            let account = if mac {
+                args[4].clone()
+            } else {
+                let attribute = |name| &args[args.iter().position(|v| v == name).unwrap() + 1];
+                format!("{}:{}", attribute("account"), attribute("machine"))
+            };
+            match args[0].as_str() {
+                "store" => {
+                    if self.fail_write.load(Ordering::SeqCst) {
+                        return Err(KeychainError::BackendFailure);
+                    }
+                    values.insert(account, Zeroizing::new(input.into()));
+                }
+                "clear" | "delete-generic-password" => {
+                    values.remove(&account);
+                    stderr_has_bytes = mac;
+                }
+                _ => match values.get(&account) {
+                    Some(v) => {
+                        output.extend_from_slice(v);
+                        if mac {
+                            output.push(b'\n');
+                        }
+                    }
+                    None => status = if mac { 44 } else { 1 },
+                },
+            }
+        }
+        Ok(OsKeychainExecOutput {
+            status_code: Some(status),
+            stdout: output,
+            stderr_has_bytes,
+            missing_program: false,
+            timed_out: false,
+        })
+    }
+}
+const EXCHANGE_ISSUER: &str = "https://auth.example.org/realms/alpha";
+struct TestMachine(&'static str);
+impl os_backend::MachineIdentityProvider for TestMachine {
+    fn admit_fixed_volume(&self) -> Result<(), KeychainError> {
+        Ok(())
+    }
+    fn machine_fingerprint(&self) -> Result<String, KeychainError> {
+        Ok(kodera_rs::sha256(self.0.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect())
+    }
+}
+fn local_exchange_test_root(
+    platform: OsKeychainPlatform,
+    root: Option<PathBuf>,
+) -> Option<PathBuf> {
+    // Resolve the host's temporary-directory alias without creating any mock keychain files.
+    #[cfg(unix)]
+    if platform == OsKeychainPlatform::MacOsSecurity {
+        return root.map(|path| {
+            path.parent()
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+                .join(path.file_name().unwrap())
+        });
+    }
+    let _ = platform;
+    root
+}
+fn local_exchange_store(
+    platform: OsKeychainPlatform,
+    root: Option<PathBuf>,
+    runner: Arc<LocalExchangeRunner>,
+) -> IssuerExchangeStore {
+    IssuerExchangeStore::with_backend(LocalExchangeBackend::with_machine_identity(
+        platform,
+        local_exchange_test_root(platform, root),
+        runner,
+        Arc::new(TestMachine("M1")),
+    ))
+}
+fn exchange_session(id: &str, user: &str) -> ExchangeMatrixSession {
+    ExchangeMatrixSession::new(
+        "chat.example.org",
+        user,
+        "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        id,
+        "access_fixture_0123456789",
+        "refresh_fixture_0123456789",
+    )
+    .unwrap()
+}
+
+#[test]
+fn issuer_entries_bind_sessions_rotate_atomically_and_separate_accounts() {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let store = local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let entry = store
+        .ensure_issuer("https://AUTH.example.org/realms/alpha/")
+        .unwrap();
+    let id = Zeroizing::new(entry.installation_id().to_owned());
+    assert_eq!(id.len(), 22);
+    store
+        .store_session(
+            EXCHANGE_ISSUER,
+            exchange_session(&id, "@alice:chat.example.org"),
+        )
+        .unwrap();
+    store
+        .store_session(
+            EXCHANGE_ISSUER,
+            exchange_session(&id, "@bob:chat.example.org"),
+        )
+        .unwrap();
+    assert_ne!(
+        store
+            .ensure_issuer("https://auth.example.org/realms/beta")
+            .unwrap()
+            .installation_id(),
+        id.as_str()
+    );
+    store.clear_ram_cache();
+    let loaded = store.load(EXCHANGE_ISSUER).unwrap().unwrap();
+    assert_eq!(loaded.installation_id(), id.as_str());
+    assert_eq!(
+        loaded
+            .session("chat.example.org", "@bob:chat.example.org")
+            .unwrap()
+            .device_id(),
+        "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    );
+    assert!(loaded
+        .session("other.example.org", "@bob:chat.example.org")
+        .is_none());
+    assert_eq!(format!("{loaded:?} {loaded}"), "[REDACTED] [REDACTED]");
+    store
+        .delete_session(
+            EXCHANGE_ISSUER,
+            "chat.example.org",
+            "@alice:chat.example.org",
+        )
+        .unwrap();
+    assert!(store
+        .load(EXCHANGE_ISSUER)
+        .unwrap()
+        .unwrap()
+        .session("chat.example.org", "@alice:chat.example.org")
+        .is_none());
+    runner.fail_write.store(true, Ordering::SeqCst);
+    assert!(store.rotate_issuer(EXCHANGE_ISSUER).is_err());
+    assert_eq!(
+        store
+            .load(EXCHANGE_ISSUER)
+            .unwrap()
+            .unwrap()
+            .installation_id(),
+        id.as_str()
+    );
+    runner.fail_write.store(false, Ordering::SeqCst);
+    let rotated = store.rotate_issuer(EXCHANGE_ISSUER).unwrap();
+    assert_ne!(rotated.installation_id(), id.as_str());
+    assert!(rotated
+        .session("chat.example.org", "@bob:chat.example.org")
+        .is_none());
+    assert!(matches!(
+        store.store_session(
+            EXCHANGE_ISSUER,
+            exchange_session(&id, "@alice:chat.example.org")
+        ),
+        Err(KeychainError::InvalidInstallation)
+    ));
+    store.delete_issuer(EXCHANGE_ISSUER).unwrap();
+    assert!(store.load(EXCHANGE_ISSUER).unwrap().is_none());
+    assert_ne!(
+        store
+            .ensure_issuer(EXCHANGE_ISSUER)
+            .unwrap()
+            .installation_id(),
+        rotated.installation_id()
+    );
+}
+
+#[test]
+fn exchange_validation_refuses_metadata_leaks_and_malformed_coordinates() {
+    for issuer in [
+        "",
+        "http://auth.example.org",
+        "https://a@example.org",
+        "https://example.org:443",
+        "https://example.org/path",
+        "https://example.org?secret",
+        "https://example.org#secret",
+        "https:// example.org",
+        "https://auth.example.org",
+        "https://auth.example.org:443/realms/alpha",
+        "https://user@auth.example.org/realms/alpha",
+        "https://auth.example.org/realms/alpha?query",
+        "https://auth.example.org/realms/alpha#fragment",
+        "https://auth.example.org/realms/../alpha",
+        "https://auth.example.org/realms/alpha/extra",
+        "https://auth.example.org/realms/alpha//",
+        "https://auth.example.org/realms/Alpha",
+        "https://auth.example.org/realms/-alpha",
+        "https://auth.example.org/realms/alpha-",
+    ] {
+        assert_eq!(
+            canonical_exchange_issuer(issuer),
+            Err(KeychainError::InvalidIssuer)
+        );
+    }
+    let id = "AAAAAAAAAAAAAAAAAAAAAA";
+    for (server, user, device) in [
+        ("", "@alice:chat.example.org", "DEVICE"),
+        ("chat.example.org", "alice:chat.example.org", "DEVICE"),
+        ("chat.example.org", "@alice:other.example.org", "DEVICE"),
+        ("chat.example.org", "@alice:chat.example.org", ""),
+        ("chat.example.org", "@alice:chat.example.org", "bad/device"),
+        ("chat.example.org", "@alice:chat.example.org", "KDRDEVICE"),
+    ] {
+        assert!(ExchangeMatrixSession::new(
+            server,
+            user,
+            device,
+            id,
+            SAMPLE_OPAQUE_PAYLOAD,
+            SAMPLE_OPAQUE_PAYLOAD
+        )
+        .is_err());
+    }
+    let leak = ExchangeMatrixSession::new(
+        "chat.example.org",
+        "@alice:chat.example.org",
+        "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        id,
+        "aaaaaaaaaaaaaaaa",
+        SAMPLE_OPAQUE_PAYLOAD,
+    )
+    .unwrap_err();
+    assert_eq!(leak, KeychainError::SecretLeakedInMetadata);
+    assert!(!format!("{leak:?} {leak}").contains("access_fixture"));
+}
+
+#[test]
+fn exchange_updates_serialize_without_lost_sessions_or_cached_credentials() {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let store = Arc::new(local_exchange_store(
+        OsKeychainPlatform::LinuxSecretTool,
+        None,
+        runner.clone(),
+    ));
+    let id = Zeroizing::new(
+        store
+            .ensure_issuer(EXCHANGE_ISSUER)
+            .unwrap()
+            .installation_id()
+            .to_owned(),
+    );
+    let threads: Vec<_> = (0..4)
+        .map(|i| {
+            let store = store.clone();
+            let id = id.clone();
+            std::thread::spawn(move || {
+                store
+                    .store_session(
+                        EXCHANGE_ISSUER,
+                        exchange_session(&id, &format!("@user{i}:chat.example.org")),
+                    )
+                    .unwrap()
+            })
+        })
+        .collect();
+    for thread in threads {
+        thread.join().unwrap();
+    }
+    let loaded = store.load(EXCHANGE_ISSUER).unwrap().unwrap();
+    for i in 0..4 {
+        assert!(loaded
+            .session("chat.example.org", &format!("@user{i}:chat.example.org"))
+            .is_some());
+    }
+    drop(loaded);
+    drop(store);
+    let restarted = local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, runner);
+    assert_eq!(
+        restarted
+            .load(EXCHANGE_ISSUER)
+            .unwrap()
+            .unwrap()
+            .installation_id(),
+        id.as_str()
+    );
+}
+
+#[test]
+fn exchange_commands_are_local_and_never_put_credentials_on_argv() {
+    for platform in [
+        OsKeychainPlatform::LinuxSecretTool,
+        OsKeychainPlatform::MacOsSecurity,
+    ] {
+        let runner = Arc::new(LocalExchangeRunner::default());
+        let root = (platform == OsKeychainPlatform::MacOsSecurity)
+            .then(|| PathBuf::from("/tmp/kodera-test-login.keychain-db"));
+        let store = local_exchange_store(platform, root, runner.clone());
+        let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+        store
+            .store_session(
+                EXCHANGE_ISSUER,
+                exchange_session(entry.installation_id(), "@alice:chat.example.org"),
+            )
+            .unwrap();
+        store.load(EXCHANGE_ISSUER).unwrap();
+        store.delete_issuer(EXCHANGE_ISSUER).unwrap();
+        for (program, args, stdin) in runner.calls.lock().unwrap().iter() {
+            let argv = args.join(" ");
+            for forbidden in [
+                entry.installation_id(),
+                "access_fixture_0123456789",
+                "refresh_fixture_0123456789",
+            ] {
+                assert!(!argv.contains(forbidden));
+            }
+            if platform == OsKeychainPlatform::MacOsSecurity {
+                assert_eq!(program, "/usr/bin/security");
+                if args == &["-i"] {
+                    let line = core::str::from_utf8(stdin).unwrap();
+                    assert!(line.contains("-G local-nonsynchronizing"));
+                    assert!(line.ends_with("Library/Keychains/login.keychain-db\"\n"));
+                    assert!(!line.contains("iCloud"));
+                } else {
+                    assert!(argv.ends_with("Library/Keychains/login.keychain-db"));
+                }
+            } else {
+                assert!(args.windows(2).any(|p| p == ["local", "true"]));
+                assert!(args.windows(2).any(|p| p == ["synchronizable", "false"]));
+                assert!(args
+                    .windows(2)
+                    .any(|p| p == ["xdg:schema", "io.kodera.desktop.exchange.local"]));
+            }
+        }
+    }
+}
+
+#[test]
+fn windows_exchange_dpapi_roundtrip_and_empty_directory_restore() {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let scratch = fresh_keychain_test_dir("exchange-dpapi");
+    let root = scratch.join("AppData/Local");
+    let store = local_exchange_store(
+        OsKeychainPlatform::WindowsPasswordVault,
+        Some(root.clone()),
+        runner.clone(),
+    );
+    let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    store
+        .store_session(
+            EXCHANGE_ISSUER,
+            exchange_session(entry.installation_id(), "@alice:chat.example.org"),
+        )
+        .unwrap();
+    let restarted = local_exchange_store(
+        OsKeychainPlatform::WindowsPasswordVault,
+        Some(root.clone()),
+        runner.clone(),
+    );
+    assert_eq!(
+        restarted
+            .load(EXCHANGE_ISSUER)
+            .unwrap()
+            .unwrap()
+            .installation_id(),
+        entry.installation_id()
+    );
+    for file in fs::read_dir(root.join("Kodera/exchange-local")).unwrap() {
+        let raw = fs::read(file.unwrap().path()).unwrap();
+        assert!(!core::str::from_utf8(&raw)
+            .unwrap()
+            .contains(entry.installation_id()));
+    }
+    for (_, args, input) in runner.calls.lock().unwrap().iter() {
+        let argv = args.join(" ");
+        assert!(argv.contains("ProtectedData]::Protect("));
+        assert!(argv.contains("ProtectedData]::Unprotect("));
+        assert!(argv.contains("DataProtectionScope]::CurrentUser"));
+        for forbidden in [
+            "PasswordVault",
+            "LocalMachine",
+            "%APPDATA%",
+            "Roaming",
+            entry.installation_id(),
+            "access_fixture_0123456789",
+        ] {
+            assert!(!argv.contains(forbidden));
+        }
+        assert!(input.starts_with(b"seal  ") || input.starts_with(b"unseal"));
+    }
+    // A restore into an empty local destination cannot recover the old installation or session.
+    let restored = local_exchange_store(
+        OsKeychainPlatform::WindowsPasswordVault,
+        Some(scratch.join("restored/AppData/Local")),
+        runner,
+    );
+    assert!(restored.load(EXCHANGE_ISSUER).unwrap().is_none());
+    assert_ne!(
+        restored
+            .ensure_issuer(EXCHANGE_ISSUER)
+            .unwrap()
+            .installation_id(),
+        entry.installation_id()
+    );
+    store.delete_issuer(EXCHANGE_ISSUER).unwrap();
+    assert!(store.load(EXCHANGE_ISSUER).unwrap().is_none());
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn windows_exchange_refuses_roaming_traversal_and_linked_destinations() {
+    let scratch = fresh_keychain_test_dir("exchange-path");
+    for root in [
+        scratch.join("AppData/Roaming"),
+        scratch.join("Roaming/AppData/Local"),
+        scratch.join("AppData/Roaming/../Local"),
+        PathBuf::from("relative/AppData/Local"),
+    ] {
+        let runner = Arc::new(LocalExchangeRunner::default());
+        let store = local_exchange_store(
+            OsKeychainPlatform::WindowsPasswordVault,
+            Some(root),
+            runner.clone(),
+        );
+        assert!(store.ensure_issuer(EXCHANGE_ISSUER).is_err());
+        assert!(runner.calls.lock().unwrap().is_empty());
+    }
+    #[cfg(unix)]
+    {
+        let root = scratch.join("AppData/Local");
+        fs::create_dir_all(&root).unwrap();
+        let outside = scratch.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("Kodera")).unwrap();
+        let runner = Arc::new(LocalExchangeRunner::default());
+        let store = local_exchange_store(
+            OsKeychainPlatform::WindowsPasswordVault,
+            Some(root),
+            runner.clone(),
+        );
+        assert!(store.ensure_issuer(EXCHANGE_ISSUER).is_err());
+        assert!(store.delete_issuer(EXCHANGE_ISSUER).is_err());
+        assert!(runner.calls.lock().unwrap().is_empty());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
+        let root = scratch.join("AppData/Local");
+        fs::remove_file(root.join("Kodera")).unwrap();
+        let runner = Arc::new(LocalExchangeRunner::default());
+        let store = local_exchange_store(
+            OsKeychainPlatform::WindowsPasswordVault,
+            Some(root.clone()),
+            runner.clone(),
+        );
+        store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+        let target = fs::read_dir(root.join("Kodera/exchange-local"))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        fs::remove_file(&target).unwrap();
+        let outside_file = outside.join("untouched");
+        fs::write(&outside_file, b"unchanged").unwrap();
+        std::os::unix::fs::symlink(&outside_file, &target).unwrap();
+        let calls = runner.calls.lock().unwrap().len();
+        assert!(store.load(EXCHANGE_ISSUER).is_err());
+        assert!(store.rotate_issuer(EXCHANGE_ISSUER).is_err());
+        assert!(store.delete_issuer(EXCHANGE_ISSUER).is_err());
+        assert_eq!(runner.calls.lock().unwrap().len(), calls);
+        assert_eq!(fs::read(&outside_file).unwrap(), b"unchanged");
+    }
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn exchange_corruption_and_oversized_updates_preserve_the_stored_entry() {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let store = local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let id = Zeroizing::new(
+        store
+            .ensure_issuer(EXCHANGE_ISSUER)
+            .unwrap()
+            .installation_id()
+            .to_owned(),
+    );
+    store
+        .store_session(
+            EXCHANGE_ISSUER,
+            exchange_session(&id, "@alice:chat.example.org"),
+        )
+        .unwrap();
+    // Refuse the new oversized value before invoking a write, keeping the previous chain.
+    let large = "x".repeat(MAX_KEYCHAIN_SECRET_BYTES);
+    let oversized = ExchangeMatrixSession::new(
+        "chat.example.org",
+        "@bob:chat.example.org",
+        "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        &id,
+        &large,
+        &large,
+    )
+    .unwrap();
+    assert_eq!(
+        store.store_session(EXCHANGE_ISSUER, oversized),
+        Err(KeychainError::SecretTooLarge)
+    );
+    assert!(store
+        .load(EXCHANGE_ISSUER)
+        .unwrap()
+        .unwrap()
+        .session("chat.example.org", "@alice:chat.example.org")
+        .is_some());
+    let (key, original) = {
+        let values = runner.values.lock().unwrap();
+        let (k, v) = values.first_key_value().unwrap();
+        (k.clone(), v.clone())
+    };
+    for corrupt in [b"{\"private_fixture\":".as_slice(), b"{}".as_slice()] {
+        runner
+            .values
+            .lock()
+            .unwrap()
+            .insert(key.clone(), Zeroizing::new(corrupt.to_vec()));
+        let error = store.load(EXCHANGE_ISSUER).unwrap_err();
+        assert_eq!(error, KeychainError::BackendFailure);
+        assert!(!format!("{error:?} {error}").contains("private_fixture"));
+        assert!(store.ensure_issuer(EXCHANGE_ISSUER).is_err());
+    }
+    let mut unbound: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    unbound["sessions"][0]["installation_id"] =
+        serde_json::json!("ffffffffffffffffffffffffffffffff");
+    runner.values.lock().unwrap().insert(
+        key.clone(),
+        Zeroizing::new(unbound.to_string().into_bytes()),
+    );
+    assert_eq!(
+        store.load(EXCHANGE_ISSUER).unwrap_err(),
+        KeychainError::InvalidInstallation
+    );
+    runner.values.lock().unwrap().clear();
+    store.clear_ram_cache();
+    assert!(store.load(EXCHANGE_ISSUER).unwrap().is_none());
+}
+
+#[test]
+fn realm_issuers_have_independent_installations_budgets_and_lifecycles() {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let store = local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let alpha = "https://auth.kodera.io/realms/alpha";
+    let beta = "https://auth.kodera.io/realms/beta";
+    let a = store.ensure_issuer(alpha).unwrap();
+    let b = store.ensure_issuer(beta).unwrap();
+    assert_ne!(a.installation_id(), b.installation_id());
+    for (issuer, entry) in [(alpha, &a), (beta, &b)] {
+        store
+            .store_session(
+                issuer,
+                exchange_session(entry.installation_id(), "@alice:chat.example.org"),
+            )
+            .unwrap();
+    }
+    let oversized = ExchangeMatrixSession::new(
+        "chat.example.org",
+        "@bob:chat.example.org",
+        "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+        a.installation_id(),
+        &"x".repeat(1600),
+        SAMPLE_OPAQUE_PAYLOAD,
+    )
+    .unwrap();
+    assert_eq!(
+        store.store_session(alpha, oversized),
+        Err(KeychainError::SecretTooLarge)
+    );
+    store.rotate_issuer(alpha).unwrap();
+    store.delete_issuer(alpha).unwrap();
+    let loaded = store.load(beta).unwrap().unwrap();
+    assert_eq!(loaded.installation_id(), b.installation_id());
+    assert!(loaded
+        .session("chat.example.org", "@alice:chat.example.org")
+        .is_some());
+    assert_eq!(runner.values.lock().unwrap().len(), 1);
+}
+
+fn assert_copied_entry_is_absent_on_another_machine(platform: OsKeychainPlatform) {
+    let scratch = fresh_keychain_test_dir("exchange-machine");
+    let first = Arc::new(LocalExchangeRunner::default());
+    let root = match platform {
+        OsKeychainPlatform::LinuxSecretTool => None,
+        OsKeychainPlatform::MacOsSecurity => {
+            Some(PathBuf::from("/tmp/kodera-test-login.keychain-db"))
+        }
+        OsKeychainPlatform::WindowsPasswordVault => Some(scratch.join("first/AppData/Local")),
+    };
+    let store = local_exchange_store(platform, root.clone(), first.clone());
+    let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    store
+        .store_session(
+            EXCHANGE_ISSUER,
+            exchange_session(entry.installation_id(), "@alice:chat.example.org"),
+        )
+        .unwrap();
+    let copied = Arc::new(LocalExchangeRunner::default());
+    *copied.values.lock().unwrap() = first.values.lock().unwrap().clone();
+    let restored_root = match platform {
+        OsKeychainPlatform::LinuxSecretTool => None,
+        OsKeychainPlatform::MacOsSecurity => {
+            Some(PathBuf::from("/tmp/kodera-test-restored.keychain-db"))
+        }
+        OsKeychainPlatform::WindowsPasswordVault => Some(scratch.join("restored/AppData/Local")),
+    };
+    if platform == OsKeychainPlatform::WindowsPasswordVault {
+        let destination = restored_root
+            .as_ref()
+            .unwrap()
+            .join("Kodera/exchange-local");
+        fs::create_dir_all(&destination).unwrap();
+        for file in fs::read_dir(root.as_ref().unwrap().join("Kodera/exchange-local")).unwrap() {
+            let file = file.unwrap();
+            // Copy the actual persisted sealed file, not just an empty directory.
+            fs::copy(file.path(), destination.join(file.file_name())).unwrap();
+        }
+    }
+    let restored = IssuerExchangeStore::with_backend(LocalExchangeBackend::with_machine_identity(
+        platform,
+        local_exchange_test_root(platform, restored_root),
+        copied,
+        Arc::new(TestMachine("M2")),
+    ));
+    assert!(restored.load(EXCHANGE_ISSUER).unwrap().is_none());
+    assert_eq!(
+        restored.store_session(
+            EXCHANGE_ISSUER,
+            exchange_session(entry.installation_id(), "@alice:chat.example.org")
+        ),
+        Err(KeychainError::InvalidInstallation)
+    );
+    restored
+        .delete_session(
+            EXCHANGE_ISSUER,
+            "chat.example.org",
+            "@alice:chat.example.org",
+        )
+        .unwrap();
+    assert!(restored.load(EXCHANGE_ISSUER).unwrap().is_none());
+    assert_eq!(
+        store
+            .load(EXCHANGE_ISSUER)
+            .unwrap()
+            .unwrap()
+            .installation_id(),
+        entry.installation_id()
+    );
+    fs::remove_dir_all(scratch).unwrap();
+}
+#[test]
+fn macos_copied_keychain_entry_is_absent_on_another_machine() {
+    assert_copied_entry_is_absent_on_another_machine(OsKeychainPlatform::MacOsSecurity);
+}
+#[test]
+fn linux_copied_keyring_entry_is_absent_on_another_machine() {
+    assert_copied_entry_is_absent_on_another_machine(OsKeychainPlatform::LinuxSecretTool);
+}
+#[test]
+fn windows_copied_sealed_file_is_absent_on_another_machine() {
+    assert_copied_entry_is_absent_on_another_machine(OsKeychainPlatform::WindowsPasswordVault);
+}
+#[test]
+fn unreadable_machine_identity_never_falls_back() {
+    struct Missing;
+    impl MachineIdentityProvider for Missing {
+        fn machine_fingerprint(&self) -> Result<String, KeychainError> {
+            Err(KeychainError::BackendUnavailable)
+        }
+    }
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let store = IssuerExchangeStore::with_backend(LocalExchangeBackend::with_machine_identity(
+        OsKeychainPlatform::LinuxSecretTool,
+        None,
+        runner.clone(),
+        Arc::new(Missing),
+    ));
+    assert_eq!(
+        store.load(EXCHANGE_ISSUER).unwrap_err(),
+        KeychainError::BackendUnavailable
+    );
+    assert_eq!(
+        store.ensure_issuer(EXCHANGE_ISSUER).unwrap_err(),
+        KeychainError::BackendUnavailable
+    );
+    assert!(runner.calls.lock().unwrap().is_empty());
+}
+#[test]
+fn macos_maximum_payload_roundtrips_with_framing_and_delete_confirmation() {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let store = local_exchange_store(
+        OsKeychainPlatform::MacOsSecurity,
+        Some(PathBuf::from("/tmp/kodera-test-login.keychain-db")),
+        runner.clone(),
+    );
+    let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    let user = "@alice:chat.example.org";
+    store
+        .store_session(
+            EXCHANGE_ISSUER,
+            exchange_session(entry.installation_id(), user),
+        )
+        .unwrap();
+    let initial_size = runner.values.lock().unwrap().values().next().unwrap().len();
+    let size =
+        "access_fixture_0123456789".len() + exchange::MAX_EXCHANGE_ENTRY_BYTES - initial_size;
+    // Quotes exercise the worst-case CLI escaping expansion.
+    let access = "\"".repeat(size);
+    store
+        .store_session(
+            EXCHANGE_ISSUER,
+            ExchangeMatrixSession::new(
+                "chat.example.org",
+                user,
+                "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                entry.installation_id(),
+                &access,
+                "refresh_fixture_0123456789",
+            )
+            .unwrap(),
+        )
+        .unwrap_err();
+    // Each quote costs two JSON bytes. Fill the remaining budget precisely with ASCII.
+    let access = "x".repeat(size);
+    store
+        .store_session(
+            EXCHANGE_ISSUER,
+            ExchangeMatrixSession::new(
+                "chat.example.org",
+                user,
+                "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                entry.installation_id(),
+                &access,
+                "refresh_fixture_0123456789",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    assert_eq!(
+        runner.values.lock().unwrap().values().next().unwrap().len(),
+        exchange::MAX_EXCHANGE_ENTRY_BYTES
+    );
+    assert_eq!(
+        store
+            .load(EXCHANGE_ISSUER)
+            .unwrap()
+            .unwrap()
+            .session("chat.example.org", user)
+            .unwrap()
+            .access_token()
+            .expose_for_keychain_write(),
+        access
+    );
+    for (_, args, input) in runner.calls.lock().unwrap().iter() {
+        if args == &["-i"] {
+            assert!(input.len() < MAX_MACOS_SECURITY_INTERACTIVE_LINE_BYTES);
+        }
+    }
+    // The runner returns exit 0 with stderr bytes for this confirmation.
+    store.delete_issuer(EXCHANGE_ISSUER).unwrap();
+    assert!(store.load(EXCHANGE_ISSUER).unwrap().is_none());
+}
+#[test]
+fn windows_local_path_validation_is_lexical_on_every_host() {
+    for path in [
+        r"C:\Users\member\AppData\Local",
+        "D:/Users/member/AppData/Local",
+    ] {
+        assert_eq!(os_backend::validate_windows_local_root(path), Ok(()));
+    }
+    for path in [
+        r"\\server\share\AppData\Local",
+        r"\\?\C:\Users\member\AppData\Local",
+        r"\\.\C:\AppData\Local",
+        r"C:\Users\member\AppData\Roaming\..\Local",
+        r"C:\Users\member\AppData\.\Local",
+        r"C:\Roaming\AppData\Local",
+        r"C:Users\member\AppData\Local",
+        r"relative\AppData\Local",
+        r"C:\Users\member\AppData\Local\",
+        r"C:\Users\member\AppData\Local:other",
+    ] {
+        assert!(
+            os_backend::validate_windows_local_root(path).is_err(),
+            "{path}"
+        );
+    }
+}
+#[test]
+fn windows_delete_sweeps_only_the_selected_issuers_abandoned_files() {
+    let scratch = fresh_keychain_test_dir("exchange-temp");
+    let root = scratch.join("AppData/Local");
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let store = local_exchange_store(
+        OsKeychainPlatform::WindowsPasswordVault,
+        Some(root.clone()),
+        runner,
+    );
+    store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    let dir = root.join("Kodera/exchange-local");
+    let path = fs::read_dir(&dir).unwrap().next().unwrap().unwrap().path();
+    let name = path.file_name().unwrap().to_str().unwrap();
+    let temp = dir.join(format!(".{name}.tmp-abandoned"));
+    let atomic_temp = dir.join(format!(".{name}.tmp.123"));
+    let other = dir.join(".unrelated.dpapi.tmp-abandoned");
+    for path in [&temp, &atomic_temp, &other] {
+        fs::write(path, b"sealed").unwrap();
+    }
+    store.delete_issuer(EXCHANGE_ISSUER).unwrap();
+    assert!(!temp.exists());
+    assert!(!atomic_temp.exists());
+    assert!(other.exists());
+    fs::remove_dir_all(scratch).unwrap();
+}
+#[test]
+fn duplicate_session_coordinates_have_a_validation_error() {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let store = local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    store
+        .store_session(
+            EXCHANGE_ISSUER,
+            exchange_session(entry.installation_id(), "@alice:chat.example.org"),
+        )
+        .unwrap();
+    let mut values = runner.values.lock().unwrap();
+    let raw = values.values_mut().next().unwrap();
+    let mut json: serde_json::Value = serde_json::from_slice(raw).unwrap();
+    let session = json["sessions"][0].clone();
+    json["sessions"].as_array_mut().unwrap().push(session);
+    **raw = json.to_string().into_bytes();
+    drop(values);
+    assert_eq!(
+        store.load(EXCHANGE_ISSUER).unwrap_err(),
+        KeychainError::InvalidMatrixUserId
+    );
+}
+
+// A reversible command-runner fixture, not an OS encryption implementation.
+fn mock_seal_encoding(raw: &[u8]) -> Zeroizing<String> {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = Zeroizing::new(String::new());
+    for chunk in raw.chunks(3) {
+        let bits = (u32::from(chunk[0]) << 16)
+            | (u32::from(*chunk.get(1).unwrap_or(&0)) << 8)
+            | u32::from(*chunk.get(2).unwrap_or(&0));
+        for (i, shift) in [18, 12, 6, 0].into_iter().enumerate() {
+            output.push(if i <= chunk.len() {
+                TABLE[((bits >> shift) & 63) as usize] as char
+            } else {
+                '='
+            });
+        }
+    }
+    output
+}
+fn mock_unseal_encoding(raw: &[u8]) -> Zeroizing<Vec<u8>> {
+    const TABLE: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut output = Zeroizing::new(Vec::new());
+    let mut bits = 0u32;
+    let mut count = 0;
+    for b in raw.iter().take_while(|b| **b != b'=') {
+        bits = (bits << 6) | TABLE.iter().position(|v| v == b).unwrap() as u32;
+        count += 6;
+        if count >= 8 {
+            count -= 8;
+            output.push((bits >> count) as u8);
+        }
+    }
+    output
+}
+
+#[test]
+fn shared_linux_collection_keeps_each_machines_entry_independent() {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let first = local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let original = first.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    let original_bytes = runner
+        .values
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let second = IssuerExchangeStore::with_backend(LocalExchangeBackend::with_machine_identity(
+        OsKeychainPlatform::LinuxSecretTool,
+        None,
+        runner.clone(),
+        Arc::new(TestMachine("M2")),
+    ));
+    assert!(second.load(EXCHANGE_ISSUER).unwrap().is_none());
+    let other = second.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    assert_ne!(original.installation_id(), other.installation_id());
+    assert_eq!(runner.values.lock().unwrap().len(), 2);
+    assert!(runner
+        .values
+        .lock()
+        .unwrap()
+        .values()
+        .any(|v| **v == *original_bytes));
+    second.delete_issuer(EXCHANGE_ISSUER).unwrap();
+    assert!(second.load(EXCHANGE_ISSUER).unwrap().is_none());
+    assert_eq!(runner.values.lock().unwrap().len(), 1);
+    assert_eq!(
+        runner
+            .values
+            .lock()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()
+            .as_slice(),
+        original_bytes.as_slice()
+    );
+    assert_eq!(
+        first
+            .load(EXCHANGE_ISSUER)
+            .unwrap()
+            .unwrap()
+            .installation_id(),
+        original.installation_id()
+    );
+    let fingerprint = TestMachine("M1").machine_fingerprint().unwrap();
+    for (_, args, _) in runner.calls.lock().unwrap().iter() {
+        assert!(args.windows(2).any(|p| p[0] == "machine"
+            && (p[1] == fingerprint || p[1] == TestMachine("M2").machine_fingerprint().unwrap())));
+    }
+}
+
+#[test]
+fn each_exchange_operation_reads_machine_identity_once() {
+    struct CountingMachine(AtomicU64);
+    impl MachineIdentityProvider for CountingMachine {
+        fn admit_fixed_volume(&self) -> Result<(), KeychainError> {
+            Ok(())
+        }
+        fn machine_fingerprint(&self) -> Result<String, KeychainError> {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            TestMachine("M1").machine_fingerprint()
+        }
+    }
+    for platform in [
+        OsKeychainPlatform::LinuxSecretTool,
+        OsKeychainPlatform::MacOsSecurity,
+        OsKeychainPlatform::WindowsPasswordVault,
+    ] {
+        let scratch = fresh_keychain_test_dir("exchange-count");
+        let root = match platform {
+            OsKeychainPlatform::LinuxSecretTool => None,
+            OsKeychainPlatform::MacOsSecurity => {
+                Some(PathBuf::from("/tmp/kodera-test-login.keychain-db"))
+            }
+            OsKeychainPlatform::WindowsPasswordVault => Some(scratch.join("AppData/Local")),
+        };
+        let identity = Arc::new(CountingMachine(AtomicU64::new(0)));
+        let store = IssuerExchangeStore::with_backend(LocalExchangeBackend::with_machine_identity(
+            platform,
+            local_exchange_test_root(platform, root),
+            Arc::new(LocalExchangeRunner::default()),
+            identity.clone(),
+        ));
+        let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+        assert_eq!(identity.0.swap(0, Ordering::SeqCst), 1);
+        store.load(EXCHANGE_ISSUER).unwrap();
+        assert_eq!(identity.0.swap(0, Ordering::SeqCst), 1);
+        store
+            .store_session(
+                EXCHANGE_ISSUER,
+                exchange_session(entry.installation_id(), "@alice:chat.example.org"),
+            )
+            .unwrap();
+        assert_eq!(identity.0.swap(0, Ordering::SeqCst), 1);
+        store
+            .delete_session(
+                EXCHANGE_ISSUER,
+                "chat.example.org",
+                "@alice:chat.example.org",
+            )
+            .unwrap();
+        assert_eq!(identity.0.swap(0, Ordering::SeqCst), 1);
+        store.rotate_issuer(EXCHANGE_ISSUER).unwrap();
+        assert_eq!(identity.0.swap(0, Ordering::SeqCst), 1);
+        store.delete_issuer(EXCHANGE_ISSUER).unwrap();
+        assert_eq!(identity.0.swap(0, Ordering::SeqCst), 1);
+        fs::remove_dir_all(scratch).unwrap();
+    }
+}
+
+#[test]
+fn windows_envelope_distinguishes_foreign_machine_from_local_corruption() {
+    let scratch = fresh_keychain_test_dir("exchange-envelope");
+    let root = scratch.join("AppData/Local");
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let store = local_exchange_store(
+        OsKeychainPlatform::WindowsPasswordVault,
+        Some(root.clone()),
+        runner.clone(),
+    );
+    store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    let path = fs::read_dir(root.join("Kodera/exchange-local"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original = fs::read(&path).unwrap();
+    let mut envelope: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(envelope["v"], 1);
+    assert_eq!(
+        envelope["machine"],
+        TestMachine("M1").machine_fingerprint().unwrap()
+    );
+    let other = IssuerExchangeStore::with_backend(LocalExchangeBackend::with_machine_identity(
+        OsKeychainPlatform::WindowsPasswordVault,
+        Some(root),
+        runner.clone(),
+        Arc::new(TestMachine("M2")),
+    ));
+    let calls = runner.calls.lock().unwrap().len();
+    assert!(other.load(EXCHANGE_ISSUER).unwrap().is_none());
+    assert_eq!(runner.calls.lock().unwrap().len(), calls);
+    for malformed in [
+        b"not json".as_slice(),
+        br#"{"v":2,"machine":"bad","dpapi":"!!!!"}"#,
+    ] {
+        fs::write(&path, malformed).unwrap();
+        assert_eq!(
+            store.load(EXCHANGE_ISSUER).unwrap_err(),
+            KeychainError::BackendFailure
+        );
+        assert_eq!(runner.calls.lock().unwrap().len(), calls);
+    }
+    for (field, invalid) in [
+        ("v", serde_json::json!(2)),
+        ("machine", serde_json::json!("G".repeat(64))),
+        ("dpapi", serde_json::json!("!!!!")),
+        ("digest", serde_json::json!("")),
+        ("digest", serde_json::json!("A".repeat(64))),
+        ("digest", serde_json::json!("0".repeat(64))),
+    ] {
+        let mut malformed = envelope.clone();
+        malformed[field] = invalid;
+        fs::write(&path, malformed.to_string()).unwrap();
+        assert_eq!(
+            store.load(EXCHANGE_ISSUER).unwrap_err(),
+            KeychainError::BackendFailure
+        );
+        assert_eq!(
+            other.load(EXCHANGE_ISSUER).unwrap_err(),
+            KeychainError::BackendFailure
+        );
+        assert_eq!(runner.calls.lock().unwrap().len(), calls);
+    }
+    // A one-bit machine-field change remains valid hex but invalidates the digest.
+    let machine = envelope["machine"].as_str().unwrap();
+    let first = u8::from_str_radix(&machine[..1], 16).unwrap() ^ 1;
+    envelope["machine"] = serde_json::json!(format!("{first:x}{}", &machine[1..]));
+    let corrupted = envelope.to_string();
+    fs::write(&path, &corrupted).unwrap();
+    assert_eq!(
+        store.load(EXCHANGE_ISSUER).unwrap_err(),
+        KeychainError::BackendFailure
+    );
+    assert_eq!(
+        store.ensure_issuer(EXCHANGE_ISSUER).unwrap_err(),
+        KeychainError::BackendFailure
+    );
+    assert_eq!(fs::read(&path).unwrap(), corrupted.as_bytes());
+    assert_eq!(runner.calls.lock().unwrap().len(), calls);
+
+    // Valid digest and framing, but ciphertext bound to different DPAPI entropy.
+    envelope = serde_json::from_slice(&original).unwrap();
+    envelope["dpapi"] = serde_json::json!(mock_seal_encoding(&[b'f'; 80]).as_str());
+    let digest_input = format!(
+        "kodera-win-exchange-v1:{}:{}",
+        envelope["machine"].as_str().unwrap(),
+        envelope["dpapi"].as_str().unwrap()
+    );
+    envelope["digest"] = serde_json::json!(kodera_rs::sha256(digest_input.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>());
+    fs::write(&path, envelope.to_string()).unwrap();
+    assert_eq!(
+        store.load(EXCHANGE_ISSUER).unwrap_err(),
+        KeychainError::BackendFailure
+    );
+    assert_eq!(runner.calls.lock().unwrap().len(), calls + 1);
+    fs::write(&path, &original).unwrap();
+    for error in [
+        KeychainError::BackendTimeout,
+        KeychainError::BackendUnavailable,
+        KeychainError::BackendFailure,
+    ] {
+        *runner.unseal_error.lock().unwrap() = Some(error);
+        assert_eq!(store.load(EXCHANGE_ISSUER).unwrap_err(), error);
+        assert_eq!(store.ensure_issuer(EXCHANGE_ISSUER).unwrap_err(), error);
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    *runner.unseal_error.lock().unwrap() = None;
+    assert!(store.load(EXCHANGE_ISSUER).unwrap().is_some());
+    fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn windows_delete_requires_fixed_volume_before_removing_files_or_temporaries() {
+    struct Removable;
+    impl MachineIdentityProvider for Removable {
+        fn machine_fingerprint(&self) -> Result<String, KeychainError> {
+            TestMachine("M1").machine_fingerprint()
+        }
+        fn admit_fixed_volume(&self) -> Result<(), KeychainError> {
+            Err(KeychainError::BackendUnavailable)
+        }
+    }
+    let scratch = fresh_keychain_test_dir("exchange-delete-volume");
+    let root = scratch.join("AppData/Local");
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let store = local_exchange_store(
+        OsKeychainPlatform::WindowsPasswordVault,
+        Some(root.clone()),
+        runner.clone(),
+    );
+    store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    let path = fs::read_dir(root.join("Kodera/exchange-local"))
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    let original = fs::read(&path).unwrap();
+    let temp = path.with_file_name(format!(
+        ".{}.tmp.123",
+        path.file_name().unwrap().to_str().unwrap()
+    ));
+    fs::write(&temp, b"untouched").unwrap();
+    let backend = LocalExchangeBackend::with_machine_identity(
+        OsKeychainPlatform::WindowsPasswordVault,
+        Some(root),
+        runner.clone(),
+        Arc::new(Removable),
+    );
+    let calls = runner.calls.lock().unwrap().len();
+    assert_eq!(
+        backend.delete(
+            EXCHANGE_ISSUER,
+            &TestMachine("M1").machine_fingerprint().unwrap()
+        ),
+        Err(KeychainError::BackendUnavailable)
+    );
+    assert_eq!(fs::read(path).unwrap(), original);
+    assert_eq!(fs::read(temp).unwrap(), b"untouched");
+    assert_eq!(runner.calls.lock().unwrap().len(), calls);
+    fs::remove_dir_all(scratch).unwrap();
+}

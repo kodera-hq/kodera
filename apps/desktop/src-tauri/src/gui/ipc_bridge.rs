@@ -363,6 +363,7 @@ impl DesktopWebViewBridge {
         self.native_oidc
             .revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.native_oidc.prune_idle_refresh_slots();
         self.core_requests.abort_all();
         self.host.clear_active_session();
         self.listeners.clear();
@@ -380,6 +381,7 @@ impl DesktopWebViewBridge {
         self.native_oidc
             .revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.native_oidc.prune_idle_refresh_slots();
         self.core_requests.abort_all();
         self.host.clear_active_session();
         self.authorized_stack_dirs.clear();
@@ -712,21 +714,27 @@ impl DesktopWebViewBridge {
             | "desktop_oidc_refresh_session"
             | "desktop_oidc_clear_session"
             | "desktop_matrix_sso_loopback" => {
-                if cmd_raw == "desktop_oidc_clear_session" {
+                let global_clear = cmd_raw == "desktop_oidc_clear_session"
+                    && self.native_oidc.prepare_clear_session(json_body) == Ok(true);
+                if global_clear {
                     self.core_requests.abort_all();
                 }
-                if matches!(
-                    cmd_raw,
-                    "desktop_oidc_exchange_loopback" | "desktop_oidc_clear_session"
-                ) {
+                if cmd_raw == "desktop_oidc_exchange_loopback" || global_clear {
                     self.native_oidc
                         .epoch
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     self.native_oidc
                         .revision
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.native_oidc.prune_idle_refresh_slots();
                 }
+                let interactive_slot = if cmd_raw == "desktop_oidc_exchange_loopback" {
+                    self.native_oidc.admit_interactive_slot(json_body)
+                } else {
+                    None
+                };
                 return Ok(dispatch(NativeIpcTask::Oidc(NativeOidcTask {
+                    interactive_slot,
                     services: self.native_oidc.clone(),
                     policy: self.policy.clone(),
                     command: cmd_raw.to_owned(),

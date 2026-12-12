@@ -747,7 +747,10 @@ mod native_auth {
         (bridge, keychain)
     }
     fn stored(store: &Arc<Mutex<KeychainCredentialStore>>) -> Option<String> {
-        let (org, user) = super::super::super::desktop_oidc::credential_slot("community");
+        stored_at(store, "https://auth.kodera.io")
+    }
+    fn stored_at(store: &Arc<Mutex<KeychainCredentialStore>>, origin: &str) -> Option<String> {
+        let (org, user) = super::super::super::desktop_oidc::credential_slot(origin, "community");
         store
             .lock()
             .unwrap()
@@ -756,7 +759,10 @@ mod native_auth {
             .map(|(_, s)| s.expose_for_keychain_write().to_owned())
     }
     fn seed(store: &Arc<Mutex<KeychainCredentialStore>>) {
-        let (org, user) = super::super::super::desktop_oidc::credential_slot("community");
+        seed_at(store, "https://auth.kodera.io");
+    }
+    fn seed_at(store: &Arc<Mutex<KeychainCredentialStore>>, origin: &str) {
+        let (org, user) = super::super::super::desktop_oidc::credential_slot(origin, "community");
         kodera_rs::OrganisationId::parse(&org).unwrap();
         store
             .lock()
@@ -909,7 +915,7 @@ mod native_auth {
             }));
             let http = Http(Arc::new(move |_, _| {
                 // Even a valid access-token identity cannot replace the interactive ID token.
-                let mut body = json!({"access_token":jwt(json!({"iss":"https://auth.kodera.io/realms/community","sub":"member","aud":"kodera-desktop","exp":4102444800u64,"nonce":*nonce.lock().unwrap()})),"refresh_token":"new-native-refresh","expires_in":300});
+                let mut body = json!({"access_token":jwt(json!({"iss":"https://auth.kodera.io/realms/community","sub":"member","aud":"kodera-desktop","exp":4102444800u64,"nonce":*nonce.lock().unwrap()})).replace(".c2ln", ".YWNjZXNz"),"refresh_token":"new-native-refresh","expires_in":300});
                 if let Some(mut claims) = identity.clone() {
                     if claims.get("exp").is_none() {
                         claims["exp"] = json!(4102444800u64);
@@ -964,7 +970,11 @@ mod native_auth {
                     });
                 }
                 started_tx.send(()).unwrap();
-                release_rx.lock().unwrap().recv().unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("release gate timed out");
                 Ok(response(
                     200,
                     json!({"access_token":"interactive-access","id_token":jwt(json!({"iss":"https://auth.kodera.io/realms/community","sub":"member","aud":"kodera-desktop","azp":"kodera-desktop","exp":4102444800u64,"nonce":*nonce.lock().unwrap()})),"refresh_token":"interactive-refresh","expires_in":300}),
@@ -1038,6 +1048,159 @@ mod native_auth {
     }
 
     #[test]
+    fn scoped_clear_cancels_only_same_origin_interactive_sign_in() {
+        let origin_a = "https://auth.kodera.io";
+        let origin_b = "https://alternate.example.org";
+        for (same_slot, before_callback) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let browser_release = release_rx.clone();
+            let browser_started = started_tx.clone();
+            let nonce = Arc::new(Mutex::new(String::new()));
+            let browser_nonce = nonce.clone();
+            let sign_in_origin = if same_slot { origin_a } else { origin_b };
+            let browser = Browser(Arc::new(move |url| {
+                let q = query(url.split_once('?').unwrap().1);
+                *browser_nonce.lock().unwrap() = q["nonce"].clone();
+                if before_callback {
+                    browser_started.send(()).unwrap();
+                    browser_release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("release gate timed out");
+                }
+                callback(
+                    format!(
+                        "{}?code=single-use&state={}&iss={}",
+                        q["redirect_uri"],
+                        q["state"],
+                        format!("{sign_in_origin}/realms/community")
+                            .replace(':', "%3A")
+                            .replace('/', "%2F")
+                    ),
+                    None,
+                );
+                Ok(())
+            }));
+            let http = Http(Arc::new(move |url, body| {
+                assert_eq!(query(body)["grant_type"], "authorization_code");
+                if !before_callback {
+                    started_tx.send(()).unwrap();
+                    release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("release gate timed out");
+                }
+                let issuer = url.strip_suffix("/protocol/openid-connect/token").unwrap();
+                Ok(response(
+                    200,
+                    json!({"access_token":"interactive-access","id_token":jwt(json!({"iss":issuer,"sub":"member","aud":"kodera-desktop","exp":4102444800u64,"nonce":*nonce.lock().unwrap()})),"refresh_token":"interactive-refresh","expires_in":300}),
+                ))
+            }));
+            let (mut bridge, store) = setup(http, browser);
+            bridge
+                .native_oidc
+                .allowlist
+                .add_issuer_origin(origin_b)
+                .unwrap();
+            seed_at(&store, origin_a);
+            seed_at(&store, origin_b);
+            let mut input = args("desktop_oidc_exchange_loopback");
+            input["issuer_origin"] = json!(sign_in_origin);
+            let mut task = None;
+            bridge
+                .handle_ipc_request_with_native_dispatch(
+                    &format!("{INTERNAL_ASSET_ORIGIN}/index.html"),
+                    &envelope("desktop_oidc_exchange_loopback", input),
+                    |prepared| {
+                        task = Some(prepared);
+                        WebViewIpcOutcome {
+                            eval_scripts: vec![],
+                            window_action: None,
+                        }
+                    },
+                )
+                .unwrap();
+            let worker = std::thread::spawn(move || task.unwrap().run());
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            let cleared = invoke(
+                &mut bridge,
+                "desktop_oidc_clear_session",
+                json!({"realm":"community","issuer_origin":origin_a}),
+            );
+            assert_eq!(payload(&cleared, true), json!({"ok":true}));
+            assert!(stored_at(&store, origin_a).is_none());
+            release_tx.send(()).unwrap();
+            let signed_in = worker.join().unwrap();
+            if same_slot {
+                assert_eq!(payload(&signed_in, false)["error"], "oidc_cancelled");
+            } else {
+                assert_eq!(
+                    payload(&signed_in, true)["access_token"],
+                    "interactive-access"
+                );
+            }
+            assert!(stored_at(&store, origin_a).is_none());
+            assert_eq!(
+                stored_at(&store, origin_b).as_deref(),
+                Some(if same_slot {
+                    "refresh-before-native"
+                } else {
+                    "interactive-refresh"
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn scoped_clear_cancels_interactive_task_held_before_worker_start() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let launches = Arc::new(AtomicUsize::new(0));
+        let observed = launches.clone();
+        let browser = Browser(Arc::new(move |_| {
+            observed.fetch_add(1, Ordering::SeqCst);
+            Err("unexpected browser launch".into())
+        }));
+        let (mut bridge, store) = setup(unused_http(), browser);
+        seed(&store);
+        let mut held = None;
+        bridge
+            .handle_ipc_request_with_native_dispatch(
+                &format!("{INTERNAL_ASSET_ORIGIN}/index.html"),
+                &envelope(
+                    "desktop_oidc_exchange_loopback",
+                    args("desktop_oidc_exchange_loopback"),
+                ),
+                |task| {
+                    held = Some(task);
+                    WebViewIpcOutcome {
+                        eval_scripts: vec![],
+                        window_action: None,
+                    }
+                },
+            )
+            .unwrap();
+        let cleared = invoke(
+            &mut bridge,
+            "desktop_oidc_clear_session",
+            json!({"realm":"community","issuer_origin":"https://auth.kodera.io"}),
+        );
+        assert_eq!(payload(&cleared, true), json!({"ok":true}));
+        assert!(stored(&store).is_none());
+        let result = held.unwrap().run();
+        assert_eq!(payload(&result, false)["error"], "oidc_cancelled");
+        assert_eq!(launches.load(Ordering::SeqCst), 0);
+        assert!(stored(&store).is_none());
+    }
+
+    #[test]
     fn refresh_rotates_keychain_and_clear_removes_slot() {
         let http = Http(Arc::new(|_, body| {
             assert_eq!(
@@ -1079,6 +1242,181 @@ mod native_auth {
             payload(&result, false)["error"],
             "oidc_refused:no_refresh_credential"
         );
+    }
+
+    #[test]
+    fn scoped_clear_fences_only_its_grant_and_invalid_clears_do_not_cancel_requests() {
+        use std::sync::atomic::Ordering;
+        let origin_a = "https://auth.kodera.io";
+        let origin_b = "https://alternate.example.org";
+        for (clear_body, error, same_slot, clear_before_read) in [
+            (
+                json!({"realm":"community","issuer_origin":origin_a}),
+                None,
+                true,
+                true,
+            ),
+            (
+                json!({"realm":"community","issuer_origin":origin_a}),
+                None,
+                true,
+                false,
+            ),
+            (
+                json!({"realm":"community","issuer_origin":origin_a}),
+                None,
+                false,
+                false,
+            ),
+            (
+                json!({"realm":"community","issuer_origin":null}),
+                Some("oidc_invalid_args"),
+                false,
+                false,
+            ),
+            (
+                json!({"realm":"community","issuer_origin":42}),
+                Some("oidc_invalid_args"),
+                false,
+                false,
+            ),
+            (
+                json!({"realm":"community","issuer_origin":"https://untrusted.example.org"}),
+                Some("oidc_untrusted_issuer"),
+                false,
+                false,
+            ),
+            (
+                json!({"realm":"../community","issuer_origin":origin_a}),
+                Some("oidc_invalid_args"),
+                false,
+                false,
+            ),
+            (
+                json!({"issuer_origin":origin_a}),
+                Some("oidc_invalid_args"),
+                false,
+                false,
+            ),
+            (
+                json!({"realm":"community","extra":true}),
+                Some("oidc_invalid_args"),
+                false,
+                false,
+            ),
+        ] {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Mutex::new(release_rx);
+            let http = Http(Arc::new(move |url, body| {
+                assert_eq!(query(body)["refresh_token"], "refresh-before-native");
+                started_tx.send(()).unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("release gate timed out");
+                let issuer = url.strip_suffix("/protocol/openid-connect/token").unwrap();
+                Ok(response(
+                    200,
+                    json!({"access_token":jwt(json!({"iss":issuer,"sub":"member"})),"refresh_token":"rotated-refresh-native","expires_in":300}),
+                ))
+            }));
+            let (mut bridge, store) = setup(http, unused_browser());
+            bridge
+                .native_oidc
+                .allowlist
+                .add_issuer_origin(origin_b)
+                .unwrap();
+            seed_at(&store, origin_a);
+            seed_at(&store, origin_b);
+            let core_epoch = bridge.core_requests.epoch();
+            let prepare_clear = |bridge: &mut DesktopWebViewBridge| {
+                let mut clear = None;
+                bridge
+                    .handle_ipc_request_with_native_dispatch(
+                        &format!("{INTERNAL_ASSET_ORIGIN}/index.html"),
+                        &envelope("desktop_oidc_clear_session", clear_body.clone()),
+                        |task| {
+                            clear = Some(task);
+                            WebViewIpcOutcome {
+                                eval_scripts: vec![],
+                                window_action: None,
+                            }
+                        },
+                    )
+                    .unwrap();
+                clear.unwrap()
+            };
+            let mut clear = clear_before_read.then(|| prepare_clear(&mut bridge));
+            let mut input = args("desktop_oidc_refresh_session");
+            input["issuer_origin"] = json!(if same_slot { origin_a } else { origin_b });
+            let mut refresh = None;
+            bridge
+                .handle_ipc_request_with_native_dispatch(
+                    &format!("{INTERNAL_ASSET_ORIGIN}/index.html"),
+                    &envelope("desktop_oidc_refresh_session", input),
+                    |task| {
+                        refresh = Some(task);
+                        WebViewIpcOutcome {
+                            eval_scripts: vec![],
+                            window_action: None,
+                        }
+                    },
+                )
+                .unwrap();
+            let worker = std::thread::spawn(move || refresh.unwrap().run());
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            if clear.is_none() {
+                clear = Some(prepare_clear(&mut bridge));
+            }
+            assert_eq!(bridge.native_oidc.epoch.load(Ordering::SeqCst), 0);
+            assert_eq!(bridge.native_oidc.revision.load(Ordering::SeqCst), 0);
+            assert_eq!(bridge.core_requests.epoch(), core_epoch);
+            // Exercise both dispatch cancellation and a refresh that starts after dispatch,
+            // with the same epoch and old grant, before the clear worker deletes it.
+            let refresh_first = same_slot && !clear_before_read;
+            if refresh_first {
+                release_tx.send(()).unwrap();
+                assert_eq!(
+                    payload(&worker.join().unwrap(), false)["error"],
+                    "oidc_cancelled"
+                );
+                assert_eq!(payload(&clear.unwrap().run(), true), json!({"ok":true}));
+            } else {
+                let cleared = clear.unwrap().run();
+                if let Some(error) = error {
+                    assert_eq!(payload(&cleared, false)["error"], error);
+                    assert_eq!(
+                        stored_at(&store, origin_a).as_deref(),
+                        Some("refresh-before-native")
+                    );
+                } else {
+                    assert_eq!(payload(&cleared, true), json!({"ok":true}));
+                    assert!(stored_at(&store, origin_a).is_none());
+                }
+                release_tx.send(()).unwrap();
+                let refreshed = worker.join().unwrap();
+                if same_slot {
+                    assert_eq!(payload(&refreshed, false)["error"], "oidc_cancelled");
+                } else {
+                    assert_eq!(payload(&refreshed, true)["subject"], "member");
+                }
+            }
+            if error.is_none() {
+                assert!(stored_at(&store, origin_a).is_none());
+            }
+            assert_eq!(
+                stored_at(&store, origin_b).as_deref(),
+                Some(if same_slot {
+                    "refresh-before-native"
+                } else {
+                    "rotated-refresh-native"
+                })
+            );
+        }
     }
 
     #[test]
@@ -1355,7 +1693,11 @@ mod native_auth {
         let release_rx = Mutex::new(release_rx);
         let http = Http(Arc::new(move |_, _| {
             started_tx.send(()).unwrap();
-            release_rx.lock().unwrap().recv().unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("release gate timed out");
             Ok(response(
                 200,
                 json!({"access_token":jwt(json!({"iss":"https://auth.kodera.io/realms/community","sub":"member"})), "refresh_token":"late-native-refresh", "expires_in":300}),
@@ -1492,10 +1834,20 @@ mod native_auth {
             .unwrap();
         let mut input = args("desktop_oidc_refresh_session");
         input["issuer_origin"] = json!("https://login.example.test");
+        let denied = invoke(&mut bridge, "desktop_oidc_refresh_session", input.clone());
+        assert_eq!(
+            payload(&denied, false)["error"],
+            "oidc_refused:no_refresh_credential"
+        );
+        seed_at(&store, "https://login.example.test");
         let result = invoke(&mut bridge, "desktop_oidc_refresh_session", input);
         assert_eq!(
             payload(&result, true)["issuer"],
             "https://login.example.test/realms/community"
+        );
+        assert_eq!(
+            stored_at(&store, "https://login.example.test").as_deref(),
+            Some("refresh-before-native")
         );
         assert_eq!(stored(&store).as_deref(), Some("refresh-before-native"));
     }
@@ -1845,7 +2197,7 @@ mod native_core_api {
                 &origin,
                 &frame(
                     "desktop_oidc_clear_session",
-                    &json!({"command":"desktop_oidc_clear_session"}),
+                    &json!({"command":"desktop_oidc_clear_session","realm":"community"}),
                 ),
                 |_| WebViewIpcOutcome {
                     eval_scripts: vec![],

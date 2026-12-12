@@ -119,6 +119,7 @@ pub trait OsKeychainProcessRunner: Send + Sync {
 #[derive(Debug, Clone, Copy)]
 pub struct StdOsKeychainProcessRunner {
     timeout: Duration,
+    max_stdout: usize,
 }
 
 impl Default for StdOsKeychainProcessRunner {
@@ -131,11 +132,15 @@ impl StdOsKeychainProcessRunner {
     pub const fn new() -> Self {
         Self {
             timeout: Duration::from_millis(DEFAULT_OS_KEYCHAIN_TIMEOUT_MS),
+            max_stdout: MAX_KEYCHAIN_SECRET_BYTES + 16,
         }
     }
 
     pub const fn with_timeout(timeout: Duration) -> Self {
-        Self { timeout }
+        Self {
+            timeout,
+            max_stdout: MAX_KEYCHAIN_SECRET_BYTES + 16,
+        }
     }
 }
 
@@ -194,16 +199,16 @@ impl OsKeychainProcessRunner for StdOsKeychainProcessRunner {
 
         let (stdout_tx, stdout_rx) =
             std::sync::mpsc::sync_channel::<Result<Zeroizing<Vec<u8>>, KeychainError>>(1);
+        let max_stdout_bytes = self.max_stdout;
         std::thread::spawn(move || {
-            const MAX_STDOUT_BYTES: usize = MAX_KEYCHAIN_SECRET_BYTES + 16;
             let res = (|| {
-                let mut buf = Zeroizing::new(Vec::with_capacity(MAX_STDOUT_BYTES + 1));
+                let mut buf = Zeroizing::new(Vec::with_capacity(max_stdout_bytes + 1));
                 if let Some(pipe) = child_stdout {
-                    pipe.take((MAX_STDOUT_BYTES + 1) as u64)
+                    pipe.take((max_stdout_bytes + 1) as u64)
                         .read_to_end(&mut buf)
                         .map_err(|_| KeychainError::BackendFailure)?;
                 }
-                if buf.len() > MAX_STDOUT_BYTES {
+                if buf.len() > max_stdout_bytes {
                     return Err(KeychainError::SecretTooLarge);
                 }
                 Ok(buf)
@@ -213,7 +218,7 @@ impl OsKeychainProcessRunner for StdOsKeychainProcessRunner {
 
         let (stderr_tx, stderr_rx) = std::sync::mpsc::sync_channel::<bool>(1);
         std::thread::spawn(move || {
-            let mut sink = Zeroizing::new(Vec::new());
+            let mut sink = Zeroizing::new(Vec::with_capacity(512));
             if let Some(pipe) = child_stderr {
                 let _ = pipe.take(512).read_to_end(&mut sink);
             }
@@ -493,7 +498,7 @@ fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), KeychainError> {
         let _ = fs::remove_file(&tmp_path);
         KeychainError::BackendFailure
     })?;
-    if file.write_all(bytes).is_err() || file.flush().is_err() {
+    if file.write_all(bytes).is_err() || file.flush().is_err() || file.sync_all().is_err() {
         drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(KeychainError::BackendFailure);
@@ -524,7 +529,7 @@ fn read_bounded_regular_file(
     if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
         return Err(KeychainError::BackendFailure);
     }
-    let mut raw_bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+    let mut raw_bytes = Zeroizing::new(Vec::with_capacity(max_bytes + 1));
     let file = fs::File::open(path).map_err(|_| KeychainError::BackendFailure)?;
     file.take((max_bytes + 1) as u64)
         .read_to_end(&mut raw_bytes)
@@ -1332,5 +1337,751 @@ impl KeychainBackend for DebugVaultKeychainBackend {
             self.save_entries(&entries)?;
         }
         Ok(count)
+    }
+}
+
+/// Supplies a digest of a machine-local identity; unavailable identities never fall back.
+pub trait MachineIdentityProvider: Send + Sync {
+    fn machine_fingerprint(&self) -> Result<String, KeychainError>;
+    /// Independently admits destructive filesystem operations on a fixed local volume.
+    fn admit_fixed_volume(&self) -> Result<(), KeychainError> {
+        Err(KeychainError::BackendUnavailable)
+    }
+}
+struct HostMachineIdentityProvider {
+    platform: OsKeychainPlatform,
+    root: Option<PathBuf>,
+    runner: Arc<dyn OsKeychainProcessRunner>,
+}
+impl MachineIdentityProvider for HostMachineIdentityProvider {
+    fn machine_fingerprint(&self) -> Result<String, KeychainError> {
+        let identity = match self.platform {
+            OsKeychainPlatform::LinuxSecretTool => ["/etc/machine-id", "/var/lib/dbus/machine-id"]
+                .into_iter()
+                .find_map(|path| {
+                    fs::read_to_string(path)
+                        .ok()
+                        .filter(|v| valid_machine_id(v.trim()))
+                })
+                .ok_or(KeychainError::BackendUnavailable)?,
+            OsKeychainPlatform::MacOsSecurity => {
+                let out = self
+                    .runner
+                    .run_piped(
+                        "/usr/sbin/ioreg",
+                        &["-rd1".into(), "-c".into(), "IOPlatformExpertDevice".into()],
+                        None,
+                    )
+                    .map_err(|_| KeychainError::BackendUnavailable)?;
+                if out.status_code != Some(0) || out.timed_out || out.missing_program {
+                    return Err(KeychainError::BackendUnavailable);
+                }
+                let raw = core::str::from_utf8(&out.stdout)
+                    .map_err(|_| KeychainError::BackendUnavailable)?;
+                raw.lines()
+                    .find_map(|line| {
+                        line.trim()
+                            .strip_prefix("\"IOPlatformUUID\" = \"")
+                            .and_then(|v| v.strip_suffix('"'))
+                    })
+                    .filter(|v| valid_machine_id(v))
+                    .ok_or(KeychainError::BackendUnavailable)?
+                    .into()
+            }
+            OsKeychainPlatform::WindowsPasswordVault => {
+                let root = self
+                    .root
+                    .as_ref()
+                    .and_then(|p| p.to_str())
+                    .ok_or(KeychainError::BackendUnavailable)?;
+                validate_windows_local_root(root)?;
+                let out = self.runner.run_piped(&resolve_windows_powershell_program(),
+                    &["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+                    "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; $p=[Console]::In.ReadToEnd(); $d=Get-CimInstance Win32_LogicalDisk -Filter (\"DeviceID='\"+$p.Substring(0,2)+\"'\"); if ($d.DriveType -ne 3) { exit 1 }; [Console]::Out.Write((Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Cryptography').MachineGuid)".into()], Some(root.as_bytes()))
+                    .map_err(|_| KeychainError::BackendUnavailable)?;
+                if out.status_code != Some(0) || out.timed_out || out.missing_program {
+                    return Err(KeychainError::BackendUnavailable);
+                }
+                let raw = core::str::from_utf8(&out.stdout)
+                    .map_err(|_| KeychainError::BackendUnavailable)?
+                    .trim();
+                if !valid_machine_id(raw) {
+                    return Err(KeychainError::BackendUnavailable);
+                }
+                raw.into()
+            }
+        };
+        Ok(hex_digest(identity.trim().to_ascii_lowercase().as_bytes()))
+    }
+    fn admit_fixed_volume(&self) -> Result<(), KeychainError> {
+        let root = self
+            .root
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .ok_or(KeychainError::BackendUnavailable)?;
+        validate_windows_local_root(root)?;
+        let out = self.runner.run_piped(&resolve_windows_powershell_program(),
+            &["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+              "$ErrorActionPreference='Stop'; $p=[Console]::In.ReadToEnd(); $d=Get-CimInstance Win32_LogicalDisk -Filter (\"DeviceID='\"+$p.Substring(0,2)+\"'\"); if ($d.DriveType -ne 3) { exit 1 }".into()],
+            Some(root.as_bytes())).map_err(|_| KeychainError::BackendUnavailable)?;
+        if out.status_code != Some(0) || out.timed_out || out.missing_program {
+            return Err(KeychainError::BackendUnavailable);
+        }
+        Ok(())
+    }
+}
+
+fn valid_machine_id(raw: &str) -> bool {
+    let shape = match raw.len() {
+        32 => raw.bytes().all(|b| b.is_ascii_hexdigit()),
+        36 => raw.bytes().enumerate().all(|(i, b)| {
+            if [8, 13, 18, 23].contains(&i) {
+                b == b'-'
+            } else {
+                b.is_ascii_hexdigit()
+            }
+        }),
+        _ => false,
+    };
+    shape && raw.bytes().any(|b| b != b'0' && b != b'-')
+}
+fn hex_digest(raw: &[u8]) -> String {
+    kodera_rs::sha256(raw)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+/// Lexical Windows validation runs identically on every host, before filesystem normalization.
+pub(crate) fn validate_windows_local_root(raw: &str) -> Result<(), KeychainError> {
+    let bytes = raw.as_bytes();
+    let parts: Vec<_> = raw.split(['\\', '/']).collect();
+    if bytes.len() < 3
+        || !bytes[0].is_ascii_alphabetic()
+        || bytes[1] != b':'
+        || !matches!(bytes[2], b'\\' | b'/')
+        || raw.len() > 240
+        || parts.len() < 4
+        || !parts[parts.len() - 1].eq_ignore_ascii_case("Local")
+        || !parts[parts.len() - 2].eq_ignore_ascii_case("AppData")
+        || parts.iter().skip(1).any(|p| {
+            p.is_empty()
+                || *p == "."
+                || *p == ".."
+                || p.eq_ignore_ascii_case("Roaming")
+                || p.ends_with(['.', ' '])
+                || windows_device_component(p)
+                || p.bytes().any(|b| {
+                    b.is_ascii_control()
+                        || matches!(b, b':' | b'"' | b'<' | b'>' | b'|' | b'?' | b'*')
+                })
+        })
+    {
+        return Err(KeychainError::BackendFailure);
+    }
+    Ok(())
+}
+// Raw framing: six operation bytes (seal padded with spaces), 64 entropy bytes, payload.
+pub(crate) const WINDOWS_LOCAL_DPAPI: &str = concat!(
+    "$ErrorActionPreference='Stop'; $ProgressPreference='SilentlyContinue'; Add-Type -AssemblyName System.Security; ",
+    "$inputBuffer=New-Object byte[] 8263; $entropy=New-Object byte[] 64; $bytes=$null; $result=$null; $encoded=$null; $op=$null; $exitCode=0; ",
+    "try { $stream=[Console]::OpenStandardInput(); $count=0; ",
+    "while ($count -lt $inputBuffer.Length) { $n=$stream.Read($inputBuffer,$count,$inputBuffer.Length-$count); if ($n -eq 0) { break }; $count+=$n }; ",
+    "if ($count -lt 71 -or $count -gt 8262) { throw 'invalid' }; ",
+    "$op=[Text.Encoding]::ASCII.GetString($inputBuffer,0,6); [Array]::Copy($inputBuffer,6,$entropy,0,64); ",
+    "foreach ($b in $entropy) { if (!(($b -ge 48 -and $b -le 57) -or ($b -ge 97 -and $b -le 102))) { throw 'invalid' } }; ",
+    "$length=$count-70; for ($i=70; $i -lt $count; $i++) { if ($inputBuffer[$i] -lt 32 -or $inputBuffer[$i] -gt 126) { throw 'invalid' } }; ",
+    "if ($op -eq 'seal  ') { $bytes=New-Object byte[] $length; [Array]::Copy($inputBuffer,70,$bytes,0,$length); ",
+    "$result=[System.Security.Cryptography.ProtectedData]::Protect($bytes,$entropy,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); ",
+    "$encoded=New-Object byte[] (4*[Math]::Ceiling($result.Length/3)); $chars=New-Object char[] $encoded.Length; ",
+    "try { $n=[Convert]::ToBase64CharArray($result,0,$result.Length,$chars,0); for ($i=0; $i -lt $n; $i++) { $encoded[$i]=[byte]$chars[$i] }; $output=[Console]::OpenStandardOutput(); $output.Write($encoded,0,$n) } finally { [Array]::Clear($chars,0,$chars.Length) } ",
+    "} elseif ($op -eq 'unseal') { $chars=New-Object char[] $length; try { for ($i=0; $i -lt $length; $i++) { $chars[$i]=[char]$inputBuffer[$i+70] }; $bytes=[Convert]::FromBase64CharArray($chars,0,$length) } finally { [Array]::Clear($chars,0,$chars.Length) }; ",
+    "$result=[System.Security.Cryptography.ProtectedData]::Unprotect($bytes,$entropy,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); ",
+    "if ($result.Length -eq 0) { throw 'invalid' }; $output=[Console]::OpenStandardOutput(); $output.Write($result,0,$result.Length) ",
+    "} else { throw 'invalid' } ",
+    "} catch { $exitCode=1 } finally { foreach ($buffer in @($inputBuffer,$entropy,$bytes,$result,$encoded)) { if ($null -ne $buffer) { [Array]::Clear($buffer,0,$buffer.Length) } } }; exit $exitCode"
+);
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowsExchangeEnvelope {
+    v: u8,
+    machine: String,
+    dpapi: String,
+    digest: String,
+}
+
+/// Separate backend for issuer entries. No metadata index, RAM fallback or roaming vault.
+pub struct LocalExchangeBackend {
+    platform: OsKeychainPlatform,
+    runner: Arc<dyn OsKeychainProcessRunner>,
+    identity: Arc<dyn MachineIdentityProvider>,
+    // macOS: HOME; Windows: LOCALAPPDATA. Never the legacy APPDATA index directory.
+    root: Option<PathBuf>,
+}
+impl LocalExchangeBackend {
+    pub fn host() -> Self {
+        let platform = OsKeychainPlatform::host();
+        let root = std::env::var_os(if platform == OsKeychainPlatform::WindowsPasswordVault {
+            "LOCALAPPDATA"
+        } else {
+            "HOME"
+        })
+        .map(PathBuf::from);
+        Self::with_runner(
+            platform,
+            root,
+            Arc::new(StdOsKeychainProcessRunner {
+                timeout: Duration::from_millis(DEFAULT_OS_KEYCHAIN_TIMEOUT_MS),
+                max_stdout: 8192,
+            }),
+        )
+    }
+    pub fn with_runner(
+        platform: OsKeychainPlatform,
+        root: Option<PathBuf>,
+        runner: Arc<dyn OsKeychainProcessRunner>,
+    ) -> Self {
+        let identity = Arc::new(HostMachineIdentityProvider {
+            platform,
+            root: root.clone(),
+            runner: runner.clone(),
+        });
+        Self::with_machine_identity(platform, root, runner, identity)
+    }
+    pub fn with_machine_identity(
+        platform: OsKeychainPlatform,
+        root: Option<PathBuf>,
+        runner: Arc<dyn OsKeychainProcessRunner>,
+        identity: Arc<dyn MachineIdentityProvider>,
+    ) -> Self {
+        Self {
+            platform,
+            root,
+            runner,
+            identity,
+        }
+    }
+    pub(super) fn machine_fingerprint(&self) -> Result<String, KeychainError> {
+        let value = self
+            .identity
+            .machine_fingerprint()
+            .map_err(|_| KeychainError::BackendUnavailable)?;
+        if value.len() != 64
+            || !value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        {
+            return Err(KeychainError::BackendUnavailable);
+        }
+        Ok(value)
+    }
+    fn account(issuer: &str) -> String {
+        kodera_rs::sha256(issuer.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: Option<&[u8]>,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeychainError> {
+        let out = self.runner.run_piped(program, args, stdin)?;
+        if out.timed_out {
+            return Err(KeychainError::BackendTimeout);
+        }
+        if out.missing_program {
+            return Err(KeychainError::BackendUnavailable);
+        }
+        match out.status_code {
+            Some(0)
+                if !out.stderr_has_bytes
+                    || self.platform == OsKeychainPlatform::WindowsPasswordVault
+                    || (self.platform == OsKeychainPlatform::MacOsSecurity
+                        && args.first().is_some_and(|v| v == "delete-generic-password")) =>
+            {
+                Ok(Some(out.stdout))
+            }
+            Some(44) if self.platform == OsKeychainPlatform::MacOsSecurity => Ok(None),
+            Some(1)
+                if self.platform == OsKeychainPlatform::LinuxSecretTool
+                    && !out.stderr_has_bytes
+                    && out.stdout.is_empty() =>
+            {
+                Ok(None)
+            }
+            _ => Err(KeychainError::BackendFailure),
+        }
+    }
+    fn mac_keychain(&self) -> Result<PathBuf, KeychainError> {
+        let home = self
+            .root
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .filter(|p| p.starts_with('/'))
+            .ok_or(KeychainError::BackendUnavailable)?;
+        // Keep macOS path syntax even when command tests run on another host.
+        let path = PathBuf::from(format!("{home}/Library/Keychains/login.keychain-db"));
+        reject_link_components(&path)?;
+        Ok(path)
+    }
+    fn windows_path(&self, issuer: &str) -> Result<PathBuf, KeychainError> {
+        let root = self
+            .root
+            .as_ref()
+            .ok_or(KeychainError::BackendUnavailable)?;
+        let raw = root.to_str().ok_or(KeychainError::BackendFailure)?;
+        // Tests use native scratch paths; production always enforces Windows disk syntax.
+        #[cfg(not(windows))]
+        if !(cfg!(test) && root.is_absolute()) {
+            validate_windows_local_root(raw)?;
+        }
+        #[cfg(windows)]
+        validate_windows_local_root(raw)?;
+        if raw
+            .split(['\\', '/'])
+            .any(|p| p == ".." || p == "." || p.eq_ignore_ascii_case("Roaming"))
+            || root
+                .file_name()
+                .is_none_or(|v| !v.eq_ignore_ascii_case("Local"))
+            || root
+                .parent()
+                .and_then(Path::file_name)
+                .is_none_or(|v| !v.eq_ignore_ascii_case("AppData"))
+        {
+            return Err(KeychainError::BackendFailure);
+        }
+        let path = root
+            .join("Kodera/exchange-local")
+            .join(format!("{}.dpapi", Self::account(issuer)));
+        reject_link_components(&path)?;
+        Ok(path)
+    }
+    fn dpapi(
+        &self,
+        seal: bool,
+        fingerprint: &str,
+        bytes: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, KeychainError> {
+        let mut input = Zeroizing::new(Vec::with_capacity(bytes.len() + 70));
+        input.extend_from_slice(if seal { b"seal  " } else { b"unseal" });
+        input.extend_from_slice(fingerprint.as_bytes());
+        input.extend_from_slice(bytes);
+        let mut output = self
+            .run(
+                &resolve_windows_powershell_program(),
+                &[
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    WINDOWS_LOCAL_DPAPI.into(),
+                ],
+                Some(&input),
+            )?
+            .ok_or(KeychainError::BackendFailure)?;
+        if !seal {
+            trim_framing(&mut output);
+        }
+        if !seal && output.len() > super::exchange::MAX_EXCHANGE_ENTRY_BYTES {
+            return Err(KeychainError::SecretTooLarge);
+        }
+        if output.is_empty() || (seal && !valid_dpapi_base64(&output)) {
+            return Err(KeychainError::BackendFailure);
+        }
+        Ok(output)
+    }
+    fn native(
+        &self,
+        issuer: &str,
+        fingerprint: &str,
+        op: &str,
+        bytes: Option<&[u8]>,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeychainError> {
+        let account = Self::account(issuer);
+        match self.platform {
+            OsKeychainPlatform::MacOsSecurity => {
+                // The legacy, explicitly selected login keychain is file-based and cannot create
+                // synchronizable Data Protection/iCloud items. -G records that local-only policy.
+                let path = self.mac_keychain()?;
+                let path = path.to_str().ok_or(KeychainError::BackendFailure)?;
+                if path.len() > 512
+                    || path
+                        .bytes()
+                        .any(|b| b.is_ascii_control() || matches!(b, b'"' | b'\\'))
+                {
+                    return Err(KeychainError::BackendFailure);
+                }
+                if let Some(bytes) = bytes {
+                    let raw =
+                        core::str::from_utf8(bytes).map_err(|_| KeychainError::BackendFailure)?;
+                    let mut line = Zeroizing::new(String::with_capacity(
+                        2 * super::exchange::MAX_EXCHANGE_ENTRY_BYTES + path.len() + 256,
+                    ));
+                    use std::fmt::Write as _;
+                    let _ = write!(line, "add-generic-password -U -s io.kodera.desktop.exchange.local -a {account} -G local-nonsynchronizing -w \"" );
+                    for c in raw.chars() {
+                        if c == '\\' || c == '"' {
+                            line.push('\\');
+                        }
+                        line.push(c);
+                    }
+                    line.push_str("\" \"");
+                    line.push_str(path);
+                    line.push_str("\"\n");
+                    if line.len() > MAX_MACOS_SECURITY_INTERACTIVE_LINE_BYTES {
+                        return Err(KeychainError::SecretTooLarge);
+                    }
+                    let result =
+                        self.run("/usr/bin/security", &["-i".into()], Some(line.as_bytes()))?;
+                    // security -i may exit successfully after an interactive command fails.
+                    if result.as_ref().is_some_and(|v| !v.is_empty()) {
+                        return Err(KeychainError::BackendFailure);
+                    }
+                    result.ok_or(KeychainError::BackendFailure).map(Some)
+                } else {
+                    let mut args = vec![
+                        format!("{op}-generic-password"),
+                        "-s".into(),
+                        "io.kodera.desktop.exchange.local".into(),
+                        "-a".into(),
+                        account,
+                    ];
+                    if op == "find" {
+                        args.push("-w".into());
+                    }
+                    args.push(path.into());
+                    self.run("/usr/bin/security", &args, None)
+                }
+            }
+            OsKeychainPlatform::LinuxSecretTool => {
+                let mut args = vec![op.into()];
+                if bytes.is_some() {
+                    args.push("--label=Kodera local sessions".into());
+                }
+                args.extend([
+                    "xdg:schema".into(),
+                    "io.kodera.desktop.exchange.local".into(),
+                    "local".into(),
+                    "true".into(),
+                    "synchronizable".into(),
+                    "false".into(),
+                    "account".into(),
+                    account,
+                    "machine".into(),
+                    fingerprint.into(),
+                ]);
+                self.run(&resolve_linux_secret_tool_program(), &args, bytes)
+            }
+            OsKeychainPlatform::WindowsPasswordVault => Err(KeychainError::BackendFailure),
+        }
+    }
+    pub(super) fn read(
+        &self,
+        issuer: &str,
+        fingerprint: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeychainError> {
+        if self.platform == OsKeychainPlatform::WindowsPasswordVault {
+            let path = self.windows_path(issuer)?;
+            let Some(sealed) = read_bounded_regular_file(&path, 8192)? else {
+                return Ok(None);
+            };
+            let envelope: WindowsExchangeEnvelope = serde_json::from_slice(sealed.as_bytes())
+                .map_err(|_| KeychainError::BackendFailure)?;
+            if envelope.v != 1
+                || envelope.machine.len() != 64
+                || !envelope
+                    .machine
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || !valid_dpapi_base64(envelope.dpapi.as_bytes())
+                || envelope.digest.len() != 64
+                || !envelope
+                    .digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || envelope.digest
+                    != hex_digest(
+                        format!(
+                            "kodera-win-exchange-v1:{}:{}",
+                            envelope.machine, envelope.dpapi
+                        )
+                        .as_bytes(),
+                    )
+            {
+                return Err(KeychainError::BackendFailure);
+            }
+            if envelope.machine != fingerprint {
+                return Ok(None);
+            }
+            return self
+                .dpapi(false, fingerprint, envelope.dpapi.as_bytes())
+                .map(Some);
+        }
+        let mut raw = self.native(
+            issuer,
+            fingerprint,
+            if self.platform == OsKeychainPlatform::MacOsSecurity {
+                "find"
+            } else {
+                "lookup"
+            },
+            None,
+        )?;
+        if self.platform == OsKeychainPlatform::MacOsSecurity {
+            if let Some(raw) = &mut raw {
+                trim_framing(raw);
+            }
+        }
+        Ok(raw)
+    }
+    pub(super) fn write(
+        &self,
+        issuer: &str,
+        fingerprint: &str,
+        bytes: &[u8],
+    ) -> Result<(), KeychainError> {
+        if bytes.len() > super::exchange::MAX_EXCHANGE_ENTRY_BYTES {
+            return Err(KeychainError::SecretTooLarge);
+        }
+        if self.platform == OsKeychainPlatform::WindowsPasswordVault {
+            let path = self.windows_path(issuer)?;
+            fs::create_dir_all(path.parent().ok_or(KeychainError::BackendFailure)?)
+                .map_err(|_| KeychainError::BackendFailure)?;
+            reject_link_components(&path)?;
+            let sealed = self.dpapi(true, fingerprint, bytes)?;
+            let dpapi =
+                String::from_utf8(sealed.to_vec()).map_err(|_| KeychainError::BackendFailure)?;
+            let envelope = WindowsExchangeEnvelope {
+                v: 1,
+                machine: fingerprint.into(),
+                digest: hex_digest(
+                    format!("kodera-win-exchange-v1:{fingerprint}:{dpapi}").as_bytes(),
+                ),
+                dpapi,
+            };
+            let encoded =
+                serde_json::to_vec(&envelope).map_err(|_| KeychainError::BackendFailure)?;
+            return write_atomic_0600(&path, &encoded);
+        }
+        self.native(
+            issuer,
+            fingerprint,
+            if self.platform == OsKeychainPlatform::MacOsSecurity {
+                "add"
+            } else {
+                "store"
+            },
+            Some(bytes),
+        )?
+        .ok_or(KeychainError::BackendFailure)
+        .map(|_| ())
+    }
+    pub(super) fn delete(&self, issuer: &str, fingerprint: &str) -> Result<(), KeychainError> {
+        if self.platform == OsKeychainPlatform::WindowsPasswordVault {
+            let path = self.windows_path(issuer)?;
+            self.identity.admit_fixed_volume()?;
+            match fs::remove_file(&path) {
+                Ok(()) => (),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err(KeychainError::BackendFailure),
+            }
+            let parent = path.parent().ok_or(KeychainError::BackendFailure)?;
+            let account = Self::account(issuer);
+            let prefixes = [format!(".{account}.dpapi.tmp"), format!(".{account}.tmp")];
+            match fs::read_dir(parent) {
+                Ok(files) => {
+                    for file in files {
+                        let file = file.map_err(|_| KeychainError::BackendFailure)?;
+                        if file.file_name().to_str().is_some_and(|v| {
+                            prefixes.iter().any(|prefix| {
+                                v.starts_with(&format!("{prefix}."))
+                                    || v.starts_with(&format!("{prefix}-"))
+                            })
+                        }) {
+                            // Unlink only; never follow temporary symlinks.
+                            fs::remove_file(file.path())
+                                .map_err(|_| KeychainError::BackendFailure)?;
+                        }
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+                Err(_) => return Err(KeychainError::BackendFailure),
+            }
+            return Ok(());
+        }
+        self.native(
+            issuer,
+            fingerprint,
+            if self.platform == OsKeychainPlatform::MacOsSecurity {
+                "delete"
+            } else {
+                "clear"
+            },
+            None,
+        )
+        .map(|_| ())
+    }
+}
+fn reject_link_components(path: &Path) -> Result<(), KeychainError> {
+    for component in path.components() {
+        if matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        ) {
+            return Err(KeychainError::BackendFailure);
+        }
+    }
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(KeychainError::BackendFailure);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes() & 0x400 != 0 {
+                        return Err(KeychainError::BackendFailure);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(KeychainError::BackendFailure),
+        }
+    }
+    Ok(())
+}
+
+fn trim_framing(raw: &mut Zeroizing<Vec<u8>>) {
+    while raw.last().is_some_and(|b| matches!(b, b'\r' | b'\n')) {
+        raw.pop();
+    }
+}
+
+fn valid_dpapi_base64(raw: &[u8]) -> bool {
+    if raw.is_empty() || raw.len() % 4 != 0 {
+        return false;
+    }
+    let padding = raw.iter().rev().take_while(|b| **b == b'=').count();
+    if padding > 2 {
+        return false;
+    }
+    let data = &raw[..raw.len() - padding];
+    if !data
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/'))
+    {
+        return false;
+    }
+    let last = *data.last().unwrap_or(&0);
+    let index = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        .iter()
+        .position(|v| *v == last)
+        .unwrap_or(0);
+    match padding {
+        2 => index & 15 == 0,
+        1 => index & 3 == 0,
+        _ => true,
+    }
+}
+
+fn windows_device_component(raw: &str) -> bool {
+    let name = raw.split('.').next().unwrap_or("").to_ascii_uppercase();
+    matches!(name.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (name.len() == 4
+            && (name.starts_with("COM") || name.starts_with("LPT"))
+            && matches!(name.as_bytes()[3], b'1'..=b'9'))
+}
+
+#[cfg(test)]
+mod machine_identity_tests {
+    use super::*;
+    struct Probe {
+        platform: OsKeychainPlatform,
+        allowed: bool,
+    }
+    impl OsKeychainProcessRunner for Probe {
+        fn run_piped(
+            &self,
+            program: &str,
+            args: &[String],
+            input: Option<&[u8]>,
+        ) -> Result<OsKeychainExecOutput, KeychainError> {
+            let raw = if self.platform == OsKeychainPlatform::MacOsSecurity {
+                assert_eq!(program, "/usr/sbin/ioreg");
+                assert_eq!(args, ["-rd1", "-c", "IOPlatformExpertDevice"]);
+                "    \"IOPlatformUUID\" = \"12345678-1234-1234-1234-123456789abc\"\n"
+            } else {
+                assert_eq!(input, Some(r"C:\Users\member\AppData\Local".as_bytes()));
+                let script = args.last().unwrap();
+                assert!(script.contains("$d.DriveType -ne 3"));
+                assert!(script.contains(r"HKLM:\SOFTWARE\Microsoft\Cryptography"));
+                assert!(script.contains("MachineGuid"));
+                "12345678-1234-1234-1234-123456789abc"
+            };
+            Ok(OsKeychainExecOutput {
+                status_code: Some(if self.allowed { 0 } else { 1 }),
+                stdout: Zeroizing::new(raw.as_bytes().to_vec()),
+                stderr_has_bytes: false,
+                timed_out: false,
+                missing_program: false,
+            })
+        }
+    }
+    #[test]
+    fn hardware_and_registry_identity_commands_hash_only_admitted_results() {
+        for platform in [
+            OsKeychainPlatform::MacOsSecurity,
+            OsKeychainPlatform::WindowsPasswordVault,
+        ] {
+            for allowed in [true, false] {
+                let provider = HostMachineIdentityProvider {
+                    platform,
+                    root: Some(PathBuf::from(r"C:\Users\member\AppData\Local")),
+                    runner: Arc::new(Probe { platform, allowed }),
+                };
+                if allowed {
+                    assert_eq!(
+                        provider.machine_fingerprint().unwrap(),
+                        hex_digest(b"12345678-1234-1234-1234-123456789abc")
+                    );
+                } else {
+                    assert_eq!(
+                        provider.machine_fingerprint(),
+                        Err(KeychainError::BackendUnavailable)
+                    );
+                }
+            }
+        }
+    }
+    #[test]
+    fn malformed_seal_stdout_and_machine_identifiers_fail_closed() {
+        for raw in [
+            "",
+            "00000000000000000000000000000000",
+            "-----------------------------------a",
+            "not-a-machine",
+        ] {
+            assert!(!valid_machine_id(raw));
+        }
+        for raw in [
+            b"".as_slice(),
+            b"x",
+            b"YWJj!===",
+            b"YWJj\n",
+            b"YR==",
+            b"YWJ=",
+            b"YWJj====",
+        ] {
+            assert!(!valid_dpapi_base64(raw));
+        }
+        for raw in [b"YQ==".as_slice(), b"YWI=", b"YWJj"] {
+            assert!(valid_dpapi_base64(raw));
+        }
+        assert!(WINDOWS_LOCAL_DPAPI.contains("[Console]::OpenStandardInput()"));
+        assert!(!WINDOWS_LOCAL_DPAPI.contains("ReadToEnd"));
+        assert!(WINDOWS_LOCAL_DPAPI.contains("Protect($bytes,$entropy"));
+        assert!(WINDOWS_LOCAL_DPAPI.contains("Unprotect($bytes,$entropy"));
     }
 }

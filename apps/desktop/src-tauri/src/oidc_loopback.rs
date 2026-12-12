@@ -117,6 +117,10 @@ impl OidcIssuerAllowlist {
         Ok(())
     }
 
+    pub(crate) fn admitted_origins(&self) -> impl Iterator<Item = &str> {
+        self.origins.iter().map(String::as_str)
+    }
+
     pub fn validate_admitted_origin(&self, raw_origin: &str) -> Result<String, OidcLoopbackError> {
         let canonical = canonicalize_https_origin(raw_origin)?;
         if !self.origins.contains(&canonical) {
