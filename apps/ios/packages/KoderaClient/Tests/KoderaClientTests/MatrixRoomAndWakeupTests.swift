@@ -1019,7 +1019,7 @@ final class MatrixRoomAndWakeupTests: XCTestCase {
                 )
             },
             loadVault: { _, _ in vaultBox.load() },
-            saveVault: { _, _, data, _ in vaultBox.save(data); return true }
+            saveVault: { _, _, data, _, _ in vaultBox.save(data); return true }
         )
 
         let loginJSON = Data("""

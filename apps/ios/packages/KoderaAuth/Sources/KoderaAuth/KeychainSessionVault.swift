@@ -146,8 +146,11 @@ public struct KeychainSessionVault: Sendable {
         }
     }
 
-    /// The fence check and the complete read-modify-write share the sign-out lock.
-    public func sealIfActive(_ data: Data, binding: SessionVaultBinding, isActive: () -> Bool) throws -> Bool {
+    /// The fence check and the complete read-modify-write share the sign-out lock. `onSaved` runs under that
+    /// lock right after a successful write, before any other seal, removal or wipe can run: what it records
+    /// (an ended account's recovery) is in place before the next caller asks its own `isActive`.
+    public func sealIfActive(_ data: Data, binding: SessionVaultBinding, isActive: () -> Bool,
+                             onSaved: () -> Void = {}) throws -> Bool {
         willSeal?()
         return try Self.gate.withLock {
             guard isActive() else { return false }
@@ -165,6 +168,7 @@ public struct KeychainSessionVault: Sendable {
             // up (or the session ended) meanwhile.
             guard isActive() else { return false }
             try item(Self.accountName(binding.issuer)).save(entry.encoded())
+            onSaved()
             return true
         }
     }

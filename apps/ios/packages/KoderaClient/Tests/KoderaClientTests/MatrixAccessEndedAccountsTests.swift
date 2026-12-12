@@ -18,6 +18,12 @@ final class MatrixAccessEndedAccountsTests: XCTestCase {
         return url
     }
 
+    private func suite() -> UserDefaults {
+        let name = "ended-\(UUID().uuidString)"
+        addTeardownBlock { UserDefaults().removePersistentDomain(forName: name) }
+        return UserDefaults(suiteName: name)!
+    }
+
     // MARK: Generations
 
     func testAnAdmissionNoLongerHoldsOnceA403IsRecordedAndCannotRecoverTheAccount() throws {
@@ -111,14 +117,15 @@ final class MatrixAccessEndedAccountsTests: XCTestCase {
         let dir = directory()
         let manager = FileManager.default
         try manager.createDirectory(at: dir, withIntermediateDirectories: true)
-        let store = FileMatrixAccessEndedStore(directory: dir)
+        let file = FileMatrixAccessEndedStore(directory: dir)
+        let store = CompositeMatrixAccessEndedStore(primary: file, backup: UserDefaultsMatrixAccessEndedStore(defaults: suite()))
         let accounts = MatrixAccessEndedAccounts(store: store)
         XCTAssertTrue(accounts.isPersisted)
         // The directory turns read-only: the record is missing, and it cannot be written.
         try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
         addTeardownBlock { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
-        XCTAssertThrowsError(try store.save(["k"]))
-        XCTAssertThrowsError(try store.load(), "a missing record in a directory that takes no write is not an empty one")
+        XCTAssertThrowsError(try file.save(["k"]))
+        XCTAssertThrowsError(try file.load(), "a missing record in a directory that takes no write is not an empty one")
 
         let account = key(issuerA)
         let unrelated = key(issuerB)
@@ -132,36 +139,111 @@ final class MatrixAccessEndedAccountsTests: XCTestCase {
         XCTAssertFalse(accounts.admits(unrelated, memberTapped: false) { _ in true }, "unconfirmed: nothing is admitted")
         XCTAssertEqual(removals, 0)
 
-        // A relaunch over the same read-only directory finds no record, and fails closed rather than take that
-        // for "nothing pending": nothing is admitted, so no stored session is restored.
-        let relaunchedReadOnly = MatrixAccessEndedAccounts(store: store)
-        XCTAssertFalse(relaunchedReadOnly.isPersisted)
-        XCTAssertFalse(relaunchedReadOnly.isClear(account))
+        // The process ends here: `accounts` is never used again. A relaunch over the same read-only directory
+        // fails closed rather than take a missing file for "nothing pending".
+        let relaunched = MatrixAccessEndedAccounts(store: store)
+        XCTAssertFalse(relaunched.isPersisted)
+        XCTAssertFalse(relaunched.isClear(account))
         for tapped in [false, true] {
-            XCTAssertNil(relaunchedReadOnly.admission(account, memberTapped: tapped) { _ in removals += 1; return true })
-            XCTAssertNil(relaunchedReadOnly.admission(unrelated, memberTapped: tapped) { _ in removals += 1; return true })
+            XCTAssertNil(relaunched.admission(account, memberTapped: tapped) { _ in removals += 1; return true })
+            XCTAssertNil(relaunched.admission(unrelated, memberTapped: tapped) { _ in removals += 1; return true })
         }
         XCTAssertEqual(removals, 0)
 
-        // The directory is writable again: the next admission writes the record first, then goes on.
+        // The directory is writable again: the backup still names the account, so its removal is retried before
+        // anything is admitted.
         try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
-        XCTAssertTrue(accounts.admits(unrelated, memberTapped: false) { _ in true })
-        XCTAssertTrue(accounts.isPersisted)
         XCTAssertEqual(try store.load(), [account])
-        let excluded = try store.url.resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
-        XCTAssertEqual(excluded, true)
-        // A relaunch on that record holds the account back before anything is read.
-        let relaunched = MatrixAccessEndedAccounts(store: store)
-        XCTAssertEqual(relaunched.state(account), .removalPending)
-        // The relaunch that failed closed reads the record now, and retries the removal before admitting.
-        XCTAssertNil(relaunchedReadOnly.admission(account, memberTapped: false) { _ in removals += 1; return true })
+        XCTAssertNil(relaunched.admission(account, memberTapped: false) { _ in removals += 1; return true })
         XCTAssertEqual(removals, 1)
-        XCTAssertEqual(relaunchedReadOnly.state(account), .ended)
-        XCTAssertTrue(relaunchedReadOnly.isPersisted)
-        XCTAssertNotNil(relaunchedReadOnly.admission(unrelated, memberTapped: false) { _ in true })
-        XCTAssertFalse(manager.fileExists(atPath: store.url.path), "the retried removal cleared the record")
+        XCTAssertEqual(relaunched.state(account), .ended)
+        XCTAssertTrue(relaunched.isPersisted)
+        XCTAssertNotNil(relaunched.admission(unrelated, memberTapped: false) { _ in true })
+        XCTAssertFalse(manager.fileExists(atPath: file.url.path), "the retried removal cleared the record")
+        XCTAssertEqual(try store.load(), [])
         let leftovers = try manager.contentsOfDirectory(atPath: dir.path).filter { $0.hasSuffix(".probe") }
         XCTAssertEqual(leftovers, [], "the write probe leaves nothing behind")
+    }
+
+    func testTheFileRecordFailsClosedInAReadOnlyDirectoryWhetherOrNotItExists() throws {
+        let manager = FileManager.default
+        for existing in [false, true] {
+            let dir = directory()
+            try manager.createDirectory(at: dir, withIntermediateDirectories: true)
+            let file = FileMatrixAccessEndedStore(directory: dir)
+            if existing { try file.save([key(issuerB)]) }
+            try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+            addTeardownBlock { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
+            XCTAssertThrowsError(try file.load(), "existing: \(existing)")
+            let accounts = MatrixAccessEndedAccounts(store: file)
+            XCTAssertFalse(accounts.isPersisted)
+            XCTAssertNil(accounts.admission(key(issuerA), memberTapped: true) { _ in true }, "existing: \(existing)")
+            try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+            XCTAssertEqual(try file.load(), existing ? [key(issuerB)] : [])
+        }
+    }
+
+    func testAPendingRemovalWhoseFileWriteFailedSurvivesTheProcessInTheBackup() throws {
+        let dir = directory()
+        let manager = FileManager.default
+        try manager.createDirectory(at: dir, withIntermediateDirectories: true)
+        let defaults = suite()
+        let account = key(issuerA)
+        // The vault: A's stale row.
+        var row: String? = "stale"
+        do {
+            let store = CompositeMatrixAccessEndedStore(primary: FileMatrixAccessEndedStore(directory: dir),
+                                                        backup: UserDefaultsMatrixAccessEndedStore(defaults: defaults))
+            let accounts = MatrixAccessEndedAccounts(store: store)
+            // Application Support turns read-only; the `403`'s Keychain removal fails, and so does the file write.
+            try manager.setAttributes([.posixPermissions: 0o500], ofItemAtPath: dir.path)
+            addTeardownBlock { try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path) }
+            XCTAssertFalse(accounts.end(account) { _ in false })
+            XCTAssertFalse(accounts.isPersisted)
+        }
+        // The process ends; Application Support recovers; the app relaunches on fresh instances.
+        try manager.setAttributes([.posixPermissions: 0o700], ofItemAtPath: dir.path)
+        XCTAssertFalse(manager.fileExists(atPath: FileMatrixAccessEndedStore(directory: dir).url.path))
+        let relaunched = MatrixAccessEndedAccounts(store: CompositeMatrixAccessEndedStore(
+            primary: FileMatrixAccessEndedStore(directory: dir), backup: UserDefaultsMatrixAccessEndedStore(defaults: defaults)))
+        XCTAssertEqual(relaunched.state(account), .removalPending)
+        XCTAssertFalse(relaunched.isClear(account))
+        // The first admission removes the stale row before anything is admitted; untapped, nothing is.
+        XCTAssertNil(relaunched.admission(account, memberTapped: false) { generation in
+            guard relaunched.isPendingRemoval(account, generation: generation) else { return false }
+            row = nil
+            return true
+        })
+        XCTAssertNil(row)
+        XCTAssertEqual(relaunched.state(account), .ended)
+        XCTAssertNil(defaults.object(forKey: UserDefaultsMatrixAccessEndedStore.defaultsKey), "the backup is cleared too")
+    }
+
+    func testALeftoverWriteProbeIsRemovedOnRelaunch() throws {
+        let dir = directory()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let file = FileMatrixAccessEndedStore(directory: dir)
+        XCTAssertEqual(file.probeURL.lastPathComponent, ".\(FileMatrixAccessEndedStore.fileName).probe")
+        // A process stopped between the probe's write and its removal.
+        try Data().write(to: file.probeURL)
+        let relaunched = MatrixAccessEndedAccounts(store: file)
+        XCTAssertTrue(relaunched.isPersisted)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.probeURL.path))
+        // And a write removes one too.
+        try Data().write(to: file.probeURL)
+        try file.save([key(issuerA)])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file.probeURL.path))
+    }
+
+    func testTheCompositeRecordNeedsItsPrimaryAndAlwaysWritesItsBackup() throws {
+        let defaults = suite()
+        let backup = UserDefaultsMatrixAccessEndedStore(defaults: defaults)
+        let failing = CompositeMatrixAccessEndedStore(primary: FailingMatrixAccessEndedStore(), backup: backup)
+        XCTAssertThrowsError(try failing.load(), "an unreadable primary still fails closed")
+        XCTAssertThrowsError(try failing.save([key(issuerA)]))
+        XCTAssertEqual(try backup.load(), [key(issuerA)], "the backup was written anyway")
+        defaults.set(42, forKey: UserDefaultsMatrixAccessEndedStore.defaultsKey)
+        XCTAssertThrowsError(try backup.load(), "a value that is not a list of keys is unreadable, not empty")
     }
 
     func testARecordWithNoDirectoryToHoldItAdmitsNothing() {
@@ -329,5 +411,89 @@ final class MatrixAccessEndedAccountsTests: XCTestCase {
     func testAccountKeysCannotRunIntoEachOther() {
         XCTAssertNotEqual(MatrixAccessEndedAccounts.accountKey(issuer: "https://a\nb", serverName: "c", userId: "@u:c"),
                           MatrixAccessEndedAccounts.accountKey(issuer: "https://a", serverName: "b\nc", userId: "@u:c"))
+    }
+
+    // MARK: Round 3e
+
+    func testAnAdmissionNeverHoldsWhileTheRecordsLastWriteIsUnconfirmed() throws {
+        let store = FlakyEndedStore()
+        let accounts = MatrixAccessEndedAccounts(store: store)
+        let a = key(issuerA), b = key(issuerB)
+        let admitted = try XCTUnwrap(accounts.admission(a, memberTapped: false) { _ in true })
+        XCTAssertTrue(accounts.isCurrent(a, admitted))
+        // The `403`'s write fails, and so does its retry once the removal failed.
+        store.saveFailures = 2
+        XCTAssertFalse(accounts.end(b) { _ in false })
+        XCTAssertFalse(accounts.isPersisted)
+        XCTAssertFalse(accounts.isCurrent(a, admitted), "a `403` a relaunch could lose: nothing holds")
+        // The write is confirmed again: the admission (A never moved on) holds once more.
+        XCTAssertNotNil(accounts.admission(a, memberTapped: false) { _ in true })
+        XCTAssertTrue(accounts.isCurrent(a, admitted))
+    }
+
+    func testAnEndWhoseSessionWasRetiredRecordsAndRemovesNothing() {
+        let store = FlakyEndedStore()
+        let accounts = MatrixAccessEndedAccounts(store: store)
+        let a = key(issuerA)
+        let generation = accounts.generation(a)
+        var removals = 0
+        XCTAssertFalse(accounts.end(a, shouldEnd: { false }) { _ in removals += 1; return true })
+        XCTAssertEqual(removals, 0)
+        XCTAssertNil(accounts.state(a))
+        XCTAssertEqual(accounts.generation(a), generation)
+        XCTAssertTrue(accounts.isClear(a))
+        XCTAssertEqual(store.saves, 0)
+    }
+
+    func testAWipeWhoseRecordStillCannotBeReadKeepsItsRetry() {
+        let store = FlakyEndedStore()
+        store.keys = [key(issuerA), key(issuerB)]
+        // The read at init and the wipe's first reread fail; the next read succeeds.
+        store.loadFailures = 2
+        let accounts = MatrixAccessEndedAccounts(store: store)
+        XCTAssertFalse(accounts.isPersisted)
+        XCTAssertFalse(accounts.vaultWiped(issuer: issuerA), "nothing was read, so nothing was dropped")
+        XCTAssertEqual(store.keys, [key(issuerA), key(issuerB)], "never re-persisted as if wiped")
+        // The retried wipe reads the record and drops only that issuer's keys.
+        XCTAssertTrue(accounts.vaultWiped(issuer: issuerA))
+        XCTAssertEqual(store.keys, [key(issuerB)])
+        XCTAssertEqual(accounts.state(key(issuerB)), .removalPending)
+        XCTAssertNil(accounts.state(key(issuerA)))
+    }
+}
+
+/// A record whose next reads or writes fail, as many times as asked.
+private final class FlakyEndedStore: MatrixAccessEndedStore, @unchecked Sendable {
+    struct Failed: Error {}
+    private let lock = NSLock()
+    private var _keys: Set<String> = []
+    private var _loadFailures = 0
+    private var _saveFailures = 0
+    private var _saves = 0
+    var keys: Set<String> {
+        get { lock.withLock { _keys } }
+        set { lock.withLock { _keys = newValue } }
+    }
+    var loadFailures: Int {
+        get { lock.withLock { _loadFailures } }
+        set { lock.withLock { _loadFailures = newValue } }
+    }
+    var saveFailures: Int {
+        get { lock.withLock { _saveFailures } }
+        set { lock.withLock { _saveFailures = newValue } }
+    }
+    var saves: Int { lock.withLock { _saves } }
+    func load() throws -> Set<String> {
+        try lock.withLock {
+            if _loadFailures > 0 { _loadFailures -= 1; throw Failed() }
+            return _keys
+        }
+    }
+    func save(_ keys: Set<String>) throws {
+        try lock.withLock {
+            if _saveFailures > 0 { _saveFailures -= 1; throw Failed() }
+            _saves += 1
+            _keys = keys
+        }
     }
 }

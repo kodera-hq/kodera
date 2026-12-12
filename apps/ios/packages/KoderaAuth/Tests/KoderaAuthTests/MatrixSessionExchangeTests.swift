@@ -770,3 +770,173 @@ final class ExchangeFixture: URLProtocol, @unchecked Sendable {
 
     override func stopLoading() {}
 }
+
+// MARK: Two tapped recoveries racing on the vault lock
+
+extension MatrixSessionExchangeTests {
+    func testOfTwoTappedRecoveriesOnlyTheOneThatCommitsUnderTheVaultLockIsKept() async throws {
+        let issuer = "https://auth.kodera.test/realms/atelier"
+        let atelier = try SessionVaultBinding(issuer: issuer, account: VaultAccount(serverName: Self.server, userId: Self.userId),
+                                              organisationId: "00000000-0000-4000-8000-000000000001",
+                                              deviceId: "fixture-device")
+        let items = SealRaceItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe, willSeal: { items.sealStarted() })
+        _ = try vault.open(atelier)
+        let accounts = MatrixAccessEndedAccounts()
+        let key = MatrixAccessEndedAccounts.accountKey(issuer: issuer, serverName: Self.server, userId: Self.userId)
+        // The account ended; both transports are tapped at that same ended generation.
+        accounts.record(key, removed: true)
+        // The first seal to write holds its write until the second seal has started (and waits for the lock);
+        // its transport then resumes only once that second seal returned.
+        items.holdFirstWrite()
+        let synced = #"{"next_batch":"s1","rooms":{"join":{}}}"#
+        ExchangeFixture.install([Self.json(200, synced), Self.json(200, synced)])
+
+        func racer(_ token: String) throws -> MatrixChannelConversationTransport {
+            let client = MatrixRoomClient(
+                coreRequester: try CoreRequester(coreApiOrigin: "https://api.kodera.test", loopback: .refuse,
+                                                 tokens: FakeIDTokens()),
+                loopback: .refuse, protocolClass: ExchangeFixture.self)
+            let issued = try PersistedMatrixSession(homeserverOrigin: "https://\(Self.server)", serverName: Self.server,
+                userId: Self.userId, deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVWXYZ", accessToken: token, refreshToken: "mar_x")
+            return MatrixChannelConversationTransport(
+                roomClient: client, organisationId: atelier.organisationId, organisationSlug: "atelier",
+                matrixDomain: "kodera.test", vaultDeviceId: "01935800-0000-7000-8000-000000000042",
+                initialExpectedSubject: Self.subject,
+                expectedSubjectProvider: { () async throws(MatrixClientFailure) -> String in Self.subject },
+                ssoAuthorizer: { _ throws(MatrixClientFailure) -> MatrixSsoTokenGrant in throw .identityUnavailable },
+                loadVault: { _, _ in nil },
+                saveVault: { _, _, data, admissionHolds, onSaved throws(MatrixClientFailure) -> Bool in
+                    let stored: Bool
+                    do { stored = try vault.sealIfActive(data, binding: atelier, isActive: admissionHolds, onSaved: onSaved) }
+                    catch { throw .protocolViolation }
+                    // The writer's transport resumes only once the other seal returned: anything it records after
+                    // the vault lock is released comes too late for that seal.
+                    items.sealReturned()
+                    if stored { items.waitForBothSeals() }
+                    return stored
+                },
+                sessionExchanger: { _ throws(MatrixClientFailure) -> MatrixExchangeResult in .session(issued) },
+                interactiveFallbackAvailable: false,
+                forgetVault: { _, _ in accounts.end(key) { _ in false } },
+                admitAccount: { tapped in accounts.admission(key, memberTapped: tapped) { _ in true } },
+                admissionCurrent: { accounts.isCurrent(key, $0) },
+                onAccountRecovered: { accounts.recovered(key, admission: $0) })
+        }
+        let first = try racer("mat_first"), second = try racer("mat_second")
+        func tappedSync(_ transport: MatrixChannelConversationTransport) -> Task<MatrixClientFailure?, Never> {
+            Task {
+                do throws(MatrixClientFailure) {
+                    _ = try await transport.syncRoom(roomId: "!room:\(Self.server)", since: "s0", allowsSignInPrompt: true,
+                                                     allowsInteractiveFallback: true)
+                    return nil
+                } catch { return error }
+            }
+        }
+        let racing = [tappedSync(first), tappedSync(second)]
+        var results: [MatrixClientFailure?] = []
+        for task in racing { results.append(await task.value) }
+
+        XCTAssertEqual(items.seals, 2, "both seals ran")
+        XCTAssertEqual(results.filter { $0 == nil }.count, 1, "\(results)")
+        XCTAssertEqual(results.filter { $0 == .accessEnded }.count, 1, "\(results)")
+        let winner = results[0] == nil ? "mat_first" : "mat_second"
+        let loser = winner == "mat_first" ? "mat_second" : "mat_first"
+        XCTAssertEqual(items.writes, 1, "the loser wrote nothing")
+        XCTAssertEqual(try vault.open(atelier).session?.accessToken, winner, "the winner's credentials stay")
+        XCTAssertNil(accounts.state(key), "recovered once")
+        let logouts = ExchangeFixture.requests.filter { $0.url?.path == "/_matrix/client/v3/logout" }
+        XCTAssertEqual(logouts.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer \(loser)"])
+        let syncs = ExchangeFixture.requests.filter { $0.url?.path == "/_matrix/client/v3/sync" }
+        XCTAssertEqual(syncs.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer \(winner)"])
+    }
+
+    func testWhatASealRecordsOnceWrittenIsInPlaceBeforeTheVaultLockIsReleased() throws {
+        let binding = try SessionVaultBinding(issuer: "https://auth.kodera.test/realms/atelier",
+            account: VaultAccount(serverName: Self.server, userId: Self.userId),
+            organisationId: "00000000-0000-4000-8000-000000000001", deviceId: "fixture-device")
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
+        let data = try PersistedMatrixSession(homeserverOrigin: "https://\(Self.server)", serverName: Self.server,
+            userId: Self.userId, deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVWXYZ", accessToken: "mat_1", refreshToken: nil)
+            .encodeVaultData()
+        let order = OrderLog()
+        let opened = DispatchSemaphore(value: 0)
+        XCTAssertTrue(try vault.sealIfActive(data, binding: binding, isActive: { true }, onSaved: {
+            // Another caller asks for the lock while `onSaved` runs: it gets it only once the seal is done.
+            Thread.detachNewThread {
+                _ = try? vault.open(binding)
+                order.append("open")
+                opened.signal()
+            }
+            Thread.sleep(forTimeInterval: 0.1)
+            order.append("onSaved")
+        }))
+        XCTAssertEqual(opened.wait(timeout: .now() + 5), .success)
+        XCTAssertEqual(order.entries, ["onSaved", "open"])
+        // A refused seal never runs it.
+        var ran = false
+        XCTAssertFalse(try vault.sealIfActive(data, binding: binding, isActive: { false }, onSaved: { ran = true }))
+        XCTAssertFalse(ran)
+    }
+}
+
+private final class OrderLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var log: [String] = []
+    var entries: [String] { lock.withLock { log } }
+    func append(_ entry: String) { lock.withLock { log.append(entry) } }
+}
+
+/// In-memory vault items whose first issuer-entry write, once held, waits for a second seal to start.
+private final class SealRaceItems: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stores: [String: InMemoryTokenStore] = [:]
+    private var held = false
+    private var _seals = 0
+    private var _writes = 0
+    private let secondSeal = DispatchSemaphore(value: 0)
+    private var returned = 0
+    private let bothReturned = DispatchSemaphore(value: 0)
+    func sealReturned() {
+        let both: Bool = lock.withLock { returned += 1; return returned == 2 }
+        if both { bothReturned.signal(); bothReturned.signal() }
+    }
+    func waitForBothSeals() { _ = bothReturned.wait(timeout: .now() + 5) }
+    var seals: Int { lock.withLock { _seals } }
+    /// Session writes to the issuer entry since `holdFirstWrite()`.
+    var writes: Int { lock.withLock { _writes } }
+    func holdFirstWrite() { lock.withLock { held = true; _writes = 0 } }
+    func sealStarted() {
+        let second: Bool = lock.withLock { _seals += 1; return _seals == 2 }
+        if second { secondSeal.signal() }
+    }
+    func item(_ name: String) -> any TokenStore {
+        lock.withLock {
+            let store = stores[name] ?? InMemoryTokenStore()
+            stores[name] = store
+            return name.hasPrefix("key-") ? store : RaceItem(store: store, items: self)
+        }
+    }
+    func wipe() { lock.withLock { stores.removeAll() } }
+    fileprivate func willWrite() {
+        let wait: Bool = lock.withLock {
+            defer { held = false }
+            _writes += 1
+            return held
+        }
+        if wait { _ = secondSeal.wait(timeout: .now() + 5) }
+    }
+}
+
+private final class RaceItem: TokenStore, @unchecked Sendable {
+    let store: InMemoryTokenStore
+    let items: SealRaceItems
+    init(store: InMemoryTokenStore, items: SealRaceItems) { self.store = store; self.items = items }
+    func load() throws(TokenStoreFailure) -> Data? { try store.load() }
+    func save(_ data: Data) throws(TokenStoreFailure) {
+        items.willWrite()
+        try store.save(data)
+    }
+    func wipe() throws(TokenStoreFailure) { try store.wipe() }
+}

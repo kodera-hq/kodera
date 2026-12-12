@@ -34,6 +34,7 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
                           vault injected: KeychainSessionVault? = nil,
                           endedStore: (any MatrixAccessEndedStore)? = nil,
                           defaultsName reused: String? = nil,
+                          launchOnly: Bool = false,
                           beforeSignIn: (ExchangeAppScenario) -> Void = { _ in }) async throws -> Harness {
         let defaultsName = reused ?? "matrix-exchange-app-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
@@ -81,8 +82,11 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
         model.setForeground(true)
         model.handleScenePhase(.active)
         await model.start()
-        model.signIn(issuer: issuer)
-        try await until("the workspace loads") { if case .loaded = model.workspace { true } else { false } }
+        // A relaunch that only restores: no sign-in, nothing waited for.
+        if !launchOnly {
+            model.signIn(issuer: issuer)
+            try await until("the workspace loads") { if case .loaded = model.workspace { true } else { false } }
+        }
         return Harness(model: model, scenario: scenario, backend: backend, ssoPrompts: prompts, vault: vault, grants: store,
                        defaultsName: defaultsName)
     }
@@ -926,7 +930,8 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
         harness.model.signOut()
         try await until("signed out") { if case .signedOut = harness.model.phase { true } else { false } }
-        XCTAssertEqual(try FileMatrixAccessEndedStore(directory: directory).load(), [own, other])
+        // Read as bytes: the record itself refuses to load from a directory that takes no write.
+        XCTAssertEqual(try markersOnDisk(directory), [own, other])
         await harness.model.stopObservingSessionEnds()
 
         // Relaunch with the directory writable again: the wipe is retried first and clears that issuer's markers.
@@ -939,6 +944,112 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
         let later = MatrixAccessEndedAccounts(store: FileMatrixAccessEndedStore(directory: directory))
         XCTAssertNil(later.state(own))
         XCTAssertEqual(later.state(other), .removalPending)
+    }
+
+    // MARK: Round 3e
+
+    private func markersOnDisk(_ directory: URL) throws -> Set<String> {
+        let url = directory.appendingPathComponent(FileMatrixAccessEndedStore.fileName)
+        return Set(try JSONDecoder().decode([String].self, from: Data(contentsOf: url)))
+    }
+
+    func testARetriedWipeThatFailsAgainAtRelaunchNeverWipesAnotherIssuersVault() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ended-\(UUID().uuidString)")
+        addTeardownBlock {
+            try? FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+            try? FileManager.default.removeItem(at: directory)
+        }
+        let (own, other) = pendingMarkers()
+        try FileMatrixAccessEndedStore(directory: directory).save([own, other])
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
+        // Another issuer's sign-in left its session, key and installation ID in the same vault.
+        let otherIssuer = "https://auth.kodera.test/realms/other"
+        let otherBinding = SessionVaultBinding(issuer: otherIssuer,
+            account: try VaultAccount(serverName: "atelier.kodera.test", userId: "@\(subject):atelier.kodera.test"),
+            organisationId: orgId, deviceId: "fixture-device")
+        let otherSession = try PersistedMatrixSession(homeserverOrigin: "https://atelier.kodera.test",
+            serverName: "atelier.kodera.test", userId: "@\(subject):atelier.kodera.test",
+            deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVW99", accessToken: "mat_other", refreshToken: "mar_other").encodeVaultData()
+        XCTAssertTrue(try vault.sealIfActive(otherSession, binding: otherBinding) { true })
+        let otherInstallation = try vault.open(otherBinding).installationId
+        let wipeIssuerKey = "io.kodera.app.session.vault_wipe_issuer"
+
+        let harness = try await signedIn(Self.on(), vault: vault, endedStore: FileMatrixAccessEndedStore(directory: directory))
+        try await settled(harness)
+        // The record's directory takes no write while the member signs out: the issuer's vault is wiped, its
+        // markers are not, and the wipe is kept to retry.
+        try FileManager.default.setAttributes([.posixPermissions: 0o500], ofItemAtPath: directory.path)
+        harness.model.signOut()
+        try await until("signed out") { if case .signedOut = harness.model.phase { true } else { false } }
+        await harness.model.stopObservingSessionEnds()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: harness.defaultsName))
+        XCTAssertEqual(defaults.string(forKey: wipeIssuerKey), issuer)
+
+        // Relaunch while the directory still takes no write: the retried wipe fails again. Only the saved
+        // issuer's vault is wiped; the other issuer keeps everything.
+        let stillReadOnly = try await signedIn(Self.on(), vault: vault, endedStore: FileMatrixAccessEndedStore(directory: directory),
+                                               defaultsName: harness.defaultsName, launchOnly: true)
+        try await until("the relaunch settles") { stillReadOnly.model.phase != .restoring }
+        await stillReadOnly.model.stopObservingSessionEnds()
+        let kept = try vault.open(otherBinding)
+        XCTAssertEqual(kept.session?.accessToken, "mat_other", "the other issuer's session and key survive")
+        XCTAssertEqual(kept.installationId, otherInstallation)
+        XCTAssertEqual(defaults.string(forKey: wipeIssuerKey), issuer, "the retry still names the signed-out issuer")
+        XCTAssertEqual(try markersOnDisk(directory), [own, other])
+
+        // The directory takes writes again: the next launch's retry clears that issuer's marker only.
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: directory.path)
+        let recovered = try await signedIn(Self.on(), vault: vault, endedStore: FileMatrixAccessEndedStore(directory: directory),
+                                           defaultsName: harness.defaultsName, launchOnly: true)
+        try await until("the relaunch settles") { recovered.model.phase != .restoring }
+        XCTAssertEqual(try FileMatrixAccessEndedStore(directory: directory).load(), [other])
+        XCTAssertNil(defaults.string(forKey: wipeIssuerKey))
+        XCTAssertEqual(try vault.open(otherBinding).session?.accessToken, "mat_other")
+        XCTAssertEqual(try vault.open(otherBinding).installationId, otherInstallation)
+    }
+
+    func testALate403OnARetiredSessionNeverHoldsBackOrRemovesTheReplacementSession() throws {
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
+        let accounts = MatrixAccessEndedAccounts()
+        let atelier = try binding("atelier.kodera.test")
+        let key = MatrixAccessEndedAccounts.accountKey(issuer: issuer, serverName: atelier.account.serverName,
+                                                       userId: atelier.account.userId)
+        // The signed-out session's fence is retired; the replacement sign-in stored its own session.
+        let retired = SessionFence()
+        retired.invalidate()
+        let replacement = try PersistedMatrixSession(homeserverOrigin: "https://atelier.kodera.test",
+            serverName: "atelier.kodera.test", userId: atelier.account.userId, deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            accessToken: "mat_replacement", refreshToken: "mar_replacement").encodeVaultData()
+        XCTAssertTrue(try vault.sealIfActive(replacement, binding: atelier) { true })
+
+        XCTAssertFalse(AppSessionModel.endAccess(vault, binding: atelier, fence: retired, endedAccounts: accounts))
+        XCTAssertNil(accounts.state(key), "nothing is held back")
+        XCTAssertTrue(accounts.isClear(key))
+        XCTAssertEqual(try vault.open(atelier).session?.accessToken, "mat_replacement")
+        // A next admission has no removal to retry: the replacement row stays.
+        XCTAssertNotNil(accounts.admission(key, memberTapped: false) { _ in XCTFail("no removal"); return false })
+        XCTAssertEqual(try vault.open(atelier).session?.accessToken, "mat_replacement")
+
+        // The same `403` on a live fence still holds the account back and removes its row.
+        XCTAssertTrue(AppSessionModel.endAccess(vault, binding: atelier, fence: SessionFence(), endedAccounts: accounts))
+        XCTAssertEqual(accounts.state(key), .ended)
+        XCTAssertNil(try vault.open(atelier).session)
+    }
+
+    func testSwitchedOffAWorkspaceLoadNeverOpensTheSlotOfAnAccountHeldBack() async throws {
+        XCTAssertFalse(MatrixSessionExchangeSwitch.isCompiledOn)
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ended-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try Data("corrupt".utf8).write(to: directory.appendingPathComponent(FileMatrixAccessEndedStore.fileName))
+        let items = HeldVaultItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe)
+        let harness = try await signedIn(.production, vault: vault,
+                                         endedStore: FileMatrixAccessEndedStore(directory: directory))
+        XCTAssertEqual(harness.model.workspaceMessages, .idle)
+        XCTAssertEqual(items.loads, 0, "the Keychain slot was never opened")
+        XCTAssertEqual(items.saves, 0)
     }
 }
 

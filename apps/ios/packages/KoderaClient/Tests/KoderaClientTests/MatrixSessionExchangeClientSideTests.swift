@@ -254,7 +254,33 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         private var _removeFails = false
         var saveFails = false
         /// The app's shared record of ended accounts, as `AppSessionModel` wires it.
-        let ended = MatrixAccessEndedAccounts()
+        let ended: MatrixAccessEndedAccounts
+        private var _afterWrite: (@Sendable () -> Void)?
+        private var _afterRead: (@Sendable () -> Void)?
+        private var _runsOnSaved = true
+        private var _endedRemovals = 0
+        init(store: (any MatrixAccessEndedStore)? = nil) { ended = MatrixAccessEndedAccounts(store: store) }
+        /// Runs once, right after the next vault write (before `onSaved`).
+        func atNextWrite(_ hook: @escaping @Sendable () -> Void) { lock.withLock { _afterWrite = hook } }
+        func takeAfterWrite() -> (@Sendable () -> Void)? { lock.withLock { defer { _afterWrite = nil }; return _afterWrite } }
+        /// Runs once, right after the next vault read returned its row.
+        func atNextRead(_ hook: @escaping @Sendable () -> Void) { lock.withLock { _afterRead = hook } }
+        func takeAfterRead() -> (@Sendable () -> Void)? { lock.withLock { defer { _afterRead = nil }; return _afterRead } }
+        /// `false`: a vault that commits nothing under its lock (it never runs `onSaved`).
+        var runsOnSaved: Bool {
+            get { lock.withLock { _runsOnSaved } }
+            set { lock.withLock { _runsOnSaved = newValue } }
+        }
+        var endedRemovals: Int { lock.withLock { _endedRemovals } }
+        /// The app's removal of a row stored after the account ended, at that ended state only.
+        func removeIfEnded() -> Bool {
+            guard let generation = ended.endedGeneration(MatrixSessionExchangeClientSideTests.userId) else { return false }
+            return lock.withLock {
+                guard ended.isEnded(MatrixSessionExchangeClientSideTests.userId, generation: generation) else { return false }
+                _saved = nil; _endedRemovals += 1
+                return true
+            }
+        }
         /// The Keychain refuses the removal while this is set.
         var removeFails: Bool {
             get { lock.withLock { _removeFails } }
@@ -289,6 +315,7 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
                            workspace: (@Sendable (Int) -> WorkspaceOutcome?)? = nil, fence: SessionFence? = nil,
                            wired: Bool = true,
                            subject: (@Sendable () async throws(MatrixClientFailure) -> String)? = nil,
+                           established: EstablishedCounter? = nil,
                            exchanger: @escaping @Sendable (MatrixExchangeRequest) async throws(MatrixClientFailure) -> MatrixExchangeResult)
         throws -> MatrixChannelConversationTransport {
         let client = MatrixRoomClient(coreRequester: try makeRequester(), loopback: .refuse, protocolClass: URLProtocolFixture.self)
@@ -318,12 +345,20 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
                 calls.prompt()
                 return try MatrixRoomClient.consumeSsoCallbackURI("\(req.callbackURI)&loginToken=sso_tok", expectedState: req.state)
             },
-            loadVault: { _, _ in calls.saved },
-            saveVault: { _, _, data, admissionHolds throws(MatrixClientFailure) in
+            loadVault: { _, _ in
+                let row = calls.saved
+                if row != nil { calls.takeAfterRead()?() }
+                return row
+            },
+            saveVault: { _, _, data, admissionHolds, onSaved throws(MatrixClientFailure) in
                 if calls.saveFails { throw .protocolViolation }
                 guard admissionHolds() else { return false }
-                calls.save(data); return true
+                calls.save(data)
+                calls.takeAfterWrite()?()
+                if calls.runsOnSaved { onSaved() }
+                return true
             },
+            onSessionEstablished: { _ in established?.increment() },
             fetchWorkspace: { _ in
                 let read = calls.readWorkspace()
                 return workspace?(read) ?? .loaded(snapshot)
@@ -336,6 +371,7 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
             admissionCurrent: { calls.ended.isCurrent(Self.userId, $0) },
             onAccessEnded: { calls.accessEndedHeard() },
             onAccountRecovered: { calls.ended.recovered(Self.userId, admission: $0) },
+            forgetEndedVault: { _, _ in calls.removeIfEnded() },
             sessionFence: fence)
     }
 
@@ -930,6 +966,179 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         _ = try await transport.syncRoom(roomId: "!room:atelier.kodera.test", since: "s2", allowsSignInPrompt: false)
         XCTAssertEqual(URLProtocolFixture.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer mat_rotated")
         XCTAssertEqual(calls.reasons, [.noSession])
+    }
+
+    // MARK: Round 3e
+
+    func testAStaleStoreCompletionNeverDeletesASiblingsRecoveredSession() async throws {
+        let calls = Calls()
+        calls.ended.record(Self.userId, removed: true)
+        let ended = calls.ended.generation(Self.userId)
+        let mine = try session(access: "mat_a")
+        let siblings = try session(access: "mat_b")
+        // A vault that commits nothing under its lock: tapped try A writes its row, then tapped sibling B (admitted
+        // at the same ended generation) writes its own row and recovers the account before A looks again.
+        calls.runsOnSaved = false
+        calls.atNextWrite {
+            let admittedB = MatrixAccountAdmission(generation: ended, memberTapped: true, wasEnded: true)
+            calls.save((try? siblings.encodeVaultData()) ?? Data())
+            XCTAssertNotNil(calls.ended.recovered(Self.userId, admission: admittedB))
+        }
+        let transportA = try transport(calls) { _ in .session(mine) }
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))
+        do {
+            _ = try await transportA.syncRoom(roomId: "!room:atelier.kodera.test", since: "s1", allowsSignInPrompt: true,
+                                              allowsInteractiveFallback: true)
+            XCTFail("A's session is never used")
+        } catch {
+            XCTAssertEqual(error, .accessEnded)
+        }
+        XCTAssertEqual(try PersistedMatrixSession.decodeVaultData(XCTUnwrap(calls.saved)), siblings,
+                       "B's recovered row survives")
+        XCTAssertNil(calls.ended.state(Self.userId), "the recovery is never undone")
+        XCTAssertEqual(calls.forgotten, 0)
+        XCTAssertEqual(calls.endedRemovals, 0)
+        XCTAssertEqual(calls.accessEnded, 0)
+        XCTAssertEqual(URLProtocolFixture.requests.map { $0.url?.path }, ["/_matrix/client/v3/logout"])
+        XCTAssertEqual(URLProtocolFixture.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer mat_a")
+    }
+
+    func testAStaleStoreCompletionAfterASiblings403RemovesOnlyTheEndedRow() async throws {
+        let calls = Calls()
+        let mine = try session(access: "mat_a")
+        // A vault that commits nothing under its lock: a sibling's `403` and its removal complete without
+        // seeing A's write, so A's row is still there once A looks again.
+        calls.runsOnSaved = false
+        calls.atNextWrite { calls.ended.end(Self.userId) { _ in true } }
+        let transportA = try transport(calls) { _ in .session(mine) }
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))
+        do {
+            _ = try await transportA.syncWorkspace()
+            XCTFail("A's session is never used")
+        } catch {
+            XCTAssertEqual(error, .accessEnded)
+        }
+        XCTAssertNil(calls.saved, "the row stored after the account ended is removed")
+        XCTAssertEqual(calls.endedRemovals, 1)
+        XCTAssertEqual(calls.ended.state(Self.userId), .ended, "removed at the ended state, never past it")
+        XCTAssertEqual(URLProtocolFixture.requests.map { $0.url?.path }, ["/_matrix/client/v3/logout"])
+    }
+
+    func testASessionRestoredWhileASiblingsAccessEndedIsNeverAnnouncedOrSent() async throws {
+        let calls = Calls()
+        calls.preload(try session(access: "mat_stored").encodeVaultData())
+        let established = EstablishedCounter()
+        // The row is read; before the read returns, a sibling's `403` and its removal complete.
+        calls.atNextRead { calls.ended.end(Self.userId) { _ in calls.remove() } }
+        let transport = try transport(calls, established: established) { _ in XCTFail(); return .notOffered }
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))
+        do {
+            _ = try await transport.syncWorkspace()
+            XCTFail()
+        } catch {
+            XCTAssertEqual(error, .accessEnded)
+        }
+        XCTAssertEqual(established.value, 0)
+        XCTAssertTrue(URLProtocolFixture.requests.isEmpty, "no `/sync`, nothing at all is sent")
+        XCTAssertTrue(calls.requests.isEmpty)
+        // The account is ended: the next untapped try is held back too, and nothing was cached.
+        do { _ = try await transport.syncWorkspace(); XCTFail() } catch { XCTAssertEqual(error, .accessEnded) }
+        XCTAssertTrue(URLProtocolFixture.requests.isEmpty)
+    }
+
+    func testAnExchangeAnsweredWhileASiblingsMarkerWriteFailedStoresNothing() async throws {
+        let store = SwitchableEndedStore()
+        let calls = Calls(store: store)
+        let late = try session(access: "mat_late")
+        let gate = SubjectGate()
+        let transport = try transport(calls) { _ in await gate.wait(); return .session(late) }
+        let held = Task { () -> MatrixClientFailure? in
+            do throws(MatrixClientFailure) { _ = try await transport.syncWorkspace(); return nil } catch { return error }
+        }
+        while !(await gate.entered) { await Task.yield() }
+
+        // Another account's `403`: its removal fails, and so does its marker write.
+        store.failsSaves = true
+        let other = MatrixAccessEndedAccounts.accountKey(issuer: "https://auth.kodera.test/realms/b",
+                                                         serverName: Self.server, userId: Self.userId)
+        XCTAssertFalse(calls.ended.end(other) { _ in false })
+        XCTAssertFalse(calls.ended.isPersisted)
+
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))
+        await gate.open()
+        let failure = await held.value
+        XCTAssertEqual(failure, .accessEnded)
+        XCTAssertNil(calls.saved, "nothing is stored while a `403` could be lost by a relaunch")
+        XCTAssertEqual(URLProtocolFixture.requests.map { $0.url?.path }, ["/_matrix/client/v3/logout"])
+        XCTAssertEqual(URLProtocolFixture.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer mat_late")
+        XCTAssertFalse(URLProtocolFixture.requests.contains { $0.url?.path == "/_matrix/client/v3/sync" })
+    }
+
+    func testATapped401ArrivingAfterTheCacheWasForgottenStillExchangesAfresh() async throws {
+        let calls = Calls()
+        let stale = try session(access: "mat_stale")
+        let renewed = try session(access: "mat_new")
+        let answers = AnswerScript()
+        let transport = try transport(calls) { _ throws(MatrixClientFailure) in try answers.next() }
+        answers.push(.success(.session(stale)))
+        URLProtocolFixture.install(sequence: roomAnswers)
+        _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId)
+
+        // The member's tapped sync is sent with the cached session; its `401` is held.
+        let gate = URLProtocolResponseGate()
+        let refused = Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8)
+        URLProtocolFixture.install(sequence: [
+            .gated(status: 401, data: refused, gate: gate),
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2","rooms":{"join":{}}}"#.utf8)]),
+        ])
+        let tapped = Task { () -> MatrixClientFailure? in
+            do throws(MatrixClientFailure) {
+                _ = try await transport.syncRoom(roomId: "!room:atelier.kodera.test", since: "s1", allowsSignInPrompt: true,
+                                                 allowsInteractiveFallback: true)
+                return nil
+            } catch { return error }
+        }
+        await gate.waitUntilStarted()
+
+        // Meanwhile a sibling's `403` removes the stored row, and the app drops this transport's cache.
+        calls.ended.end(Self.userId) { _ in calls.remove() }
+        await transport.forgetCachedSession()
+        answers.push(.success(.session(renewed)))
+        gate.release()
+
+        let failure = await tapped.value
+        XCTAssertNil(failure)
+        XCTAssertEqual(calls.reasons, [.noSession, .noSession], "a fresh exchange, never a refresh")
+        XCTAssertFalse(URLProtocolFixture.requests.contains { $0.url?.path == "/_matrix/client/v3/refresh" })
+        XCTAssertEqual(URLProtocolFixture.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer mat_new")
+        XCTAssertEqual(try PersistedMatrixSession.decodeVaultData(XCTUnwrap(calls.saved)), renewed)
+        XCTAssertNil(calls.ended.state(Self.userId))
+        XCTAssertEqual(calls.prompts, 0)
+    }
+}
+
+private final class EstablishedCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+    var value: Int { lock.withLock { count } }
+    func increment() { lock.withLock { count += 1 } }
+}
+
+/// A pending-removal record whose writes can be made to fail.
+private final class SwitchableEndedStore: MatrixAccessEndedStore, @unchecked Sendable {
+    private let lock = NSLock()
+    private var keys: Set<String> = []
+    private var _failsSaves = false
+    var failsSaves: Bool {
+        get { lock.withLock { _failsSaves } }
+        set { lock.withLock { _failsSaves = newValue } }
+    }
+    func load() throws -> Set<String> { lock.withLock { keys } }
+    func save(_ keys: Set<String>) throws {
+        try lock.withLock {
+            if _failsSaves { throw CocoaError(.fileWriteNoPermission) }
+            self.keys = keys
+        }
     }
 }
 

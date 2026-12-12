@@ -170,11 +170,14 @@ final class AppSessionModel: ObservableObject {
                   matrixAccessEndedStore: Self.productionMatrixAccessEndedStore())
     }
 
-    /// The file under Application Support; where that directory cannot be had, a record that fails every read
-    /// and write, so homeserver accounts are held back rather than run on a record a relaunch would lose.
-    private static func productionMatrixAccessEndedStore() -> any MatrixAccessEndedStore {
-        if let file = FileMatrixAccessEndedStore.applicationSupport() { return file }
-        return FailingMatrixAccessEndedStore()
+    /// The file under Application Support (where that directory cannot be had, a record that fails every read
+    /// and write, so homeserver accounts are held back rather than run on a record a relaunch would lose),
+    /// backed up in `UserDefaults` (account keys only): a `403` whose file write failed while the directory was
+    /// read-only is still held back after the process ends and the directory recovers.
+    static func productionMatrixAccessEndedStore(defaults: UserDefaults = .standard) -> any MatrixAccessEndedStore {
+        CompositeMatrixAccessEndedStore(
+            primary: FileMatrixAccessEndedStore.applicationSupport() ?? FailingMatrixAccessEndedStore(),
+            backup: UserDefaultsMatrixAccessEndedStore(defaults: defaults))
     }
 
     /// Internal composition boundary: production and hosted tests share every state/effect mapping.
@@ -235,8 +238,11 @@ final class AppSessionModel: ObservableObject {
                 if self.activeVaultOrganisationId != snapshot.organisationId {
                     self.activeVaultOrganisationId = snapshot.organisationId
                     // With the exchange on, the slot is the tenant's: the workspace start opens it once resolved.
+                    // An account held back (a pending or unconfirmed removal, an unreadable record) is not
+                    // opened: its transport's admission retries the removal first.
                     if !self.matrixSessionExchange.isEnabled,
-                       let binding = self.vaultBinding(), binding.organisationId == snapshot.organisationId {
+                       let binding = self.vaultBinding(), binding.organisationId == snapshot.organisationId,
+                       self.matrixAccessEndedAccounts.isClear(Self.accountKey(binding)) {
                         // First workspace open migrates even if no conversation is opened.
                         // A storage failure is retried before a Matrix transport can start.
                         _ = try? self.sessionVault.open(binding)
@@ -987,14 +993,17 @@ final class AppSessionModel: ObservableObject {
         defaults.removeObject(forKey: Self.vaultDeviceIdDefaultsKey)
         defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
         registeredPushDeviceId = nil
+        // Before any session is entered (a relaunch whose retried wipe failed), the issuer saved for that retry
+        // is the one wiped: never the whole vault, which would take every other issuer's sessions with it.
+        let targetIssuer = vaultIssuer ?? defaults.string(forKey: Self.wipeIssuerKey)
         do {
-            try sessionVault.retireAndWipe(issuer: vaultIssuer) {
+            try sessionVault.retireAndWipe(issuer: targetIssuer) {
                 retiringFence?.invalidate()
             }
-            guard matrixAccessEndedAccounts.vaultWiped(issuer: vaultIssuer) else {
+            guard matrixAccessEndedAccounts.vaultWiped(issuer: targetIssuer) else {
                 // The vault is wiped, but the issuer's held-back accounts are still in their record: the wipe is
                 // retried (and the record cleared) on the next launch or sign-in.
-                defaults.set(vaultIssuer, forKey: Self.wipeIssuerKey)
+                if let targetIssuer { defaults.set(targetIssuer, forKey: Self.wipeIssuerKey) }
                 vaultUnwiped = true
                 defaults.set(true, forKey: Self.vaultUnwipedDefaultsKey)
                 return true
@@ -1004,7 +1013,8 @@ final class AppSessionModel: ObservableObject {
             defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
             return true
         } catch {
-            defaults.set(vaultIssuer, forKey: Self.wipeIssuerKey)
+            // A saved issuer is never written over with "the whole vault".
+            if let targetIssuer { defaults.set(targetIssuer, forKey: Self.wipeIssuerKey) }
             vaultUnwiped = true
             defaults.set(true, forKey: Self.vaultUnwipedDefaultsKey)
             sessionNotWiped()
@@ -1190,6 +1200,33 @@ final class AppSessionModel: ObservableObject {
         }
     }
 
+    /// A transport heard a `403` for `binding`'s account: the account is held back (and persisted) before its
+    /// stored session is removed, so a concurrent store cannot outlive it. Nothing at all while `fence` is
+    /// retired, checked on entry and again under the record's lock before anything is recorded: a late `403`
+    /// from a signed-out session never holds back, or removes, a replacement sign-in's session.
+    nonisolated static func endAccess(_ vault: KeychainSessionVault, binding: SessionVaultBinding,
+                                      fence: SessionFence, endedAccounts: MatrixAccessEndedAccounts) -> Bool {
+        guard !fence.isInvalidated else { return false }
+        return endedAccounts.end(accountKey(binding), shouldEnd: { !fence.isInvalidated }) { generation in
+            removeEndedSession(vault, binding: binding, fence: fence, endedAccounts: endedAccounts,
+                               generation: generation)
+        }
+    }
+
+    /// Removes a row stored after `binding`'s account ended, at that ended state only: under the vault lock it
+    /// removes nothing once the account recovered (a sibling's own session), moved to a newer `403`, or the
+    /// fence retired. A pending removal is left to that removal.
+    private nonisolated static func removeStoredSessionOfEndedAccount(
+        _ vault: KeychainSessionVault, binding: SessionVaultBinding, fence: SessionFence,
+        endedAccounts: MatrixAccessEndedAccounts
+    ) -> Bool {
+        let key = accountKey(binding)
+        guard !fence.isInvalidated, let generation = endedAccounts.endedGeneration(key) else { return false }
+        return (try? vault.removeSession(binding, isActive: {
+            !fence.isInvalidated && endedAccounts.isEnded(key, generation: generation)
+        })) ?? false
+    }
+
     /// A homeserver ended the member's access (exchange `403`): the transport that heard it dropped its session
     /// and removed it from the vault; the other copies in memory go too. Other homeservers are untouched.
     private func matrixAccessEnded(fence: SessionFence) async {
@@ -1363,15 +1400,17 @@ final class AppSessionModel: ObservableObject {
                     return nil
                 }
             },
-            saveVault: { [exchangeWired] (_, _, plaintext: Data, admissionHolds: () -> Bool) throws(MatrixClientFailure) -> Bool in
+            saveVault: { [exchangeWired] (_, _, plaintext: Data, admissionHolds: () -> Bool,
+                                          onSaved: () -> Void) throws(MatrixClientFailure) -> Bool in
                 guard let binding = box.binding else { return false }
                 do {
                     // Checked under the vault lock, on entry and right before the write. With the exchange wired,
                     // a caller that gave up while waiting for the lock stores nothing, and neither does one whose
                     // account heard a `403` meanwhile: the transport logs the session out.
+                    // `onSaved` (a tapped try's recovery) runs under the same lock, right after the write.
                     return try vault.sealIfActive(plaintext, binding: binding, isActive: {
                         !fence.isInvalidated && !(exchangeWired && Task.isCancelled) && admissionHolds()
-                    })
+                    }, onSaved: onSaved)
                 } catch {
                     throw MatrixClientFailure.protocolViolation
                 }
@@ -1388,11 +1427,7 @@ final class AppSessionModel: ObservableObject {
             homeserverSlug: resolveSlug,
             forgetVault: { _, _ in
                 guard let binding = box.binding else { return false }
-                // Held back (and persisted) before the removal, so a concurrent store cannot outlive it.
-                return endedAccounts.end(Self.accountKey(binding)) { generation in
-                    Self.removeEndedSession(vault, binding: binding, fence: fence, endedAccounts: endedAccounts,
-                                            generation: generation)
-                }
+                return Self.endAccess(vault, binding: binding, fence: fence, endedAccounts: endedAccounts)
             },
             admitAccount: { memberTapped in
                 // Not resolved yet: no account to hold back, and nothing stored is read before resolution.
@@ -1416,6 +1451,11 @@ final class AppSessionModel: ObservableObject {
                 // `403` was recorded since that tap was admitted.
                 guard let binding = box.binding else { return nil }
                 return endedAccounts.recovered(Self.accountKey(binding), admission: admission)
+            },
+            forgetEndedVault: { _, _ in
+                guard let binding = box.binding else { return false }
+                return Self.removeStoredSessionOfEndedAccount(vault, binding: binding, fence: fence,
+                                                              endedAccounts: endedAccounts)
             },
             sessionFence: fence
         )

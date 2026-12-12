@@ -187,32 +187,38 @@ public struct FileMatrixAccessEndedStore: MatrixAccessEndedStore {
         return FileMatrixAccessEndedStore(directory: base.appendingPathComponent("io.kodera.app", isDirectory: true))
     }
 
-    /// Empty only when the file does not exist and its directory takes a write: a record that could not be
-    /// written there would read as missing on relaunch, so an unwritable directory throws as an unreadable
-    /// record does. Any other read error, or bytes that are not a list of keys, throws.
-    public func load() throws -> Set<String> {
-        let data: Data
-        do {
-            data = try Data(contentsOf: url)
-        } catch where Self.isMissingFile(error) {
-            try confirmWritableDirectory()
-            return []
-        }
-        return Set(try JSONDecoder().decode([String].self, from: data))
+    /// The probe `load` writes to learn whether the directory takes a write. One fixed name, so a probe left
+    /// behind by a process that stopped between its write and its removal is overwritten and removed next time.
+    public var probeURL: URL {
+        url.deletingLastPathComponent().appendingPathComponent(".\(Self.fileName).probe", isDirectory: false)
     }
 
-    /// Makes the directory if needed, then writes and removes a probe file in it. Throws when either fails.
+    /// The kept keys, read only from a directory that still takes a write: a record that could not be written
+    /// there would read as missing (or as an older list) on relaunch, so an unwritable directory throws as an
+    /// unreadable record does, whether or not the file exists. A missing file is empty; any other read error,
+    /// or bytes that are not a list of keys, throws.
+    public func load() throws -> Set<String> {
+        let keys: Set<String>
+        do {
+            keys = Set(try JSONDecoder().decode([String].self, from: Data(contentsOf: url)))
+        } catch where Self.isMissingFile(error) {
+            keys = []
+        }
+        try confirmWritableDirectory()
+        return keys
+    }
+
+    /// Makes the directory if needed, then writes and removes the probe file in it. Throws when either fails.
     private func confirmWritableDirectory() throws {
-        let manager = FileManager.default
-        let directory = url.deletingLastPathComponent()
-        try manager.createDirectory(at: directory, withIntermediateDirectories: true)
-        let probe = directory.appendingPathComponent(".\(Self.fileName).\(UUID().uuidString).probe", isDirectory: false)
-        try Data().write(to: probe, options: [.withoutOverwriting])
-        try manager.removeItem(at: probe)
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data().write(to: probeURL)
+        try FileManager.default.removeItem(at: probeURL)
     }
 
     public func save(_ keys: Set<String>) throws {
         let manager = FileManager.default
+        // A probe left behind by a process that stopped mid-check.
+        try? manager.removeItem(at: probeURL)
         guard !keys.isEmpty else {
             do { try manager.removeItem(at: url) } catch where Self.isMissingFile(error) {}
             return
@@ -232,6 +238,56 @@ public struct FileMatrixAccessEndedStore: MatrixAccessEndedStore {
         return [error as NSError, underlying].contains {
             $0?.domain == NSPOSIXErrorDomain && $0?.code == Int(ENOENT)
         }
+    }
+}
+
+/// `MatrixAccessEndedStore` in `UserDefaults`: account keys only, never a token. It backs the file record up,
+/// so a pending removal whose file write failed (Application Support read-only) still survives the process.
+public struct UserDefaultsMatrixAccessEndedStore: MatrixAccessEndedStore, @unchecked Sendable {
+    public static let defaultsKey = "io.kodera.app.matrixAccessEndedKeys"
+    public struct Unreadable: Error {}
+    private let defaults: UserDefaults
+
+    public init(defaults: UserDefaults) {
+        self.defaults = defaults
+    }
+
+    /// Empty when nothing was ever kept; a value that is not a list of keys throws.
+    public func load() throws -> Set<String> {
+        guard let value = defaults.object(forKey: Self.defaultsKey) else { return [] }
+        guard let keys = value as? [String] else { throw Unreadable() }
+        return Set(keys)
+    }
+
+    public func save(_ keys: Set<String>) throws {
+        if keys.isEmpty {
+            defaults.removeObject(forKey: Self.defaultsKey)
+        } else {
+            defaults.set(keys.sorted(), forKey: Self.defaultsKey)
+        }
+    }
+}
+
+/// The file record, backed up in a second store. A read needs the primary (its failure still fails closed)
+/// and takes every key either one lists; a write always reaches the backup and reports the primary's failure,
+/// so the record in memory stays unconfirmed while the backup keeps the keys across a relaunch.
+public struct CompositeMatrixAccessEndedStore: MatrixAccessEndedStore {
+    public let primary: any MatrixAccessEndedStore
+    public let backup: any MatrixAccessEndedStore
+
+    public init(primary: any MatrixAccessEndedStore, backup: any MatrixAccessEndedStore) {
+        self.primary = primary
+        self.backup = backup
+    }
+
+    public func load() throws -> Set<String> {
+        try primary.load().union(backup.load())
+    }
+
+    public func save(_ keys: Set<String>) throws {
+        let backedUp = Swift.Result<Void, any Error> { try backup.save(keys) }
+        try primary.save(keys)
+        try backedUp.get()
     }
 }
 
@@ -356,14 +412,19 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// The account becomes `.ended` only while that generation is still pending: a removal that finishes after
     /// a newer `403` (or a recovery) leaves the newer state, and its persisted record, as they are. Returns
     /// whether this removal succeeded and was recorded.
+    /// `shouldEnd` is asked under the lock before anything is recorded: `false` (the caller's session was
+    /// retired meanwhile) records nothing and removes nothing.
     @discardableResult
-    public func end(_ key: String, remove: (_ generation: UInt64) -> Bool) -> Bool {
-        let generation: UInt64 = lock.withLock {
+    public func end(_ key: String, shouldEnd: () -> Bool = { true },
+                    remove: (_ generation: UInt64) -> Bool) -> Bool {
+        let started: UInt64? = lock.withLock {
+            guard shouldEnd() else { return nil }
             states[key] = .removalPending
             bump(key)
             persistPending()
             return generations[key, default: 0]
         }
+        guard let generation = started else { return false }
         let removed = remove(generation)
         return lock.withLock {
             guard removed, generations[key, default: 0] == generation, states[key] == .removalPending else {
@@ -458,8 +519,22 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     }
 
     /// Whether `admission` still holds: no `403` was recorded for `key` (and it did not recover) since.
+    /// Never while the persisted record cannot be read or its last write is unconfirmed: a relaunch could
+    /// have lost a `403` recorded meanwhile.
     public func isCurrent(_ key: String, _ admission: MatrixAccountAdmission) -> Bool {
-        lock.withLock { generations[key, default: 0] == admission.generation }
+        lock.withLock { !loadFailed && !saveUnconfirmed && generations[key, default: 0] == admission.generation }
+    }
+
+    /// Whether `key` is ended at `generation`: a `403` whose removal succeeded, with no recovery, newer `403`
+    /// or sign-out since. The vault asks this under its own lock before removing a row stored meanwhile.
+    public func isEnded(_ key: String, generation: UInt64) -> Bool {
+        lock.withLock { states[key] == .ended && generations[key, default: 0] == generation }
+    }
+
+    /// `key`'s ended state, if it is ended: the generation to remove a row under (`isEnded`). `nil` when it is
+    /// clear (it recovered, or was never ended) or its removal is still pending (that removal takes the row).
+    public func endedGeneration(_ key: String) -> UInt64? {
+        lock.withLock { states[key] == .ended ? generations[key, default: 0] : nil }
     }
 
     /// A tapped try for `key` stored a new session: the account is no longer ended, unless a `403` was
@@ -483,8 +558,12 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     @discardableResult
     public func vaultWiped(issuer: String?) -> Bool {
         lock.withLock {
-            // Read first: the issuer's keys in a record that could not be read are dropped too.
-            _ = reloadIfNeeded()
+            // Read first: the issuer's keys in a record that could not be read are dropped too. While it still
+            // cannot be read, nothing is dropped: the caller keeps the wipe to retry.
+            guard reloadIfNeeded() else {
+                saveUnconfirmed = true
+                return false
+            }
             for key in states.keys where issuer == nil || Self.issuer(of: key) == issuer {
                 states[key] = nil
                 bump(key)
@@ -2085,11 +2164,14 @@ public actor MatrixRoomClient {
     }
 }
 
-/// Seals a session in the vault: organisation, vault device ID, the session's bytes, and whether the admission
-/// it was issued under still holds. The vault asks that last one under its own lock, on entry and right before
-/// it writes, and stores nothing once it is `false`. Returns whether the session was stored.
+/// Seals a session in the vault: organisation, vault device ID, the session's bytes, whether the admission it
+/// was issued under still holds, and what to do once it is written. The vault asks `admissionHolds` under its
+/// own lock, on entry and right before it writes, and stores nothing once it is `false`; it runs `onSaved`
+/// under that same lock right after the write, so whatever `onSaved` records (an ended account's recovery)
+/// is in place before any other seal or removal can run. Returns whether the session was stored.
 public typealias MatrixSessionVaultSave = @Sendable (
-    _ organisationId: String, _ vaultDeviceId: String, _ data: Data, _ admissionHolds: () -> Bool
+    _ organisationId: String, _ vaultDeviceId: String, _ data: Data, _ admissionHolds: () -> Bool,
+    _ onSaved: () -> Void
 ) throws(MatrixClientFailure) -> Bool
 
 /// Live `ChannelConversationTransport` backed by `MatrixRoomClient`, supporting both pre-authenticated
@@ -2142,6 +2224,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     /// an ended account is admitted again only for a tapped admission that still holds. Returns the admission
     /// the session holds under after the recovery (a new generation), `nil` when nothing recovered.
     private let onAccountRecovered: (@Sendable (MatrixAccountAdmission) -> MatrixAccountAdmission?)?
+    /// Removes the stored row of an account that is ended now, at that ended state only: never past a
+    /// recovery or a newer `403`. Returns whether a row was removed.
+    private let forgetEndedVault: (@Sendable (String, String) -> Bool)?
     /// The session this transport belongs to: an issued session is never stored once it ended.
     private let sessionFence: SessionFence?
 
@@ -2184,6 +2269,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         self.admissionCurrent = nil
         self.onAccessEnded = nil
         self.onAccountRecovered = nil
+        self.forgetEndedVault = nil
         self.sessionFence = nil
     }
 
@@ -2208,6 +2294,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         admissionCurrent: (@Sendable (MatrixAccountAdmission) -> Bool)? = nil,
         onAccessEnded: (@Sendable () -> Void)? = nil,
         onAccountRecovered: (@Sendable (MatrixAccountAdmission) -> MatrixAccountAdmission?)? = nil,
+        forgetEndedVault: (@Sendable (String, String) -> Bool)? = nil,
         sessionFence: SessionFence? = nil
     ) {
         self.sessionExchanger = sessionExchanger
@@ -2220,6 +2307,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         self.admissionCurrent = admissionCurrent
         self.onAccessEnded = onAccessEnded
         self.onAccountRecovered = onAccountRecovered
+        self.forgetEndedVault = forgetEndedVault
         self.sessionFence = sessionFence
         let serverName = "\(organisationSlug.lowercased()).\(matrixDomain.lowercased())"
         let initialUser = "@\(initialExpectedSubject ?? "member"):\(serverName)"
@@ -2328,12 +2416,19 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             throw .accessEnded
         }
         let saved: Bool
+        // The recovery of an ended account is committed in the same vault lock as the write: a sibling's
+        // tapped recovery waiting for that lock then sees this one's newer generation and writes nothing.
+        let recover = issued ? onAccountRecovered : nil
+        var committed: MatrixAccountAdmission?
         do {
             let gate = admissionCurrent
-            saved = try saveVault(organisationId, vaultDeviceId, try session.encodeVaultData()) {
+            saved = try saveVault(organisationId, vaultDeviceId, try session.encodeVaultData(), {
                 guard let admission, let gate else { return true }
                 return gate(admission)
-            }
+            }, {
+                guard let admission, let recover else { return }
+                committed = recover(admission)
+            })
         } catch {
             if exchangeIssued { await dispose(session) }
             throw error
@@ -2343,14 +2438,20 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             // Refused under the vault lock because a `403` was recorded meanwhile: nothing was written.
             throw admissionHolds(admission) ? .signedOut : .accessEnded
         }
+        if let committed { return committed }
         if !admissionHolds(admission) {
-            // The `403` was recorded while the session was written: the row goes, as the account's did.
-            endAccess(organisationId: organisationId, vaultDeviceId: vaultDeviceId)
+            // The account moved on after the write. Only an account that is now ended has its row removed
+            // here, at that ended generation (a vault that commits nothing under its lock can let a `403`'s
+            // removal run before this write). A pending removal takes the row itself, and a sibling's recovery
+            // stored its own session, which is never touched. This call's session is never used.
+            dropCachedSession()
+            _ = forgetEndedVault?(organisationId, vaultDeviceId)
             await dispose(session)
             throw .accessEnded
         }
-        guard issued, let admission, let onAccountRecovered else { return admission }
-        if let recovered = onAccountRecovered(admission) { return recovered }
+        guard issued, let admission, let recover else { return admission }
+        // A vault that does not run `onSaved`: the recovery is recorded now.
+        if let recovered = recover(admission) { return recovered }
         if admission.wasEnded {
             // The account was ended when this try was admitted and a `403` came in before it could recover:
             // that `403`'s removal takes the row, and this session is not used.
@@ -2420,6 +2521,12 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                let restored = try? PersistedMatrixSession.decodeVaultData(rawVault),
                restored.serverName == matrixServerName,
                restored.userId == "@\(expectedSubject):\(matrixServerName)" {
+                // Again after the read: a sibling's `403` (and its removal) may have completed while the row
+                // was read, and a session read before that removal is never cached, announced or sent.
+                guard admissionHolds(admission) else {
+                    dropCachedSession()
+                    throw .accessEnded
+                }
                 cache(restored, admission: admission)
                 onSessionEstablished?(restored)
                 return (restored.homeserverOrigin, restored.accessToken, admission)
@@ -2522,18 +2629,22 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                       _,
                       saveVault,
                       onSessionEstablished
-                  ) = authStrategy,
-                  let current = cachedSession else {
+                  ) = authStrategy else {
                 throw failure
             }
+            let current = cachedSession
+            // Gated, a session dropped while the operation ran (a sibling's `403`, the app's forget) still gets
+            // its retry: a fresh exchange, as for a removed session. Ungated, there is nothing to refresh.
+            guard current != nil || startAdmission != nil else { throw failure }
+            let homeserverOrigin = current?.homeserverOrigin ?? origin
             let expectedSubject = try await expectedSubjectProvider()
             // Another operation may have heard a `403` while this one waited.
             let admission = try checkAdmitted(armed)
             // A `403` recorded since this operation started (its stored session removed, perhaps only by the
             // admission just above): `current` is gone, and its refresh token is never spent. A fresh exchange.
             // An account admitted as ended had its stored session removed too.
-            let currentRemoved = startAdmission != nil
-                && (admission?.generation != startAdmission?.generation || admission?.wasEnded == true)
+            let currentRemoved = current == nil || (startAdmission != nil
+                && (admission?.generation != startAdmission?.generation || admission?.wasEnded == true))
             if currentRemoved {
                 dropCachedSession()
             }
@@ -2548,14 +2659,14 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                 } else {
                     guard allowsSignInPrompt else { throw .unauthorized }
                     recovered = try await roomClient.authenticateWithSso(
-                        homeserverOrigin: current.homeserverOrigin,
+                        homeserverOrigin: homeserverOrigin,
                         serverName: matrixServerName,
                         deviceId: vaultDeviceId,
                         expectedSubject: expectedSubject,
                         ssoAuthorizer: ssoAuthorizer
                     )
                 }
-            } else if let refreshToken = current.refreshToken {
+            } else if let current, let refreshToken = current.refreshToken {
                 do {
                     let refreshed = try await roomClient.refreshSession(
                         homeserverOrigin: current.homeserverOrigin,
@@ -2595,7 +2706,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             } else {
                 guard allowsSignInPrompt else { throw .unauthorized }
                 recovered = try await roomClient.authenticateWithSso(
-                    homeserverOrigin: current.homeserverOrigin,
+                    homeserverOrigin: homeserverOrigin,
                     serverName: matrixServerName,
                     deviceId: vaultDeviceId,
                     expectedSubject: expectedSubject,
