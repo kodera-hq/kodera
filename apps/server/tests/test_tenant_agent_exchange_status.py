@@ -2318,3 +2318,289 @@ def test_once_exits_non_zero_without_the_reason_of_a_failed_command_pull(
         assert "Traceback" not in text
         for secret in SECRETS:
             assert secret not in text
+
+
+# --- Replays under failing storage, and with the exchange disabled ---------------------------
+
+
+def eio():
+    return OSError(errno.EIO, "I/O error")
+
+
+def restored_after_rev2(rig, core, clock, current, suffix):  # noqa: F811
+    """rev 2 is applied and its result recorded; a partial restore then brings back rev 1's
+    `member_set.json`, with no hold, while rev 2's result survives in `ledger/`."""
+    members = rig.config.state_dir / "member_set.json"
+    rig.state.keep(MemberSet(1, frozenset({SUB}), frozenset(), frozenset()))
+    restored = members.read_bytes()
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=applying(current))
+    command = member_command(2, suffix)
+    core.commands.return_value = [command]
+    assert Agent(core, handlers, rig.state, rig.config, wall_time=clock).poll_once() == 1
+    assert rig.state.member_sync_hold() is None
+    members.write_bytes(restored)
+    core.result.reset_mock()
+    return command, handlers
+
+
+def stays_uncertified_after_activation(rig, core, clock, current):  # noqa: F811
+    """A newly enabled process activates (discarding any earlier pull): an empty page after
+    Core's window certifies nothing while the durable hold stands."""
+    proc = process(rig, core, clock, handle=applying(current))
+    current.state = proc.state
+    try:
+        core.commands.return_value = []
+        proc.periodic.run(0)
+        assert proc.supervisor.serving
+        assert proc.state.last_pull() is None
+        proc.clock.t += VISIBILITY_TIMEOUT_S + 1
+        proc.agent.poll_once()
+        assert proc.state.last_pull() is None
+        assert proc.state.member_sync_hold() == 2
+    finally:
+        proc.supervisor.stop()
+
+
+@pytest.mark.parametrize("failing", ["read", "write"])
+def test_a_partial_restore_whose_hold_cannot_be_made_durable_is_never_reported(
+    rig,  # noqa: F811
+    clock,
+    monkeypatch,
+    failing,
+):
+    """rev 1 is in force after a partial restore and rev 2's `succeeded` result is replayed.
+    Reading the existing hold, or writing the new one, fails (`EIO`): the replay raises, rev 2
+    is held in memory, the command stays pending and nothing is reported. The next healthy
+    replay makes the hold durable, and no empty page certifies rev 1 after a restart."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    command, handlers = restored_after_rev2(rig, core, clock, current, 81)
+    state, agent = restarted(rig, core, handlers, current, clock)
+    armed = {"on": True, "inside": False}
+    stored_hold, write, hold = (
+        state._stored_member_sync_hold,
+        state._write_exchange,
+        state.hold_member_sync,
+    )
+
+    def hold_member_sync(revision):
+        armed["inside"] = True
+        try:
+            return hold(revision)
+        finally:
+            armed["inside"] = False
+
+    def stored_member_sync_hold():
+        if failing == "read" and armed["on"] and armed["inside"]:
+            raise eio()
+        return stored_hold()
+
+    def write_exchange(name, value, **kwargs):
+        if failing == "write" and armed["on"] and name == "member_sync_hold.json":
+            raise eio()
+        return write(name, value, **kwargs)
+
+    monkeypatch.setattr(state, "hold_member_sync", hold_member_sync)
+    monkeypatch.setattr(state, "_stored_member_sync_hold", stored_member_sync_hold)
+    monkeypatch.setattr(state, "_write_exchange", write_exchange)
+    with pytest.raises(OSError):
+        agent.poll_once()
+    core.result.assert_not_called()
+    assert core.ack.call_count == 1  # a replay, never executed twice
+    assert command["command_id"] in agent._pending_commands
+    assert state.member_sync_hold() == 2  # in memory
+    assert State(rig.config.state_dir).member_sync_hold() is None  # not durable
+
+    armed["on"] = False
+    assert agent.poll_once() == 1
+    assert core.result.call_args.args == (
+        command["command_id"],
+        state.result(command["command_id"]),
+    )
+    assert command["command_id"] not in agent._pending_commands
+    assert State(rig.config.state_dir).member_sync_hold() == 2
+    stays_uncertified_after_activation(rig, core, clock, current)
+
+
+def test_a_partial_restore_replayed_while_the_exchange_is_disabled_is_held_durably(
+    rig,  # noqa: F811
+    clock,
+):
+    """rev 1 is in force after a partial restore and rev 2's `succeeded` result is replayed by
+    a process with the exchange disabled. The hold on rev 2 is durable before the result is
+    reported, so a process that enables the exchange later never certifies rev 1."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    command, handlers = restored_after_rev2(rig, core, clock, current, 82)
+    state, agent = restarted(rig, core, handlers, current, clock)
+    agent.exchange_config = None
+    held_when_reported = []
+    core.result.side_effect = lambda *_: held_when_reported.append(
+        State(rig.config.state_dir).member_sync_hold()
+    )
+    core.commands.return_value = [command]
+    assert agent.poll_once() == 1
+    core.result.side_effect = None
+    assert held_when_reported == [2]
+    assert core.ack.call_count == 1  # a replay, never executed twice
+    assert state.member_set().revision == 1
+    stays_uncertified_after_activation(rig, core, clock, current)
+
+
+def test_a_matching_replay_with_the_exchange_disabled_writes_nothing(rig, clock, monkeypatch):  # noqa: F811
+    """rev 2 is in force with no hold and its result is replayed with the exchange disabled:
+    nothing is held, confirmed or flushed."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=applying(current))
+    command = member_command(2, 83)
+    core.commands.return_value = [command]
+    assert Agent(core, handlers, rig.state, rig.config, wall_time=clock).poll_once() == 1
+    assert rig.state.member_sync_hold() is None
+    state, agent = restarted(rig, core, handlers, current, clock)
+    agent.exchange_config = None
+    writes = []
+    for name in ("_fsync_directory", "_fsync_file", "_write_durable"):
+        real = getattr(state_mod, name)
+        monkeypatch.setattr(
+            state_mod,
+            name,
+            lambda *args, _real=real, _name=name, **kwargs: (
+                writes.append(_name) or _real(*args, **kwargs)
+            ),
+        )
+    assert agent.poll_once() == 1
+    assert writes == []
+    assert core.result.call_args.args[1]["status"] == "succeeded"
+    assert state.member_sync_hold() is None
+
+
+def test_an_unreadable_member_set_during_a_replay_holds_in_memory_only(rig, clock, monkeypatch):  # noqa: F811
+    """rev 2 is in force with no hold and its result is replayed after a restart; reading the
+    set fails once (`EIO`). The replay raises, holds rev 2 in memory without writing a hold,
+    and reports nothing. The next healthy replay confirms, releases the memory hold, reports,
+    and an empty page after Core's window records the pull."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=applying(current))
+    command = member_command(2, 84)
+    core.commands.return_value = [command]
+    assert Agent(core, handlers, rig.state, rig.config, wall_time=clock).poll_once() == 1
+    core.result.reset_mock()
+    core.commands.return_value = []
+    proc = process(rig, core, clock, handle=applying(current))
+    current.state = proc.state
+    try:
+        proc.periodic.run(0)
+        assert proc.supervisor.serving
+        hold_path = rig.config.state_dir / "exchange" / "member_sync_hold.json"
+        read_members = proc.state.member_set
+        armed = {"eio": True}
+
+        def member_set():
+            if armed["eio"]:
+                armed["eio"] = False
+                raise eio()
+            return read_members()
+
+        monkeypatch.setattr(proc.state, "member_set", member_set)
+        core.commands.return_value = [command]
+        with pytest.raises(OSError):
+            proc.agent.poll_once()
+        assert not armed["eio"]  # failed once
+        assert not hold_path.exists()
+        assert proc.state.member_sync_hold() == 2  # in memory
+        assert command["command_id"] in proc.agent._pending_commands
+        core.result.assert_not_called()
+
+        assert proc.agent.poll_once() == 1
+        assert core.ack.call_count == 1  # a replay, never executed twice
+        assert core.result.call_args.args == (
+            command["command_id"],
+            proc.state.result(command["command_id"]),
+        )
+        assert proc.state.member_sync_hold() is None
+        assert not hold_path.exists()
+        core.commands.return_value = []
+        proc.clock.t += VISIBILITY_TIMEOUT_S + 1
+        proc.agent.poll_once()
+        assert proc.state.last_pull() == proc.clock.t
+    finally:
+        proc.supervisor.stop()
+
+
+def test_a_hold_that_cannot_be_released_during_a_replay_stays_and_is_not_reported(
+    rig,  # noqa: F811
+    clock,
+    monkeypatch,
+):
+    """rev 2 is in force and recorded, but the process stopped before releasing its hold on
+    rev 2. Its replay reads the hold, then reading it again to release it fails (`EIO`): the
+    replay raises, the command stays pending, nothing is reported and the hold stays in
+    memory and on disk. The next healthy replay releases it and reports."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=applying(current))
+    command = member_command(2, 85)
+    core.commands.return_value = [command]
+    assert Agent(core, handlers, rig.state, rig.config, wall_time=clock).poll_once() == 1
+    rig.state.hold_member_sync(2)  # the stop between recording and releasing
+    core.result.reset_mock()
+    state, agent = restarted(rig, core, handlers, current, clock)
+    stored_hold, clear = state._stored_member_sync_hold, state.clear_member_sync_hold
+    armed = {"on": True, "inside": False}
+
+    def clear_member_sync_hold(*args, **kwargs):
+        armed["inside"] = True
+        try:
+            return clear(*args, **kwargs)
+        finally:
+            armed["inside"] = False
+
+    def stored_member_sync_hold():
+        if armed["on"] and armed["inside"]:
+            raise eio()
+        return stored_hold()
+
+    monkeypatch.setattr(state, "clear_member_sync_hold", clear_member_sync_hold)
+    monkeypatch.setattr(state, "_stored_member_sync_hold", stored_member_sync_hold)
+    with pytest.raises(OSError):
+        agent.poll_once()
+    core.result.assert_not_called()
+    assert command["command_id"] in agent._pending_commands
+    assert state._member_sync_hold_memory == 2
+    assert State(rig.config.state_dir).member_sync_hold() == 2
+
+    armed["on"] = False
+    assert agent.poll_once() == 1
+    assert core.ack.call_count == 1  # a replay, never executed twice
+    assert core.result.call_args.args == (
+        command["command_id"],
+        state.result(command["command_id"]),
+    )
+    assert command["command_id"] not in agent._pending_commands
+    assert state.member_sync_hold() is None
+    assert State(rig.config.state_dir).member_sync_hold() is None
+
+
+def test_a_failed_release_never_clears_the_hold_in_memory_first(rig, monkeypatch):  # noqa: F811
+    """`clear_member_sync_hold` touches storage before memory: a read, unlink or flush that
+    fails leaves the in-memory hold exactly as it was."""
+    for target in ("_stored_member_sync_hold", "unlink", "_fsync_directory"):
+        rig.state.hold_member_sync(2)
+        with monkeypatch.context() as patch:
+            if target == "_stored_member_sync_hold":
+                patch.setattr(rig.state, target, Mock(side_effect=eio()))
+            elif target == "unlink":
+                patch.setattr(state_mod.Path, "unlink", Mock(side_effect=eio()))
+            else:
+                patch.setattr(state_mod, target, Mock(side_effect=eio()))
+            with pytest.raises(OSError):
+                rig.state.clear_member_sync_hold(2)
+        assert rig.state._member_sync_hold_memory == 2
+        assert rig.state.member_sync_hold() == 2

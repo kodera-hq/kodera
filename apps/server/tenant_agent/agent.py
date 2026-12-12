@@ -381,13 +381,17 @@ class Agent:
         ]
         return max(revisions) if revisions else None
 
-    def _release_satisfied_hold(self, *, newly_applied: bool, proven: int | None = None) -> None:
+    def _release_satisfied_hold(
+        self, *, newly_applied: bool, proven: int | None = None, propagate_oserror: bool = False
+    ) -> None:
         """After a member set is applied and its result recorded (durably, both): release what
         the set in force satisfies, never a hold on a higher revision. A set not newly applied
         (a replay, or an older set that kept a newer one) never releases a hold whose revision
         is unknown. With `proven` (a replayed result's `revision_applied`), release no more
         than that revision, and nothing while the set in force is older than it: a set written
-        after that result was recorded proves nothing until its own result is."""
+        after that result was recorded proves nothing until its own result is. With
+        `propagate_oserror` (a replay), storage that fails raises after holding in memory, so the
+        command stays pending and nothing is reported."""
         members = None
         try:
             members = self._state.member_set()
@@ -395,7 +399,16 @@ class Agent:
                 return
             revision = members.revision if proven is None else min(proven, members.revision)
             self._state.clear_member_sync_hold(revision, newly_applied=newly_applied)
-        except (OSError, ValueError, KeyError, TypeError):
+        except OSError:
+            self._hold_in_memory(
+                proven if proven is not None else (None if members is None else members.revision)
+            )
+            if propagate_oserror:
+                log.warning(
+                    "exchange bookkeeping unavailable: member sync hold could not be released"
+                )
+                raise
+        except (ValueError, KeyError, TypeError):
             self._hold_in_memory(None if members is None else members.revision)
 
     def _hold_releasable(self) -> bool:
@@ -414,16 +427,27 @@ class Agent:
         """A replayed `succeeded` result proves that revision `proven` was applied; the set in
         force must be at least that recent. A set missing, unreadable or older (a partial
         restore of the state directory) is held at `proven`, durably or, failing that, in
-        memory, so no admission and no recorded pull certifies it. Returns whether it held."""
+        memory, so no admission and no recorded pull certifies it. Returns whether it held.
+        Storage that fails (`EIO`) holds in memory and raises: the replay is neither confirmed
+        nor reported until the set can be read and any hold it needs is durable."""
         try:
             members = self._state.member_set()
             if members is not None and members.revision >= proven:
                 return False
-        except (OSError, ValueError, KeyError, TypeError):
-            pass
+        except OSError:
+            self._hold_in_memory(proven)
+            log.warning("exchange bookkeeping unavailable: member set unreadable during replay")
+            raise
+        except (ValueError, KeyError, TypeError):
+            pass  # A corrupt set proves nothing: hold durably below.
         try:
             self._state.hold_member_sync(proven)
-        except (OSError, ValueError, KeyError, TypeError):
+        except OSError:
+            self._hold_in_memory(proven)
+            log.warning("exchange bookkeeping unavailable: unproven set hold not durable")
+            raise
+        except (ValueError, KeyError, TypeError):
+            # A corrupt durable hold already closes admission across restarts: keep it.
             self._hold_in_memory(proven)
         log.warning("member set older than a recorded result: held until it is applied again")
         return True
@@ -524,16 +548,14 @@ class Agent:
                             )
                     except (OSError, ValueError, KeyError, TypeError):
                         self._hold_in_memory(target_rev)
-                elif (
-                    self._exchange_active()
-                    and command.get("kind") == MEMBER_KIND
-                    and stored.get("status") != "failed"
-                ):
+                elif command.get("kind") == MEMBER_KIND and stored.get("status") != "failed":
                     # The process may have stopped after recording this result and before
                     # releasing the hold its set satisfies: Core accepts the replay and never
                     # sends that revision again, so reconcile now, up to the revision the
                     # result itself proves applied. A hold on a higher revision stays; a failed
-                    # result, or one that proves no revision, never releases anything.
+                    # result, or one that proves no revision, never releases anything. Done
+                    # with the exchange disabled too: a hold written now still guards it once
+                    # it is enabled on this state directory.
                     proven = _proven_revision(stored)
                     if (
                         proven is not None
@@ -548,7 +570,9 @@ class Agent:
                         except OSError:
                             log.warning("exchange bookkeeping unavailable: replay not durable")
                             raise
-                        self._release_satisfied_hold(newly_applied=False, proven=proven)
+                        self._release_satisfied_hold(
+                            newly_applied=False, proven=proven, propagate_oserror=True
+                        )
                 self._pending_commands.discard(command_id)
                 try:
                     self._api.result(command_id, stored)

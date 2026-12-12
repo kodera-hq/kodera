@@ -2312,16 +2312,17 @@ class State:
         command's result are durable. A hold of unknown revision is released only by a set
         `newly_applied` (never by a replayed result). An unreadable hold raises and stays."""
         with self._lock:
-            if newly_applied:
-                self._member_sync_hold_unknown = False
-            memory = self._member_sync_hold_memory
-            if memory is not None and memory <= applied_revision:
-                self._member_sync_hold_memory = None
+            # Durable first: a read, unlink or flush that fails leaves the in-memory hold set.
             stored = self._stored_member_sync_hold()
             if stored is not None and stored <= applied_revision:
                 path = self._exchange("member_sync_hold.json")
                 path.unlink(missing_ok=True)
                 _fsync_directory(path.parent)
+            if newly_applied:
+                self._member_sync_hold_unknown = False
+            memory = self._member_sync_hold_memory
+            if memory is not None and memory <= applied_revision:
+                self._member_sync_hold_memory = None
 
     def forget_pull(self) -> None:
         """Before a listener starts, admission must wait for a pull made by this process: a
