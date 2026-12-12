@@ -250,6 +250,8 @@ class State:
         self._member_sync_hold_memory: int | None = None
         # A hold whose revision could not be read: only a set newly applied releases it.
         self._member_sync_hold_unknown = False
+        # A durable hold already unlinked whose exchange-dir flush failed: retry flush before release.
+        self._member_sync_hold_unlink_unflushed: int | None = None
         self._room_locks_guard = threading.Lock()
         self._room_locks: dict[str, threading.RLock] = {}
         self._room_dispute_epochs: dict[str, int] = {}
@@ -2280,7 +2282,15 @@ class State:
         of the durable hold and this process's in-memory one. An unreadable record raises."""
         with self._lock:
             stored = self._stored_member_sync_hold()
-            held = [r for r in (stored, self._member_sync_hold_memory) if r is not None]
+            held = [
+                r
+                for r in (
+                    stored,
+                    self._member_sync_hold_memory,
+                    self._member_sync_hold_unlink_unflushed,
+                )
+                if r is not None
+            ]
             if self._member_sync_hold_unknown:
                 held.append(1)  # held, whatever the revision turns out to be
             return max(held) if held else None
@@ -2305,6 +2315,7 @@ class State:
             self._write_exchange(
                 "member_sync_hold.json", {"required_revision": max(existing or 0, revision)}
             )
+            self._member_sync_hold_unlink_unflushed = None
 
     def clear_member_sync_hold(self, applied_revision: int, *, newly_applied: bool = True) -> None:
         """Release what a member set at `applied_revision` satisfies, and nothing more: a hold
@@ -2312,12 +2323,23 @@ class State:
         command's result are durable. A hold of unknown revision is released only by a set
         `newly_applied` (never by a replayed result). An unreadable hold raises and stays."""
         with self._lock:
-            # Durable first: a read, unlink or flush that fails leaves the in-memory hold set.
+            # Durable first: a read, unlink or flush that fails leaves the in-memory hold set,
+            # and an unflushed unlink stays pending until the directory flush succeeds.
             stored = self._stored_member_sync_hold()
+            path = self._exchange("member_sync_hold.json")
+            unflushed = self._member_sync_hold_unlink_unflushed
+            need_flush = unflushed is not None and unflushed <= applied_revision
             if stored is not None and stored <= applied_revision:
-                path = self._exchange("member_sync_hold.json")
+                self._member_sync_hold_unlink_unflushed = max(unflushed or 0, stored)
                 path.unlink(missing_ok=True)
+                need_flush = True
+            if need_flush:
                 _fsync_directory(path.parent)
+                if (
+                    self._member_sync_hold_unlink_unflushed is not None
+                    and self._member_sync_hold_unlink_unflushed <= applied_revision
+                ):
+                    self._member_sync_hold_unlink_unflushed = None
             if newly_applied:
                 self._member_sync_hold_unknown = False
             memory = self._member_sync_hold_memory

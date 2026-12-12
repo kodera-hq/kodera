@@ -2604,3 +2604,111 @@ def test_a_failed_release_never_clears_the_hold_in_memory_first(rig, monkeypatch
                 rig.state.clear_member_sync_hold(2)
         assert rig.state._member_sync_hold_memory == 2
         assert rig.state.member_sync_hold() == 2
+
+
+@pytest.mark.parametrize("exchange_disabled", [False, True])
+def test_persistent_exchange_dir_flush_eio_keeps_retrying_until_flush_succeeds(
+    rig,  # noqa: F811
+    clock,
+    monkeypatch,
+    exchange_disabled,
+):
+    """After unlinking `member_sync_hold.json`, a directory fsync failure keeps the hold active
+    even though the file is already absent on disk: subsequent replay retries keep retrying
+    `_fsync_directory(exchange/)` and refuse to post `result()` until the flush succeeds."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=applying(current))
+    command = member_command(2, 86)
+    core.commands.return_value = [command]
+    assert Agent(core, handlers, rig.state, rig.config, wall_time=clock).poll_once() == 1
+    rig.state.hold_member_sync(2)  # simulated stop between record and release
+    core.result.reset_mock()
+
+    state, agent = restarted(rig, core, handlers, current, clock)
+    if exchange_disabled:
+        agent.exchange_config = None
+    exchange_dir = rig.config.state_dir / "exchange"
+    real_fsync_dir = state_mod._fsync_directory
+    dir_flush_calls = 0
+    armed = {"eio": True}
+
+    def failing_dir_fsync(directory):
+        nonlocal dir_flush_calls
+        if directory == exchange_dir:
+            dir_flush_calls += 1
+            if armed["eio"]:
+                raise eio()
+        return real_fsync_dir(directory)
+
+    monkeypatch.setattr(state_mod, "_fsync_directory", failing_dir_fsync)
+
+    # Attempt 1: unlinks hold file, hits EIO on exchange/ fsync -> keeps hold, sends 0 results.
+    with pytest.raises(OSError):
+        agent.poll_once()
+    assert not (exchange_dir / "member_sync_hold.json").exists()
+    assert dir_flush_calls == 1
+    assert state.member_sync_hold() == 2
+    assert command["command_id"] in agent._pending_commands
+    core.result.assert_not_called()
+
+    # Attempt 2 (file already gone on disk, EIO still active): must STILL retry exchange/ fsync!
+    with pytest.raises(OSError):
+        agent.poll_once()
+    assert dir_flush_calls == 2
+    assert state.member_sync_hold() == 2
+    assert command["command_id"] in agent._pending_commands
+    core.result.assert_not_called()
+
+    # Attempt 3 (storage healthy): directory flush succeeds, hold clears, result() is posted.
+    armed["eio"] = False
+    assert agent.poll_once() == 1
+    assert dir_flush_calls == 3
+    assert state.member_sync_hold() is None
+    assert command["command_id"] not in agent._pending_commands
+    assert core.result.call_count == 1
+    assert core.ack.call_count == 1
+
+
+def test_clear_member_sync_hold_preserves_higher_unflushed_unlink_and_retries_matching(
+    rig,  # noqa: F811
+    monkeypatch,
+):
+    """Direct `State` regression: clearing rev 2 neither clears nor flushes an unflushed rev 3
+    unlink, and clearing rev 3 keeps retrying directory fsync after an initial EIO until healthy."""
+    exchange_dir = rig.config.state_dir / "exchange"
+    real_fsync_dir = state_mod._fsync_directory
+    calls = 0
+    armed = {"eio": True}
+
+    def guarded_dir_fsync(directory):
+        nonlocal calls
+        if directory == exchange_dir:
+            calls += 1
+            if armed["eio"]:
+                raise eio()
+        return real_fsync_dir(directory)
+
+    rig.state.hold_member_sync(3)
+    monkeypatch.setattr(state_mod, "_fsync_directory", guarded_dir_fsync)
+    with pytest.raises(OSError):
+        rig.state.clear_member_sync_hold(3)
+    assert calls == 1
+    assert rig.state.member_sync_hold() == 3
+
+    # Lower revision does not clear or flush the higher unflushed unlink.
+    rig.state.clear_member_sync_hold(2)
+    assert calls == 1
+    assert rig.state.member_sync_hold() == 3
+
+    # Matching revision still fails while dir fsync fails, then clears once healthy.
+    with pytest.raises(OSError):
+        rig.state.clear_member_sync_hold(3)
+    assert calls == 2
+    assert rig.state.member_sync_hold() == 3
+
+    armed["eio"] = False
+    rig.state.clear_member_sync_hold(3)
+    assert calls == 3
+    assert rig.state.member_sync_hold() is None
