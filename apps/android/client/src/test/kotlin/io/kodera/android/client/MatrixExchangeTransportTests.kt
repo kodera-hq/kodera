@@ -132,7 +132,8 @@ class MatrixExchangeTransportTests {
 
         fun newTransport(fence: SessionFence = SessionFence(), exchanged: Boolean = true,
             strip: ((String, String, String) -> Boolean)? = null,
-            spent: MatrixSpentRefreshTokens? = null): MatrixChannelConversationTransport {
+            spent: MatrixSpentRefreshTokens? = null,
+            established: ((PersistedMatrixSession) -> Unit)? = null): MatrixChannelConversationTransport {
             val room = MatrixRoomClient(requester, LoopbackPolicy.REFUSE, fence, stub)
             return MatrixChannelConversationTransport(
                 roomClient = room,
@@ -150,6 +151,7 @@ class MatrixExchangeTransportTests {
                 },
                 loadVault = { _, _ -> legacyLoad() },
                 saveVault = { _, _, bytes -> legacySave(bytes) },
+                onSessionEstablished = established,
                 exchange = if (exchanged) mode else null,
                 stripSpentRefreshToken = strip,
                 spentRefreshTokens = spent,
@@ -1972,6 +1974,208 @@ class MatrixExchangeTransportTests {
             assertEquals(path, listOf("Bearer syt-issued"), issuedLogouts.toList())
             assertEquals("$path: the sibling took the account's lock while /logout was held", listOf(true), siblingAcquired.toList())
             assertFalse(lock.isLocked)
+        }
+    }
+
+    // ---- Round 11 ----
+
+    /** Waits until [thread] is parked (on a latch or a timed wait), stays there [settle] ms, and is parked again. */
+    private fun awaitParked(thread: java.util.concurrent.atomic.AtomicReference<Thread>, settle: Long = 100) {
+        val deadline = System.nanoTime() + 10_000_000_000L
+        fun parked() = thread.get()?.state.let { it == Thread.State.TIMED_WAITING || it == Thread.State.WAITING }
+        while (System.nanoTime() < deadline && !parked()) Thread.sleep(5)
+        Thread.sleep(settle)
+        // A timed wait wakes briefly every few milliseconds: it is parked again right after.
+        while (System.nanoTime() < deadline && !parked()) Thread.sleep(1)
+        assertTrue("the waiter parked", parked())
+    }
+
+    /**
+     * `/refresh` answers a rotation and the fence closes once that answer was taken in, before its body is read
+     * (where the second fence check used to run): the body is still read once, the call is
+     * [MatrixClientError.SIGNED_OUT], and the issued access token is handed over to be logged out. A body that
+     * cannot be read on a closed fence is [MatrixClientError.SIGNED_OUT] as well, never a protocol violation.
+     */
+    @Test fun aRotationWhoseFenceClosesAfterItsAnswerIsStillReadAndLoggedOut() {
+        for (body in listOf("""{"access_token":"syt-rot","refresh_token":"syr-rot"}""", "not json")) {
+            val requester = CoreRequester("https://core.test", LoopbackPolicy.REFUSE, FakeTokens())
+            val fence = SessionFence()
+            val logouts = CopyOnWriteArrayList<String>()
+            val client = MatrixRoomClient(requester, LoopbackPolicy.REFUSE, fence, MatrixHttpStub { request ->
+                if (request.url.endsWith("/logout")) { logouts += request.authorizationHeader.orEmpty(); MatrixHttpReply(200) }
+                else MatrixHttpReply(200, body.toByteArray())
+            })
+            try {
+                // Closed by a racing thread once the answer has been taken in, so no check runs before the read.
+                val discarded = CopyOnWriteArrayList<String>()
+                val error = assertThrows(MatrixClientException::class.java) {
+                    client.refreshSession("https://$orgServer", "syr-old", discardRotation = { discarded += it }) {
+                        Thread { fence.invalidate() }.also { it.start(); it.join() }
+                    }
+                }.reason
+                assertEquals(body, MatrixClientError.SIGNED_OUT, error)
+                assertEquals(body, if (body.startsWith("{")) listOf("syt-rot") else emptyList<String>(), discarded.toList())
+                // Without a caller holding locks, the refresh logs the rotation out itself.
+                val unlocked = SessionFence()
+                val direct = MatrixRoomClient(requester, LoopbackPolicy.REFUSE, unlocked, MatrixHttpStub { request ->
+                    if (request.url.endsWith("/logout")) { logouts += request.authorizationHeader.orEmpty(); MatrixHttpReply(200) }
+                    else MatrixHttpReply(200, body.toByteArray())
+                })
+                assertEquals(body, MatrixClientError.SIGNED_OUT, assertThrows(MatrixClientException::class.java) {
+                    direct.refreshSession("https://$orgServer", "syr-old") { unlocked.invalidate() }
+                }.reason)
+                assertEquals(body, if (body.startsWith("{")) listOf("Bearer syt-rot") else emptyList<String>(), logouts.toList())
+                direct.close()
+            } finally { client.close(); requester.close() }
+        }
+        // Many closes racing the read: whatever the timing, a rotation is either returned or handed over, never lost.
+        repeat(200) { round ->
+            val requester = CoreRequester("https://core.test", LoopbackPolicy.REFUSE, FakeTokens())
+            val fence = SessionFence()
+            val client = MatrixRoomClient(requester, LoopbackPolicy.REFUSE, fence, MatrixHttpStub {
+                MatrixHttpReply(200, """{"access_token":"syt-rot","refresh_token":"syr-rot"}""".toByteArray())
+            })
+            try {
+                val discarded = CopyOnWriteArrayList<String>()
+                val started = java.util.concurrent.CountDownLatch(1)
+                val outcome = runCatching {
+                    client.refreshSession("https://$orgServer", "syr-old", discardRotation = { discarded += it }) {
+                        Thread { started.countDown(); fence.invalidate() }.start()
+                        started.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                    }
+                }
+                outcome.fold(
+                    { assertEquals("round $round", "syt-rot", it.first); assertTrue(discarded.isEmpty()) },
+                    { failure ->
+                        assertEquals("round $round", MatrixClientError.SIGNED_OUT, (failure as MatrixClientException).reason)
+                        assertEquals("round $round: the rotation is handed over", listOf("syt-rot"), discarded.toList())
+                    },
+                )
+            } finally { client.close(); requester.close() }
+        }
+    }
+
+    /**
+     * Switched off, the owner of a row's `/refresh` has been answered (its refresh token is spent, here and for
+     * every sibling sharing the record) and is paused in the strip or the save of its rotation when a sibling gets
+     * `401` for the same session: the sibling joins that flight, never signs in again, and adopts the rotation.
+     */
+    @Test fun aSiblingArrivingAfterTheSpendJoinsTheFlightAndAdoptsItsRotation() {
+        for (pauseIn in listOf("strip", "save")) for (shared in listOf(true, false)) Fixture().use { f ->
+            val label = "$pauseIn/shared=$shared"
+            f.legacyStored = session("syt-old", refresh = "syr-old", server = orgServer)
+            val entered = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            val pause = { entered.countDown(); release.await(10, java.util.concurrent.TimeUnit.SECONDS); Unit }
+            f.legacySave = { bytes ->
+                val row = PersistedMatrixSession.decodeVaultBytes(bytes)
+                if (pauseIn == "save" && row.accessToken == "syt-rot") pause()
+                f.legacySaved += bytes; f.legacyStored = row; true
+            }
+            val spent = if (shared) MatrixSpentRefreshTokens() else null
+            val strip = realmStrip(f) { if (pauseIn == "strip") pause() }
+            val first = f.newTransport(exchanged = false, strip = strip, spent = spent)
+            val second = f.newTransport(exchanged = false, strip = strip, spent = spent)
+            assertEquals("s-syt-old", first.syncWorkspaceLegacy())
+            assertEquals("s-syt-old", second.syncWorkspaceLegacy())
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = rotated
+            val one = async { first.syncWorkspaceLegacy() }
+            val waiter = java.util.concurrent.atomic.AtomicReference<Thread>()
+            val two: java.util.concurrent.Future<String>
+            try {
+                assertTrue(label, entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                if (shared) assertTrue("$label: already spent", spent!!.isSpent("syt-old"))
+                two = async { waiter.set(Thread.currentThread()); second.syncWorkspaceLegacy() }
+                awaitParked(waiter)
+            } finally {
+                release.countDown()
+            }
+            assertEquals(label, "s-syt-rot", outcomeOf(one))
+            assertEquals(label, "s-syt-rot", outcomeOf(two))
+            assertEquals("$label: one /refresh", 1, f.refreshBodies.size)
+            assertTrue("$label: no sign-in", f.ssoRequests.isEmpty())
+            assertEquals("syt-rot", f.legacyStored?.accessToken)
+        }
+    }
+
+    /**
+     * Switched off, a sibling holds the old session (and its refresh token) when the owner's `/refresh` completes:
+     * the rotation is saved and the flight is gone before the sibling's `401` is handled. The sibling adopts the
+     * saved rotation from the row; it never opens a second flight, sends the spent token again, or signs in.
+     */
+    @Test fun aSiblingLateForAnEndedFlightAdoptsTheSavedRotation() {
+        for (shared in listOf(true, false)) Fixture().use { f ->
+            f.legacyStored = session("syt-old", refresh = "syr-old", server = orgServer)
+            f.legacySave = { bytes -> f.legacySaved += bytes; f.legacyStored = PersistedMatrixSession.decodeVaultBytes(bytes); true }
+            val spent = if (shared) MatrixSpentRefreshTokens() else null
+            val first = f.newTransport(exchanged = false, strip = realmStrip(f), spent = spent)
+            val second = f.newTransport(exchanged = false, strip = realmStrip(f), spent = spent)
+            assertEquals("s-syt-old", first.syncWorkspaceLegacy())
+            assertEquals("s-syt-old", second.syncWorkspaceLegacy())
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = rotated
+            val late = java.util.concurrent.atomic.AtomicReference<Thread>()
+            val held = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            f.onSync = { bearer ->
+                if (Thread.currentThread() === late.get() && bearer == "syt-old") {
+                    held.countDown(); release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            }
+            val two = async { late.set(Thread.currentThread()); second.syncWorkspaceLegacy() }
+            try {
+                assertTrue(held.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals("s-syt-rot", first.syncWorkspaceLegacy())
+                assertEquals("syt-rot", f.legacyStored?.accessToken)
+            } finally {
+                release.countDown()
+            }
+            assertEquals("shared=$shared", "s-syt-rot", outcomeOf(two))
+            assertEquals("shared=$shared: one /refresh", 1, f.refreshBodies.size)
+            assertTrue("shared=$shared: no sign-in", f.ssoRequests.isEmpty())
+        }
+    }
+
+    /**
+     * Switched off, a sibling parked on the owner's `/refresh` has its own fence closed (the channel's or the sync
+     * cycle's); the owner then saves its rotation and ends the flight before the waiter's next timed check. The
+     * waiter reports [MatrixClientError.SIGNED_OUT]: it adopts nothing, announces no session and sends no `/sync`.
+     */
+    @Test fun aWaiterWhoseFenceClosedAdoptsNothingWhenTheFlightEnds() {
+        for (closes in listOf("channel", "sync")) Fixture().use { f ->
+            f.legacyStored = session("syt-old", refresh = "syr-old", server = orgServer)
+            f.legacySave = { bytes -> f.legacySaved += bytes; f.legacyStored = PersistedMatrixSession.decodeVaultBytes(bytes); true }
+            val entered = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            val established = CopyOnWriteArrayList<String>()
+            val channel = SessionFence()
+            val syncFence = SessionFence()
+            val first = f.newTransport(exchanged = false, strip = realmStrip(f))
+            val second = f.newTransport(channel, exchanged = false, strip = realmStrip(f), established = { established += it.accessToken })
+            assertEquals("s-syt-old", first.syncWorkspaceLegacy())
+            assertEquals("s-syt-old", second.syncWorkspaceLegacy())
+            established.clear()
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = rotated
+            f.onRefresh = { entered.countDown(); release.await(10, java.util.concurrent.TimeUnit.SECONDS) }
+            val one = async { first.syncWorkspaceLegacy() }
+            val waiter = java.util.concurrent.atomic.AtomicReference<Thread>()
+            val two: java.util.concurrent.Future<String>
+            try {
+                assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                two = async { waiter.set(Thread.currentThread()); second.syncRoom("!room:$orgServer", null, syncFence).nextBatch }
+                awaitParked(waiter)
+                if (closes == "channel") channel.invalidate() else syncFence.invalidate()
+            } finally {
+                release.countDown()
+            }
+            assertEquals(closes, "s-syt-rot", outcomeOf(one))
+            assertEquals(closes, MatrixClientError.SIGNED_OUT, outcomeOf(two))
+            assertTrue("$closes: no session announced", established.isEmpty())
+            assertEquals("$closes: only the owner synced with the rotation", 1,
+                f.requests.count { it.endsWith("/sync Bearer syt-rot") })
+            assertEquals(1, f.refreshBodies.size)
         }
     }
 }

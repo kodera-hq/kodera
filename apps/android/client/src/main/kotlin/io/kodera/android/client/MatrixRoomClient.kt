@@ -1353,17 +1353,9 @@ class MatrixRoomClient private constructor(
         return try {
             // A `200` is recorded before the fences are checked: a single-use credential it spent stays spent
             // even when the member leaves as the answer arrives.
-            val onFenceLost: ((Response) -> Unit)? = onAnsweredAfterFence?.let { handOver ->
-                { response ->
-                    if (response.code == 200) {
-                        readBounded(response, responseByteLimit)
-                            ?.let { bytes -> runCatching { StrictJson.parse(bytes, responseByteLimit).objectValue() }.getOrNull() }
-                            ?.let(handOver)
-                    }
-                }
-            }
+            // Only a readable `200` reaches [onAnsweredAfterFence]: every other answer throws in the reader below.
             executeFencedCall(request, extraFence, onResponse = { if (it.code == 200) onResponseReceived?.invoke() },
-                onFenceLost = onFenceLost) { response ->
+                onFenceLost = onAnsweredAfterFence) { response ->
                 if (response.code in 300..399) {
                     throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
                 }
@@ -1402,11 +1394,13 @@ class MatrixRoomClient private constructor(
         /** Runs as soon as the answer arrives, before the fences are checked again. */
         onResponse: (Response) -> Unit = {},
         /**
-         * Null for every ordinary call. Otherwise the answer, once it arrived, is no longer cancelled by the fences,
-         * and an answer whose fence closed (in [onResponse] or before) is handed here, still readable, before
-         * [MatrixClientError.SIGNED_OUT] is thrown: what Matrix issued in it can be logged out.
+         * Null for every ordinary call. Otherwise the answer, once it arrived, is no longer cancelled by the fences
+         * and is read exactly once, with no fence check between [onResponse] and [reader]: when a fence has closed
+         * by the time it is read (in [onResponse], before or after it), what [reader] returned is handed here
+         * before [MatrixClientError.SIGNED_OUT] is thrown, so what Matrix issued in it can be logged out. A reader
+         * failure on a closed fence is [MatrixClientError.SIGNED_OUT] too.
          */
-        noinline onFenceLost: ((Response) -> Unit)? = null,
+        noinline onFenceLost: ((T) -> Unit)? = null,
         reader: (Response) -> T,
     ): T {
         fence.checkActive()
@@ -1416,18 +1410,28 @@ class MatrixRoomClient private constructor(
         val token2 = extraFence?.registerCancellation { call.cancel() }
         try {
             call.execute().use { response ->
-                if (onFenceLost != null) {
-                    fence.unregisterCancellation(token1)
-                    extraFence?.unregisterCancellation(token2)
+                if (onFenceLost == null) {
+                    onResponse(response)
+                    fence.checkActive()
+                    extraFence?.checkActive()
+                    return reader(response)
                 }
+                fence.unregisterCancellation(token1)
+                extraFence?.unregisterCancellation(token2)
                 onResponse(response)
-                if (onFenceLost != null && (fence.isInvalidated || extraFence?.isInvalidated == true)) {
-                    runCatching { onFenceLost(response) }
+                val parsed = try {
+                    reader(response)
+                } catch (error: Exception) {
+                    if (fence.isInvalidated || extraFence?.isInvalidated == true) {
+                        throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+                    }
+                    throw error
+                }
+                if (fence.isInvalidated || extraFence?.isInvalidated == true) {
+                    runCatching { onFenceLost(parsed) }
                     throw MatrixClientException(MatrixClientError.SIGNED_OUT)
                 }
-                fence.checkActive()
-                extraFence?.checkActive()
-                return reader(response)
+                return parsed
             }
         } finally {
             fence.unregisterCancellation(token1)
@@ -2568,21 +2572,40 @@ class MatrixChannelConversationTransport private constructor(
         var flightKey: String? = null
         var refreshToken: String? = null
         while (true) {
-            val token = withoutSpentRefresh(current).refreshToken ?: break
-            val key = legacyFlightKey(strategy, token)
+            // The flight is looked up by the held refresh token, spent or not: a sibling's flight still in the air
+            // for it is joined even once Matrix answered it, so its saved rotation is adopted here as well.
+            val rawRefresh = current.refreshToken ?: break
+            val key = legacyFlightKey(strategy, rawRefresh)
             var mine = false
+            var stored: PersistedMatrixSession? = null
             val existing = synchronized(legacyRefreshFlights) {
-                legacyRefreshFlights[key] ?: LegacyRefreshFlight().also { legacyRefreshFlights[key] = it; mine = true }
+                legacyRefreshFlights[key]?.let { return@synchronized it }
+                // No flight in the air: one that ended already saved its outcome (its entry goes only after the
+                // save), so the row is read here before anything is sent.
+                stored = storedLegacyRow(strategy)
+                if (legacyRefreshIsUnsendable(current, rawRefresh, stored, expectedSub)) return@synchronized null
+                LegacyRefreshFlight().also { legacyRefreshFlights[key] = it; mine = true }
             }
-            if (mine) { flight = existing; flightKey = key; refreshToken = token; break }
-            awaitLegacyFlight(existing)
+            if (existing == null) {
+                val replacement = stored?.takeIf { usableLegacyReplacement(current, rawRefresh, it, expectedSub) }
+                synchronized(stateLock) { refusedLegacyTokens += current.accessToken }
+                // Spent with nothing kept in its place: the member signs in again.
+                if (replacement == null) break
+                checkLegacyFences(syncFence)
+                adoptLegacy(strategy, withoutSpentRefresh(replacement))
+                return block(replacement.homeserverOrigin, replacement.accessToken, syncFence, null)
+            }
+            if (mine) { flight = existing; flightKey = key; refreshToken = rawRefresh; break }
+            awaitLegacyFlight(existing, syncFence)
+            // The wait may have ended with the sibling's outcome as this transport's own fence closed.
+            checkLegacyFences(syncFence)
             existing.kept?.takeIf { it.serverName == current.serverName && it.userId == current.userId }?.let { kept ->
                 synchronized(stateLock) { refusedLegacyTokens += current.accessToken }
                 adoptLegacy(strategy, kept)
                 return block(kept.homeserverOrigin, kept.accessToken, syncFence, null)
             }
             if (!existing.spent) throw MatrixClientException(existing.failure ?: MatrixClientError.TRANSPORT)
-            // Spent by the sibling: this transport never sends it; the next turn finds no refresh token left.
+            // Spent by the sibling: this transport never sends it; the next turn finds it unsendable.
             synchronized(stateLock) { refusedLegacyTokens += current.accessToken }
         }
 
@@ -2699,17 +2722,59 @@ class MatrixChannelConversationTransport private constructor(
         return rotation
     }
 
-    /** Waits, with no lock held, for a sibling's `/refresh` of the same row; the fence ends the wait. */
-    private fun awaitLegacyFlight(flight: LegacyRefreshFlight) {
+    /** Waits, with no lock held, for a sibling's `/refresh` of the same row; either fence ends the wait. */
+    private fun awaitLegacyFlight(flight: LegacyRefreshFlight, syncFence: SessionFence?) {
         try {
             while (!flight.done.await(50, java.util.concurrent.TimeUnit.MILLISECONDS)) {
-                if (roomClient.isFenceInvalidated) throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+                checkLegacyFences(syncFence)
             }
         } catch (_: InterruptedException) {
             Thread.currentThread().interrupt()
             throw MatrixClientException(MatrixClientError.SIGNED_OUT)
         }
     }
+
+    /** The transport's own fence and the sync cycle's: a closed one adopts nothing and reports nothing. */
+    private fun checkLegacyFences(syncFence: SessionFence?) {
+        if (roomClient.isFenceInvalidated || syncFence?.isInvalidated == true) {
+            throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+        }
+    }
+
+    /** The switch-off vault row as it is now; null when there is none or it cannot be read. */
+    private fun storedLegacyRow(strategy: AuthStrategy.SsoVault): PersistedMatrixSession? = runCatching {
+        strategy.loadVault(strategy.organisationId, strategy.vaultDeviceId)?.let(PersistedMatrixSession::decodeVaultBytes)
+    }.getOrNull()
+
+    /**
+     * Whether [current]'s [rawRefresh] must not be sent, with no flight in the air for it: it was spent (here, by a
+     * sibling transport, or in the row, which no longer holds it), or the row already holds a newer usable session
+     * for the same account (adopted instead). A row that cannot be read leaves only what this process knows.
+     */
+    private fun legacyRefreshIsUnsendable(
+        current: PersistedMatrixSession,
+        rawRefresh: String,
+        stored: PersistedMatrixSession?,
+        expectedSub: String,
+    ): Boolean {
+        if (withoutSpentRefresh(current).refreshToken == null) return true
+        if (stored == null) return false
+        if (stored.accessToken == current.accessToken) return stored.refreshToken != rawRefresh
+        return usableLegacyReplacement(current, rawRefresh, stored, expectedSub)
+    }
+
+    /** [stored] replaced [current] in the row for the same member, without its refresh token, and is not refused. */
+    private fun usableLegacyReplacement(
+        current: PersistedMatrixSession,
+        rawRefresh: String,
+        stored: PersistedMatrixSession,
+        expectedSub: String,
+    ): Boolean =
+        stored.accessToken != current.accessToken && stored.refreshToken != rawRefresh &&
+            stored.serverName == current.serverName && stored.userId == current.userId &&
+            stored.serverName == matrixServerName && stored.userId == "@$expectedSub:$matrixServerName" &&
+            synchronized(stateLock) { stored.accessToken !in refusedLegacyTokens } &&
+            (authStrategy as? AuthStrategy.SsoVault)?.spentRefreshTokens?.isSpent(stored.accessToken) != true
 
     private fun adoptLegacy(strategy: AuthStrategy.SsoVault, session: PersistedMatrixSession) {
         synchronized(stateLock) {
