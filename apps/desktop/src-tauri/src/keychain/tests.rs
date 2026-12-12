@@ -1183,6 +1183,14 @@ fn local_exchange_store(
 pub(crate) fn test_exchange_store() -> IssuerExchangeStore {
     local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, Arc::default())
 }
+pub(crate) fn test_exchange_store_fixture() -> (impl Fn() -> IssuerExchangeStore, impl Fn(bool)) {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let backend = runner.clone();
+    (
+        move || local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, backend.clone()),
+        move |fail| runner.fail_write.store(fail, Ordering::SeqCst),
+    )
+}
 fn exchange_session(id: &str, user: &str) -> ExchangeMatrixSession {
     ExchangeMatrixSession::new(
         "chat.example.org",
@@ -2633,8 +2641,15 @@ fn issuer_refusal_survives_a_failed_seal_and_restart_without_blocking_another_re
     assert!(resumed.blocked(EXCHANGE_ISSUER).unwrap());
 
     resumed
-        .update_intent(EXCHANGE_ISSUER, &sealed.intents()[0].binding, None)
+        .update_intent(
+            EXCHANGE_ISSUER,
+            sealed.installation_id(),
+            &sealed.intents()[0].binding,
+            None,
+        )
         .unwrap();
+    assert!(resumed.finish_sign_out(EXCHANGE_ISSUER).is_err());
+    resumed.finish_oidc_retirement(EXCHANGE_ISSUER).unwrap();
     resumed.finish_sign_out(EXCHANGE_ISSUER).unwrap();
     let replacement = reopen().ensure_issuer(EXCHANGE_ISSUER).unwrap();
     assert_ne!(replacement.installation_id(), original.installation_id());
@@ -2642,6 +2657,56 @@ fn issuer_refusal_survives_a_failed_seal_and_restart_without_blocking_another_re
         reopen().load(OTHER).unwrap().unwrap().installation_id(),
         other.installation_id()
     );
+}
+
+#[test]
+fn rotation_keeps_retired_admissions_bound_to_their_installations() {
+    let (reopen, _) = test_exchange_store_fixture();
+    let store = reopen();
+    let original = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    let binding = IntentBinding {
+        subject: "alice".into(),
+        server: "chat.example.org".into(),
+        origin: "https://api.chat.example.org".into(),
+        tenant_id: None,
+        fallback_device: None,
+    };
+    assert!(store
+        .admit(EXCHANGE_ISSUER, original.installation_id(), &binding)
+        .unwrap());
+    assert!(store.seal_sign_out(EXCHANGE_ISSUER).unwrap());
+    let second = store.rotate_issuer(EXCHANGE_ISSUER).unwrap();
+    let latest = store.rotate_issuer(EXCHANGE_ISSUER).unwrap();
+    assert_ne!(original.installation_id(), second.installation_id());
+    assert_ne!(second.installation_id(), latest.installation_id());
+    assert!(reopen().blocked(EXCHANGE_ISSUER).unwrap());
+    assert!(store
+        .admit(EXCHANGE_ISSUER, latest.installation_id(), &binding)
+        .is_err());
+    assert!(store.oidc_retire_pending(EXCHANGE_ISSUER).unwrap());
+    let intents: Vec<_> = latest.sign_out_intents().collect();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].0, original.installation_id());
+
+    store.resume_sign_out(EXCHANGE_ISSUER).unwrap();
+    store.finish_oidc_retirement(EXCHANGE_ISSUER).unwrap();
+    store
+        .update_intent(EXCHANGE_ISSUER, original.installation_id(), &binding, None)
+        .unwrap();
+    store.finish_sign_out(EXCHANGE_ISSUER).unwrap();
+    let reopened = reopen();
+    assert!(!reopened.blocked(EXCHANGE_ISSUER).unwrap());
+    assert_eq!(
+        reopened
+            .load(EXCHANGE_ISSUER)
+            .unwrap()
+            .unwrap()
+            .installation_id(),
+        latest.installation_id()
+    );
+    assert!(reopened
+        .admit(EXCHANGE_ISSUER, latest.installation_id(), &binding)
+        .unwrap());
 }
 
 #[test]

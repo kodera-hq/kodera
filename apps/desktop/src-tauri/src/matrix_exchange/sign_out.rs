@@ -5,7 +5,7 @@ use zeroize::Zeroizing;
 
 pub(crate) enum Replay {
     Done,
-    Pending(ReplayState),
+    Pending(ReplayState, u64),
 }
 
 /// A matching realm and subject were verified before obtaining these credentials.
@@ -18,13 +18,22 @@ pub(crate) fn replay(
     grant: impl FnOnce() -> Result<Option<SignOutGrant>>,
     post: impl Fn(&str, Option<&str>, &str) -> Result<Response>,
 ) -> Result<Replay> {
-    let binding = &intent.binding;
-    if intent.state == ReplayState::Unbound
-        || matches!(intent.state, ReplayState::RetryAfter(until) if now() < until)
-    {
-        return Ok(Replay::Pending(intent.state));
+    let started = now();
+    if intent.retry_not_before > started {
+        return Ok(Replay::Pending(intent.state, intent.retry_not_before));
     }
-    if intent.state != ReplayState::Logout {
+    let binding = &intent.binding;
+    let state = match (intent.state, intent.access()) {
+        (ReplayState::Logout, None) => ReplayState::SignOut,
+        (state, _) => state,
+    };
+    if state == ReplayState::Unbound
+        || matches!(state, ReplayState::RetryAfter(until) if started < until)
+    {
+        return Ok(Replay::Pending(state, 0));
+    }
+    let cooldown = |reply: &Response| now().saturating_add(reply.retry_after.unwrap_or(30).max(1));
+    if state != ReplayState::Logout {
         match grant()? {
             Some((id, url))
                 if secret_valid(&id)
@@ -42,35 +51,41 @@ pub(crate) fn replay(
                 )?;
                 match reply.status {
                     204 => return Ok(Replay::Done),
-                    503 if intent.state == ReplayState::SignOut => {
-                        return Ok(Replay::Pending(ReplayState::RetryAfter(
-                            now().saturating_add(reply.retry_after.unwrap_or(15)),
-                        )));
+                    429 => return Ok(Replay::Pending(state, cooldown(&reply))),
+                    503 if state == ReplayState::SignOut => {
+                        return Ok(Replay::Pending(
+                            ReplayState::RetryAfter(
+                                now().saturating_add(reply.retry_after.unwrap_or(15)),
+                            ),
+                            0,
+                        ));
                     }
                     300..=399 | 401 | 403 | 404 | 405 | 410 | 503 => {}
-                    _ => return Ok(Replay::Pending(intent.state)),
+                    _ => return Ok(Replay::Pending(state, 0)),
                 }
             }
-            // Keep the first route eligible for a later matching sign-in when no token can log out.
-            None if intent.access().is_none() => return Ok(Replay::Pending(intent.state)),
             _ => {}
         }
         // Persist the downgrade before attempting logout, including when logout is unreachable.
-        return Ok(Replay::Pending(ReplayState::Logout));
+        return Ok(Replay::Pending(
+            if intent.access().is_some() {
+                ReplayState::Logout
+            } else {
+                state
+            },
+            0,
+        ));
     }
-    let Some(access) = intent.access() else {
-        return Ok(Replay::Pending(ReplayState::Logout));
-    };
     let reply = post(
         &format!("{}/_matrix/client/v3/logout", binding.origin),
-        Some(access),
+        intent.access(),
         "{}",
     )?;
-    if logout_done(&reply) {
-        Ok(Replay::Done)
-    } else {
-        Ok(Replay::Pending(ReplayState::Logout))
-    }
+    Ok(match reply.status {
+        429 => Replay::Pending(state, cooldown(&reply)),
+        _ if logout_done(&reply) => Replay::Done,
+        _ => Replay::Pending(state, 0),
+    })
 }
 
 fn logout_done(reply: &Response) -> bool {
@@ -180,7 +195,7 @@ mod tests {
             Ok(grant(n + 1, ORIGIN))
         };
         let mut row = intent(ReplayState::SignOut, true);
-        let Replay::Pending(retry) = replay(&row, INSTALLATION, || 100, attempt, post).unwrap()
+        let Replay::Pending(retry, 0) = replay(&row, INSTALLATION, || 100, attempt, post).unwrap()
         else {
             panic!("first answer schedules the retry")
         };
@@ -188,11 +203,11 @@ mod tests {
         row.state = retry;
         assert!(matches!(
             replay(&row, INSTALLATION, || 144, || panic!("too soon"), post),
-            Ok(Replay::Pending(ReplayState::RetryAfter(145)))
+            Ok(Replay::Pending(ReplayState::RetryAfter(145), 0))
         ));
         assert!(matches!(
             replay(&row, INSTALLATION, || 145, attempt, post),
-            Ok(Replay::Pending(ReplayState::Logout))
+            Ok(Replay::Pending(ReplayState::Logout, 0))
         ));
         assert_eq!(tries.get(), 2);
 
@@ -214,7 +229,7 @@ mod tests {
 
     #[test]
     fn different_origin_and_missing_identity_cannot_complete_tokenless_intent() {
-        let mut row = intent(ReplayState::SignOut, false);
+        let row = intent(ReplayState::SignOut, false);
         assert!(matches!(
             replay(
                 &row,
@@ -223,7 +238,7 @@ mod tests {
                 || Ok(None),
                 |_, _, _| panic!("unmatched account")
             ),
-            Ok(Replay::Pending(ReplayState::SignOut))
+            Ok(Replay::Pending(ReplayState::SignOut, 0))
         ));
         assert!(matches!(
             replay(
@@ -233,9 +248,33 @@ mod tests {
                 || Ok(grant(1, "https://other.chat.example.org")),
                 |_, _, _| panic!("Core announced a different origin")
             ),
-            Ok(Replay::Pending(ReplayState::Logout))
+            Ok(Replay::Pending(ReplayState::SignOut, 0))
         ));
-        row.set_access(ACCESS).unwrap();
+        assert!(matches!(
+            replay(
+                &row,
+                INSTALLATION,
+                || 1,
+                || Ok(Some((Zeroizing::new("identity_fixture".into()), None))),
+                |_, _, _| panic!("Core withdrew the exchange address")
+            ),
+            Ok(Replay::Pending(ReplayState::SignOut, 0))
+        ));
+        for status in [302, 401, 403, 404, 405, 410, 503] {
+            assert!(matches!(
+                replay(
+                    &row,
+                    INSTALLATION,
+                    || 1,
+                    || Ok(grant(1, ORIGIN)),
+                    |_, _, _| Ok(reply(status, "", None))
+                ),
+                Ok(Replay::Pending(
+                    ReplayState::SignOut | ReplayState::RetryAfter(16),
+                    0
+                ))
+            ));
+        }
         assert!(matches!(
             replay(
                 &row,
@@ -246,5 +285,76 @@ mod tests {
             ),
             Ok(Replay::Done)
         ));
+    }
+
+    #[test]
+    fn rate_limits_both_sign_out_steps_without_retrying_early() {
+        for state in [ReplayState::SignOut, ReplayState::Logout] {
+            let mut row = intent(state, state == ReplayState::Logout);
+            let get_grant = || {
+                assert!(state == ReplayState::SignOut);
+                Ok(grant(1, ORIGIN))
+            };
+            let Replay::Pending(next, until) = replay(
+                &row,
+                INSTALLATION,
+                || 100,
+                get_grant,
+                |_, _, _| Ok(reply(429, "", Some(120))),
+            )
+            .unwrap() else {
+                panic!("expected rate limit")
+            };
+            assert!(next == state);
+            assert_eq!(until, 220);
+            row.retry_not_before = until;
+            assert!(matches!(
+                replay(&row, INSTALLATION, || 219, || panic!("early grant lookup"), |_, _, _| panic!("early POST")),
+                Ok(Replay::Pending(next, 220)) if next == state
+            ));
+            assert!(matches!(
+                replay(
+                    &row,
+                    INSTALLATION,
+                    || 220,
+                    get_grant,
+                    |_, _, _| Ok(reply(
+                        if state == ReplayState::SignOut {
+                            204
+                        } else {
+                            200
+                        },
+                        "",
+                        None
+                    ))
+                ),
+                Ok(Replay::Done)
+            ));
+        }
+    }
+
+    #[test]
+    fn rate_limit_does_not_reset_the_single_unavailable_retry() {
+        let mut row = intent(ReplayState::SignOut, true);
+        for (now, status, expected_state, expected_deadline) in [
+            (100, 503, ReplayState::RetryAfter(115), 0),
+            (115, 429, ReplayState::RetryAfter(115), 145),
+            (145, 503, ReplayState::Logout, 0),
+        ] {
+            let Replay::Pending(state, deadline) = replay(
+                &row,
+                INSTALLATION,
+                || now,
+                || Ok(grant(1, ORIGIN)),
+                |_, _, _| Ok(reply(status, "", None)),
+            )
+            .unwrap() else {
+                panic!("expected pending sign-out")
+            };
+            assert!(state == expected_state);
+            assert_eq!(deadline, expected_deadline);
+            row.state = state;
+            row.retry_not_before = deadline;
+        }
     }
 }

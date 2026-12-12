@@ -56,12 +56,12 @@ impl Drop for RefreshLease<'_> {
     }
 }
 
-pub(super) struct AdmittedInteractiveSlot {
+pub(super) struct AdmittedIssuerSlot {
     locks: RefreshLocks,
     slot: Option<Arc<RefreshSlot>>,
     clear_epoch: u64,
 }
-impl Drop for AdmittedInteractiveSlot {
+impl Drop for AdmittedIssuerSlot {
     fn drop(&mut self) {
         if let Ok(mut slots) = self.locks.lock() {
             self.slot.take();
@@ -643,7 +643,7 @@ pub(super) struct NativeOidcTask {
     pub document_id: String,
     pub request_id: u64,
     pub epoch: u64,
-    pub(super) interactive_slot: Option<AdmittedInteractiveSlot>,
+    pub(super) issuer_slot: Option<AdmittedIssuerSlot>,
     pub(super) clear_fence: Option<ClearFence>,
 }
 impl NativeOidcTask {
@@ -657,7 +657,7 @@ impl NativeOidcTask {
             &self.body,
             &self.policy,
             self.epoch,
-            self.interactive_slot.as_ref(),
+            self.issuer_slot.as_ref(),
         );
         drop(self.clear_fence);
         if self.command == "desktop_oidc_clear_session" {
@@ -950,17 +950,31 @@ impl NativeOidcServices {
             Ok(true)
         }
     }
-    pub(super) fn admit_interactive_slot(&self, body: &str) -> Option<AdmittedInteractiveSlot> {
+    pub(super) fn admit_interactive_slot(&self, body: &str) -> Option<AdmittedIssuerSlot> {
         let args = self
             .oidc_args("desktop_oidc_exchange_loopback", body)
             .ok()?;
-        let mut slots = self.refresh_locks.lock().ok()?;
-        let slot = slots
-            .entry(format!("{}/realms/{}", args.issuer_origin, args.realm))
-            .or_default()
-            .clone();
+        self.admit_issuer_slot(&args.issuer_origin, &args.realm)
+    }
+
+    pub(super) fn admit_matrix_slot(&self, body: &str) -> Option<AdmittedIssuerSlot> {
+        #[derive(Deserialize)]
+        struct Target {
+            issuer: String,
+        }
+        let target: Target = serde_json::from_str(body).ok()?;
+        let issuer = crate::keychain::canonical_exchange_issuer(&target.issuer).ok()?;
+        let (origin, realm) = issuer.split_once("/realms/")?;
+        if self.allowlist.validate_admitted_origin(origin).as_deref() != Ok(origin) {
+            return None;
+        }
+        self.admit_issuer_slot(origin, realm)
+    }
+
+    fn admit_issuer_slot(&self, origin: &str, realm: &str) -> Option<AdmittedIssuerSlot> {
+        let slot = self.refresh_slot(origin, realm).ok()?;
         let clear_epoch = slot.clear_epoch.load(Ordering::SeqCst);
-        Some(AdmittedInteractiveSlot {
+        Some(AdmittedIssuerSlot {
             locks: self.refresh_locks.clone(),
             slot: Some(slot),
             clear_epoch,
@@ -1005,6 +1019,10 @@ impl NativeOidcServices {
                     .keychain
                     .lock()
                     .map_err(|_| "oidc_keychain".to_string())?;
+                let issuer = format!("{}/realms/{}", args.issuer_origin, args.realm);
+                if self.oidc_retirement_pending(&issuer)? {
+                    return Err("oidc_cancelled".into());
+                }
                 // Read the grant and its revision together, excluding sign-in writes.
                 let revision = TokenRevision {
                     reset: self.revision.load(Ordering::SeqCst),
@@ -1222,6 +1240,9 @@ impl NativeOidcServices {
             .keychain
             .lock()
             .map_err(|_| "oidc_keychain".to_string())?;
+        if !refreshing && self.oidc_retirement_pending(&issuer)? {
+            return Err("oidc_cancelled".into());
+        }
         let current = || {
             !self.matrix_lifecycle.is_clearing(&issuer)
                 && self.revision.load(Ordering::SeqCst) == revision
@@ -1337,7 +1358,7 @@ impl NativeOidcServices {
         body: &str,
         policy: &DeepLinkAdmissionPolicy,
         epoch: u64,
-        interactive_slot: Option<&AdmittedInteractiveSlot>,
+        issuer_slot: Option<&AdmittedIssuerSlot>,
     ) -> NativeResult<Value> {
         if command != "desktop_oidc_clear_session" && self.epoch.load(Ordering::SeqCst) != epoch {
             return Err("oidc_cancelled".into());
@@ -1383,10 +1404,10 @@ impl NativeOidcServices {
             command,
             "desktop_matrix_refresh_fallback" | "desktop_matrix_remember_fallback"
         ) {
-            return self.matrix_fallback(command, body, epoch);
+            return self.matrix_fallback(command, body, epoch, issuer_slot);
         }
         if command == "desktop_matrix_exchange_session" {
-            return self.matrix_exchange(body, epoch);
+            return self.matrix_exchange(body, epoch, issuer_slot);
         }
         if command == "desktop_matrix_sso_loopback" {
             let args: MatrixArgs =
@@ -1399,6 +1420,7 @@ impl NativeOidcServices {
         let revision = self.revision.load(Ordering::SeqCst);
         let args = self.oidc_args(command, body)?;
         let origin = &args.issuer_origin;
+        self.recover_before_realm_auth(origin, &args.realm)?;
         if command == "desktop_oidc_refresh_session" {
             return self.refresh(&args, epoch).map(|(payload, _)| payload);
         }
@@ -1496,7 +1518,7 @@ impl NativeOidcServices {
                 TokenDestination::Active(slot, None),
             )
         };
-        if let Some(admitted) = interactive_slot {
+        if let Some(admitted) = issuer_slot {
             sign_in(
                 admitted.slot.as_ref().expect("admitted slot"),
                 admitted.clear_epoch,
@@ -2067,14 +2089,14 @@ fn dropping_unstarted_interactive_task_prunes_its_admitted_slot() {
         services: services.clone(),
         policy: DeepLinkAdmissionPolicy::default(),
         command: "desktop_oidc_exchange_loopback".into(),
-        interactive_slot: services.admit_interactive_slot(&body),
+        issuer_slot: services.admit_interactive_slot(&body),
         clear_fence: None,
         body: Zeroizing::new(body),
         document_id: "a".repeat(32),
         request_id: 1,
         epoch: 0,
     };
-    assert!(task.interactive_slot.is_some());
+    assert!(task.issuer_slot.is_some());
     assert_eq!(services.refresh_locks.lock().unwrap().len(), 1);
     drop(task);
     assert_eq!(services.refresh_locks.lock().unwrap().len(), 0);
@@ -2397,6 +2419,9 @@ struct MatrixExchangeRuntime<'a> {
 }
 impl crate::matrix_exchange::Runtime for MatrixExchangeRuntime<'_> {
     fn reserve_issuer(&self) -> Result<impl Drop, &'static str> {
+        if !self.current() {
+            return Err("matrix_cancelled");
+        }
         let guard = self
             .slot
             .matrix_operation
@@ -2511,12 +2536,20 @@ impl NativeOidcServices {
         realm: &'a str,
         epoch: u64,
         key: crate::matrix_exchange::SessionKey,
+        admitted: Option<&AdmittedIssuerSlot>,
     ) -> Result<MatrixExchangeRuntime<'a>, &'static str> {
-        let slot = self
-            .refresh_slot(origin, realm)
-            .map_err(|_| "matrix_storage")?;
-        let clear_epoch = slot.clear_epoch.load(Ordering::SeqCst);
-        // Keep the chain in use from admission so a scoped clear sees queued calls too.
+        let (slot, clear_epoch) = if let Some(admitted) = admitted {
+            (
+                admitted.slot.as_ref().expect("admitted slot").clone(),
+                admitted.clear_epoch,
+            )
+        } else {
+            let slot = self
+                .refresh_slot(origin, realm)
+                .map_err(|_| "matrix_storage")?;
+            let clear_epoch = slot.clear_epoch.load(Ordering::SeqCst);
+            (slot, clear_epoch)
+        };
         let chain = self.matrix_sessions.slot(&key)?;
         let cooldown_stamp = self.matrix_sessions.stamp(&key.0)?;
         Ok(MatrixExchangeRuntime {
@@ -2552,12 +2585,18 @@ impl NativeOidcServices {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    fn matrix_exchange(&self, body: &str, epoch: u64) -> NativeResult<Value> {
+    fn matrix_exchange(
+        &self,
+        body: &str,
+        epoch: u64,
+        admitted: Option<&AdmittedIssuerSlot>,
+    ) -> NativeResult<Value> {
         self.matrix_exchange_with_gate(
             body,
             epoch,
             crate::matrix_exchange::MATRIX_SESSION_EXCHANGE_COMPILED_ON,
             Duration::from_secs(5),
+            admitted,
         )
     }
 
@@ -2567,6 +2606,7 @@ impl NativeOidcServices {
         epoch: u64,
         enabled: bool,
         queue_timeout: Duration,
+        admitted: Option<&AdmittedIssuerSlot>,
     ) -> NativeResult<Value> {
         use crate::matrix_exchange::{self, Outcome};
         // This precedes argument decoding, issuer storage and forced refresh, including refresh IPC.
@@ -2599,7 +2639,7 @@ impl NativeOidcServices {
         };
         let result = (|| {
             let key = matrix_session_key(&issuer, &server_name, &args.subject);
-            let runtime = self.matrix_runtime(origin, realm, epoch, key)?;
+            let runtime = self.matrix_runtime(origin, realm, epoch, key, admitted)?;
             // A slow account never holds another account's refresh chain; queued calls are bounded.
             let _chain = Self::acquire_session_slot(&runtime, queue_timeout)?;
             let store = &self.matrix_lifecycle.store;
@@ -2636,7 +2676,7 @@ fn dark_messaging_command_never_refreshes_even_with_an_advertised_address() {
     };
     for refresh in [false, true] {
         let reply = services.matrix_exchange_with_gate(&json!({"issuer":"https://auth.kodera.io/realms/work",
-            "server_name":"chat.example.org", "subject":"member", "exchange_url":"https://chat.example.org/_kodera/matrix/session", "refresh":refresh}).to_string(), 0, false, Duration::ZERO).unwrap();
+            "server_name":"chat.example.org", "subject":"member", "exchange_url":"https://chat.example.org/_kodera/matrix/session", "refresh":refresh}).to_string(), 0, false, Duration::ZERO, None).unwrap();
         assert_eq!(reply, json!({"outcome":"disabled"}));
     }
     assert!(services.refresh_locks.lock().unwrap().is_empty());
@@ -2672,6 +2712,7 @@ fn matrix_test_runtime<'a>(
             realm,
             services.epoch.load(Ordering::SeqCst),
             matrix_session_key(issuer, server, "account-fixture"),
+            None,
         )
         .unwrap()
 }
@@ -2800,6 +2841,7 @@ fn session_dispatch_timeout_returns_a_typed_ipc_refusal() {
             first.epoch,
             true,
             Duration::from_millis(20),
+            None,
         )
         .unwrap();
     assert_eq!(

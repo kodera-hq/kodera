@@ -31,7 +31,7 @@ pub use os_backend::{LocalExchangeBackend, MachineIdentityProvider};
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
-pub(crate) use tests::test_exchange_store;
+pub(crate) use tests::{test_exchange_store, test_exchange_store_fixture};
 
 pub use os_backend::{
     default_keychain_index_path, OsKeychainExecOutput, OsKeychainProcessRunner,

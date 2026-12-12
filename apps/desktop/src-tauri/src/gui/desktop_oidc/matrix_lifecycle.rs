@@ -234,26 +234,99 @@ impl NativeOidcServices {
         let mut failed = matrix.failed_seals.lock().map_err(|_| "matrix_storage")?;
         if sealed.is_err() {
             failed.insert(issuer.clone());
-        } else {
-            failed.remove(&issuer);
+            if !matches!(matrix.store.blocked(&issuer), Ok(true))
+                || !matches!(matrix.store.oidc_retire_pending(&issuer), Ok(true))
+            {
+                return Err("matrix_storage".into());
+            }
         }
+        failed.remove(&issuer);
         drop(failed);
 
+        self.detach_oidc_grant(&issuer, origin, realm, &slot)?;
+        matrix
+            .store
+            .finish_oidc_retirement(&issuer)
+            .map_err(|_| "matrix_storage")?;
+        sealed.map(|_| ()).map_err(|_| "matrix_storage".into())
+    }
+
+    fn detach_oidc_grant(
+        &self,
+        issuer: &str,
+        origin: &str,
+        realm: &str,
+        slot: &RefreshSlot,
+    ) -> NativeResult<()> {
         let (org, user) = credential_slot(origin, realm);
         let mut store = self.keychain.lock().map_err(|_| "oidc_keychain")?;
-        let grant = store.load_credential_secret(KeychainSecretKind::OidcRefresh, &org, &user);
-        if let Ok(Some((_, grant))) = &grant {
-            let mut detached = matrix.detached.lock().map_err(|_| "oidc_keychain")?;
-            detached.entry(issuer).or_default().push(grant.clone());
+        if let Some((_, grant)) = store
+            .load_credential_secret(KeychainSecretKind::OidcRefresh, &org, &user)
+            .map_err(|_| "oidc_keychain")?
+        {
+            let mut detached = self
+                .matrix_lifecycle
+                .detached
+                .lock()
+                .map_err(|_| "oidc_keychain")?;
+            let grants = detached.entry(issuer.into()).or_default();
+            if !grants.iter().any(|previous| {
+                constant_time_equal(
+                    previous.expose_for_keychain_write().as_bytes(),
+                    grant.expose_for_keychain_write().as_bytes(),
+                )
+            }) {
+                grants.push(grant);
+            }
         }
-        let deleted = store.delete_credential(KeychainSecretKind::OidcRefresh, &org, &user);
         slot.revision.fetch_add(1, Ordering::SeqCst);
         slot.clear_epoch.fetch_add(1, Ordering::SeqCst);
-        drop(store);
-        if grant.is_err() || deleted.is_err() {
-            return Err("oidc_keychain".into());
+        store
+            .delete_credential(KeychainSecretKind::OidcRefresh, &org, &user)
+            .map(|_| ())
+            .map_err(|_| "oidc_keychain".into())
+    }
+
+    fn recover_oidc_retirement(&self, issuer: &str, slot: &RefreshSlot) -> MatrixResult<()> {
+        let store = &self.matrix_lifecycle.store;
+        if store
+            .oidc_retire_pending(issuer)
+            .map_err(|_| "matrix_storage")?
+        {
+            let (origin, realm) = issuer.split_once("/realms/").ok_or("matrix_invalid_args")?;
+            self.detach_oidc_grant(issuer, origin, realm, slot)
+                .map_err(|_| "oidc_keychain")?;
+            store
+                .finish_oidc_retirement(issuer)
+                .map_err(|_| "matrix_storage")?;
         }
-        sealed.map(|_| ()).map_err(|_| "matrix_storage".into())
+        Ok(())
+    }
+
+    pub(super) fn oidc_retirement_pending(&self, issuer: &str) -> NativeResult<bool> {
+        let matrix = &self.matrix_lifecycle;
+        if matrix
+            .failed_seals
+            .lock()
+            .map_err(|_| "matrix_storage")?
+            .contains(issuer)
+        {
+            return Err("oidc_cancelled".into());
+        }
+        matrix
+            .store
+            .oidc_retire_pending(issuer)
+            .map_err(|_| "matrix_storage".into())
+    }
+
+    pub(super) fn recover_before_realm_auth(&self, origin: &str, realm: &str) -> NativeResult<()> {
+        let issuer = format!("{origin}/realms/{realm}");
+        if self.oidc_retirement_pending(&issuer)? {
+            let slot = self.refresh_slot(origin, realm)?;
+            let _operation = slot.matrix_operation.lock().map_err(|_| "matrix_storage")?;
+            self.recover_oidc_retirement(&issuer, &slot)?;
+        }
+        Ok(())
     }
 
     fn replay_grant(
@@ -411,6 +484,23 @@ impl NativeOidcServices {
     }
 
     fn replay_issuer(&self, issuer: &str, slot: &RefreshSlot) -> MatrixResult<bool> {
+        self.replay_issuer_with(issuer, slot, |intent, installation| {
+            sign_out::replay(
+                intent,
+                installation,
+                unix_time,
+                || self.replay_grant(issuer, &intent.binding),
+                http::post,
+            )
+        })
+    }
+
+    fn replay_issuer_with(
+        &self,
+        issuer: &str,
+        slot: &RefreshSlot,
+        replay: impl Fn(&MatrixSignOutIntent, &str) -> MatrixResult<Replay>,
+    ) -> MatrixResult<bool> {
         // A credential sent before detachment may still rotate. Leave it readable until
         // that refresh releases its lease, then use or revoke the latest successor.
         let rotation = slot.lock.try_lock().map_err(|_| "matrix_retry_later")?;
@@ -423,48 +513,57 @@ impl NativeOidcServices {
             .map_err(|_| "matrix_storage")?
             .contains(issuer);
         if failed || store.blocked(issuer).map_err(|_| "matrix_storage")? {
-            store.seal_sign_out(issuer).map_err(|_| "matrix_storage")?;
+            if failed && !store.seal_sign_out(issuer).map_err(|_| "matrix_storage")? {
+                let (origin, realm) = issuer.split_once("/realms/").ok_or("matrix_invalid_args")?;
+                self.detach_oidc_grant(issuer, origin, realm, slot)
+                    .map_err(|_| "oidc_keychain")?;
+            }
+            self.recover_oidc_retirement(issuer, slot)?;
+            store
+                .resume_sign_out(issuer)
+                .map_err(|_| "matrix_storage")?;
             matrix
                 .failed_seals
                 .lock()
                 .map_err(|_| "matrix_storage")?
                 .remove(issuer);
             if let Some(entry) = store.load(issuer).map_err(|_| "matrix_storage")? {
-                for intent in entry.intents() {
-                    let evaluate = |intent| {
-                        sign_out::replay(
-                            intent,
-                            entry.installation_id(),
-                            unix_time,
-                            || self.replay_grant(issuer, &intent.binding),
-                            http::post,
-                        )
-                    };
-                    let state = match evaluate(intent) {
-                        Ok(Replay::Done) => None,
-                        Ok(Replay::Pending(state)) => Some(state),
-                        Err(_) => continue,
-                    };
-                    if state == Some(intent.state) {
-                        continue;
-                    }
-                    store
-                        .update_intent(issuer, &intent.binding, state)
-                        .map_err(|_| "matrix_storage")?;
-                    if state == Some(ReplayState::Logout) {
-                        let mut downgraded = intent.clone();
-                        downgraded.state = ReplayState::Logout;
-                        if matches!(evaluate(&downgraded), Ok(Replay::Done)) {
-                            store
-                                .update_intent(issuer, &intent.binding, None)
-                                .map_err(|_| "matrix_storage")?;
+                for (installation, intent) in entry.sign_out_intents() {
+                    let mut intent = intent.clone();
+                    loop {
+                        let previous = (intent.state, intent.retry_not_before);
+                        let progress = match replay(&intent, installation) {
+                            Ok(Replay::Done) => None,
+                            Ok(Replay::Pending(state, retry_not_before)) => {
+                                Some((state, retry_not_before))
+                            }
+                            Err(_)
+                                if intent.retry_not_before != 0
+                                    && intent.retry_not_before <= unix_time() =>
+                            {
+                                Some((intent.state, 0))
+                            }
+                            Err(_) => break,
+                        };
+                        if progress == Some(previous) {
+                            break;
                         }
+                        store
+                            .update_intent(issuer, installation, &intent.binding, progress)
+                            .map_err(|_| "matrix_storage")?;
+                        if progress != Some((ReplayState::Logout, 0))
+                            || intent.state == ReplayState::Logout
+                        {
+                            break;
+                        }
+                        intent.state = ReplayState::Logout;
+                        intent.retry_not_before = 0;
                     }
                 }
                 if store
                     .load(issuer)
                     .map_err(|_| "matrix_storage")?
-                    .is_some_and(|entry| !entry.intents().is_empty())
+                    .is_some_and(|entry| entry.sign_out_intents().next().is_some())
                 {
                     return Ok(true);
                 }
@@ -502,6 +601,7 @@ impl NativeOidcServices {
         command: &str,
         body: &str,
         epoch: u64,
+        admitted: Option<&AdmittedIssuerSlot>,
     ) -> NativeResult<Value> {
         #[derive(Deserialize)]
         #[serde(deny_unknown_fields)]
@@ -531,10 +631,18 @@ impl NativeOidcServices {
             realm,
             epoch,
             matrix_session_key(&issuer, &args.server_name, &args.subject),
+            admitted,
         )?;
         let _operation = runtime.reserve_issuer()?;
         let store = &self.matrix_lifecycle.store;
-        if store.blocked(&issuer).map_err(|_| "matrix_storage")? {
+        if self
+            .matrix_lifecycle
+            .failed_seals
+            .lock()
+            .map_err(|_| "matrix_storage")?
+            .contains(&issuer)
+            || store.blocked(&issuer).map_err(|_| "matrix_storage")?
+        {
             return Err("matrix_sign_out_pending".into());
         }
         let binding = IntentBinding {
@@ -750,6 +858,7 @@ impl NativeOidcServices {
                 realm,
                 epoch,
                 matrix_session_key(issuer, request.server, request.subject),
+                None,
             )?;
             if let Some(_chain) = runtime.chain.try_acquire() {
                 let latest = store.load(issuer).map_err(|_| "matrix_storage")?;
@@ -786,6 +895,317 @@ mod tests {
             "e30.{}.c2ln",
             base64url(json!({"sid":sid,"version":version}).to_string().as_bytes())
         )
+    }
+
+    fn admission() -> IntentBinding {
+        IntentBinding {
+            subject: "alice".into(),
+            server: "chat.example.org".into(),
+            origin: "https://api.chat.example.org".into(),
+            tenant_id: Some(TENANT.into()),
+            fallback_device: None,
+        }
+    }
+
+    #[test]
+    fn a_failed_refusal_index_write_preserves_the_active_oidc_grant() {
+        let (reopen, fail_writes) = crate::keychain::test_exchange_store_fixture();
+        let mut services = one_shot_test_services(None);
+        services.matrix_lifecycle = Arc::new(MatrixLifecycle {
+            store: reopen(),
+            ..Default::default()
+        });
+        services
+            .matrix_lifecycle
+            .store
+            .ensure_issuer(ISSUER)
+            .unwrap();
+        let coordinates = credential_slot(ORIGIN, "example");
+        let grant = fixture_grant("retiring", "first");
+        seed_refresh_slot(&services, &coordinates, &grant);
+
+        fail_writes(true);
+        assert_eq!(
+            services
+                .retire_matrix_issuer(ORIGIN, "example")
+                .unwrap_err(),
+            "matrix_storage"
+        );
+        assert!(!reopen().blocked(ISSUER).unwrap());
+        assert!(!reopen().oidc_retire_pending(ISSUER).unwrap());
+        assert_eq!(
+            read_refresh_slot(&services, &coordinates).as_deref(),
+            Some(grant.as_str())
+        );
+        assert!(services
+            .matrix_lifecycle
+            .failed_seals
+            .lock()
+            .unwrap()
+            .contains(ISSUER));
+        let slot = services.refresh_slot(ORIGIN, "example").unwrap();
+        assert_eq!(
+            services.before_matrix_exchange(ISSUER, &slot),
+            Err("matrix_storage")
+        );
+    }
+
+    #[test]
+    fn startup_replay_detaches_the_grant_left_by_an_interrupted_sign_out() {
+        struct LogoutFixture(AtomicBool);
+        impl NativeOidcHttpClient for LogoutFixture {
+            fn post_form(&self, url: &str, body: &str) -> NativeResult<NativeOidcHttpResponse> {
+                assert_eq!(url, format!("{ISSUER}/protocol/openid-connect/logout"));
+                assert!(body.contains(&format!(
+                    "refresh_token={}",
+                    fixture_grant("retiring", "first")
+                )));
+                self.0.store(true, Ordering::SeqCst);
+                Ok(NativeOidcHttpResponse {
+                    status: 204,
+                    body: Zeroizing::default(),
+                })
+            }
+        }
+        let (reopen, _) = crate::keychain::test_exchange_store_fixture();
+        let store = reopen();
+        let original = store.ensure_issuer(ISSUER).unwrap();
+        assert!(store
+            .admit(ISSUER, original.installation_id(), &admission())
+            .unwrap());
+        let coordinates = credential_slot(ORIGIN, "example");
+        let original_process = one_shot_test_services(None);
+        seed_refresh_slot(
+            &original_process,
+            &coordinates,
+            &fixture_grant("retiring", "first"),
+        );
+        let keychain = original_process.keychain.clone();
+        assert!(store.seal_sign_out(ISSUER).unwrap());
+        drop(original_process);
+
+        let http = Arc::new(LogoutFixture(AtomicBool::new(false)));
+        let restarted = NativeOidcServices {
+            http: http.clone(),
+            keychain,
+            matrix_lifecycle: Arc::new(MatrixLifecycle {
+                store: reopen(),
+                ..Default::default()
+            }),
+            ..one_shot_test_services(None)
+        };
+        assert!(read_refresh_slot(&restarted, &coordinates).is_some());
+        assert!(restarted
+            .matrix_lifecycle
+            .store
+            .oidc_retire_pending(ISSUER)
+            .unwrap());
+        let slot = restarted.refresh_slot(ORIGIN, "example").unwrap();
+        let _operation = slot.matrix_operation.lock().unwrap();
+        assert!(!restarted
+            .replay_issuer_with(ISSUER, &slot, |intent, installation| {
+                assert!(read_refresh_slot(&restarted, &coordinates).is_none());
+                assert!(!restarted
+                    .matrix_lifecycle
+                    .store
+                    .oidc_retire_pending(ISSUER)
+                    .unwrap());
+                assert_eq!(
+                    restarted.matrix_lifecycle.detached.lock().unwrap()[ISSUER].len(),
+                    1
+                );
+                sign_out::replay(
+                    intent,
+                    installation,
+                    || 100,
+                    || {
+                        Ok(Some((
+                            Zeroizing::new("identity_fixture".into()),
+                            Some(format!("{}/_kodera/matrix/session", intent.binding.origin)),
+                        )))
+                    },
+                    |url, _, body| {
+                        assert!(url.ends_with("/sign-out"));
+                        assert_eq!(
+                            serde_json::from_str::<Value>(body).unwrap()["installation_id"],
+                            original.installation_id()
+                        );
+                        Ok(matrix_exchange::Response {
+                            status: 204,
+                            retry_after: None,
+                            oversized: false,
+                            body: Zeroizing::default(),
+                        })
+                    },
+                )
+            })
+            .unwrap());
+        assert!(http.0.load(Ordering::SeqCst));
+        assert!(restarted
+            .matrix_lifecycle
+            .detached
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert!(reopen().load(ISSUER).unwrap().is_none());
+        assert!(!reopen().blocked(ISSUER).unwrap());
+        drop(_operation);
+
+        let result = restarted.execute(
+            "desktop_oidc_refresh_session",
+            &json!({"issuer_origin":ORIGIN,"realm":"example","client_id":"kodera-desktop"})
+                .to_string(),
+            &DeepLinkAdmissionPolicy::default(),
+            0,
+            None,
+        );
+        assert_eq!(result.unwrap_err(), "oidc_refused:no_refresh_credential");
+    }
+
+    #[test]
+    fn refresh_recovers_pending_retirement_before_using_the_stored_grant() {
+        let services = one_shot_test_services(None);
+        let coordinates = credential_slot(ORIGIN, "example");
+        seed_refresh_slot(&services, &coordinates, &fixture_grant("retiring", "first"));
+        let store = &services.matrix_lifecycle.store;
+        store.ensure_issuer(ISSUER).unwrap();
+        store.seal_sign_out(ISSUER).unwrap();
+        let result = services.execute(
+            "desktop_oidc_refresh_session",
+            &json!({"issuer_origin":ORIGIN,"realm":"example","client_id":"kodera-desktop"})
+                .to_string(),
+            &DeepLinkAdmissionPolicy::default(),
+            0,
+            None,
+        );
+        assert_eq!(result.unwrap_err(), "oidc_refused:no_refresh_credential");
+        assert!(read_refresh_slot(&services, &coordinates).is_none());
+        assert!(!store.oidc_retire_pending(ISSUER).unwrap());
+        assert!(store.blocked(ISSUER).unwrap());
+    }
+
+    #[test]
+    fn replay_uses_the_retired_installation_and_honors_its_persisted_retry_after() {
+        let (reopen, _) = crate::keychain::test_exchange_store_fixture();
+        let fixture = || NativeOidcServices {
+            matrix_lifecycle: Arc::new(MatrixLifecycle {
+                store: reopen(),
+                ..Default::default()
+            }),
+            ..one_shot_test_services(None)
+        };
+        let store = reopen();
+        let original = store.ensure_issuer(ISSUER).unwrap();
+        store
+            .admit(ISSUER, original.installation_id(), &admission())
+            .unwrap();
+        store.seal_sign_out(ISSUER).unwrap();
+        let replacement = store.rotate_issuer(ISSUER).unwrap();
+        for (now, status) in [(100, Some(429)), (219, None), (220, Some(204))] {
+            let services = fixture();
+            let slot = services.refresh_slot(ORIGIN, "example").unwrap();
+            let _operation = slot.matrix_operation.lock().unwrap();
+            let calls = std::cell::Cell::new(0);
+            let pending = services
+                .replay_issuer_with(ISSUER, &slot, |intent, installation| {
+                    sign_out::replay(
+                        intent,
+                        installation,
+                        || now,
+                        || {
+                            assert!(status.is_some(), "grant lookup during cooldown");
+                            Ok(Some((
+                                Zeroizing::new("identity_fixture".into()),
+                                Some(format!("{}/_kodera/matrix/session", intent.binding.origin)),
+                            )))
+                        },
+                        |url, _, body| {
+                            assert!(url.ends_with("/sign-out"));
+                            assert_eq!(
+                                serde_json::from_str::<Value>(body).unwrap()["installation_id"],
+                                original.installation_id()
+                            );
+                            calls.set(calls.get() + 1);
+                            Ok(matrix_exchange::Response {
+                                status: status.expect("POST during cooldown"),
+                                retry_after: Some(120),
+                                oversized: false,
+                                body: Zeroizing::default(),
+                            })
+                        },
+                    )
+                })
+                .unwrap();
+            assert_eq!(calls.get(), usize::from(status.is_some()));
+            assert_eq!(pending, status != Some(204));
+            assert_eq!(reopen().blocked(ISSUER).unwrap(), pending);
+            let latest = reopen().load(ISSUER).unwrap().unwrap();
+            assert_eq!(latest.installation_id(), replacement.installation_id());
+            if pending {
+                assert_eq!(
+                    latest.sign_out_intents().next().unwrap().1.retry_not_before,
+                    220
+                );
+            } else {
+                assert!(latest.sign_out_intents().next().is_none());
+            }
+        }
+        assert!(store
+            .admit(ISSUER, replacement.installation_id(), &admission())
+            .unwrap());
+    }
+
+    #[test]
+    fn scoped_clear_cancels_fallback_admitted_before_its_worker_starts() {
+        use crate::gui::{DesktopWebViewBridge, INTERNAL_ASSET_ORIGIN};
+        let services = one_shot_test_services(None);
+        let mut bridge = DesktopWebViewBridge::new(false, None);
+        bridge.native_oidc = services.clone();
+        bridge.document_capability = Some("c".repeat(64));
+        let sender = format!("{INTERNAL_ASSET_ORIGIN}/index.html");
+        let frame = |command: &str, body: Value| {
+            format!(
+                "{}:0:{}:1\t{command}\n{body}",
+                "a".repeat(32),
+                "c".repeat(64)
+            )
+        };
+        let command = "desktop_matrix_remember_fallback";
+        let body = json!({
+            "command": command, "issuer":ISSUER, "subject":"alice",
+            "server_name":"chat.example.org","origin":"https://api.chat.example.org",
+            "device_id":"DESKTOP","access_token":"fallback_access_fixture","refresh_token":"fallback_refresh_fixture",
+        });
+        let mut queued = None;
+        bridge
+            .handle_ipc_request_with_native_dispatch(&sender, &frame(command, body), |task| {
+                queued = Some(task);
+                WebViewIpcOutcome {
+                    eval_scripts: vec![],
+                    window_action: None,
+                }
+            })
+            .unwrap();
+        let clear = "desktop_oidc_clear_session";
+        let result = bridge
+            .handle_ipc_request(
+                &sender,
+                &frame(
+                    clear,
+                    json!({"command":clear,"realm":"example","issuer_origin":ORIGIN}),
+                ),
+            )
+            .unwrap();
+        assert!(result.eval_scripts[0].contains("__KODERA_IPC_RESOLVE__(1, true,"));
+
+        let result = queued.unwrap().run();
+        assert!(result.eval_scripts[0].contains("matrix_cancelled"));
+        assert!(services
+            .matrix_lifecycle
+            .store
+            .load(ISSUER)
+            .unwrap()
+            .is_none());
     }
 
     #[test]

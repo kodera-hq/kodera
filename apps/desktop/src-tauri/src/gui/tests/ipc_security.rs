@@ -1245,7 +1245,7 @@ mod native_auth {
     }
 
     #[test]
-    fn scoped_clear_fences_only_its_grant_and_invalid_clears_do_not_cancel_requests() {
+    fn scoped_clear_fences_only_its_grant_and_invalid_clears_preserve_oidc_requests() {
         use std::sync::atomic::Ordering;
         let origin_a = "https://auth.kodera.io";
         let origin_b = "https://alternate.example.org";
@@ -1374,7 +1374,7 @@ mod native_auth {
             }
             assert_eq!(bridge.native_oidc.epoch.load(Ordering::SeqCst), 0);
             assert_eq!(bridge.native_oidc.revision.load(Ordering::SeqCst), 0);
-            assert_eq!(bridge.core_requests.epoch(), core_epoch);
+            assert_ne!(bridge.core_requests.epoch(), core_epoch);
             // Exercise both dispatch cancellation and a refresh that starts after dispatch,
             // with the same epoch and old grant, before the clear worker deletes it.
             let refresh_first = same_slot && !clear_before_read;
@@ -2170,43 +2170,46 @@ mod native_core_api {
     }
 
     #[test]
-    fn sign_out_retires_reserved_core_workers_and_fences_late_replies() {
-        let mut bridge = DesktopWebViewBridge::new(false, None);
-        bridge.document_capability = Some("c".repeat(64));
-        let origin = format!("{INTERNAL_ASSET_ORIGIN}/");
-        let mut reserved = None;
-        bridge
-            .handle_ipc_request_with_native_dispatch(
-                &origin,
-                &frame(
-                    "desktop_core_api_request",
-                    &payload("https://api.kodera.io/api/v1/me"),
-                ),
-                |task| {
-                    reserved = Some(task);
-                    WebViewIpcOutcome {
+    fn scoped_and_global_sign_out_retire_reserved_core_workers() {
+        for issuer in [None, Some("https://auth.kodera.io")] {
+            let mut bridge = DesktopWebViewBridge::new(false, None);
+            bridge.document_capability = Some("c".repeat(64));
+            let origin = format!("{INTERNAL_ASSET_ORIGIN}/");
+            let mut reserved = None;
+            bridge
+                .handle_ipc_request_with_native_dispatch(
+                    &origin,
+                    &frame(
+                        "desktop_core_api_request",
+                        &payload("https://api.kodera.io/api/v1/me"),
+                    ),
+                    |task| {
+                        reserved = Some(task);
+                        WebViewIpcOutcome {
+                            eval_scripts: vec![],
+                            window_action: None,
+                        }
+                    },
+                )
+                .unwrap();
+            let epoch = bridge.core_requests.epoch();
+            let mut clear = json!({"command":"desktop_oidc_clear_session","realm":"community"});
+            if let Some(issuer) = issuer {
+                clear["issuer_origin"] = json!(issuer);
+            }
+            bridge
+                .handle_ipc_request_with_native_dispatch(
+                    &origin,
+                    &frame("desktop_oidc_clear_session", &clear),
+                    |_| WebViewIpcOutcome {
                         eval_scripts: vec![],
                         window_action: None,
-                    }
-                },
-            )
-            .unwrap();
-        let epoch = bridge.core_requests.epoch();
-        bridge
-            .handle_ipc_request_with_native_dispatch(
-                &origin,
-                &frame(
-                    "desktop_oidc_clear_session",
-                    &json!({"command":"desktop_oidc_clear_session","realm":"community"}),
-                ),
-                |_| WebViewIpcOutcome {
-                    eval_scripts: vec![],
-                    window_action: None,
-                },
-            )
-            .unwrap();
-        assert_ne!(epoch, bridge.core_requests.epoch());
-        assert!(reserved.unwrap().run().eval_scripts.is_empty());
+                    },
+                )
+                .unwrap();
+            assert_ne!(epoch, bridge.core_requests.epoch());
+            assert!(reserved.unwrap().run().eval_scripts.is_empty());
+        }
     }
 
     #[test]

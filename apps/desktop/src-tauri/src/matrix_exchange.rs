@@ -513,7 +513,7 @@ fn retry_wait(
 ) -> Result<()> {
     runtime.hold(seconds, problem)?;
     let bound = seconds.saturating_mul(if jitter { 1200 } else { 1000 });
-    if spent.saturating_add(bound) > 75_000 {
+    if spent.saturating_add(bound) > 130_000 {
         return Err(problem);
     }
     *spent += bound;
@@ -525,7 +525,7 @@ fn secret_valid(raw: &str) -> bool {
 fn non_issuing_status(status: u16) -> bool {
     matches!(
         status,
-        300..=399 | 400 | 401 | 403 | 404 | 405 | 409 | 410 | 413 | 415 | 422 | 429 | 431
+        400 | 401 | 403 | 404 | 405 | 409 | 410 | 413 | 415 | 422 | 431
     )
 }
 
@@ -655,13 +655,13 @@ pub(crate) fn exchange_with_gate(
         if !runtime.current() {
             return Err("matrix_cancelled");
         }
+        let issuer_guard = runtime.reserve_issuer()?;
         let Some(id) = runtime.fresh_exchange_id(request)? else {
             return Ok(Outcome::Unavailable);
         };
         if !secret_valid(&id) {
             return Err("matrix_unauthenticated");
         }
-        let issuer_guard = runtime.reserve_issuer()?;
         let mut admission = None;
         let mut sent = false;
         let response = runtime.post_exchange(
@@ -711,14 +711,15 @@ pub(crate) fn exchange_with_gate(
             .retry_after
             .filter(|seconds| response.status != 200 && *seconds > 75)
         {
-            runtime.hold(
-                seconds,
-                if response.status == 429 {
-                    "matrix_rate_limited"
-                } else {
-                    "matrix_retry_later"
-                },
-            )?;
+            let problem = if response.status == 429 {
+                "matrix_rate_limited"
+            } else {
+                "matrix_retry_later"
+            };
+            runtime.hold(seconds, problem)?;
+            if matches!(response.status, 409 | 429 | 502..=504) {
+                return Err(problem);
+            }
         }
         if !matches!(response.status, 502..=504) {
             unavailable = 0;
@@ -805,7 +806,7 @@ pub(crate) fn exchange_with_gate(
                     response
                         .retry_after
                         .unwrap_or(15)
-                        .max(15 << (unavailable - 1)),
+                        .max((15u64 << (unavailable - 1)).min(60)),
                     true,
                     &mut spent,
                     "matrix_retry_later",
@@ -1166,7 +1167,10 @@ pub(crate) mod http {
         let response = parse_response(raw, overflow);
         if !success && !overflow {
             if let Ok(response) = &response {
-                if non_issuing_status(response.status) {
+                // These headers still guide fallback or backoff when the body was truncated.
+                // Admission retention is classified separately.
+                if non_issuing_status(response.status) || matches!(response.status, 300..=399 | 429)
+                {
                     return Ok(Response {
                         status: response.status,
                         retry_after: response.retry_after,
@@ -1228,6 +1232,10 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         collections::VecDeque,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
     };
     const SERVER: &str = "chat.example.org";
     const URL: &str = "https://api.chat.example.org/_kodera/matrix/session";
@@ -1261,7 +1269,9 @@ mod tests {
     type PostedRequest = (String, Zeroizing<String>, Zeroizing<String>);
     #[derive(Default)]
     struct Fake {
-        reservation: Mutex<()>,
+        reservation: Arc<Mutex<()>>,
+        before_reserve: Option<Box<dyn Fn()>>,
+        advertised: Option<Arc<AtomicBool>>,
         responses: RefCell<VecDeque<Response>>,
         issued: Cell<usize>,
         checks: Cell<usize>,
@@ -1302,6 +1312,9 @@ mod tests {
     }
     impl Runtime for Fake {
         fn reserve_issuer(&self) -> Result<impl Drop> {
+            if let Some(before) = &self.before_reserve {
+                before();
+            }
             self.reservation.lock().map_err(|_| "matrix_storage")
         }
 
@@ -1323,7 +1336,12 @@ mod tests {
         }
         fn fresh_exchange_id(&self, request: &Request<'_>) -> Result<Option<Zeroizing<String>>> {
             let id = self.fresh_id(request.subject)?;
-            Ok((self.withdraw_after.get() != Some(self.issued.get())).then_some(id))
+            Ok((self.withdraw_after.get() != Some(self.issued.get())
+                && self
+                    .advertised
+                    .as_ref()
+                    .is_none_or(|value| value.load(Ordering::SeqCst)))
+            .then_some(id))
         }
         fn post(&self, url: &str, bearer: Option<&str>, body: &str) -> Result<Response> {
             self.posts.borrow_mut().push((
@@ -1391,6 +1409,17 @@ mod tests {
                 "{status}"
             );
         }
+        for status in [302, 429] {
+            let store = crate::keychain::test_exchange_store();
+            let fake = Fake::statuses(&[status]);
+            let _ = exchange_with_gate(true, &request(), &fake, &store);
+            assert!(store.seal_sign_out(ISSUER).unwrap(), "{status}");
+            assert_eq!(
+                store.load(ISSUER).unwrap().unwrap().intents().len(),
+                1,
+                "{status}"
+            );
+        }
         let store = crate::keychain::test_exchange_store();
         let fake = Fake::statuses(&[503, 401, 401]);
         assert!(matches!(
@@ -1406,6 +1435,46 @@ mod tests {
             "https://api.chat.example.org"
         );
         assert!(sealed.intents()[0].access().is_none());
+    }
+
+    #[test]
+    fn waiting_exchange_checks_core_after_reserving_its_issuer() {
+        let reservation = Arc::new(Mutex::new(()));
+        let advertised = Arc::new(AtomicBool::new(true));
+        let (ready, waiting) = mpsc::channel();
+        let (start, proceed) = mpsc::channel();
+        let (contended, observed) = mpsc::channel();
+        let worker_reservation = reservation.clone();
+        let worker_advertised = advertised.clone();
+        let worker = std::thread::spawn(move || {
+            let calls = Cell::new(0);
+            let observed_reservation = worker_reservation.clone();
+            let fake = Fake {
+                reservation: worker_reservation,
+                advertised: Some(worker_advertised),
+                before_reserve: Some(Box::new(move || {
+                    if calls.replace(calls.get() + 1) == 1 {
+                        ready.send(()).unwrap();
+                        proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+                        assert!(matches!(
+                            observed_reservation.try_lock(),
+                            Err(std::sync::TryLockError::WouldBlock)
+                        ));
+                        contended.send(()).unwrap();
+                    }
+                })),
+                ..Fake::statuses(&[200])
+            };
+            assert!(matches!(fake.run(), Ok(Outcome::Unavailable)));
+            assert!(fake.posts.borrow().is_empty());
+        });
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        let held = reservation.lock().unwrap();
+        start.send(()).unwrap();
+        observed.recv_timeout(Duration::from_secs(3)).unwrap();
+        advertised.store(false, Ordering::SeqCst);
+        drop(held);
+        worker.join().unwrap();
     }
 
     #[test]
@@ -1597,12 +1666,16 @@ mod tests {
     fn unavailable_backoff_is_bounded_and_account_not_ready_budget_is_cumulative() {
         for status in [502, 503, 504] {
             let fake = Fake::statuses(&[status, status, status, status]);
-            assert!(matches!(fake.run(), Err("matrix_retry_later")));
-            assert_eq!(*fake.waits.borrow(), [(15, true), (30, true)]);
-            assert_eq!(fake.issued.get(), 3);
-            assert!(matches!(fake.run(), Err("matrix_retry_later")));
-            assert_eq!(fake.issued.get(), 3);
+            assert!(matches!(fake.run(), Ok(Outcome::Unavailable)));
+            assert_eq!(*fake.waits.borrow(), [(15, true), (30, true), (60, true)]);
+            assert_eq!(fake.posts.borrow().len(), 4);
+            assert_eq!(fake.issued.get(), 4);
         }
+        let fake = Fake::statuses(&[503, 503, 503, 503]);
+        fake.responses.borrow_mut()[0].retry_after = Some(75);
+        assert!(matches!(fake.run(), Err("matrix_retry_later")));
+        assert_eq!(*fake.waits.borrow(), [(75, true), (30, true)]);
+        assert_eq!(fake.posts.borrow().len(), 3);
         let fake = Fake::statuses(&[503, 409, 503, 200]);
         fake.responses.borrow_mut()[1].retry_after = Some(9);
         assert!(matches!(fake.run(), Ok(Outcome::Ready(_))));
@@ -1621,12 +1694,12 @@ mod tests {
             (429, "matrix_rate_limited"),
         ] {
             let fake = Fake::statuses(&[status, 200]);
-            fake.responses.borrow_mut()[0].retry_after = Some(86400);
+            fake.responses.borrow_mut()[0].retry_after = Some(76);
             assert!(matches!(fake.run(), Err(e) if e == error));
             assert!(fake.waits.borrow().is_empty());
             assert!(matches!(fake.run(), Err(e) if e == error));
             assert_eq!(fake.posts.borrow().len(), 1);
-            fake.clock.set(86400);
+            fake.clock.set(76);
             assert!(matches!(fake.run(), Ok(Outcome::Ready(_))));
             assert_eq!(fake.posts.borrow().len(), 2);
         }

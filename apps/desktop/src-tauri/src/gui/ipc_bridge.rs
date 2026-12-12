@@ -731,7 +731,7 @@ impl DesktopWebViewBridge {
                     .flatten();
                 let global_clear = cmd_raw == "desktop_oidc_clear_session"
                     && self.native_oidc.prepare_clear_session(json_body) == Ok(true);
-                if global_clear {
+                if cmd_raw == "desktop_oidc_clear_session" {
                     self.core_requests.abort_all();
                 }
                 if cmd_raw == "desktop_oidc_exchange_loopback" || global_clear {
@@ -743,13 +743,19 @@ impl DesktopWebViewBridge {
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     self.native_oidc.prune_idle_refresh_slots();
                 }
-                let interactive_slot = if cmd_raw == "desktop_oidc_exchange_loopback" {
-                    self.native_oidc.admit_interactive_slot(json_body)
-                } else {
-                    None
+                let issuer_slot = match cmd_raw {
+                    "desktop_oidc_exchange_loopback" => {
+                        self.native_oidc.admit_interactive_slot(json_body)
+                    }
+                    "desktop_matrix_remember_fallback"
+                    | "desktop_matrix_refresh_fallback"
+                    | "desktop_matrix_exchange_session" => {
+                        self.native_oidc.admit_matrix_slot(json_body)
+                    }
+                    _ => None,
                 };
                 return Ok(dispatch(NativeIpcTask::Oidc(NativeOidcTask {
-                    interactive_slot,
+                    issuer_slot,
                     clear_fence,
                     services: self.native_oidc.clone(),
                     policy: self.policy.clone(),

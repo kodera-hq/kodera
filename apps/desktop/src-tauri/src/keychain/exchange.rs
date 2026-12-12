@@ -94,8 +94,17 @@ pub struct IssuerExchangeEntry {
     sessions: Vec<ExchangeMatrixSession>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     admissions: Vec<MatrixSignOutIntent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired_installations: Vec<RetiredInstallation>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     retired: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredInstallation {
+    installation_id: ExchangeSecret,
+    intents: Vec<MatrixSignOutIntent>,
 }
 macro_rules! redacted {
     ($($t:ty),+) => {$(
@@ -297,6 +306,7 @@ impl IssuerExchangeEntry {
             installation_id: ExchangeSecret(RedactedSessionSecret::new(&id)?),
             sessions: Vec::new(),
             admissions: Vec::new(),
+            retired_installations: Vec::new(),
             retired: false,
         })
     }
@@ -309,6 +319,23 @@ impl IssuerExchangeEntry {
         } else {
             &[]
         }
+    }
+    pub(crate) fn sign_out_intents(&self) -> impl Iterator<Item = (&str, &MatrixSignOutIntent)> {
+        self.intents()
+            .iter()
+            .map(|intent| (self.installation_id(), intent))
+            .chain(self.retired_installations.iter().flat_map(|installation| {
+                installation.intents.iter().map(|intent| {
+                    (
+                        installation.installation_id.0.expose_for_keychain_write(),
+                        intent,
+                    )
+                })
+            }))
+    }
+
+    fn sign_out_pending(&self) -> bool {
+        self.retired || !self.retired_installations.is_empty()
     }
     pub fn installation_id(&self) -> &str {
         self.installation_id.0.expose_for_keychain_write()
@@ -354,6 +381,20 @@ impl IssuerExchangeEntry {
         }
         for intent in &self.admissions {
             intent.validate()?;
+        }
+        let mut installations = std::collections::BTreeSet::from([self.installation_id()]);
+        for retired in &self.retired_installations {
+            let id = retired.installation_id.0.expose_for_keychain_write();
+            if !installation_valid(id)
+                || !installations.insert(id)
+                || retired.intents.is_empty()
+                || retired.intents.len() > MAX_KEYCHAIN_SLOTS_PER_ORG
+            {
+                return Err(KeychainError::InvalidInstallation);
+            }
+            for intent in &retired.intents {
+                intent.validate()?;
+            }
         }
         let mut keys = std::collections::BTreeSet::new();
         for session in &self.sessions {
@@ -499,7 +540,8 @@ impl IssuerExchangeStore {
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
         let fingerprint = self.backend.machine_fingerprint()?;
-        let entry = IssuerExchangeEntry::new(&issuer, fingerprint.clone())?;
+        let mut entry = IssuerExchangeEntry::new(&issuer, fingerprint.clone())?;
+        self.preserve_retired_installations(&issuer, &fingerprint, &mut entry)?;
         self.write(&issuer, &fingerprint, &entry)?;
         Ok(entry)
     }

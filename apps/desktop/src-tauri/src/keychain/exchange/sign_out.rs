@@ -1,7 +1,44 @@
 use super::*;
 
 const ISSUER_INDEX: &str = "kodera:desktop:exchange-issuer-index:v1";
-type IssuerIndex = BTreeMap<String, bool>;
+type IssuerIndex = BTreeMap<String, IssuerStatus>;
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(untagged)]
+enum IssuerStatus {
+    Tracked(bool),
+    Refusal {
+        seal_required: bool,
+        oidc_retire_pending: bool,
+    },
+}
+
+impl IssuerStatus {
+    fn blocked(self) -> bool {
+        !matches!(self, Self::Tracked(false))
+    }
+
+    fn seal_required(self) -> bool {
+        matches!(
+            self,
+            Self::Tracked(true)
+                | Self::Refusal {
+                    seal_required: true,
+                    ..
+                }
+        )
+    }
+
+    fn oidc_retire_pending(self) -> bool {
+        matches!(
+            self,
+            Self::Refusal {
+                oidc_retire_pending: true,
+                ..
+            }
+        )
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 struct LocalIssuerIndex {
@@ -66,6 +103,8 @@ pub(crate) struct MatrixSignOutIntent {
     refresh: Option<ExchangeSecret>,
     #[serde(rename = "r", default, skip_serializing_if = "ReplayState::is_initial")]
     pub state: ReplayState,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub retry_not_before: u64,
 }
 redacted!(MatrixSignOutIntent);
 
@@ -76,6 +115,7 @@ impl MatrixSignOutIntent {
             access: None,
             refresh: None,
             state,
+            retry_not_before: 0,
         }
     }
     pub fn access(&self) -> Option<&str> {
@@ -173,11 +213,15 @@ impl IssuerExchangeStore {
         self.backend.write(ISSUER_INDEX, fingerprint, &data)
     }
 
-    pub(crate) fn issuers(&self) -> Result<IssuerIndex, KeychainError> {
+    pub(crate) fn issuers(&self) -> Result<BTreeMap<String, bool>, KeychainError> {
         let _guard = EXCHANGE_IO
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
-        self.index(&self.backend.machine_fingerprint()?)
+        Ok(self
+            .index(&self.backend.machine_fingerprint()?)?
+            .into_iter()
+            .map(|(issuer, status)| (issuer, status.blocked()))
+            .collect())
     }
 
     pub(crate) fn blocked(&self, issuer: &str) -> Result<bool, KeychainError> {
@@ -185,8 +229,13 @@ impl IssuerExchangeStore {
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
         let fingerprint = self.backend.machine_fingerprint()?;
-        Ok(self.index(&fingerprint)?.get(issuer) == Some(&true)
-            || self.read(issuer, &fingerprint)?.is_some_and(|e| e.retired))
+        Ok(self
+            .index(&fingerprint)?
+            .get(issuer)
+            .is_some_and(|status| status.blocked())
+            || self
+                .read(issuer, &fingerprint)?
+                .is_some_and(|entry| entry.sign_out_pending()))
     }
 
     /// The caller serializes the whole send and response classification against issuer retirement.
@@ -202,17 +251,17 @@ impl IssuerExchangeStore {
             .map_err(|_| KeychainError::BackendFailure)?;
         let fingerprint = self.backend.machine_fingerprint()?;
         let mut index = self.index(&fingerprint)?;
-        if index.get(issuer) == Some(&true) {
+        if index.get(issuer).is_some_and(|status| status.blocked()) {
             return Err(KeychainError::InvalidInstallation);
         }
         let mut entry = self
             .read(issuer, &fingerprint)?
             .ok_or(KeychainError::InvalidInstallation)?;
-        if entry.retired || installation != entry.installation_id() {
+        if entry.sign_out_pending() || installation != entry.installation_id() {
             return Err(KeychainError::InvalidInstallation);
         }
         if !index.contains_key(issuer) {
-            index.insert(issuer.to_owned(), false);
+            index.insert(issuer.to_owned(), IssuerStatus::Tracked(false));
             self.write_index(&fingerprint, &index)?;
         }
         if entry
@@ -299,14 +348,30 @@ impl IssuerExchangeStore {
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
         let fingerprint = self.backend.machine_fingerprint()?;
-        let mut index = self.index(&fingerprint)?;
         let Some(mut entry) = self.read(issuer, &fingerprint)? else {
             return Ok(false);
         };
+        let mut index = self.index(&fingerprint)?;
+        // Record both obligations before rewriting the entry or touching the active grant.
+        index.insert(
+            issuer.into(),
+            IssuerStatus::Refusal {
+                seal_required: !entry.retired,
+                oidc_retire_pending: true,
+            },
+        );
+        self.write_index(&fingerprint, &index)?;
+        self.seal_entry(issuer, &fingerprint, &mut entry)?;
+        Ok(true)
+    }
+
+    fn seal_entry(
+        &self,
+        issuer: &str,
+        fingerprint: &str,
+        entry: &mut IssuerExchangeEntry,
+    ) -> Result<(), KeychainError> {
         if !entry.retired {
-            // If rewriting the credential item fails, the issuer-wide refusal survives restart.
-            index.insert(issuer.into(), true);
-            self.write_index(&fingerprint, &index)?;
             for session in entry.sessions.drain(..) {
                 archive_session(&mut entry.admissions, &session);
             }
@@ -314,9 +379,97 @@ impl IssuerExchangeStore {
                 intent.refresh = None;
             }
             entry.retired = true;
-            self.write(issuer, &fingerprint, &entry)?;
+            self.write(issuer, fingerprint, entry)?;
         }
-        Ok(true)
+        Ok(())
+    }
+
+    pub(crate) fn resume_sign_out(&self, issuer: &str) -> Result<(), KeychainError> {
+        let _guard = EXCHANGE_IO
+            .lock()
+            .map_err(|_| KeychainError::BackendFailure)?;
+        let fingerprint = self.backend.machine_fingerprint()?;
+        if self
+            .index(&fingerprint)?
+            .get(issuer)
+            .is_some_and(|status| status.seal_required())
+        {
+            if let Some(mut entry) = self.read(issuer, &fingerprint)? {
+                self.seal_entry(issuer, &fingerprint, &mut entry)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn oidc_retire_pending(&self, issuer: &str) -> Result<bool, KeychainError> {
+        let _guard = EXCHANGE_IO
+            .lock()
+            .map_err(|_| KeychainError::BackendFailure)?;
+        let fingerprint = self.backend.machine_fingerprint()?;
+        Ok(self
+            .index(&fingerprint)?
+            .get(issuer)
+            .is_some_and(|status| status.oidc_retire_pending()))
+    }
+
+    pub(crate) fn finish_oidc_retirement(&self, issuer: &str) -> Result<(), KeychainError> {
+        let _guard = EXCHANGE_IO
+            .lock()
+            .map_err(|_| KeychainError::BackendFailure)?;
+        let fingerprint = self.backend.machine_fingerprint()?;
+        let mut index = self.index(&fingerprint)?;
+        if let Some(IssuerStatus::Refusal {
+            oidc_retire_pending,
+            ..
+        }) = index.get_mut(issuer)
+        {
+            if *oidc_retire_pending {
+                *oidc_retire_pending = false;
+                self.write_index(&fingerprint, &index)?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(super) fn preserve_retired_installations(
+        &self,
+        issuer: &str,
+        fingerprint: &str,
+        replacement: &mut IssuerExchangeEntry,
+    ) -> Result<(), KeychainError> {
+        let mut index = self.index(fingerprint)?;
+        let status = index
+            .get(issuer)
+            .copied()
+            .unwrap_or(IssuerStatus::Tracked(false));
+        if let Some(mut previous) = self.read(issuer, fingerprint)? {
+            if status.seal_required() {
+                self.seal_entry(issuer, fingerprint, &mut previous)?;
+            }
+            replacement.retired_installations = std::mem::take(&mut previous.retired_installations);
+            if !previous.admissions.is_empty() {
+                for intent in &mut previous.admissions {
+                    intent.refresh = None;
+                }
+                replacement.retired_installations.push(RetiredInstallation {
+                    installation_id: previous.installation_id.clone(),
+                    intents: std::mem::take(&mut previous.admissions),
+                });
+            }
+        }
+        if status.seal_required() || (!status.blocked() && replacement.sign_out_pending()) {
+            // The old entry already holds any interrupted seal. Replay must leave the new
+            // installation active even if the old entry had no remaining intents.
+            index.insert(
+                issuer.into(),
+                IssuerStatus::Refusal {
+                    seal_required: false,
+                    oidc_retire_pending: status.oidc_retire_pending(),
+                },
+            );
+            self.write_index(fingerprint, &index)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn archive_ended_session(
@@ -369,11 +522,11 @@ impl IssuerExchangeStore {
         let mut entry = self
             .read(issuer, &fingerprint)?
             .ok_or(KeychainError::InvalidInstallation)?;
-        if entry.retired || index.get(issuer) == Some(&true) {
+        if entry.sign_out_pending() || index.get(issuer).is_some_and(|status| status.blocked()) {
             return Err(KeychainError::InvalidInstallation);
         }
         if !index.contains_key(issuer) {
-            index.insert(issuer.to_owned(), false);
+            index.insert(issuer.to_owned(), IssuerStatus::Tracked(false));
             self.write_index(&fingerprint, &index)?;
         }
         entry.admissions.retain(|v| v.binding != intent.binding);
@@ -384,19 +537,31 @@ impl IssuerExchangeStore {
     pub(crate) fn update_intent(
         &self,
         issuer: &str,
+        installation: &str,
         binding: &IntentBinding,
-        state: Option<ReplayState>,
+        progress: Option<(ReplayState, u64)>,
     ) -> Result<(), KeychainError> {
         self.update(issuer, |entry| {
-            if !entry.retired {
-                return Err(KeychainError::InvalidInstallation);
-            }
-            if let Some(state) = state {
-                if let Some(intent) = entry.admissions.iter_mut().find(|v| v.binding == *binding) {
+            let intents = if entry.retired && installation == entry.installation_id() {
+                &mut entry.admissions
+            } else {
+                &mut entry
+                    .retired_installations
+                    .iter_mut()
+                    .find(|row| row.installation_id.0.expose_for_keychain_write() == installation)
+                    .ok_or(KeychainError::InvalidInstallation)?
+                    .intents
+            };
+            if let Some((state, retry_not_before)) = progress {
+                if let Some(intent) = intents.iter_mut().find(|v| v.binding == *binding) {
                     intent.state = state;
+                    intent.retry_not_before = retry_not_before;
                 }
             } else {
-                entry.admissions.retain(|v| v.binding != *binding);
+                intents.retain(|v| v.binding != *binding);
+                entry
+                    .retired_installations
+                    .retain(|row| !row.intents.is_empty());
             }
             Ok(())
         })
@@ -408,9 +573,25 @@ impl IssuerExchangeStore {
             .map_err(|_| KeychainError::BackendFailure)?;
         let fingerprint = self.backend.machine_fingerprint()?;
         let mut index = self.index(&fingerprint)?;
+        let status = index
+            .get(issuer)
+            .copied()
+            .unwrap_or(IssuerStatus::Tracked(false));
+        if status.oidc_retire_pending() {
+            return Err(KeychainError::InvalidInstallation);
+        }
         if let Some(entry) = self.read(issuer, &fingerprint)? {
-            if !entry.retired || !entry.admissions.is_empty() {
+            if entry.sign_out_intents().next().is_some()
+                || (!entry.retired && status.seal_required())
+            {
                 return Err(KeychainError::InvalidInstallation);
+            }
+            if !entry.retired {
+                if status.blocked() {
+                    index.insert(issuer.into(), IssuerStatus::Tracked(false));
+                    self.write_index(&fingerprint, &index)?;
+                }
+                return Ok(());
             }
             self.backend.delete(issuer, &fingerprint)?;
         }
