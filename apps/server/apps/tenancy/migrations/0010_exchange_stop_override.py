@@ -8,6 +8,8 @@ behind it.
 The deployed API role never holds UPDATE on the override columns. It clears a void override only
 through one definer function, whose predicate repeats the service's, and a trigger refuses a row
 that is created already overridden, since the role's INSERT on the table covers every column.
+The same statement that clears a void override also resets the stop interval, so a standalone call
+can never leave a stop recorded before the override to confirm without its floor.
 """
 
 from django.db import migrations, models
@@ -22,7 +24,8 @@ LANGUAGE sql SECURITY DEFINER SET search_path = pg_catalog, public, pg_temp AS $
 UPDATE public.tenancy_tenant
 SET matrix_session_exchange_stop_override_at = NULL,
     matrix_session_exchange_stop_override_by = NULL,
-    matrix_session_exchange_stop_override_reason = NULL
+    matrix_session_exchange_stop_override_reason = NULL,
+    matrix_session_exchange_stopped_at = NULL
 WHERE id = p_tenant_id
   AND matrix_session_exchange_stop_override_at IS NOT NULL
   AND (

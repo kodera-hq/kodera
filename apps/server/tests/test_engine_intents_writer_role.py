@@ -312,6 +312,75 @@ def test_configured_api_role_voids_a_stop_override_through_the_definer_function(
         transaction.set_rollback(True)
 
 
+@pytest.mark.parametrize("out_of_order", [False, True])
+def test_configured_api_role_voids_an_override_on_a_receipt_between_disable_and_override(
+    configured_api_role, org, out_of_order
+):
+    from django.db import transaction
+    from test_matrix_exchange_eligibility import OPERATOR_ID, at, override_fields, report, tenant
+
+    row = tenant(org.organisation, "alpine", matrix_session_exchange_disabled_at=at(0))
+    Tenant.objects.filter(pk=row.pk).update(
+        matrix_session_exchange_stop_override_at=at(1),
+        matrix_session_exchange_stop_override_by=OPERATOR_ID,
+        matrix_session_exchange_stop_override_reason="agent host lost",
+    )
+    with transaction.atomic():
+        configured_api_role()
+        with acting_as("kodera_api"):
+            if out_of_order:
+                report(row, at(0, 45), serving=False)
+            # Before the override but after the disable: only the disable arm voids it.
+            report(row, at(0, 30), serving=True)
+            assert override_fields(row) == (None, None, None)
+            assert row.matrix_session_exchange_stopped_at is None
+            # Without an override to void, the function leaves an active stop interval alone.
+            report(row, at(2), serving=False)
+            row.refresh_from_db()
+            assert row.matrix_session_exchange_stopped_at == at(2)
+            with connection.cursor() as cursor:
+                cursor.execute(
+                    "SELECT public.tenancy_clear_exchange_stop_override(%s, %s)", [row.pk, at(3)]
+                )
+            row.refresh_from_db()
+            assert row.matrix_session_exchange_stopped_at == at(2)
+        transaction.set_rollback(True)
+
+
+@pytest.mark.parametrize("received_at", [(16,), (0, 30)])
+def test_a_standalone_definer_call_cannot_confirm_a_stop_from_before_the_override(
+    configured_api_role, org, received_at
+):
+    from django.db import transaction
+    from test_matrix_exchange_eligibility import OPERATOR_ID, at, override_fields, tenant
+
+    from apps.tenancy import matrix_exchange
+
+    row = tenant(org.organisation, "alpine", matrix_session_exchange_disabled_at=at(0))
+    Tenant.objects.filter(pk=row.pk).update(
+        matrix_session_exchange_stopped_at=at(1),
+        matrix_session_exchange_socket_serving=False,
+        matrix_session_exchange_reported_at=at(14),
+        matrix_session_exchange_stop_override_at=at(15),
+        matrix_session_exchange_stop_override_by=OPERATOR_ID,
+        matrix_session_exchange_stop_override_reason="agent host lost",
+    )
+    row.refresh_from_db()
+    assert matrix_exchange._confirmed_stopped(row, at(16)) is False
+    with transaction.atomic():
+        configured_api_role()
+        with acting_as("kodera_api"), connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT public.tenancy_clear_exchange_stop_override(%s, %s)",
+                [row.pk, at(*received_at)],
+            )
+        assert override_fields(row) == (None, None, None)
+        # Had the stop from before the override survived, it would confirm at once.
+        assert row.matrix_session_exchange_stopped_at is None
+        assert matrix_exchange._confirmed_stopped(row, at(16)) is False
+        transaction.set_rollback(True)
+
+
 def test_configured_api_role_cannot_write_a_stop_override_directly(configured_api_role, org):
     from django.db import IntegrityError, transaction
     from test_matrix_exchange_eligibility import OPERATOR_ID, at, tenant

@@ -253,7 +253,8 @@ def record_exchange_status(
     # A serving receipt at or after the disable or the override proves the agent was still up, so
     # an operator's stop override no longer stands. One from before both leaves it in place. The
     # API role holds no UPDATE on the override, so a definer function with the same predicate
-    # clears it.
+    # clears it, and resets the stop interval in the same statement so no stop recorded before
+    # the override can confirm without its floor.
     if (
         socket_serving
         and override_at is not None
