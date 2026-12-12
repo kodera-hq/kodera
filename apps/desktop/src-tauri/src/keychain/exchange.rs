@@ -48,11 +48,35 @@ mod secret_wire {
 #[serde(deny_unknown_fields)]
 pub struct ExchangeMatrixSession {
     server_name: String,
+    // Older entries can be read but cannot renew until a new exchange binds the origin.
+    #[serde(
+        default,
+        rename = "origin",
+        deserialize_with = "deserialize_homeserver_origin",
+        skip_serializing_if = "Option::is_none"
+    )]
+    homeserver_origin: Option<String>,
     user_id: String,
     device_id: String,
     installation_id: ExchangeSecret,
     access_token: ExchangeSecret,
     refresh_token: ExchangeSecret,
+}
+
+fn deserialize_homeserver_origin<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Origin {
+        Name(String),
+        Invalid(serde::de::IgnoredAny),
+    }
+    // Preserve the distinction between an older entry and a malformed origin for validation.
+    Ok(Some(match Origin::deserialize(deserializer)? {
+        Origin::Name(origin) => origin,
+        Origin::Invalid(_) => String::new(),
+    }))
 }
 
 /// One atomic local item; removing or rotating it retires every session with its installation.
@@ -129,9 +153,20 @@ fn installation_encode(bytes: &[u8]) -> Zeroizing<String> {
     }
     output
 }
+pub(crate) fn valid_homeserver_origin(origin: &str, server: &str) -> bool {
+    origin.strip_prefix("https://").is_some_and(|host| {
+        validate_docs_host(host).is_ok()
+            && (host == server
+                || host
+                    .strip_suffix(server)
+                    .is_some_and(|prefix| prefix.ends_with('.')))
+    })
+}
+
 impl ExchangeMatrixSession {
     pub fn new(
         server: &str,
+        origin: &str,
         user: &str,
         device: &str,
         installation: &str,
@@ -146,6 +181,7 @@ impl ExchangeMatrixSession {
         }
         let value = Self {
             server_name: server.into(),
+            homeserver_origin: Some(origin.into()),
             user_id: user.into(),
             device_id: device.into(),
             installation_id: ExchangeSecret(RedactedSessionSecret::new(installation)?),
@@ -158,6 +194,12 @@ impl ExchangeMatrixSession {
     fn validate(&self, installation: &str, issuer: &str) -> Result<(), KeychainError> {
         validate_docs_host(&self.server_name)
             .map_err(|_| KeychainError::InvalidHomeserverDomain)?;
+        if self
+            .homeserver_origin()
+            .is_some_and(|origin| !valid_homeserver_origin(origin, &self.server_name))
+        {
+            return Err(KeychainError::InvalidHomeserverDomain);
+        }
         if parse_canonical_matrix_user_id(&self.user_id)?.1 != self.server_name {
             return Err(KeychainError::InvalidMatrixUserId);
         }
@@ -180,9 +222,15 @@ impl ExchangeMatrixSession {
             &self.installation_id,
         ] {
             let needle = Zeroizing::new(secret.0.expose_for_keychain_write().to_ascii_lowercase());
-            if [issuer, &self.server_name, &self.user_id, &self.device_id]
-                .iter()
-                .any(|v| Zeroizing::new(v.to_ascii_lowercase()).contains(needle.as_str()))
+            if [
+                issuer,
+                &self.server_name,
+                self.homeserver_origin().unwrap_or_default(),
+                &self.user_id,
+                &self.device_id,
+            ]
+            .iter()
+            .any(|v| Zeroizing::new(v.to_ascii_lowercase()).contains(needle.as_str()))
             {
                 return Err(KeychainError::SecretLeakedInMetadata);
             }
@@ -191,6 +239,9 @@ impl ExchangeMatrixSession {
     }
     pub fn server_name(&self) -> &str {
         &self.server_name
+    }
+    pub(crate) fn homeserver_origin(&self) -> Option<&str> {
+        self.homeserver_origin.as_deref()
     }
     pub fn user_id(&self) -> &str {
         &self.user_id
@@ -239,6 +290,7 @@ impl IssuerExchangeEntry {
             .chain(self.sessions.iter().flat_map(|s| {
                 [
                     s.server_name.as_str(),
+                    s.homeserver_origin().unwrap_or_default(),
                     s.user_id.as_str(),
                     s.device_id.as_str(),
                 ]
@@ -414,6 +466,7 @@ impl Default for IssuerExchangeStore {
 impl Drop for ExchangeMatrixSession {
     fn drop(&mut self) {
         self.server_name.zeroize();
+        self.homeserver_origin.zeroize();
         self.user_id.zeroize();
         self.device_id.zeroize();
     }

@@ -84,13 +84,13 @@ export interface MatrixRefreshOptions {
   hardUnknownToken?: boolean
 }
 const exchangeTargets = new Map<string, DesktopMatrixExchangeTarget | undefined>()
-let exchangeTargetVersion = 0
+const exchangeTargetVersions = new Map<string, number>()
 /** Updated from the latest Core tenant record, including withdrawal. */
 export function updateDesktopMatrixExchangeTarget(
   serverName: string,
   target: DesktopMatrixExchangeTarget | undefined
 ): void {
-  exchangeTargetVersion += 1
+  exchangeTargetVersions.set(serverName, (exchangeTargetVersions.get(serverName) ?? 0) + 1)
   exchangeTargets.set(
     serverName,
     target !== undefined &&
@@ -203,9 +203,13 @@ export function subscribeMatrixSession(listener: () => void): () => void {
 }
 
 export function registerMatrixSession(session: MatrixSession, onClear?: () => void): void {
+  installMatrixSession(session, {}, onClear)
+}
+
+function installMatrixSession(session: MatrixSession, stamp: object, onClear?: () => void): void {
   sessionGeneration += 1
   registrationRevision += 1
-  registrationStamp = {}
+  registrationStamp = stamp
   activeSession = session
   activeSessionStop = onClear
   publishMatrixSession()
@@ -345,125 +349,117 @@ export async function signInToMatrixDesktop(
   let origin = homeserverOrigin(baseUrl)
   const generation = sessionGeneration
   if (isDesktopBundledOrigin() && exchangeTarget !== undefined) {
-    updateDesktopMatrixExchangeTarget(exchangeTarget.serverName, exchangeTarget)
-    const hostSession = async (refresh = false, renewal = false) => {
-      const target = exchangeTargets.get(exchangeTarget.serverName)
-      const targetOrigin =
-        target && matrixExchangeOrigin(target.matrixSessionExchangeUrl, target.serverName)
-      const targetVersion = exchangeTargetVersion
-      const stamp = registrationStamp
-      const captured = activeSession
-      const refuse = (): never => {
-        if (
-          captured !== undefined &&
-          activeSession === captured &&
-          registrationStamp === stamp &&
-          captured.userId === `@${expectedSub}:${exchangeTarget.serverName}`
-        )
-          clearMatrixSession()
-        throw renewal ? new RefreshRefused() : new MatrixSignInFailed('refused')
+    const { serverName, issuer } = exchangeTarget
+    updateDesktopMatrixExchangeTarget(serverName, exchangeTarget)
+    const captureTarget = () => {
+      const target = exchangeTargets.get(serverName)
+      if (target === undefined || target.issuer !== issuer) return undefined
+      const targetOrigin = matrixExchangeOrigin(target.matrixSessionExchangeUrl, serverName)
+      if (targetOrigin === undefined) return undefined
+      const targetVersion = exchangeTargetVersions.get(serverName) ?? 0
+      return {
+        target,
+        targetOrigin,
+        current: () => {
+          const latest = exchangeTargets.get(serverName)
+          return (
+            latest?.issuer === issuer &&
+            latest.matrixSessionExchangeUrl === target.matrixSessionExchangeUrl &&
+            (exchangeTargetVersions.get(serverName) ?? 0) === targetVersion
+          )
+        },
       }
-      if (
-        target === undefined ||
-        target.issuer !== exchangeTarget.issuer ||
-        targetOrigin === undefined
-      )
-        return refuse()
+    }
+    const hostSession = async (
+      binding: NonNullable<ReturnType<typeof captureTarget>>,
+      refresh: boolean,
+      current: () => boolean,
+      endSession?: () => void
+    ) => {
       const { authAdapter } = await import('./oidc')
       const user = authAdapter.getSnapshot().user
       const expected =
-        user?.identity?.issuer !== target.issuer || user.identity.subject !== expectedSub
+        user?.identity?.issuer !== issuer || user.identity.subject !== expectedSub
           ? undefined
-          : {
-              issuer: user.identity.issuer,
-              subject: user.identity.subject,
-              realm: user.realm,
-            }
+          : { issuer, subject: expectedSub, realm: user.realm }
+      if (!current()) throw new MatrixSignInFailed('refused')
+      let result
       try {
-        const result = await desktopMatrixExchangeSession(target, expectedSub, refresh)
-        const current = exchangeTargets.get(exchangeTarget.serverName)
-        if (
-          current === undefined ||
-          current.issuer !== target.issuer ||
-          current.matrixSessionExchangeUrl !== target.matrixSessionExchangeUrl ||
-          exchangeTargetVersion !== targetVersion ||
-          (result !== undefined && result.baseUrl !== targetOrigin)
-        )
-          return refuse()
-        return result
+        result = await desktopMatrixExchangeSession(binding.target, expectedSub, refresh)
       } catch (error) {
-        const current = exchangeTargets.get(exchangeTarget.serverName)
-        if (
-          exchangeTargetVersion !== targetVersion ||
-          current === undefined ||
-          current.issuer !== target.issuer
-        )
-          return refuse()
+        if (!current()) throw new MatrixSignInFailed('refused')
         if (
           error instanceof DesktopMatrixExchangeRefused &&
           (error.problem === 'matrix_access_ended' ||
             error.problem === 'matrix_realm_sign_in_required')
         ) {
           const recovery = recoverMatrixRealmSignIn(error, expected).catch(() => undefined)
-          if (renewal) {
-            void recovery
-            return refuse()
+          if (endSession === undefined) void recovery
+          else {
+            await recovery
+            if (!current()) throw new MatrixSignInFailed('refused')
+            endSession()
           }
-          await recovery
-          if (
-            activeSession === captured &&
-            registrationStamp === stamp &&
-            captured?.userId === `@${expectedSub}:${target.serverName}`
-          )
-            clearMatrixSession()
         }
-        if (
-          renewal &&
-          error instanceof DesktopMatrixExchangeRefused &&
-          (error.problem === 'matrix_protocol' || error.problem === 'matrix_other_person')
-        )
-          return refuse()
         throw error
       }
+      if (!current() || (result !== undefined && result.baseUrl !== binding.targetOrigin))
+        throw new MatrixSignInFailed('refused')
+      return result
     }
-    const bootstrap = await hostSession()
+    const binding = captureTarget()
+    const captured = activeSession
+    const stamp = registrationStamp
+    const endSession = () => {
+      if (
+        activeSession === captured &&
+        registrationStamp === stamp &&
+        captured?.userId === `@${expectedSub}:${serverName}`
+      )
+        clearMatrixSession()
+    }
+    if (binding === undefined) {
+      endSession()
+      throw new MatrixSignInFailed('refused')
+    }
+    const bootstrap = await hostSession(binding, false, binding.current, endSession)
+    if (!binding.current()) throw new MatrixSignInFailed('refused')
     if (sessionGeneration !== generation) throw new MatrixSignInFailed('unexpected-callback')
     if (bootstrap !== undefined) {
+      const sessionStamp = {}
+      const isRegistered = () => activeSession === session && registrationStamp === sessionStamp
       const session: MatrixSession = {
         ...bootstrap,
         // An opaque local marker satisfies the store interface; the host owns rotation.
         refreshToken: 'desktop-host-owned',
         refresh: async (_token, options) => {
-          const stamp = registrationStamp
+          if (!isRegistered()) throw new RefreshRefused()
           const refuse = (): never => {
-            if (activeSession === session && registrationStamp === stamp) clearMatrixSession()
+            if (isRegistered()) clearMatrixSession()
             throw new RefreshRefused()
           }
-          const originMatches = () => {
-            const current = exchangeTargets.get(exchangeTarget.serverName)
-            return (
-              current?.issuer === exchangeTarget.issuer &&
-              matrixExchangeOrigin(current.matrixSessionExchangeUrl, current.serverName) ===
-                session.baseUrl
-            )
+          const target = captureTarget()
+          if (target?.targetOrigin !== session.baseUrl) return refuse()
+          const current = () => isRegistered() && target.current()
+          let renewed
+          try {
+            renewed = await hostSession(target, options?.hardUnknownToken !== true, current)
+          } catch {
+            return refuse()
           }
-          if (!originMatches()) return refuse()
-          const renewed = await hostSession(options?.hardUnknownToken !== true, true)
           if (
-            !originMatches() ||
+            !current() ||
             renewed === undefined ||
             renewed.baseUrl !== session.baseUrl ||
             renewed.userId !== session.userId ||
-            renewed.deviceId !== session.deviceId ||
-            activeSession !== session ||
-            registrationStamp !== stamp
+            renewed.deviceId !== session.deviceId
           )
             return refuse()
           session.accessToken = renewed.accessToken
           return { accessToken: renewed.accessToken }
         },
       }
-      registerMatrixSession(session)
+      installMatrixSession(session, sessionStamp)
       return { session, returnTo }
     }
   }

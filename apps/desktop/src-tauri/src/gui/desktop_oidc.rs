@@ -915,12 +915,12 @@ impl NativeOidcServices {
                 args.realm
             ))
             .map_err(|_| "oidc_invalid_args")?;
-            self.matrix_sessions.invalidate_issuer(&issuer)?;
             let slots = self.refresh_locks.lock().map_err(|_| "oidc_keychain")?;
             if let Some(slot) = slots.get(&format!("{origin}/realms/{}", args.realm)) {
                 slot.revision.fetch_add(1, Ordering::SeqCst);
                 slot.clear_epoch.fetch_add(1, Ordering::SeqCst);
             }
+            self.matrix_sessions.invalidate_issuer(&issuer)?;
             Ok(false)
         } else {
             self.matrix_sessions.invalidate();
@@ -2307,6 +2307,7 @@ struct MatrixExchangeRuntime<'a> {
     slot: Arc<RefreshSlot>,
     clear_epoch: u64,
     cooldown_stamp: crate::matrix_exchange::CooldownStamp,
+    chain: Arc<crate::matrix_exchange::SessionSlot>,
     key: crate::matrix_exchange::SessionKey,
 }
 impl crate::matrix_exchange::Runtime for MatrixExchangeRuntime<'_> {
@@ -2318,12 +2319,7 @@ impl crate::matrix_exchange::Runtime for MatrixExchangeRuntime<'_> {
     fn current(&self) -> bool {
         self.services.epoch.load(Ordering::SeqCst) == self.epoch
             && self.slot.clear_epoch.load(Ordering::SeqCst) == self.clear_epoch
-            && self
-                .services
-                .matrix_sessions
-                .stamp(&self.key.0, self.clear_epoch)
-                .ok()
-                == Some(self.cooldown_stamp)
+            && self.services.matrix_sessions.stamp(&self.key.0).ok() == Some(self.cooldown_stamp)
     }
     fn check_cooldown(&self) -> Result<(), &'static str> {
         self.services
@@ -2383,13 +2379,37 @@ impl crate::matrix_exchange::Runtime for MatrixExchangeRuntime<'_> {
     }
 }
 impl NativeOidcServices {
+    fn matrix_runtime<'a>(
+        &'a self,
+        origin: &'a str,
+        realm: &'a str,
+        epoch: u64,
+        key: crate::matrix_exchange::SessionKey,
+    ) -> Result<MatrixExchangeRuntime<'a>, &'static str> {
+        let slot = self
+            .refresh_slot(origin, realm)
+            .map_err(|_| "matrix_storage")?;
+        let clear_epoch = slot.clear_epoch.load(Ordering::SeqCst);
+        // Keep the chain in use from admission so a scoped clear sees queued calls too.
+        let chain = self.matrix_sessions.slot(&key)?;
+        let cooldown_stamp = self.matrix_sessions.stamp(&key.0)?;
+        Ok(MatrixExchangeRuntime {
+            services: self,
+            origin,
+            realm,
+            epoch,
+            slot,
+            clear_epoch,
+            cooldown_stamp,
+            chain,
+            key,
+        })
+    }
+
     fn acquire_session_slot(
-        &self,
-        key: &crate::matrix_exchange::SessionKey,
         runtime: &MatrixExchangeRuntime<'_>,
         timeout: Duration,
     ) -> Result<crate::matrix_exchange::SessionSlotGuard, &'static str> {
-        let chain = self.matrix_sessions.slot(key)?;
         let until = Instant::now()
             .checked_add(timeout)
             .ok_or("matrix_retry_later")?;
@@ -2397,7 +2417,7 @@ impl NativeOidcServices {
             if !crate::matrix_exchange::Runtime::current(runtime) {
                 return Err("matrix_cancelled");
             }
-            if let Some(guard) = chain.try_acquire() {
+            if let Some(guard) = runtime.chain.try_acquire() {
                 return Ok(guard);
             }
             if Instant::now() >= until {
@@ -2407,9 +2427,24 @@ impl NativeOidcServices {
         }
     }
     fn matrix_exchange(&self, body: &str, epoch: u64) -> NativeResult<Value> {
+        self.matrix_exchange_with_gate(
+            body,
+            epoch,
+            crate::matrix_exchange::MATRIX_SESSION_EXCHANGE_COMPILED_ON,
+            Duration::from_secs(5),
+        )
+    }
+
+    fn matrix_exchange_with_gate(
+        &self,
+        body: &str,
+        epoch: u64,
+        enabled: bool,
+        queue_timeout: Duration,
+    ) -> NativeResult<Value> {
         use crate::matrix_exchange::{self, Outcome};
         // This precedes argument decoding, issuer storage and forced refresh, including refresh IPC.
-        if !matrix_exchange::MATRIX_SESSION_EXCHANGE_COMPILED_ON {
+        if !enabled {
             return Ok(json!({"outcome":"disabled"}));
         }
         let args: MatrixExchangeArgs =
@@ -2427,33 +2462,25 @@ impl NativeOidcServices {
         if self.allowlist.validate_admitted_origin(origin).as_deref() != Ok(origin) {
             return Err("matrix_invalid_args".into());
         }
-        let slot = self.refresh_slot(origin, realm)?;
-        let clear_epoch = slot.clear_epoch.load(Ordering::SeqCst);
         let server_name = args.server_name.trim().to_ascii_lowercase();
-        let runtime = MatrixExchangeRuntime {
-            services: self,
-            origin,
-            realm,
-            epoch,
-            clear_epoch,
-            slot,
-            cooldown_stamp: self.matrix_sessions.stamp(&issuer, clear_epoch)?,
-            key: matrix_session_key(&issuer, &server_name, &args.subject),
-        };
         let request = matrix_exchange::Request {
             issuer: &issuer,
             subject: &args.subject,
             server: &server_name,
             url: args.exchange_url.as_deref(),
         };
-        // A slow account never holds another account's refresh chain; queued calls are bounded.
-        let _chain = self.acquire_session_slot(&runtime.key, &runtime, Duration::from_secs(5))?;
-        let store = crate::keychain::IssuerExchangeStore::new();
-        let result = if args.refresh {
-            matrix_exchange::refresh(&request, &runtime, &store)
-        } else {
-            matrix_exchange::exchange(&request, &runtime, &store)
-        };
+        let result = (|| {
+            let key = matrix_session_key(&issuer, &server_name, &args.subject);
+            let runtime = self.matrix_runtime(origin, realm, epoch, key)?;
+            // A slow account never holds another account's refresh chain; queued calls are bounded.
+            let _chain = Self::acquire_session_slot(&runtime, queue_timeout)?;
+            let store = crate::keychain::IssuerExchangeStore::new();
+            if args.refresh {
+                matrix_exchange::refresh_with_gate(enabled, &request, &runtime, &store)
+            } else {
+                matrix_exchange::exchange_with_gate(enabled, &request, &runtime, &store)
+            }
+        })();
         match result {
             Ok(Outcome::Disabled) => Ok(json!({"outcome":"disabled"})),
             Ok(Outcome::Unavailable) => Ok(json!({"outcome":"unavailable"})),
@@ -2510,18 +2537,14 @@ fn matrix_test_runtime<'a>(
     server: &str,
 ) -> MatrixExchangeRuntime<'a> {
     let (origin, realm) = issuer.split_once("/realms/").unwrap();
-    let slot = services.refresh_slot(origin, realm).unwrap();
-    let clear_epoch = slot.clear_epoch.load(Ordering::SeqCst);
-    MatrixExchangeRuntime {
-        services,
-        origin,
-        realm,
-        epoch: services.epoch.load(Ordering::SeqCst),
-        clear_epoch,
-        slot,
-        cooldown_stamp: services.matrix_sessions.stamp(issuer, clear_epoch).unwrap(),
-        key: matrix_session_key(issuer, server, "account-fixture"),
-    }
+    services
+        .matrix_runtime(
+            origin,
+            realm,
+            services.epoch.load(Ordering::SeqCst),
+            matrix_session_key(issuer, server, "account-fixture"),
+        )
+        .unwrap()
 }
 
 #[test]
@@ -2549,9 +2572,9 @@ fn scoped_clear_preserves_another_issuers_rate_limit() {
     assert_eq!(renewed_b.cooldown_stamp, before_b);
     assert_eq!(renewed_a.check_cooldown(), Ok(()));
     assert_eq!(renewed_b.check_cooldown(), Err("matrix_rate_limited"));
-    // Issuer invalidation also applies before a refresh slot was ever allocated.
+    // An issuer hold is enough to invalidate its stamp without using that account’s slot.
     let key = matrix_session_key(issuer_a, "other.test", "other-account");
-    let stamp = services.matrix_sessions.stamp(issuer_a, 0).unwrap();
+    let stamp = services.matrix_sessions.stamp(issuer_a).unwrap();
     services
         .matrix_sessions
         .hold(&key, stamp, Instant::now(), 3600, "matrix_rate_limited")
@@ -2573,6 +2596,67 @@ fn scoped_clear_preserves_another_issuers_rate_limit() {
 }
 
 #[test]
+fn scoped_clear_cooldown_survives_pruning_the_oidc_slot() {
+    use crate::matrix_exchange::Runtime;
+    let services = one_shot_test_services(None);
+    let issuer = "https://auth.kodera.io/realms/community";
+    let before = matrix_test_runtime(&services, issuer, "example.test");
+    let body = json!({"realm":"community", "issuer_origin":"https://auth.kodera.io"});
+    assert!(!services.prepare_clear_session(&body.to_string()).unwrap());
+    assert!(!before.current());
+    let after = matrix_test_runtime(&services, issuer, "example.test");
+    assert_ne!(before.cooldown_stamp, after.cooldown_stamp);
+    assert_ne!(before.clear_epoch, after.clear_epoch);
+    after.hold(3600, "matrix_rate_limited").unwrap();
+    let stamp = after.cooldown_stamp;
+    drop(before);
+    drop(after);
+    services.prune_idle_refresh_slots();
+    assert!(services.refresh_locks.lock().unwrap().is_empty());
+
+    let next = matrix_test_runtime(&services, issuer, "example.test");
+    assert_eq!(next.clear_epoch, 0);
+    assert_eq!(next.cooldown_stamp, stamp);
+    assert_eq!(next.check_cooldown(), Err("matrix_rate_limited"));
+}
+
+#[test]
+fn clearing_unused_realms_does_not_allocate_slots_or_generations() {
+    let services = one_shot_test_services(None);
+    for realm in 0..256 {
+        let body =
+            json!({"realm":format!("unused-{realm}"), "issuer_origin":"https://auth.kodera.io"});
+        assert!(!services.prepare_clear_session(&body.to_string()).unwrap());
+    }
+    assert!(services.refresh_locks.lock().unwrap().is_empty());
+    assert_eq!(services.matrix_sessions.issuer_generation_count(), 0);
+}
+
+#[test]
+fn session_dispatch_timeout_returns_a_typed_ipc_refusal() {
+    let services = one_shot_test_services(None);
+    let issuer = "https://auth.kodera.io/realms/community";
+    let first = matrix_test_runtime(&services, issuer, "example.test");
+    let _held = NativeOidcServices::acquire_session_slot(&first, Duration::ZERO).unwrap();
+    let body = json!({
+        "issuer":issuer, "server_name":"example.test", "subject":"account-fixture",
+        "exchange_url":"https://example.test/_kodera/matrix/session", "refresh":true,
+    });
+    let reply = services
+        .matrix_exchange_with_gate(
+            &body.to_string(),
+            first.epoch,
+            true,
+            Duration::from_millis(20),
+        )
+        .unwrap();
+    assert_eq!(
+        reply,
+        json!({"outcome":"refused", "problem":"matrix_retry_later"})
+    );
+}
+
+#[test]
 fn session_dispatch_normalizes_keys_and_bounds_only_the_matching_queue() {
     use std::sync::mpsc;
     let services = one_shot_test_services(None);
@@ -2580,12 +2664,10 @@ fn session_dispatch_normalizes_keys_and_bounds_only_the_matching_queue() {
     let first = matrix_test_runtime(&services, issuer, " Example.TEST ");
     let same = matrix_test_runtime(&services, issuer, "example.test");
     assert_eq!(first.key, same.key);
-    let held = services
-        .acquire_session_slot(&first.key, &first, Duration::ZERO)
-        .unwrap();
+    let held = NativeOidcServices::acquire_session_slot(&first, Duration::ZERO).unwrap();
     let until = Instant::now();
     assert!(matches!(
-        services.acquire_session_slot(&same.key, &same, Duration::from_millis(30)),
+        NativeOidcServices::acquire_session_slot(&same, Duration::from_millis(30)),
         Err("matrix_retry_later")
     ));
     assert!(until.elapsed() < Duration::from_secs(2));
@@ -2593,9 +2675,7 @@ fn session_dispatch_normalizes_keys_and_bounds_only_the_matching_queue() {
     let (done, observed) = mpsc::channel();
     let worker = std::thread::spawn(move || {
         let runtime = matrix_test_runtime(&independent, issuer, "other.test");
-        let _guard = independent
-            .acquire_session_slot(&runtime.key, &runtime, Duration::ZERO)
-            .unwrap();
+        let _guard = NativeOidcServices::acquire_session_slot(&runtime, Duration::ZERO).unwrap();
         done.send(()).unwrap();
     });
     observed.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -2607,9 +2687,8 @@ fn session_dispatch_normalizes_keys_and_bounds_only_the_matching_queue() {
     let worker = std::thread::spawn(move || {
         let runtime = matrix_test_runtime(&queued, issuer, "EXAMPLE.TEST");
         entered.send(()).unwrap();
-        let _guard = queued
-            .acquire_session_slot(&runtime.key, &runtime, Duration::from_secs(2))
-            .unwrap();
+        let _guard =
+            NativeOidcServices::acquire_session_slot(&runtime, Duration::from_secs(2)).unwrap();
         done.send(()).unwrap();
     });
     observed.recv_timeout(Duration::from_secs(2)).unwrap();
@@ -2617,7 +2696,5 @@ fn session_dispatch_normalizes_keys_and_bounds_only_the_matching_queue() {
     drop(held);
     completed.recv_timeout(Duration::from_secs(2)).unwrap();
     worker.join().unwrap();
-    let _next = services
-        .acquire_session_slot(&same.key, &same, Duration::ZERO)
-        .unwrap();
+    let _next = NativeOidcServices::acquire_session_slot(&same, Duration::ZERO).unwrap();
 }

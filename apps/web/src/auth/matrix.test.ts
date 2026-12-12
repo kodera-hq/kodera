@@ -714,6 +714,156 @@ describe('host-owned messaging sign-in', () => {
       expect(invoke).toHaveBeenCalledOnce()
     }
   )
+  it.each(['ready', 'refused'])(
+    'blocks renewal from a replaced registration for the same account and origin: %s',
+    async (outcome) => {
+      const invoke = await setup()
+      const desktopOidc = await import('./desktopOidc')
+      const hostSession = vi.spyOn(desktopOidc, 'desktopMatrixExchangeSession')
+      const { signInToMatrixDesktop } = await import('./matrix')
+      const origin = 'https://matrix.example.org'
+      const aliceTarget = {
+        ...target,
+        serverName: 'example.org',
+        matrixSessionExchangeUrl: `${origin}/_kodera/matrix/session`,
+      }
+      const alice = { ...ready, base_url: origin, user_id: '@alice:example.org' }
+      invoke.mockResolvedValueOnce(alice)
+      const first = (await signInToMatrixDesktop(origin, '/', 'alice', aliceTarget)).session
+      invoke.mockResolvedValueOnce({ ...alice, access_token: 'replacement-access' })
+      const second = (await signInToMatrixDesktop(origin, '/', 'alice', aliceTarget)).session
+      invoke.mockResolvedValueOnce(
+        outcome === 'ready' ? alice : { outcome, problem: 'matrix_access_ended' }
+      )
+      await expect(first.refresh(first.refreshToken)).rejects.toBeInstanceOf(RefreshRefused)
+      expect(hostSession).toHaveBeenCalledTimes(2)
+      expect(invoke).toHaveBeenCalledTimes(2)
+      expect(getMatrixSession()).toBe(second)
+      expect(second.accessToken).toBe('replacement-access')
+    }
+  )
+  it.each(['ready', 'refused', 'rejected'])(
+    'keeps a replacement registration when an earlier renewal finishes: %s',
+    async (outcome) => {
+      const invoke = await setup()
+      const { signInToMatrixDesktop } = await import('./matrix')
+      const first = (await signInToMatrixDesktop(HS, '/', SUB, target)).session
+      let release!: () => void
+      invoke.mockReturnValueOnce(
+        new Promise((resolve, reject) => {
+          release = () => {
+            if (outcome === 'rejected') reject(new Error('Bridge closed'))
+            else
+              resolve(
+                outcome === 'ready'
+                  ? { ...ready, access_token: 'retired-access' }
+                  : { outcome, problem: 'matrix_access_ended' }
+              )
+          }
+        })
+      )
+      const rejected = expect(first.refresh(first.refreshToken)).rejects.toBeInstanceOf(
+        RefreshRefused
+      )
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2))
+      const replacement = { ...first, accessToken: 'replacement-access' }
+      registerMatrixSession(replacement)
+      release()
+      await rejected
+      expect(getMatrixSession()).toBe(replacement)
+      expect(replacement.accessToken).toBe('replacement-access')
+      expect(first.accessToken).toBe(ready.access_token)
+    }
+  )
+  it('keeps a renewal valid when another workspace updates its target', async () => {
+    const invoke = await setup()
+    const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')
+    const { session } = await signInToMatrixDesktop(HS, '/', SUB, target)
+    let release!: (value: unknown) => void
+    invoke.mockReturnValueOnce(
+      new Promise((resolve) => {
+        release = resolve
+      })
+    )
+    const pending = session.refresh(session.refreshToken)
+    await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2))
+    updateDesktopMatrixExchangeTarget('other.example.org', {
+      ...target,
+      serverName: 'other.example.org',
+      matrixSessionExchangeUrl: 'https://other.example.org/_kodera/matrix/session',
+    })
+    release({ ...ready, access_token: 'renewed-access' })
+    await expect(pending).resolves.toEqual({ accessToken: 'renewed-access' })
+    expect(getMatrixSession()).toBe(session)
+    expect(session.accessToken).toBe('renewed-access')
+  })
+  it.each([false, true])(
+    'blocks dispatch if the target is withdrawn while loading the auth adapter: renewal=%s',
+    async (renewal) => {
+      const invoke = await setup()
+      const desktopOidc = await import('./desktopOidc')
+      const hostSession = vi.spyOn(desktopOidc, 'desktopMatrixExchangeSession')
+      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')
+      const session = renewal
+        ? (await signInToMatrixDesktop(HS, '/', SUB, target)).session
+        : undefined
+      hostSession.mockClear()
+      invoke.mockClear()
+      const pending = session
+        ? session.refresh(session.refreshToken)
+        : signInToMatrixDesktop(HS, '/', SUB, target)
+      updateDesktopMatrixExchangeTarget(target.serverName, undefined)
+      if (renewal) await expect(pending).rejects.toBeInstanceOf(RefreshRefused)
+      else await expect(pending).rejects.toMatchObject({ problem: 'refused' })
+      expect(hostSession).not.toHaveBeenCalled()
+      expect(invoke).not.toHaveBeenCalled()
+      expect(getMatrixSession()).toBeUndefined()
+    }
+  )
+  it.each([
+    [false, false],
+    [true, false],
+    [false, true],
+    [true, true],
+  ])(
+    'checks the target again before installing credentials: renewal=%s restored=%s',
+    async (renewal, restored) => {
+      await setup()
+      const desktopOidc = await import('./desktopOidc')
+      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')
+      const session = renewal
+        ? (await signInToMatrixDesktop(HS, '/', SUB, target)).session
+        : undefined
+      type Bootstrap = Awaited<ReturnType<typeof desktopOidc.desktopMatrixExchangeSession>>
+      let release!: (value: Bootstrap) => void
+      const hostSession = vi.spyOn(desktopOidc, 'desktopMatrixExchangeSession').mockReturnValueOnce(
+        new Promise((resolve) => {
+          release = resolve
+        })
+      )
+      const pending = session
+        ? session.refresh(session.refreshToken)
+        : signInToMatrixDesktop(HS, '/', SUB, target)
+      const rejected = renewal
+        ? expect(pending).rejects.toBeInstanceOf(RefreshRefused)
+        : expect(pending).rejects.toMatchObject({ problem: 'refused' })
+      await vi.waitFor(() => expect(hostSession).toHaveBeenCalledOnce())
+      release({
+        baseUrl: HS,
+        userId: ready.user_id,
+        deviceId: ready.device_id,
+        accessToken: 'withdrawn-access',
+      })
+      // Queue withdrawal after the host continuation, before the caller can install the result.
+      queueMicrotask(() => {
+        updateDesktopMatrixExchangeTarget(target.serverName, undefined)
+        if (restored) updateDesktopMatrixExchangeTarget(target.serverName, target)
+      })
+      await rejected
+      expect(getMatrixSession()).toBeUndefined()
+      if (session) expect(session.accessToken).toBe(ready.access_token)
+    }
+  )
   it('refuses renewal after Core changes the exchange origin', async () => {
     const invoke = await setup()
     const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')

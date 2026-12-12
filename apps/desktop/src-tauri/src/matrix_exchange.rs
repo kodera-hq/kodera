@@ -1,5 +1,8 @@
 //! Host-owned messaging sessions. The release gate precedes all credential and storage work.
-use crate::keychain::{canonical_exchange_issuer, ExchangeMatrixSession, IssuerExchangeStore};
+use crate::keychain::{
+    canonical_exchange_issuer, valid_homeserver_origin, ExchangeMatrixSession, IssuerExchangeStore,
+    KeychainError,
+};
 use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
@@ -14,9 +17,8 @@ type Result<T> = std::result::Result<T, &'static str>;
 
 pub(crate) fn exchange_origin(url: &str, server: &str) -> Option<String> {
     kodera_rs::validate_docs_host(server).ok()?;
-    let host = url.strip_prefix("https://")?.strip_suffix(PATH)?;
-    kodera_rs::validate_docs_host(host).ok()?;
-    (host == server || host.ends_with(&format!(".{server}"))).then(|| format!("https://{host}"))
+    let origin = url.strip_suffix(PATH)?;
+    valid_homeserver_origin(origin, server).then(|| origin.to_owned())
 }
 
 pub(crate) struct Response {
@@ -280,8 +282,8 @@ impl Session {
 }
 
 pub(crate) type SessionKey = (String, String, String);
-pub(crate) type CooldownStamp = (u64, u64, u64);
-type Cooldown = (Instant, CooldownStamp, &'static str);
+pub(crate) type CooldownStamp = (u64, u64);
+type Cooldown = (Instant, &'static str);
 #[derive(Default)]
 pub(crate) struct SessionSlot {
     busy: std::sync::atomic::AtomicBool,
@@ -309,86 +311,99 @@ impl Drop for SessionSlotGuard {
             .store(false, std::sync::atomic::Ordering::Release);
     }
 }
-/// Locks are scoped to one account; cooldowns survive calls but never a retired epoch.
+/// Locks are scoped to one account. Cooldowns belong to the coordinator across calls.
 #[derive(Default)]
 pub(crate) struct SessionCoordinator {
-    locks: Mutex<BTreeMap<SessionKey, Arc<SessionSlot>>>,
-    cooldowns: Mutex<BTreeMap<SessionKey, Cooldown>>,
-    issuer_generations: Mutex<BTreeMap<String, u64>>,
-    pub(crate) generation: std::sync::atomic::AtomicU64,
+    state: Mutex<SessionState>,
 }
+
+#[derive(Default)]
+struct SessionState {
+    locks: BTreeMap<SessionKey, Arc<SessionSlot>>,
+    holds: BTreeMap<SessionKey, Cooldown>,
+    issuer_generations: BTreeMap<String, u64>,
+    global_generation: u64,
+}
+
+impl SessionState {
+    fn stamp(&self, issuer: &str) -> CooldownStamp {
+        (
+            self.global_generation,
+            self.issuer_generations.get(issuer).copied().unwrap_or(0),
+        )
+    }
+
+    fn expire_holds(&mut self, now: Instant) {
+        self.holds.retain(|_, (until, _)| *until > now);
+    }
+}
+
 impl SessionCoordinator {
     pub(crate) fn invalidate(&self) {
-        if let Ok(_generations) = self.issuer_generations.lock() {
-            self.generation
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            if let Ok(mut holds) = self.cooldowns.lock() {
-                holds.clear();
-            }
+        if let Ok(mut state) = self.state.lock() {
+            state.global_generation = state.global_generation.wrapping_add(1);
+            state.holds.clear();
+            state.issuer_generations.clear();
         }
     }
-    pub(crate) fn stamp(&self, issuer: &str, clear_epoch: u64) -> Result<CooldownStamp> {
-        let generations = self
-            .issuer_generations
-            .lock()
-            .map_err(|_| "matrix_storage")?;
-        Ok((
-            self.generation.load(std::sync::atomic::Ordering::SeqCst),
-            *generations.get(issuer).unwrap_or(&0),
-            clear_epoch,
-        ))
-    }
-    pub(crate) fn invalidate_issuer(&self, issuer: &str) -> Result<()> {
-        let mut generations = self
-            .issuer_generations
-            .lock()
-            .map_err(|_| "matrix_storage")?;
-        let generation = generations.entry(issuer.to_owned()).or_default();
-        *generation = generation.wrapping_add(1);
-        self.cooldowns
+
+    pub(crate) fn stamp(&self, issuer: &str) -> Result<CooldownStamp> {
+        Ok(self
+            .state
             .lock()
             .map_err(|_| "matrix_storage")?
-            .retain(|key, _| key.0 != issuer);
-        Ok(())
+            .stamp(issuer))
     }
-    pub(crate) fn clear(&self, key: &SessionKey, epoch: CooldownStamp) -> Result<()> {
-        let mut holds = self.cooldowns.lock().map_err(|_| "matrix_storage")?;
-        if holds.get(key).is_some_and(|(_, stamp, _)| *stamp == epoch) {
-            holds.remove(key);
+
+    pub(crate) fn invalidate_issuer(&self, issuer: &str) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| "matrix_storage")?;
+        state.expire_holds(Instant::now());
+        let has_hold = state.holds.keys().any(|key| key.0 == issuer);
+        let in_use = state
+            .locks
+            .iter()
+            .any(|(key, slot)| key.0 == issuer && Arc::strong_count(slot) > 1);
+        if has_hold || in_use {
+            let generation = state
+                .issuer_generations
+                .entry(issuer.to_owned())
+                .or_default();
+            *generation = generation.wrapping_add(1);
+            state.holds.retain(|key, _| key.0 != issuer);
         }
         Ok(())
     }
-    pub(crate) fn slot(&self, key: &SessionKey) -> Result<Arc<SessionSlot>> {
-        let mut locks = self.locks.lock().map_err(|_| "matrix_storage")?;
-        locks.retain(|_, slot| Arc::strong_count(slot) > 1);
-        Ok(locks.entry(key.clone()).or_default().clone())
+
+    pub(crate) fn clear(&self, key: &SessionKey, stamp: CooldownStamp) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| "matrix_storage")?;
+        if state.stamp(&key.0) == stamp {
+            state.holds.remove(key);
+        }
+        Ok(())
     }
-    pub(crate) fn check(&self, key: &SessionKey, epoch: CooldownStamp, now: Instant) -> Result<()> {
-        // Keep invalidation and cooldown access ordered: a retired caller must never
-        // remove or replace a new call's hold for the same account.
-        let generations = self
-            .issuer_generations
-            .lock()
-            .map_err(|_| "matrix_storage")?;
-        if epoch.0 != self.generation.load(std::sync::atomic::Ordering::SeqCst)
-            || epoch.1 != *generations.get(&key.0).unwrap_or(&0)
-        {
+
+    pub(crate) fn slot(&self, key: &SessionKey) -> Result<Arc<SessionSlot>> {
+        let mut state = self.state.lock().map_err(|_| "matrix_storage")?;
+        state.locks.retain(|_, slot| Arc::strong_count(slot) > 1);
+        Ok(state.locks.entry(key.clone()).or_default().clone())
+    }
+
+    pub(crate) fn check(&self, key: &SessionKey, stamp: CooldownStamp, now: Instant) -> Result<()> {
+        let mut state = self.state.lock().map_err(|_| "matrix_storage")?;
+        if state.stamp(&key.0) != stamp {
             return Err("matrix_cancelled");
         }
-        let mut holds = self.cooldowns.lock().map_err(|_| "matrix_storage")?;
-        holds.retain(|_, (until, _, _)| *until > now);
-        match holds.get(key) {
-            Some((_, stamp, problem)) if *stamp == epoch => Err(*problem),
-            _ => {
-                holds.remove(key);
-                Ok(())
-            }
+        state.expire_holds(now);
+        match state.holds.get(key) {
+            Some((_, problem)) => Err(*problem),
+            None => Ok(()),
         }
     }
+
     pub(crate) fn hold(
         &self,
         key: &SessionKey,
-        epoch: CooldownStamp,
+        stamp: CooldownStamp,
         now: Instant,
         seconds: u64,
         problem: &'static str,
@@ -397,21 +412,18 @@ impl SessionCoordinator {
         let until = now
             .checked_add(Duration::from_secs(seconds.min(315_360_000)))
             .ok_or("matrix_retry_later")?;
-        // Keep invalidation and cooldown access ordered: a retired caller must never
-        // remove or replace a new call's hold for the same account.
-        let generations = self
-            .issuer_generations
-            .lock()
-            .map_err(|_| "matrix_storage")?;
-        if epoch.0 != self.generation.load(std::sync::atomic::Ordering::SeqCst)
-            || epoch.1 != *generations.get(&key.0).unwrap_or(&0)
-        {
+        let mut state = self.state.lock().map_err(|_| "matrix_storage")?;
+        if state.stamp(&key.0) != stamp {
             return Err("matrix_cancelled");
         }
-        let mut holds = self.cooldowns.lock().map_err(|_| "matrix_storage")?;
-        holds.retain(|_, (until, _, _)| *until > now);
-        holds.insert(key.clone(), (until, epoch, problem));
+        state.expire_holds(now);
+        state.holds.insert(key.clone(), (until, problem));
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn issuer_generation_count(&self) -> usize {
+        self.state.lock().unwrap().issuer_generations.len()
     }
 }
 fn retry_wait(
@@ -502,13 +514,6 @@ pub(crate) struct Request<'a> {
     pub subject: &'a str,
 }
 
-pub(crate) fn exchange(
-    request: &Request<'_>,
-    runtime: &impl Runtime,
-    store: &impl Store,
-) -> Result<Outcome> {
-    exchange_with_gate(MATRIX_SESSION_EXCHANGE_COMPILED_ON, request, runtime, store)
-}
 pub(crate) fn exchange_with_gate(
     enabled: bool,
     request: &Request<'_>,
@@ -589,6 +594,7 @@ pub(crate) fn exchange_with_gate(
                     }
                     let stored = ExchangeMatrixSession::new(
                         request.server,
+                        &origin,
                         &session.user_id,
                         &session.device_id,
                         &installation,
@@ -675,13 +681,6 @@ pub(crate) fn exchange_with_gate(
 }
 
 /// The host is the sole owner of the refresh chain. A refused chain re-exchanges silently.
-pub(crate) fn refresh(
-    request: &Request<'_>,
-    runtime: &impl Runtime,
-    store: &IssuerExchangeStore,
-) -> Result<Outcome> {
-    refresh_with_gate(MATRIX_SESSION_EXCHANGE_COMPILED_ON, request, runtime, store)
-}
 pub(crate) fn refresh_with_gate(
     enabled: bool,
     request: &Request<'_>,
@@ -700,12 +699,22 @@ pub(crate) fn refresh_with_gate(
         return Err("matrix_cancelled");
     }
     let user = format!("@{}:{}", request.subject, request.server);
-    let Some(entry) = store.load(request.issuer).map_err(|_| "matrix_storage")? else {
+    let Some(entry) = store.load(request.issuer).map_err(|error| {
+        if error == KeychainError::InvalidHomeserverDomain {
+            "matrix_protocol"
+        } else {
+            "matrix_storage"
+        }
+    })?
+    else {
         return exchange_with_gate(enabled, request, runtime, store);
     };
     let Some(session) = entry.session(request.server, &user) else {
         return exchange_with_gate(enabled, request, runtime, store);
     };
+    if session.homeserver_origin() != Some(origin.as_str()) {
+        return Err("matrix_protocol");
+    }
     let mut body = Zeroizing::new(vec![0; 16384]);
     let length = {
         let mut writer = std::io::Cursor::new(body.as_mut_slice());
@@ -761,6 +770,7 @@ pub(crate) fn refresh_with_gate(
         }
         let next_session = ExchangeMatrixSession::new(
             request.server,
+            &origin,
             &user,
             session.device_id(),
             entry.installation_id(),
@@ -1079,14 +1089,14 @@ mod tests {
     }
     impl Runtime for Fake {
         fn clear_cooldown(&self) -> Result<()> {
-            self.coordinator.clear(&self.key(), (0, 0, 0))
+            self.coordinator.clear(&self.key(), (0, 0))
         }
         fn check_cooldown(&self) -> Result<()> {
-            self.coordinator.check(&self.key(), (0, 0, 0), self.now())
+            self.coordinator.check(&self.key(), (0, 0), self.now())
         }
         fn hold(&self, seconds: u64, problem: &'static str) -> Result<()> {
             self.coordinator
-                .hold(&self.key(), (0, 0, 0), self.now(), seconds, problem)
+                .hold(&self.key(), (0, 0), self.now(), seconds, problem)
         }
         fn fresh_id(&self, sub: &str) -> Result<Zeroizing<String>> {
             assert_eq!(sub, SUBJECT);
@@ -1188,11 +1198,21 @@ mod tests {
         let fake = Fake::default();
         let store = IssuerExchangeStore::new();
         assert!(matches!(
-            exchange(&request(), &fake, &fake),
+            exchange_with_gate(
+                MATRIX_SESSION_EXCHANGE_COMPILED_ON,
+                &request(),
+                &fake,
+                &fake
+            ),
             Ok(Outcome::Disabled)
         ));
         assert!(matches!(
-            refresh(&request(), &fake, &store),
+            refresh_with_gate(
+                MATRIX_SESSION_EXCHANGE_COMPILED_ON,
+                &request(),
+                &fake,
+                &store
+            ),
             Ok(Outcome::Disabled)
         ));
         fake.no_side_effects();
@@ -1219,6 +1239,10 @@ mod tests {
         }
         let sessions = fake.persisted.borrow();
         assert_eq!(sessions.len(), 1);
+        assert_eq!(
+            sessions[0].homeserver_origin(),
+            Some("https://api.chat.example.org")
+        );
         assert_eq!(
             sessions[0].access_token().expose_for_keychain_write(),
             ACCESS
@@ -1312,42 +1336,58 @@ mod tests {
         let key = (ISSUER.into(), SERVER.into(), SUBJECT.into());
         let now = Instant::now();
         state
-            .hold(&key, (0, 0, 0), now, 86400, "matrix_rate_limited")
+            .hold(&key, (0, 0), now, 86400, "matrix_rate_limited")
             .unwrap();
-        assert_eq!(
-            state.check(&key, (0, 0, 0), now),
-            Err("matrix_rate_limited")
-        );
+        assert_eq!(state.check(&key, (0, 0), now), Err("matrix_rate_limited"));
         state.invalidate();
-        assert_eq!(state.check(&key, (0, 0, 0), now), Err("matrix_cancelled"));
-        assert!(state.check(&key, (1, 0, 0), now).is_ok());
+        assert_eq!(state.check(&key, (0, 0), now), Err("matrix_cancelled"));
+        assert!(state.check(&key, (1, 0), now).is_ok());
         state
-            .hold(&key, (1, 0, 0), now, 86400, "matrix_rate_limited")
+            .hold(&key, (1, 0), now, 86400, "matrix_rate_limited")
             .unwrap();
         assert_eq!(
-            state.hold(&key, (0, 0, 0), now, 3600, "matrix_retry_later"),
+            state.hold(&key, (0, 0), now, 3600, "matrix_retry_later"),
             Err("matrix_cancelled")
         );
-        assert_eq!(state.check(&key, (0, 0, 0), now), Err("matrix_cancelled"));
-        assert_eq!(
-            state.check(&key, (1, 0, 0), now),
-            Err("matrix_rate_limited")
-        );
+        assert_eq!(state.check(&key, (0, 0), now), Err("matrix_cancelled"));
+        assert_eq!(state.check(&key, (1, 0), now), Err("matrix_rate_limited"));
         state.invalidate_issuer(ISSUER).unwrap();
-        assert_eq!(state.check(&key, (1, 0, 0), now), Err("matrix_cancelled"));
-        assert!(state.check(&key, (1, 1, 0), now).is_ok());
+        assert_eq!(state.check(&key, (1, 0), now), Err("matrix_cancelled"));
+        assert!(state.check(&key, (1, 1), now).is_ok());
         state
-            .hold(&key, (1, 1, 0), now, 86400, "matrix_rate_limited")
+            .hold(&key, (1, 1), now, 86400, "matrix_rate_limited")
             .unwrap();
         assert_eq!(
-            state.hold(&key, (1, 0, 0), now, 3600, "matrix_retry_later"),
+            state.hold(&key, (1, 0), now, 3600, "matrix_retry_later"),
             Err("matrix_cancelled")
         );
-        assert_eq!(state.check(&key, (1, 0, 0), now), Err("matrix_cancelled"));
+        assert_eq!(state.check(&key, (1, 0), now), Err("matrix_cancelled"));
+        assert_eq!(state.check(&key, (1, 1), now), Err("matrix_rate_limited"));
+    }
+    #[test]
+    fn expired_holds_and_idle_slots_do_not_create_issuer_generations() {
+        let coordinator = SessionCoordinator::default();
+        let key = (ISSUER.into(), SERVER.into(), SUBJECT.into());
+        let stamp = coordinator.stamp(ISSUER).unwrap();
+        let slot = coordinator.slot(&key).unwrap();
+        coordinator
+            .hold(&key, stamp, Instant::now(), 0, "matrix_rate_limited")
+            .unwrap();
+        drop(slot);
+        coordinator.invalidate_issuer(ISSUER).unwrap();
+        assert_eq!(coordinator.issuer_generation_count(), 0);
+        assert_eq!(coordinator.check(&key, stamp, Instant::now()), Ok(()));
+
+        let _active = coordinator.slot(&key).unwrap();
+        coordinator.invalidate_issuer(ISSUER).unwrap();
+        assert_eq!(coordinator.issuer_generation_count(), 1);
         assert_eq!(
-            state.check(&key, (1, 1, 0), now),
-            Err("matrix_rate_limited")
+            coordinator.check(&key, stamp, Instant::now()),
+            Err("matrix_cancelled")
         );
+        coordinator.invalidate();
+        assert_eq!(coordinator.issuer_generation_count(), 0);
+        assert_eq!(coordinator.stamp(ISSUER).unwrap(), (1, 0));
     }
     #[test]
     fn valid_json_escapes_are_decoded_before_validation() {
@@ -1486,7 +1526,7 @@ mod tests {
         fake.responses.borrow_mut()[0].retry_after = Some(1);
         fake.responses.borrow_mut()[1].retry_after = Some(3600);
         assert!(matches!(fake.run(), Ok(Outcome::Ready(_))));
-        assert!(fake.coordinator.cooldowns.lock().unwrap().is_empty());
+        assert!(fake.coordinator.state.lock().unwrap().holds.is_empty());
         assert!(matches!(fake.run(), Ok(Outcome::Ready(_))));
         assert_eq!(fake.issued.get(), 3);
     }
@@ -1596,7 +1636,7 @@ mod tests {
         worker.join().unwrap();
         let remaining = sessions.slot(&b).unwrap();
         assert_eq!(Arc::strong_count(&remaining), 2);
-        assert_eq!(sessions.locks.lock().unwrap().len(), 1);
+        assert_eq!(sessions.state.lock().unwrap().locks.len(), 1);
     }
     #[test]
     fn invalid_or_oversized_success_revokes_issued_access_before_refusal() {
