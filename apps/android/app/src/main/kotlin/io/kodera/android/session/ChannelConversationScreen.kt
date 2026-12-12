@@ -298,10 +298,15 @@ class ChannelConversationController internal constructor(
     val composerEnabled: Boolean
         get() = timelineState != ConversationTimelineState.FAILED
 
+    /**
+     * The loaded timeline's status line. An exchange notice (access ended above all) comes before the
+     * confidential channel's own notice, so an ended access is never hidden behind it.
+     */
     @get:StringRes
     val headerStatusRes: Int?
         get() = if (!hasLoadedTimeline || timelineState == ConversationTimelineState.FAILED) null
-            else if (isConfidential != false) R.string.conversation_status_secure_transport_required else syncStatusRes
+            else noticeRes(messagesNotice)
+                ?: if (isConfidential != false) R.string.conversation_status_secure_transport_required else syncStatusRes
 
     val canRetrySend: Boolean
         get() = !isCleared && _isForeground.value && isConfidential == false && (transport == null || plaintextAllowed)

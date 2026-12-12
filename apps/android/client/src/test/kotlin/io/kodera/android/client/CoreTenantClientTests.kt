@@ -9,8 +9,9 @@ class CoreTenantClientTests {
     private val organisation = "6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f"
     private val headers = listOf("Content-Type" to "application/json", "Cache-Control" to "no-store")
 
-    private fun tenant(slug: String, status: String = "active", url: String? = null, flag: Boolean = url != null): String =
-        """{"id":"2c9f0e7a-1b3d-4e5f-8a9b-0c1d2e3f4a5b","organisation_id":"$organisation","slug":"$slug",""" +
+    private fun tenant(slug: String, status: String = "active", url: String? = null, flag: Boolean = url != null,
+        org: String? = organisation): String =
+        """{"id":"2c9f0e7a-1b3d-4e5f-8a9b-0c1d2e3f4a5b",${org?.let { "\"organisation_id\":\"$it\"," } ?: ""}"slug":"$slug",""" +
             """"name":"N","status":"$status","pack_code":"p","capacity_tier_code":"S","apps":[],"region":"fr-par",""" +
             """"realm":null,"matrix_session_exchange":$flag,"matrix_session_exchange_url":${url?.let { "\"$it\"" } ?: "null"},""" +
             """"created_at":"2026-12-01T09:41:07Z"}"""
@@ -33,6 +34,27 @@ class CoreTenantClientTests {
         assertEquals("atelier.kodera.test", resolved.serverName("KODERA.test"))
         assertEquals(url, resolved.exchangeUrl)
         assertEquals("/api/v1/organisations/$organisation/tenants?limit=200", requests.single().target)
+    }
+
+    @Test fun aRowOfAnotherOrganisationOrWithoutOneRefusesThePage() {
+        val url = "https://atelier.kodera.test/_kodera/matrix/session"
+        val other = "0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+        for (row in listOf(tenant("atelier", url = url, org = other), tenant("atelier", url = url, org = null))) {
+            val (result, requests) = resolve { page(row) }
+            assertEquals(TenantResolution.Unavailable, result)
+            assertEquals(1, requests.size)
+        }
+        // Even a deleted row of another organisation, or one on a later page, refuses its page.
+        val (mixed, _) = resolve { page(tenant("gone", status = "deleted", org = other), tenant("atelier", url = url)) }
+        assertEquals(TenantResolution.Unavailable, mixed)
+        val (paged, _) = resolve { request ->
+            if ("cursor=" in request.target) page(tenant("atelier", url = url, org = other))
+            else page(tenant("gone", status = "deleted"), next = "c1")
+        }
+        assertEquals(TenantResolution.Unavailable, paged)
+        // The organisation's own row, whatever the case of its identifier, is read.
+        val (own, _) = resolve { page(tenant("atelier", url = url, org = organisation.uppercase())) }
+        assertEquals("atelier", (own as TenantResolution.Tenant).tenant.slug)
     }
 
     @Test fun anAllDeletedFirstPageIsFollowedByItsCursorToTheActiveTenant() {

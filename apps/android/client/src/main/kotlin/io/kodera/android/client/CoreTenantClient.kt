@@ -36,7 +36,7 @@ class CoreTenantClient(private val requester: CoreRequester) {
         var cursor: String? = null
         repeat(MAX_PAGES) {
             val query = listOfNotNull(cursor?.let { "cursor" to it }, "limit" to PAGE_LIMIT.toString())
-            val page = when (val reply = requester.get(path, query, ::read)) {
+            val page = when (val reply = requester.get(path, query) { read(it, organisationId) }) {
                 is CoreReply.Answered -> reply.value ?: return TenantResolution.Unavailable
                 else -> return TenantResolution.Unavailable
             }
@@ -49,10 +49,10 @@ class CoreTenantClient(private val requester: CoreRequester) {
 
     private class Page(val newest: ResolvedTenant?, val hasMore: Boolean, val nextCursor: String?)
 
-    private fun read(response: Response): Page? {
+    private fun read(response: Response, organisationId: String): Page? {
         if (response.code != 200) return null
         val body = CoreRequester.bounded(response.body.byteStream()) ?: return null
-        return try { decode(body) } catch (_: DiscoveryDecodingException) { null }
+        return try { decode(body, organisationId) } catch (_: DiscoveryDecodingException) { null }
     }
 
     internal companion object {
@@ -65,7 +65,11 @@ class CoreTenantClient(private val requester: CoreRequester) {
         const val PAGE_LIMIT = 200
         private val SLUG = Regex("[a-z0-9][a-z0-9-]{1,30}[a-z0-9]")
 
-        private fun decode(data: ByteArray): Page {
+        /**
+         * Every row must carry [organisationId] as its required `organisation_id`: a page holding another
+         * organisation's tenant is refused whole, so a mis-scoped answer never names a homeserver.
+         */
+        private fun decode(data: ByteArray, organisationId: String): Page {
             val root = StrictJson.parse(data, CoreRequester.BODY_LIMIT).objectValue()
             val hasMore = (root["has_more"] as? JsonValue.BooleanValue)?.value ?: refused()
             val nextCursor = when (val raw = root["next_cursor"]) {
@@ -75,6 +79,7 @@ class CoreTenantClient(private val requester: CoreRequester) {
             var newest: ResolvedTenant? = null
             for (item in (root["data"] ?: refused()).arrayValue()) {
                 val tenant = item.objectValue()
+                if (tenant["organisation_id"]?.stringValue()?.lowercase() != organisationId.lowercase()) refused()
                 val slug = tenant["slug"]?.stringValue() ?: refused()
                 if (!SLUG.matches(slug)) refused()
                 val status = tenant["status"]?.stringValue() ?: refused()

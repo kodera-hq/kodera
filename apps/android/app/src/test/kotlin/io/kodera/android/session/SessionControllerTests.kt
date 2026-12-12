@@ -3001,26 +3001,40 @@ class SessionControllerTests {
         val logouts = java.util.concurrent.CopyOnWriteArrayList<String>()
         val ssoOpens = AtomicInteger()
         val forcedRefreshes = AtomicInteger()
-        var refusedTokens = setOf<String>()
+        @Volatile var refusedTokens = setOf<String>()
+        /** Statuses answered in turn before [exchangeStatus] applies. */
+        val statusScript = java.util.concurrent.ConcurrentLinkedQueue<Int>()
+        /** Runs on the worker before an exchange is answered, with its 1-based number. */
+        @Volatile var beforeAnswer: (Int) -> Unit = {}
+        /** Runs on the worker when the workspace-wide `/sync` arrives, before it is answered. */
+        @Volatile var onWorkspaceSync: () -> Unit = {}
+        /** Runs once a room `/sync` has been answered (its answer already decided). */
+        @Volatile var onRoomSync: () -> Unit = {}
         private var issued = 0
+        private val clock = java.util.concurrent.atomic.AtomicLong(1_000_000L)
         val client = io.kodera.android.client.MatrixSessionExchangeClient(io.kodera.android.client.MatrixHttpStub { request ->
             if (request.url.endsWith("/_matrix/client/v3/logout")) {
                 logouts += request.authorizationHeader.orEmpty()
                 return@MatrixHttpStub io.kodera.android.client.MatrixHttpReply(200, "{}".toByteArray())
             }
             exchangeRequests += request
-            if (exchangeStatus != 200) io.kodera.android.client.MatrixHttpReply(exchangeStatus, "{}".toByteArray(),
+            beforeAnswer(exchangeRequests.size)
+            val status = statusScript.poll() ?: exchangeStatus
+            if (status != 200) io.kodera.android.client.MatrixHttpReply(status, "{}".toByteArray(),
                 mapOf("Content-Type" to "application/problem+json", "Retry-After" to "1"))
             else io.kodera.android.client.MatrixHttpReply(200, ("""{"user_id":"@$vaultSubject:$tenantServer","device_id":"$exchangedDevice",""" +
                 """"access_token":"syt_exchanged_${++issued}","refresh_token":"syr_exchanged","expires_in_ms":300000}""").toByteArray())
-        }, { 0L }, { _, _ -> }, { 0.0 })
+        }, { clock.get() }, { millis, _ -> clock.addAndGet(millis) }, { 0.0 })
         val wiring get() = MatrixSessionExchangeWiring(enabled, client) { fallbackAvailable }
         val matrix = io.kodera.android.client.MatrixHttpStub { request ->
             val uri = java.net.URI(request.url)
             val bearer = request.authorizationHeader?.removePrefix("Bearer ")
+            // The workspace-wide sync asks for no timeline at all; a room's asks for its latest events.
+            val workspaceSync = uri.path == "/_matrix/client/v3/sync" && "\"limit\":0" in uri.query.orEmpty()
+            if (workspaceSync) onWorkspaceSync()
             matrixRequests += "${uri.host}${uri.path} ${bearer.orEmpty()}"
             val room = "!room:$tenantServer"
-            when {
+            val reply = when {
                 uri.path.endsWith("/logout") -> { logouts += request.authorizationHeader.orEmpty(); io.kodera.android.client.MatrixHttpReply(200, "{}".toByteArray()) }
                 bearer != null && bearer in refusedTokens -> io.kodera.android.client.MatrixHttpReply(401, """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray())
                 uri.path == "/_matrix/client/v3/refresh" -> io.kodera.android.client.MatrixHttpReply(401, """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray())
@@ -3030,15 +3044,20 @@ class SessionControllerTests {
                     """{"next_batch":"s1","rooms":{"join":{"$room":{"state":{"events":[]},"timeline":{"events":[]}}}}}""".toByteArray())
                 else -> io.kodera.android.client.MatrixHttpReply(404)
             }
+            if (uri.path == "/_matrix/client/v3/sync" && !workspaceSync) onRoomSync()
+            reply
         }
         val sso = io.kodera.android.client.MatrixSsoAuthorizer {
             ssoOpens.incrementAndGet()
             throw io.kodera.android.client.MatrixClientException(io.kodera.android.client.MatrixClientError.SSO_CALLBACK_UNAVAILABLE)
         }
 
-        fun controller(vararg members: MeOutcome, slug: String = "atelier", url: String? = exchangeUrl) = VaultedController(*members,
+        fun controller(vararg members: MeOutcome, slug: String = "atelier", url: String? = exchangeUrl,
+            tenants: (String) -> io.kodera.android.client.TenantResolution =
+                { io.kodera.android.client.TenantResolution.Tenant(io.kodera.android.client.ResolvedTenant(slug, url)) },
+        ) = VaultedController(*members,
             matrixHttpStub = matrix, exchange = wiring, ssoAuthorizer = sso,
-            tenants = { io.kodera.android.client.TenantResolution.Tenant(io.kodera.android.client.ResolvedTenant(slug, url)) },
+            tenants = tenants,
         ).also { f ->
             var n = 0
             f.browser.refreshAnswer = { grant, force ->
@@ -3209,6 +3228,179 @@ class SessionControllerTests {
             assertEquals("syt_exchanged_1", f.vault.open(tenant)?.session?.accessToken)
             assertEquals(0, world.ssoOpens.get())
             assertTrue(f.controller.phase is SessionPhase.SignedIn)
+        }
+    }
+
+    private val accessEnded = io.kodera.android.client.MatrixClientError.ACCESS_ENDED
+
+    /**
+     * The channel closes while its re-exchange is in flight, and `403` arrives after: the realm session is still
+     * live, so the tenant's vault row is removed all the same, and only it.
+     */
+    @Test fun accessEndedAfterTheChannelClosedStillPurgesTheVaultRow() {
+        val world = ExchangeWorld()
+        world.statusScript += listOf(404, 403)
+        world.controller(memberOf(workspaceA)).use { f ->
+            val tenant = f.tenantBinding()
+            val other = f.tenantBinding("other-hs.kodera.test")
+            assertTrue(f.vault.sealIfActive(f.persisted(tenant, "syt_refused"), tenant) { true })
+            assertTrue(f.vault.sealIfActive(f.persisted(other, "syt_other"), other) { true })
+            world.refusedTokens = setOf("syt_refused")
+            f.signIn("grant-closed")
+            f.drainWorkers()
+            assertEquals("start-up met an unavailable exchange", 1, world.exchangeRequests.size)
+            assertEquals("syt_refused", f.vault.open(tenant)?.session?.accessToken)
+            // The channel's own exchange is answered only once the channel has closed.
+            val closed = java.util.concurrent.CountDownLatch(1)
+            world.beforeAnswer = { n ->
+                if (n == 2) {
+                    mainQueue.add { f.controller.closeChannel(); closed.countDown() }
+                    assertTrue(closed.await(5, TimeUnit.SECONDS))
+                }
+            }
+            f.controller.openChannel(exchangeChannel, organisationA)
+            checkNotNull(f.controller.activeConversation).bootstrap()
+            f.drainWorkers()
+            assertNull(f.controller.activeConversation)
+            assertEquals(2, world.exchangeRequests.size)
+            assertNull("the ended session is gone from the vault", f.vault.open(tenant)?.session)
+            assertEquals("syt_other", f.vault.open(other)?.session?.accessToken)
+            assertTrue(f.service.isSignedIn)
+        }
+    }
+
+    /**
+     * The vault cannot be written when `403` arrives: the removal stays pending. Polls and a reopened channel
+     * still end at access ended with no stale token sent, and the removal finishes once storage recovers.
+     */
+    @Test fun aFailedPurgeStaysPendingAndFinishesOnceStorageRecovers() {
+        val world = ExchangeWorld(exchangeStatus = 403, fallbackAvailable = true)
+        world.controller(memberOf(workspaceA)).use { f ->
+            val tenant = f.tenantBinding()
+            assertTrue(f.vault.sealIfActive(f.persisted(tenant, "syt_refused"), tenant) { true })
+            world.refusedTokens = setOf("syt_refused")
+            // The first exchange is answered once storage has failed.
+            world.beforeAnswer = { check(f.entries.setWritable(false)) }
+            try {
+                f.signIn("grant-unwritable")
+                f.drainWorkers()
+                assertEquals(WorkspaceMessagesState.Failed(accessEnded), f.controller.workspaceMessages)
+                world.beforeAnswer = {}
+                f.entries.setWritable(true)
+                assertEquals("the removal failed: the row is still there", "syt_refused", f.vault.open(tenant)?.session?.accessToken)
+                f.entries.setWritable(false)
+
+                world.matrixRequests.clear()
+                val conversation = f.openExchangeChannel()
+                assertEquals(accessEnded, conversation.messagesNotice)
+                conversation.refreshSync(); f.drainWorkers()
+                f.controller.closeChannel()
+                val reopened = f.openExchangeChannel()
+                reopened.retryByMember(); f.drainWorkers()
+                assertEquals(accessEnded, reopened.messagesNotice)
+                assertTrue("no stale bearer is sent", world.matrixRequests.isEmpty())
+                assertEquals(1, world.exchangeRequests.size)
+                assertEquals(0, world.ssoOpens.get())
+
+                // Storage recovers: the next use removes the row, and still sends nothing.
+                f.entries.setWritable(true)
+                reopened.refreshSync(); f.drainWorkers()
+                assertEquals(accessEnded, reopened.messagesNotice)
+                assertNull(f.vault.open(tenant)?.session)
+                assertTrue(world.matrixRequests.isEmpty())
+            } finally { f.entries.setWritable(true) }
+        }
+    }
+
+    /**
+     * Workspace start-up and an open channel restored the same session. Start-up then meets `403`: the channel's
+     * next poll observes it with no request, and reopening stops there instead of offering the interactive sign-in.
+     */
+    @Test fun accessEndedAtStartUpEndsItForTheChannelThatSharesTheSession() {
+        val world = ExchangeWorld(exchangeStatus = 403, fallbackAvailable = true)
+        world.controller(memberOf(workspaceA)).use { f ->
+            val tenant = f.tenantBinding()
+            assertTrue(f.vault.sealIfActive(f.persisted(tenant, "syt_shared"), tenant) { true })
+            val channelSynced = java.util.concurrent.CountDownLatch(1)
+            var first = true
+            world.onWorkspaceSync = {
+                if (first) {
+                    first = false
+                    // While start-up's sync is in flight, a channel opens on the same session.
+                    mainQueue.add {
+                        f.controller.openChannel(exchangeChannel, organisationA)
+                        checkNotNull(f.controller.activeConversation).bootstrap()
+                    }
+                    assertTrue(channelSynced.await(5, TimeUnit.SECONDS))
+                    world.refusedTokens = setOf("syt_shared")
+                }
+            }
+            world.onRoomSync = { channelSynced.countDown() }
+            f.signIn("grant-shared")
+            f.drainWorkers()
+            assertEquals(WorkspaceMessagesState.Failed(accessEnded), f.controller.workspaceMessages)
+            val conversation = checkNotNull(f.controller.activeConversation)
+            assertTrue("the channel had loaded on the shared session", conversation.isBootstrapped)
+            assertNull(f.vault.open(tenant)?.session)
+
+            world.matrixRequests.clear()
+            conversation.refreshSync(); f.drainWorkers()
+            assertEquals(accessEnded, conversation.messagesNotice)
+            assertEquals(R.string.messages_access_ended, conversation.headerStatusRes)
+            f.controller.closeChannel()
+            val reopened = f.openExchangeChannel()
+            reopened.retryByMember(); f.drainWorkers()
+            assertEquals(accessEnded, reopened.messagesNotice)
+            assertNull(reopened.messagesActionRes)
+            assertTrue("no stale bearer is sent", world.matrixRequests.isEmpty())
+            assertEquals(1, world.exchangeRequests.size)
+            assertEquals(0, world.ssoOpens.get())
+        }
+    }
+
+    /**
+     * Core's tenant read fails. An older session is stored under the organisation's slug (`acme-sa`), whose
+     * tenant is `atelier`: start-up and the channel send nothing to `acme-sa` and open no browser on their own.
+     */
+    @Test fun aFailedTenantReadNeverSyncsTheOrganisationSlugsHomeserver() {
+        val world = ExchangeWorld(fallbackAvailable = true)
+        world.controller(memberOf(workspaceA), tenants = { io.kodera.android.client.TenantResolution.Unavailable }).use { f ->
+            val legacy = f.binding(workspaceA)
+            assertTrue(f.vault.sealIfActive(f.persisted(legacy, "syt_acme"), legacy) { true })
+            f.signIn("grant-core-down")
+            f.drainWorkers()
+            assertEquals(WorkspaceMessagesState.Failed(io.kodera.android.client.MatrixClientError.OPEN_MESSAGES_REQUIRED),
+                f.controller.workspaceMessages)
+            val conversation = f.openExchangeChannel()
+            conversation.refreshAutomatically(); f.drainWorkers()
+            assertEquals(io.kodera.android.client.MatrixClientError.OPEN_MESSAGES_REQUIRED, conversation.messagesNotice)
+            assertTrue(world.matrixRequests.none { "acme-sa" in it })
+            assertTrue(world.matrixRequests.isEmpty())
+            assertEquals(0, world.ssoOpens.get())
+            assertTrue(world.exchangeRequests.isEmpty())
+        }
+    }
+
+    /** The tenant's slot cannot be read: Retry where no URL is advertised never opens a new sign-in over it. */
+    @Test fun anUnreadableTenantSlotIsAnOutageNotAnEmptySlot() {
+        val world = ExchangeWorld(fallbackAvailable = true)
+        world.controller(memberOf(workspaceA), url = null).use { f ->
+            val tenant = f.tenantBinding()
+            assertTrue(f.vault.sealIfActive(f.persisted(tenant, "syt_kept"), tenant) { true })
+            f.signIn("grant-unreadable")
+            f.drainWorkers()
+            world.matrixRequests.clear()
+            try {
+                check(f.entries.setReadable(false) && f.entries.setExecutable(false) && f.entries.setWritable(false))
+                val conversation = f.openExchangeChannel()
+                assertNull(conversation.messagesNotice)
+                assertEquals(R.string.conversation_load_error, conversation.timelineErrorRes)
+                conversation.retryByMember(); f.drainWorkers()
+                assertFalse(conversation.isBootstrapped)
+            } finally { f.entries.setReadable(true); f.entries.setExecutable(true); f.entries.setWritable(true) }
+            assertEquals(0, world.ssoOpens.get())
+            assertTrue(world.exchangeRequests.isEmpty())
+            assertEquals("syt_kept", f.vault.open(tenant)?.session?.accessToken)
         }
     }
 }

@@ -3,6 +3,7 @@ package io.kodera.android.client
 import io.kodera.android.domain.LoopbackPolicy
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
@@ -30,59 +31,89 @@ class MatrixExchangeTransportTests {
         val saved = CopyOnWriteArrayList<PersistedMatrixSession>()
         val legacySaved = CopyOnWriteArrayList<ByteArray>()
         val logouts = CopyOnWriteArrayList<String>()
-        var ended = 0
-        var stored: PersistedMatrixSession? = null
+        val refreshBodies = CopyOnWriteArrayList<String>()
+        val pauses = CopyOnWriteArrayList<Long>()
+        @Volatile var ended = 0
+        @Volatile var stored: PersistedMatrixSession? = null
+        /** The organisation slug's slot (today's homeserver), read only by the interactive fallback. */
+        @Volatile var legacyStored: PersistedMatrixSession? = null
         var save: (ByteArray) -> Boolean = { bytes -> saved += PersistedMatrixSession.decodeVaultBytes(bytes); stored = saved.last(); true }
-        var refusedTokens = setOf<String>()
+        var load: () -> ByteArray? = { stored?.encodeVaultBytes() }
+        /** The vault removal on `403`; true once the session is gone. */
+        var remove: () -> Boolean = { stored = null; true }
+        @Volatile var refusedTokens = setOf<String>()
         var onExchange: () -> Unit = {}
+        var onSync: (String?) -> Unit = {}
+        var onRefresh: () -> Unit = {}
+        var refreshReply: () -> MatrixHttpReply = { MatrixHttpReply(401, """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray()) }
+        /** Null: the browser step is unavailable; otherwise its login token, and Matrix answers `/login` with [ssoSession]. */
+        var ssoGrant: String? = null
+        var ssoSession: PersistedMatrixSession = session("syt-sso")
+        var pause: (Long) -> Unit = { pauses += it }
+        val accounts = MatrixExchangeAccounts()
         val fence = SessionFence()
         private val requester = CoreRequester("https://core.test", LoopbackPolicy.REFUSE, FakeTokens())
-        private val room = MatrixRoomClient(requester, LoopbackPolicy.REFUSE, fence, MatrixHttpStub { request ->
+        private val stub = MatrixHttpStub { request ->
             val uri = java.net.URI(request.url)
             requests += "${uri.host}${uri.path} ${request.authorizationHeader.orEmpty()}"
             val bearer = request.authorizationHeader?.removePrefix("Bearer ")
             when (uri.path) {
-                "/_matrix/client/v3/sync" ->
+                "/_matrix/client/v3/sync" -> {
+                    onSync(bearer)
                     if (bearer in refusedTokens) MatrixHttpReply(401, """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray())
                     else MatrixHttpReply(200, """{"next_batch":"s-$bearer"}""".toByteArray())
-                "/_matrix/client/v3/refresh" -> MatrixHttpReply(401, """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray())
+                }
+                "/_matrix/client/v3/refresh" -> { refreshBodies += request.bodyUtf8.orEmpty(); onRefresh(); refreshReply() }
+                "/_matrix/client/v3/login" -> MatrixHttpReply(200, ("""{"user_id":"${ssoSession.userId}","device_id":"$device",""" +
+                    """"access_token":"${ssoSession.accessToken}","refresh_token":"syr-sso"}""").toByteArray())
+                "/_matrix/client/v3/logout" -> { logouts += bearer.orEmpty(); MatrixHttpReply(200) }
                 "/.well-known/matrix/client" -> MatrixHttpReply(404)
                 else -> MatrixHttpReply(404)
             }
-        })
-        private val binding get() = MatrixExchangeBinding(
+        }
+        val binding get() = MatrixExchangeBinding(
             serverSlug = "atelier",
             exchange = if (!advertised) null else { reason ->
                 reasons += reason
                 onExchange()
-                outcomes.removeAt(0)
+                synchronized(outcomes) { outcomes.removeAt(0) }
             },
-            loadVault = { stored?.encodeVaultBytes() },
+            loadVault = { load() },
             saveVault = { save(it) },
-            endAccess = { ended++; stored = null },
+            endAccess = { ended++; remove() },
             logout = { logouts += it.accessToken },
-            lock = Any(),
+            pause = { pause(it) },
         )
-        val transport = MatrixChannelConversationTransport(
-            roomClient = room,
-            organisationId = orgId,
-            organisationSlug = "acme-sa",
-            matrixDomain = "kodera.test",
-            vaultDeviceId = "device-1",
-            initialExpectedSubject = subject,
-            expectedSubjectProvider = { subject },
-            ssoAuthorizer = { request ->
-                ssoRequests += request
-                throw MatrixClientException(MatrixClientError.SSO_CALLBACK_UNAVAILABLE)
-            },
-            loadVault = { _, _ -> null },
-            saveVault = { _, _, bytes -> legacySaved += bytes; true },
-            exchange = MatrixExchangeMode(resolve = { if (tenantReadable) binding else null }, fallbackAvailable = { fallbackAvailable }),
-        )
+        private val built = CopyOnWriteArrayList<AutoCloseable>()
+
+        /** Another transport of the same member in the same process: its own Matrix client, the shared state. */
+        fun newTransport(fence: SessionFence = SessionFence()): MatrixChannelConversationTransport {
+            val room = MatrixRoomClient(requester, LoopbackPolicy.REFUSE, fence, stub)
+            return MatrixChannelConversationTransport(
+                roomClient = room,
+                organisationId = orgId,
+                organisationSlug = "acme-sa",
+                matrixDomain = "kodera.test",
+                vaultDeviceId = "device-1",
+                initialExpectedSubject = subject,
+                expectedSubjectProvider = { subject },
+                ssoAuthorizer = { request ->
+                    ssoRequests += request
+                    val grant = ssoGrant ?: throw MatrixClientException(MatrixClientError.SSO_CALLBACK_UNAVAILABLE)
+                    MatrixSsoTokenGrant(grant, "kodera://matrix")
+                },
+                loadVault = { _, _ -> legacyStored?.encodeVaultBytes() },
+                saveVault = { _, _, bytes -> legacySaved += bytes; true },
+                exchange = MatrixExchangeMode(resolve = { if (tenantReadable) binding else null },
+                    fallbackAvailable = { fallbackAvailable }, accountFor = { accounts.account(it) }),
+            ).also { built += it }
+        }
+
+        val transport = newTransport(fence)
 
         fun failure(block: () -> Unit): MatrixClientError = assertThrows(MatrixClientException::class.java) { block() }.reason
 
-        override fun close() { transport.close(); requester.close() }
+        override fun close() { built.forEach { it.close() }; requester.close() }
     }
 
     @Test fun firstLaunchReachesASyncedWorkspaceOnTheTenantsHomeserverWithNoBrowser() {
@@ -123,8 +154,9 @@ class MatrixExchangeTransportTests {
             assertEquals(1, f.ended)
             f.requests.clear()
             assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.syncWorkspace() })
-            assertTrue("the refused session is never sent again", f.requests.none { "syt-1" in it })
-            assertEquals(listOf(MatrixExchangeReason.NO_SESSION, MatrixExchangeReason.REFRESH_REFUSED, MatrixExchangeReason.NO_SESSION), f.reasons.toList())
+            assertTrue("nothing is sent once access ended", f.requests.isEmpty())
+            assertEquals("terminal: no exchange is tried again", listOf(MatrixExchangeReason.NO_SESSION,
+                MatrixExchangeReason.REFRESH_REFUSED), f.reasons.toList())
             assertTrue(f.ssoRequests.isEmpty())
         }
     }
@@ -200,6 +232,246 @@ class MatrixExchangeTransportTests {
             assertEquals(listOf("syt-late"), f.logouts.toList())
             assertTrue(f.saved.isEmpty())
             assertFalse(f.requests.any { "/sync" in it })
+        }
+    }
+
+    private val rotated = { MatrixHttpReply(200, """{"access_token":"syt-rot","refresh_token":"syr-rot"}""".toByteArray()) }
+
+    /** Runs [block] on its own thread; the result or the failure comes back from [Future.get]. */
+    private fun <T> async(block: () -> T): java.util.concurrent.Future<T> =
+        java.util.concurrent.Executors.newSingleThreadExecutor().let { pool -> pool.submit(block).also { pool.shutdown() } }
+
+    private fun outcomeOf(future: java.util.concurrent.Future<String>): Any = try {
+        future.get(10, java.util.concurrent.TimeUnit.SECONDS)
+    } catch (error: java.util.concurrent.ExecutionException) {
+        (error.cause as? MatrixClientException)?.reason ?: throw error
+    }
+
+    @Test fun aRequestRejectedByTheExchangeNeverOffersTheFallback() {
+        Fixture(mutableListOf(MatrixExchangeOutcome.RequestRejected), fallbackAvailable = true).use { f ->
+            assertEquals(MatrixClientError.MESSAGES_UNAVAILABLE, f.failure { f.transport.asMemberAction { f.transport.syncWorkspace() } })
+            assertTrue(f.ssoRequests.isEmpty())
+        }
+    }
+
+    /**
+     * The workspace transport and an open channel's transport restored the same session. The workspace's
+     * start-up meets `403`: the channel's next poll observes it with no request at all, and reopening stops
+     * there instead of offering the interactive sign-in.
+     */
+    @Test fun accessEndedSeenByOneTransportEndsItForEveryTransportOnThatHomeserver() {
+        Fixture(mutableListOf(MatrixExchangeOutcome.AccessEnded), fallbackAvailable = true).use { f ->
+            f.stored = session("syt-old")
+            val channel = f.newTransport()
+            assertEquals("s-syt-old", channel.syncWorkspace())
+            assertEquals("s-syt-old", f.transport.syncWorkspace())
+            f.refusedTokens = setOf("syt-old")
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.syncWorkspace() })
+            assertNull(f.stored)
+            f.requests.clear()
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { channel.syncRoom("!room:$tenantServer", "s1", null) })
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { channel.asMemberAction { channel.syncWorkspace() } })
+            val reopened = f.newTransport()
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { reopened.asMemberAction { reopened.syncWorkspace() } })
+            assertTrue("no stale bearer is sent", f.requests.isEmpty())
+            assertTrue(f.ssoRequests.isEmpty())
+            assertEquals(1, f.reasons.size)
+            assertEquals(1, f.ended)
+        }
+    }
+
+    /** A vault removal that fails stays pending: no use restores the ended session, and the removal finishes later. */
+    @Test fun aFailedRemovalIsRetriedAndNothingRestoresTheEndedSessionMeanwhile() {
+        Fixture(mutableListOf(MatrixExchangeOutcome.AccessEnded)).use { f ->
+            f.stored = session("syt-old")
+            f.transport.syncWorkspace()
+            f.refusedTokens = setOf("syt-old")
+            var attempts = 0
+            f.remove = { attempts++; if (attempts == 1) throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE) else false }
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.syncWorkspace() })
+            val account = f.accounts.account(tenantServer)
+            assertTrue(account.isRemovalPending)
+            assertEquals("syt-old", f.stored?.accessToken)
+            f.requests.clear()
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.syncWorkspace() })
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.newTransport().syncWorkspace() })
+            assertTrue("the ended session is never restored or sent", f.requests.isEmpty())
+            assertEquals(3, attempts)
+            assertTrue(account.isRemovalPending)
+            // Storage recovers: the next use finishes the removal, and still sends nothing.
+            f.remove = { attempts++; f.stored = null; true }
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.syncWorkspace() })
+            assertNull(f.stored)
+            assertFalse(account.isRemovalPending)
+            assertTrue(f.requests.isEmpty())
+            assertEquals(1, f.reasons.size)
+        }
+    }
+
+    /**
+     * Stored session → `/sync` `401` → `/refresh` `401` → exchange unavailable (`404`) → the member's Retry where
+     * the fallback works: the browser opens once and the refused token is never sent again.
+     */
+    @Test fun theFallbackNeverRestoresTheSessionWhoseRefreshWasRefused() {
+        Fixture(mutableListOf(MatrixExchangeOutcome.Unavailable), fallbackAvailable = true).use { f ->
+            f.stored = session("syt-old")
+            f.refusedTokens = setOf("syt-old")
+            f.ssoGrant = "login-1"
+            var afterExchange = -1
+            f.onExchange = { afterExchange = f.requests.size }
+            assertEquals("s-syt-sso", f.transport.asMemberAction { f.transport.syncWorkspace() })
+            assertEquals(1, f.ssoRequests.size)
+            assertEquals(listOf(MatrixExchangeReason.REFRESH_REFUSED), f.reasons.toList())
+            assertTrue(f.requests.drop(afterExchange).none { "/sync" in it && "syt-old" in it })
+            assertEquals("syt-sso", f.stored?.accessToken)
+        }
+        // A poll stops at "Open messages", and neither it nor another transport resends the refused token.
+        Fixture(mutableListOf(MatrixExchangeOutcome.Unavailable), fallbackAvailable = true).use { f ->
+            f.stored = session("syt-old")
+            f.refusedTokens = setOf("syt-old")
+            assertEquals(MatrixClientError.OPEN_MESSAGES_REQUIRED, f.failure { f.transport.syncWorkspace() })
+            f.requests.clear()
+            assertEquals(MatrixClientError.OPEN_MESSAGES_REQUIRED, f.failure { f.transport.syncWorkspace() })
+            f.outcomes = mutableListOf(MatrixExchangeOutcome.Unavailable)
+            assertEquals(MatrixClientError.OPEN_MESSAGES_REQUIRED, f.failure { f.newTransport().syncWorkspace() })
+            assertTrue(f.requests.none { "syt-old" in it })
+            assertTrue(f.ssoRequests.isEmpty())
+        }
+    }
+
+    /** Core's tenant read failed: the organisation slug's stored session is neither synced nor signed in to without both gates. */
+    @Test fun aFailedTenantReadNeverUsesTheOrganisationSlugSlotWithoutBothGates() {
+        Fixture(tenantReadable = false).use { f ->
+            f.legacyStored = session("syt-acme", server = "acme-sa.kodera.test")
+            assertEquals(MatrixClientError.MESSAGES_UNAVAILABLE, f.failure { f.transport.syncWorkspace() })
+            assertEquals(MatrixClientError.MESSAGES_UNAVAILABLE, f.failure { f.transport.asMemberAction { f.transport.syncWorkspace() } })
+            f.fallbackAvailable = true
+            assertEquals(MatrixClientError.OPEN_MESSAGES_REQUIRED, f.failure { f.transport.syncWorkspace() })
+            assertTrue("nothing is sent to the organisation slug's homeserver", f.requests.isEmpty())
+            assertTrue(f.ssoRequests.isEmpty())
+            // Both gates: the member's own action, where the callback works.
+            assertEquals("s-syt-acme", f.transport.asMemberAction { f.transport.syncWorkspace() })
+            assertEquals(listOf("acme-sa.kodera.test/_matrix/client/v3/sync Bearer syt-acme"), f.requests.toList())
+        }
+    }
+
+    /** Back-off waits run with the account's lock released: a sibling is never stalled, and nothing is exchanged twice. */
+    @Test fun aBackOffWaitNeverHoldsTheAccountLock() {
+        Fixture(mutableListOf(MatrixExchangeOutcome.Wait(30_000L), MatrixExchangeOutcome.Issued(session("syt-b")))).use { f ->
+            val paused = java.util.concurrent.CountDownLatch(1)
+            val resume = java.util.concurrent.CountDownLatch(1)
+            f.pause = { millis -> f.pauses += millis; paused.countDown(); resume.await(10, java.util.concurrent.TimeUnit.SECONDS) }
+            val waiting = async { f.transport.syncWorkspace() }
+            assertTrue(paused.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            val sibling = async { f.newTransport().syncWorkspace() }
+            assertEquals("the sibling is served while the first one waits", "s-syt-b", sibling.get(5, java.util.concurrent.TimeUnit.SECONDS))
+            resume.countDown()
+            assertEquals("the waiter takes the sibling's session, with no second exchange", "s-syt-b", outcomeOf(waiting))
+            assertEquals(2, f.reasons.size)
+            assertEquals(listOf(30_000L), f.pauses.toList())
+            assertEquals(listOf("syt-b"), f.saved.map { it.accessToken })
+        }
+    }
+
+    /** Two transports meet the same expired session at once: one `/refresh` of its single-use token, one save. */
+    @Test fun concurrentRecoveriesRefreshTheSingleUseTokenOnce() {
+        Fixture().use { f ->
+            f.stored = session("syt-old", refresh = "syr-old")
+            val channel = f.newTransport()
+            f.transport.syncWorkspace(); channel.syncWorkspace()
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = rotated
+            val bothRefused = java.util.concurrent.CountDownLatch(2)
+            f.onSync = { bearer -> if (bearer == "syt-old") { bothRefused.countDown(); bothRefused.await(5, java.util.concurrent.TimeUnit.SECONDS) } }
+            val inFlight = java.util.concurrent.atomic.AtomicInteger()
+            val most = java.util.concurrent.atomic.AtomicInteger()
+            f.onRefresh = { most.accumulateAndGet(inFlight.incrementAndGet(), ::maxOf); Thread.sleep(100); inFlight.decrementAndGet() }
+            val first = async { f.transport.syncWorkspace() }
+            val second = async { channel.syncWorkspace() }
+            assertEquals("s-syt-rot", outcomeOf(first))
+            assertEquals("s-syt-rot", outcomeOf(second))
+            assertEquals(listOf("""{"refresh_token":"syr-old"}"""), f.refreshBodies.toList())
+            assertEquals(1, most.get())
+            assertEquals(listOf("syt-rot"), f.saved.map { it.accessToken })
+            assertTrue(f.reasons.isEmpty())
+        }
+        // The refresh refused and access ended meanwhile: no stale save repopulates the purged slot.
+        Fixture(mutableListOf(MatrixExchangeOutcome.AccessEnded)).use { f ->
+            f.stored = session("syt-old", refresh = "syr-old")
+            val channel = f.newTransport()
+            f.transport.syncWorkspace(); channel.syncWorkspace()
+            f.refusedTokens = setOf("syt-old")
+            val bothRefused = java.util.concurrent.CountDownLatch(2)
+            f.onSync = { bearer -> if (bearer == "syt-old") { bothRefused.countDown(); bothRefused.await(5, java.util.concurrent.TimeUnit.SECONDS) } }
+            val first = async { f.transport.syncWorkspace() }
+            val second = async { channel.syncWorkspace() }
+            assertEquals(MatrixClientError.ACCESS_ENDED, outcomeOf(first))
+            assertEquals(MatrixClientError.ACCESS_ENDED, outcomeOf(second))
+            assertEquals(1, f.refreshBodies.size)
+            assertEquals(1, f.reasons.size)
+            assertTrue(f.saved.isEmpty())
+            assertNull(f.stored)
+        }
+    }
+
+    @Test fun aFallbackSessionThatCannotBeStoredIsLoggedOut() {
+        Fixture(advertised = false, fallbackAvailable = true).use { f ->
+            f.ssoGrant = "login-1"
+            f.save = { throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE) }
+            assertEquals(MatrixClientError.SERVICE_UNAVAILABLE, f.failure { f.transport.asMemberAction { f.transport.syncWorkspace() } })
+            assertEquals(listOf("syt-sso"), f.logouts.toList())
+        }
+    }
+
+    /** The retried request after a silent refresh keeps the foreground cycle's fence: backgrounding stops it. */
+    @Test fun aSilentRefreshKeepsTheSyncCyclesFence() {
+        Fixture().use { f ->
+            f.stored = session("syt-old", refresh = "syr-old")
+            f.transport.syncWorkspace()
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = rotated
+            val cycle = SessionFence()
+            f.onRefresh = { cycle.invalidate() }
+            assertEquals(MatrixClientError.SIGNED_OUT, f.failure { f.transport.syncRoom("!room:$tenantServer", "s1", cycle) })
+            assertEquals("syt-rot", f.stored?.accessToken)
+            assertTrue("the backgrounded cycle sends nothing more", f.requests.none { "/sync" in it && "syt-rot" in it })
+        }
+    }
+
+    @Test fun anUnreadableVaultIsAnOutageNeverAnEmptySlot() {
+        Fixture(advertised = false, fallbackAvailable = true).use { f ->
+            f.ssoGrant = "login-1"
+            f.load = { throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE) }
+            assertEquals(MatrixClientError.SERVICE_UNAVAILABLE, f.failure { f.transport.asMemberAction { f.transport.syncWorkspace() } })
+            assertTrue(f.ssoRequests.isEmpty())
+            assertTrue(f.saved.isEmpty())
+        }
+    }
+
+    /** A tenant read with no URL is read again on the member's Retry, so a URL Core advertised since is used. */
+    @Test fun retryRereadsATenantThatHadNoUrl() {
+        Fixture(mutableListOf(MatrixExchangeOutcome.Issued(session("syt-1"))), advertised = false).use { f ->
+            var reads = 0
+            val transport = MatrixChannelConversationTransport(
+                roomClient = MatrixRoomClient(CoreRequester("https://core.test", LoopbackPolicy.REFUSE, FakeTokens()),
+                    LoopbackPolicy.REFUSE, SessionFence(), MatrixHttpStub { request ->
+                        f.requests += request.url
+                        MatrixHttpReply(200, """{"next_batch":"s-${request.authorizationHeader?.removePrefix("Bearer ")}"}""".toByteArray())
+                    }),
+                organisationId = orgId, organisationSlug = "acme-sa", matrixDomain = "kodera.test", vaultDeviceId = "device-1",
+                initialExpectedSubject = subject, expectedSubjectProvider = { subject },
+                ssoAuthorizer = { throw MatrixClientException(MatrixClientError.SSO_CALLBACK_UNAVAILABLE) },
+                loadVault = { _, _ -> null }, saveVault = { _, _, _ -> true },
+                exchange = MatrixExchangeMode(resolve = { reads++; f.binding }, fallbackAvailable = { false }),
+            )
+            assertEquals(MatrixClientError.MESSAGES_UNAVAILABLE, f.failure { transport.syncWorkspace() })
+            f.advertised = true
+            assertEquals("a poll keeps what it read", MatrixClientError.MESSAGES_UNAVAILABLE, f.failure { transport.syncWorkspace() })
+            assertEquals(1, reads)
+            assertEquals("s-syt-1", transport.asMemberAction { transport.syncWorkspace() })
+            assertEquals(2, reads)
+            assertEquals(listOf(MatrixExchangeReason.NO_SESSION), f.reasons.toList())
+            transport.close()
         }
     }
 }
