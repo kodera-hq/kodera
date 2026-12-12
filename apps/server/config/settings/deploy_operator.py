@@ -26,6 +26,7 @@ from config.environment import (
     community_origin,
     ee_audit_signing_seed,
     intake_admitted,
+    matrix_domain_suffix,
     matrix_replay_transport_factory,
     ops_discord_webhook_url,
     staff_issuer,
@@ -147,6 +148,9 @@ KODERA_SYNAPSE_URL = synapse_url(os.environ)
 KODERA_SYNAPSE_ADMIN_TOKEN = synapse_admin_token(os.environ)
 KODERA_SYNAPSE_SERVER_NAME = synapse_server_name(os.environ)
 KODERA_MATRIX_REPLAY_TRANSPORT_FACTORY = matrix_replay_transport_factory(os.environ)
+# The suffix tenant homeservers are named under, which the exchange command validates a client API
+# host against: the API's own value, so a staging operator never checks against production's.
+KODERA_MATRIX_DOMAIN_SUFFIX = matrix_domain_suffix(os.environ)
 
 KODERA_OPS_DISCORD_WEBHOOK_URL = ops_discord_webhook_url(os.environ)
 

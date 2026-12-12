@@ -508,3 +508,22 @@ Category override changes (`workspace.category.overrides_updated`) and child syn
 (`workspace.category.overrides_synced`) are tenant events targeting the workspace governance
 record. Synchronization records only the category identifier and child count. Permanent channel
 deletion records `workspace_id`, `channel_id`, `kind`, former `category_id` and `position`.
+
+## Operator exchange writer pending central registry integration
+
+Status: Implemented operator-only writer; central registry/contract cutover remains Proposed.
+
+| Action | Actor | Target kind | Retention |
+|---|---|---|---|
+| `tenant.matrix_exchange_enabled`, `tenant.matrix_exchange_host_updated` | staff | `tenant` | standard |
+| `tenant.matrix_exchange_disabled`, `tenant.matrix_exchange_stop_overridden` | staff | `tenant` | standard |
+
+`manage.py matrix_session_exchange` (SRV-ADR-0027) writes each action in the transaction of the
+change it records, under a current `staff_operator` grant; `apps/audit/services.py` closes the
+action names. `...enabled` carries the validated client API host and the revision of the member
+set recorded with it (IC-4); `...host_updated` the previous and new host; `...disabled` the disable
+time; `...stop_overridden` the disable time and the operator's reason. None carries a token, a
+Matrix subject or a member. A stop override does not shorten the realm handoff: another tenant of
+the realm may take the exchange only 15 minutes after the later of the disable and the override.
+The command adds no HTTP endpoint. The Proposed central registry and future contract audit
+declarations must include these actions before that cutover is released.

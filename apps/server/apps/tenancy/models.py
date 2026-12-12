@@ -23,6 +23,8 @@ TENANT_STATUSES = (
     "deleted",
     "failed",
 )
+# The longest reason an operator records with a stop override, in characters.
+STOP_OVERRIDE_REASON_MAX = 500
 SLUG = r"^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$"
 # Labels a tenant may not take: the platform's own hosts, and punycode (`xn--`), which can render
 # as another name. A closed list: adding a name is a contract change and a migration. Since contract
@@ -87,6 +89,11 @@ class Tenant(StoredModel):
     matrix_session_exchange_socket_serving = models.BooleanField(null=True, blank=True)
     matrix_session_exchange_sweep_failing = models.BooleanField(null=True, blank=True)
     matrix_session_exchange_last_sweep_at = models.DateTimeField(null=True, blank=True)
+    # An operator's audited confirmation that the disabled exchange has stopped, for a tenant whose
+    # agent cannot report it. All three are set together and cleared on every enable or disable.
+    matrix_session_exchange_stop_override_at = models.DateTimeField(null=True, blank=True)
+    matrix_session_exchange_stop_override_by = models.UUIDField(null=True, blank=True)
+    matrix_session_exchange_stop_override_reason = models.TextField(null=True, blank=True)  # noqa: DJ001 - unset until an override
     profile_ref = models.TextField(null=True, blank=True)  # noqa: DJ001 - the contract's null
     locale = models.TextField(default="fr")
 
@@ -102,6 +109,29 @@ class Tenant(StoredModel):
                 name="tenancy_exchange_host_required",
                 condition=Q(matrix_session_exchange=False)
                 | Q(matrix_client_api_host__isnull=False),
+            ),
+            models.CheckConstraint(
+                name="tenancy_exchange_stop_override_complete",
+                condition=Q(
+                    matrix_session_exchange_stop_override_at__isnull=True,
+                    matrix_session_exchange_stop_override_by__isnull=True,
+                    matrix_session_exchange_stop_override_reason__isnull=True,
+                )
+                | Q(
+                    matrix_session_exchange_stop_override_at__isnull=False,
+                    matrix_session_exchange_stop_override_by__isnull=False,
+                    matrix_session_exchange_stop_override_reason__isnull=False,
+                ),
+            ),
+            models.CheckConstraint(
+                name="tenancy_exchange_stop_override_reason_valid",
+                condition=Q(matrix_session_exchange_stop_override_reason__isnull=True)
+                | Q(
+                    matrix_session_exchange_stop_override_reason__length__range=(
+                        1,
+                        STOP_OVERRIDE_REASON_MAX,
+                    )
+                ),
             ),
             models.CheckConstraint(name="tenancy_tenant_slug_valid", condition=Q(slug__regex=SLUG)),
             models.CheckConstraint(

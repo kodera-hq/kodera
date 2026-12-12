@@ -68,7 +68,37 @@ def validate_client_api_host(client_api_host: str, *, slug: str, suffix: str) ->
     return host
 
 
+STOP_OVERRIDE_FIELDS = (
+    "matrix_session_exchange_stop_override_at",
+    "matrix_session_exchange_stop_override_by",
+    "matrix_session_exchange_stop_override_reason",
+)
+
+
+def _clear_stop_override(tenant: Tenant) -> None:
+    """An override confirms one disable only; it never carries over to a later one."""
+    for field in STOP_OVERRIDE_FIELDS:
+        setattr(tenant, field, None)
+
+
+def _stop_overridden(tenant: Tenant, now: datetime) -> bool:
+    """An operator's audited override, still held to the full floor from the later of the disable
+    and the override itself."""
+    disabled = tenant.matrix_session_exchange_disabled_at
+    overridden = tenant.matrix_session_exchange_stop_override_at
+    return (
+        disabled is not None
+        and overridden is not None
+        and disabled <= overridden
+        and tenant.matrix_session_exchange_stop_override_by is not None
+        and bool(tenant.matrix_session_exchange_stop_override_reason)
+        and now - max(disabled, overridden) >= STOP_FLOOR
+    )
+
+
 def _confirmed_stopped(tenant: Tenant, now: datetime) -> bool:
+    if _stop_overridden(tenant, now):
+        return True
     disabled = tenant.matrix_session_exchange_disabled_at
     stopped = tenant.matrix_session_exchange_stopped_at
     reported = tenant.matrix_session_exchange_reported_at
@@ -113,11 +143,13 @@ def set_matrix_session_exchange(
             tenant.matrix_client_api_host = None
             if tenant.matrix_session_exchange_disabled_at is None:
                 tenant.matrix_session_exchange_disabled_at = timezone.now()
+            _clear_stop_override(tenant)
             tenant.save(
                 update_fields=[
                     "matrix_session_exchange",
                     "matrix_client_api_host",
                     "matrix_session_exchange_disabled_at",
+                    *STOP_OVERRIDE_FIELDS,
                     "updated_at",
                 ]
             )
@@ -136,6 +168,7 @@ def set_matrix_session_exchange(
     tenant.matrix_session_exchange = True
     tenant.matrix_session_exchange_disabled_at = None
     tenant.matrix_session_exchange_stopped_at = None
+    _clear_stop_override(tenant)
     # Acquire the partial unique index entry before reading handoff history. If a
     # competing owner disabled or was deleted while we waited, the next statement
     # sees its committed state. A refusal rolls the claim and host change back.
@@ -145,6 +178,7 @@ def set_matrix_session_exchange(
                 "matrix_session_exchange",
                 "matrix_session_exchange_disabled_at",
                 "matrix_session_exchange_stopped_at",
+                *STOP_OVERRIDE_FIELDS,
                 "matrix_client_api_host",
                 "updated_at",
             ]
