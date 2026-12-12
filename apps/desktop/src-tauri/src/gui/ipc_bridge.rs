@@ -714,13 +714,12 @@ impl DesktopWebViewBridge {
             | "desktop_oidc_refresh_session"
             | "desktop_oidc_clear_session"
             | "desktop_matrix_sso_loopback" => {
-                if cmd_raw == "desktop_oidc_clear_session" {
+                let global_clear = cmd_raw == "desktop_oidc_clear_session"
+                    && self.native_oidc.prepare_clear_session(json_body) == Ok(true);
+                if global_clear {
                     self.core_requests.abort_all();
                 }
-                if matches!(
-                    cmd_raw,
-                    "desktop_oidc_exchange_loopback" | "desktop_oidc_clear_session"
-                ) {
+                if cmd_raw == "desktop_oidc_exchange_loopback" || global_clear {
                     self.native_oidc
                         .epoch
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);

@@ -1019,7 +1019,7 @@ struct LocalExchangeRunner {
     values: Mutex<BTreeMap<String, Zeroizing<Vec<u8>>>>,
     calls: Mutex<Vec<LocalExchangeCall>>,
     fail_write: AtomicBool,
-    fail_unseal: AtomicBool,
+    unseal_error: Mutex<Option<KeychainError>>,
 }
 impl OsKeychainProcessRunner for LocalExchangeRunner {
     fn run_piped(
@@ -1050,8 +1050,19 @@ impl OsKeychainProcessRunner for LocalExchangeRunner {
                 }
                 output.extend_from_slice(mock_seal_encoding(rest).as_bytes());
             } else {
-                if self.fail_unseal.load(Ordering::SeqCst) {
-                    return Err(KeychainError::BackendUnavailable);
+                if let Some(error) = *self.unseal_error.lock().unwrap() {
+                    return match error {
+                        KeychainError::BackendTimeout | KeychainError::BackendUnavailable => {
+                            Ok(OsKeychainExecOutput {
+                                status_code: None,
+                                stdout: Zeroizing::new(Vec::new()),
+                                stderr_has_bytes: false,
+                                missing_program: error == KeychainError::BackendUnavailable,
+                                timed_out: error == KeychainError::BackendTimeout,
+                            })
+                        }
+                        _ => Err(error),
+                    };
                 }
                 let decoded = mock_unseal_encoding(payload);
                 if decoded.get(..64) != Some(entropy) {
@@ -1136,6 +1147,24 @@ impl os_backend::MachineIdentityProvider for TestMachine {
             .collect())
     }
 }
+fn local_exchange_test_root(
+    platform: OsKeychainPlatform,
+    root: Option<PathBuf>,
+) -> Option<PathBuf> {
+    // Resolve the host's temporary-directory alias without creating any mock keychain files.
+    #[cfg(unix)]
+    if platform == OsKeychainPlatform::MacOsSecurity {
+        return root.map(|path| {
+            path.parent()
+                .unwrap()
+                .canonicalize()
+                .unwrap()
+                .join(path.file_name().unwrap())
+        });
+    }
+    let _ = platform;
+    root
+}
 fn local_exchange_store(
     platform: OsKeychainPlatform,
     root: Option<PathBuf>,
@@ -1143,7 +1172,7 @@ fn local_exchange_store(
 ) -> IssuerExchangeStore {
     IssuerExchangeStore::with_backend(LocalExchangeBackend::with_machine_identity(
         platform,
-        root,
+        local_exchange_test_root(platform, root),
         runner,
         Arc::new(TestMachine("M1")),
     ))
@@ -1367,8 +1396,9 @@ fn exchange_commands_are_local_and_never_put_credentials_on_argv() {
         OsKeychainPlatform::MacOsSecurity,
     ] {
         let runner = Arc::new(LocalExchangeRunner::default());
-        let root = fresh_keychain_test_dir("exchange-command");
-        let store = local_exchange_store(platform, Some(root.clone()), runner.clone());
+        let root = (platform == OsKeychainPlatform::MacOsSecurity)
+            .then(|| PathBuf::from("/tmp/kodera-test-login.keychain-db"));
+        let store = local_exchange_store(platform, root, runner.clone());
         let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
         store
             .store_session(
@@ -1405,7 +1435,6 @@ fn exchange_commands_are_local_and_never_put_credentials_on_argv() {
                     .any(|p| p == ["xdg:schema", "io.kodera.desktop.exchange.local"]));
             }
         }
-        fs::remove_dir_all(root).unwrap();
     }
 }
 
@@ -1658,8 +1687,14 @@ fn realm_issuers_have_independent_installations_budgets_and_lifecycles() {
 fn assert_copied_entry_is_absent_on_another_machine(platform: OsKeychainPlatform) {
     let scratch = fresh_keychain_test_dir("exchange-machine");
     let first = Arc::new(LocalExchangeRunner::default());
-    let root = scratch.join("first/AppData/Local");
-    let store = local_exchange_store(platform, Some(root.clone()), first.clone());
+    let root = match platform {
+        OsKeychainPlatform::LinuxSecretTool => None,
+        OsKeychainPlatform::MacOsSecurity => {
+            Some(PathBuf::from("/tmp/kodera-test-login.keychain-db"))
+        }
+        OsKeychainPlatform::WindowsPasswordVault => Some(scratch.join("first/AppData/Local")),
+    };
+    let store = local_exchange_store(platform, root.clone(), first.clone());
     let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
     store
         .store_session(
@@ -1669,11 +1704,20 @@ fn assert_copied_entry_is_absent_on_another_machine(platform: OsKeychainPlatform
         .unwrap();
     let copied = Arc::new(LocalExchangeRunner::default());
     *copied.values.lock().unwrap() = first.values.lock().unwrap().clone();
-    let restored_root = scratch.join("restored/AppData/Local");
+    let restored_root = match platform {
+        OsKeychainPlatform::LinuxSecretTool => None,
+        OsKeychainPlatform::MacOsSecurity => {
+            Some(PathBuf::from("/tmp/kodera-test-restored.keychain-db"))
+        }
+        OsKeychainPlatform::WindowsPasswordVault => Some(scratch.join("restored/AppData/Local")),
+    };
     if platform == OsKeychainPlatform::WindowsPasswordVault {
-        let destination = restored_root.join("Kodera/exchange-local");
+        let destination = restored_root
+            .as_ref()
+            .unwrap()
+            .join("Kodera/exchange-local");
         fs::create_dir_all(&destination).unwrap();
-        for file in fs::read_dir(root.join("Kodera/exchange-local")).unwrap() {
+        for file in fs::read_dir(root.as_ref().unwrap().join("Kodera/exchange-local")).unwrap() {
             let file = file.unwrap();
             // Copy the actual persisted sealed file, not just an empty directory.
             fs::copy(file.path(), destination.join(file.file_name())).unwrap();
@@ -1681,7 +1725,7 @@ fn assert_copied_entry_is_absent_on_another_machine(platform: OsKeychainPlatform
     }
     let restored = IssuerExchangeStore::with_backend(LocalExchangeBackend::with_machine_identity(
         platform,
-        Some(restored_root),
+        local_exchange_test_root(platform, restored_root),
         copied,
         Arc::new(TestMachine("M2")),
     ));
@@ -1751,10 +1795,9 @@ fn unreadable_machine_identity_never_falls_back() {
 #[test]
 fn macos_maximum_payload_roundtrips_with_framing_and_delete_confirmation() {
     let runner = Arc::new(LocalExchangeRunner::default());
-    let root = fresh_keychain_test_dir("exchange-budget");
     let store = local_exchange_store(
         OsKeychainPlatform::MacOsSecurity,
-        Some(root.clone()),
+        Some(PathBuf::from("/tmp/kodera-test-login.keychain-db")),
         runner.clone(),
     );
     let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
@@ -1823,7 +1866,6 @@ fn macos_maximum_payload_roundtrips_with_framing_and_delete_confirmation() {
     // The runner returns exit 0 with stderr bytes for this confirmation.
     store.delete_issuer(EXCHANGE_ISSUER).unwrap();
     assert!(store.load(EXCHANGE_ISSUER).unwrap().is_none());
-    fs::remove_dir_all(root).unwrap();
 }
 #[test]
 fn windows_local_path_validation_is_lexical_on_every_host() {
@@ -2011,15 +2053,17 @@ fn each_exchange_operation_reads_machine_identity_once() {
         OsKeychainPlatform::WindowsPasswordVault,
     ] {
         let scratch = fresh_keychain_test_dir("exchange-count");
-        let root = if platform == OsKeychainPlatform::WindowsPasswordVault {
-            scratch.join("AppData/Local")
-        } else {
-            scratch.clone()
+        let root = match platform {
+            OsKeychainPlatform::LinuxSecretTool => None,
+            OsKeychainPlatform::MacOsSecurity => {
+                Some(PathBuf::from("/tmp/kodera-test-login.keychain-db"))
+            }
+            OsKeychainPlatform::WindowsPasswordVault => Some(scratch.join("AppData/Local")),
         };
         let identity = Arc::new(CountingMachine(AtomicU64::new(0)));
         let store = IssuerExchangeStore::with_backend(LocalExchangeBackend::with_machine_identity(
             platform,
-            Some(root),
+            local_exchange_test_root(platform, root),
             Arc::new(LocalExchangeRunner::default()),
             identity.clone(),
         ));
@@ -2094,8 +2138,56 @@ fn windows_envelope_distinguishes_foreign_machine_from_local_corruption() {
         );
         assert_eq!(runner.calls.lock().unwrap().len(), calls);
     }
-    // Valid framing and same machine, but DPAPI ciphertext bound to different entropy.
+    for (field, invalid) in [
+        ("v", serde_json::json!(2)),
+        ("machine", serde_json::json!("G".repeat(64))),
+        ("dpapi", serde_json::json!("!!!!")),
+        ("digest", serde_json::json!("")),
+        ("digest", serde_json::json!("A".repeat(64))),
+        ("digest", serde_json::json!("0".repeat(64))),
+    ] {
+        let mut malformed = envelope.clone();
+        malformed[field] = invalid;
+        fs::write(&path, malformed.to_string()).unwrap();
+        assert_eq!(
+            store.load(EXCHANGE_ISSUER).unwrap_err(),
+            KeychainError::BackendFailure
+        );
+        assert_eq!(
+            other.load(EXCHANGE_ISSUER).unwrap_err(),
+            KeychainError::BackendFailure
+        );
+        assert_eq!(runner.calls.lock().unwrap().len(), calls);
+    }
+    // A one-bit machine-field change remains valid hex but invalidates the digest.
+    let machine = envelope["machine"].as_str().unwrap();
+    let first = u8::from_str_radix(&machine[..1], 16).unwrap() ^ 1;
+    envelope["machine"] = serde_json::json!(format!("{first:x}{}", &machine[1..]));
+    let corrupted = envelope.to_string();
+    fs::write(&path, &corrupted).unwrap();
+    assert_eq!(
+        store.load(EXCHANGE_ISSUER).unwrap_err(),
+        KeychainError::BackendFailure
+    );
+    assert_eq!(
+        store.ensure_issuer(EXCHANGE_ISSUER).unwrap_err(),
+        KeychainError::BackendFailure
+    );
+    assert_eq!(fs::read(&path).unwrap(), corrupted.as_bytes());
+    assert_eq!(runner.calls.lock().unwrap().len(), calls);
+
+    // Valid digest and framing, but ciphertext bound to different DPAPI entropy.
+    envelope = serde_json::from_slice(&original).unwrap();
     envelope["dpapi"] = serde_json::json!(mock_seal_encoding(&[b'f'; 80]).as_str());
+    let digest_input = format!(
+        "kodera-win-exchange-v1:{}:{}",
+        envelope["machine"].as_str().unwrap(),
+        envelope["dpapi"].as_str().unwrap()
+    );
+    envelope["digest"] = serde_json::json!(kodera_rs::sha256(digest_input.as_bytes())
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect::<String>());
     fs::write(&path, envelope.to_string()).unwrap();
     assert_eq!(
         store.load(EXCHANGE_ISSUER).unwrap_err(),
@@ -2103,12 +2195,17 @@ fn windows_envelope_distinguishes_foreign_machine_from_local_corruption() {
     );
     assert_eq!(runner.calls.lock().unwrap().len(), calls + 1);
     fs::write(&path, &original).unwrap();
-    runner.fail_unseal.store(true, Ordering::SeqCst);
-    assert_eq!(
-        store.load(EXCHANGE_ISSUER).unwrap_err(),
-        KeychainError::BackendFailure
-    );
-    runner.fail_unseal.store(false, Ordering::SeqCst);
+    for error in [
+        KeychainError::BackendTimeout,
+        KeychainError::BackendUnavailable,
+        KeychainError::BackendFailure,
+    ] {
+        *runner.unseal_error.lock().unwrap() = Some(error);
+        assert_eq!(store.load(EXCHANGE_ISSUER).unwrap_err(), error);
+        assert_eq!(store.ensure_issuer(EXCHANGE_ISSUER).unwrap_err(), error);
+        assert_eq!(fs::read(&path).unwrap(), original);
+    }
+    *runner.unseal_error.lock().unwrap() = None;
     assert!(store.load(EXCHANGE_ISSUER).unwrap().is_some());
     fs::remove_dir_all(scratch).unwrap();
 }

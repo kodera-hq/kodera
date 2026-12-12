@@ -1507,6 +1507,7 @@ struct WindowsExchangeEnvelope {
     v: u8,
     machine: String,
     dpapi: String,
+    digest: String,
 }
 
 /// Separate backend for issuer entries. No metadata index, RAM fallback or roaming vault.
@@ -1617,9 +1618,11 @@ impl LocalExchangeBackend {
         let home = self
             .root
             .as_ref()
-            .filter(|p| p.is_absolute())
+            .and_then(|p| p.to_str())
+            .filter(|p| p.starts_with('/'))
             .ok_or(KeychainError::BackendUnavailable)?;
-        let path = home.join("Library/Keychains/login.keychain-db");
+        // Keep macOS path syntax even when command tests run on another host.
+        let path = PathBuf::from(format!("{home}/Library/Keychains/login.keychain-db"));
         reject_link_components(&path)?;
         Ok(path)
     }
@@ -1792,6 +1795,19 @@ impl LocalExchangeBackend {
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
                 || !valid_dpapi_base64(envelope.dpapi.as_bytes())
+                || envelope.digest.len() != 64
+                || !envelope
+                    .digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || envelope.digest
+                    != hex_digest(
+                        format!(
+                            "kodera-win-exchange-v1:{}:{}",
+                            envelope.machine, envelope.dpapi
+                        )
+                        .as_bytes(),
+                    )
             {
                 return Err(KeychainError::BackendFailure);
             }
@@ -1800,8 +1816,7 @@ impl LocalExchangeBackend {
             }
             return self
                 .dpapi(false, fingerprint, envelope.dpapi.as_bytes())
-                .map(Some)
-                .map_err(|_| KeychainError::BackendFailure);
+                .map(Some);
         }
         let mut raw = self.native(
             issuer,
@@ -1835,11 +1850,15 @@ impl LocalExchangeBackend {
                 .map_err(|_| KeychainError::BackendFailure)?;
             reject_link_components(&path)?;
             let sealed = self.dpapi(true, fingerprint, bytes)?;
+            let dpapi =
+                String::from_utf8(sealed.to_vec()).map_err(|_| KeychainError::BackendFailure)?;
             let envelope = WindowsExchangeEnvelope {
                 v: 1,
                 machine: fingerprint.into(),
-                dpapi: String::from_utf8(sealed.to_vec())
-                    .map_err(|_| KeychainError::BackendFailure)?,
+                digest: hex_digest(
+                    format!("kodera-win-exchange-v1:{fingerprint}:{dpapi}").as_bytes(),
+                ),
+                dpapi,
             };
             let encoded =
                 serde_json::to_vec(&envelope).map_err(|_| KeychainError::BackendFailure)?;

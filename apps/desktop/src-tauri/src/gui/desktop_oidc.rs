@@ -561,8 +561,13 @@ struct OidcArgs {
 #[serde(deny_unknown_fields)]
 struct ClearArgs {
     command: Option<String>,
-    issuer_origin: Option<String>,
+    #[serde(default, deserialize_with = "present_json_value")]
+    issuer_origin: Option<Value>,
     realm: String,
+}
+// Preserve explicit null so only an omitted field selects the legacy clear scope.
+fn present_json_value<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(d).map(Some)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -852,19 +857,57 @@ impl NativeOidcServices {
             slots.retain(|_, slot| Arc::strong_count(slot) > 1);
         }
     }
+    fn clear_args(&self, body: &str) -> NativeResult<ClearArgs> {
+        let args: ClearArgs =
+            serde_json::from_str(body).map_err(|_| "oidc_invalid_args".to_string())?;
+        if args
+            .command
+            .as_deref()
+            .is_some_and(|v| v != "desktop_oidc_clear_session")
+            || !valid_realm(&args.realm)
+        {
+            return Err("oidc_invalid_args".into());
+        }
+        match &args.issuer_origin {
+            None => {}
+            Some(Value::String(origin)) => {
+                if self.allowlist.validate_admitted_origin(origin).as_deref() != Ok(origin.as_str())
+                {
+                    return Err("oidc_untrusted_issuer".into());
+                }
+            }
+            Some(_) => return Err("oidc_invalid_args".into()),
+        }
+        Ok(args)
+    }
+    /// Retire only the selected grant at dispatch; return whether a global reset is needed.
+    pub(super) fn prepare_clear_session(&self, body: &str) -> NativeResult<bool> {
+        let args = self.clear_args(body)?;
+        if let Some(Value::String(origin)) = args.issuer_origin {
+            self.refresh_slot(&origin, &args.realm)?
+                .revision
+                .fetch_add(1, Ordering::SeqCst);
+            Ok(false)
+        } else {
+            Ok(true)
+        }
+    }
+    fn refresh_slot(&self, origin: &str, realm: &str) -> NativeResult<Arc<RefreshSlot>> {
+        Ok(self
+            .refresh_locks
+            .lock()
+            .map_err(|_| "oidc_keychain")?
+            .entry(format!("{origin}/realms/{realm}"))
+            .or_default()
+            .clone())
+    }
     fn with_refresh_slot<T>(
         &self,
         args: &OidcArgs,
         serialize: bool,
         run: impl FnOnce(&RefreshSlot) -> NativeResult<T>,
     ) -> NativeResult<T> {
-        let slot = self
-            .refresh_locks
-            .lock()
-            .map_err(|_| "oidc_keychain")?
-            .entry(format!("{}/realms/{}", args.issuer_origin, args.realm))
-            .or_default()
-            .clone();
+        let slot = self.refresh_slot(&args.issuer_origin, &args.realm)?;
         let lease = RefreshLease {
             slots: &self.refresh_locks,
             slot: Some(slot),
@@ -911,6 +954,7 @@ impl NativeOidcServices {
         &self,
         coordinates: (String, String),
         expected_revision: Option<(u64, &RefreshSlot, u64)>,
+        slot: Option<&RefreshSlot>,
         epoch: u64,
     ) -> NativeResult<()> {
         let (org, user) = coordinates;
@@ -930,6 +974,9 @@ impl NativeOidcServices {
         store
             .delete_credential(KeychainSecretKind::OidcRefresh, &org, &user)
             .map_err(|_| "oidc_keychain".to_string())?;
+        if let Some(slot) = slot {
+            slot.revision.fetch_add(1, Ordering::SeqCst);
+        }
         Ok(())
     }
     fn token(
@@ -970,6 +1017,7 @@ impl NativeOidcServices {
                     self.delete(
                         credential_slot(&args.issuer_origin, &args.realm),
                         Some((revision, slot, slot_revision)),
+                        Some(slot),
                         epoch,
                     )?;
                 }
@@ -1144,17 +1192,8 @@ impl NativeOidcServices {
             return Err("oidc_cancelled".into());
         }
         if command == "desktop_oidc_clear_session" {
-            let args: ClearArgs =
-                serde_json::from_str(body).map_err(|_| "oidc_invalid_args".to_string())?;
-            if args.command.as_deref().is_some_and(|v| v != command) || !valid_realm(&args.realm) {
-                return Err("oidc_invalid_args".into());
-            }
-            let origins = if let Some(origin) = args.issuer_origin {
-                if self.allowlist.validate_admitted_origin(&origin).as_deref()
-                    != Ok(origin.as_str())
-                {
-                    return Err("oidc_untrusted_issuer".into());
-                }
+            let args = self.clear_args(body)?;
+            let origins = if let Some(Value::String(origin)) = args.issuer_origin {
                 vec![origin]
             } else {
                 self.allowlist
@@ -1163,12 +1202,21 @@ impl NativeOidcServices {
                     .collect()
             };
             let mut first_error = None;
-            for coordinates in origins
-                .iter()
-                .map(|origin| credential_slot(origin, &args.realm))
-                .chain(std::iter::once(legacy_credential_slot(&args.realm)))
-            {
-                if let Err(error) = self.delete(coordinates, None, epoch) {
+            for origin in origins.iter().map(Some).chain(std::iter::once(None)) {
+                // Acquire the slot before the keychain, without waiting on the refresh mutex.
+                let result = if let Some(origin) = origin {
+                    self.refresh_slot(origin, &args.realm).and_then(|slot| {
+                        self.delete(
+                            credential_slot(origin, &args.realm),
+                            None,
+                            Some(&slot),
+                            epoch,
+                        )
+                    })
+                } else {
+                    self.delete(legacy_credential_slot(&args.realm), None, None, epoch)
+                };
+                if let Err(error) = result {
                     first_error.get_or_insert(error);
                 }
             }
@@ -1844,6 +1892,25 @@ fn clear_session_scopes_origin_and_always_removes_legacy_credentials() {
             .unwrap_err(),
         "oidc_untrusted_issuer"
     );
+    for value in [Value::Null, json!(42), json!(false), json!([]), json!({})] {
+        let body = json!({"realm":"community","issuer_origin":value});
+        assert_eq!(
+            services
+                .prepare_clear_session(&body.to_string())
+                .unwrap_err(),
+            "oidc_invalid_args"
+        );
+        assert_eq!(clear(body).unwrap_err(), "oidc_invalid_args");
+        for coordinates in [&a, &b, &legacy] {
+            assert_eq!(
+                read_refresh_slot(&services, coordinates).as_deref(),
+                Some("refresh_fixture_0123456789")
+            );
+        }
+        assert!(services.refresh_locks.lock().unwrap().is_empty());
+        assert_eq!(services.epoch.load(Ordering::SeqCst), 0);
+        assert_eq!(services.revision.load(Ordering::SeqCst), 0);
+    }
     assert!(read_refresh_slot(&services, &a).is_some());
     clear(json!({"realm":"community","issuer_origin":origin_a})).unwrap();
     assert!(read_refresh_slot(&services, &a).is_none());
@@ -1853,6 +1920,7 @@ fn clear_session_scopes_origin_and_always_removes_legacy_credentials() {
         seed_refresh_slot(&services, coordinates, "refresh_fixture_0123456789");
     }
     clear(json!({"realm":"community"})).unwrap();
+    assert!(services.refresh_locks.lock().unwrap().is_empty());
     for coordinates in [&a, &b, &legacy] {
         assert!(read_refresh_slot(&services, coordinates).is_none());
     }
