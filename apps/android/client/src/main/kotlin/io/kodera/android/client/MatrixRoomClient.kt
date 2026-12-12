@@ -3053,11 +3053,27 @@ class MatrixChannelConversationTransport private constructor(
         refused: PersistedMatrixSession?,
         existingOnly: Boolean,
     ): Established? {
+        var established: Established? = null
+        try {
+            established = resolveExchangedSession(strategy, mode, refused, existingOnly)
+            return established
+        } finally {
+            // A later poll must read Core again before sending another identity token.
+            if (established == null) synchronized(stateLock) { exchangeBinding = null }
+        }
+    }
+
+    private fun resolveExchangedSession(
+        strategy: AuthStrategy.SsoVault,
+        mode: MatrixExchangeMode,
+        refused: PersistedMatrixSession?,
+        existingOnly: Boolean,
+    ): Established? {
         val expectedSub = strategy.expectedSubjectProvider()
         val reason = if (refused == null) MatrixExchangeReason.NO_SESSION else MatrixExchangeReason.REFRESH_REFUSED
         var retryRevalidate = false
         while (true) {
-            val binding = resolvedBinding(mode, revalidate = refused != null || retryRevalidate)
+            val binding = resolvedBinding(mode, revalidate = exchangeBinding == null || refused != null || retryRevalidate)
             val exchange = binding?.exchange
             if (binding == null || exchange == null) {
                 return if (existingOnly) null else gatedFallback(strategy, mode, expectedSub, binding, refused)

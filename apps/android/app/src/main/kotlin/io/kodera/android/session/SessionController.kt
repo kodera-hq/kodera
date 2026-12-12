@@ -2733,19 +2733,46 @@ class SessionController internal constructor(
     }
 
     /**
-     * Called once an open or seal has released the vault: when it ran every scoped retirement whose
-     * failure set the not-wiped marker, and no full wipe failed, nothing is left for a later launch to
-     * wipe, and the marker goes. Never called with the vault's lock held, so [vaultStateLock] always
-     * comes first.
+     * Called after an open or seal releases the vault. Remove completed scopes before a restart can
+     * wipe a replacement session. Never called with the vault's lock held.
      */
     private fun settleDrainedRetirements(vault: RustSessionVault) {
         synchronized(vaultStateLock) {
             if (pendingMarkerRetirements.isEmpty() && !markerCleanupPending) return
-            pendingMarkerRetirements.removeAll { !vault.isPending(it) }
-            if (pendingMarkerRetirements.isEmpty() && !globalWipeFailed && !grantRemovalPending) {
-                markerCleanupPending = !clearVaultUnwipedMarkerLocked()
-            }
+            settleDrainedRetirementsLocked(vault)
         }
+    }
+
+    /** Callers hold [vaultStateLock]. */
+    private fun settleDrainedRetirementsLocked(vault: RustSessionVault?): Boolean {
+        val drained = pendingMarkerRetirements.filter { vault?.isPending(it) == false }
+        pendingMarkerRetirements.removeAll(drained)
+        if (pendingMarkerRetirements.isEmpty() && !globalWipeFailed && !grantRemovalPending) {
+            return clearVaultUnwipedMarkerLocked().also { markerCleanupPending = !it }
+        }
+        if (drained.isNotEmpty() && !globalWipeFailed && !pruneRecoveryMarkerLocked(drained)) {
+            // Keep the completed retirements available to retry the marker write.
+            pendingMarkerRetirements.addAll(drained)
+            return false
+        }
+        return true
+    }
+
+    private fun pruneRecoveryMarkerLocked(drained: List<VaultRetirement>): Boolean {
+        val dir = sessionStateDir ?: return true
+        val scopes = try {
+            if (java.nio.file.Files.notExists(SessionStorage.unwipedMarkerFile(dir).toPath())) return true
+            readRecoveryMarkerLocked()
+        } catch (_: TokenStoreException) {
+            return false
+        } catch (_: SecurityException) {
+            return false
+        }
+        if (scopes.containsKey(null)) return true
+        val pendingIssuers = pendingMarkerRetirements.mapTo(HashSet()) { it.issuer }
+        val completedIssuers = drained.map { it.issuer }.filterNot { it in pendingIssuers }
+        val remaining = scopes - completedIssuers
+        return remaining == scopes || writeRecoveryMarkerLocked(remaining)
     }
 
     /**
@@ -2849,13 +2876,24 @@ class SessionController internal constructor(
         vaultNotWiped = true
         val dir = sessionStateDir ?: return true
         return runCatching {
-            dir.mkdirs()
             val marker = SessionStorage.unwipedMarkerFile(dir)
             val existing = if (java.nio.file.Files.notExists(marker.toPath())) emptyMap() else readRecoveryMarkerLocked()
-            val scopes = if (issuer == null || existing.containsKey(null)) existing
-                else existing + (issuer to (existing[issuer].orEmpty() + legacyOrganisations).distinct())
+            val scopes: Map<String?, List<String>> = when {
+                existing.containsKey(null) -> existing
+                issuer == null -> existing.ifEmpty { mapOf(null to emptyList()) }
+                else -> existing + (issuer to (existing[issuer].orEmpty() + legacyOrganisations).distinct())
+            }
+            writeRecoveryMarkerLocked(scopes)
+        }.getOrDefault(false)
+    }
+
+    /** Callers hold [vaultStateLock]. */
+    private fun writeRecoveryMarkerLocked(scopes: Map<String?, List<String>>): Boolean {
+        val dir = sessionStateDir ?: return true
+        return runCatching {
+            dir.mkdirs()
+            val marker = SessionStorage.unwipedMarkerFile(dir)
             val content = when {
-                scopes.isEmpty() -> "1"
                 scopes.size == 1 -> {
                     val (scope, organisations) = scopes.entries.single()
                     (if (scope == null) listOf("1") + organisations else listOf("v2", scope) + organisations).joinToString("\n")
@@ -2924,6 +2962,8 @@ class SessionController internal constructor(
                     if (!vault.retire(retirement, storedVaultDeviceIdLocked()) &&
                         sessionLifecycleEpoch.get() != retiringEpoch) return@synchronized true
                 } else {
+                    if (pendingMarkerRetirements.isNotEmpty() && !settleDrainedRetirementsLocked(vault))
+                        return@synchronized false
                     val recovery: Map<String?, List<String>>
                     val legacyDeviceId: String?
                     try {
@@ -2978,10 +3018,7 @@ class SessionController internal constructor(
                 pendingMarkerRetirements.clear()
                 markerCleanupPending = false
             }
-            // Another failed retirement still outstanding keeps the marker.
-            if (vault != null) pendingMarkerRetirements.removeAll { !vault.isPending(it) }
-            if (pendingMarkerRetirements.isNotEmpty() || globalWipeFailed || grantRemovalPending) return@synchronized true
-            clearVaultUnwipedMarkerLocked().also { markerCleanupPending = !it }
+            settleDrainedRetirementsLocked(vault)
         } else {
             markerCleanupPending = false
             if (retirement != null && identifiersCleared) pendingMarkerRetirements += retirement
@@ -3009,8 +3046,9 @@ class SessionController internal constructor(
         return when (lines.firstOrNull()) {
             "1" -> mapOf(null to lines.drop(1).filter(TrustPolicy::canonicalNonNilUUID))
             "v2" -> mapOf(scope(lines.drop(1)))
+            // A header alone holds the marker until the disk grant has been removed.
             "v3" -> lines.drop(1).associate { scope(it.split('\t')) }
-                .takeIf { it.size == lines.size - 1 && it.isNotEmpty() }
+                .takeIf { it.size == lines.size - 1 }
                 ?: throw TokenStoreException("invalid sign-out marker scopes")
             else -> throw TokenStoreException("invalid sign-out marker")
         }

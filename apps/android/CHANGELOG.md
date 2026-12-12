@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep saved message access when the app restarts while another sign-out is still finishing. Pick up connection changes when messages reopen after an interruption.
+
 - Finish an interrupted sign-out without affecting another sign-in. If the service changes where messages connect, open them using the current connection details.
 
 - Explain that signing out of a shared sign-in covers all workspaces. Keep Retry visible while sign-out is finishing, and allow signing in again once this device has cleared the previous sign-in.
