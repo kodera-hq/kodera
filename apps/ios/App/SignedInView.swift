@@ -41,6 +41,9 @@ struct SignedInView: View {
                 workspaceShell
             }
         }
+        .safeAreaInset(edge: .top) {
+            SignOutFinishingBanner(session: session)
+        }
         // ZStack stays mounted across conversation opens and tab switches, so this runs only when leaving the shell.
         .onDisappear { session.leaveProximitySession() }
     }
@@ -173,15 +176,24 @@ struct SignedInView: View {
                 case .member:
                     memberCard
                 case .signOut:
+                    if case .loaded = session.workspace {
+                        Button("session.workspace_sign_out", role: .destructive, action: session.signOutWorkspace)
+                            .buttonStyle(.bordered)
+                        if let notice = session.workspaceSignOutNotice {
+                            Text(LocalizedStringKey(notice))
+                                .font(NativeTypography.body)
+                                .foregroundStyle(palette.ink2)
+                        }
+                    }
                     Button(role: .destructive, action: session.signOut) {
-                        Label("session.sign_out", systemImage: "rectangle.portrait.and.arrow.right")
+                        Label("session.sign_out_all_workspaces", systemImage: "rectangle.portrait.and.arrow.right")
                             .font(NativeTypography.emphasis)
                             .foregroundStyle(palette.badInk)
                             .frame(maxWidth: .infinity, minHeight: KoderaTokens.Space.s12)
                             .contentShape(Rectangle())
                     }
                     .buttonStyle(.bordered)
-                    .accessibilityLabel(Text("session.sign_out"))
+                    .accessibilityLabel(Text("session.sign_out_all_workspaces"))
                     .accessibilityHint(Text("session.sign_out_hint"))
                 case .diagnostics:
                     diagnosticsEntry

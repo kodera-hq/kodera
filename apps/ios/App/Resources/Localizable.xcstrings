@@ -1009,6 +1009,102 @@
         }
       }
     },
+    "session.sign_out_all_workspaces": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign out of all workspaces"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous déconnecter de tous les espaces"
+          }
+        }
+      }
+    },
+    "session.sign_out_finishing": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign-out is finishing. You can try again when you’re online."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "La déconnexion se termine. Vous pourrez réessayer une fois en ligne."
+          }
+        }
+      }
+    },
+    "session.sign_out_retry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Retry sign-out"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Réessayer la déconnexion"
+          }
+        }
+      }
+    },
+    "session.workspace_sign_out": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Sign out of this workspace"
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Vous déconnecter de cet espace"
+          }
+        }
+      }
+    },
+    "session.workspace_sign_out_retry": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "We couldn’t sign you out of this workspace. Try again."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Impossible de vous déconnecter de cet espace. Réessayez."
+          }
+        }
+      }
+    },
+    "session.workspace_sign_out_shared": {
+      "localizations": {
+        "en": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "This workspace shares its sign-in with another. To sign out of all workspaces, choose “Sign out of all workspaces”."
+          }
+        },
+        "fr": {
+          "stringUnit": {
+            "state": "translated",
+            "value": "Cet espace partage sa connexion avec un autre. Pour vous déconnecter de tous les espaces, choisissez « Vous déconnecter de tous les espaces »."
+          }
+        }
+      }
+    },
     "session.sign_out_hint": {
       "localizations": {
         "fr": {

@@ -787,9 +787,13 @@ fresh; edit_plist Info.plist 'd["NSAppTransportSecurity"] = {"NSAllowsArbitraryL
 expect_refusal "relaxed transport security" 1 \
   "Info.plist declares NSAppTransportSecurity, a capability this app has not qualified"
 
-fresh; edit_plist Info.plist 'd["UIBackgroundModes"] = ["fetch"]'
+fresh; edit_plist Info.plist 'd["UIBackgroundModes"] = ["audio", "fetch", "processing", "voip"]'
 expect_refusal "declared background modes" 1 \
-  "Info.plist must declare exactly audio and voip background modes"
+  "Info.plist must declare exactly audio, fetch and voip background modes"
+
+fresh; edit_plist Info.plist 'd["BGTaskSchedulerPermittedIdentifiers"] = ["io.kodera.app.other"]'
+expect_refusal "wrong background task identifier" 1 \
+  "Info.plist must declare exactly the session renewal background identifier"
 
 # Deployment keys are allowed only as their own build-setting reference.
 fresh; edit_plist Info.plist 'd["KoderaCoreOrigin"] = "https://core.example"'
@@ -1391,6 +1395,6 @@ fresh
 expect_clean "the copy passes again once restored"
 
 # A harness that aborted early, or a case list that shrank, must not pass.
-expected_cases=160
+expected_cases=161
 [ "$cases" -eq "$expected_cases" ] || fail "ran $cases cases, expected $expected_cases"
 echo "self-test passed: $cases cases, each proved by its own message, finding count AND exit status"

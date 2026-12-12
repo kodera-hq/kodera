@@ -34,6 +34,16 @@ final class AppSessionModel: ObservableObject {
     private let channels: OrganisationChannelsLoader
     /// Why the last attempt did not end signed in, as a catalogue key.
     @Published private(set) var noticeKey: String?
+    @Published private(set) var signOutFinishing = false
+    @Published private(set) var workspaceSignOutNotice: String?
+    private var signOutReplayTask: Task<Void, Never>?
+    private var signOutReplayFence: SessionFence?
+    private var signingOut = false
+    private var retiringRealm = false
+    private var realmOnlySignOutID: UUID?
+    private var detachedGrant: DetachedRealmGrant?
+    private var retirementRequesterBasis: CoreRequester?
+    private static let explicitRetirementKey = "io.kodera.app.session.explicit_retirement"
 
     let configuration: AppConfiguration
     private let service: (any SignInService)?
@@ -83,8 +93,15 @@ final class AppSessionModel: ObservableObject {
     private let conversationTransportFactory: ConversationTransportFactory?
     private let matrixSsoAuthorizerFactory: (@MainActor (SessionFence) -> MatrixSsoAuthorizer)?
     private let matrixProtocolClass: URLProtocol.Type?
-    /// The Matrix session exchange: compiled off in production until IO3 (`MatrixSessionExchangeSwitch`).
+    /// Build and tenant gates for native session exchange.
     private let matrixSessionExchange: MatrixSessionExchangeWiring
+    private let matrixPusher: MatrixPusherRegistration?
+    nonisolated static let reexchangeInterval: TimeInterval = 20 * 3600
+    private var foregroundMaintenance: Task<Void, Never>?
+    private var foregroundMaintenanceFence: SessionFence?
+    private var maintenanceByWorkspace: [String: SessionFence] = [:]
+    private var wasInBackground = false
+    private let workspaceAuthority = SessionEpoch()
     private let sessionVault: KeychainSessionVault
     private var vaultUnwiped = false
     private var activeSessionFence: SessionFence
@@ -205,7 +222,8 @@ final class AppSessionModel: ObservableObject {
          fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)? = nil,
          proximityRadioSession: VoluntaryProximityRadioSession? = nil,
          matrixSessionExchange: MatrixSessionExchangeWiring = .production,
-         matrixAccessEndedStore: (any MatrixAccessEndedStore)? = nil) {
+         matrixAccessEndedStore: (any MatrixAccessEndedStore)? = nil,
+         matrixPusher: MatrixPusherRegistration? = nil) {
         self.proximityRadioSession = proximityRadioSession ?? VoluntaryProximityRadioSession(
             gattDriver: CoreBluetoothGattRadioDriver(), bonjourDriver: NetworkBonjourProximityDriver()
         )
@@ -221,6 +239,7 @@ final class AppSessionModel: ObservableObject {
         self.matrixSsoAuthorizerFactory = matrixSsoAuthorizerFactory
         self.matrixProtocolClass = matrixProtocolClass
         self.matrixSessionExchange = matrixSessionExchange
+        self.matrixPusher = matrixPusher
         self.matrixAccessEndedAccounts = MatrixAccessEndedAccounts(store: matrixAccessEndedStore)
         let sessionFence = SessionFence()
         self.activeSessionFence = sessionFence
@@ -258,6 +277,7 @@ final class AppSessionModel: ObservableObject {
                         // First workspace open migrates even if no conversation is opened.
                         // A storage failure is retried before a Matrix transport can start.
                         // Strict: an unreadable row stops it before anything (an installation ID) is written.
+                        try? self.sessionVault.rememberWorkspace(binding, fence: self.activeSessionFence)
                         _ = try? self.sessionVault.open(binding, allowUnreadableSession: false,
                                                         validateRecord: Self.vaultRecordValidator(binding))
                     }
@@ -274,7 +294,19 @@ final class AppSessionModel: ObservableObject {
                 }
             }
             if let self, case let .loaded(snapshot) = state.workspace {
-                self.startWorkspaceMessages(organisationId: snapshot.organisationId)
+                if self.workspaceIsSignedOut(snapshot.organisationId),
+                   let alternative = self.channels.loadedMemberProfile?.organisations.first(where: {
+                       $0.id != snapshot.organisationId && !self.workspaceIsSignedOut($0.id)
+                   }) {
+                    let owner = self.signInFence
+                    Task { @MainActor [weak self] in
+                        guard let self, !owner.isInvalidated, self.channels.loadedOrganisation?.id == snapshot.organisationId,
+                              self.workspaceIsSignedOut(snapshot.organisationId) else { return }
+                        self.channels.selectOrganisation(id: alternative.id)
+                    }
+                } else {
+                    self.startWorkspaceMessages(organisationId: snapshot.organisationId)
+                }
             }
             if let self {
                 if case let .loaded(snapshot) = state.workspace {
@@ -303,7 +335,9 @@ final class AppSessionModel: ObservableObject {
                 self.activeVaultOrganisationId = nil
                 self.activeMatrixSession = nil
                 self.closeChannel()
-                let wiped = self.wipeSessionVaultAndDeviceIds(invalidating: retiringFence)
+                let wiped = self.signingOut
+                    ? !self.vaultUnwiped
+                    : self.wipeSessionVaultAndDeviceIds(invalidating: retiringFence)
                 self.phase = .signedOut
                 self.noticeKey = wiped ? (explicit ? nil : "session.ended") : "session.not_wiped"
             case .requireWipe:
@@ -391,6 +425,17 @@ final class AppSessionModel: ObservableObject {
         guard let service else { phase = .signedOut; return }
         await listenToSessionEnds(of: service)
         guard phase == .restoring, let context = channels.beginAuthentication() else { return }
+        if let issuer = defaults.string(forKey: Self.explicitRetirementKey),
+           let service = service as? KoderaSignInService {
+            guard await recoverRetirement(issuer: issuer, service: service) else {
+                channels.completeAuthentication(context, failed: true) {
+                    phase = .signedOut
+                    noticeKey = "session.not_wiped"
+                }
+                return
+            }
+        }
+        updateSignOutFinishing()
         let isNewInstall = !defaults.bool(forKey: FirstLaunch.markerKey)
         // Before anything (a failed resume, a required wipe) can clear the marker again.
         Self.markLaunchedInstall(defaults)
@@ -409,7 +454,6 @@ final class AppSessionModel: ObservableObject {
             return
         }
         if vaultUnwiped || defaults.bool(forKey: Self.vaultUnwipedDefaultsKey) {
-            defaults.removeObject(forKey: Self.vaultDeviceIdDefaultsKey)
             defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
             do {
                 try retryVaultWipe()
@@ -455,14 +499,28 @@ final class AppSessionModel: ObservableObject {
         channels.completeAuthentication(context, failed: failed, notWiped: failed) {
             switch result {
             case let .success(.some(session)): enter(session, subject: subject)
-            case .success(.none): phase = .signedOut
+            case .success(.none): phase = .signedOut; retrySignOut()
             case .failure: break // The coordinator synchronously emitted the distinct wipe-required effect.
             }
         }
     }
 
     func signIn(issuer: String, organisationId: String? = nil, organisationSlug: String? = nil, prompt: AuthPrompt? = nil) {
-        guard let service, phase == .signedOut, let context = channels.beginAuthentication() else { return }
+        guard let service, !signingOut, phase == .signedOut else { return }
+        if realmOnlySignOutID == nil, let retiringIssuer = defaults.string(forKey: Self.explicitRetirementKey),
+           let concrete = service as? KoderaSignInService {
+            let previous = signOutTask
+            signOutReplayFence?.invalidate()
+            signOutTask = Task {
+                await previous?.value
+                if await recoverRetirement(issuer: retiringIssuer, service: concrete) {
+                    signIn(issuer: issuer,
+                           organisationId: organisationId, organisationSlug: organisationSlug, prompt: prompt)
+                }
+            }
+            return
+        }
+        guard let context = channels.beginAuthentication() else { return }
         pendingOrganisationSelection = (organisationId, organisationSlug)
         let hasUnwipedVault = vaultUnwiped || defaults.bool(forKey: Self.vaultUnwipedDefaultsKey)
         let hasTerminalNotWiped = channels.terminalStrength == .signedOutNotWiped || noticeKey == "session.not_wiped"
@@ -529,6 +587,17 @@ final class AppSessionModel: ObservableObject {
         isCancellingSignIn = false
         phase = .signingIn
         signInTask = Task {
+            // The realm service already orders its ordinary revocation. A detached owner additionally
+            // has a Matrix replay to stop before the service can revoke its latest rotated grant.
+            if retiringRealm, let signOutTask {
+                signOutReplayFence?.invalidate()
+                await signOutTask.value
+            }
+            if detachedGrant != nil {
+                signOutReplayFence?.invalidate()
+                if let replay = signOutReplayTask { await replay.value }
+                await finishDetachedGrant(force: true)
+            }
             let result: Result<Session, SignInFailure>
             do throws(SignInFailure) {
                 result = .success(try await service.signIn(issuer: issuer, prompt: prompt, attempt: attempt))
@@ -641,6 +710,11 @@ final class AppSessionModel: ObservableObject {
     func retryChannels() { channels.retry() }
     func retrySlowChannels() { channels.retry(supersedingInFlight: true) }
     func selectOrganisation(id: String? = nil, slug: String? = nil) {
+        if let issuer = vaultIssuer, let subject = vaultSubject,
+           let selected = id ?? channels.loadedMemberProfile?.organisations.first(where: { $0.slug == slug })?.id {
+            try? sessionVault.reopenWorkspace(issuer: issuer, subject: subject, organisationId: selected)
+        }
+        workspaceSignOutNotice = nil
         proximityRadioSession.statusNote = ""
         resetProximity()
         pendingOrganisationSelection = (id, slug)
@@ -668,12 +742,145 @@ final class AppSessionModel: ObservableObject {
     }
 
     private func applyScene(visible: Bool, interactive: Bool) {
+        let returning = visible && wasInBackground
+        if !visible {
+            wasInBackground = true
+            foregroundMaintenanceFence?.invalidate()
+            foregroundMaintenance?.cancel()
+        } else if returning {
+            wasInBackground = false
+        }
         isForegroundActive = interactive
         isSceneVisible = visible
+        if returning && matrixSessionExchange.isEnabled {
+            workspaceAuthority.advance()
+            workspaceMatrixStart = nil
+            workspaceMatrixTransport = nil
+            resolvedTenantSlug = nil
+            if let id = channels.loadedOrganisation?.id { startWorkspaceMessages(organisationId: id) }
+        }
         activeConversation?.setForeground(visible)
         proximityRadioSession.handleSceneForegroundChange(isActive: interactive)
         if !interactive { resetProximity() }
         channels.setForeground(visible)
+        if returning {
+            if signOutFinishing { retrySignOut() }
+            startForegroundMaintenance()
+        }
+    }
+
+    private func startForegroundMaintenance() {
+        guard matrixSessionExchange.isEnabled, core != nil else { return }
+        foregroundMaintenanceFence?.invalidate()
+        foregroundMaintenance?.cancel()
+        let fence = SessionFence()
+        foregroundMaintenanceFence = fence
+        foregroundMaintenance = Task {
+            _ = await refreshStoredWorkspaces(fence: fence, includeSelected: false)
+        }
+    }
+
+    /// The persisted list alone does not authorize an exchange. Resolve every workspace again, then
+    /// check the current tenant's exact slot before constructing a transport or asking for an ID token.
+    func refreshStoredWorkspaces(fence: SessionFence, includeSelected: Bool = true) async -> Bool {
+        guard matrixSessionExchange.isEnabled, let origin = configuration.coreApiOrigin,
+              let domain = MatrixRoomClient.deriveMatrixDomain(fromCoreApiOrigin: origin, loopback: AppConfiguration.loopback)
+        else { return !fence.isInvalidated }
+        let parent = signInFence
+        let cancellation = parent.registerCancellation { fence.invalidate() }
+        defer { parent.unregisterCancellation(cancellation) }
+        let source: CoreClients
+        let subject: String
+        let temporary: Bool
+        if let core, let vaultSubject {
+            source = core
+            subject = vaultSubject
+            temporary = false
+        } else {
+            // A background-only launch may restore a grant without entering an unopened workspace.
+            guard includeSelected, phase == .restoring, defaults.bool(forKey: AppSessionModel.vaultInstalledDefaultsKey),
+                  defaults.bool(forKey: FirstLaunch.markerKey), !vaultUnwiped,
+                  defaults.string(forKey: AppSessionModel.explicitRetirementKey) == nil,
+                  let service, let held = await service.restore(), let sub = await service.authenticatedSubject(),
+                  !fence.isInvalidated, let clients = coreClients(for: held) else { return !fence.isInvalidated }
+            source = clients
+            subject = sub
+            temporary = true
+        }
+        defer { if temporary { source.requester.invalidate() } }
+        let issuer = source.session.issuer
+        let tenants = CoreTenantClient(requester: source.requester)
+        let selected = channels.loadedOrganisation?.id
+        let bindings: [SessionVaultBinding]
+        do { bindings = try sessionVault.knownWorkspaces(issuer: issuer) } catch { return false }
+        let organisations = Set(bindings.filter {
+            $0.account.userId == "@\(subject):\($0.account.serverName)"
+        }.map(\.organisationId))
+        var complete = true
+        for organisationId in organisations.sorted() {
+            if !includeSelected && (selected == organisationId || channels.loadedOrganisation?.id == organisationId) { continue }
+            guard !fence.isInvalidated, !Task.isCancelled else { return false }
+            guard !workspaceIsSignedOut(organisationId, issuer: issuer, subject: subject),
+                  maintenanceByWorkspace[organisationId] == nil else { continue }
+            let workspaceFence = SessionFence()
+            maintenanceByWorkspace[organisationId] = workspaceFence
+            let registered = fence.registerCancellation { workspaceFence.invalidate() }
+            defer {
+                fence.unregisterCancellation(registered)
+                if maintenanceByWorkspace[organisationId] === workspaceFence {
+                    maintenanceByWorkspace.removeValue(forKey: organisationId)
+                }
+            }
+            let resolution = await tenants.resolveTenant(organisationId: organisationId)
+            guard !workspaceFence.isInvalidated else { complete = false; continue }
+            if case .unavailable = resolution { complete = false }
+            guard case let .tenant(tenant) = resolution else { continue }
+            let serverName = tenant.serverName(matrixDomain: domain)
+            guard let binding = bindings.last(where: { $0.organisationId == organisationId
+                    && $0.account.serverName == serverName && $0.account.userId == "@\(subject):\(serverName)" }) else { continue }
+            do {
+                guard let row = try sessionVault.existingSession(binding),
+                      MatrixSessionExchangeEndpoint.isExchangedDevice(row.deviceId),
+                      Self.exchangeIsDue(row, now: matrixSessionExchange.wallClock()) else { continue }
+                guard let endpoint = MatrixSessionExchangeEndpoint.validate(tenant.exchangeURL, serverName: serverName),
+                      endpoint.origin == row.homeserverOrigin else { continue }
+                let makeSlug: @Sendable () async throws(MatrixClientFailure) -> String = { () async throws(MatrixClientFailure) in
+                    tenant.slug
+                }
+                guard let transport = makeMatrixTransport(organisationId: organisationId, fence: workspaceFence,
+                    accountFence: workspaceFence, homeserver: .tenant(makeSlug), maintenanceBinding: binding,
+                    maintenanceCore: source, maintenanceSubject: subject) else { continue }
+                let renewal: @Sendable (PersistedMatrixSession) throws(MatrixClientFailure) -> Bool = {
+                    (_: PersistedMatrixSession) throws(MatrixClientFailure) in true
+                }
+                _ = try await transport.syncWorkspace(renew: renewal, existingOnly: true)
+            } catch {
+                // A failed workspace does not prevent other workspaces from receiving maintenance.
+                if (error as? MatrixClientFailure) != .notFound { complete = false }
+            }
+        }
+        return complete && !fence.isInvalidated && !Task.isCancelled
+    }
+
+    nonisolated static func exchangeIsDue(_ row: MatrixSessionRecord, now: Date) -> Bool {
+        now.timeIntervalSince1970 - Double(row.issuedAtMs) / 1000 >= reexchangeInterval
+    }
+
+    func nextBackgroundRefresh() -> Date? {
+        guard matrixSessionExchange.isEnabled, configuration.signIn != nil else { return nil }
+        let now = matrixSessionExchange.wallClock()
+        guard let issuer = vaultIssuer, let subject = vaultSubject,
+              let workspaces = try? sessionVault.knownWorkspaces(issuer: issuer) else {
+            return now.addingTimeInterval(Self.reexchangeInterval)
+        }
+        let dates = workspaces.compactMap { binding -> Date? in
+            guard binding.account.userId == "@\(subject):\(binding.account.serverName)",
+                  !workspaceIsSignedOut(binding.organisationId),
+                  let row = try? sessionVault.existingSession(binding),
+                  MatrixSessionExchangeEndpoint.isExchangedDevice(row.deviceId) else { return nil }
+            return Date(timeIntervalSince1970: Double(row.issuedAtMs) / 1000 + Self.reexchangeInterval)
+        }
+        return max(now.addingTimeInterval(15 * 60), dates.min() ?? now.addingTimeInterval(Self.reexchangeInterval))
     }
 
     var canActivateProximity: Bool {
@@ -859,54 +1066,315 @@ final class AppSessionModel: ObservableObject {
     }
 
     func signOut() {
-        guard !channels.isAuthenticating, case .signedIn = phase, let service else { return }
+        guard !signingOut, !channels.isAuthenticating, case let .signedIn(session) = phase, let service else { return }
+        signingOut = true
         resetProximity()
         let departure = proximityDepartureTask
         let pushDeviceId = registeredPushDeviceId ?? defaults.string(forKey: Self.pushDeviceIdDefaultsKey)
-        let matrixTransport = activeMatrixTransport
-        var matrixSessionToLogout = activeMatrixSession
-        // An account whose access ended is not restored even to log it out: its homeserver already refused it.
-        if matrixSessionToLogout == nil,
-           let binding = vaultBinding(), matrixAccessEndedAccounts.isClear(Self.accountKey(binding)),
-           let restored = try? Self.persistedSession(sessionVault.open(binding, allowUnreadableSession: false,
-                                                                      validateRecord: Self.vaultRecordValidator(binding)).session,
-                                                     binding: binding) {
-            matrixSessionToLogout = restored
-        }
-        activeMatrixTransport = nil
-        activeMatrixSession = nil
-        activeVaultOrganisationId = nil
+        let legacy = retirementLegacyBinding()
         let retiringFence = rotateSessionFence()
+        rotateSignInFence()
         closeChannel()
-        let vaultWiped = wipeSessionVaultAndDeviceIds(invalidating: retiringFence)
-        guard let context = channels.beginSignOut() else { return }
-        let coordinator = channels
-        let coreOrigin = configuration.coreApiOrigin
-        let makeRequester = requesterFactory
-        let protocolClass = matrixProtocolClass
-        signOutTask = Task {
-            await departure?.value
-            if let pushDeviceId,
-               let coreOrigin,
-               let revokeRequester = try? makeRequester(coreOrigin, AppConfiguration.loopback, service) {
-                try? await PushWakeupCoordinator(requester: revokeRequester).revokeOnSignOut(deviceId: pushDeviceId)
-                revokeRequester.invalidate()
+        signOutReplayFence?.invalidate()
+        let fence = SessionFence()
+        signOutReplayFence = fence
+        let concrete = service as? KoderaSignInService
+        if concrete != nil { defaults.set(session.issuer, forKey: Self.explicitRetirementKey) }
+        let vaultWiped = wipeSessionVaultAndDeviceIds(invalidating: retiringFence, legacy: legacy)
+        let owed = try? sessionVault.pendingSignOuts().contains { $0.target.issuer == session.issuer }
+        let needsRetirementOwner = owed != false || !vaultWiped || pushDeviceId != nil
+
+        if needsRetirementOwner, let concrete {
+            retirementRequesterBasis = core?.requester
+            retiringRealm = true
+            signOutTask = Task {
+                defer { retiringRealm = false; updateSignOutFinishing() }
+                var grantWiped = false
+                do {
+                    detachedGrant = try await concrete.detachForSignOut(issuer: session.issuer)
+                    grantWiped = detachedGrant?.wiped ?? true
+                } catch {
+                    // In particular, a transient read failure must never delete the cold grant.
+                }
+                let context = channels.beginSignOut()
+                signingOut = false
+                if vaultWiped && grantWiped {
+                    defaults.removeObject(forKey: AppSessionModel.explicitRetirementKey)
+                }
+                updateSignOutFinishing()
+                await departure?.value
+                let retiredRequester = makeRetirementRequester(detachedGrant, basedOn: retirementRequesterBasis)
+                await replayRetirement(issuer: session.issuer, requester: retiredRequester, fence: fence,
+                                       detached: detachedGrant, liveService: nil, allowUnwiped: true)
+                await revokePushWakeup(pushDeviceId, requester: retiredRequester)
+                retiredRequester?.invalidate()
+                if vaultWiped && grantWiped { await finishDetachedGrant() }
+                if let context { channels.completeSignOut(context, notWiped: !vaultWiped || !grantWiped) }
             }
-            if let matrixTransport {
-                await matrixTransport.logoutIfAuthenticated()
-            } else if let session = matrixSessionToLogout {
-                await MatrixRoomClient.logoutStandalone(
-                    homeserverOrigin: session.homeserverOrigin,
-                    matrixAccessToken: session.accessToken,
-                    loopback: AppConfiguration.loopback,
-                    protocolClass: protocolClass
-                )
+        } else {
+            // A realm-only sign-out keeps the service's ordinary generation and revocation ordering.
+            // A cold launch still owes the realm wipe while this task owns the recovery marker.
+            let id = UUID()
+            if concrete != nil { realmOnlySignOutID = id }
+            updateSignOutFinishing()
+            let requester = needsRetirementOwner
+                ? configuration.coreApiOrigin.flatMap { try? requesterFactory($0, AppConfiguration.loopback, service) } : nil
+            let context = channels.beginSignOut()
+            signOutTask = Task {
+                await departure?.value
+                await replayRetirement(issuer: session.issuer, requester: requester, fence: fence, detached: nil,
+                                       liveService: service)
+                await revokePushWakeup(pushDeviceId, requester: requester)
+                requester?.invalidate()
+                signingOut = false
+                let serviceNotWiped: Bool
+                do throws(SessionNotWiped) { try await service.signOut(); serviceNotWiped = false }
+                catch { serviceNotWiped = true }
+                if realmOnlySignOutID == id {
+                    realmOnlySignOutID = nil
+                    if !serviceNotWiped && vaultWiped {
+                        defaults.removeObject(forKey: Self.explicitRetirementKey)
+                    }
+                }
+                updateSignOutFinishing()
+                if let context { channels.completeSignOut(context, notWiped: serviceNotWiped || !vaultWiped) }
             }
-            let serviceNotWiped: Bool
-            do throws(SessionNotWiped) { try await service.signOut(); serviceNotWiped = false }
-            catch { serviceNotWiped = true }
-            // Forward even after phase/core changed: only the coordinator reduces this captured owner receipt.
-            coordinator.completeSignOut(context, notWiped: serviceNotWiped || !vaultWiped)
+        }
+    }
+
+    private func retirementLegacyBinding() -> SessionVaultBinding? {
+        if let binding = vaultBinding() { return binding }
+        guard let parts = vaultBindingParts(), let organisation = channels.loadedOrganisation else { return nil }
+        return parts.binding(slug: organisation.slug)
+    }
+
+    private func makeRetirementRequester(_ grant: DetachedRealmGrant?, basedOn previous: CoreRequester? = nil) -> CoreRequester? {
+        guard let grant, let origin = configuration.coreApiOrigin else { return nil }
+        if let previous { return try? previous.replacingTokens(grant, loopback: AppConfiguration.loopback) }
+        return try? CoreRequester(coreApiOrigin: origin, loopback: AppConfiguration.loopback, tokens: grant)
+    }
+
+    private func revokePushWakeup(_ deviceId: String?, requester: CoreRequester?) async {
+        guard let deviceId, let requester else { return }
+        try? await PushWakeupCoordinator(requester: requester).revokeOnSignOut(deviceId: deviceId)
+    }
+
+    private func recoverRetirement(issuer: String, service: KoderaSignInService) async -> Bool {
+        guard !signingOut else { return false }
+        signingOut = true
+        defer { signingOut = false; updateSignOutFinishing() }
+        do {
+            // Acquire the readable grant before any first-launch wipe can remove its persisted copy.
+            let owner: DetachedRealmGrant?
+            if let existing = detachedGrant, existing.issuer == issuer {
+                try await service.wipeDetachedCopy(issuer: issuer)
+                owner = existing
+            } else {
+                owner = try await service.detachForSignOut(issuer: issuer)
+                detachedGrant = owner
+                if owner?.wiped == false { throw SessionNotWiped() }
+            }
+            try sessionVault.retireSessions(issuer: issuer) {}
+            guard matrixAccessEndedAccounts.vaultWiped(issuer: issuer) else { throw SessionNotWiped() }
+            defaults.removeObject(forKey: Self.explicitRetirementKey)
+            defaults.removeObject(forKey: Self.wipeIssuerKey)
+            defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
+            vaultUnwiped = false
+            defaults.set(true, forKey: FirstLaunch.markerKey)
+            let requester = makeRetirementRequester(owner, basedOn: retirementRequesterBasis)
+            await replayRetirement(issuer: issuer, requester: requester, fence: SessionFence(), detached: owner, liveService: nil)
+            requester?.invalidate()
+            await finishDetachedGrant()
+            return true
+        } catch { return false }
+    }
+
+    private func finishDetachedGrant(force: Bool = false) async {
+        if let owner = detachedGrant {
+            if !force {
+                // A surviving tokenless admission still needs this exact subject after a reconnect.
+                // Keep its detached grant in memory while the device is signed out.
+                guard let pending = try? sessionVault.pendingSignOuts() else { return }
+                for intent in pending where intent.needsRealmGrant && intent.target.issuer == owner.issuer {
+                    if await owner.hasSubject(intent.target.subject) { return }
+                }
+            }
+            await owner.revoke()
+        }
+        detachedGrant = nil
+        retirementRequesterBasis = nil
+    }
+
+    private func updateSignOutFinishing() {
+        signOutFinishing = vaultUnwiped || defaults.string(forKey: Self.explicitRetirementKey) != nil
+            || ((try? sessionVault.hasPendingLocalRetirement()) != false)
+            || ((try? sessionVault.pendingSignOuts().isEmpty) != true)
+    }
+
+    private func replayRetirement(issuer: String?, requester: CoreRequester?, fence: SessionFence,
+                                  detached: DetachedRealmGrant?, liveService: (any SignInService)?,
+                                  allowUnwiped: Bool = false, excludingIssuer: String? = nil) async {
+        guard allowUnwiped || !vaultUnwiped else { return }
+        let domain = configuration.coreApiOrigin.flatMap {
+            MatrixRoomClient.deriveMatrixDomain(fromCoreApiOrigin: $0, loopback: AppConfiguration.loopback)
+        }
+        let replay = MatrixSignOutReplay(vault: sessionVault, protocolClass: matrixProtocolClass,
+            loopback: AppConfiguration.loopback, sleep: matrixSessionExchange.sleepForRetry,
+            now: matrixSessionExchange.wallClock)
+        let liveIssuer = core?.session.issuer ?? issuer
+        try? await replay.run(issuer: issuer, excludingIssuer: excludingIssuer, fence: fence, lookup: { intent in
+            guard let requester, let domain, let organisationId = intent.organisationId,
+                  intent.target.issuer == (detached?.issuer ?? liveIssuer) else { return .notAdvertised }
+            return await CoreTenantClient(requester: requester).exchangeEndpoint(
+                organisationId: organisationId, serverName: intent.target.serverName, matrixDomain: domain)
+        }, hasGrant: { target in
+            if let detached, detached.issuer == target.issuer { return await detached.hasSubject(target.subject) }
+            guard liveIssuer == target.issuer, liveService is any ExchangeIDTokenSource else { return false }
+            return await liveService?.authenticatedSubject() == target.subject
+        }, token: { (target: MatrixSignOutTarget) async throws(AccessTokenFailure) in
+            if let detached, detached.issuer == target.issuer { return try await detached.idToken(subject: target.subject) }
+            guard liveIssuer == target.issuer else { throw .signedOut }
+            if let concrete = liveService as? KoderaSignInService {
+                return try await concrete.signOutIDToken(issuer: target.issuer, subject: target.subject)
+            }
+            guard let liveService, let source = liveService as? any ExchangeIDTokenSource,
+                  await liveService.authenticatedSubject() == target.subject else { throw .signedOut }
+            let token = try await source.exchangeIDToken()
+            guard await liveService.authenticatedSubject() == target.subject else { throw .signedOut }
+            return token
+        })
+        updateSignOutFinishing()
+    }
+
+    func retrySignOut() {
+        guard signOutReplayTask == nil, !signingOut, !retiringRealm, realmOnlySignOutID == nil,
+              phase != .signingIn else { return }
+        let fence = SessionFence()
+        signOutReplayFence = fence
+        let parent = signInFence
+        let registration = parent.registerCancellation { fence.invalidate() }
+        signOutReplayTask = Task {
+            defer {
+                signOutReplayTask = nil
+                parent.unregisterCancellation(registration)
+                updateSignOutFinishing()
+            }
+            if let issuer = defaults.string(forKey: AppSessionModel.explicitRetirementKey),
+               let concrete = service as? KoderaSignInService {
+                _ = await recoverRetirement(issuer: issuer, service: concrete)
+                return
+            }
+            if vaultUnwiped {
+                do {
+                    try retryVaultWipe()
+                    vaultUnwiped = false
+                    defaults.removeObject(forKey: AppSessionModel.vaultUnwipedDefaultsKey)
+                } catch { return }
+            }
+            do { try sessionVault.finishPendingWorkspaceRetirements() } catch { return }
+            let detachedIssuer = detachedGrant?.issuer
+            if let detachedGrant {
+                let retiredRequester = makeRetirementRequester(detachedGrant, basedOn: retirementRequesterBasis)
+                await replayRetirement(issuer: detachedGrant.issuer, requester: retiredRequester, fence: fence,
+                                       detached: detachedGrant, liveService: nil)
+                retiredRequester?.invalidate()
+                await finishDetachedGrant()
+            }
+            await replayRetirement(issuer: nil, requester: core?.requester, fence: fence, detached: nil,
+                                   liveService: service, excludingIssuer: detachedIssuer)
+            if let start = workspaceMatrixStart { _ = await start.task.value }
+            if !fence.isInvalidated, let organisationId = channels.loadedOrganisation?.id {
+                startWorkspaceMessages(organisationId: organisationId)
+            }
+        }
+    }
+
+    private func workspaceIsSignedOut(_ organisationId: String, issuer: String? = nil, subject: String? = nil) -> Bool {
+        guard let issuer = issuer ?? vaultIssuer, let subject = subject ?? vaultSubject else { return false }
+        return (try? sessionVault.workspaceIsRetired(issuer: issuer, subject: subject, organisationId: organisationId)) != false
+    }
+
+    func signOutWorkspace() {
+        guard !signingOut, let organisation = channels.loadedOrganisation,
+              let profile = channels.loadedMemberProfile else { return }
+        guard let issuer = vaultIssuer, let subject = vaultSubject else {
+            workspaceSignOutNotice = "session.workspace_sign_out_retry"
+            return
+        }
+        let others: [MemberOrganisation]
+        do {
+            others = try profile.organisations.filter {
+                guard $0.id != organisation.id else { return false }
+                return try !sessionVault.workspaceIsRetired(issuer: issuer, subject: subject, organisationId: $0.id)
+            }
+        } catch {
+            workspaceSignOutNotice = "session.workspace_sign_out_retry"
+            updateSignOutFinishing()
+            return
+        }
+        guard !others.isEmpty else { signOut(); return }
+        guard let requester = core?.requester, let parts = vaultBindingParts() else {
+            workspaceSignOutNotice = "session.workspace_sign_out_retry"
+            return
+        }
+        let known: [SessionVaultBinding]
+        do {
+            known = try sessionVault.knownWorkspaces(issuer: issuer).filter {
+                $0.deviceId == parts.deviceId && $0.account.userId == "@\(subject):\($0.account.serverName)"
+            }
+        } catch {
+            workspaceSignOutNotice = "session.workspace_sign_out_retry"
+            updateSignOutFinishing()
+            return
+        }
+        let selected = known.filter { $0.organisationId == organisation.id }
+        guard let binding = vaultBinding() ?? (selected.count == 1 ? selected.first : nil) else {
+            workspaceSignOutNotice = "session.workspace_sign_out_retry"
+            return
+        }
+        let fence = activeSessionFence
+        Task {
+            let tenants = CoreTenantClient(requester: requester)
+            for other in others {
+                let result = await tenants.resolveTenant(organisationId: other.id)
+                guard !fence.isInvalidated else { return }
+                let servers: Set<String>
+                switch result {
+                case let .tenant(tenant):
+                    servers = [tenant.serverName(matrixDomain: parts.matrixDomain)]
+                case .unavailable:
+                    servers = Set(known.filter { $0.organisationId == other.id }.map(\.account.serverName))
+                case .none:
+                    if matrixSessionExchange.isEnabled { continue }
+                    servers = Set([parts.binding(slug: other.slug)?.account.serverName].compactMap { $0 })
+                }
+                if servers.contains(binding.account.serverName) {
+                    workspaceSignOutNotice = "session.workspace_sign_out_shared"
+                    return
+                }
+                if servers.isEmpty {
+                    workspaceSignOutNotice = "session.workspace_sign_out_retry"
+                    return
+                }
+            }
+            guard !fence.isInvalidated, channels.loadedOrganisation?.id == organisation.id else { return }
+            let retired = rotateSessionFence()
+            maintenanceByWorkspace.removeValue(forKey: organisation.id)?.invalidate()
+            closeChannel()
+            do {
+                try sessionVault.retireSessions(issuer: binding.issuer, workspace: binding, legacy: binding) {
+                    retired.invalidate()
+                }
+            } catch {
+                updateSignOutFinishing()
+                workspaceSignOutNotice = "session.workspace_sign_out_retry"
+                if workspaceIsSignedOut(organisation.id) { channels.selectOrganisation(id: others.first?.id) }
+                return
+            }
+            workspaceSignOutNotice = nil
+            channels.selectOrganisation(id: others.first?.id)
+            updateSignOutFinishing()
+            retrySignOut()
         }
     }
 
@@ -946,7 +1414,7 @@ final class AppSessionModel: ObservableObject {
     }
 
     func openChannel(_ channel: WorkspaceChannel, organisationId: String) {
-        guard case .signedIn = phase,
+        guard case .signedIn = phase, !workspaceIsSignedOut(organisationId),
               case .loaded = member,
               case let .loaded(snapshot) = workspace,
               snapshot.organisationId == organisationId,
@@ -1073,15 +1541,15 @@ final class AppSessionModel: ObservableObject {
         // No issuer named and nothing left unwiped: nothing of this app's is in the vault to wipe, and the whole
         // vault would take every other issuer's sessions, keys and installation IDs with it.
         if issuer == nil, !vaultUnwiped, !defaults.bool(forKey: Self.vaultUnwipedDefaultsKey) { return }
-        try sessionVault.retireAndWipe(issuer: issuer) {}
+        guard let issuer else { throw SessionNotWiped() }
+        try sessionVault.retireSessions(issuer: issuer, legacy: retirementLegacyBinding()) {}
         // The issuer stays saved until its accounts are cleared from the record too: a relaunch retries.
         guard matrixAccessEndedAccounts.vaultWiped(issuer: issuer) else { throw EndedAccountsNotCleared() }
         defaults.removeObject(forKey: Self.wipeIssuerKey)
     }
 
     @discardableResult
-    private func wipeSessionVaultAndDeviceIds(invalidating retiringFence: SessionFence? = nil) -> Bool {
-        defaults.removeObject(forKey: Self.vaultDeviceIdDefaultsKey)
+    private func wipeSessionVaultAndDeviceIds(invalidating retiringFence: SessionFence? = nil, legacy: SessionVaultBinding? = nil) -> Bool {
         defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
         registeredPushDeviceId = nil
         // Before any session is entered (a relaunch whose retried wipe failed), the issuer saved for that retry
@@ -1095,13 +1563,14 @@ final class AppSessionModel: ObservableObject {
             return true
         }
         do {
-            try sessionVault.retireAndWipe(issuer: targetIssuer) {
+            guard let targetIssuer else { throw SessionNotWiped() }
+            try sessionVault.retireSessions(issuer: targetIssuer, legacy: legacy) {
                 retiringFence?.invalidate()
             }
             guard matrixAccessEndedAccounts.vaultWiped(issuer: targetIssuer) else {
                 // The vault is wiped, but the issuer's held-back accounts are still in their record: the wipe is
                 // retried (and the record cleared) on the next launch or sign-in.
-                if let targetIssuer { defaults.set(targetIssuer, forKey: Self.wipeIssuerKey) }
+                defaults.set(targetIssuer, forKey: Self.wipeIssuerKey)
                 vaultUnwiped = true
                 defaults.set(true, forKey: Self.vaultUnwipedDefaultsKey)
                 return true
@@ -1182,7 +1651,7 @@ final class AppSessionModel: ObservableObject {
     /// A start in flight or that succeeded is not repeated for the same organisation; one that failed is let go,
     /// so the next workspace load for that organisation tries again.
     private func startWorkspaceMessages(organisationId: String) {
-        guard matrixSessionExchange.isEnabled, conversationTransportFactory == nil,
+        guard matrixSessionExchange.isEnabled, conversationTransportFactory == nil, !workspaceIsSignedOut(organisationId),
               workspaceMatrixStart?.organisationId != organisationId,
               let org = channels.loadedOrganisation, org.id == organisationId,
               let requester = core?.requester, service is any ExchangeIDTokenSource else { return }
@@ -1212,14 +1681,33 @@ final class AppSessionModel: ObservableObject {
             }
             self.workspaceMatrixTransport = transport
             do throws(MatrixClientFailure) {
-                _ = try await transport.syncWorkspace()
+                let renew = self.renewalCheck(organisationId: organisationId, tenant: tenant)
+                _ = try await transport.syncWorkspace(renew: renew)
                 if !fence.isInvalidated { self.workspaceMessages = .synced }
             } catch {
                 if !fence.isInvalidated { self.workspaceStartFailed(id: id, error, release: release) }
             }
+            if self.isSceneVisible && !fence.isInvalidated { self.startForegroundMaintenance() }
             return tenant.slug
         }
         workspaceMatrixStart = (organisationId, id, task)
+    }
+
+    private func renewalCheck(organisationId: String, tenant: ResolvedTenant)
+        -> (@Sendable (PersistedMatrixSession) throws(MatrixClientFailure) -> Bool)? {
+        guard let parts = vaultBindingParts(), parts.organisationId == organisationId,
+              let binding = parts.binding(slug: tenant.slug) else { return nil }
+        let endpoint = MatrixSessionExchangeEndpoint.validate(tenant.exchangeURL, serverName: binding.account.serverName)
+        let clock = matrixSessionExchange.wallClock
+        let vault = sessionVault
+        return { (session: PersistedMatrixSession) throws(MatrixClientFailure) -> Bool in
+            guard MatrixSessionExchangeEndpoint.isExchangedDevice(session.deviceId) else { return false }
+            guard endpoint?.origin == session.homeserverOrigin else { throw MatrixClientFailure.serviceUnavailable }
+            do {
+                guard let row = try vault.existingSession(binding) else { return false }
+                return AppSessionModel.exchangeIsDue(row, now: clock())
+            } catch { throw MatrixClientFailure.serviceUnavailable }
+        }
     }
 
     /// The workspace start `id` failed: its state says why, and it no longer stands in the way of the next start.
@@ -1472,27 +1960,38 @@ final class AppSessionModel: ObservableObject {
         organisationId: String,
         fence: SessionFence,
         accountFence: SessionFence,
-        homeserver: HomeserverSource
+        homeserver: HomeserverSource,
+        maintenanceBinding: SessionVaultBinding? = nil,
+        maintenanceCore: CoreClients? = nil,
+        maintenanceSubject: String? = nil
     ) -> MatrixChannelConversationTransport? {
-        guard let clients = core,
+        guard let clients = maintenanceCore ?? core,
               let service,
               let coreOrigin = configuration.coreApiOrigin,
-              let org = channels.loadedOrganisation,
-              org.id == organisationId,
               let matrixDomain = MatrixRoomClient.deriveMatrixDomain(
                   fromCoreApiOrigin: coreOrigin,
                   loopback: AppConfiguration.loopback
-              ),
-              let parts = vaultBindingParts(), parts.organisationId == org.id else {
-            return nil
+              ) else { return nil }
+        let parts: VaultBindingParts
+        let organisationSlug: String
+        if let maintenanceBinding, let subject = maintenanceSubject {
+            parts = VaultBindingParts(issuer: maintenanceBinding.issuer, subject: subject, matrixDomain: matrixDomain,
+                                      organisationId: organisationId, deviceId: maintenanceBinding.deviceId)
+            organisationSlug = maintenanceBinding.account.serverName.components(separatedBy: ".").first ?? ""
+        } else {
+            guard let org = channels.loadedOrganisation, org.id == organisationId, let active = vaultBindingParts()
+            else { return nil }
+            parts = active
+            organisationSlug = org.slug
         }
         let vault = sessionVault
+        let clock = matrixSessionExchange.wallClock
         let endedAccounts = matrixAccessEndedAccounts
         let box = VaultBindingBox()
         var resolveSlug: (@Sendable () async throws(MatrixClientFailure) -> String)?
         switch homeserver {
         case .organisation:
-            guard let binding = parts.binding(slug: org.slug) else { return nil }
+            guard let binding = parts.binding(slug: organisationSlug) else { return nil }
             box.set(binding)
             // Opening the slot migrates a KDV1 session. An account held back (a pending or unconfirmed removal,
             // an unreadable record) is not opened here: the transport's admission retries its removal first.
@@ -1516,6 +2015,7 @@ final class AppSessionModel: ObservableObject {
                 guard endedAccounts.isClear(Self.accountKey(binding)) else { return resolved }
                 do {
                     // Strict: an unreadable row stops here, before anything (an installation ID) is written.
+                    try vault.rememberWorkspace(binding, fence: fence)
                     _ = try Self.persistedSession(vault.open(binding, isActive: { !fence.isInvalidated },
                                                              allowUnreadableSession: false,
                                                              validateRecord: Self.vaultRecordValidator(binding)).session,
@@ -1563,7 +2063,7 @@ final class AppSessionModel: ObservableObject {
                 idTokens: idTokens,
                 fence: fence,
                 loopback: AppConfiguration.loopback,
-                protocolClass: matrixProtocolClass
+                protocolClass: matrixProtocolClass, vault: vault, binding: { box.binding }
             )
         }
         // Switched off (no exchanger), the store keeps today's checks.
@@ -1572,7 +2072,7 @@ final class AppSessionModel: ObservableObject {
         return MatrixChannelConversationTransport(
             roomClient: roomClient,
             organisationId: organisationId,
-            organisationSlug: org.slug,
+            organisationSlug: organisationSlug,
             matrixDomain: matrixDomain,
             vaultDeviceId: parts.deviceId,
             expectedSubjectProvider: { () async throws(MatrixClientFailure) -> String in
@@ -1625,14 +2125,14 @@ final class AppSessionModel: ObservableObject {
                     return try vault.sealIfActive(plaintext, binding: binding, isActive: {
                         !fence.isInvalidated && !(exchangeWired && Task.isCancelled) && admissionHolds()
                             && !endedAccounts.hasActiveDeviceLogout(key, deviceId: stored.deviceId)
-                    }, onSaved: onSaved)
+                    }, onSaved: onSaved, issuedAt: clock())
                 } catch {
                     throw MatrixClientFailure.protocolViolation
                 }
             },
             onSessionEstablished: { [weak self] established in
                 Task { @MainActor in
-                    guard let self, !fence.isInvalidated else { return }
+                    guard let self, maintenanceBinding == nil, !fence.isInvalidated else { return }
                     self.activeMatrixSession = established
                 }
             },
@@ -1729,11 +2229,35 @@ final class AppSessionModel: ObservableObject {
                 guard let binding = box.binding else { return true }
                 return endedAccounts.beginPresentation(Self.accountKey(binding), admission: admission, lease: lease)
             },
-            sessionFence: fence
+            sessionFence: fence,
+            authorityEpoch: { [workspaceAuthority] in workspaceAuthority.current },
+            prepareSession: { [pusher = matrixPusher] (session: PersistedMatrixSession) async throws(MatrixClientFailure) in
+                try fence.checkActive()
+                if let pusher { try await roomClient.setPusher(pusher, session: session) }
+                try fence.checkActive()
+            },
+            revalidateRecovery: { [enabled = matrixSessionExchange.isEnabled] (session: PersistedMatrixSession) async throws(MatrixClientFailure) in
+                guard enabled else { return true }
+                let result = await CoreTenantClient(requester: clients.requester).resolveTenant(organisationId: organisationId)
+                try fence.checkActive()
+                guard case let .tenant(tenant) = result,
+                      tenant.serverName(matrixDomain: matrixDomain) == session.serverName else {
+                    throw MatrixClientFailure.serviceUnavailable
+                }
+                guard MatrixSessionExchangeEndpoint.isExchangedDevice(session.deviceId) else { return true }
+                return MatrixSessionExchangeEndpoint.validate(tenant.exchangeURL,
+                    serverName: session.serverName)?.origin == session.homeserverOrigin
+            }
         )
     }
 
     private func enter(_ session: Session, subject: String?) {
+        if defaults.string(forKey: Self.explicitRetirementKey) != nil {
+            // The realm service has committed the replacement grant after taking ownership of the old one.
+            realmOnlySignOutID = nil
+            defaults.removeObject(forKey: Self.explicitRetirementKey)
+            updateSignOutFinishing()
+        }
         // This install's vault is in use from now on: a cleared first-launch marker is never a reinstall.
         defaults.set(true, forKey: Self.vaultInstalledDefaultsKey)
         rotateSignInFence()
@@ -1764,6 +2288,8 @@ final class AppSessionModel: ObservableObject {
         }
         phase = .signedIn(session)
         noticeKey = nil
+        updateSignOutFinishing()
+        if signOutFinishing { retrySignOut() }
     }
 
     /// One requester per accepted session, reused by both readers. No latest-only MemberLoader filter upstream.

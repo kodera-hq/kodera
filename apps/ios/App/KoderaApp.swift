@@ -1,3 +1,6 @@
+import BackgroundTasks
+import KoderaClient
+import Network
 import SwiftUI
 
 enum RootAppearance {
@@ -7,11 +10,46 @@ enum RootAppearance {
 @main
 @MainActor
 struct KoderaApp: App {
-    @StateObject private var session = AppSessionModel(configuration: .bundled())
+    @StateObject private var session: AppSessionModel
+
+    init() {
+        let session = AppSessionModel(configuration: .bundled())
+        _session = StateObject(wrappedValue: session)
+        BGTaskScheduler.shared.register(forTaskWithIdentifier: MatrixBackgroundRefresh.identifier, using: nil) { [weak session] task in
+            let run = MatrixBackgroundRefresh(task: task)
+            task.expirationHandler = { run.expire() }
+            Task { @MainActor in
+                guard let session else { run.complete(false); return }
+                MatrixBackgroundRefresh.schedule(for: session)
+                let worker = Task { await session.refreshStoredWorkspaces(fence: run.fence) }
+                let cancellation = run.fence.registerCancellation { worker.cancel() }
+                let success = await worker.value
+                run.fence.unregisterCancellation(cancellation)
+                run.complete(success)
+                MatrixBackgroundRefresh.schedule(for: session)
+            }
+        }
+    }
 
     var body: some Scene {
         WindowGroup {
             RootView(session: session)
+                .task { await retryRetirementWhenOnline() }
+        }
+    }
+
+    private func retryRetirementWhenOnline() async {
+        guard session.configuration.signIn != nil else { return }
+        let monitor = NWPathMonitor()
+        let (paths, updates) = AsyncStream.makeStream(of: Bool.self, bufferingPolicy: .bufferingNewest(1))
+        monitor.pathUpdateHandler = { path in updates.yield(path.status == .satisfied) }
+        updates.onTermination = { _ in monitor.cancel() }
+        monitor.start(queue: DispatchQueue(label: "io.kodera.app.connectivity"))
+        defer { monitor.cancel(); updates.finish() }
+        var online = false
+        for await reachable in paths {
+            if reachable && !online && session.signOutFinishing { session.retrySignOut() }
+            online = reachable
         }
     }
 }
@@ -47,7 +85,10 @@ struct SceneLifecycleBridge: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onAppear { session.handleScenePhase(scenePhase) }
-            .onChange(of: scenePhase) { phase in session.handleScenePhase(phase) }
+            .onChange(of: scenePhase) { phase in
+                session.handleScenePhase(phase)
+                if phase == .background { MatrixBackgroundRefresh.schedule(for: session) }
+            }
             .onDisappear { session.setForeground(false) }
     }
 }
@@ -76,4 +117,48 @@ struct RestoringView: View {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(palette.page.ignoresSafeArea())
     }
+}
+
+
+/// A background run owns its cancellation fence and delivers one scheduler receipt, even on expiration.
+final class MatrixBackgroundRefresh: @unchecked Sendable {
+    static let identifier = "io.kodera.app.matrix-reexchange"
+    let fence = SessionFence()
+    private let lock = NSLock()
+    private var completion: (@Sendable (Bool) -> Void)?
+
+    init(completion: @escaping @Sendable (Bool) -> Void) {
+        self.completion = completion
+    }
+
+    convenience init(task: BGTask) {
+        let handle = BackgroundTaskReceipt(task: task)
+        self.init { handle.task.setTaskCompleted(success: $0) }
+    }
+
+    func expire() {
+        fence.invalidate()
+        complete(false)
+    }
+
+    func complete(_ success: Bool) {
+        let finish = lock.withLock {
+            defer { completion = nil }
+            return completion
+        }
+        finish?(success && !fence.isInvalidated)
+    }
+
+    @MainActor
+    static func schedule(for session: AppSessionModel) {
+        guard let date = session.nextBackgroundRefresh() else { return }
+        let request = BGAppRefreshTaskRequest(identifier: identifier)
+        request.earliestBeginDate = date
+        try? BGTaskScheduler.shared.submit(request)
+    }
+}
+
+/// BackgroundTasks delivers expiration off the main thread. The run serializes the one completion call.
+private struct BackgroundTaskReceipt: @unchecked Sendable {
+    let task: BGTask
 }

@@ -123,6 +123,12 @@ public actor CoreRequester {
         self.observeBody = observeBody
     }
 
+    /// One separate requester for the detached realm owner, using the same admitted Core origin.
+    public nonisolated func replacingTokens(_ tokens: any AccessTokenProvider, loopback: LoopbackPolicy) throws -> CoreRequester {
+        try CoreRequester(coreApiOrigin: origin, loopback: loopback, tokens: tokens, protocolClass: protocolClass,
+                          timeout: timeout)
+    }
+
     /// Closes the requester for good, once its session is left. Every later `get(path:)` asks for no token
     /// and sends nothing (`.transport(.other)`). A request in flight stops at its next check: before the
     /// forced refresh, before each send and before a local session end. A request already sent is not
