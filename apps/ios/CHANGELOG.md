@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- If a workspace stops offering messaging while the app reconnects, the app stops pending sign-in and channel updates for that connection.
+
 - Signing out of a workspace also works when your other workspace has no messaging. If signing out is interrupted while another sign-in is starting, the app remembers to finish the earlier sign-out.
 
 - Sign out of one workspace or all workspaces. When workspaces share a sign-in, the app explains that the option signs you out of all workspaces. You can sign out of a workspace offline when the app can confirm it has a separate sign-in. The app closes it immediately and finishes signing out when you reconnect. An interrupted sign-out resumes the next time you open the app. You can also retry from the sign-in or workspace screen.
