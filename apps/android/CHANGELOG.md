@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Show when two workspaces share a sign-in, and let you retry a workspace sign-out if the first attempt could not finish.
+- Explain that signing out of a shared sign-in covers all workspaces. Keep Retry visible while sign-out is finishing, and allow signing in again once this device has cleared the previous sign-in.
 
 - Keep unfinished sign-outs visible with Retry on every screen, and allow signing out of a single workspace. Preserve offline cleanup across restarts without interrupting messages on routine connection changes.
 

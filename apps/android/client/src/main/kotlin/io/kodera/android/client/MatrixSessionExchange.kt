@@ -579,6 +579,9 @@ class MatrixSessionExchangeClient internal constructor(
      * [onAccessEnded] runs on a `403`, while the realm session holds, before anything about it is written: the
      * caller publishes the end in memory first, so no check made while the record is being written misses it.
      *
+     * [beforeAttempt] returns true when this request created an admission. [forgetAdmission] removes that
+     * record after a definite refusal. Admissions from earlier uncertain requests survive for retirement.
+     *
      * @throws MatrixClientException [MatrixClientError.SIGNED_OUT] when [fence] was invalidated or the realm
      *   session ended.
      */
@@ -594,8 +597,8 @@ class MatrixSessionExchangeClient internal constructor(
         sessionActive: () -> Boolean = { true },
         onAccessEnded: (() -> Unit)? = null,
         owedLogouts: MutableList<() -> Unit>? = null,
-        beforeAttempt: () -> Unit = {},
-        afterResponse: () -> Unit = {},
+        beforeAttempt: () -> Boolean = { false },
+        forgetAdmission: () -> Unit = {},
         cancelInFlight: Boolean = false,
     ): MatrixExchangeOutcome {
         fence.checkActive()
@@ -663,9 +666,11 @@ class MatrixSessionExchangeClient internal constructor(
                 pending(latest)?.let { if (it === SLEPT) continue else return it }
                 val counted = latest.copy(notBeforeMillis = 0L, recordedAtMillis = 0L, attempts = latest.attempts + 1)
                 fence.checkActive()
-                beforeAttempt()
+                // An existing admission tracks an earlier uncertain send, including across waits or restarts.
+                val newAdmission = beforeAttempt()
                 val answer = send(endpoint, token, body, fence, cancelInFlight)
-                if (answer is Answer.Status && answer.code in listOf(400, 401, 403, 404, 405, 409)) afterResponse()
+                if (newAdmission && answer is Answer.Status &&
+                    answer.code in listOf(400, 401, 403, 404, 405, 409, 413, 415, 431)) forgetAdmission()
                 val outcome: MatrixExchangeOutcome? = when (answer) {
                     is Answer.Session -> {
                         // The session is issued: whatever the store says, it reaches [issued], which logs it out

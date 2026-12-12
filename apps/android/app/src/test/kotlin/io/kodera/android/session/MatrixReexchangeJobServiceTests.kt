@@ -64,4 +64,27 @@ class MatrixReexchangeJobServiceTests {
         host.destroy()
     }
 
+    @Test fun stoppingTheColdStartJobCancelsTheSignOutRetryDelay() {
+        val fixture = SessionControllerTests()
+        try {
+            fixture.assertStoppingTheColdStartJobCancelsTheSignOutRetryDelay { controller, finished ->
+                val host = Robolectric.buildService(MatrixReexchangeJobService::class.java).create()
+                val service = host.get()
+                val parameters = Shadow.newInstanceOf(JobParameters::class.java)
+                service.maintain = controller::runBackgroundMaintenance
+                service.finish = { params, retry ->
+                    assertSame(parameters, params)
+                    assertFalse(retry)
+                    finished()
+                }
+                assertTrue(service.onStartJob(parameters))
+                val stop = {
+                    try { assertTrue(service.onStopJob(parameters)) }
+                    finally { host.destroy() }
+                }
+                stop
+            }
+        } finally { fixture.stopWorkers() }
+    }
+
 }

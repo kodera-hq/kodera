@@ -2513,7 +2513,6 @@ class MatrixChannelConversationTransport private constructor(
             if (binding == null || "${binding.serverSlug}.$matrixDomain" == inMem.serverName) {
                 val due = binding?.renewalDue?.invoke(inMem) == true
                 if (!account.isRefused(inMem.accessToken) && !due) return inMem.homeserverOrigin to inMem.accessToken
-                if (due) resolvedBinding(mode, revalidate = true)
             }
             synchronized(stateLock) { if (cachedSession === inMem) cachedSession = null }
         }
@@ -3055,7 +3054,7 @@ class MatrixChannelConversationTransport private constructor(
         existingOnly: Boolean,
     ): Established? {
         val expectedSub = strategy.expectedSubjectProvider()
-        val binding = resolvedBinding(mode)
+        val binding = resolvedBinding(mode, revalidate = refused != null)
         val exchange = binding?.exchange
         if (binding == null || exchange == null) {
             return if (existingOnly) null else gatedFallback(strategy, mode, expectedSub, binding, refused)

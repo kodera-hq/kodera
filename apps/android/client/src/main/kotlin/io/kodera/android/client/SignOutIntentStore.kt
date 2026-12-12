@@ -73,21 +73,22 @@ class SignOutIntentStore(
         entries().map { read(it) }.filter { issuer == null || it.issuer == issuer }
     }
 
-    /** Unknown HTTP outcomes survive process death under the same independent encrypted key. */
-    fun admit(intent: SignOutIntent) = synchronized(GATE) {
+    /** Returns true only for the attempt that created this durable admission. */
+    fun admit(intent: SignOutIntent): Boolean = synchronized(GATE) {
         validate(intent)
         val file = File(directory, name(intent).removeSuffix(".sealed") + ".admission")
         // A later failure must never delete the record of an earlier request.
         if (!Files.notExists(file.toPath())) {
             read(file)
             storage { syncParents(); sync(directory) }
-            return@synchronized
+            return@synchronized false
         }
         try { write(file, intent) } catch (error: TokenStoreException) {
             // This attempt has yet to send, and no older admission was present.
             runCatching { remove(file) }
             throw error
         }
+        true
     }
 
     fun admissions(issuer: String? = null): List<SignOutIntent> = synchronized(GATE) {
@@ -100,13 +101,14 @@ class SignOutIntentStore(
     }
 
     /** The caller persists each attempted send through the supplied guard, outside the replay and deadline reads. */
-    fun <T> beforeExchange(issuer: String, grant: SignOutGrant?, block: (admit: (SignOutIntent, SessionFence) -> Unit) -> T): T {
+    fun <T> beforeExchange(issuer: String, grant: SignOutGrant?, fence: SessionFence = SessionFence(),
+        block: (admit: (SignOutIntent, SessionFence) -> Boolean) -> T): T {
         val state = issuerState(issuer)
         val generation = synchronized(state) {
             if (state.reservations != 0) throw SignOutPendingException()
             state.generation
         }
-        if (!replay(issuer, grant)) throw SignOutPendingException()
+        if (!replay(issuer, grant, fence = fence)) throw SignOutPendingException()
         fun checkReservation() {
             if (pending(issuer).isNotEmpty()) throw SignOutPendingException()
             synchronized(state) {
@@ -114,10 +116,10 @@ class SignOutIntentStore(
             }
         }
         synchronized(GATE) { checkReservation() }
-        return block { intent, fence ->
+        return block { intent, attemptFence ->
             require(intent.issuer == issuer)
             synchronized(GATE) {
-                fence.checkActive()
+                attemptFence.checkActive()
                 // If retirement starts after this check, its snapshot still waits for the admitted write.
                 checkReservation()
                 admit(intent)

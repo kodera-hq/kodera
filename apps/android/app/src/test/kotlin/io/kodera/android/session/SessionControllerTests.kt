@@ -3060,7 +3060,9 @@ class SessionControllerTests {
         private var issued = 0
         val clock = java.util.concurrent.atomic.AtomicLong(1_000_000L)
         @Volatile var offline = false
-        @Volatile var beforePause: () -> Unit = {}
+        @Volatile var beforePause: (io.kodera.android.client.SessionFence) -> Unit = {}
+        @Volatile var signOutReply: () -> io.kodera.android.client.MatrixHttpReply =
+            { io.kodera.android.client.MatrixHttpReply(204) }
         val revocations = java.util.concurrent.CopyOnWriteArrayList<io.kodera.android.client.MatrixHttpInspection>()
         val pushers = java.util.concurrent.CopyOnWriteArrayList<io.kodera.android.client.MatrixHttpInspection>()
         val events = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -3068,7 +3070,7 @@ class SessionControllerTests {
             if (offline) throw java.io.IOException("offline")
             if (request.url.endsWith("/sign-out")) {
                 revocations += request
-                return@MatrixHttpStub io.kodera.android.client.MatrixHttpReply(204)
+                return@MatrixHttpStub signOutReply()
             }
             if (request.url.endsWith("/pushers/set")) {
                 if (request.authorizationHeader?.removePrefix("Bearer ") in refusedTokens)
@@ -3090,7 +3092,10 @@ class SessionControllerTests {
                 """"access_token":"syt_exchanged_${++issued}","refresh_token":"syr_exchanged","expires_in_ms":300000}""").toByteArray())
         }
         private fun clientOver(store: io.kodera.android.client.MatrixSessionExchangeDeadlines) =
-            io.kodera.android.client.MatrixSessionExchangeClient(exchangeService, { clock.get() }, { millis, _ -> beforePause(); clock.addAndGet(millis) }, { 0.0 }, store)
+            io.kodera.android.client.MatrixSessionExchangeClient(exchangeService, { clock.get() }, { millis, fence ->
+                beforePause(fence)
+                clock.addAndGet(millis)
+            }, { 0.0 }, store)
         val client = clientOver(store)
         val wiring get() = MatrixSessionExchangeWiring(enabled, client) { fallbackAvailable }
         /** The same service as a new process sees it: a new client over [store] (a new store over the same files). */
@@ -4397,7 +4402,7 @@ class SessionControllerTests {
     }
 
     @Test fun definiteNonIssuingExchangeAnswersLeaveNoDurableUnknownAdmission() {
-        for (status in listOf(404, 405, 409, 400, 401, 403)) {
+        for (status in listOf(404, 405, 409, 400, 401, 403, 413, 415, 431)) {
             val world = ExchangeWorld(exchangeStatus = status)
             world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
                 f.signIn("grant-non-issuing")
@@ -4406,6 +4411,31 @@ class SessionControllerTests {
                 f.controller.signOut(); f.drainWorkers()
                 assertTrue("status=$status", f.intents.pending().isEmpty())
             }
+        }
+    }
+
+    @Test fun aRefusedRetryPreservesTheAdmissionOfAnExchangeWithALostResponse() {
+        val world = ExchangeWorld(exchangeStatus = 401)
+        world.beforeAnswer = { if (it == 1) throw java.io.IOException("response lost") }
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            f.signIn("grant-lost-response")
+            assertEquals(3, world.exchangeRequests.size)
+            val intents = checkNotNull(f.intents)
+            val admission = intents.admissions().single()
+            assertNull(f.vault.open(f.tenantBinding())?.session)
+
+            world.offline = true
+            f.controller.signOut()
+            f.drainWorkers()
+            assertTrue(intents.admissions().isEmpty())
+            assertEquals(admission.installationId, intents.pending().single().installationId)
+            assertNull(intents.pending().single().accessToken)
+            world.offline = false
+            f.controller.retrySignOuts()
+            f.drainWorkers()
+            assertEquals(1, world.revocations.size)
+            assertTrue(world.revocations.single().bodyUtf8.orEmpty().contains(checkNotNull(admission.installationId)))
+            assertTrue(intents.pending().isEmpty())
         }
     }
 
@@ -4677,6 +4707,78 @@ class SessionControllerTests {
         }
     }
 
+    @Test fun aWipedDiskGrantAllowsBrowserSignInBeforeTokenlessReplayFinishes() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            f.signIn("grant-before-interruption")
+            val installation = checkNotNull(f.vault.open(f.tenantBinding())).installationId
+            val intents = checkNotNull(f.intents)
+            f.unwipedMarker.writeText("v2\n$issuer\n${workspaceA.id}")
+            intents.seal(io.kodera.android.client.SignOutIntent(issuer, vaultSubject,
+                url(ConnectionPolicy.HTTPS, tenantServer), tenantServer, "$exchangeUrl/sign-out", installation))
+            f.vault.retireAndWipe(issuer)
+            f.coreStore.wipe()
+            // Restart from the disk state between grant deletion and refusal-marker removal.
+            assertNull(f.coreStore.load())
+            assertFalse(f.entryFile.exists())
+            assertNull(intents.pending().single().accessToken)
+            f.restart(freshService = true)
+            assertFalse(f.unwipedMarker.exists())
+            assertNull(f.controller.notice)
+            assertTrue(f.controller.signOutFinishing)
+            assertTrue(world.revocations.isEmpty())
+            assertTrue(f.controller.canSignIn)
+
+            world.events.clear()
+            world.signOutReply = {
+                world.events += "sign-out"
+                io.kodera.android.client.MatrixHttpReply(204)
+            }
+            f.signIn("grant-after-interruption")
+            assertEquals(2, f.browser.openCount.get())
+            assertEquals(listOf("sign-out", "exchange", "ready"), world.events.toList())
+            assertTrue(world.revocations.single().bodyUtf8.orEmpty().contains(installation))
+            assertTrue(intents.pending().isEmpty())
+            assertFalse(f.controller.signOutFinishing)
+        }
+    }
+
+    @Test fun retryingAnIssuerRetirementKeepsAnotherIssuersSessionAndKey() {
+        for (coldRestart in listOf(false, true)) {
+            val world = ExchangeWorld()
+            world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+                f.signIn("grant-scoped-retirement")
+                val other = f.binding(workspaceOfIssuerB, bindingIssuer = issuerB)
+                assertTrue(f.vault.sealIfActive(f.persisted(other, "syt_other"), other) { true })
+                val otherKey = checkNotNull(f.issuerKey(issuerB))
+                val otherEntry = f.entryFileOf(issuerB).readBytes()
+
+                f.keys.refuseDestroy = true
+                f.controller.signOut()
+                f.drainWorkers()
+                assertTrue(f.unwipedMarker.isFile)
+                assertTrue(f.controller.signOutFinishing)
+                assertNotNull(f.issuerKey())
+                assertSame(otherKey, f.issuerKey(issuerB))
+
+                f.keys.refuseDestroy = false
+                if (coldRestart) {
+                    f.browser.restoredSubject = vaultSubject
+                    f.restart(freshService = true)
+                } else {
+                    f.controller.retrySignOuts()
+                    f.drainWorkers()
+                }
+                assertFalse(f.unwipedMarker.exists())
+                assertFalse(f.entryFile.exists())
+                assertNull(f.issuerKey())
+                assertSame(otherKey, f.issuerKey(issuerB))
+                assertArrayEquals(otherEntry, f.entryFileOf(issuerB).readBytes())
+                assertEquals("syt_other", f.vault.open(other)?.session?.accessToken)
+            }
+        }
+    }
+
     @Test fun retryCannotRetireTheDetachedOwnerWhileFullSignOutRevokesPush() {
         val world = ExchangeWorld()
         val entered = CountDownLatch(1)
@@ -4775,6 +4877,53 @@ class SessionControllerTests {
         }
     }
 
+    internal fun assertStoppingTheColdStartJobCancelsTheSignOutRetryDelay(
+        startJob: (SessionController, () -> Unit) -> (() -> Unit),
+    ) {
+        for (hasMarker in listOf(false, true)) {
+            val world = ExchangeWorld()
+            world.controller(memberOf(workspaceA), durableSignOut = true, clockMs = { world.clock.get() }).use { f ->
+                f.signIn("grant-job-replay")
+                val installation = checkNotNull(f.vault.open(f.tenantBinding())).installationId
+                val intents = checkNotNull(f.intents)
+                intents.seal(io.kodera.android.client.SignOutIntent(issuer, vaultSubject,
+                    url(ConnectionPolicy.HTTPS, tenantServer), tenantServer, "$exchangeUrl/sign-out", installation))
+                if (hasMarker) f.unwipedMarker.writeText("v2\n$issuer\n${workspaceA.id}")
+                world.signOutReply = { io.kodera.android.client.MatrixHttpReply(503) }
+                val paused = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                world.beforePause = { replayFence ->
+                    val registration = replayFence.registerCancellation { release.countDown() }
+                    try {
+                        paused.countDown()
+                        check(release.await(5, TimeUnit.SECONDS)) { "stopping the job did not release its replay delay" }
+                    } finally { replayFence.unregisterCancellation(registration) }
+                }
+                val restarted = f.replaceColdStartController()
+                var finished = 0
+                val stopJob = startJob(restarted) { finished++ }
+                var stopped = false
+                try {
+                    runMainUntil("cold-start sign-out replay paused") { paused.count == 0L }
+                    assertEquals(SessionPhase.Restoring, restarted.phase)
+                    assertEquals(1, world.revocations.size)
+                    stopped = true
+                    stopJob()
+                    assertEquals("the job's fence releases the replay delay", 0L, release.count)
+                    f.drainWorkers()
+                    assertEquals(1, finished)
+                    assertEquals(1, world.revocations.size)
+                    assertEquals(installation, intents.pending().single().installationId)
+                    assertTrue(restarted.signOutFinishing)
+                } finally {
+                    if (!stopped) stopJob()
+                    release.countDown()
+                    f.drainWorkers()
+                }
+            }
+        }
+    }
+
     @Test fun maintenanceSkipsAnEmptyResolvedTenantEvenWhenTheRememberedTenantHasASession() {
         val world = ExchangeWorld()
         var tenant = io.kodera.android.client.ResolvedTenant("atelier", exchangeUrl)
@@ -4812,6 +4961,30 @@ class SessionControllerTests {
                 f.controller.onForeground()
                 f.drainWorkers()
                 assertEquals(listOfNotNull(exchangeUrl, replacement), world.exchangeRequests.map { it.url })
+                assertEquals(0, world.ssoOpens.get())
+            }
+        }
+    }
+
+    @Test fun aRefusedChannelCredentialUsesTheCurrentExchangeAdvertisementBeforeRenewalIsDue() {
+        val rotated = url(ConnectionPolicy.HTTPS, "matrix.$tenantServer/_kodera/matrix/session")
+        for (replacement in listOf(null, rotated)) {
+            val world = ExchangeWorld()
+            var advertisement: String? = exchangeUrl
+            world.controller(memberOf(workspaceA), clockMs = { world.clock.get() }, tenants = {
+                io.kodera.android.client.TenantResolution.Tenant(io.kodera.android.client.ResolvedTenant("atelier", advertisement))
+            }).use { f ->
+                f.signIn("grant-refused-channel")
+                val conversation = f.openExchangeChannel()
+                val before = world.exchangeRequests.size
+                assertEquals(1, before)
+                advertisement = replacement
+                world.refusedTokens = setOf("syt_exchanged_1")
+
+                conversation.refreshAutomatically()
+                f.drainWorkers()
+                assertEquals(1, world.refreshBodies.size)
+                assertEquals(listOfNotNull(replacement), world.exchangeRequests.drop(before).map { it.url })
                 assertEquals(0, world.ssoOpens.get())
             }
         }
@@ -4897,6 +5070,7 @@ class SessionControllerTests {
             runMainUntil("unavailable grant owner") { controller.phase == SessionPhase.SignedOut }
             assertTrue(marker.isFile)
             assertEquals(R.string.session_not_wiped, controller.notice)
+            assertTrue(controller.signOutFinishing)
         } finally { controller.close(); directory.deleteRecursively() }
     }
 

@@ -348,7 +348,7 @@ class RustSessionVault(
                 sealBeforeWipe.invoke(entry.issuer, entry.installationId.orEmpty(), records)
             }
         }
-        // Global marker recovery also snapshots the separately bound legacy item before destruction.
+        // Marker recovery also snapshots the separately bound legacy item before destruction.
         if (retirement.sealSignOut == null && sealBeforeWipe != null && legacyDeviceId != null) {
             val legacy = read(legacyFile)
             val key = legacy?.let { keystore { legacyKeys.existing() } }
@@ -761,7 +761,7 @@ class RustSessionVault(
  * an open or seal kept for the sign-out's Matrix logout, until that sign-out takes or forgets it.
  */
 class VaultRetirement internal constructor(
-    internal val issuer: String?,
+    val issuer: String?,
     internal val legacyOrganisationIds: List<String>,
     internal val logoutAccount: VaultAccount?,
     internal val beforeWipe: () -> Unit,

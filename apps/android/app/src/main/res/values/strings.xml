@@ -430,5 +430,5 @@
     <string name="shell_blocked_failed_body">Sa préparation s’est arrêtée. L’équipe Kodera doit intervenir : écrivez à support@kodera.io.</string>
     <string name="sign_out_finishing">Déconnexion en cours. Réessayez pour continuer.</string>
     <string name="workspace_sign_out">Se déconnecter de cet espace</string>
-    <string name="workspace_sign_out_shared">Un autre espace partage cette connexion. Pour vous déconnecter des deux, choisissez Se déconnecter.</string>
+    <string name="workspace_sign_out_shared">Un autre espace partage cette connexion. Pour vous déconnecter de tous les espaces, choisissez Se déconnecter.</string>
 </resources>
