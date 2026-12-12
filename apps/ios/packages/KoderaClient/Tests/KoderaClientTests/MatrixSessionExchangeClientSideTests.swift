@@ -861,9 +861,10 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
             return .session(issued)
         }
         URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))
+        let orgId = Self.orgId, channelId = Self.channelId
         let result = await Task { () -> MatrixClientFailure? in
             do throws(MatrixClientFailure) {
-                _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId)
+                _ = try await transport.bootstrapRoom(organisationId: orgId, channelId: channelId)
                 return nil
             } catch { return error }
         }.value
@@ -1086,9 +1087,10 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         let refused = URLProtocolFixture.Response.body(status: 401, headers: Self.jsonHeaders,
                                                        chunks: [Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8)])
         URLProtocolFixture.install(sequence: [refused, refused, refused] + roomAnswers)
+        let orgId = Self.orgId, channelId = Self.channelId
         let tapped = Task { () -> MatrixClientFailure? in
             do throws(MatrixClientFailure) {
-                _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId,
+                _ = try await transport.bootstrapRoom(organisationId: orgId, channelId: channelId,
                                                       allowsInteractiveFallback: true)
                 return nil
             } catch { return error }
@@ -1533,9 +1535,10 @@ extension MatrixSessionExchangeClientSideTests {
         let rest = roomAnswers.dropFirst()
         URLProtocolFixture.install(sequence: [.gated(status: 200, data: Data(#"{"room_id":"!room:atelier.kodera.test"}"#.utf8),
                                                      gate: gate)] + rest)
+        let orgId = Self.orgId, channelId = Self.channelId
         let bootstrap = Task { () -> MatrixClientFailure? in
             do throws(MatrixClientFailure) {
-                _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId)
+                _ = try await transport.bootstrapRoom(organisationId: orgId, channelId: channelId)
                 return nil
             } catch { return error }
         }
@@ -1620,9 +1623,10 @@ extension MatrixSessionExchangeClientSideTests {
             } catch { return error }
         }
         await gate.waitUntilStarted()
+        let orgId = Self.orgId, channelId = Self.channelId
         let bootstrap = Task { () -> MatrixClientFailure? in
             do throws(MatrixClientFailure) {
-                _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId)
+                _ = try await transport.bootstrapRoom(organisationId: orgId, channelId: channelId)
                 return nil
             } catch { return error }
         }
@@ -2001,7 +2005,7 @@ extension MatrixSessionExchangeClientSideTests {
         let bExited = ExitFlag()
         let bSync = Task { [b] in
             defer { bExited.set() }
-            return await Self.tappedSyncDetached(b)
+            return await MatrixSessionExchangeClientSideTests.tappedSyncDetached(b)
         }
         try await Self.waitUntil("B's exchange started", exited: bExited) { !calls.requests.isEmpty }
         calls.atNextWrite { Self.failOtherAccountsMarkerWrite(calls, store) }
@@ -2049,7 +2053,7 @@ extension MatrixSessionExchangeClientSideTests {
             .gated(status: 200, data: Data("{}".utf8), gate: logout),
             .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2"}"#.utf8)]),
         ])
-        let aSync = Task { [a] in await Self.tappedSyncDetached(a) }
+        let aSync = Task { [a] in await MatrixSessionExchangeClientSideTests.tappedSyncDetached(a) }
         // A holds D's logout lease while its `/logout` is in flight.
         await logout.waitUntilStarted()
         XCTAssertTrue(calls.ended.hasActiveDeviceLogout(Self.userId, deviceId: mine.deviceId))
@@ -2141,7 +2145,7 @@ extension MatrixSessionExchangeClientSideTests {
         let bExited = ExitFlag()
         let bSync = Task { [b] in
             defer { bExited.set() }
-            return await Self.tappedSyncDetached(b)
+            return await MatrixSessionExchangeClientSideTests.tappedSyncDetached(b)
         }
         try await Self.waitUntil("B's exchange started", exited: bExited) { !calls.requests.isEmpty }
         calls.atNextWrite { Self.failOtherAccountsMarkerWrite(calls, store) }
@@ -2255,7 +2259,7 @@ extension MatrixSessionExchangeClientSideTests {
         let bExited = ExitFlag()
         let bSync = Task { [b] in
             defer { bExited.set() }
-            return await Self.tappedSyncDetached(b)
+            return await MatrixSessionExchangeClientSideTests.tappedSyncDetached(b)
         }
         try await Self.waitUntil("B's exchange started", exited: bExited) { !calls.requests.isEmpty }
         // A's row is stored while the record is unconfirmed: it is marked unkept.
@@ -2308,7 +2312,7 @@ extension MatrixSessionExchangeClientSideTests {
         let bExited = ExitFlag()
         let bSync = Task { [b] in
             defer { bExited.set() }
-            return await Self.tappedSyncDetached(b)
+            return await MatrixSessionExchangeClientSideTests.tappedSyncDetached(b)
         }
         try await Self.waitUntil("B's exchange started", exited: bExited) { !calls.requests.isEmpty }
         // A's write lands while another account's marker write failed: A's in-lock recovery is refused.
@@ -2364,7 +2368,7 @@ extension MatrixSessionExchangeClientSideTests {
                 .gated(status: 200, data: Data("{}".utf8), gate: logout),
                 .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
             ])
-            let aSync = Task { [a] in await Self.tappedSyncDetached(a) }
+            let aSync = Task { [a] in await MatrixSessionExchangeClientSideTests.tappedSyncDetached(a) }
             await logout.waitUntilStarted()
             XCTAssertTrue(calls.ended.hasActiveDeviceLogout(Self.userId, deviceId: Self.deviceId))
             let bFailure = await tappedSync(b)
@@ -2430,7 +2434,7 @@ extension MatrixSessionExchangeClientSideTests {
         let bExited = ExitFlag()
         let bSync = Task { [b] in
             defer { bExited.set() }
-            return await Self.tappedSyncDetached(b)
+            return await MatrixSessionExchangeClientSideTests.tappedSyncDetached(b)
         }
         try await Self.waitUntil("B's exchange started", exited: bExited) { !calls.requests.isEmpty }
         let aFailure = await tappedSync(a)
@@ -2595,7 +2599,7 @@ extension MatrixSessionExchangeClientSideTests {
         let aExited = ExitFlag()
         let aSync = Task { [a] in
             defer { aExited.set() }
-            return await Self.tappedSyncDetached(a)
+            return await MatrixSessionExchangeClientSideTests.tappedSyncDetached(a)
         }
         try await Self.waitUntil("A's exchange started", exited: aExited) { !calls.requests.isEmpty }
         let admittedAt = calls.ended.generation(Self.userId)
@@ -2643,7 +2647,7 @@ extension MatrixSessionExchangeClientSideTests {
         let bExited = ExitFlag()
         let bSync = Task { [b] in
             defer { bExited.set() }
-            return await Self.tappedSyncDetached(b)
+            return await MatrixSessionExchangeClientSideTests.tappedSyncDetached(b)
         }
         try await Self.waitUntil("B's exchange started", exited: bExited) { !calls.requests.isEmpty }
         // A's write lands while another account's marker write failed: A's in-lock recovery is refused.
@@ -2695,7 +2699,7 @@ extension MatrixSessionExchangeClientSideTests {
         let bExited = ExitFlag()
         let bSync = Task { [b] in
             defer { bExited.set() }
-            return await Self.tappedSyncDetached(b)
+            return await MatrixSessionExchangeClientSideTests.tappedSyncDetached(b)
         }
         try await Self.waitUntil("B's exchange started", exited: bExited) { !calls.requests.isEmpty }
         // A's row is stored while the record is unconfirmed: unkept, and A claims its removal.

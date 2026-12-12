@@ -1044,10 +1044,11 @@ extension MatrixSessionExchangeTests {
                 recoverySuperseded: { accounts.wasSupersededByRecovery(key, admission: $0, deviceId: $1, accessToken: $2) })
         }
         let first = try racer("mat_first"), second = try racer("mat_second")
+        let roomId = "!room:\(Self.server)"
         func tappedSync(_ transport: MatrixChannelConversationTransport) -> Task<MatrixClientFailure?, Never> {
             Task {
                 do throws(MatrixClientFailure) {
-                    _ = try await transport.syncRoom(roomId: "!room:\(Self.server)", since: "s0", allowsSignInPrompt: true,
+                    _ = try await transport.syncRoom(roomId: roomId, since: "s0", allowsSignInPrompt: true,
                                                      allowsInteractiveFallback: true)
                     return nil
                 } catch { return error }
