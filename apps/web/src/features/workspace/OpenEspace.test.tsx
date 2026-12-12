@@ -46,56 +46,75 @@ it('keeps automatic opening disabled on a bundled desktop mount', async () => {
   expect(sessionStorage.getItem(AUTO_OPEN_KEY)).toBeNull()
 })
 
-it('opens Matrix SSO only after the desktop button is clicked and stays in place', async () => {
-  const { act, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
-  const { OpenEspaceButton, useOpenEspace } = await import('./OpenEspace')
-  const desktop = await import('../../auth/desktopOidc')
-  const matrix = await import('../../auth/matrix')
-  const homeserver = await import('../espace/homeserver')
-  const config = await import('../../config')
-  const { authAdapter } = await import('../../auth/oidc')
-  vi.spyOn(desktop, 'isDesktopBundledOrigin').mockReturnValue(true)
-  vi.spyOn(config, 'matrixDomain').mockReturnValue('kodera.io')
-  vi.spyOn(homeserver, 'resolveHomeserver').mockResolvedValue({
-    baseUrl: 'https://community.kodera.io',
-    serverName: 'community.kodera.io',
-  })
-  vi.spyOn(authAdapter, 'getSnapshot').mockReturnValue({
-    status: 'ready',
-    generation: 1,
-    credentialGeneration: 1,
-    user: {
-      realm: 'community',
-      identity: { issuer: 'https://auth.kodera.io/realms/community', subject: 'member' },
-    },
-  })
-  const signin = vi.spyOn(matrix, 'signInToMatrixDesktop').mockResolvedValue({
-    returnTo: '/',
-    session: {
+it.each([false, true])(
+  'opens messages only after the desktop click with an advertised address: %s',
+  async (advertised) => {
+    const { act, fireEvent, render, screen, waitFor } = await import('@testing-library/react')
+    const { OpenEspaceButton, useOpenEspace } = await import('./OpenEspace')
+    const desktop = await import('../../auth/desktopOidc')
+    const matrix = await import('../../auth/matrix')
+    const homeserver = await import('../espace/homeserver')
+    const config = await import('../../config')
+    const { authAdapter } = await import('../../auth/oidc')
+    vi.spyOn(desktop, 'isDesktopBundledOrigin').mockReturnValue(true)
+    vi.spyOn(config, 'matrixDomain').mockReturnValue('kodera.io')
+    vi.spyOn(homeserver, 'resolveHomeserver').mockResolvedValue({
       baseUrl: 'https://community.kodera.io',
-      userId: '@member:community.kodera.io',
-      deviceId: 'device',
-      accessToken: 'access',
-      refreshToken: 'refresh',
-      refresh: vi.fn(),
-    },
-  })
-  const browserSignin = vi.spyOn(matrix, 'beginMatrixSignIn')
-  function DesktopEntry() {
-    const current = useOpenEspace('community')
-    const automatic = useAutoOpenEspace(current, true)
-    return <OpenEspaceButton entry={current} opening={automatic || current.opening} />
+      serverName: 'community.kodera.io',
+    })
+    vi.spyOn(authAdapter, 'getSnapshot').mockReturnValue({
+      status: 'ready',
+      generation: 1,
+      credentialGeneration: 1,
+      user: {
+        realm: 'community',
+        identity: { issuer: 'https://auth.kodera.io/realms/community', subject: 'member' },
+      },
+    })
+    const signin = vi.spyOn(matrix, 'signInToMatrixDesktop').mockResolvedValue({
+      returnTo: '/',
+      session: {
+        baseUrl: 'https://community.kodera.io',
+        userId: '@member:community.kodera.io',
+        deviceId: 'device',
+        accessToken: 'access',
+        refreshToken: 'refresh',
+        refresh: vi.fn(),
+      },
+    })
+    const browserSignin = vi.spyOn(matrix, 'beginMatrixSignIn')
+    function DesktopEntry() {
+      const current = useOpenEspace(
+        'community',
+        advertised ? 'https://community.kodera.io/_kodera/matrix/session' : undefined
+      )
+      const automatic = useAutoOpenEspace(current, true)
+      return <OpenEspaceButton entry={current} opening={automatic || current.opening} />
+    }
+    const before = window.location.href
+    render(<DesktopEntry />)
+    expect(signin).not.toHaveBeenCalled()
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button'))
+    })
+    await waitFor(() =>
+      expect(signin).toHaveBeenCalledWith(
+        'https://community.kodera.io',
+        expect.any(String),
+        'member',
+        ...(advertised
+          ? [
+              {
+                issuer: 'https://auth.kodera.io/realms/community',
+                serverName: 'community.kodera.io',
+                matrixSessionExchangeUrl: 'https://community.kodera.io/_kodera/matrix/session',
+              },
+            ]
+          : [])
+      )
+    )
+    expect(browserSignin).not.toHaveBeenCalled()
+    expect(window.location.href).toBe(before)
+    expect(screen.getByRole('button')).not.toBeDisabled()
   }
-  const before = window.location.href
-  render(<DesktopEntry />)
-  expect(signin).not.toHaveBeenCalled()
-  await act(async () => {
-    fireEvent.click(screen.getByRole('button'))
-  })
-  await waitFor(() =>
-    expect(signin).toHaveBeenCalledWith('https://community.kodera.io', expect.any(String), 'member')
-  )
-  expect(browserSignin).not.toHaveBeenCalled()
-  expect(window.location.href).toBe(before)
-  expect(screen.getByRole('button')).not.toBeDisabled()
-})
+)

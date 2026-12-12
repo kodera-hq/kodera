@@ -47,6 +47,7 @@ pub(super) fn within_ipc_ingress_limit(raw: &str) -> bool {
         || (raw.len() <= MAX_CORE_ENVELOPE && core_ingress_header(raw).is_some())
 }
 
+#[cfg_attr(not(any(feature = "desktop-app", test)), allow(dead_code))]
 pub(super) fn busy_core_ingress_metadata(raw: &str) -> Option<String> {
     if raw.len() <= MAX_IPC_COMMAND_BYTES || raw.len() > MAX_CORE_ENVELOPE {
         return None;
@@ -56,10 +57,13 @@ pub(super) fn busy_core_ingress_metadata(raw: &str) -> Option<String> {
 
 // Admission happens before a large renderer frame is cloned into the event queue.
 #[derive(Clone, Default)]
+#[cfg_attr(not(any(feature = "desktop-app", test)), allow(dead_code))]
 pub(super) struct CoreIngress(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 #[derive(Debug)]
+#[cfg_attr(not(any(feature = "desktop-app", test)), allow(dead_code))]
 pub(super) struct CoreIngressPermit(std::sync::Arc<std::sync::atomic::AtomicUsize>);
 impl CoreIngress {
+    #[cfg_attr(not(any(feature = "desktop-app", test)), allow(dead_code))]
     pub(super) fn admit(&self, raw: &str) -> Option<Option<CoreIngressPermit>> {
         if !within_ipc_ingress_limit(raw) {
             return None;
@@ -92,6 +96,7 @@ impl Drop for CoreIngressPermit {
 }
 
 impl NativeIpcTask {
+    #[cfg_attr(not(any(feature = "desktop-app", test)), allow(dead_code))]
     pub(super) fn spawn_with(
         self,
         spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
@@ -107,6 +112,7 @@ impl NativeIpcTask {
         }
     }
 
+    #[cfg_attr(not(any(feature = "desktop-app", test)), allow(dead_code))]
     pub(super) fn failure_outcome(&self, error: &str) -> WebViewIpcOutcome {
         let (document, request) = match self {
             Self::Oidc(task) => (&task.document_id, task.request_id),
@@ -509,6 +515,7 @@ impl DesktopWebViewBridge {
         self.handle_ipc_request_inner(sender_url, raw_message, false, dispatch)
     }
 
+    #[cfg_attr(not(any(feature = "desktop-app", test)), allow(dead_code))]
     pub(super) fn reject_busy_core_ingress(
         &mut self,
         sender_url: &str,
@@ -713,7 +720,8 @@ impl DesktopWebViewBridge {
             "desktop_oidc_exchange_loopback"
             | "desktop_oidc_refresh_session"
             | "desktop_oidc_clear_session"
-            | "desktop_matrix_sso_loopback" => {
+            | "desktop_matrix_sso_loopback"
+            | "desktop_matrix_exchange_session" => {
                 let global_clear = cmd_raw == "desktop_oidc_clear_session"
                     && self.native_oidc.prepare_clear_session(json_body) == Ok(true);
                 if global_clear {

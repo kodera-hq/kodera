@@ -14,7 +14,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 const BROWSER_LAUNCH_GRACE: Duration = Duration::from_millis(300);
 const INTERACTIVE_TIMEOUT_MS: u64 = 180_000;
@@ -605,6 +605,7 @@ pub(super) struct NativeOidcServices {
     pub revision: Arc<AtomicU64>,
     pub epoch: Arc<AtomicU64>,
     refresh_locks: RefreshLocks,
+    matrix_sessions: Arc<Mutex<()>>,
 }
 impl Default for NativeOidcServices {
     fn default() -> Self {
@@ -617,6 +618,7 @@ impl Default for NativeOidcServices {
             revision: Arc::new(AtomicU64::new(0)),
             epoch: Arc::new(AtomicU64::new(0)),
             refresh_locks: Arc::default(),
+            matrix_sessions: Arc::default(),
         }
     }
 }
@@ -829,9 +831,7 @@ struct IdentityClaims {
 }
 
 /// Host-only, non-cloneable response handle. No serialization or IPC representation.
-#[allow(dead_code)] // Consumed by the next, separately gated host exchange slice.
-pub(super) struct OneShotIdToken(Option<Zeroizing<String>>);
-#[allow(dead_code)]
+pub(super) struct OneShotIdToken(Option<Zeroizing<String>>, String);
 impl OneShotIdToken {
     pub(super) fn take(&mut self) -> Option<Zeroizing<String>> {
         self.0.take()
@@ -850,7 +850,6 @@ impl std::fmt::Display for OneShotIdToken {
 
 impl NativeOidcServices {
     /// Always performs a refresh-token grant. The raw ID token never enters the IPC value.
-    #[allow(dead_code)] // Dark host seam; no exchange caller is wired yet.
     pub(super) fn force_refresh_for_exchange(
         &self,
         origin: &str,
@@ -872,7 +871,12 @@ impl NativeOidcServices {
             prompt: None,
             kc_action: None,
         };
-        self.refresh(&args, epoch).map(|(_, id)| id)
+        self.refresh(&args, epoch).map(|(mut payload, id)| {
+            if let Some(Value::String(access)) = payload.get_mut("access_token") {
+                access.zeroize();
+            }
+            id
+        })
     }
     pub(super) fn prune_idle_refresh_slots(&self) {
         if let Ok(mut slots) = self.refresh_locks.lock() {
@@ -1225,8 +1229,8 @@ impl NativeOidcServices {
             return Err("oidc_cancelled".into());
         }
         Ok((
-            json!({"ok":true,"access_token":access,"expires_in":expires,"realm":args.realm,"issuer":issuer,"subject":claims.sub,"amr":claims.amr.unwrap_or_default()}),
-            OneShotIdToken(if refreshing { token.id_token } else { None }),
+            json!({"ok":true,"access_token":access,"expires_in":expires,"realm":args.realm,"issuer":issuer,"subject":claims.sub.clone(),"amr":claims.amr.unwrap_or_default()}),
+            OneShotIdToken(if refreshing { token.id_token } else { None }, claims.sub),
         ))
     }
     fn oidc_args(&self, command: &str, body: &str) -> NativeResult<OidcArgs> {
@@ -1305,6 +1309,9 @@ impl NativeOidcServices {
                 return Err(error);
             }
             return Ok(json!({"ok":true}));
+        }
+        if command == "desktop_matrix_exchange_session" {
+            return self.matrix_exchange(body, epoch);
         }
         if command == "desktop_matrix_sso_loopback" {
             let args: MatrixArgs =
@@ -2251,5 +2258,149 @@ fn stale_refresh_refusal_preserves_a_replacement_interactive_credential() {
         .as_deref(),
         Some("interactive_refresh_0123456789")
     );
+    assert!(services.refresh_locks.lock().unwrap().is_empty());
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MatrixExchangeArgs {
+    command: Option<String>,
+    issuer: String,
+    server_name: String,
+    subject: String,
+    exchange_url: Option<String>,
+    #[serde(default)]
+    refresh: bool,
+}
+struct MatrixExchangeRuntime<'a> {
+    services: &'a NativeOidcServices,
+    origin: &'a str,
+    realm: &'a str,
+    epoch: u64,
+    slot: Arc<RefreshSlot>,
+    clear_epoch: u64,
+}
+impl crate::matrix_exchange::Runtime for MatrixExchangeRuntime<'_> {
+    fn current(&self) -> bool {
+        self.services.epoch.load(Ordering::SeqCst) == self.epoch
+            && self.slot.clear_epoch.load(Ordering::SeqCst) == self.clear_epoch
+    }
+    fn fresh_id(&self, subject: &str) -> Result<Zeroizing<String>, &'static str> {
+        let mut id = self
+            .services
+            .force_refresh_for_exchange(self.origin, self.realm, self.epoch)
+            .map_err(|_| "matrix_unauthenticated")?;
+        if id.1 != subject {
+            return Err("matrix_other_person");
+        }
+        id.take().ok_or("matrix_unauthenticated")
+    }
+    fn post(
+        &self,
+        url: &str,
+        bearer: Option<&str>,
+        body: &str,
+    ) -> Result<crate::matrix_exchange::Response, &'static str> {
+        crate::matrix_exchange::http::post(url, bearer, body)
+    }
+    fn wait(&self, seconds: u64, jitter: bool) -> Result<(), &'static str> {
+        let milliseconds = if jitter {
+            crate::matrix_exchange::jitter_delay_ms(seconds, || {
+                let mut random = [0; 8];
+                getrandom::fill(&mut random).map_err(|_| "matrix_unreachable")?;
+                Ok(u64::from_be_bytes(random))
+            })?
+        } else {
+            seconds.checked_mul(1000).ok_or("matrix_retry_later")?
+        };
+        let end = std::time::Instant::now()
+            .checked_add(Duration::from_millis(milliseconds))
+            .ok_or("matrix_retry_later")?;
+        while std::time::Instant::now() < end {
+            if !self.current() {
+                return Err("matrix_cancelled");
+            }
+            std::thread::sleep(
+                end.saturating_duration_since(std::time::Instant::now())
+                    .min(Duration::from_millis(100)),
+            );
+        }
+        Ok(())
+    }
+}
+impl NativeOidcServices {
+    fn matrix_exchange(&self, body: &str, epoch: u64) -> NativeResult<Value> {
+        use crate::matrix_exchange::{self, Outcome};
+        // This precedes argument decoding, issuer storage and forced refresh, including refresh IPC.
+        if !matrix_exchange::MATRIX_SESSION_EXCHANGE_COMPILED_ON {
+            return Ok(json!({"outcome":"disabled"}));
+        }
+        let args: MatrixExchangeArgs =
+            serde_json::from_str(body).map_err(|_| "matrix_invalid_args")?;
+        if args
+            .command
+            .as_deref()
+            .is_some_and(|v| v != "desktop_matrix_exchange_session")
+        {
+            return Err("matrix_invalid_args".into());
+        }
+        let issuer = crate::keychain::canonical_exchange_issuer(&args.issuer)
+            .map_err(|_| "matrix_invalid_args")?;
+        let (origin, realm) = issuer.split_once("/realms/").ok_or("matrix_invalid_args")?;
+        if self.allowlist.validate_admitted_origin(origin).as_deref() != Ok(origin) {
+            return Err("matrix_invalid_args".into());
+        }
+        let slot = self.refresh_slot(origin, realm)?;
+        let runtime = MatrixExchangeRuntime {
+            services: self,
+            origin,
+            realm,
+            epoch,
+            clear_epoch: slot.clear_epoch.load(Ordering::SeqCst),
+            slot,
+        };
+        let request = matrix_exchange::Request {
+            issuer: &issuer,
+            subject: &args.subject,
+            server: &args.server_name,
+            url: args.exchange_url.as_deref(),
+        };
+        // Serialize the host-owned refresh chain across every renderer invocation.
+        let _chain = self.matrix_sessions.lock().map_err(|_| "matrix_storage")?;
+        let store = crate::keychain::IssuerExchangeStore::new();
+        let result = if args.refresh {
+            matrix_exchange::refresh(&request, &runtime, &store)
+        } else {
+            matrix_exchange::exchange(true, &request, &runtime, &store)
+        };
+        match result {
+            Ok(Outcome::Disabled) => Ok(json!({"outcome":"disabled"})),
+            Ok(Outcome::Unavailable) => Ok(json!({"outcome":"unavailable"})),
+            Ok(Outcome::Ready(session)) => {
+                Ok(json!({"outcome":"ready", "base_url":session.base_url,
+                "user_id":session.user_id, "device_id":session.device_id, "access_token":session.access_token.as_str()}))
+            }
+            Err(problem) => Ok(json!({"outcome":"refused", "problem":problem})),
+        }
+    }
+}
+
+#[test]
+fn dark_messaging_command_never_refreshes_even_with_an_advertised_address() {
+    struct NoRequest;
+    impl NativeOidcHttpClient for NoRequest {
+        fn post_form(&self, _: &str, _: &str) -> NativeResult<NativeOidcHttpResponse> {
+            panic!("a dark command must not request credentials")
+        }
+    }
+    let services = NativeOidcServices {
+        http: Arc::new(NoRequest),
+        ..NativeOidcServices::default()
+    };
+    for refresh in [false, true] {
+        let reply = services.matrix_exchange(&json!({"issuer":"https://auth.kodera.io/realms/work",
+            "server_name":"chat.example.org", "subject":"member", "exchange_url":"https://chat.example.org/_kodera/matrix/session", "refresh":refresh}).to_string(), 0).unwrap();
+        assert_eq!(reply, json!({"outcome":"disabled"}));
+    }
     assert!(services.refresh_locks.lock().unwrap().is_empty());
 }

@@ -29,7 +29,13 @@
 // One device per homeserver per browser: two tabs share it, and signing out in one ends the
 // other's session too, since Synapse's `/logout` deletes the device.
 
-import { desktopMatrixSsoLoopback } from './desktopOidc'
+import {
+  DesktopMatrixExchangeRefused,
+  desktopMatrixSsoLoopback,
+  desktopMatrixExchangeSession,
+  isDesktopBundledOrigin,
+} from './desktopOidc'
+import type { DesktopMatrixExchangeTarget } from './desktopOidc'
 
 const DEVICE_KEY = 'kodera.web.espace.device:'
 /**
@@ -279,12 +285,47 @@ export function beginMatrixSignIn(
 export async function signInToMatrixDesktop(
   baseUrl: string,
   returnTo: string,
-  expectedSub: string
+  expectedSub: string,
+  exchangeTarget?: DesktopMatrixExchangeTarget
 ): Promise<{ session: MatrixSession; returnTo: string }> {
   if (expectedSub.length === 0) throw new MatrixSignInFailed('other-person')
   const origin = homeserverOrigin(baseUrl)
-  const state = randomState()
   const generation = sessionGeneration
+  if (isDesktopBundledOrigin() && exchangeTarget !== undefined) {
+    const hostSession = async (refresh = false) => {
+      try {
+        return await desktopMatrixExchangeSession(exchangeTarget, expectedSub, refresh)
+      } catch (error) {
+        if (
+          error instanceof DesktopMatrixExchangeRefused &&
+          error.problem === 'matrix_access_ended' &&
+          activeSession?.userId.endsWith(`:${exchangeTarget.serverName}`)
+        )
+          clearMatrixSession()
+        throw error
+      }
+    }
+    const bootstrap = await hostSession()
+    if (sessionGeneration !== generation) throw new MatrixSignInFailed('unexpected-callback')
+    if (bootstrap !== undefined) {
+      const session: MatrixSession = {
+        ...bootstrap,
+        // An opaque local marker satisfies the store interface; the host owns rotation.
+        refreshToken: 'desktop-host-owned',
+        refresh: async () => {
+          const stamp = registrationStamp
+          const renewed = await hostSession(true)
+          if (renewed === undefined) throw new MatrixSignInFailed('refused')
+          if (activeSession === session && registrationStamp === stamp)
+            session.accessToken = renewed.accessToken
+          return { accessToken: renewed.accessToken }
+        },
+      }
+      registerMatrixSession(session)
+      return { session, returnTo }
+    }
+  }
+  const state = randomState()
   const pending: Pending = { state, baseUrl: origin, returnTo }
   const storage = window.sessionStorage
   const serialized = JSON.stringify(pending)

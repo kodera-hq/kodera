@@ -402,3 +402,19 @@ it.each([
     expected
   )
 })
+
+it('retains the advertised messaging address through the workspace tenant parser', () => {
+  const url = 'https://chat.example.org/_kodera/matrix/session'
+  expect(
+    requireTenant({ slug: 'sample', status: 'active', matrix_session_exchange_url: url })
+      .matrix_session_exchange_url
+  ).toBe(url)
+  expect(
+    requireTenant({ slug: 'sample', status: 'active', matrix_session_exchange_url: null })
+      .matrix_session_exchange_url
+  ).toBeNull()
+  expect(
+    requireTenant({ slug: 'sample', status: 'active', matrix_session_exchange_url: 42 })
+      .matrix_session_exchange_url
+  ).toBeUndefined()
+})

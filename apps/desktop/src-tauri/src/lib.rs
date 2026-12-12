@@ -20,6 +20,7 @@ pub mod csp_policy;
 pub mod deeplink;
 pub mod gui;
 pub mod keychain;
+pub mod matrix_exchange;
 pub mod media_controls;
 pub mod notifications;
 pub mod oidc_loopback;

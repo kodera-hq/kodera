@@ -12,14 +12,19 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { beginMatrixSignIn, getMatrixSession, signInToMatrixDesktop } from '../../auth/matrix'
-import { isDesktopBundledOrigin } from '../../auth/desktopOidc'
+import { DesktopMatrixExchangeRefused, isDesktopBundledOrigin } from '../../auth/desktopOidc'
 import { authAdapter } from '../../auth/oidc'
 import type { MatrixSession } from '../../auth/matrix'
 import { espaceDevHomeserver, espaceDevServerName, matrixDomain } from '../../config'
 import type { MessageKey } from '../../i18n'
 import { Button } from '../../ui/Button/Button'
 import { InlineAlert } from '../../ui/InlineAlert/InlineAlert'
-import { HomeserverUnresolved, resolveHomeserver, sessionBelongsTo } from '../espace/homeserver'
+import {
+  HomeserverUnresolved,
+  resolveHomeserver,
+  sessionBelongsTo,
+  serverNameFor,
+} from '../espace/homeserver'
 import type { HomeserverProblem, ServerNameOptions } from '../espace/homeserver'
 
 const PROBLEM_COPY: Record<HomeserverProblem, MessageKey> = {
@@ -127,7 +132,7 @@ function currentPath(): string {
 }
 
 /** `serverSlug`: the tenant's slug, from which its homeserver is found (`espaceSessionFor`). */
-export function useOpenEspace(serverSlug: string) {
+export function useOpenEspace(serverSlug: string, matrixSessionExchangeUrl?: string | null) {
   const [state, setState] = useState<'idle' | 'opening' | MessageKey>('idle')
   // Set in the click itself: two clicks before React draws « opening » start one sign-in.
   const opening = useRef(false)
@@ -158,7 +163,16 @@ export function useOpenEspace(serverSlug: string) {
         if (isDesktopBundledOrigin()) {
           const expectedSub = authAdapter.getSnapshot().user?.identity?.subject
           if (expectedSub === undefined) throw new Error('Missing sign-in identity.')
-          await signInToMatrixDesktop(baseUrl, returnTo ?? currentPath(), expectedSub)
+          const issuer = authAdapter.getSnapshot().user?.identity?.issuer
+          if (matrixSessionExchangeUrl && issuer) {
+            await signInToMatrixDesktop(baseUrl, returnTo ?? currentPath(), expectedSub, {
+              issuer,
+              serverName: serverNameFor(serverSlug, options),
+              matrixSessionExchangeUrl,
+            })
+          } else {
+            await signInToMatrixDesktop(baseUrl, returnTo ?? currentPath(), expectedSub)
+          }
           opening.current = false
           setState('idle')
           return
@@ -172,13 +186,18 @@ export function useOpenEspace(serverSlug: string) {
       } catch (error) {
         opening.current = false
         setState(
-          error instanceof HomeserverUnresolved
-            ? PROBLEM_COPY[error.problem]
-            : 'console.workspace.live.problem-unavailable'
+          error instanceof DesktopMatrixExchangeRefused && error.problem === 'matrix_access_ended'
+            ? 'console.workspace.live.problem-access-ended'
+            : error instanceof DesktopMatrixExchangeRefused &&
+                error.problem === 'matrix_rate_limited'
+              ? 'console.workspace.live.problem-try-later'
+              : error instanceof HomeserverUnresolved
+                ? PROBLEM_COPY[error.problem]
+                : 'console.workspace.live.problem-unavailable'
         )
       }
     },
-    [serverSlug]
+    [serverSlug, matrixSessionExchangeUrl]
   )
 
   return {
