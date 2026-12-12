@@ -160,7 +160,9 @@ public struct MatrixSessionExchangeWiring: Sendable {
             let client = MatrixSessionExchangeClient(endpoint: endpoint, installationId: id, idTokens: idTokens,
                 fence: fence, loopback: loopback, protocolClass: protocolClass, sleep: wiring.sleep, unit: wiring.unit,
                 now: wiring.now, deadlines: wiring.deadlines)
-            return try await client.exchange(expectedUserId: request.expectedUserId)
+            return try await client.exchange(expectedUserId: request.expectedUserId,
+                                             shouldLogoutCancelled: request.shouldLogoutCancelled,
+                                             beforeSubmit: request.beforeSubmit)
         }
     }
 }
@@ -206,7 +208,14 @@ public struct MatrixSessionExchangeClient: Sendable {
         var unauthenticatedRetried = false
     }
 
-    public func exchange(expectedUserId: String) async throws(MatrixClientFailure) -> MatrixExchangeResult {
+    /// `shouldLogoutCancelled` is asked for a valid `200` session that arrived once the attempt was abandoned
+    /// (`false`: a sibling's recovery of that device owns the account, and the session is dropped without a
+    /// logout). `beforeSubmit` runs before every ID token is asked for and before every `POST`, retries included:
+    /// it throws to end the attempt with nothing more sent.
+    public func exchange(expectedUserId: String,
+                         shouldLogoutCancelled: @Sendable (_ deviceId: String) -> Bool = { _ in true },
+                         beforeSubmit: (@Sendable () throws(MatrixClientFailure) -> Void)? = nil)
+        async throws(MatrixClientFailure) -> MatrixExchangeResult {
         guard Self.validInstallationId(installationId),
               (try? MatrixUserId(expectedUserId)) != nil,
               expectedUserId.hasSuffix(":" + endpoint.serverName) else { throw .invalidInput }
@@ -220,16 +229,21 @@ public struct MatrixSessionExchangeClient: Sendable {
             // Before every submission, this attempt's first and each retry: a wait the endpoint asked for and
             // that is not over (this attempt's own excepted) means nothing is sent and no ID token is asked for.
             try admit(key, attempt: attempt, counts: &counts)
+            // The account's access, before any ID token is asked for: a sibling's `403` (heard while this attempt
+            // waited out a back-off) ends it here.
+            try beforeSubmit?()
             let idToken = try await freshIDToken()
             try fence.checkActive()
             // Again once the ID token arrived: another attempt may have kept a wait while this one was refreshing.
             try admit(key, attempt: attempt, counts: &counts)
+            try beforeSubmit?()
             let answer = await ExchangeHTTPTransport(protocolClass: protocolClass, fence: fence)
                 .post(endpoint.url, bearer: idToken, body: body)
             // A completed `200` comes before the fence: if the attempt was abandoned meanwhile, the session it
             // carries is logged out here, never dropped.
             if case let .response(200, _, payload) = answer {
-                return try await session(from: payload, expectedUserId: expectedUserId)
+                return try await session(from: payload, expectedUserId: expectedUserId,
+                                         shouldLogoutCancelled: shouldLogoutCancelled)
             }
             // A completed `403` too: the homeserver ended the member's access whether or not the attempt is still
             // wanted, and the caller must remove the account's stored session rather than read a sign-out.
@@ -333,15 +347,18 @@ public struct MatrixSessionExchangeClient: Sendable {
 
     /// The `200` body, checked field by field before anything is stored. A session that fails a check, or
     /// that arrives once the attempt was abandoned (signed out, channel closed, task cancelled), is logged out
-    /// at once: the tokens it carries are never kept, and never left behind.
-    private func session(from payload: Data, expectedUserId: String) async throws(MatrixClientFailure)
+    /// at once: the tokens it carries are never kept, and never left behind. The one exception is an abandoned
+    /// attempt's valid session for a device a sibling's recovery already owns (`shouldLogoutCancelled` false):
+    /// a logout would end that sibling's device, so the session is only dropped.
+    private func session(from payload: Data, expectedUserId: String,
+                         shouldLogoutCancelled: (_ deviceId: String) -> Bool) async throws(MatrixClientFailure)
         -> MatrixExchangeResult {
         let leftover: String?
         let failure: MatrixClientFailure?
         switch endpoint.decodeSession(payload, expectedUserId: expectedUserId) {
         case let .session(session):
             guard fence.isInvalidated || Task.isCancelled else { return .session(session) }
-            (leftover, failure) = (session.accessToken, .signedOut)
+            (leftover, failure) = (shouldLogoutCancelled(session.deviceId) ? session.accessToken : nil, .signedOut)
         // Outside the contract: the endpoint counts as unavailable.
         case let .malformed(accessToken): (leftover, failure) = (accessToken, nil)
         case let .wrongUser(accessToken): (leftover, failure) = (accessToken, .forbidden)
@@ -466,26 +483,39 @@ final class ExchangeHTTPTransport: NSObject, URLSessionDataDelegate, @unchecked 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
         // The status decides first. Only a `200` body is read; any other answer is complete with its headers,
-        // so an oversized error body can never turn a `403` or `429` into "unavailable".
-        let early: Answer? = lock.withLock {
-            guard let http = response as? HTTPURLResponse,
-                  http.url?.absoluteString == expectedURL?.absoluteString else { return .redirected }
-            if (300...399).contains(http.statusCode) { return .redirected }
-            let seconds = (http.value(forHTTPHeaderField: "Retry-After")).flatMap { value -> Int? in
-                guard !value.isEmpty, value.count <= 9, value.utf8.allSatisfy({ (0x30...0x39).contains($0) }),
-                      let seconds = Int(value), seconds >= 1 else { return nil }
-                return seconds
-            }
-            guard http.statusCode == 200 else {
-                return .response(status: http.statusCode, retryAfter: seconds, body: Data())
-            }
-            guard http.expectedContentLength <= Int64(MatrixSessionExchangeClient.responseByteLimit) else { return .tooLarge }
-            status = http.statusCode
-            retryAfter = seconds
-            return nil
+        // so an oversized error body can never turn a `403` or `429` into "unavailable". An answer complete
+        // with its headers is claimed in the same critical section that reads it: an `abandon()` racing in
+        // (the channel closed) can no longer replace a completed `403` with a transport failure.
+        let (early, continuation, owned): (Answer?, CheckedContinuation<Answer, Never>?, URLSession?) = lock.withLock {
+            let early = earlyAnswer(response)
+            guard let early, !done else { return (early, nil, nil) }
+            done = true
+            defer { self.continuation = nil; self.session = nil }
+            return (early, self.continuation, self.session)
         }
         completionHandler(early == nil ? .allow : .cancel)
-        if let early { finish(early) }
+        guard let early else { return }
+        owned?.invalidateAndCancel()
+        continuation?.resume(returning: early)
+    }
+
+    /// Under `lock`: the answer the headers alone complete, or `nil` for a `200` whose body is read next.
+    private func earlyAnswer(_ response: URLResponse) -> Answer? {
+        guard let http = response as? HTTPURLResponse,
+              http.url?.absoluteString == expectedURL?.absoluteString else { return .redirected }
+        if (300...399).contains(http.statusCode) { return .redirected }
+        let seconds = (http.value(forHTTPHeaderField: "Retry-After")).flatMap { value -> Int? in
+            guard !value.isEmpty, value.count <= 9, value.utf8.allSatisfy({ (0x30...0x39).contains($0) }),
+                  let seconds = Int(value), seconds >= 1 else { return nil }
+            return seconds
+        }
+        guard http.statusCode == 200 else {
+            return .response(status: http.statusCode, retryAfter: seconds, body: Data())
+        }
+        guard http.expectedContentLength <= Int64(MatrixSessionExchangeClient.responseByteLimit) else { return .tooLarge }
+        status = http.statusCode
+        retryAfter = seconds
+        return nil
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {

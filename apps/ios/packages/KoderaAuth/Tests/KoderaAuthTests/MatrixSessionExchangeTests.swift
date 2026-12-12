@@ -488,6 +488,76 @@ final class MatrixSessionExchangeTests: XCTestCase {
         XCTAssertEqual(ExchangeFixture.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer mat_1")
     }
 
+    func testASessionIssuedAsTheAttemptIsAbandonedIsDroppedWithoutALogoutWhenASiblingOwnsItsDevice() async throws {
+        let fence = SessionFence(), devices = DeviceLog()
+        ExchangeFixture.install([.split(status: 200, headers: ["Content-Type": "application/json"],
+                                        body: Data(Self.sessionJSON.utf8), between: { fence.invalidate() }),
+                                 Self.json(200)])
+        guard let exchanger = try exchanger(FakeIDTokens(), fence: fence) else { return XCTFail() }
+        // A sibling's recovery of this same device committed: the logout would end the sibling's device.
+        let request = MatrixExchangeRequest(reason: .noSession, serverName: Self.server, expectedUserId: Self.userId,
+                                            shouldLogoutCancelled: { devices.record($0); return false })
+        do { _ = try await exchanger(request); XCTFail("an abandoned attempt never returns a session") } catch {
+            XCTAssertEqual(error, .signedOut)
+        }
+        XCTAssertEqual(devices.values, ["KDRABCDEFGHIJKLMNOPQRSTUVWXYZ"])
+        XCTAssertEqual(ExchangeFixture.requests.map { $0.url?.path }, ["/_kodera/matrix/session"], "no /logout")
+    }
+
+    func testAThreeHundredFourOhThreeWhoseHeadersArrivedWinsOverAnAbandonDuringTheDisposition() async throws {
+        let fence = SessionFence(), released = DispatchSemaphore(value: 0)
+        // The real load never answers by itself: the test delivers the headers to the delegate.
+        ExchangeFixture.install([.gated(released, Self.json(500))])
+        let transport = ExchangeHTTPTransport(protocolClass: ExchangeFixture.self, fence: fence)
+        let url = try XCTUnwrap(URL(string: Self.url))
+        let task = Task { await transport.post(url, bearer: "idt-1", body: Data("{}".utf8)) }
+        for _ in 0..<500 where ExchangeFixture.requests.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        XCTAssertEqual(ExchangeFixture.requests.count, 1)
+        let response = try XCTUnwrap(HTTPURLResponse(url: url, statusCode: 403, httpVersion: "HTTP/1.1",
+                                                     headerFields: ["Content-Type": "application/problem+json"]))
+        let session = URLSession(configuration: .ephemeral)
+        defer { session.invalidateAndCancel() }
+        let dataTask = session.dataTask(with: url)
+        // The channel closes while the disposition is handed back, before the answer is delivered.
+        transport.urlSession(session, dataTask: dataTask, didReceive: response) { _ in fence.invalidate() }
+        let answer = await task.value
+        released.signal()
+        XCTAssertEqual(answer, .response(status: 403, retryAfter: nil, body: Data()))
+    }
+
+    func testASiblingsForbiddenDuringTheBackOffStopsTheRetryBeforeAnyIDTokenOrPost() async throws {
+        let ended = EndedFlag(), tokens = FakeIDTokens()
+        // The sibling records its `403` while this attempt sleeps out the `503`.
+        let sleeps = SleepLog(onSleep: { ended.set() })
+        ExchangeFixture.install([Self.json(503, retryAfter: 15), Self.json(200, Self.sessionJSON)])
+        guard let exchanger = try exchanger(tokens, sleeps: sleeps) else { return XCTFail() }
+        let request = MatrixExchangeRequest(reason: .noSession, serverName: Self.server, expectedUserId: Self.userId,
+                                            beforeSubmit: { () throws(MatrixClientFailure) in
+            if ended.isSet { throw .accessEnded }
+        })
+        do { _ = try await exchanger(request); XCTFail("the attempt ends") } catch { XCTAssertEqual(error, .accessEnded) }
+        XCTAssertEqual(sleeps.values.count, 1)
+        XCTAssertEqual(exchangeRequests.count, 1, "no POST after the back-off")
+        let issued = await tokens.issued
+        XCTAssertEqual(issued, 1, "no ID token after the back-off")
+
+        // Heard while the ID token is refreshed: nothing is posted with it.
+        let late = EndedFlag()
+        ExchangeFixture.install([Self.json(200, Self.sessionJSON)])
+        let advertised = try endpoint()
+        let wiring = MatrixSessionExchangeWiring(isEnabled: true, interactiveFallbackAvailable: false,
+                                                 sleep: { _ in }, unit: { 0 }, now: { 0 })
+        guard let second = wiring.makeExchanger(lookup: { _ in .advertised(advertised) },
+            installationId: { Self.installationId }, idTokens: EndingIDTokens(late), fence: SessionFence(),
+            loopback: .refuse, protocolClass: ExchangeFixture.self) else { return XCTFail() }
+        let gated = MatrixExchangeRequest(reason: .noSession, serverName: Self.server, expectedUserId: Self.userId,
+                                          beforeSubmit: { () throws(MatrixClientFailure) in
+            if late.isSet { throw .accessEnded }
+        })
+        do { _ = try await second(gated); XCTFail("the attempt ends") } catch { XCTAssertEqual(error, .accessEnded) }
+        XCTAssertEqual(exchangeRequests.count, 0)
+    }
+
     func testA403ThatCompletedBeforeTheFenceClosedIsStillAccessEnded() async throws {
         guard #available(macOS 15.0, iOS 18.0, *) else { throw XCTSkip("task executors need macOS 15") }
         let fence = SessionFence()
@@ -611,6 +681,30 @@ private actor FakeIDTokens: ExchangeIDTokenSource, AccessTokenProvider {
     func accessToken(forceRefresh: Bool) async throws(AccessTokenFailure) -> AccessToken { AccessToken(value: "at", session: 1) }
     func signOut() async throws(SessionNotWiped) { signOuts += 1 }
     func endSessionLocally(servedBy session: UInt64) async throws(SessionNotWiped) { localEnds += 1 }
+}
+
+private final class DeviceLog: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [String] = []
+    func record(_ deviceId: String) { lock.withLock { recorded.append(deviceId) } }
+    var values: [String] { lock.withLock { recorded } }
+}
+
+private final class EndedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.withLock { value = true } }
+    var isSet: Bool { lock.withLock { value } }
+}
+
+/// An ID-token source during whose refresh a sibling records the account's `403`.
+private struct EndingIDTokens: ExchangeIDTokenSource {
+    let ended: EndedFlag
+    init(_ ended: EndedFlag) { self.ended = ended }
+    func exchangeIDToken() async throws(AccessTokenFailure) -> String {
+        ended.set()
+        return "idt-ending"
+    }
 }
 
 /// An ID-token source whose refresh waits until the test releases it.

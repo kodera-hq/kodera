@@ -162,6 +162,30 @@ final class KeychainSessionVaultTests: XCTestCase {
         }
     }
 
+    func testAStrictOpenThrowsForAnUnreadableRowAndLeavesItsBytesAlone() throws {
+        let scope = try binding()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
+        XCTAssertTrue(try vault.sealIfActive(payload(scope), binding: scope) { true })
+        XCTAssertEqual(try vault.open(scope, allowUnreadableSession: false).session?.accessToken, "fixture-access")
+        let name = KeychainSessionVault.accountName(scope.issuer), store = vault.item(name)
+        let key = try XCTUnwrap(vault.item("key-" + name).load())
+        var entry = try IssuerVaultEntry.decode(XCTUnwrap(store.load()))
+        var tampered = try XCTUnwrap(entry.sessions[scope.account])
+        tampered[tampered.count - 1] ^= 1
+        // Authenticated, but not a session record.
+        let invalidJSON = try Kdv2SessionVaultCodec.seal(Data("invalid".utf8), issuer: scope.issuer, account: scope.account, key: key)
+        for unreadable in [tampered, invalidJSON] {
+            try entry.insert(unreadable, for: scope.account)
+            try store.save(entry.encoded())
+            let stored = try XCTUnwrap(store.load())
+            XCTAssertThrowsError(try vault.open(scope, allowUnreadableSession: false))
+            XCTAssertEqual(try store.load(), stored, "a strict read never touches the row")
+            // The default keeps reading it as an empty slot.
+            XCTAssertNil(try vault.open(scope).session)
+            XCTAssertEqual(try store.load(), stored)
+        }
+    }
+
     func testSwitchPreservesOtherWorkspacesAndIssuersAndRetiresOnlyTheTarget() throws {
         let a = try binding(), b = try binding(a.issuer, "b.example.test"), c = try binding("https://other.example.test")
         let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())

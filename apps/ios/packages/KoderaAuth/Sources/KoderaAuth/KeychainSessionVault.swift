@@ -136,13 +136,19 @@ public struct KeychainSessionVault: Sendable {
         try MatrixSessionRecord.decode(Kdv2SessionVaultCodec.open(sealed, issuer: binding.issuer, account: binding.account, key: key))
     }
 
-    public func open(_ binding: SessionVaultBinding, isActive: () -> Bool = { true }) throws -> (installationId: String, session: MatrixSessionRecord?) {
+    /// `allowUnreadableSession: false` throws for a stored row that cannot be opened (tampered ciphertext,
+    /// another binding) or decoded, instead of reading it as an empty slot: a caller that would write into
+    /// an empty slot then never writes over it.
+    public func open(_ binding: SessionVaultBinding, isActive: () -> Bool = { true },
+                     allowUnreadableSession: Bool = true) throws -> (installationId: String, session: MatrixSessionRecord?) {
         try Self.gate.withLock {
             guard isActive() else { throw CancellationError() }
             let (entry, key) = try prepare(binding)
             guard let id = entry.installationId else { throw KoderaMobileFfiError.invalidInput }
+            guard let sealed = entry.sessions[binding.account] else { return (id, nil) }
+            if !allowUnreadableSession { return (id, try Self.record(sealed, binding, key)) }
             // An unreadable slot can be replaced by SSO without disturbing the issuer entry.
-            return (id, entry.sessions[binding.account].flatMap { try? Self.record($0, binding, key) })
+            return (id, try? Self.record(sealed, binding, key))
         }
     }
 

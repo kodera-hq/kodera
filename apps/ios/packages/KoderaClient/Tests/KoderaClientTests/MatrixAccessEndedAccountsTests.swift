@@ -520,9 +520,6 @@ extension MatrixAccessEndedAccountsTests {
         XCTAssertFalse(accounts.recordUnkeptRemovalFailed(ended, generation: endedAt &+ 1) { true })
         XCTAssertFalse(accounts.recordUnkeptRemovalFailed(ended, generation: endedAt) { false })
         XCTAssertEqual(accounts.state(ended), .ended)
-        // A clear account with a confirmed record has nothing unkept to hold back.
-        XCTAssertFalse(accounts.recordUnkeptRemovalFailed(clear, generation: 0) { true })
-        XCTAssertNil(accounts.state(clear))
 
         XCTAssertTrue(accounts.recordUnkeptRemovalFailed(ended, generation: endedAt) { true })
         XCTAssertEqual(accounts.state(ended), .removalPending)
@@ -538,6 +535,47 @@ extension MatrixAccessEndedAccountsTests {
         XCTAssertEqual(accounts.state(clear), .removalPending)
         XCTAssertTrue(accounts.isPersisted)
         XCTAssertEqual(store.keys, [ended, clear, other])
+    }
+}
+
+// MARK: Round 3h
+
+extension MatrixAccessEndedAccountsTests {
+    func testAnotherAccountsFailedMarkerWriteNeverTurnsASupersededLoserIntoALogout() throws {
+        let store = FlakyEndedStore()
+        let accounts = MatrixAccessEndedAccounts(store: store)
+        let ended = key(issuerA), other = key(issuerB)
+        accounts.record(ended, removed: true)
+        let tapped = MatrixAccountAdmission(generation: accounts.generation(ended), memberTapped: true, wasEnded: true)
+        XCTAssertNotNil(accounts.recovered(ended, admission: tapped, deviceId: Self.device))
+        // A third account's marker write fails after the recovery committed.
+        store.saveFailures = 1
+        accounts.record(other, removed: false)
+        XCTAssertFalse(accounts.isPersisted)
+        XCTAssertTrue(accounts.wasSupersededByRecovery(ended, admission: tapped, deviceId: Self.device),
+                      "the winner's device is never logged out for another account's record")
+        XCTAssertFalse(accounts.wasSupersededByRecovery(ended, admission: tapped, deviceId: "DEVLOCAL"))
+    }
+
+    func testAnUnkeptRowIsHeldBackEvenWhenASiblingRepairedTheRecordFirst() throws {
+        let store = FlakyEndedStore()
+        let accounts = MatrixAccessEndedAccounts(store: store)
+        let account = key(issuerA), other = key(issuerB), sibling = key(issuerA, "annexe.kodera.test")
+        let admitted = try XCTUnwrap(accounts.admission(account, memberTapped: false) { _ in true })
+        // Another account's marker write fails after A's write: A's row is found unkept at its generation.
+        store.saveFailures = 1
+        accounts.record(other, removed: false)
+        let generation = try XCTUnwrap(accounts.unkeptWriteGeneration(account, admission: admitted))
+        // A's removal of that row fails; before A records it, sibling C's admission repairs the record.
+        XCTAssertNotNil(accounts.admission(sibling, memberTapped: false) { _ in true })
+        XCTAssertTrue(accounts.isPersisted)
+        XCTAssertTrue(accounts.recordUnkeptRemovalFailed(account, generation: generation) { true })
+        XCTAssertEqual(accounts.state(account), .removalPending)
+        XCTAssertTrue(store.keys.contains(account), "persisted: a relaunch retries the removal")
+        // The next admission removes the discarded row first; it never admits it.
+        var removals = 0
+        XCTAssertNil(accounts.admission(account, memberTapped: false) { _ in removals += 1; return true })
+        XCTAssertEqual(removals, 1)
     }
 }
 

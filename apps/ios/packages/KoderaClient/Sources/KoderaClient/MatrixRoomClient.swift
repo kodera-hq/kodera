@@ -137,6 +137,15 @@ public enum MatrixExchangeResult: Equatable, Sendable {
     case unavailable
 }
 
+/// Set once by a pre-send gate (an exchange's `beforeSubmit`, a queued sync's `beforeRequest`) that stopped
+/// the request, so the transport tells that stop apart from a failure the request itself received.
+private final class ExchangeStopFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+    func set() { lock.withLock { value = true } }
+    var isSet: Bool { lock.withLock { value } }
+}
+
 /// One exchange the transport asks for: the homeserver and member it must be for, both derived from the
 /// workspace's resolved tenant.
 public struct MatrixExchangeRequest: Equatable, Sendable {
@@ -145,11 +154,27 @@ public struct MatrixExchangeRequest: Equatable, Sendable {
     public let serverName: String
     /// `@{sub}:{serverName}`.
     public let expectedUserId: String
+    /// Asked for a valid `200` session that arrived after the attempt was abandoned (channel closed, task
+    /// cancelled), with its device ID: `false` when a sibling's recovery of that same device already owns the
+    /// account, so a logout would end the sibling's device too. The session is then dropped without a logout.
+    public let shouldLogoutCancelled: @Sendable (_ deviceId: String) -> Bool
+    /// Run before every ID token is asked for and again before every `POST`, the first and each retry: a
+    /// sibling's `403` recorded meanwhile ends the attempt (`.accessEnded`) before anything more is sent.
+    public let beforeSubmit: (@Sendable () throws(MatrixClientFailure) -> Void)?
 
-    public init(reason: MatrixExchangeReason, serverName: String, expectedUserId: String) {
+    public init(reason: MatrixExchangeReason, serverName: String, expectedUserId: String,
+                shouldLogoutCancelled: @escaping @Sendable (_ deviceId: String) -> Bool = { _ in true },
+                beforeSubmit: (@Sendable () throws(MatrixClientFailure) -> Void)? = nil) {
         self.reason = reason
         self.serverName = serverName
         self.expectedUserId = expectedUserId
+        self.shouldLogoutCancelled = shouldLogoutCancelled
+        self.beforeSubmit = beforeSubmit
+    }
+
+    /// The homeserver, member and reason; the hooks are the caller's and never compared.
+    public static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.reason == rhs.reason && lhs.serverName == rhs.serverName && lhs.expectedUserId == rhs.expectedUserId
     }
 }
 
@@ -576,29 +601,28 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     }
 
     /// Whether a session issued under `admission` for `deviceId` lost to a sibling's recovery of that same
-    /// device: the account moved past that admission and is clear again, with the record confirmed, and the
-    /// recovery that committed was for `deviceId`. The sibling's session is the account's now; a logout of the
-    /// losing session would end that device too. A losing session on another device is not superseded: it is
-    /// logged out, or Synapse would keep it.
+    /// device: the account moved past that admission and is clear again, and the recovery that committed was
+    /// for `deviceId`. The sibling's session is the account's now; a logout of the losing session would end
+    /// that device too. A losing session on another device is not superseded: it is logged out, or Synapse
+    /// would keep it. The persisted record's state is not asked: another account's failed marker write says
+    /// nothing about this account's recovery, which only commits while the record is confirmed.
     public func wasSupersededByRecovery(_ key: String, admission: MatrixAccountAdmission, deviceId: String) -> Bool {
         lock.withLock {
-            !loadFailed && !saveUnconfirmed && states[key] == nil && generations[key, default: 0] > admission.generation
+            states[key] == nil && generations[key, default: 0] > admission.generation
                 && recoveredDeviceIds[key] == deviceId
         }
     }
 
     /// A row stored under `generation` and then found unkept could not be removed (the Keychain refused): while
-    /// the account is still where that write left it (ended there, or clear with the persisted record
-    /// unconfirmed) and `shouldRecord` holds under the lock, its removal becomes pending, persisted, so no
-    /// later start restores the row before a retried removal succeeds. Returns whether it was recorded.
+    /// the account is still at that generation and `shouldRecord` holds under the lock, its removal becomes
+    /// pending, persisted, so no later start restores the row before a retried removal succeeds. The persisted
+    /// record's state is not asked again: a sibling may have repaired it after the write was found unkept, and
+    /// the row is still unkept. Returns whether it was recorded.
     @discardableResult
     public func recordUnkeptRemovalFailed(_ key: String, generation: UInt64, shouldRecord: () -> Bool) -> Bool {
         lock.withLock {
-            guard shouldRecord(), generations[key, default: 0] == generation else { return false }
-            switch states[key] {
-            case .ended: break
-            case nil: guard loadFailed || saveUnconfirmed else { return false }
-            case .removalPending: return false
+            guard shouldRecord(), generations[key, default: 0] == generation, states[key] != .removalPending else {
+                return false
             }
             states[key] = .removalPending
             recoveredDeviceIds.removeValue(forKey: key)
@@ -1166,11 +1190,14 @@ public actor MatrixRoomClient {
     }
 
     /// Runs a bounded Matrix `/sync` (`timeline.limit: 25`, security state limit 16, `<= 262,144` bytes).
+    /// `beforeRequest` runs once this sync's turn came (a queued sync may wait behind another), right before
+    /// the request is built and the bearer leaves; it throws to send nothing.
     public func sync(
         homeserverOrigin: String,
         matrixAccessToken: String,
         roomId: String,
-        since: String? = nil
+        since: String? = nil,
+        beforeRequest: (@Sendable () throws(MatrixClientFailure) -> Void)? = nil
     ) async throws(MatrixClientFailure) -> MatrixSyncBatch {
         try validateHomeserverOriginAndToken(homeserverOrigin: homeserverOrigin, matrixAccessToken: matrixAccessToken)
         if let since {
@@ -1181,6 +1208,7 @@ public actor MatrixRoomClient {
         guard (try? MatrixRoomId(roomId)) != nil else { throw .invalidInput }
         await self.acquireSync()
         defer { self.releaseSync() }
+        try beforeRequest?()
         // A queued incremental reader may have captured its cursor before another reader failed.
         let since = self.security[self.securityKey(homeserverOrigin, roomId)]?.matrixKnown == true ? since : nil
         var completed = false
@@ -2436,6 +2464,17 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         dropCachedSession()
     }
 
+    /// Drops the in-memory session only when it is the given account's (its homeserver and Matrix user): a late
+    /// `403` for one organisation never touches another organisation's session. Returns whether it was dropped.
+    @discardableResult
+    public func forgetCachedSession(matchingServerName serverName: String, userId: String) -> Bool {
+        guard let cachedSession, cachedSession.serverName == serverName, cachedSession.userId == userId else {
+            return false
+        }
+        dropCachedSession()
+        return true
+    }
+
     private func dropCachedSession() {
         cachedSession = nil
         cachedHomeserverOrigin = nil
@@ -2666,7 +2705,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             }
             let authenticated: PersistedMatrixSession
             if let exchanged = try await exchangedSession(.noSession, expectedSubject: expectedSubject,
-                                                          allowsSignInPrompt: allowsSignInPrompt, armed: armed,
+                                                          allowsSignInPrompt: allowsSignInPrompt, armed: armed, admission: admission,
                                                           organisationId: organisationId, vaultDeviceId: vaultDeviceId) {
                 authenticated = exchanged
             } else {
@@ -2702,16 +2741,41 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         expectedSubject: String,
         allowsSignInPrompt: Bool,
         armed: Bool,
+        admission: MatrixAccountAdmission?,
         organisationId: String,
         vaultDeviceId: String
     ) async throws(MatrixClientFailure) -> PersistedMatrixSession? {
         guard let sessionExchanger else { return nil }
         let expectedUserId = "@\(expectedSubject):\(matrixServerName)"
+        let superseded = recoverySuperseded
+        let current = admissionCurrent
+        // A session that arrives once the attempt was abandoned is logged out, unless a sibling's recovery of
+        // the same device owns the account now: that logout would end the sibling's device.
+        let shouldLogoutCancelled: @Sendable (String) -> Bool = { deviceId in
+            guard let admission, let superseded else { return true }
+            return !superseded(admission, deviceId)
+        }
+        // Before every ID token and every `POST`, retries included: a sibling's `403` ends this attempt.
+        let stopped = ExchangeStopFlag()
+        let beforeSubmit: @Sendable () throws(MatrixClientFailure) -> Void = {
+            guard let admission, let current else { return }
+            guard current(admission) else {
+                stopped.set()
+                throw .accessEnded
+            }
+        }
         let result: MatrixExchangeResult
         do {
-            result = try await sessionExchanger(MatrixExchangeRequest(reason: reason, serverName: matrixServerName,
-                                                                      expectedUserId: expectedUserId))
+            result = try await sessionExchanger(MatrixExchangeRequest(
+                reason: reason, serverName: matrixServerName, expectedUserId: expectedUserId,
+                shouldLogoutCancelled: shouldLogoutCancelled, beforeSubmit: beforeSubmit))
         } catch {
+            // This attempt was stopped before sending (a sibling's `403`, which ends the account itself): only
+            // the cached copy goes. A `403` this attempt received itself ends the account here.
+            if error == .accessEnded, stopped.isSet {
+                dropCachedSession()
+                throw error
+            }
             if error == .accessEnded { endAccess(organisationId: organisationId, vaultDeviceId: vaultDeviceId) }
             throw error
         }
@@ -2789,7 +2853,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             if currentRemoved {
                 if let exchanged = try await exchangedSession(.noSession, expectedSubject: expectedSubject,
                                                               allowsSignInPrompt: allowsSignInPrompt, armed: armed,
-                                                              organisationId: organisationId,
+                                                              admission: admission, organisationId: organisationId,
                                                               vaultDeviceId: vaultDeviceId) {
                     recovered = exchanged
                 } else {
@@ -2820,7 +2884,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                 } catch let refreshFailure where refreshFailure == .unauthorized || refreshFailure == .forbidden {
                     if let exchanged = try await exchangedSession(.refreshRefused, expectedSubject: expectedSubject,
                                                                   allowsSignInPrompt: allowsSignInPrompt, armed: armed,
-                                                                  organisationId: organisationId,
+                                                                  admission: admission, organisationId: organisationId,
                                                                   vaultDeviceId: vaultDeviceId) {
                         recovered = exchanged
                     } else {
@@ -2836,7 +2900,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                 }
             } else if let exchanged = try await exchangedSession(.refreshRefused, expectedSubject: expectedSubject,
                                                                  allowsSignInPrompt: allowsSignInPrompt, armed: armed,
-                                                                 organisationId: organisationId,
+                                                                 admission: admission, organisationId: organisationId,
                                                                  vaultDeviceId: vaultDeviceId) {
                 recovered = exchanged
             } else {
@@ -2906,12 +2970,8 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             try ensureAdmissionHolds(admission)
             try await roomClient.joinRoom(homeserverOrigin: origin, matrixAccessToken: token, roomId: roomId.rawValue)
             try ensureAdmissionHolds(admission)
-            let batch = try await roomClient.sync(
-                homeserverOrigin: origin,
-                matrixAccessToken: token,
-                roomId: roomId.rawValue,
-                since: nil
-            )
+            let batch = try await gatedSync(origin: origin, token: token, roomId: roomId.rawValue, since: nil,
+                                            admission: admission)
             return (roomId.rawValue, batch)
         }
     }
@@ -2928,13 +2988,31 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     public func syncRoom(roomId: String, since: String?, allowsSignInPrompt: Bool,
                          allowsInteractiveFallback: Bool) async throws(MatrixClientFailure) -> MatrixSyncBatch {
         try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt,
-                                         allowsInteractiveFallback: allowsInteractiveFallback) { origin, token, _ in
-            try await roomClient.sync(
-                homeserverOrigin: origin,
-                matrixAccessToken: token,
-                roomId: roomId,
-                since: since
-            )
+                                         allowsInteractiveFallback: allowsInteractiveFallback) { origin, token, admission in
+            try await gatedSync(origin: origin, token: token, roomId: roomId, since: since, admission: admission)
+        }
+    }
+
+    /// A room `/sync` that may queue behind another: the admission is checked again once its turn came, right
+    /// before the bearer leaves. A sibling's `403` recorded while it waited sends nothing and drops the cached
+    /// session.
+    private func gatedSync(origin: String, token: String, roomId: String, since: String?,
+                           admission: MatrixAccountAdmission?) async throws(MatrixClientFailure) -> MatrixSyncBatch {
+        let current = admissionCurrent
+        let stopped = ExchangeStopFlag()
+        let beforeRequest: @Sendable () throws(MatrixClientFailure) -> Void = {
+            guard let admission, let current else { return }
+            guard current(admission) else {
+                stopped.set()
+                throw .accessEnded
+            }
+        }
+        do {
+            return try await roomClient.sync(homeserverOrigin: origin, matrixAccessToken: token, roomId: roomId,
+                                             since: since, beforeRequest: beforeRequest)
+        } catch {
+            if stopped.isSet { dropCachedSession() }
+            throw error
         }
     }
 

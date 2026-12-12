@@ -37,6 +37,8 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
                           launchOnly: Bool = false,
                           marksFirstLaunch: Bool = true,
                           organisationId selected: String? = nil,
+                          oidcStore: WipeRefusingTokenStore? = nil,
+                          refusesRefresh: Bool = false,
                           beforeSignIn: (ExchangeAppScenario) -> Void = { _ in }) async throws -> Harness {
         let defaultsName = reused ?? "matrix-exchange-app-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
@@ -50,8 +52,9 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
             default: ""
             }
         }, loopback: .refuse, admitsDevelopmentIssuer: false)
-        let store = InMemoryTokenStore()
-        let backend = ExchangeAppBackend(subject: subject)
+        let store: any TokenStore = oidcStore ?? InMemoryTokenStore()
+        let grants = oidcStore?.inner ?? (store as? InMemoryTokenStore) ?? InMemoryTokenStore()
+        let backend = ExchangeAppBackend(subject: subject, refusesRefresh: refusesRefresh)
         let service = KoderaSignInService(configuration: try XCTUnwrap(configuration.signIn), store: store, backend: backend)
         let scenario = ExchangeAppScenario(organisationId: orgId, subject: subject, options: options)
         ExchangeAppProtocol.install(scenario)
@@ -90,7 +93,7 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
             model.signIn(issuer: issuer, organisationId: selected)
             try await until("the workspace loads") { if case .loaded = model.workspace { true } else { false } }
         }
-        return Harness(model: model, scenario: scenario, backend: backend, ssoPrompts: prompts, vault: vault, grants: store,
+        return Harness(model: model, scenario: scenario, backend: backend, ssoPrompts: prompts, vault: vault, grants: grants,
                        defaultsName: defaultsName)
     }
 
@@ -1403,6 +1406,143 @@ extension MatrixSessionExchangeAppTests {
     }
 }
 
+// MARK: Round 3h
+
+extension MatrixSessionExchangeAppTests {
+    private static let vaultInstalledKey = "io.kodera.app.session.vault_installed"
+    private static let reinstallWipePendingKey = "io.kodera.app.session.reinstall_vault_wipe_pending"
+
+    func testAnUpgradedInstallWhoseFirstResumeIsNotWipedNeverWipesTheWholeVaultAtTheNextLaunch() async throws {
+        let items = HeldVaultItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe)
+        let (otherBinding, otherInstallation) = try otherIssuersSession(in: vault)
+        let oidc = WipeRefusingTokenStore()
+        // An install made by a build that predates the installed-vault record: launched before, signed in, and
+        // no record of it.
+        let first = try await signedIn(Self.on(), vault: vault, oidcStore: oidc)
+        try await settled(first)
+        await first.model.stopObservingSessionEnds()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: first.defaultsName))
+        defaults.removeObject(forKey: Self.vaultInstalledKey)
+        XCTAssertTrue(defaults.bool(forKey: FirstLaunch.markerKey))
+
+        // The upgrade's first launch: the refresh is refused and the OIDC copy cannot be deleted, so the resume
+        // fails before any session is entered and the first-launch marker is cleared for that copy.
+        oidc.refusesWipe = true
+        let upgraded = try await signedIn(Self.on(), vault: vault, defaultsName: first.defaultsName, launchOnly: true,
+                                          oidcStore: oidc, refusesRefresh: true)
+        try await until("the upgrade's launch settles") { upgraded.model.phase != .restoring }
+        XCTAssertEqual(upgraded.model.noticeKey, "session.not_wiped")
+        XCTAssertFalse(defaults.bool(forKey: FirstLaunch.markerKey), "cleared for the OIDC copy")
+        await upgraded.model.stopObservingSessionEnds()
+
+        // The next launch wipes the OIDC copy only.
+        oidc.refusesWipe = false
+        let next = try await signedIn(Self.on(), vault: vault, defaultsName: first.defaultsName, launchOnly: true,
+                                      marksFirstLaunch: false, oidcStore: oidc)
+        try await until("the next launch settles") { next.model.phase != .restoring }
+        XCTAssertEqual(items.wipes, 0, "never a reinstall: the whole vault is never wiped")
+        let kept = try vault.open(otherBinding)
+        XCTAssertEqual(kept.session?.accessToken, "mat_other", "the other issuer's session survives")
+        XCTAssertEqual(kept.installationId, otherInstallation)
+        XCTAssertNil(try oidc.inner.load(), "the OIDC copy is wiped")
+        await next.model.stopObservingSessionEnds()
+    }
+
+    func testAReinstallWhoseVaultWipeFailedWipesItBeforeTheNextSignInCanEnter() async throws {
+        let items = HeldVaultItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe)
+        // The previous installation's session for this very account is still in the Keychain.
+        let atelier = try binding("atelier.kodera.test")
+        let leftover = try PersistedMatrixSession(homeserverOrigin: "https://atelier.kodera.test",
+            serverName: "atelier.kodera.test", userId: atelier.account.userId, deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVW55",
+            accessToken: "mat_old", refreshToken: "mar_old").encodeVaultData()
+        XCTAssertTrue(try vault.sealIfActive(leftover, binding: atelier) { true })
+        // A locked Keychain: the reinstall's wipe fails at launch, and once more at the first sign-in.
+        items.failWipes(2)
+        let harness = try await signedIn(Self.on(), vault: vault, launchOnly: true, marksFirstLaunch: false)
+        try await until("the launch settles") { harness.model.phase != .restoring }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: harness.defaultsName))
+        XCTAssertEqual(harness.model.noticeKey, "signin.storage")
+        XCTAssertTrue(defaults.bool(forKey: Self.reinstallWipePendingKey))
+        XCTAssertFalse(defaults.bool(forKey: Self.vaultInstalledKey))
+
+        harness.model.signIn(issuer: issuer)
+        try await until("the sign-in stops") { harness.model.noticeKey == "signin.storage" && harness.model.phase == .signedOut }
+        XCTAssertFalse(defaults.bool(forKey: Self.vaultInstalledKey), "never marked installed while the wipe is owed")
+        XCTAssertEqual(try vault.open(atelier).session?.accessToken, "mat_old")
+        XCTAssertTrue(harness.scenario.exchangeBodies.isEmpty)
+
+        // The Keychain recovered: the sign-in wipes the old installation's vault first.
+        harness.model.signIn(issuer: issuer)
+        try await until("the workspace loads") { if case .loaded = harness.model.workspace { true } else { false } }
+        try await settled(harness)
+        XCTAssertEqual(items.wipes, 1)
+        XCTAssertFalse(defaults.bool(forKey: Self.reinstallWipePendingKey))
+        XCTAssertTrue(defaults.bool(forKey: Self.vaultInstalledKey))
+        XCTAssertTrue(defaults.bool(forKey: FirstLaunch.markerKey))
+        XCTAssertFalse(harness.scenario.bearers.contains("Bearer mat_old"), "the old installation's session is never used")
+        XCTAssertEqual(harness.scenario.exchangeBodies.count, 1)
+        XCTAssertEqual(try vault.open(atelier).session?.accessToken, "mat_exchanged")
+    }
+
+    func testAStoredRowThatCannotBeOpenedIsNeverTakenForAnEmptySlotByTheWorkspaceStart() async throws {
+        let items = HeldVaultItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe)
+        let atelier = try binding("atelier.kodera.test")
+        let stored = try PersistedMatrixSession(homeserverOrigin: "https://atelier.kodera.test",
+            serverName: "atelier.kodera.test", userId: atelier.account.userId, deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVW77",
+            accessToken: "mat_stored", refreshToken: "mar_stored").encodeVaultData()
+        XCTAssertTrue(try vault.sealIfActive(stored, binding: atelier) { true })
+        // The row's ciphertext no longer opens under the issuer's key; the issuer entry itself still reads.
+        items.replaceIssuerKeys()
+        XCTAssertNil(try vault.open(atelier).session)
+        XCTAssertThrowsError(try vault.open(atelier, allowUnreadableSession: false))
+        let before = items.snapshot()
+
+        let harness = try await signedIn(Self.on(), vault: vault)
+        try await settled(harness)
+        XCTAssertEqual(harness.model.workspaceMessages, .failed(.serviceUnavailable))
+        XCTAssertTrue(harness.scenario.exchangeBodies.isEmpty, "no exchange `POST`")
+        XCTAssertEqual(harness.ssoPrompts.value, 0)
+        XCTAssertFalse(harness.scenario.paths.contains("/_matrix/client/v3/sync"))
+        XCTAssertEqual(items.snapshot(), before, "the stored bytes are kept as they were")
+    }
+
+    func testAnotherOrganisationsLate403CleanupKeepsThisOrganisationsSessionForItsSignOut() async throws {
+        let harness = try await signedIn(Self.on(), .init(secondOrganisationId: secondOrgId, secondTenantSlug: "annexe"),
+                                         organisationId: orgId)
+        try await until("A's workspace syncs") { harness.model.workspaceMessages == .synced }
+        harness.model.selectOrganisation(id: secondOrgId)
+        try await until("B's workspace loads") {
+            if case let .loaded(snapshot) = harness.model.workspace { snapshot.organisationId == secondOrgId } else { false }
+        }
+        try await until("B's workspace syncs") { harness.model.workspaceMessages == .synced }
+        guard case let .loaded(snapshot) = harness.model.workspace else { return XCTFail() }
+        let channel = try XCTUnwrap(snapshot.uncategorisedChannels.first)
+        harness.model.openChannel(channel, organisationId: secondOrgId)
+        let conversation = try XCTUnwrap(harness.model.activeConversation)
+        do { let observed = await conversation.bootstrap(); XCTAssertTrue(observed) }
+        XCTAssertTrue(harness.scenario.syncBearers.contains("Bearer mat_annexe"))
+
+        // A's `403` cleanup, delayed until now, completes under the same sign-in.
+        let atelier = try VaultAccount(serverName: "atelier.kodera.test", userId: "@\(subject):atelier.kodera.test")
+        await harness.model.matrixAccessEnded(fence: SessionFence(), account: atelier)
+
+        // B's session is still cached by its channel's transport: the sign-out, which asks that transport,
+        // logs it out (nothing re-reads the vault in between).
+        let logoutsBefore = harness.scenario.logoutBearers.count
+        harness.model.signOut()
+        try await until("signed out") { if case .signedOut = harness.model.phase { true } else { false } }
+        try await until("B is logged out") { harness.scenario.logoutBearers.contains("Bearer mat_annexe") }
+        XCTAssertEqual(logoutsBefore, 0)
+        XCTAssertFalse(harness.scenario.logoutBearers.contains("Bearer mat_exchanged"), "A's session is not B's")
+    }
+}
+
 private final class FlagBox: @unchecked Sendable {
     private let lock = NSLock()
     private var flag = false
@@ -1525,7 +1665,28 @@ private final class HeldVaultItems: @unchecked Sendable {
         return HeldVaultItem(name: name, inner: inner, owner: self)
     }
 
-    func wipe() { lock.withLock { wipeCount += 1; stores.removeAll() } }
+    private var wipeFailures = 0
+    struct WipeRefused: Error {}
+    /// The next `count` whole-vault wipes throw (a locked Keychain) and remove nothing.
+    func failWipes(_ count: Int) { lock.withLock { wipeFailures = count } }
+    func wipe() throws {
+        try lock.withLock {
+            if wipeFailures > 0 { wipeFailures -= 1; throw WipeRefused() }
+            wipeCount += 1; stores.removeAll()
+        }
+    }
+
+    /// Every item's bytes, by name.
+    func snapshot() -> [String: Data] {
+        let current = lock.withLock { stores }
+        return current.compactMapValues { try? $0.load() }
+    }
+
+    /// Every issuer key is replaced: each row sealed under the old key no longer opens.
+    func replaceIssuerKeys() {
+        let current = lock.withLock { stores }
+        for (name, store) in current where name.hasPrefix("key-") { try? store.save(Data(repeating: 0x5A, count: 32)) }
+    }
 
     fileprivate func willLoad() {
         let hold: Bool = lock.withLock {
@@ -1694,14 +1855,17 @@ private final class ScriptedEndedStore: MatrixAccessEndedStore, @unchecked Senda
 
 private actor ExchangeAppBackend: AuthorizationBackend {
     let subject: String
+    /// The provider refuses every refresh: the stored grant is no longer usable.
+    let refusesRefresh: Bool
     private(set) var forcedIDTokens = 0
-    init(subject: String) { self.subject = subject }
+    init(subject: String, refusesRefresh: Bool = false) { self.subject = subject; self.refusesRefresh = refusesRefresh }
 
     func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) async throws(BackendFailure) -> StoredGrant {
         StoredGrant(issuer: issuer.issuer, archive: Data("grant".utf8), subject: subject)
     }
 
     func freshAccessToken(grant: StoredGrant, forceRefresh: Bool) async throws(BackendFailure) -> FreshToken {
+        if refusesRefresh { throw .refused }
         guard forceRefresh else { return FreshToken(accessToken: "core-token", grant: grant) }
         forcedIDTokens += 1
         return FreshToken(accessToken: "core-token", grant: grant, idToken: "id-\(forcedIDTokens)")
@@ -1710,6 +1874,23 @@ private actor ExchangeAppBackend: AuthorizationBackend {
     func revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) async {}
 
     nonisolated func authenticatedSubject(for grant: StoredGrant) -> String? { grant.subject ?? subject }
+}
+
+/// The OIDC grant's Keychain item; while `refusesWipe`, its deletion fails and the copy stays.
+private final class WipeRefusingTokenStore: TokenStore, @unchecked Sendable {
+    let inner = InMemoryTokenStore()
+    private let lock = NSLock()
+    private var refusing = false
+    var refusesWipe: Bool {
+        get { lock.withLock { refusing } }
+        set { lock.withLock { refusing = newValue } }
+    }
+    func load() throws(TokenStoreFailure) -> Data? { try inner.load() }
+    func save(_ data: Data) throws(TokenStoreFailure) { try inner.save(data) }
+    func wipe() throws(TokenStoreFailure) {
+        if refusesWipe { throw .keychain(errSecInteractionNotAllowed) }
+        try inner.wipe()
+    }
 }
 
 private final class ExchangeAppCounter: @unchecked Sendable {
@@ -1732,6 +1913,8 @@ private final class ExchangeAppScenario: @unchecked Sendable {
         var exchangeStatuses = [200]
         /// A second organisation of the same realm, with a workspace and no tenant.
         var secondOrganisationId: String?
+        /// The second organisation's own tenant (and a channel in its workspace); `nil`: no tenant.
+        var secondTenantSlug: String?
         var description: String { "\(exchangeURL) tenants \(tenantsStatus) exchange \(exchangeStatuses)" }
     }
 
@@ -1800,6 +1983,10 @@ private final class ExchangeAppScenario: @unchecked Sendable {
         }
     }
     func recordSync(_ bearer: String) { lock.withLock { _syncBearers.append(bearer) } }
+    private var _logoutBearers: [String] = []
+    /// The Authorization header of every `/logout`.
+    var logoutBearers: [String] { lock.withLock { _logoutBearers } }
+    func recordLogout(_ bearer: String) { lock.withLock { _logoutBearers.append(bearer) } }
     func holdExchange() { lock.withLock { held = true } }
     /// Runs `answer` now, or once the exchange is released.
     func answerExchange(_ answer: @escaping @Sendable () -> Void) {
@@ -1860,7 +2047,8 @@ private final class ExchangeAppProtocol: URLProtocol, @unchecked Sendable {
         scenario.record(path, host: host)
         if path.hasPrefix("/_matrix/") { scenario.recordMatrix(host: host, bearer: bearer) }
         let server = scenario.server
-        let room = "!general:\(server)"
+        // Each homeserver's own room; Core requests never use it.
+        let room = "!general:\(path.hasPrefix("/_matrix/") ? host : server)"
         let options = scenario.options
         let refused = #"{"errcode":"M_UNKNOWN_TOKEN","error":"x"}"#
         var status = 200
@@ -1879,7 +2067,12 @@ private final class ExchangeAppProtocol: URLProtocol, @unchecked Sendable {
             body = #"{"organisation_id":"\#(scenario.organisationId)","state":"initialised","setup":{"state":"ready","reason":null},"can_initialise":false,"id":"99999999-9999-4999-8999-999999999999","categories":[{"id":"88888888-8888-4888-8888-888888888888","name":"General","template_key":null,"channels":[{"id":"33333333-3333-4333-8333-333333333333","kind":"text","name":"general","template_key":"general","topic":"","lifecycle":"active","room_state":"ready","is_confidential":false}]}],"uncategorised_channels":[]}"#
         case ("GET", _) where options.secondOrganisationId.map { path == "/api/v1/organisations/\($0)/workspace" } ?? false:
             let second = options.secondOrganisationId ?? ""
-            body = #"{"organisation_id":"\#(second)","state":"initialised","setup":{"state":"ready","reason":null},"can_initialise":false,"id":"77777777-7777-4777-8777-777777777777","categories":[],"uncategorised_channels":[]}"#
+            let channels = options.secondTenantSlug == nil ? "" : #"{"id":"34343434-3434-4343-8343-343434343434","kind":"text","name":"annexe","template_key":null,"topic":"","lifecycle":"active","room_state":"ready","is_confidential":false}"#
+            body = #"{"organisation_id":"\#(second)","state":"initialised","setup":{"state":"ready","reason":null},"can_initialise":false,"id":"77777777-7777-4777-8777-777777777777","categories":[],"uncategorised_channels":[\#(channels)]}"#
+        case ("GET", _) where options.secondTenantSlug != nil
+            && options.secondOrganisationId.map { path == "/api/v1/organisations/\($0)/tenants" } ?? false:
+            let slug = options.secondTenantSlug ?? ""
+            body = #"{"data":[{"id":"45454545-4545-4545-8545-454545454545","slug":"\#(slug)","status":"active","created_at":"2026-06-01T00:00:00Z","matrix_session_exchange":true,"matrix_session_exchange_url":"https://\#(slug).kodera.test/_kodera/matrix/session"}],"has_more":false,"next_cursor":null}"#
         case ("GET", "/api/v1/organisations/\(scenario.organisationId)/tenants"):
             let query = url.query ?? ""
             scenario.recordTenants(query: query)
@@ -1903,8 +2096,10 @@ private final class ExchangeAppProtocol: URLProtocol, @unchecked Sendable {
             let raw = Self.readBody(request)
             let status = scenario.recordExchange((try? JSONSerialization.jsonObject(with: raw)) as? [String: String] ?? [:],
                                                  bearer: bearer ?? "", host: host)
+            // Each homeserver issues its own member and token; the first tenant's stays `mat_exchanged`.
+            let token = host == server ? "exchanged" : String(host.prefix { $0 != "." })
             let answer = status == 200
-                ? #"{"user_id":"@\#(scenario.subject):\#(server)","device_id":"KDRABCDEFGHIJKLMNOPQRSTUVWXYZ","access_token":"mat_exchanged","refresh_token":"mar_exchanged","expires_in_ms":300000}"#
+                ? #"{"user_id":"@\#(scenario.subject):\#(host)","device_id":"KDRABCDEFGHIJKLMNOPQRSTUVWXYZ","access_token":"mat_\#(token)","refresh_token":"mar_\#(token)","expires_in_ms":300000}"#
                 : #"{"type":"https://kodera.io/problems/x","title":"x","status":\#(status),"request_id":"r1"}"#
             let headers = status == 429 || status == 503 ? ["Retry-After": "1"] : [:]
             let reply = Reply(protocol: self, url: url, status: status, body: Data(answer.utf8), headers: headers)
@@ -1935,6 +2130,7 @@ private final class ExchangeAppProtocol: URLProtocol, @unchecked Sendable {
             status = 401
             body = refused
         case ("POST", "/_matrix/client/v3/logout"):
+            scenario.recordLogout(bearer ?? "")
             body = "{}"
         default:
             status = 404

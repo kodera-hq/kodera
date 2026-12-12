@@ -1354,6 +1354,119 @@ extension MatrixSessionExchangeClientSideTests {
     }
 }
 
+// MARK: Round 3h
+
+extension MatrixSessionExchangeClientSideTests {
+    func testAnAbandonedExchangeIsToldNotToLogOutADeviceASiblingsRecoveryOwns() async throws {
+        let calls = Calls()
+        calls.ended.record(Self.userId, removed: true)
+        let ended = calls.ended.generation(Self.userId)
+        let siblings = try session(access: "mat_b")
+        let answers = LogoutAnswers()
+        // The production exchange asks the request before it logs out a session that arrived after the channel
+        // closed; here the sibling's recovery of the same device commits before that `200` arrives.
+        let transport = try transport(calls) { request throws(MatrixClientFailure) in
+            answers.record(request.shouldLogoutCancelled(Self.deviceId))
+            calls.save((try? siblings.encodeVaultData()) ?? Data())
+            XCTAssertNotNil(calls.ended.recovered(Self.userId, admission: MatrixAccountAdmission(
+                generation: ended, memberTapped: true, wasEnded: true), deviceId: siblings.deviceId))
+            answers.record(request.shouldLogoutCancelled(Self.deviceId))
+            answers.record(request.shouldLogoutCancelled("DEVOTHER"))
+            throw .signedOut
+        }
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))
+        let failure = await tappedSync(transport)
+        XCTAssertEqual(failure, .signedOut)
+        XCTAssertEqual(answers.values, [true, false, true],
+                       "logged out before the recovery and on another device; never over the winner's device")
+        XCTAssertTrue(URLProtocolFixture.requests.isEmpty, "no `/logout`")
+        XCTAssertEqual(try PersistedMatrixSession.decodeVaultData(XCTUnwrap(calls.saved)), siblings)
+    }
+
+    func testAnExchangeRetryAfterASiblings403SendsNothingMoreAndLeavesTheEndToThatSibling() async throws {
+        let calls = Calls()
+        let transport = try transport(calls) { request throws(MatrixClientFailure) in
+            // The first submission goes ahead.
+            try request.beforeSubmit?()
+            // A sibling hears the `403` while this attempt waits out a `503`.
+            XCTAssertTrue(calls.ended.end(Self.userId) { _ in calls.remove() })
+            // The retry's check ends the attempt before an ID token or a `POST`.
+            try request.beforeSubmit?()
+            XCTFail("the retry is never submitted")
+            return .unavailable
+        }
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))
+        let failure = await tappedSync(transport)
+        XCTAssertEqual(failure, .accessEnded)
+        XCTAssertEqual(calls.requests.count, 1)
+        XCTAssertEqual(calls.forgotten, 1, "only the sibling's removal")
+        XCTAssertEqual(calls.accessEnded, 0, "the sibling that heard the `403` ends the account, not this attempt")
+        XCTAssertEqual(calls.ended.state(Self.userId), .ended)
+        XCTAssertTrue(URLProtocolFixture.requests.isEmpty)
+    }
+
+    func testASyncQueuedBehindAnotherSendsNothingOnceASiblings403LandedWhileItWaited() async throws {
+        let calls = Calls()
+        calls.preload(try session(access: "mat_stored").encodeVaultData())
+        let transport = try transport(calls) { _ in XCTFail("no exchange"); return .notOffered }
+        let gate = URLProtocolResponseGate()
+        let held = Data(#"{"next_batch":"s2"}"#.utf8)
+        URLProtocolFixture.install(sequence: [.gated(status: 200, data: held, gate: gate)] + roomAnswers)
+        // A room sync is in flight and holds the sync slot.
+        let first = Task { () -> MatrixClientFailure? in
+            do throws(MatrixClientFailure) {
+                _ = try await transport.syncRoom(roomId: "!room:atelier.kodera.test", since: nil)
+                return nil
+            } catch { return error }
+        }
+        await gate.waitUntilStarted()
+        let bootstrap = Task { () -> MatrixClientFailure? in
+            do throws(MatrixClientFailure) {
+                _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId)
+                return nil
+            } catch { return error }
+        }
+        // The bootstrap resolved and joined the room, and now waits for the sync slot.
+        for _ in 0..<500 where URLProtocolFixture.requests.count < 3 { try await Task.sleep(for: .milliseconds(10)) }
+        try await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(URLProtocolFixture.requests.count, 3)
+        // A sibling's `403` is recorded, and its removal completes, while the bootstrap is queued.
+        XCTAssertTrue(calls.ended.end(Self.userId) { _ in calls.remove() })
+        gate.release()
+        _ = await first.value
+        let failure = await bootstrap.value
+        XCTAssertEqual(failure, .accessEnded)
+        let syncs = URLProtocolFixture.requests.filter { $0.url?.path == "/_matrix/client/v3/sync" }
+        XCTAssertEqual(syncs.count, 1, "only the sync that held the slot; the queued one sends nothing")
+    }
+
+    func testForgettingAnotherAccountsSessionKeepsThisTransportsCache() async throws {
+        let calls = Calls()
+        let exchanged = try session()
+        let transport = try transport(calls) { _ in .session(exchanged) }
+        URLProtocolFixture.install(sequence: roomAnswers)
+        _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId)
+        let other = await transport.forgetCachedSession(matchingServerName: "annexe.kodera.test", userId: "@m:annexe.kodera.test")
+        XCTAssertFalse(other)
+        let sameServerOtherUser = await transport.forgetCachedSession(matchingServerName: Self.server,
+                                                                      userId: "@someone:\(Self.server)")
+        XCTAssertFalse(sameServerOtherUser)
+        // Still cached: the next sync reuses it, with no exchange.
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s3"}"#.utf8)]))
+        _ = try await transport.syncRoom(roomId: "!room:atelier.kodera.test", since: nil)
+        XCTAssertEqual(calls.requests.count, 1)
+        let own = await transport.forgetCachedSession(matchingServerName: Self.server, userId: Self.userId)
+        XCTAssertTrue(own)
+    }
+}
+
+private final class LogoutAnswers: @unchecked Sendable {
+    private let lock = NSLock()
+    private var recorded: [Bool] = []
+    func record(_ value: Bool) { lock.withLock { recorded.append(value) } }
+    var values: [Bool] { lock.withLock { recorded } }
+}
+
 private final class EstablishedCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
