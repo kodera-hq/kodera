@@ -21,6 +21,7 @@ use zeroize::Zeroize;
 
 mod exchange;
 mod os_backend;
+pub(crate) use exchange::valid_homeserver_origin;
 pub use exchange::{
     canonical_exchange_issuer, ExchangeMatrixSession, IssuerExchangeEntry, IssuerExchangeStore,
 };

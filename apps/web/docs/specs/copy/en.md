@@ -1685,6 +1685,8 @@ workspace, offered where the deployment names a matrix domain.
 | `console.workspace.live.document-title` | Espace — {app} |
 | `console.workspace.live.document-title-unread` | ({count}) Espace — {app} |
 | `console.workspace.live.problem-unreachable` | Messaging cannot be reached right now. Check your connection, then try again. |
+| `console.workspace.live.problem-access-ended` | You no longer have access to this workspace. |
+| `console.workspace.live.problem-try-later` | Try again in a moment. |
 | `console.workspace.live.problem-unavailable` | Messaging cannot open for your organisation right now. Try again later; if it continues, email us at {email}. |
 
 ## Espace audio rooms

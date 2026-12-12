@@ -53,6 +53,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react'
 import type { WorkspacePageRecord } from '../docs/WorkspaceCollaborativeDocs'
@@ -69,7 +70,7 @@ import { cleanText } from '../../ui/safeText'
 import { useTranslation } from 'react-i18next'
 import { orgRoute } from '../../app/org-route'
 import { useNarrowViewport } from '../../app/useNarrowViewport'
-import type { MatrixSession } from '../../auth/matrix'
+import { getMatrixSession, subscribeMatrixSession, type MatrixSession } from '../../auth/matrix'
 import type { MessageKey } from '../../i18n'
 import { Button } from '../../ui/Button/Button'
 import { Drawer } from '../../ui/Drawer/Drawer'
@@ -87,6 +88,7 @@ import {
   OpenEspaceProblem,
   useAutoOpenEspace,
   useOpenEspace,
+  updateEspaceExchangeTarget,
 } from './OpenEspace'
 import { useWorkspaceQuery, useWorkspaceTenantQuery } from './queries'
 import { useChannelNavigation } from './useChannelNavigation'
@@ -159,6 +161,7 @@ interface ReadyWorkspaceProps {
   channelId: string | undefined
   /** The tenant's slug, from which its homeserver is found; none without a tenant. */
   serverSlug: string | undefined
+  matrixSessionExchangeUrl?: string | null | undefined
   /** The tenant's homeserver is still being prepared: nothing can be opened yet. */
   preparing: boolean
   actions: ReactNode
@@ -177,6 +180,7 @@ function ReadyWorkspace({
   workspace,
   channelId,
   serverSlug,
+  matrixSessionExchangeUrl,
   preparing,
   actions,
 }: ReadyWorkspaceProps) {
@@ -184,7 +188,7 @@ function ReadyWorkspace({
   // Without a Matrix session, the layout only, and the way into the live workspace where this
   // deployment names a matrix domain and the tenant's homeserver exists.
   // `''` is no tenant slug and resolves nothing; `open` is reached only when `offered` holds.
-  const espace = useOpenEspace(serverSlug ?? '')
+  const espace = useOpenEspace(serverSlug ?? '', matrixSessionExchangeUrl)
   const offered = espaceOffered() && serverSlug !== undefined && !preparing
   // A first sign-in from the workspace's own address lands in #welcome, once its room exists.
   const welcome = channelId === undefined ? welcomeChannel(workspace) : undefined
@@ -351,6 +355,7 @@ interface LiveWorkspaceProps {
   actions: ReactNode
   /** The tenant's slug: « Se reconnecter » signs in to its homeserver again. */
   serverSlug: string
+  matrixSessionExchangeUrl?: string | null | undefined
   /** The name the console's own account carries; the live view names the member with it when
    * neither this browser nor the homeserver holds one. */
   accountName?: string | undefined
@@ -375,6 +380,7 @@ function LiveWorkspace({
   store,
   actions,
   serverSlug,
+  matrixSessionExchangeUrl,
   accountName,
   ownerId,
   membershipId,
@@ -516,7 +522,7 @@ function LiveWorkspace({
       track('channel_opened', { kind: selectedChannelKind === 'audio' ? 'voice' : 'chat' })
   }, [selectedChannelId, selectedChannelKind, channel?.is_confidential])
   const navigation = useChannelNavigation(org)
-  const espace = useOpenEspace(serverSlug)
+  const espace = useOpenEspace(serverSlug, matrixSessionExchangeUrl)
   const router = useRouter()
   const onArchivedChannel = useCallback(
     async (archivedId: string) => {
@@ -924,6 +930,7 @@ function liveEntry(serverSlug: string | undefined, preparing: boolean) {
 }
 
 export function WorkspaceScreen() {
+  useSyncExternalStore(subscribeMatrixSession, getMatrixSession, getMatrixSession)
   const shareTheme = useActiveThemeShare()
   const [onboardingOpen, setOnboardingOpen] = useState(false)
   const [connectorsOpen, setConnectorsOpen] = useState(false)
@@ -1013,6 +1020,11 @@ export function WorkspaceScreen() {
           sharedRealm: membership.shared_realm,
           organisationRealm: membership.organisation.realm,
         })
+  useLayoutEffect(() => {
+    if (serverSlug === undefined) return
+    updateEspaceExchangeTarget(serverSlug, tenant?.matrix_session_exchange_url)
+    return () => updateEspaceExchangeTarget(serverSlug, undefined)
+  }, [serverSlug, tenant?.matrix_session_exchange_url])
   const live = liveEntry(serverSlug, preparing)
   const hasLiveWorkspace =
     view?.kind === 'workspace' &&
@@ -1117,6 +1129,7 @@ export function WorkspaceScreen() {
               workspace={view.workspace}
               channelId={restoredChannelId}
               session={live.session}
+              matrixSessionExchangeUrl={tenant?.matrix_session_exchange_url}
               serverSlug={live.serverSlug}
               actions={actions}
               accountName={accountName}
@@ -1131,6 +1144,7 @@ export function WorkspaceScreen() {
               organisationName={organisationName}
               workspace={view.workspace}
               channelId={restoredChannelId}
+              matrixSessionExchangeUrl={tenant?.matrix_session_exchange_url}
               serverSlug={serverSlug}
               preparing={preparing}
               actions={actions}

@@ -39,7 +39,7 @@ interface DesktopMatrixLoopbackPayload {
   readonly callback_uri: string
 }
 
-function getDesktopBridge(): DesktopNativeBridge | undefined {
+export function getDesktopBridge(): DesktopNativeBridge | undefined {
   if (typeof window === 'undefined') return undefined
   const bridge = (window as unknown as WindowWithDesktopBridge).koderaDesktop
   if (bridge && typeof bridge.invoke === 'function') return bridge

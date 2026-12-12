@@ -29,18 +29,11 @@
 // One device per homeserver per browser: two tabs share it, and signing out in one ends the
 // other's session too, since Synapse's `/logout` deletes the device.
 
-import { desktopMatrixSsoLoopback } from './desktopOidc'
-
-const DEVICE_KEY = 'kodera.web.espace.device:'
-/**
- * The Console page Synapse returns to. Every tenant's `sso.client_whitelist` names the Console's
- * origin (ADR-0009) with a trailing `/`: Synapse matches by prefix, and without the slash
- * `https://app.kodera.io.elsewhere.example/` would receive the login token too.
- */
 export const MATRIX_CALLBACK_PATH = '/espace/callback'
+const DEVICE_KEY = 'kodera.web.espace.device:'
 /** Signing out never waits on the homeserver longer than this. */
 const SIGN_OUT_WAIT_MS = 3_000
-const PENDING_KEY = 'kodera.web.espace.signin'
+export const MATRIX_PENDING_KEY = 'kodera.web.espace.signin'
 /** How Synapse lists the Console's devices to the member. */
 const DEVICE_NAME = 'Kodera'
 
@@ -73,6 +66,10 @@ export class MatrixSignInFailed extends Error {
   }
 }
 
+export interface MatrixRefreshOptions {
+  hardUnknownToken?: boolean
+}
+
 /** A Synapse access token, and how to buy the next one. The shape Espace's store takes. */
 export interface MatrixSession {
   baseUrl: string
@@ -80,7 +77,10 @@ export interface MatrixSession {
   deviceId: string
   accessToken: string
   refreshToken: string
-  refresh: (refreshToken: string) => Promise<{ accessToken: string; refreshToken?: string }>
+  refresh: (
+    refreshToken: string,
+    options?: MatrixRefreshOptions
+  ) => Promise<{ accessToken: string; refreshToken?: string }>
 }
 
 let activeSession: MatrixSession | undefined
@@ -129,6 +129,11 @@ export function getMatrixSession(): MatrixSession | undefined {
   return activeSession
 }
 
+/** Opaque session generation; changes whenever a session is installed or cleared. */
+export function getMatrixSessionGeneration(): number {
+  return sessionGeneration
+}
+
 /** Opaque registration identity; never contains credentials or user metadata. */
 export function getMatrixRegistrationStamp(): object {
   return registrationStamp
@@ -145,9 +150,17 @@ export function subscribeMatrixSession(listener: () => void): () => void {
 }
 
 export function registerMatrixSession(session: MatrixSession, onClear?: () => void): void {
+  installMatrixSession(session, {}, onClear)
+}
+
+export function installMatrixSession(
+  session: MatrixSession,
+  stamp: object,
+  onClear?: () => void
+): void {
   sessionGeneration += 1
   registrationRevision += 1
-  registrationStamp = {}
+  registrationStamp = stamp
   activeSession = session
   activeSessionStop = onClear
   publishMatrixSession()
@@ -243,7 +256,7 @@ export function homeserverOrigin(baseUrl: string): string {
   return url.origin
 }
 
-function randomState(): string {
+export function randomMatrixState(): string {
   const bytes = crypto.getRandomValues(new Uint8Array(16))
   return Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('')
 }
@@ -266,42 +279,21 @@ export function beginMatrixSignIn(
   deps: Dependencies & { navigate?: (url: string) => void } = {}
 ): void {
   const origin = homeserverOrigin(baseUrl)
-  const state = randomState()
+  const state = randomMatrixState()
   const pending: Pending = { state, baseUrl: origin, returnTo }
-  ;(deps.sessionStorage ?? window.sessionStorage).setItem(PENDING_KEY, JSON.stringify(pending))
+  ;(deps.sessionStorage ?? window.sessionStorage).setItem(
+    MATRIX_PENDING_KEY,
+    JSON.stringify(pending)
+  )
   const back = new URL(MATRIX_CALLBACK_PATH, deps.consoleOrigin ?? window.location.origin)
   back.searchParams.set('state', state)
   const target = `${origin}/_matrix/client/v3/login/sso/redirect?redirectUrl=${encodeURIComponent(back.href)}`
   ;(deps.navigate ?? ((url: string) => window.location.assign(url)))(target)
 }
 
-/** Completes native browser SSO while keeping the bundled WebView at its internal origin. */
-export async function signInToMatrixDesktop(
-  baseUrl: string,
-  returnTo: string,
-  expectedSub: string
-): Promise<{ session: MatrixSession; returnTo: string }> {
-  if (expectedSub.length === 0) throw new MatrixSignInFailed('other-person')
-  const origin = homeserverOrigin(baseUrl)
-  const state = randomState()
-  const generation = sessionGeneration
-  const pending: Pending = { state, baseUrl: origin, returnTo }
-  const storage = window.sessionStorage
-  const serialized = JSON.stringify(pending)
-  storage.setItem(PENDING_KEY, serialized)
-  try {
-    const callbackUri = await desktopMatrixSsoLoopback({ homeserverOrigin: origin, state })
-    if (sessionGeneration !== generation || storage.getItem(PENDING_KEY) !== serialized)
-      throw new MatrixSignInFailed('unexpected-callback')
-    return await completeMatrixSignIn(callbackUri, expectedSub, { replaceUrl: () => {} })
-  } finally {
-    if (storage.getItem(PENDING_KEY) === serialized) storage.removeItem(PENDING_KEY)
-  }
-}
-
 function readPending(storage: Storage): Pending | null {
-  const raw = storage.getItem(PENDING_KEY)
-  storage.removeItem(PENDING_KEY)
+  const raw = storage.getItem(MATRIX_PENDING_KEY)
+  storage.removeItem(MATRIX_PENDING_KEY)
   if (raw === null) return null
   try {
     const value = JSON.parse(raw) as Partial<Pending>

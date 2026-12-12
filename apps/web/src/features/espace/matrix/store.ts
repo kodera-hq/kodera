@@ -1,3 +1,4 @@
+import type { MatrixRefreshOptions } from '@/auth/matrix'
 // The one thin Kodera layer over matrix-js-sdk (messaging-pilot design §2.3): a later move to
 // the Rust SDK touches this folder and nothing above it, and an ESLint rule keeps the SDK from
 // being imported anywhere else. Screens read through `subscribe`, `getSnapshot` (the sidebar:
@@ -266,7 +267,10 @@ export interface EspaceSession {
    * `RefreshRefused` when the homeserver refuses the refresh token, which ends the session; any
    * other rejection (the network) leaves the session to retry.
    */
-  refresh?: (refreshToken: string) => Promise<{ accessToken: string; refreshToken?: string }>
+  refresh?: (
+    refreshToken: string,
+    options?: MatrixRefreshOptions
+  ) => Promise<{ accessToken: string; refreshToken?: string }>
   ownerId?: string | undefined
   organisationId?: string | undefined
   membershipId?: string | undefined
@@ -758,7 +762,7 @@ export class EspaceStore {
         ? fenced
         : refreshingFetch(fenced, {
             current: () => this.#accessToken,
-            refresh: () => this.#renew(),
+            refresh: (options) => this.#renew(options),
           })
     this.#client = createClient({
       baseUrl: session.baseUrl,
@@ -781,7 +785,7 @@ export class EspaceStore {
    * Buys and installs the next access token, once however many callers ask together: Synapse
    * rotates the refresh token, so two refreshes at once would spend it twice and end the session.
    */
-  #renew(): Promise<string> {
+  #renew(options?: MatrixRefreshOptions): Promise<string> {
     const refresh = this.#refresh
     const refreshToken = this.#refreshToken
     // A stopped store starts no renewal: a store started since may hold this refresh token, and
@@ -789,7 +793,7 @@ export class EspaceStore {
     if (this.#stopped || refresh === undefined || refreshToken === undefined) {
       return Promise.reject(new NotRenewable())
     }
-    this.#renewing ??= this.#buy(refresh, refreshToken).finally(() => {
+    this.#renewing ??= this.#buy(refresh, refreshToken, options).finally(() => {
       this.#renewing = null
     })
     return this.#renewing
@@ -797,10 +801,13 @@ export class EspaceStore {
 
   async #buy(
     refresh: NonNullable<EspaceSession['refresh']>,
-    refreshToken: string
+    refreshToken: string,
+    options?: MatrixRefreshOptions
   ): Promise<string> {
     try {
-      const next = await refresh(refreshToken)
+      const next = await (options === undefined
+        ? refresh(refreshToken)
+        : refresh(refreshToken, options))
       this.#accessToken = next.accessToken
       this.#refreshToken = next.refreshToken ?? this.#refreshToken
       this.#client.setAccessToken(this.#accessToken)

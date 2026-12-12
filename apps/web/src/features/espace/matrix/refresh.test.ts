@@ -33,6 +33,30 @@ describe('a Matrix request whose access token expired', () => {
     expect(new Headers(base.mock.calls[1]![1]!.headers).get('Authorization')).toBe('Bearer new')
   })
 
+  it.each([undefined, false, true])(
+    'passes the hard refusal signal only without soft logout: %s',
+    async (softLogout) => {
+      const { source, refresh } = tokens()
+      const base = vi
+        .fn<typeof fetch>()
+        .mockResolvedValueOnce(
+          new Response(
+            JSON.stringify({
+              errcode: 'M_UNKNOWN_TOKEN',
+              ...(softLogout === undefined ? {} : { soft_logout: softLogout }),
+            }),
+            { status: 401 }
+          )
+        )
+        .mockResolvedValueOnce(ok())
+      await refreshingFetch(base, source)('https://hs/account/whoami', auth('old'))
+      expect(refresh.mock.calls).toEqual(
+        softLogout === true ? [[]] : [[{ hardUnknownToken: true }]]
+      )
+      expect(base.mock.calls.filter(([url]) => String(url).endsWith('/refresh'))).toHaveLength(0)
+    }
+  )
+
   it('buys one token for many requests that failed together', async () => {
     const { source, refresh } = tokens()
     const base = vi.fn<typeof fetch>(async (_input, init) =>

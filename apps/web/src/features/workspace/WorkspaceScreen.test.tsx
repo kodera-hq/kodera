@@ -1506,6 +1506,30 @@ describe('a workspace whose tenant is being prepared (quick-workspace W2)', () =
     )
   })
 
+  it('mounts the live workspace immediately after a session is registered with settled queries', async () => {
+    vi.stubEnv('VITE_MATRIX_DOMAIN', 'kodera.test')
+    session.tenant = { slug: 'acme-team', status: 'active' }
+    serve(workspaceWithRooms('ready'))
+    const client = renderScreen()
+    await screen.findByRole('button', { name: 'Ouvrir les messages' })
+    expect(refetchIntervalOf(client, WORKSPACE_KEY)).toBe(false)
+    expect(refetchIntervalOf(client, TENANT_KEY)).toBe(false)
+    act(() =>
+      registerMatrixSession({
+        baseUrl: 'https://matrix.acme-team.kodera.test',
+        userId: '@sub-1:acme-team.kodera.test',
+        deviceId: 'DEVICE',
+        accessToken: 'access_fixture',
+        refreshToken: 'refresh_fixture',
+        refresh: vi.fn(),
+      })
+    )
+    expect(await screen.findByTestId('espace-live')).toHaveTextContent(
+      '@sub-1:acme-team.kodera.test'
+    )
+    expect(screen.queryByRole('button', { name: 'Ouvrir les messages' })).not.toBeInTheDocument()
+  })
+
   it("opens the live workspace with the tenant's session", async () => {
     vi.stubEnv('VITE_MATRIX_DOMAIN', 'kodera.test')
     session.tenant = { slug: 'acme-team', status: 'active' }

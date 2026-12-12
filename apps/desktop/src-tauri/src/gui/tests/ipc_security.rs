@@ -2462,3 +2462,64 @@ mod native_core_api {
         .is_err());
     }
 }
+
+#[test]
+fn messaging_exchange_requires_current_internal_document_authority_and_a_worker() {
+    let command = "desktop_matrix_exchange_session";
+    for dev in [false, true] {
+        let mut bridge = DesktopWebViewBridge::new(dev, None);
+        bridge.begin_document(7);
+        let capability = bridge.document_capability.clone().unwrap();
+        let message = |generation, cap: &str| {
+            format!("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa:{generation}:{cap}:1\t{command}\n{{\"command\":\"{command}\"}}")
+        };
+        for origin in [
+            "https://app.kodera.io/",
+            "https://staging.kodera.io/",
+            "https://community.kodera.io/",
+            "https://auth.kodera.io/realms/example/account",
+            "https://evil.example/",
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+        ] {
+            assert_eq!(
+                bridge.handle_ipc_request(origin, &message(7, &capability)),
+                Err(WebViewIpcError::UntrustedSenderOrigin)
+            );
+        }
+        for (generation, cap) in [
+            (6, capability.as_str()),
+            (8, capability.as_str()),
+            (7, ""),
+            (7, "forged"),
+        ] {
+            assert_eq!(
+                bridge.handle_ipc_request(INTERNAL_ASSET_ORIGIN, &message(generation, cap)),
+                Err(WebViewIpcError::UntrustedSenderOrigin)
+            );
+        }
+        let mut task = None;
+        let outcome = bridge
+            .handle_ipc_request_with_native_dispatch(
+                INTERNAL_ASSET_ORIGIN,
+                &message(7, &capability),
+                |work| {
+                    task = Some(work);
+                    WebViewIpcOutcome {
+                        eval_scripts: vec![],
+                        window_action: None,
+                    }
+                },
+            )
+            .unwrap();
+        assert!(outcome.eval_scripts.is_empty());
+        let outcome = task.unwrap().run();
+        assert!(outcome.eval_scripts[0].contains("disabled"));
+        assert!(outcome.window_action.is_none());
+        bridge.document_capability = None;
+        assert_eq!(
+            bridge.handle_ipc_request(INTERNAL_ASSET_ORIGIN, &message(7, &capability)),
+            Err(WebViewIpcError::UntrustedSenderOrigin)
+        );
+    }
+}

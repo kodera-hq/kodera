@@ -1180,6 +1180,7 @@ fn local_exchange_store(
 fn exchange_session(id: &str, user: &str) -> ExchangeMatrixSession {
     ExchangeMatrixSession::new(
         "chat.example.org",
+        "https://chat.example.org",
         user,
         "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
         id,
@@ -1317,6 +1318,7 @@ fn exchange_validation_refuses_metadata_leaks_and_malformed_coordinates() {
     ] {
         assert!(ExchangeMatrixSession::new(
             server,
+            "https://chat.example.org",
             user,
             device,
             id,
@@ -1325,8 +1327,35 @@ fn exchange_validation_refuses_metadata_leaks_and_malformed_coordinates() {
         )
         .is_err());
     }
+    for origin in [
+        "",
+        "http://chat.example.org",
+        "https://CHAT.example.org",
+        "https://chat.example.org:443",
+        "https://chat.example.org/",
+        "https://chat.example.org?",
+        "https://chat.example.org#",
+        "https://user@chat.example.org",
+        "https://other.example.org",
+        "https://evilchat.example.org",
+    ] {
+        assert_eq!(
+            ExchangeMatrixSession::new(
+                "chat.example.org",
+                origin,
+                "@alice:chat.example.org",
+                "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                id,
+                SAMPLE_OPAQUE_PAYLOAD,
+                SAMPLE_OPAQUE_PAYLOAD,
+            )
+            .unwrap_err(),
+            KeychainError::InvalidHomeserverDomain
+        );
+    }
     let leak = ExchangeMatrixSession::new(
         "chat.example.org",
+        "https://chat.example.org",
         "@alice:chat.example.org",
         "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
         id,
@@ -1595,6 +1624,7 @@ fn exchange_corruption_and_oversized_updates_preserve_the_stored_entry() {
     let large = "x".repeat(MAX_KEYCHAIN_SECRET_BYTES);
     let oversized = ExchangeMatrixSession::new(
         "chat.example.org",
+        "https://chat.example.org",
         "@bob:chat.example.org",
         "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
         &id,
@@ -1663,6 +1693,7 @@ fn realm_issuers_have_independent_installations_budgets_and_lifecycles() {
     }
     let oversized = ExchangeMatrixSession::new(
         "chat.example.org",
+        "https://chat.example.org",
         "@bob:chat.example.org",
         "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
         a.installation_id(),
@@ -1818,6 +1849,7 @@ fn macos_maximum_payload_roundtrips_with_framing_and_delete_confirmation() {
             EXCHANGE_ISSUER,
             ExchangeMatrixSession::new(
                 "chat.example.org",
+                "https://chat.example.org",
                 user,
                 "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 entry.installation_id(),
@@ -1834,6 +1866,7 @@ fn macos_maximum_payload_roundtrips_with_framing_and_delete_confirmation() {
             EXCHANGE_ISSUER,
             ExchangeMatrixSession::new(
                 "chat.example.org",
+                "https://chat.example.org",
                 user,
                 "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
                 entry.installation_id(),
@@ -2260,4 +2293,253 @@ fn windows_delete_requires_fixed_volume_before_removing_files_or_temporaries() {
     assert_eq!(fs::read(temp).unwrap(), b"untouched");
     assert_eq!(runner.calls.lock().unwrap().len(), calls);
     fs::remove_dir_all(scratch).unwrap();
+}
+
+#[test]
+fn ended_messaging_access_clears_only_the_refused_subject_on_the_same_server() {
+    use crate::matrix_exchange::{exchange_with_gate, Request, Response, Runtime};
+    struct Refused;
+    impl Runtime for Refused {
+        fn clear_cooldown(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn check_cooldown(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn hold(&self, _: u64, _: &'static str) -> Result<(), &'static str> {
+            panic!("no cooldown")
+        }
+        fn current(&self) -> bool {
+            true
+        }
+        fn fresh_id(&self, sub: &str) -> Result<Zeroizing<String>, &'static str> {
+            assert_eq!(sub, "bob");
+            Ok(Zeroizing::new("id_fixture".into()))
+        }
+        fn wait(&self, _: u64, _: bool) -> Result<(), &'static str> {
+            panic!("no wait")
+        }
+        fn post(&self, _: &str, _: Option<&str>, _: &str) -> Result<Response, &'static str> {
+            Ok(Response {
+                status: 403,
+                retry_after: None,
+                body: Zeroizing::new(vec![]),
+                oversized: false,
+            })
+        }
+    }
+    let store = local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, Arc::default());
+    let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    for user in ["@alice:chat.example.org", "@bob:chat.example.org"] {
+        store
+            .store_session(
+                EXCHANGE_ISSUER,
+                exchange_session(entry.installation_id(), user),
+            )
+            .unwrap();
+    }
+    let before = store.load(EXCHANGE_ISSUER).unwrap().unwrap();
+    let request = Request {
+        url: Some("https://chat.example.org/_kodera/matrix/session"),
+        issuer: EXCHANGE_ISSUER,
+        server: "chat.example.org",
+        subject: "bob",
+    };
+    assert!(matches!(
+        exchange_with_gate(true, &request, &Refused, &store),
+        Err("matrix_access_ended")
+    ));
+    let loaded = store.load(EXCHANGE_ISSUER).unwrap().unwrap();
+    assert!(loaded
+        .session("chat.example.org", "@bob:chat.example.org")
+        .is_none());
+    let alice = loaded
+        .session("chat.example.org", "@alice:chat.example.org")
+        .unwrap();
+    let original = before
+        .session("chat.example.org", "@alice:chat.example.org")
+        .unwrap();
+    assert_eq!(
+        alice.access_token().expose_for_keychain_write(),
+        original.access_token().expose_for_keychain_write()
+    );
+    assert_eq!(
+        alice.refresh_token().expose_for_keychain_write(),
+        original.refresh_token().expose_for_keychain_write()
+    );
+    assert_eq!(loaded.installation_id(), entry.installation_id());
+}
+
+#[test]
+fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
+    use crate::matrix_exchange::{self, Outcome, Request, Response, Runtime};
+    use std::cell::{Cell, RefCell};
+    struct Replies {
+        installation: Zeroizing<String>,
+        bodies: RefCell<Vec<String>>,
+        statuses: RefCell<Vec<u16>>,
+        ids: Cell<u8>,
+        posts: Cell<u8>,
+    }
+    impl Runtime for Replies {
+        fn clear_cooldown(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn check_cooldown(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn hold(&self, _: u64, _: &'static str) -> Result<(), &'static str> {
+            panic!("no cooldown")
+        }
+        fn current(&self) -> bool {
+            true
+        }
+        fn fresh_id(&self, subject: &str) -> Result<Zeroizing<String>, &'static str> {
+            assert_eq!(subject, "alice");
+            self.ids.set(self.ids.get() + 1);
+            Ok(Zeroizing::new(format!(
+                "fresh_id_fixture_{}",
+                self.ids.get()
+            )))
+        }
+        fn wait(&self, _: u64, _: bool) -> Result<(), &'static str> {
+            panic!("unexpected wait")
+        }
+        fn post(
+            &self,
+            url: &str,
+            bearer: Option<&str>,
+            body: &str,
+        ) -> Result<Response, &'static str> {
+            self.posts.set(self.posts.get() + 1);
+            if url.ends_with("/session") {
+                assert!(body.contains(self.installation.as_str()));
+            } else {
+                assert!(url.ends_with("/refresh"));
+                assert!(bearer.is_none());
+                assert!(body.contains("refresh_fixture_0123456789"));
+            }
+            Ok(Response {
+                status: self.statuses.borrow_mut().remove(0),
+                retry_after: Some(3600),
+                body: Zeroizing::new(self.bodies.borrow_mut().remove(0).into_bytes()),
+                oversized: false,
+            })
+        }
+    }
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let store = local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    let mut runtime = Replies { installation: Zeroizing::new(entry.installation_id().to_owned()), ids: Cell::new(0), posts: Cell::new(0), statuses: RefCell::new(vec![200, 200]),
+        bodies: RefCell::new(vec![r#"{"user_id":"@alice:chat.example.org","device_id":"KDRAAAAAAAAAAAAAAAAAAAAAAAAAA","access_token":"access_fixture_0123456789","refresh_token":"refresh_fixture_0123456789","expires_in_ms":300000}"#.into(),
+        r#"{"access_token":"rotated_\u0061ccess_fixture_0123456789","refresh_token":"rotated_refresh_fixture_0123456789","expires_in_ms":300000}"#.into()]) };
+    let request = Request {
+        url: Some("https://matrix-a.chat.example.org/_kodera/matrix/session"),
+        issuer: EXCHANGE_ISSUER,
+        server: "chat.example.org",
+        subject: "alice",
+    };
+    assert!(matches!(
+        matrix_exchange::exchange_with_gate(true, &request, &runtime, &store),
+        Ok(Outcome::Ready(_))
+    ));
+    let raw = runner
+        .values
+        .lock()
+        .unwrap()
+        .values()
+        .next()
+        .unwrap()
+        .clone();
+    let other_origin = Request {
+        url: Some("https://matrix-b.chat.example.org/_kodera/matrix/session"),
+        ..request
+    };
+    let posts_before = runtime.posts.get();
+    assert!(matches!(
+        matrix_exchange::refresh_with_gate(true, &other_origin, &runtime, &store),
+        Err("matrix_protocol")
+    ));
+    assert_eq!(runtime.posts.get() - posts_before, 0);
+    assert_eq!(*runner.values.lock().unwrap().values().next().unwrap(), raw);
+
+    // Prior entries without an origin and entries with an invalid origin cannot be renewed.
+    let origin_field = r#""origin":"https://matrix-a.chat.example.org","#;
+    for replacement in [
+        "",
+        r#""origin":"https://matrix-a.chat.example.org:443","#,
+        r#""origin":null,"#,
+        r#""origin":42,"#,
+    ] {
+        let stored = Zeroizing::new(
+            std::str::from_utf8(&raw)
+                .unwrap()
+                .replace(origin_field, replacement)
+                .into_bytes(),
+        );
+        *runner.values.lock().unwrap().values_mut().next().unwrap() = stored.clone();
+        assert!(matches!(
+            matrix_exchange::refresh_with_gate(true, &request, &runtime, &store),
+            Err("matrix_protocol")
+        ));
+        assert_eq!(runtime.posts.get() - posts_before, 0);
+        assert_eq!(
+            *runner.values.lock().unwrap().values().next().unwrap(),
+            stored
+        );
+    }
+    *runner.values.lock().unwrap().values_mut().next().unwrap() = raw;
+    assert!(matches!(
+        matrix_exchange::refresh_with_gate(true, &request, &runtime, &store),
+        Ok(Outcome::Ready(_))
+    ));
+    assert_eq!(runtime.ids.get(), 1);
+    let loaded = store.load(EXCHANGE_ISSUER).unwrap().unwrap();
+    let session = loaded
+        .session("chat.example.org", "@alice:chat.example.org")
+        .unwrap();
+    assert_eq!(
+        session.homeserver_origin(),
+        Some("https://matrix-a.chat.example.org")
+    );
+    assert_eq!(
+        session.access_token().expose_for_keychain_write(),
+        "rotated_access_fixture_0123456789"
+    );
+    assert_eq!(
+        session.refresh_token().expose_for_keychain_write(),
+        "rotated_refresh_fixture_0123456789"
+    );
+    assert_eq!(loaded.installation_id(), entry.installation_id());
+    for status in [401, 403] {
+        runtime.statuses.borrow_mut().extend([status, 200]);
+        runtime.bodies.borrow_mut().extend(["{}".into(), r#"{"user_id":"@alice:chat.example.org","device_id":"KDRAAAAAAAAAAAAAAAAAAAAAAAAAA","access_token":"access_fixture_0123456789","refresh_token":"refresh_fixture_0123456789","expires_in_ms":300000}"#.into()]);
+        assert!(matches!(
+            matrix_exchange::refresh_with_gate(true, &request, &runtime, &store),
+            Ok(Outcome::Ready(_))
+        ));
+    }
+    assert_eq!(runtime.ids.get(), 3);
+    for missing_issuer in [false, true] {
+        if missing_issuer {
+            store.delete_issuer(EXCHANGE_ISSUER).unwrap();
+            // No old installation should be required by the fixture when a new one is created.
+            runtime.installation.clear();
+        } else {
+            store
+                .delete_session(
+                    EXCHANGE_ISSUER,
+                    "chat.example.org",
+                    "@alice:chat.example.org",
+                )
+                .unwrap();
+        }
+        runtime.statuses.borrow_mut().push(200);
+        runtime.bodies.borrow_mut().push(r#"{"user_id":"@alice:chat.example.org","device_id":"KDRAAAAAAAAAAAAAAAAAAAAAAAAAA","access_token":"access_fixture_0123456789","refresh_token":"refresh_fixture_0123456789","expires_in_ms":300000}"#.into());
+        assert!(matches!(
+            matrix_exchange::refresh_with_gate(true, &request, &runtime, &store),
+            Ok(Outcome::Ready(_))
+        ));
+    }
+    assert_eq!(runtime.ids.get(), 5);
 }
