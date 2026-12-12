@@ -399,11 +399,34 @@ class Agent:
             self._hold_in_memory(None if members is None else members.revision)
 
     def _hold_releasable(self) -> bool:
-        """Whether a hold is in force that a release could clear (an unreadable one cannot)."""
+        """Whether a hold is in force that a release could clear. A record that cannot be
+        parsed cannot be released; storage that fails to read it (`EIO`) raises, so that the
+        replay is neither confirmed nor reported and Core delivers the command again."""
         try:
             return self._state.member_sync_hold() is not None
-        except (OSError, ValueError, KeyError, TypeError):
+        except OSError:
+            log.warning("exchange bookkeeping unavailable: member sync hold unreadable")
+            raise
+        except (ValueError, KeyError, TypeError):
             return False
+
+    def _retain_unproven_set(self, proven: int) -> bool:
+        """A replayed `succeeded` result proves that revision `proven` was applied; the set in
+        force must be at least that recent. A set missing, unreadable or older (a partial
+        restore of the state directory) is held at `proven`, durably or, failing that, in
+        memory, so no admission and no recorded pull certifies it. Returns whether it held."""
+        try:
+            members = self._state.member_set()
+            if members is not None and members.revision >= proven:
+                return False
+        except (OSError, ValueError, KeyError, TypeError):
+            pass
+        try:
+            self._state.hold_member_sync(proven)
+        except (OSError, ValueError, KeyError, TypeError):
+            self._hold_in_memory(proven)
+        log.warning("member set older than a recorded result: held until it is applied again")
+        return True
 
     def _exchange_active(self) -> bool:
         return self.exchange_config is not None and self.exchange_config.exchange_socket_configured
@@ -512,7 +535,11 @@ class Agent:
                     # result itself proves applied. A hold on a higher revision stays; a failed
                     # result, or one that proves no revision, never releases anything.
                     proven = _proven_revision(stored)
-                    if proven is not None and self._hold_releasable():
+                    if (
+                        proven is not None
+                        and not self._retain_unproven_set(proven)
+                        and self._hold_releasable()
+                    ):
                         # The result may have been renamed into place by a write whose
                         # directory flush failed: durable first, or nothing is released and
                         # nothing reported, so Core delivers the command again.
@@ -569,12 +596,12 @@ class Agent:
             # Recorded before it is reported: a crash between the two replays the same result.
             # A failed `record` raises here, before any hold is released.
             self._state.record(command_id, result)
-            self._pending_commands.discard(command_id)
             if applied_members:
                 # Only now, applied and recorded (both durably), may the hold this set
                 # satisfies clear. A set this command did not write (an older one, delivered
                 # after a newer one) is flushed again first: its own write may have failed
-                # after its rename.
+                # after its rename. If that flush fails, nothing is released and nothing
+                # reported, exactly as for a replay: Core delivers the command again.
                 if outcome.applied_new:
                     self._release_satisfied_hold(newly_applied=True)
                 else:
@@ -582,8 +609,9 @@ class Agent:
                         self._state.confirm_durable(command_id)
                     except OSError:
                         log.warning("exchange bookkeeping unavailable: member set not durable")
-                    else:
-                        self._release_satisfied_hold(newly_applied=False)
+                        raise
+                    self._release_satisfied_hold(newly_applied=False)
+            self._pending_commands.discard(command_id)
             try:
                 self._api.result(command_id, result)
             except CommandGoneError:

@@ -322,7 +322,13 @@ def main(argv: list[str]) -> int:
             else:
                 agent, guard, api = build(config)
             if mode == "once":
-                run_once(agent, ExchangeStatusReporter(api, agent.exchange_state))
+                try:
+                    run_once(agent, ExchangeStatusReporter(api, agent.exchange_state))
+                except Exception as exc:  # noqa: BLE001 - bounded: the class only, exit 1
+                    # Raised after the sweep and the report. A chained cause can carry a
+                    # proxy's or Core's reason: neither it nor a traceback is ever printed.
+                    print(f"tenant_agent: once failed ({type(exc).__name__})", file=sys.stderr)
+                    return 1
                 return 0
             if mode == "reapply":
                 outcome = agent.reapply()

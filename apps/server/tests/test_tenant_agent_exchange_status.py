@@ -38,7 +38,8 @@ from tenant_agent.core_api import (
     ExchangeStatusUnsupportedError,
 )
 from tenant_agent.exchange_socket import SocketSupervisor
-from tenant_agent.handlers import MEMBER_KIND, Outcome
+from tenant_agent.guard import RosterGuard
+from tenant_agent.handlers import MEMBER_KIND, Handlers, Outcome
 from tenant_agent.state import MemberSet, State
 
 SECRETS = ("test-token", "private-bearer", "private-jti", "private-assertion", "private-install")
@@ -1390,8 +1391,7 @@ def test_once_still_sweeps_and_reports_when_its_poll_fails(built, once_clock, mo
     monkeypatch.setattr(
         entry.Agent, "poll_once", Mock(side_effect=CoreUnavailableError("private-bearer"))
     )
-    with pytest.raises(CoreUnavailableError):
-        once(built)
+    assert once(built) == 1  # the failure is the exit status, after the sweep and report
     swept.assert_called_once()
     assert built.reports[-1]["socket_serving"] is False
 
@@ -1817,8 +1817,9 @@ def test_tls_verifies_the_tunnel_destination_never_the_proxy(monkeypatch, tunnel
 
 # --- A replay releases only what its own result proves, once durable ------------------------
 
-# Captured at import, before `built` stubs the loop's poll out.
+# Captured at import, before `built` stubs the loop's poll and the report out.
 _POLL_ONCE = Agent.poll_once
+_REPORT = CoreApi.report_exchange_status
 
 
 def reporting_failures(current, before=None):
@@ -1920,26 +1921,49 @@ def test_a_replay_never_releases_a_set_whose_write_failed_after_its_rename(
     assert State(state_dir).member_sync_hold() == 3
 
 
+def real_handlers(state):
+    """The production `Handlers` over `state`, with no engine and an empty LiveKit."""
+    livekit = Mock()
+    livekit.rooms.return_value = []
+    return Handlers(None, None, RosterGuard(livekit, None, state), state)
+
+
+def full_member_command(revision, suffix, *, active=False):
+    """A member-set command whose payload `Handlers.handle` accepts."""
+    return {
+        "command_id": f"c0ffee00-1111-4222-8333-{suffix:012d}",
+        "kind": MEMBER_KIND,
+        "expires_at": "2099-01-01T00:00:00Z",
+        "payload": {
+            "revision": revision,
+            "active_subjects": [SUB] if active else [],
+            "inactive_subjects": [] if active else [SUB],
+            "released_subjects": [],
+        },
+    }
+
+
 def test_an_older_set_delivered_late_keeps_a_hold_of_unknown_revision(rig, clock):  # noqa: F811
     """rev 2 is in force and a hold's revision could not be read. rev 1, delivered for the
-    first time, keeps rev 2 and applies nothing new: the hold stays."""
+    first time to the production `Handlers.handle`, keeps rev 2 and applies nothing new: the
+    hold stays."""
     rig.state.keep(MemberSet(2, frozenset(), frozenset({SUB}), frozenset()))
-    assert rig.state.keep(MemberSet(1, frozenset({SUB}), frozenset(), frozenset())) == (
-        state_mod.KeptMemberSet(rig.state.member_set(), applied_new=False)
-    )
     rig.state.hold_member_sync_in_memory(None)
     core = Mock()
     core.ack.return_value = {"cancelled": False}
-    current = SimpleNamespace(state=rig.state)
-    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=applying(current))
-    agent = Agent(core, handlers, rig.state, rig.config, wall_time=clock)
-    core.commands.return_value = [member_command(1, 65)]
+    agent = Agent(core, real_handlers(rig.state), rig.state, rig.config, wall_time=clock)
+    core.commands.return_value = [full_member_command(1, 65, active=True)]
     assert agent.poll_once() == 1
     assert core.ack.call_count == 1  # a first delivery, not a replay
+    reported = core.result.call_args.args[1]
+    assert reported["status"] == "succeeded"
+    assert reported["artefacts"]["revision_applied"] == 2
     assert rig.state.member_set().revision == 2
+    assert rig.state.member_set().inactive == frozenset({SUB})
     assert rig.state.member_sync_hold() is not None
-    core.commands.return_value = [member_command(3, 66)]
+    core.commands.return_value = [full_member_command(3, 66)]
     agent.poll_once()
+    assert core.result.call_args.args[1]["artefacts"]["revision_applied"] == 3
     assert rig.state.member_sync_hold() is None  # a set newly applied releases it
 
 
@@ -1977,7 +2001,39 @@ def test_a_replay_releases_nothing_until_its_result_is_durable(rig, clock, monke
     assert State(rig.config.state_dir).member_sync_hold() == 2
 
     failing["on"] = False
+    events = []
+    flush_file, flush_directory = state_mod._fsync_file, state_mod._fsync_directory
+
+    def tracing_file(path):
+        events.append(("file", path))
+        return flush_file(path)
+
+    def tracing_directory(path):
+        events.append(("directory", path))
+        return flush_directory(path)
+
+    clear = state.clear_member_sync_hold
+
+    def tracing_clear(*args, **kwargs):
+        events.append(("clear", None))
+        return clear(*args, **kwargs)
+
+    monkeypatch.setattr(state_mod, "_fsync_file", tracing_file)
+    monkeypatch.setattr(state_mod, "_fsync_directory", tracing_directory)
+    monkeypatch.setattr(state, "clear_member_sync_hold", tracing_clear)
     assert agent.poll_once() == 1
+    # The result, `ledger/`, the set in force and the state directory: all four flushed
+    # before the hold is released.
+    assert ("clear", None) in events
+    before = events[: events.index(("clear", None))]
+    state_dir = rig.config.state_dir
+    for flushed in (
+        ("file", ledger / f"{command['command_id']}.json"),
+        ("directory", ledger),
+        ("file", state_dir / "member_set.json"),
+        ("directory", state_dir),
+    ):
+        assert flushed in before, flushed
     assert core.ack.call_count == 1  # replayed, never executed twice
     assert core.result.call_args.args == (
         command["command_id"],
@@ -2062,3 +2118,203 @@ def test_the_loop_never_logs_the_reason_of_a_failed_command_pull(built, monkeypa
     assert marker not in caplog.text
     for secret in SECRETS:
         assert secret not in caplog.text
+
+
+# --- A replayed result proves the set in force is at least as recent as it ------------------
+
+
+def test_a_partial_restore_older_than_a_replayed_result_stays_held(lifecycle):
+    """rev 2 revokes the subject and its hold clears. A partial restore then brings back
+    rev 1's `member_set.json`, with no hold, while rev 2's result survives in `ledger/`. Core
+    delivers rev 2 again: its replay finds rev 1 in force, holds rev 2, and no empty page
+    after Core's window ever readmits the subject on the stale set."""
+    lc = lifecycle
+    lc.handlers.handle = real_handlers(lc.state).handle
+    lc.periodic.run(1)
+    fresh_pull(lc)
+    assert admit(lc, "private-jti-r1") == "ready"
+    members = lc.rig.config.state_dir / "member_set.json"
+    restored = members.read_bytes()
+    revoke = full_member_command(2, 71)
+    lc.core.ack.return_value = {"cancelled": False}
+    lc.core.commands.return_value = [revoke]
+    assert lc.agent.poll_once() == 1
+    assert lc.state.member_sync_hold() is None
+    assert admit(lc, "private-jti-r2") == "ended"
+
+    members.write_bytes(restored)  # the partial restore
+    assert lc.state.member_set().revision == 1
+    assert State(lc.rig.config.state_dir).member_sync_hold() is None
+    lc.core.commands.return_value = [revoke]  # redelivered
+    assert lc.agent.poll_once() == 1
+    assert lc.core.ack.call_count == 1  # a replay, never executed twice
+    assert lc.core.result.call_args.args[1]["status"] == "succeeded"
+    assert State(lc.rig.config.state_dir).member_sync_hold() == 2
+    assert admit(lc, "private-jti-r3") == "unavailable"
+
+    pulled = lc.state.last_pull()
+    until = lc.clock.t + VISIBILITY_TIMEOUT_S + 120
+    lc.core.commands.return_value = []
+    while lc.clock.t < until:
+        lc.clock.t += 60
+        lc.agent.poll_once()
+        assert lc.state.last_pull() == pulled
+        assert admit(lc, f"private-jti-{lc.clock.t}") == "unavailable"
+
+
+def test_an_unreadable_hold_during_a_replay_is_neither_confirmed_nor_reported(
+    rig,  # noqa: F811
+    clock,
+    monkeypatch,
+):
+    """rev 2's result is renamed into `ledger/` but `ledger/`'s flush fails. After a restart,
+    reading the hold fails (`EIO`) while rev 2 is replayed: nothing is confirmed, nothing is
+    reported, and the hold stays. Once storage recovers, the redelivery confirms and
+    releases it."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=applying(current))
+    ledger = rig.config.state_dir / "ledger"
+    failing = {"ledger": True, "hold": False}
+    flush = state_mod._fsync_directory
+
+    def fsync_directory(path):
+        if failing["ledger"] and path == ledger:
+            raise OSError(errno.EIO, "I/O error")
+        return flush(path)
+
+    monkeypatch.setattr(state_mod, "_fsync_directory", fsync_directory)
+    command = member_command(2, 72)
+    core.commands.return_value = [command]
+    agent = Agent(core, handlers, rig.state, rig.config, wall_time=clock)
+    with pytest.raises(OSError):
+        agent.poll_once()
+    assert rig.state.result(command["command_id"])["status"] == "succeeded"  # renamed
+    failing["ledger"] = False
+
+    state, agent = restarted(rig, core, handlers, current, clock)
+    read_hold, confirm = state.member_sync_hold, state.confirm_durable
+    confirmed = []
+
+    def member_sync_hold():
+        if failing["hold"]:
+            raise OSError(errno.EIO, "I/O error")
+        return read_hold()
+
+    def confirm_durable(command_id):
+        confirmed.append(command_id)
+        return confirm(command_id)
+
+    monkeypatch.setattr(state, "member_sync_hold", member_sync_hold)
+    monkeypatch.setattr(state, "confirm_durable", confirm_durable)
+    failing["hold"] = True
+    with pytest.raises(OSError):
+        agent.poll_once()
+    assert confirmed == []
+    core.result.assert_not_called()
+    assert State(rig.config.state_dir).member_sync_hold() == 2
+
+    failing["hold"] = False
+    assert agent.poll_once() == 1
+    assert confirmed == [command["command_id"]]
+    assert core.ack.call_count == 1  # replayed, never executed twice
+    assert core.result.call_args.args == (
+        command["command_id"],
+        state.result(command["command_id"]),
+    )
+    assert State(rig.config.state_dir).member_sync_hold() is None
+
+
+def test_a_matching_set_whose_result_cannot_be_flushed_is_not_reported(
+    rig,  # noqa: F811
+    clock,
+    monkeypatch,
+):
+    """rev 2 is applied but its result cannot be recorded: the hold on rev 2 stays. Core
+    delivers it again; `Handlers.handle` finds rev 2 already in force (`applied_new=False`)
+    and the result is recorded, but flushing it fails once (`EIO`): nothing is reported and
+    the hold stays. The next healthy pass confirms the result and releases the hold."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    agent = Agent(core, real_handlers(rig.state), rig.state, rig.config, wall_time=clock)
+    command = full_member_command(2, 73)
+    result_path = rig.config.state_dir / "ledger" / f"{command['command_id']}.json"
+    record = rig.state.record
+    lost = {"on": True}
+
+    def losing(command_id, result):
+        if lost["on"]:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return record(command_id, result)
+
+    monkeypatch.setattr(rig.state, "record", losing)
+    core.commands.return_value = [command]
+    with pytest.raises(OSError):
+        agent.poll_once()
+    assert rig.state.member_set().revision == 2
+    assert rig.state.member_sync_hold() == 2
+    lost["on"] = False
+
+    armed = {"eio": True}
+    flush_file = state_mod._fsync_file
+
+    def fsync_file(path):
+        if armed["eio"] and path == result_path:
+            armed["eio"] = False
+            raise OSError(errno.EIO, "I/O error")
+        return flush_file(path)
+
+    monkeypatch.setattr(state_mod, "_fsync_file", fsync_file)
+    with pytest.raises(OSError):
+        agent.poll_once()  # redelivered: rev 2 already matches
+    assert not armed["eio"]  # the result's flush failed, once
+    assert core.ack.call_count == 2  # a first delivery of its result, not a replay
+    assert rig.state.result(command["command_id"])["status"] == "succeeded"
+    core.result.assert_not_called()
+    assert State(rig.config.state_dir).member_sync_hold() == 2
+
+    assert agent.poll_once() == 1  # redelivered again: the stored result is replayed
+    assert core.ack.call_count == 2
+    assert core.result.call_args.args == (
+        command["command_id"],
+        rig.state.result(command["command_id"]),
+    )
+    assert rig.state.member_sync_hold() is None
+    assert State(rig.config.state_dir).member_sync_hold() is None
+
+
+def test_once_exits_non_zero_without_the_reason_of_a_failed_command_pull(
+    built, monkeypatch, capsys, caplog
+):
+    """A proxy or Core answers the pull `503` with a reason it chose. `once` still sweeps and
+    reports, then exits non-zero, printing and logging the class only: no traceback, no
+    chained cause, no reason."""
+    marker = "private-proxy-reason"
+    monkeypatch.setattr(entry.Agent, "poll_once", _POLL_ONCE)
+    monkeypatch.setattr(CoreApi, "report_exchange_status", _REPORT)
+    swept = []
+    monkeypatch.setattr(entry.Agent, "sweep_exchange", lambda _: swept.append(True) or True)
+    sent = []
+
+    def open_(request, timeout):
+        sent.append((request.get_method(), request.full_url))
+        if request.full_url.endswith(EXCHANGE_STATUS_PATH):
+            return Answer(b"", 204)
+        raise urllib.error.HTTPError(request.full_url, 503, marker, {}, io.BytesIO(marker.encode()))
+
+    monkeypatch.setattr(
+        core_api.urllib.request, "build_opener", lambda *handlers: SimpleNamespace(open=open_)
+    )
+    caplog.set_level(logging.DEBUG)
+    assert entry.main(["tenant_agent", "once"]) == 1
+    assert swept == [True]
+    assert ("POST", f"https://core.test{EXCHANGE_STATUS_PATH}") in sent
+    assert any(method == "GET" for method, _ in sent)
+    out, err = capsys.readouterr()
+    assert err.strip().splitlines() == ["tenant_agent: once failed (CoreUnavailableError)"]
+    for text in (out, err, caplog.text):
+        assert marker not in text
+        assert "Traceback" not in text
+        for secret in SECRETS:
+            assert secret not in text
