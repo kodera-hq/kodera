@@ -33,8 +33,8 @@ mod tests;
 #[cfg(test)]
 pub(crate) use tests::{
     test_exchange_legacy_retirement, test_exchange_store, test_exchange_store_fixture,
-    test_exchange_store_with_error, test_exchange_store_with_fingerprint_switch,
-    test_linux_oidc_keychain,
+    test_exchange_store_with_error, test_exchange_store_with_faults,
+    test_exchange_store_with_fingerprint_switch, test_linux_oidc_keychain,
 };
 
 pub use os_backend::{

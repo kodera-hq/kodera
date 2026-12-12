@@ -1205,6 +1205,50 @@ pub(crate) fn test_exchange_store_fixture() -> (impl Fn() -> IssuerExchangeStore
     )
 }
 
+pub(crate) fn test_exchange_store_with_faults(
+) -> (IssuerExchangeStore, impl Fn(Option<KeychainError>)) {
+    #[derive(Default)]
+    struct FaultRunner {
+        fault: Mutex<Option<KeychainError>>,
+        inner: LocalExchangeRunner,
+    }
+
+    impl OsKeychainProcessRunner for FaultRunner {
+        fn run_piped(
+            &self,
+            program: &str,
+            args: &[String],
+            input: Option<&[u8]>,
+        ) -> Result<OsKeychainExecOutput, KeychainError> {
+            let mut fault = self.fault.lock().unwrap();
+            match *fault {
+                Some(KeychainError::BackendUnavailable) => Ok(OsKeychainExecOutput {
+                    status_code: None,
+                    stdout: Zeroizing::default(),
+                    stderr_has_bytes: false,
+                    missing_program: true,
+                    timed_out: false,
+                }),
+                Some(KeychainError::BackendTimeout)
+                    if args.first().is_some_and(|arg| arg == "store") =>
+                {
+                    *fault = None;
+                    Err(KeychainError::BackendTimeout)
+                }
+                _ => self.inner.run_piped(program, args, input),
+            }
+        }
+    }
+
+    let runner = Arc::new(FaultRunner::default());
+    let store = IssuerExchangeStore::with_backend(local_exchange_backend(
+        OsKeychainPlatform::LinuxSecretTool,
+        None,
+        runner.clone(),
+    ));
+    (store, move |fault| *runner.fault.lock().unwrap() = fault)
+}
+
 pub(crate) fn test_exchange_store_with_fingerprint_switch(
 ) -> (impl Fn() -> IssuerExchangeStore, impl Fn(bool)) {
     #[derive(Default)]
