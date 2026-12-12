@@ -507,6 +507,11 @@ final class MatrixSessionExchangeTests: XCTestCase {
         let id = try vault.open(atelier).installationId
         XCTAssertFalse(try vault.removeSession(atelier) { false })
         XCTAssertNotNil(try vault.open(atelier).session)
+        // A removal that goes stale while it reads the entry (asked again right before the write) removes nothing.
+        var asked = 0
+        XCTAssertFalse(try vault.removeSession(atelier) { asked += 1; return asked == 1 })
+        XCTAssertEqual(asked, 2)
+        XCTAssertNotNil(try vault.open(atelier).session)
         XCTAssertTrue(try vault.removeSession(atelier) { true })
         XCTAssertNil(try vault.open(atelier).session)
         XCTAssertFalse(try vault.removeSession(atelier) { true })

@@ -319,8 +319,9 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
                 return try MatrixRoomClient.consumeSsoCallbackURI("\(req.callbackURI)&loginToken=sso_tok", expectedState: req.state)
             },
             loadVault: { _, _ in calls.saved },
-            saveVault: { _, _, data throws(MatrixClientFailure) in
+            saveVault: { _, _, data, admissionHolds throws(MatrixClientFailure) in
                 if calls.saveFails { throw .protocolViolation }
+                guard admissionHolds() else { return false }
                 calls.save(data); return true
             },
             fetchWorkspace: { _ in
@@ -330,8 +331,8 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
             sessionExchanger: sessionExchanger,
             interactiveFallbackAvailable: fallback,
             homeserverSlug: resolver,
-            forgetVault: { _, _ in calls.ended.end(Self.userId) { calls.remove() } },
-            admitAccount: { tapped in calls.ended.admission(Self.userId, memberTapped: tapped) { calls.remove() } },
+            forgetVault: { _, _ in calls.ended.end(Self.userId) { _ in calls.remove() } },
+            admitAccount: { tapped in calls.ended.admission(Self.userId, memberTapped: tapped) { _ in calls.remove() } },
             admissionCurrent: { calls.ended.isCurrent(Self.userId, $0) },
             onAccessEnded: { calls.accessEndedHeard() },
             onAccountRecovered: { calls.ended.recovered(Self.userId, admission: $0) },
@@ -865,6 +866,70 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         XCTAssertEqual(try PersistedMatrixSession.decodeVaultData(XCTUnwrap(calls.saved)), renewed)
         XCTAssertNil(calls.ended.state(Self.userId))
         XCTAssertEqual(calls.prompts, 0)
+    }
+
+    func testATappedSyncNeverReusesASessionCachedBeforeASiblingsAccessEnded() async throws {
+        let calls = Calls()
+        let stale = try session(access: "mat_stale")
+        let renewed = try session(access: "mat_new")
+        let answers = AnswerScript()
+        let warm = try transport(calls) { _ throws(MatrixClientFailure) in try answers.next() }
+        answers.push(.success(.session(stale)))
+        URLProtocolFixture.install(sequence: roomAnswers)
+        _ = try await warm.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId)
+
+        // A sibling hears the `403` and removes the stored session; the warm transport's cache is not cleared
+        // yet (the app clears it later, on the main actor).
+        let sibling = try transport(calls) { _ throws(MatrixClientFailure) in throw .accessEnded }
+        let refused = URLProtocolFixture.Response.body(status: 401, headers: Self.jsonHeaders,
+                                                       chunks: [Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8)])
+        URLProtocolFixture.install(sequence: [refused, refused])
+        do { _ = try await sibling.syncRoom(roomId: "!room:atelier.kodera.test", since: "s1", allowsSignInPrompt: false); XCTFail() }
+        catch { XCTAssertEqual(error, .accessEnded) }
+        XCTAssertEqual(calls.ended.state(Self.userId), .ended)
+        XCTAssertNil(calls.saved)
+
+        // The member taps: the removed session's bearer and refresh token are never used; a fresh exchange.
+        answers.push(.success(.session(renewed)))
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders,
+                                         chunks: [Data(#"{"next_batch":"s2","rooms":{"join":{}}}"#.utf8)]))
+        _ = try await warm.syncRoom(roomId: "!room:atelier.kodera.test", since: "s1", allowsSignInPrompt: true,
+                                    allowsInteractiveFallback: true)
+        XCTAssertEqual(URLProtocolFixture.requests.map { $0.url?.path }, ["/_matrix/client/v3/sync"])
+        XCTAssertFalse(URLProtocolFixture.requests.contains { $0.value(forHTTPHeaderField: "Authorization") == "Bearer mat_stale" })
+        XCTAssertEqual(URLProtocolFixture.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer mat_new")
+        XCTAssertEqual(calls.reasons, [.noSession, .refreshRefused, .noSession])
+        XCTAssertEqual(try PersistedMatrixSession.decodeVaultData(XCTUnwrap(calls.saved)), renewed)
+        XCTAssertNil(calls.ended.state(Self.userId))
+        XCTAssertEqual(calls.prompts, 0)
+    }
+
+    func testASessionIssuedByATappedRecoveryRefreshesItsOwnTokenOnA401() async throws {
+        let calls = Calls()
+        calls.ended.record(Self.userId, removed: true)
+        let issued = try session(access: "mat_issued")
+        let transport = try transport(calls) { _ in .session(issued) }
+        // The tapped sync exchanges (the account recovers), its first sync is refused, the refresh rotates.
+        URLProtocolFixture.install(sequence: [
+            .body(status: 401, headers: Self.jsonHeaders, chunks: [Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8)]),
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"access_token":"mat_rotated","refresh_token":"mar_rotated"}"#.utf8)]),
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2","rooms":{"join":{}}}"#.utf8)]),
+        ])
+        _ = try await transport.syncRoom(roomId: "!room:atelier.kodera.test", since: "s1", allowsSignInPrompt: true,
+                                         allowsInteractiveFallback: true)
+        XCTAssertEqual(URLProtocolFixture.requests.map { $0.url?.path },
+                       ["/_matrix/client/v3/sync", "/_matrix/client/v3/refresh", "/_matrix/client/v3/sync"])
+        XCTAssertEqual(URLProtocolFixture.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer mat_rotated")
+        XCTAssertEqual(calls.reasons, [.noSession], "the recovery's own generation is never taken for a sibling's `403`")
+        XCTAssertNil(calls.ended.state(Self.userId))
+        XCTAssertEqual(try PersistedMatrixSession.decodeVaultData(XCTUnwrap(calls.saved)).accessToken, "mat_rotated")
+
+        // The next untapped poll reuses the rotated session.
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders,
+                                         chunks: [Data(#"{"next_batch":"s3","rooms":{"join":{}}}"#.utf8)]))
+        _ = try await transport.syncRoom(roomId: "!room:atelier.kodera.test", since: "s2", allowsSignInPrompt: false)
+        XCTAssertEqual(URLProtocolFixture.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer mat_rotated")
+        XCTAssertEqual(calls.reasons, [.noSession])
     }
 }
 
