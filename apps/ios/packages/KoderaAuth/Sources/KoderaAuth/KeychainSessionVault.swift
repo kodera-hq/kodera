@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import KoderaDomain
+import KoderaClient
 
 /// The authenticated account selects the KDV2 slot. Organisation and local device ID are used
 /// only to authenticate an existing KDV1 item during migration.
@@ -21,6 +22,10 @@ public struct KeychainSessionVault: Sendable {
     static let service = legacyService + ".v2"
     let keyStore, sealedStore: any TokenStore
     let item: @Sendable (String) -> any TokenStore
+    private let retirement: SignOutIntentStore
+    private let issuerItems: @Sendable () throws -> [String]
+    private static let replays = SignOutClaims()
+    private static let exchangeReceipts = IssuedExchangeReceipts()
     private let retireLegacy: @Sendable () throws -> Void
     private let wipeItems: @Sendable () throws -> Void
     /// Hosted tests only: told as a seal starts, before it waits for the lock.
@@ -33,6 +38,8 @@ public struct KeychainSessionVault: Sendable {
         sealedStore = KeychainTokenStore(service: Self.legacyService, account: "kdv1-sealed")
         item = { KeychainTokenStore(service: Self.service, account: $0) }
         wipeItems = { try KeychainTokenStore.wipeService(Self.service) }
+        issuerItems = { try KeychainTokenStore.accounts(in: Self.service).filter { !$0.hasPrefix("key-") } }
+        retirement = SignOutIntentStore()
         willSeal = nil
         // Both KDV1 items have this dedicated service. Delete the pair in one Keychain operation.
         retireLegacy = { try KeychainTokenStore.wipeService(Self.legacyService) }
@@ -41,7 +48,8 @@ public struct KeychainSessionVault: Sendable {
     /// Isolated item namespace for previews and hosted tests.
     public init(keyStore: any TokenStore, sealedStore: any TokenStore) {
         let items = MemoryVaultItems()
-        self.init(keyStore: keyStore, sealedStore: sealedStore, item: items.item, wipeItems: items.wipe)
+        self.init(keyStore: keyStore, sealedStore: sealedStore, item: items.item, wipeItems: items.wipe,
+                  issuerItems: items.issuerNames)
     }
 
     /// Previews and hosted tests whose items the caller provides (a hosted test makes one Keychain write fail).
@@ -54,12 +62,15 @@ public struct KeychainSessionVault: Sendable {
 
     init(keyStore: any TokenStore, sealedStore: any TokenStore,
          item: @escaping @Sendable (String) -> any TokenStore, wipeItems: @escaping @Sendable () throws -> Void,
-         willSeal: (@Sendable () -> Void)? = nil) {
+         willSeal: (@Sendable () -> Void)? = nil, issuerItems: @escaping @Sendable () throws -> [String] = { [] },
+         retirement: SignOutIntentStore = SignOutIntentStore(key: InMemoryTokenStore(), sealed: InMemoryTokenStore())) {
         self.keyStore = keyStore
         self.sealedStore = sealedStore
         self.item = item
         self.wipeItems = wipeItems
         self.willSeal = willSeal
+        self.issuerItems = issuerItems
+        self.retirement = retirement
         // Independently injected stores have no atomic multi-item delete. Retire the
         // ciphertext and keep the old test key until wipe.
         self.retireLegacy = { try sealedStore.wipe() }
@@ -169,17 +180,24 @@ public struct KeychainSessionVault: Sendable {
     /// lock right after a successful write, before any other seal, removal or wipe can run: what it records
     /// (an ended account's recovery) is in place before the next caller asks its own `isActive`.
     public func sealIfActive(_ data: Data, binding: SessionVaultBinding, isActive: () -> Bool,
-                             onSaved: () -> Void = {}) throws -> Bool {
+                             onSaved: () -> Void = {}, issuedAt: Date = Date()) throws -> Bool {
         willSeal?()
         return try Self.gate.withLock {
             guard isActive() else { return false }
-            var record = try MatrixSessionRecord.fromPersistedSession(data, account: binding.account, issuedAtMs: Self.nowMs)
+            var record = try MatrixSessionRecord.fromPersistedSession(data, account: binding.account, issuedAtMs: UInt64(max(0, issuedAt.timeIntervalSince1970 * 1000)))
+            let journal = try retirement.read()
+            guard !journal.refuses(binding) else { return false }
             var (entry, key) = try prepare(binding)
+            let target = Self.signOutTarget(binding.issuer, binding.account, record.homeserverOrigin)
+            let exchanged = journal.admissions.contains {
+                $0.target == target && $0.installationId == entry.installationId
+                    && (KeychainSessionVault.exchangeReceipts.token(for: $0.id) ?? $0.issuedToken) == record.accessToken
+            }
             if let prior = entry.sessions[binding.account].flatMap({ try? Self.record($0, binding, key) }),
                prior.deviceId == record.deviceId {
                 record = try MatrixSessionRecord(role: record.role, homeserverOrigin: record.homeserverOrigin,
                     deviceId: record.deviceId, accessToken: record.accessToken, refreshToken: record.refreshToken,
-                    issuedAtMs: prior.issuedAtMs, pusherIds: Set(prior.pusherIds))
+                    issuedAtMs: exchanged ? record.issuedAtMs : prior.issuedAtMs, pusherIds: Set(prior.pusherIds))
             }
             let sealed = try Kdv2SessionVaultCodec.seal(record.encoded(), issuer: binding.issuer, account: binding.account, key: key)
             try entry.insert(sealed, for: binding.account)
@@ -188,7 +206,299 @@ public struct KeychainSessionVault: Sendable {
             guard isActive() else { return false }
             try item(Self.accountName(binding.issuer)).save(entry.encoded())
             onSaved()
+            if exchanged {
+                // Commit the row first. If this cleanup is interrupted, retirement can still recover both.
+                try? clearSealedAdmission(binding, record: record, installationId: entry.installationId)
+            }
             return true
+        }
+    }
+
+    /// Reads the bound row without minting an installation ID, migrating a legacy slot or adopting another tenant.
+    public func existingSession(_ binding: SessionVaultBinding) throws -> MatrixSessionRecord? {
+        try Self.gate.withLock {
+            let name = Self.accountName(binding.issuer)
+            guard let stored = try item(name).load() else { return nil }
+            let entry = try IssuerVaultEntry.decode(stored)
+            guard entry.issuer == binding.issuer, let sealed = entry.sessions[binding.account] else { return nil }
+            return try Self.record(sealed, binding, key(for: name, create: false))
+        }
+    }
+
+    private func remember(_ binding: SessionVaultBinding, in journal: inout SignOutIntentStore.Journal) {
+        let workspace = SignOutIntentStore.Workspace(binding)
+        if !journal.workspaces.contains(workspace) { journal.workspaces.append(workspace) }
+    }
+
+    public func rememberWorkspace(_ binding: SessionVaultBinding, fence: SessionFence) throws {
+        try Self.gate.withLock {
+            guard !fence.isInvalidated else { throw CancellationError() }
+            var journal = try retirement.read()
+            guard !journal.refuses(binding) else { throw MatrixClientFailure.signedOut }
+            let count = journal.workspaces.count
+            remember(binding, in: &journal)
+            if journal.workspaces.count != count { try retirement.save(journal) }
+        }
+    }
+
+    public func knownWorkspaces(issuer: String) throws -> [SessionVaultBinding] {
+        try Self.gate.withLock {
+            try retirement.read().workspaces.filter { $0.issuer == issuer }.compactMap(\.binding)
+        }
+    }
+
+    public func hasPendingLocalRetirement() throws -> Bool {
+        try Self.gate.withLock { try !retirement.read().workspaceWipes.isEmpty }
+    }
+
+    public func workspaceIsRetired(issuer: String, subject: String, organisationId: String) throws -> Bool {
+        try Self.gate.withLock {
+            let journal = try retirement.read()
+            return (journal.closedWorkspaces + journal.workspaceWipes).contains {
+                $0.issuer == issuer && $0.organisationId == organisationId && $0.userId == "@\(subject):\($0.serverName)"
+            }
+        }
+    }
+
+    public func reopenWorkspace(issuer: String, subject: String, organisationId: String) throws {
+        try Self.gate.withLock {
+            var journal = try retirement.read()
+            guard !journal.intents.contains(where: { $0.target.issuer == issuer }),
+                  !journal.workspaceWipes.contains(where: { $0.issuer == issuer }) else { return }
+            let count = journal.closedWorkspaces.count
+            journal.closedWorkspaces.removeAll {
+                $0.issuer == issuer && $0.organisationId == organisationId && $0.userId == "@\(subject):\($0.serverName)"
+            }
+            if journal.closedWorkspaces.count != count { try retirement.save(journal) }
+        }
+    }
+
+    public func finishPendingWorkspaceRetirements() throws {
+        let workspaces = try Self.gate.withLock { try retirement.read().workspaceWipes.compactMap(\.binding) }
+        for workspace in workspaces {
+            try retireSessions(issuer: workspace.issuer, workspace: workspace, legacy: workspace, resuming: true) {}
+        }
+    }
+
+    public func pendingSignOuts() throws -> [MatrixSignOutIntent] {
+        try Self.gate.withLock { try retirement.read().intents }
+    }
+
+    func claimSignOut(_ intent: MatrixSignOutIntent) -> Bool {
+        Self.gate.withLock {
+            guard let journal = try? retirement.read(), journal.intents.contains(intent),
+                  !journal.workspaceWipes.contains(where: { $0.issuer == intent.target.issuer }) else { return false }
+            guard !Self.replays.values.values.contains(intent.target.issuer) else { return false }
+            Self.replays.values[intent.id] = intent.target.issuer
+            return true
+        }
+    }
+
+    func releaseSignOut(_ intent: MatrixSignOutIntent) {
+        Self.gate.withLock { _ = Self.replays.values.removeValue(forKey: intent.id) }
+    }
+
+    @discardableResult
+    func changeSignOut(_ old: MatrixSignOutIntent, to updated: MatrixSignOutIntent?, installationEnded: Bool = false) throws -> Bool {
+        try Self.gate.withLock {
+            var journal = try retirement.read()
+            guard let index = journal.intents.firstIndex(of: old) else { return false }
+            if let updated {
+                journal.intents[index] = updated
+            } else if installationEnded {
+                journal.intents.removeAll { $0.target == old.target && $0.installationId == old.installationId }
+            } else {
+                journal.intents.remove(at: index)
+            }
+            try retirement.save(journal)
+            return true
+        }
+    }
+
+    private static func signOutTarget(_ issuer: String, _ account: VaultAccount, _ origin: String) -> MatrixSignOutTarget? {
+        let suffix = ":" + account.serverName
+        guard account.userId.hasPrefix("@"), account.userId.hasSuffix(suffix) else { return nil }
+        return MatrixSignOutTarget(issuer: issuer, subject: String(account.userId.dropFirst().dropLast(suffix.count)),
+                                   homeserverOrigin: origin, serverName: account.serverName)
+    }
+
+    /// The caller resumes its HTTP task inside this transaction. Retirement can either fence the send,
+    /// or see its durable admission when it runs. The gate is released immediately after task resumption.
+    func submitExchange(_ id: UUID, binding: SessionVaultBinding, endpoint: MatrixSessionExchangeEndpoint,
+                        installationId: String, fence: SessionFence, resume: () -> Void) throws {
+        try Self.gate.withLock {
+            try fence.checkActive()
+            guard !Task.isCancelled,
+                  endpoint.serverName == binding.account.serverName,
+                  let target = Self.signOutTarget(binding.issuer, binding.account, endpoint.origin),
+                  let data = try item(Self.accountName(binding.issuer)).load(),
+                  try IssuerVaultEntry.decode(data).installationId == installationId else {
+                throw MatrixClientFailure.signedOut
+            }
+            var journal = try retirement.read()
+            guard !journal.refuses(binding),
+                  !journal.intents.contains(where: { $0.target.issuer == binding.issuer }),
+                  !journal.workspaceWipes.contains(where: { $0.issuer == binding.issuer }),
+                  !Self.replays.values.values.contains(binding.issuer) else {
+                throw MatrixClientFailure.serviceUnavailable
+            }
+            if !journal.admissions.contains(where: { $0.id == id }) {
+                journal.admissions.append(ExchangeAdmission(id: id, target: target,
+                    organisationId: binding.organisationId, installationId: installationId))
+                remember(binding, in: &journal)
+                try retirement.save(journal)
+            }
+            try fence.checkActive()
+            resume()
+        }
+    }
+
+    /// Success can reach the caller while a different vault operation owns the storage gate.
+    /// The pending admission survives a crash before either the receipt or the session is sealed.
+    func recordIssuedExchange(_ id: UUID, token: String) {
+        KeychainSessionVault.exchangeReceipts.keep(token, for: id)
+        Task.detached {
+            self.recordExchangeAnswer(id, nonIssuing: false, issuedToken: token)
+            KeychainSessionVault.exchangeReceipts.remove(id)
+        }
+    }
+
+    func recordExchangeAnswer(_ id: UUID, nonIssuing: Bool, issuedToken: String? = nil) {
+        try? Self.gate.withLock {
+            var journal = try retirement.read()
+            if let index = journal.admissions.firstIndex(where: { $0.id == id }) {
+                if nonIssuing { journal.admissions.remove(at: index) }
+                else if let issuedToken { journal.admissions[index].issuedToken = issuedToken }
+                else { return }
+            } else if let index = journal.intents.firstIndex(where: { $0.id == id }) {
+                // Retirement won the race with the HTTP receipt. Keep the receipt on its own
+                // intent, where it can be used if the realm route is no longer available.
+                if nonIssuing { journal.intents.remove(at: index) }
+                else if let issuedToken { journal.intents[index].accessToken = issuedToken }
+                else { return }
+            } else { return }
+            try retirement.save(journal)
+        }
+    }
+
+    private func clearSealedAdmission(_ binding: SessionVaultBinding, record: MatrixSessionRecord, installationId: String?) throws {
+        var journal = try retirement.read()
+        let count = journal.admissions.count
+        let target = Self.signOutTarget(binding.issuer, binding.account, record.homeserverOrigin)
+        journal.admissions.removeAll {
+            $0.target == target && $0.installationId == installationId
+                && (KeychainSessionVault.exchangeReceipts.token(for: $0.id) ?? $0.issuedToken) == record.accessToken
+        }
+        if journal.admissions.count != count { try retirement.save(journal) }
+    }
+
+    /// Seals every recoverable session and in-flight admission before deleting any row. A failed
+    /// Keychain read aborts retirement. Authentication failure for an individual row skips that row.
+    public func retireSessions(issuer: String?, workspace: SessionVaultBinding? = nil,
+                               legacy: SessionVaultBinding? = nil, invalidating retire: () -> Void) throws {
+        if let workspace, let issuer, workspace.issuer != issuer { throw KoderaMobileFfiError.invalidInput }
+        try retireSessions(issuer: workspace?.issuer ?? issuer, workspace: workspace, legacy: legacy,
+                           resuming: false, invalidating: retire)
+    }
+
+    private func retireSessions(issuer: String?, workspace: SessionVaultBinding?, legacy: SessionVaultBinding?,
+                                resuming: Bool, invalidating retire: () -> Void) throws {
+        try Self.gate.withLock {
+            retire()
+            var journal = try retirement.read()
+            let workspaceItem = workspace.map(SignOutIntentStore.Workspace.init)
+            if let workspaceItem {
+                if resuming, !journal.workspaceWipes.contains(workspaceItem) { return }
+                if !journal.workspaceWipes.contains(workspaceItem) { journal.workspaceWipes.append(workspaceItem) }
+            }
+            let bindings = journal.workspaces.compactMap(\.binding) + [legacy, workspace].compactMap { $0 }
+            let names: Set<String>
+            if let issuer { names = [Self.accountName(issuer)] }
+            else { names = try Set(issuerItems() + bindings.map { Self.accountName($0.issuer) }) }
+
+            func matches(_ rowIssuer: String, _ account: VaultAccount) -> Bool {
+                (issuer == nil || issuer == rowIssuer) && (workspace == nil || workspace?.account == account)
+            }
+            var removals: [(String, IssuerVaultEntry)] = []
+            for name in names {
+                guard let data = try item(name).load(), let entry = try? IssuerVaultEntry.decode(data),
+                      Self.accountName(entry.issuer) == name else { continue }
+                let keyData = try item("key-" + name).load()
+                var remaining = entry
+                for (account, sealed) in entry.sessions where matches(entry.issuer, account) {
+                    remaining.remove(account)
+                    guard let keyData,
+                          let plaintext = try? Kdv2SessionVaultCodec.open(sealed, issuer: entry.issuer, account: account, key: keyData),
+                          let record = try? MatrixSessionRecord.decode(plaintext),
+                          let target = Self.signOutTarget(entry.issuer, account, record.homeserverOrigin) else { continue }
+                    let organisationId = workspace?.organisationId
+                        ?? bindings.last { $0.issuer == entry.issuer && $0.account == account }?.organisationId
+                    let installationId = MatrixSessionExchangeEndpoint.isExchangedDevice(record.deviceId)
+                        ? entry.installationId : nil
+                    journal.keep(MatrixSignOutIntent(id: UUID(), target: target, organisationId: organisationId,
+                                                     installationId: installationId, accessToken: record.accessToken))
+                }
+                removals.append((name, remaining))
+            }
+
+            var matchedLegacy = false
+            let legacyCiphertext = try sealedStore.load()
+            if let ciphertext = legacyCiphertext, let legacyKey = try keyStore.load() {
+                for binding in bindings where matches(binding.issuer, binding.account) {
+                    guard let data = try? Kdv1SessionVaultCodec.open(organisationId: binding.organisationId,
+                        deviceId: binding.deviceId, keyData: legacyKey, sealed: ciphertext),
+                          let session = try? PersistedMatrixSession.decodeVaultData(data),
+                          session.serverName == binding.account.serverName, session.userId == binding.account.userId,
+                          let target = Self.signOutTarget(binding.issuer, binding.account, session.homeserverOrigin) else { continue }
+                    journal.keep(MatrixSignOutIntent(id: UUID(), target: target, organisationId: binding.organisationId,
+                                                     installationId: nil, accessToken: session.accessToken))
+                    matchedLegacy = true
+                    break
+                }
+            }
+
+            let retiringAdmissions = journal.admissions.filter { admission in
+                guard issuer == nil || admission.target.issuer == issuer else { return false }
+                guard let workspace else { return true }
+                return admission.target.serverName == workspace.account.serverName
+                    && admission.target.subject == Self.signOutTarget(workspace.issuer, workspace.account,
+                                                                       admission.target.homeserverOrigin)?.subject
+            }
+            let retiringIDs = Set(retiringAdmissions.map(\.id))
+            journal.admissions.removeAll { retiringIDs.contains($0.id) }
+            for admission in retiringAdmissions {
+                journal.keep(MatrixSignOutIntent(id: admission.id, target: admission.target, organisationId: admission.organisationId,
+                    installationId: admission.installationId,
+                    accessToken: KeychainSessionVault.exchangeReceipts.token(for: admission.id) ?? admission.issuedToken))
+            }
+            journal.workspaces.removeAll {
+                guard issuer == nil || $0.issuer == issuer else { return false }
+                return workspace == nil || $0.organisationId == workspace?.organisationId
+            }
+            try retirement.save(journal)
+            if let workspace {
+                for (name, entry) in removals where entry.issuer == workspace.issuer {
+                    try item(name).save(entry.encoded())
+                }
+            } else if let issuer {
+                let name = Self.accountName(issuer)
+                try item(name).wipe()
+                try item("key-" + name).wipe()
+            } else {
+                try wipeItems()
+            }
+            if matchedLegacy { try retireLegacy() }
+            if workspace == nil, matchedLegacy || legacyCiphertext == nil { try keyStore.wipe() }
+            let count = journal.workspaceWipes.count + journal.closedWorkspaces.count
+            if let workspaceItem {
+                journal.workspaceWipes.removeAll { $0 == workspaceItem }
+                if !journal.closedWorkspaces.contains(workspaceItem) { journal.closedWorkspaces.append(workspaceItem) }
+                try retirement.save(journal)
+            } else {
+                journal.workspaceWipes.removeAll { issuer == nil || $0.issuer == issuer }
+                journal.closedWorkspaces.removeAll { issuer == nil || $0.issuer == issuer }
+                if count != journal.workspaceWipes.count + journal.closedWorkspaces.count { try retirement.save(journal) }
+            }
         }
     }
 
@@ -237,19 +547,20 @@ public struct KeychainSessionVault: Sendable {
     public func wipe() throws { try retireAndWipe {} }
 
     public func retireAndWipe(issuer: String? = nil, _ retire: () -> Void) throws {
-        try Self.gate.withLock {
-            retire()
-            if let issuer {
-                let name = Self.accountName(issuer)
-                try item(name).wipe()
-                try item("key-" + name).wipe()
-            } else {
+        if let issuer {
+            try retireSessions(issuer: issuer, invalidating: retire)
+        } else {
+            // First launch discards the previous installation's vault. Pending remote retirements
+            // have their own journal and survive the wipe.
+            try Self.gate.withLock {
+                retire()
                 try wipeItems()
+                try sealedStore.wipe()
+                try keyStore.wipe()
             }
-            try sealedStore.wipe()
-            try keyStore.wipe()
         }
     }
+
 }
 
 private final class MemoryVaultItems: @unchecked Sendable {
@@ -261,5 +572,21 @@ private final class MemoryVaultItems: @unchecked Sendable {
         stores[name] = store
         return store
     }
+    func issuerNames() -> [String] { stores.keys.filter { !$0.hasPrefix("key-") } }
     func wipe() { stores.removeAll() }
+}
+
+/// Accessed only under KeychainSessionVault's gate.
+private final class SignOutClaims: @unchecked Sendable {
+    var values: [UUID: String] = [:]
+}
+
+
+/// A response can reach its seal callback without first waiting for the vault's storage gate.
+private final class IssuedExchangeReceipts: @unchecked Sendable {
+    private let lock = NSLock()
+    private var tokens: [UUID: String] = [:]
+    func keep(_ token: String, for id: UUID) { lock.withLock { tokens[id] = token } }
+    func token(for id: UUID) -> String? { lock.withLock { tokens[id] } }
+    func remove(_ id: UUID) { lock.withLock { _ = tokens.removeValue(forKey: id) } }
 }

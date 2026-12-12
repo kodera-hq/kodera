@@ -502,7 +502,8 @@ final class Wave5ParitySurfaceTests: XCTestCase {
                 }
             },
             matrixProtocolClass: R2CoreProtocol.self,
-            fetchWorkspace: { _ in .loaded(injectedWorkspace) }
+            fetchWorkspace: { _ in .loaded(injectedWorkspace) },
+            matrixSessionExchange: .init(isEnabled: false, interactiveFallbackAvailable: false)
         )
 
         addTeardownBlock { await model.stopObservingSessionEnds() }

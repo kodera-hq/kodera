@@ -33,6 +33,12 @@ public actor KoderaSignInService: SignInService {
     /// How long a sign-in waits for a sign-out's revocation still in flight. Longer than the revocation
     /// request's whole-exchange limit, so the browser never opens while that request is still live.
     public static let revocationWaitLimit: Duration = .seconds(15)
+    private struct RetiringGrant {
+        var grant: StoredGrant
+        let admitted: AdmittedIssuer
+    }
+
+    private var retiringGrants: [UInt64: RetiringGrant] = [:]
     private var grant: StoredGrant?
     private var admitted: AdmittedIssuer?
     /// Bumped on every sign-in and sign-out, so a refresh that finishes afterwards cannot resurrect state.
@@ -143,6 +149,7 @@ public actor KoderaSignInService: SignInService {
             lastEnded = running
             running = nil
         }
+        for owner in retiringGrants.keys.sorted() { await revokeDetached(owner) }
         if let (held, heldIssuer) = dropHeld() { revoke(held, heldIssuer) }
         if let revocation {
             awaitingRevocation += 1
@@ -296,10 +303,89 @@ public actor KoderaSignInService: SignInService {
         return idToken
     }
 
-    private func refreshed(forceRefresh: Bool) async throws(AccessTokenFailure) -> (FreshToken, UInt64) {
+    /// One forced refresh of the live grant, checked both before and after the network round trip.
+    public func signOutIDToken(issuer: String, subject: String) async throws(AccessTokenFailure) -> String {
+        guard admitted?.issuer == issuer, let grant,
+              backend.authenticatedSubject(for: grant) == subject else { throw .signedOut }
+        let owner = generation
+        let (fresh, refreshedOwner) = try await refreshed(forceRefresh: true, owner: owner)
+        guard generation == owner, refreshedOwner == owner,
+              backend.authenticatedSubject(for: fresh.grant) == subject else { throw .signedOut }
+        guard let token = fresh.takeIDToken() else { throw .unavailable }
+        return token
+    }
+
+    /// Register the old owner before publishing signed-out. A cold read failure is distinct from an empty
+    /// store: leave the persisted grant for another attempt. The caller has already fenced Matrix writes.
+    public func detachForSignOut(issuer: String) throws -> DetachedRealmGrant? {
+        let held: (StoredGrant, AdmittedIssuer)?
+        if let grant, let admitted {
+            guard admitted.issuer == issuer else { return nil }
+            held = (grant, admitted)
+        } else if let data = try store.load(),
+                  let envelope = try? JSONDecoder().decode(Envelope.self, from: data), envelope.version == 1 {
+            guard envelope.issuer == issuer else { return nil }
+            if let admitted = try? configuration.admit(envelope.issuer) {
+                held = (StoredGrant(issuer: issuer, archive: envelope.state), admitted)
+            } else { held = nil }
+        } else { held = nil }
+        let owner = generation
+        if let (grant, admitted) = held {
+            retiringGrants[owner] = RetiringGrant(grant: grant, admitted: admitted)
+        }
+        let wiped = wipeLocal(.explicitSignOut, endingStoredCopy: held != nil)
+        if held != nil {
+            return DetachedRealmGrant(service: self, owner: owner, issuer: issuer, wiped: wiped)
+        }
+        guard wiped else { throw SessionNotWiped() }
+        return nil
+    }
+
+    public func wipeDetachedCopy(issuer: String) throws {
+        if let admitted, admitted.issuer != issuer { return }
+        guard grant == nil else { throw SessionNotWiped() }
+        try store.wipe()
+        unwiped = false
+    }
+
+    fileprivate func detachedHasSubject(_ owner: UInt64, subject: String) -> Bool {
+        guard let retired = retiringGrants[owner] else { return false }
+        return backend.authenticatedSubject(for: retired.grant) == subject
+    }
+
+    fileprivate func refreshDetached(_ owner: UInt64, subject: String?, force: Bool)
+        async throws(AccessTokenFailure) -> FreshToken {
         await acquire()
         defer { release() }
-        guard let grant else { throw .signedOut }
+        guard let retired = retiringGrants[owner],
+              subject == nil || backend.authenticatedSubject(for: retired.grant) == subject else { throw .signedOut }
+        let fresh: FreshToken
+        do { fresh = try await backend.freshAccessToken(grant: retired.grant, forceRefresh: force) }
+        catch {
+            switch error {
+            case .unavailable, .cancelled: throw .unavailable
+            case .refused, .protocolViolation: throw .signedOut
+            }
+        }
+        retiringGrants[owner]?.grant = fresh.grant
+        guard subject == nil || backend.authenticatedSubject(for: fresh.grant) == subject else { throw .signedOut }
+        return fresh
+    }
+
+    fileprivate func revokeDetached(_ owner: UInt64) async {
+        // Wait for the refresh slot before taking the grant. In-flight live or detached refreshes can
+        // finish rotating it, and revocation always receives that successor.
+        await acquire()
+        let retired = retiringGrants.removeValue(forKey: owner)
+        let task = retired.map { revoke($0.grant, $0.admitted) }
+        release()
+        await task?.value
+    }
+
+    private func refreshed(forceRefresh: Bool, owner: UInt64? = nil) async throws(AccessTokenFailure) -> (FreshToken, UInt64) {
+        await acquire()
+        defer { release() }
+        guard let grant, owner == nil || owner == generation else { throw .signedOut }
         let started = generation
         let fresh: FreshToken
         do { fresh = try await backend.freshAccessToken(grant: grant, forceRefresh: forceRefresh) }
@@ -311,7 +397,10 @@ public actor KoderaSignInService: SignInService {
                 throw .signedOut
             }
         }
-        guard generation == started else { throw .signedOut }
+        guard generation == started else {
+            retiringGrants[started]?.grant = fresh.grant
+            throw .signedOut
+        }
         if fresh.grant != grant {
             do { try persist(fresh.grant) }
             catch {
@@ -480,4 +569,31 @@ private final class Latch: @unchecked Sendable {
         }
         waiting?.resume()
     }
+}
+
+/// The detached owner only authorizes retirement I/O. It cannot restore or replace the live account.
+public struct DetachedRealmGrant: AccessTokenProvider {
+    fileprivate let service: KoderaSignInService
+    fileprivate let owner: UInt64
+    public let issuer: String
+    public let wiped: Bool
+
+    public func hasSubject(_ subject: String) async -> Bool {
+        await service.detachedHasSubject(owner, subject: subject)
+    }
+
+    public func idToken(subject: String) async throws(AccessTokenFailure) -> String {
+        let fresh = try await service.refreshDetached(owner, subject: subject, force: true)
+        guard let token = fresh.takeIDToken() else { throw .unavailable }
+        return token
+    }
+
+    public func accessToken(forceRefresh: Bool) async throws(AccessTokenFailure) -> AccessToken {
+        let fresh = try await service.refreshDetached(owner, subject: nil, force: forceRefresh)
+        return AccessToken(value: fresh.accessToken, session: owner)
+    }
+
+    public func endSessionLocally(servedBy session: UInt64) async throws(SessionNotWiped) {}
+    public func signOut() async throws(SessionNotWiped) { await revoke() }
+    public func revoke() async { await service.revokeDetached(owner) }
 }

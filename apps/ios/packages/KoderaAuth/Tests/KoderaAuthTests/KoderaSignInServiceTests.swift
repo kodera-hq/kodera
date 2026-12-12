@@ -969,3 +969,72 @@ extension KoderaSignInServiceTests {
         XCTAssertEqual(store.saves, 1)
     }
 }
+
+extension KoderaSignInServiceTests {
+    func testColdRetirementRefusesAKeychainReadFailure() async throws {
+        let backend = FakeBackend(authorize: .success(Self.grant))
+        let service = KoderaSignInService(configuration: try configuration(), store: FailingStore(), backend: backend)
+        do {
+            _ = try await service.detachForSignOut(issuer: Self.issuer)
+            XCTFail("a read failure must not look like there is no realm grant")
+        } catch {
+            XCTAssertTrue(error is TokenStoreFailure)
+        }
+        let calls = await backend.calls
+        XCTAssertTrue(calls.isEmpty)
+    }
+
+    func testReplacementRevokesTheDetachedRefreshSuccessorBeforeAuthorizing() async throws {
+        let entered = expectation(description: "detached refresh entered")
+        let issuer = Self.issuer
+        let backend = RetirementRotationBackend(issuer: issuer, entered: entered)
+        let service = KoderaSignInService(configuration: try configuration(), store: InMemoryTokenStore(), backend: backend)
+        _ = try await service.signIn(issuer: issuer)
+        let detached = try await service.detachForSignOut(issuer: issuer)
+        let owner = try XCTUnwrap(detached)
+        let refreshing = Task { try await owner.idToken(subject: "alice") }
+        await fulfillment(of: [entered], timeout: 2)
+        let replacement = Task { try await service.signIn(issuer: issuer) }
+        await backend.finishRefresh()
+        _ = try await refreshing.value
+        _ = try await replacement.value
+        let events = await backend.events
+        XCTAssertEqual(events, ["authorize", "refresh", "revoke-successor", "authorize"])
+    }
+}
+
+private actor RetirementRotationBackend: AuthorizationBackend {
+    let issuer: String
+    let entered: XCTestExpectation
+    private var gate: CheckedContinuation<Void, Never>?
+    private(set) var events: [String] = []
+
+    init(issuer: String, entered: XCTestExpectation) {
+        self.issuer = issuer
+        self.entered = entered
+    }
+
+    func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) async throws(BackendFailure) -> StoredGrant {
+        events.append("authorize")
+        return StoredGrant(issuer: self.issuer, archive: Data("original".utf8), subject: "alice")
+    }
+
+    func freshAccessToken(grant: StoredGrant, forceRefresh: Bool) async throws(BackendFailure) -> FreshToken {
+        events.append("refresh")
+        await withCheckedContinuation {
+            gate = $0
+            entered.fulfill()
+        }
+        let successor = StoredGrant(issuer: issuer, archive: Data("successor".utf8), subject: "alice")
+        return FreshToken(accessToken: "fixture-access", grant: successor, idToken: "fixture-id")
+    }
+
+    func revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) async {
+        events.append("revoke-" + String(decoding: grant.archive, as: UTF8.self))
+    }
+
+    func finishRefresh() {
+        gate?.resume()
+        gate = nil
+    }
+}

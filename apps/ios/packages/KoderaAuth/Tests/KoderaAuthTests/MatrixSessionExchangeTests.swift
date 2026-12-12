@@ -53,9 +53,9 @@ final class MatrixSessionExchangeTests: XCTestCase {
 
     // MARK: The switch
 
-    func testTheSwitchIsCompiledOffAndProductionNeverExchanges() async throws {
-        XCTAssertFalse(MatrixSessionExchangeSwitch.isCompiledOn)
-        XCTAssertFalse(MatrixSessionExchangeWiring.production.isEnabled)
+    func testProductionEnablesExchangeAndTheDarkSwitchSendsNothing() async throws {
+        XCTAssertTrue(MatrixSessionExchangeSwitch.isCompiledOn)
+        XCTAssertTrue(MatrixSessionExchangeWiring.production.isEnabled)
         XCTAssertFalse(MatrixSessionExchangeWiring.production.interactiveFallbackAvailable)
         let tokens = FakeIDTokens(), lookups = SleepLog()
         ExchangeFixture.install([Self.json(200, Self.sessionJSON)])
@@ -64,9 +64,9 @@ final class MatrixSessionExchangeTests: XCTestCase {
         switch off { case .none: break; case .some: XCTFail("the switch is off") }
         let advertised = TenantExchangeLookup.advertised(try endpoint())
         let production = MatrixSessionExchangeWiring.production.makeExchanger(
-            lookup: { _ in lookups.record(.zero); return advertised }, installationId: { Self.installationId },
+            lookup: { _ in lookups.record(.zero); return advertised }, installationId: { MatrixSessionExchangeTests.installationId },
             idTokens: tokens, fence: SessionFence(), loopback: .refuse, protocolClass: ExchangeFixture.self)
-        switch production { case .none: break; case .some: XCTFail("production is compiled off") }
+        switch production { case .some: break; case .none: XCTFail("production enables exchange") }
         XCTAssertTrue(lookups.values.isEmpty)
         do { let observed = await tokens.issued; XCTAssertEqual(observed, 0) }
         XCTAssertTrue(ExchangeFixture.requests.isEmpty)

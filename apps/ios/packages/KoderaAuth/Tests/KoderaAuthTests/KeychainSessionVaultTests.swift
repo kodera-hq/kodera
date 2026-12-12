@@ -395,3 +395,33 @@ private final class FaultStore: TokenStore, @unchecked Sendable {
         data = nil
     }
 }
+
+extension KeychainSessionVaultTests {
+    func testRetirementSkipsACorruptRowAndKeepsANonmatchingLegacySlot() throws {
+        let a = try binding()
+        let b = try binding(a.issuer, "b.example.test", org: "00000000-0000-4000-8000-000000000002")
+        let c = try binding("https://other.example.test", "c.example.test", org: "00000000-0000-4000-8000-000000000003")
+        let key = Data(repeating: 3, count: 32)
+        let old = try Kdv1SessionVaultCodec.seal(organisationId: c.organisationId, deviceId: c.deviceId,
+            keyData: key, plaintext: payload(c, token: "legacy-c"))
+        let legacy = InMemoryTokenStore(old)
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(key), sealedStore: legacy)
+        XCTAssertTrue(try vault.sealIfActive(payload(a, token: "token-a"), binding: a) { true })
+        XCTAssertTrue(try vault.sealIfActive(payload(b, token: "token-b"), binding: b) { true })
+        let entryStore = vault.item(KeychainSessionVault.accountName(a.issuer))
+        var entry = try IssuerVaultEntry.decode(XCTUnwrap(entryStore.load()))
+        var corrupt = try XCTUnwrap(entry.sessions[a.account])
+        corrupt[corrupt.index(before: corrupt.endIndex)] ^= 1
+        try entry.insert(corrupt, for: a.account)
+        try entryStore.save(entry.encoded())
+
+        try vault.retireSessions(issuer: a.issuer, legacy: a) {}
+        XCTAssertNil(try vault.existingSession(b))
+        XCTAssertEqual(try vault.pendingSignOuts().map(\.accessToken), ["token-b"])
+        XCTAssertEqual(try legacy.load(), old)
+
+        try vault.retireSessions(issuer: nil, legacy: c) {}
+        XCTAssertNil(try legacy.load())
+        XCTAssertEqual(Set(try vault.pendingSignOuts().compactMap(\.accessToken)), ["token-b", "legacy-c"])
+    }
+}

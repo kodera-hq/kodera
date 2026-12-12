@@ -74,6 +74,19 @@ public struct KeychainTokenStore: TokenStore {
         guard added == errSecSuccess else { throw .keychain(added) }
     }
 
+    static func accounts(in service: String) throws(TokenStoreFailure) -> [String] {
+        var request = Self(service: service).query
+        request.removeValue(forKey: kSecAttrAccount as String)
+        request[kSecReturnAttributes as String] = true
+        request[kSecMatchLimit as String] = kSecMatchLimitAll
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(request as CFDictionary, &result)
+        if status == errSecItemNotFound { return [] }
+        guard status == errSecSuccess else { throw .keychain(status) }
+        guard let rows = result as? [[String: Any]] else { throw .keychain(errSecDecode) }
+        return rows.compactMap { $0[kSecAttrAccount as String] as? String }
+    }
+
     static func wipeService(_ service: String) throws(TokenStoreFailure) {
         var request = Self(service: service).query
         request.removeValue(forKey: kSecAttrAccount as String)

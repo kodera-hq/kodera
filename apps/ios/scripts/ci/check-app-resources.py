@@ -736,8 +736,10 @@ def findings(root):
     for key in FORBIDDEN_PLIST_KEYS:
         if key in info:
             errors.append(f"Info.plist declares {key}, a capability this app has not qualified")
-    if info.get("UIBackgroundModes") != ["audio", "voip"]:
-        errors.append("Info.plist must declare exactly audio and voip background modes")
+    if info.get("UIBackgroundModes") != ["audio", "fetch", "voip"]:
+        errors.append("Info.plist must declare exactly audio, fetch and voip background modes")
+    if info.get("BGTaskSchedulerPermittedIdentifiers") != ["io.kodera.app.matrix-reexchange"]:
+        errors.append("Info.plist must declare exactly the session renewal background identifier")
     if info.get("NSBonjourServices") != ["_kodera-prox._udp"]:
         errors.append("Info.plist must declare only the foreground proximity Bonjour service")
     for key in info:

@@ -1142,3 +1142,30 @@ private final class CounterBox: @unchecked Sendable {
     var value: Int { lock.withLock { count } }
     func increment() { lock.withLock { count += 1 } }
 }
+
+extension MatrixRoomAndWakeupTests {
+    func testPusherSendsTheSessionCredentialAndClassifiesConnectionLoss() async throws {
+        let client = MatrixRoomClient(coreRequester: try makeRequester(), loopback: .refuse,
+                                      protocolClass: URLProtocolFixture.self)
+        let session = try PersistedMatrixSession(homeserverOrigin: "https://atelier.example.test",
+            serverName: "atelier.example.test", userId: "@alice:atelier.example.test", deviceId: "DEVICE",
+            accessToken: "fixture-access", refreshToken: nil)
+        let registration = try MatrixPusherRegistration(pushKey: "fixture-push-key",
+            gateway: XCTUnwrap(URL(string: "https://push.example.test/notify")), appId: "io.kodera.test",
+            appName: "Kodera", deviceName: "Test", language: "en")
+
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))
+        try await client.setPusher(registration, session: session)
+        let request = try XCTUnwrap(URLProtocolFixture.requests.first)
+        XCTAssertEqual(request.url?.path, "/_matrix/client/v3/pushers/set")
+        XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer fixture-access")
+
+        URLProtocolFixture.install(.failure(.notConnectedToInternet))
+        do {
+            try await client.setPusher(registration, session: session)
+            XCTFail("connection loss must fail registration")
+        } catch {
+            guard case .transport = error else { return XCTFail("expected a transport failure, found \(error)") }
+        }
+    }
+}

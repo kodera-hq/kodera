@@ -71,6 +71,8 @@ public struct MatrixSessionExchangeEndpoint: Equatable, Sendable {
     }
 
     /// `^KDR[A-Z2-7]{26}$`.
+    public static func isExchangedDevice(_ value: String) -> Bool { validDeviceId(value) }
+
     static func validDeviceId(_ value: String) -> Bool {
         let bytes = Array(value.utf8)
         return bytes.count == 29 && value.hasPrefix("KDR")

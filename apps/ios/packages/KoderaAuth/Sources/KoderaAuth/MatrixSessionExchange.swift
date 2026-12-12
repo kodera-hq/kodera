@@ -5,13 +5,9 @@ import KoderaDomain
 import FoundationNetworking
 #endif
 
-/// The build-time switch for the Matrix session exchange (SRV-ADR-0027, plan slice IO2).
-///
-/// Off in this slice: a build cut before IO3 never exchanges, so no exchanged session can exist without
-/// IO3's sign-out rule. IO3 turns it on. While it is off no tenant is read for the exchange and no exchange
-/// request is ever made, whatever Core advertises.
+/// Build-time gate for native exchange, further restricted by the current Core advertisement.
 public enum MatrixSessionExchangeSwitch {
-    public static let isCompiledOn = false
+    public static let isCompiledOn = true
 }
 
 /// A forced refresh's ID token, once per exchange attempt: never reused across calls (IO1).
@@ -120,6 +116,7 @@ public struct MatrixSessionExchangeWiring: Sendable {
     let sleep: @Sendable (Duration) async throws -> Void
     let unit: @Sendable () -> Double
     let now: @Sendable () -> Double
+    public let wallClock: @Sendable () -> Date
 
     public static let production = MatrixSessionExchangeWiring(
         isEnabled: MatrixSessionExchangeSwitch.isCompiledOn, interactiveFallbackAvailable: false)
@@ -128,25 +125,31 @@ public struct MatrixSessionExchangeWiring: Sendable {
                 sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
                 unit: @escaping @Sendable () -> Double = { Double.random(in: 0..<1) },
                 now: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime },
-                deadlines: MatrixSessionExchangeDeadlines = MatrixSessionExchangeDeadlines()) {
+                deadlines: MatrixSessionExchangeDeadlines = MatrixSessionExchangeDeadlines(),
+                wallClock: @escaping @Sendable () -> Date = { Date() }) {
         self.isEnabled = isEnabled
         self.interactiveFallbackAvailable = interactiveFallbackAvailable
         self.sleep = sleep
         self.unit = unit
         self.now = now
         self.deadlines = deadlines
+        self.wallClock = wallClock
     }
 
     /// `nil` while the switch is off: the transport then keeps today's path and never asks Core about the
     /// exchange. Otherwise every attempt reads Core's tenant first and sends nothing unless it advertises a
     /// URL for the requested homeserver that passes the check.
+    public var sleepForRetry: @Sendable (Duration) async throws -> Void { sleep }
+
     public func makeExchanger(
         lookup: @escaping @Sendable (_ serverName: String) async -> TenantExchangeLookup,
         installationId: @escaping @Sendable () throws -> String,
         idTokens: any ExchangeIDTokenSource,
         fence: SessionFence,
         loopback: LoopbackPolicy,
-        protocolClass: URLProtocol.Type? = nil
+        protocolClass: URLProtocol.Type? = nil,
+        vault: KeychainSessionVault? = nil,
+        binding: (@Sendable () -> SessionVaultBinding?)? = nil
     ) -> MatrixSessionExchanger? {
         guard isEnabled else { return nil }
         let wiring = self
@@ -155,6 +158,14 @@ public struct MatrixSessionExchangeWiring: Sendable {
             guard case let .advertised(endpoint) = await lookup(request.serverName),
                   endpoint.serverName == request.serverName.lowercased() else { return .notOffered }
             try fence.checkActive()
+            let scope = binding?()
+            if let vault, let scope {
+                do {
+                    if try vault.pendingSignOuts().contains(where: { $0.target.issuer == scope.issuer }) {
+                        throw MatrixClientFailure.serviceUnavailable
+                    }
+                } catch { throw .serviceUnavailable }
+            }
             let id: String
             // A storage failure is the device's, not the identity's: "Messages are not available", never "try again".
             do { id = try installationId() } catch let failure as MatrixClientFailure { throw failure } catch {
@@ -165,7 +176,7 @@ public struct MatrixSessionExchangeWiring: Sendable {
                 now: wiring.now, deadlines: wiring.deadlines)
             return try await client.exchange(expectedUserId: request.expectedUserId,
                                              shouldLogoutCancelled: request.shouldLogoutCancelled,
-                                             beforeSubmit: request.beforeSubmit)
+                                             beforeSubmit: request.beforeSubmit, vault: vault, binding: scope)
         }
     }
 }
@@ -218,7 +229,8 @@ public struct MatrixSessionExchangeClient: Sendable {
     /// it throws to end the attempt with nothing more sent.
     public func exchange(expectedUserId: String,
                          shouldLogoutCancelled: @Sendable (_ deviceId: String?, _ accessToken: String) -> Bool = { _, _ in true },
-                         beforeSubmit: (@Sendable () throws(MatrixClientFailure) -> Void)? = nil)
+                         beforeSubmit: (@Sendable () throws(MatrixClientFailure) -> Void)? = nil,
+                         vault: KeychainSessionVault? = nil, binding: SessionVaultBinding? = nil)
         async throws(MatrixClientFailure) -> MatrixExchangeResult {
         guard Self.validInstallationId(installationId),
               (try? MatrixUserId(expectedUserId)) != nil,
@@ -226,6 +238,7 @@ public struct MatrixSessionExchangeClient: Sendable {
         let key = endpoint.url.absoluteString
         let attempt = UUID()
         var counts = Counts()
+        var unknown = false
         // Only the app role: iOS asks for no notifications session until the extension ships (B2, ruling 2).
         let body = Data(#"{"installation_id":"\#(installationId)","role":"\#(Self.role)"}"#.utf8)
         while true {
@@ -241,8 +254,32 @@ public struct MatrixSessionExchangeClient: Sendable {
             // Again once the ID token arrived: another attempt may have kept a wait while this one was refreshing.
             try admit(key, attempt: attempt, counts: &counts)
             try beforeSubmit?()
+            let submit: ExchangeHTTPTransport.Submit? = if let vault, let binding {
+                { (resume: () -> Void) throws(MatrixClientFailure) in
+                    do {
+                        try beforeSubmit?()
+                        try vault.submitExchange(attempt, binding: binding, endpoint: endpoint,
+                                                 installationId: installationId, fence: fence, resume: resume)
+                    } catch let failure as MatrixClientFailure { throw failure } catch { throw .serviceUnavailable }
+                }
+            } else { nil }
             let answer = await ExchangeHTTPTransport(protocolClass: protocolClass, fence: fence)
-                .post(endpoint.url, bearer: idToken, body: body)
+                .post(endpoint.url, bearer: idToken, body: body, submit: submit)
+            if let vault, binding != nil {
+                if case let .response(status, _, payload) = answer {
+                    let nonIssuing = [400, 401, 403, 404, 405, 409, 413, 415, 431].contains(status)
+                    if status == 200, case let .session(issued) = endpoint.decodeSession(payload, expectedUserId: expectedUserId) {
+                        vault.recordIssuedExchange(attempt, token: issued.accessToken)
+                    } else if nonIssuing && !unknown {
+                        vault.recordExchangeAnswer(attempt, nonIssuing: true)
+                    }
+                    unknown = unknown || !nonIssuing
+                } else if case .refused = answer {
+                    // The gate declined before the HTTP task was resumed.
+                } else {
+                    unknown = true
+                }
+            }
             // A completed `200` comes before the fence: if the attempt was abandoned meanwhile, the session it
             // carries is logged out here, never dropped.
             if case let .response(200, _, payload) = answer {
@@ -257,6 +294,8 @@ public struct MatrixSessionExchangeClient: Sendable {
             if case .tooLarge = answer { throw .protocolViolation }
             try fence.checkActive()
             switch answer {
+            case let .refused(failure):
+                throw failure
             case .redirected:
                 return .unavailable
             case .tooLarge:
@@ -405,7 +444,10 @@ public struct MatrixSessionExchangeClient: Sendable {
 /// One exchange request on its own ephemeral session: no redirect followed, no proxy, no cookies, cache
 /// or credential storage. A `3xx` is never followed: the bearer reaches only the advertised origin.
 final class ExchangeHTTPTransport: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    typealias Submit = @Sendable (() -> Void) throws(MatrixClientFailure) -> Void
+
     enum Answer: Sendable, Equatable {
+        case refused(MatrixClientFailure)
         case response(status: Int, retryAfter: Int?, body: Data)
         case redirected
         case tooLarge
@@ -457,7 +499,7 @@ final class ExchangeHTTPTransport: NSObject, URLSessionDataDelegate, @unchecked 
         return request
     }
 
-    func post(_ url: URL, bearer: String, body requestBody: Data) async -> Answer {
+    func post(_ url: URL, bearer: String, body requestBody: Data, submit: Submit? = nil) async -> Answer {
         let request = Self.request(url, bearer: bearer, body: requestBody)
         let urlSession = URLSession(configuration: Self.configuration(protocolClass: protocolClass), delegate: self,
                                     delegateQueue: nil)
@@ -472,7 +514,11 @@ final class ExchangeHTTPTransport: NSObject, URLSessionDataDelegate, @unchecked 
                     self.expectedURL = url
                     return done
                 }
-                if cancelled { finish(.failure(.other), force: true) } else { task.resume() }
+                if cancelled { finish(.failure(.other), force: true) }
+                else if let submit {
+                    do throws(MatrixClientFailure) { try submit { task.resume() } }
+                    catch { finish(.refused(error)) }
+                } else { task.resume() }
             }
         } onCancel: {
             self.abandon()

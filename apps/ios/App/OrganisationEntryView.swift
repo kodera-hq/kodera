@@ -72,6 +72,7 @@ struct OrganisationEntryView: View {
                     if isOrganisationFocused { keepSearchVisible(proxy) }
                 }
             }
+            .safeAreaInset(edge: .top) { SignOutFinishingBanner(session: session) }
             .background(palette.page.ignoresSafeArea())
             .tint(palette.action)
             .toolbar(.hidden, for: .navigationBar)
@@ -653,5 +654,28 @@ struct StartButtonStyle: ButtonStyle {
             .padding(.horizontal, KoderaTokens.Space.s4)
             .background(colors.fill,
                         in: RoundedRectangle(cornerRadius: KoderaTokens.Radius.xl, style: .continuous))
+    }
+}
+
+
+@MainActor
+struct SignOutFinishingBanner: View {
+    @ObservedObject var session: AppSessionModel
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if session.signOutFinishing {
+            let palette = KoderaTokens.activePalette(for: colorScheme)
+            VStack(alignment: .leading, spacing: KoderaTokens.Space.s2) {
+                Text("session.sign_out_finishing")
+                    .font(NativeTypography.body)
+                    .foregroundStyle(palette.ink)
+                Button("session.sign_out_retry", action: session.retrySignOut)
+                    .buttonStyle(.bordered)
+            }
+            .padding(KoderaTokens.Space.s4)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(palette.surface)
+        }
     }
 }

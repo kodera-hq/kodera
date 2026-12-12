@@ -15,17 +15,13 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
     private let subject = "6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f"
     private let issuer = "https://auth.kodera.test/realms/atelier"
 
-    private struct Harness {
-        let model: AppSessionModel
-        let scenario: ExchangeAppScenario
-        let backend: ExchangeAppBackend
-        let ssoPrompts: ExchangeAppCounter
-        let vault: KeychainSessionVault
-        let grants: InMemoryTokenStore
-        let defaultsName: String
-    }
+    private typealias Harness = MatrixExchangeAppFixture.Harness
 
     /// The exchange on, with no real waits. A new wiring each time: kept deadlines never leak between tests.
+    private static var off: MatrixSessionExchangeWiring {
+        MatrixSessionExchangeWiring(isEnabled: false, interactiveFallbackAvailable: false)
+    }
+
     private static func on(fallback: Bool = false) -> MatrixSessionExchangeWiring {
         MatrixSessionExchangeWiring(isEnabled: true, interactiveFallbackAvailable: fallback, sleep: { _ in }, unit: { 0 })
     }
@@ -40,61 +36,9 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
                           oidcStore: WipeRefusingTokenStore? = nil,
                           refusesRefresh: Bool = false,
                           beforeSignIn: (ExchangeAppScenario) -> Void = { _ in }) async throws -> Harness {
-        let defaultsName = reused ?? "matrix-exchange-app-\(UUID().uuidString)"
-        let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
-        // A relaunch after `FirstLaunch.requireWipe` keeps the marker as that launch left it.
-        if marksFirstLaunch { defaults.set(true, forKey: FirstLaunch.markerKey) }
-        let configuration = AppConfiguration.read({ key in
-            switch key {
-            case "KoderaCoreOrigin": "https://api.kodera.test"
-            case "KoderaIssuerOrigins": "https://auth.kodera.test"
-            case "KoderaClientID": "synthetic-client"
-            default: ""
-            }
-        }, loopback: .refuse, admitsDevelopmentIssuer: false)
-        let store: any TokenStore = oidcStore ?? InMemoryTokenStore()
-        let grants = oidcStore?.inner ?? (store as? InMemoryTokenStore) ?? InMemoryTokenStore()
-        let backend = ExchangeAppBackend(subject: subject, refusesRefresh: refusesRefresh)
-        let service = KoderaSignInService(configuration: try XCTUnwrap(configuration.signIn), store: store, backend: backend)
-        let scenario = ExchangeAppScenario(organisationId: orgId, subject: subject, options: options)
-        ExchangeAppProtocol.install(scenario)
-        let prompts = ExchangeAppCounter()
-        let vault = injected ?? KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
-        let model = AppSessionModel(
-            configuration: configuration, service: service, store: store, defaults: defaults,
-            channels: OrganisationChannelsLoader(),
-            requesterFactory: { origin, policy, tokens in
-                try CoreRequester(coreApiOrigin: origin, loopback: policy, tokens: tokens,
-                                  protocolClass: ExchangeAppProtocol.self, timeout: 5)
-            },
-            sessionVault: vault,
-            matrixSsoAuthorizerFactory: { _ in
-                { request throws(MatrixClientFailure) -> MatrixSsoTokenGrant in
-                    prompts.increment()
-                    return try MatrixRoomClient.consumeSsoCallbackURI("\(request.callbackURI)&loginToken=sso_tok",
-                                                                     expectedState: request.state)
-                }
-            },
-            matrixProtocolClass: ExchangeAppProtocol.self,
-            matrixSessionExchange: wiring,
-            matrixAccessEndedStore: endedStore
-        )
-        addTeardownBlock {
-            await model.stopObservingSessionEnds()
-            ExchangeAppProtocol.install(nil)
-            UserDefaults().removePersistentDomain(forName: defaultsName)
-        }
-        beforeSignIn(scenario)
-        model.setForeground(true)
-        model.handleScenePhase(.active)
-        await model.start()
-        // A relaunch that only restores: no sign-in, nothing waited for.
-        if !launchOnly {
-            model.signIn(issuer: issuer, organisationId: selected)
-            try await until("the workspace loads") { if case .loaded = model.workspace { true } else { false } }
-        }
-        return Harness(model: model, scenario: scenario, backend: backend, ssoPrompts: prompts, vault: vault, grants: grants,
-                       defaultsName: defaultsName)
+        try await MatrixExchangeAppFixture.open(self, wiring, options, vault: injected, endedStore: endedStore,
+            defaultsName: reused, launchOnly: launchOnly, marksFirstLaunch: marksFirstLaunch,
+            organisationId: selected, oidcStore: oidcStore, refusesRefresh: refusesRefresh, beforeSignIn: beforeSignIn)
     }
 
     private func until(_ what: String, timeout: TimeInterval = 5, _ condition: () -> Bool) async throws {
@@ -188,7 +132,7 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
     }
 
     func testWithTheSwitchOffNoExchangeRequestIsMadeEvenWhereCoreAdvertisesAURL() async throws {
-        let harness = try await signedIn(.production)
+        let harness = try await signedIn(Self.off)
         XCTAssertEqual(harness.model.workspaceMessages, .idle)
         let conversation = try openFirstChannel(harness)
         _ = await conversation.bootstrap()
@@ -794,6 +738,9 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
         // The next sign-in retries the wipe first: it succeeds, and only that issuer's markers go.
         items.failWipes = false
         harness.model.signIn(issuer: issuer)
+        try await until("replacement waits for the scoped wipe") {
+            (try? FileMatrixAccessEndedStore(directory: directory).load()) == [other]
+        }
         XCTAssertEqual(try FileMatrixAccessEndedStore(directory: directory).load(), [other])
         let relaunched = MatrixAccessEndedAccounts(store: FileMatrixAccessEndedStore(directory: directory))
         XCTAssertEqual(relaunched.state(other), .removalPending)
@@ -1043,7 +990,6 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
     }
 
     func testSwitchedOffAWorkspaceLoadNeverOpensTheSlotOfAnAccountHeldBack() async throws {
-        XCTAssertFalse(MatrixSessionExchangeSwitch.isCompiledOn)
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ended-\(UUID().uuidString)")
         addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -1051,7 +997,7 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
         let items = HeldVaultItems()
         let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
                                          items: items.item, wipe: items.wipe)
-        let harness = try await signedIn(.production, vault: vault,
+        let harness = try await signedIn(Self.off, vault: vault,
                                          endedStore: FileMatrixAccessEndedStore(directory: directory))
         XCTAssertEqual(harness.model.workspaceMessages, .idle)
         XCTAssertEqual(items.loads, 0, "the Keychain slot was never opened")
@@ -1371,7 +1317,7 @@ extension MatrixSessionExchangeAppTests {
             accessToken: "mat_stored", refreshToken: "mar_stored").encodeVaultData()
         XCTAssertTrue(try vault.sealIfActive(stored, binding: atelier) { true })
         // Switched off: the stored session is restored, or the interactive sign-in stands in for an empty slot.
-        let harness = try await signedIn(.production, vault: vault)
+        let harness = try await signedIn(Self.off, vault: vault)
         let conversation = try openFirstChannel(harness)
         let transport = try XCTUnwrap(Mirror(reflecting: conversation).children
             .first { $0.label == "transport" }?.value as? MatrixChannelConversationTransport)
@@ -1704,7 +1650,9 @@ extension MatrixSessionExchangeAppTests {
         try await until("signed out") { if case .signedOut = harness.model.phase { true } else { false } }
         try await until("B is logged out") { harness.scenario.logoutBearers.contains("Bearer mat_annexe") }
         XCTAssertEqual(logoutsBefore, 0)
-        XCTAssertFalse(harness.scenario.logoutBearers.contains("Bearer mat_exchanged"), "A's session is not B's")
+        try await until("global sign-out also ends A") {
+            harness.scenario.logoutBearers.contains("Bearer mat_exchanged")
+        }
     }
 }
 
@@ -1844,7 +1792,7 @@ extension MatrixSessionExchangeAppTests {
                 _ = try upgradedEntryWithUnreadableRow(items, vault: vault, tampered: tampered, appRefused: appRefused)
                 let before = items.snapshot()
                 // The workspace open (switched off), or the workspace start's tenant resolution (exchange on).
-                let harness = try await signedIn(exchangeOn ? Self.on() : .production, vault: vault)
+                let harness = try await signedIn(exchangeOn ? Self.on() : Self.off, vault: vault)
                 if exchangeOn {
                     try await settled(harness)
                     XCTAssertEqual(harness.model.workspaceMessages, .failed(.serviceUnavailable), label)
@@ -2306,11 +2254,12 @@ private final class ScriptedEndedStore: MatrixAccessEndedStore, @unchecked Senda
 
 // MARK: Fakes
 
-private actor ExchangeAppBackend: AuthorizationBackend {
+actor ExchangeAppBackend: AuthorizationBackend {
     let subject: String
     /// The provider refuses every refresh: the stored grant is no longer usable.
     let refusesRefresh: Bool
     private(set) var forcedIDTokens = 0
+    private(set) var revocations = 0
     init(subject: String, refusesRefresh: Bool = false) { self.subject = subject; self.refusesRefresh = refusesRefresh }
 
     func authorize(issuer: AdmittedIssuer, configuration: SignInConfiguration) async throws(BackendFailure) -> StoredGrant {
@@ -2324,13 +2273,13 @@ private actor ExchangeAppBackend: AuthorizationBackend {
         return FreshToken(accessToken: "core-token", grant: grant, idToken: "id-\(forcedIDTokens)")
     }
 
-    func revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) async {}
+    func revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) async { revocations += 1 }
 
     nonisolated func authenticatedSubject(for grant: StoredGrant) -> String? { grant.subject ?? subject }
 }
 
 /// The OIDC grant's Keychain item; while `refusesWipe`, its deletion fails and the copy stays.
-private final class WipeRefusingTokenStore: TokenStore, @unchecked Sendable {
+final class WipeRefusingTokenStore: TokenStore, @unchecked Sendable {
     let inner = InMemoryTokenStore()
     private let lock = NSLock()
     private var refusing = false
@@ -2350,14 +2299,14 @@ private final class WipeRefusingTokenStore: TokenStore, @unchecked Sendable {
     }
 }
 
-private final class ExchangeAppCounter: @unchecked Sendable {
+final class ExchangeAppCounter: @unchecked Sendable {
     private let lock = NSLock()
     private var count = 0
     var value: Int { lock.withLock { count } }
     func increment() { lock.withLock { count += 1 } }
 }
 
-private final class ExchangeAppScenario: @unchecked Sendable {
+final class ExchangeAppScenario: @unchecked Sendable {
     enum ExchangeURL: Sendable { case valid, absent, rejected }
     struct Options: Sendable, CustomStringConvertible {
         var organisationSlug = "atelier"
@@ -2391,6 +2340,43 @@ private final class ExchangeAppScenario: @unchecked Sendable {
     private var _revoked = false
     private var _refuseBackfill = false
     private var _tenantsStatus: Int?
+    private var _retirementOffline = false
+    private var _advertises = true
+    private var _issueDistinctTokens = false
+    private var _signOutStatus = 404
+    private var _pushers: Set<String> = []
+    private var _signOutBearers: [String] = []
+
+    var pushes: Set<String> { lock.withLock { _pushers } }
+    var signOutBearers: [String] { lock.withLock { _signOutBearers } }
+    var retirementOffline: Bool {
+        get { lock.withLock { _retirementOffline } }
+        set { lock.withLock { _retirementOffline = newValue } }
+    }
+    var advertises: Bool {
+        get { lock.withLock { _advertises } }
+        set { lock.withLock { _advertises = newValue } }
+    }
+    var issueDistinctTokens: Bool {
+        get { lock.withLock { _issueDistinctTokens } }
+        set { lock.withLock { _issueDistinctTokens = newValue } }
+    }
+    var signOutStatus: Int {
+        get { lock.withLock { _signOutStatus } }
+        set { lock.withLock { _signOutStatus = newValue } }
+    }
+    func recordSignOut(bearer: String) {
+        lock.withLock {
+            _signOutBearers.append(bearer)
+            if _signOutStatus == 204 {
+                _pushers.removeAll()
+                _revoked = true
+            }
+        }
+    }
+    func recordPusher(bearer: String) { lock.withLock { _ = _pushers.insert(bearer) } }
+    func endPusher(bearer: String) { lock.withLock { _ = _pushers.remove(bearer) } }
+
     private var _failWorkspaceRead = false
     private var held = false
     private var pending: [@Sendable () -> Void] = []
@@ -2484,7 +2470,7 @@ private final class ExchangeAppScenario: @unchecked Sendable {
     }
 }
 
-private final class ExchangeAppProtocol: URLProtocol, @unchecked Sendable {
+final class ExchangeAppProtocol: URLProtocol, @unchecked Sendable {
     private static let lock = NSLock()
     private nonisolated(unsafe) static var scenario: ExchangeAppScenario?
     static func install(_ value: ExchangeAppScenario?) { lock.withLock { scenario = value } }
@@ -2507,7 +2493,9 @@ private final class ExchangeAppProtocol: URLProtocol, @unchecked Sendable {
         // Each homeserver's own room; Core requests never use it.
         let room = "!general:\(path.hasPrefix("/_matrix/") ? host : server)"
         let options = scenario.options
-        let refused = #"{"errcode":"M_UNKNOWN_TOKEN","error":"x"}"#
+        let refused = scenario.issueDistinctTokens
+            ? #"{"errcode":"M_UNKNOWN_TOKEN","error":"x"}"#
+            : #"{"errcode":"M_UNKNOWN_TOKEN","error":"x","soft_logout":true}"#
         var status = 200
         var body = "{}"
         switch (method, path) {
@@ -2536,7 +2524,7 @@ private final class ExchangeAppProtocol: URLProtocol, @unchecked Sendable {
             status = scenario.tenantsStatus
             let advertised: String
             switch options.exchangeURL {
-            case .valid: advertised = #""https://\#(server)/_kodera/matrix/session""#
+            case .valid: advertised = scenario.advertises ? #""https://\#(server)/_kodera/matrix/session""# : "null"
             case .absent: advertised = "null"
             case .rejected: advertised = #""https://\#(server):8448/_kodera/matrix/session""#
             }
@@ -2554,7 +2542,8 @@ private final class ExchangeAppProtocol: URLProtocol, @unchecked Sendable {
             let status = scenario.recordExchange((try? JSONSerialization.jsonObject(with: raw)) as? [String: String] ?? [:],
                                                  bearer: bearer ?? "", host: host)
             // Each homeserver issues its own member and token; the first tenant's stays `mat_exchanged`.
-            let token = host == server ? "exchanged" : String(host.prefix { $0 != "." })
+            let base = host == server ? "exchanged" : String(host.prefix { $0 != "." })
+            let token = scenario.issueDistinctTokens ? "\(base)-\(scenario.exchangeBodies.count)" : base
             let answer = status == 200
                 ? #"{"user_id":"@\#(scenario.subject):\#(host)","device_id":"KDRABCDEFGHIJKLMNOPQRSTUVWXYZ","access_token":"mat_\#(token)","refresh_token":"mar_\#(token)","expires_in_ms":300000}"#
                 : #"{"type":"https://kodera.io/problems/x","title":"x","status":\#(status),"request_id":"r1"}"#
@@ -2572,22 +2561,41 @@ private final class ExchangeAppProtocol: URLProtocol, @unchecked Sendable {
         case ("POST", "/_matrix/client/v3/refresh"):
             if scenario.revoked { status = 401; body = refused } else { body = #"{"access_token":"mat_refreshed"}"# }
         case ("GET", _) where path.hasPrefix("/_matrix/client/v3/directory/room/"):
-            if scenario.revoked && bearer == "Bearer mat_exchanged" { status = 401; body = refused; break }
+            if scenario.revoked && (bearer == "Bearer mat_exchanged" || bearer == "Bearer mat_exchanged-1") { status = 401; body = refused; break }
             body = #"{"room_id":"\#(room)"}"#
         case ("POST", _) where path.hasSuffix("/join"):
-            if scenario.revoked && bearer == "Bearer mat_exchanged" { status = 401; body = refused; break }
+            if scenario.revoked && (bearer == "Bearer mat_exchanged" || bearer == "Bearer mat_exchanged-1") { status = 401; body = refused; break }
             body = #"{"room_id":"\#(room)"}"#
         case ("GET", "/_matrix/client/v3/sync"):
             scenario.recordSync(bearer ?? "")
-            if scenario.revoked && bearer == "Bearer mat_exchanged" { status = 401; body = refused; break }
+            if scenario.revoked && (bearer == "Bearer mat_exchanged" || bearer == "Bearer mat_exchanged-1") { status = 401; body = refused; break }
             let timeline = scenario.refusesBackfill ? #""events":[],"limited":true,"prev_batch":"p1""# : #""events":[]"#
             body = #"{"next_batch":"s\#(scenario.syncBearers.count)","rooms":{"join":{"\#(room)":{"state":{"events":[]},"timeline":{\#(timeline)}}}}}"#
         case ("GET", _) where path.hasSuffix("/messages") && scenario.refusesBackfill:
             scenario.revokeExchangedSession()
             status = 401
             body = refused
+        case ("POST", "/_kodera/matrix/session/sign-out"):
+            if scenario.retirementOffline {
+                client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+                return
+            }
+            scenario.recordSignOut(bearer: bearer ?? "")
+            status = scenario.signOutStatus
+        case ("POST", "/_matrix/client/v3/pushers/set"):
+            if scenario.revoked && (bearer == "Bearer mat_exchanged" || bearer == "Bearer mat_exchanged-1") {
+                status = 401
+                body = refused
+            } else {
+                scenario.recordPusher(bearer: bearer ?? "")
+            }
         case ("POST", "/_matrix/client/v3/logout"):
+            if scenario.retirementOffline {
+                client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+                return
+            }
             scenario.recordLogout(bearer ?? "")
+            scenario.endPusher(bearer: bearer ?? "")
             body = "{}"
         default:
             status = 404

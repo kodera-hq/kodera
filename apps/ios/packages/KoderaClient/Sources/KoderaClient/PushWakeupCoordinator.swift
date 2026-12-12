@@ -292,3 +292,38 @@ public actor PushWakeupCoordinator {
         }
     }
 }
+
+/// Optional messaging push registration. A deployment without a push key has no registration to restore.
+public struct MatrixPusherRegistration: Equatable, Sendable {
+    public let pushKey: String
+    public let gateway: URL
+    public let appId: String
+    public let appName: String
+    public let deviceName: String
+    public let language: String
+
+    public init(pushKey: String, gateway: URL, appId: String, appName: String, deviceName: String, language: String) {
+        self.pushKey = pushKey
+        self.gateway = gateway
+        self.appId = appId
+        self.appName = appName
+        self.deviceName = deviceName
+        self.language = language
+    }
+
+    func requestBody() throws(MatrixClientFailure) -> Data {
+        guard !pushKey.isEmpty, pushKey.utf8.count <= 512,
+              let url = URLComponents(url: gateway, resolvingAgainstBaseURL: false),
+              url.scheme == "https", let host = url.host, TrustPolicy.validDNSName(host),
+              url.user == nil, url.password == nil, url.fragment == nil else { throw .invalidInput }
+        let body: [String: Any] = [
+            "pushkey": pushKey, "kind": "http", "app_id": appId, "app_display_name": appName,
+            "device_display_name": deviceName, "lang": language, "append": false,
+            "data": ["url": gateway.absoluteString, "format": "event_id_only"],
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: body, options: [.sortedKeys]) else {
+            throw .invalidInput
+        }
+        return data
+    }
+}
