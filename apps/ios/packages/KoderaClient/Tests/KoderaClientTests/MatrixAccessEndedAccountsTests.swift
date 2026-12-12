@@ -611,32 +611,32 @@ extension MatrixAccessEndedAccountsTests {
         accounts.record(other, removed: false)
         XCTAssertFalse(accounts.isCurrent(account, admission))
         // Still unconfirmed: the row is this write's to remove, at its own generation.
-        XCTAssertEqual(accounts.claimUnkeptWriteRemoval(account, admission: admission, shouldRecord: { true }),
+        XCTAssertEqual(accounts.claimUnkeptWriteRemoval(account, admission: admission, accessToken: "mat_a", shouldRecord: { true }),
                        admission.generation)
         // A sibling repairs the record before the removal starts.
         accounts.record(other, removed: true)
         XCTAssertTrue(accounts.isPersisted)
         XCTAssertNil(accounts.unkeptWriteGeneration(account, admission: admission), "the old question loses the row")
         // Not while the caller's sign-in ended.
-        XCTAssertNil(accounts.claimUnkeptWriteRemoval(account, admission: admission, shouldRecord: { false }))
+        XCTAssertNil(accounts.claimUnkeptWriteRemoval(account, admission: admission, accessToken: "mat_a", shouldRecord: { false }))
         XCTAssertNil(accounts.state(account))
-        XCTAssertNil(accounts.claimUnkeptWriteRemoval(account, admission: admission, shouldRecord: { true }))
+        XCTAssertNil(accounts.claimUnkeptWriteRemoval(account, admission: admission, accessToken: "mat_a", shouldRecord: { true }))
         XCTAssertEqual(accounts.state(account), .removalPending)
         XCTAssertTrue(store.keys.contains(account), "persisted for a relaunch")
         XCTAssertGreaterThan(accounts.generation(account), admission.generation)
         // A pending removal already owns the row; an untapped admission retries that removal first.
-        XCTAssertNil(accounts.claimUnkeptWriteRemoval(account, admission: admission, shouldRecord: { true }))
+        XCTAssertNil(accounts.claimUnkeptWriteRemoval(account, admission: admission, accessToken: "mat_a", shouldRecord: { true }))
         var removals = 0
         XCTAssertNil(accounts.admission(account, memberTapped: false) { _ in removals += 1; return true })
         XCTAssertEqual(removals, 1)
         XCTAssertEqual(accounts.state(account), .ended)
         // Ended: its generation, whatever the admission.
-        XCTAssertEqual(accounts.claimUnkeptWriteRemoval(account, admission: nil, shouldRecord: { true }),
+        XCTAssertEqual(accounts.claimUnkeptWriteRemoval(account, admission: nil, accessToken: "mat_a", shouldRecord: { true }),
                        accounts.generation(account))
         // A stale admission on a clear, confirmed account claims nothing and records nothing.
         let fresh = key(issuerA, "annexe.kodera.test")
         let stale = MatrixAccountAdmission(generation: 7, memberTapped: false)
-        XCTAssertNil(accounts.claimUnkeptWriteRemoval(fresh, admission: stale, shouldRecord: { true }))
+        XCTAssertNil(accounts.claimUnkeptWriteRemoval(fresh, admission: stale, accessToken: "mat_a", shouldRecord: { true }))
         XCTAssertNil(accounts.state(fresh))
     }
 

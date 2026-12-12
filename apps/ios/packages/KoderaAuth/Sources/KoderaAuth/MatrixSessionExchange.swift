@@ -156,7 +156,10 @@ public struct MatrixSessionExchangeWiring: Sendable {
                   endpoint.serverName == request.serverName.lowercased() else { return .notOffered }
             try fence.checkActive()
             let id: String
-            do { id = try installationId() } catch { throw .identityUnavailable }
+            // A storage failure is the device's, not the identity's: "Messages are not available", never "try again".
+            do { id = try installationId() } catch let failure as MatrixClientFailure { throw failure } catch {
+                throw .serviceUnavailable
+            }
             let client = MatrixSessionExchangeClient(endpoint: endpoint, installationId: id, idTokens: idTokens,
                 fence: fence, loopback: loopback, protocolClass: protocolClass, sleep: wiring.sleep, unit: wiring.unit,
                 now: wiring.now, deadlines: wiring.deadlines)
@@ -171,11 +174,11 @@ public struct MatrixSessionExchangeWiring: Sendable {
 ///
 /// | Answer | What the client does |
 /// |---|---|
-/// | `200` | checks every field and that `user_id` is the member's on `server_name`; a session that fails, or that arrives after the attempt was abandoned, is logged out |
+/// | `200` | checks every field and that `user_id` is the member's on `server_name`; a session that fails, or that arrives after the attempt was abandoned, is logged out. A malformed or oversized body is `.protocolViolation` (any token it carries is logged out), never the fallback |
 /// | `3xx`, `404`, `405` | unavailable: the fallback rule |
-/// | `409` | waits `Retry-After`, retries once with a fresh ID token, then unavailable |
+/// | `409` | waits `Retry-After`, retries once with a fresh ID token; a second consecutive `409` is unavailable |
 /// | `502`, `503`, `504` | back-off (about 15, 30, 60 s with jitter, a longer `Retry-After` honoured), unavailable at the fourth consecutive one |
-/// | transport | the same back-off on its own count; `.transport` after the third retry, never a fallback |
+/// | transport | the same back-off on its own count; `.transport` after the third retry, never a fallback. It interrupts the run: the consecutive `5xx` and `409` counts start again |
 /// | `401` | one retry with a fresh ID token; a second `401` is `.identityUnavailable`. Never falls back, and is not Core's `401`: the Core session is untouched |
 /// | `403` | `.accessEnded`: access to this homeserver ended; never falls back |
 /// | `429` | waits `Retry-After` and retries; `.rateLimited` once the retries are spent; never falls back |
@@ -213,7 +216,7 @@ public struct MatrixSessionExchangeClient: Sendable {
     /// logout). `beforeSubmit` runs before every ID token is asked for and before every `POST`, retries included:
     /// it throws to end the attempt with nothing more sent.
     public func exchange(expectedUserId: String,
-                         shouldLogoutCancelled: @Sendable (_ deviceId: String) -> Bool = { _ in true },
+                         shouldLogoutCancelled: @Sendable (_ deviceId: String, _ accessToken: String) -> Bool = { _, _ in true },
                          beforeSubmit: (@Sendable () throws(MatrixClientFailure) -> Void)? = nil)
         async throws(MatrixClientFailure) -> MatrixExchangeResult {
         guard Self.validInstallationId(installationId),
@@ -250,16 +253,23 @@ public struct MatrixSessionExchangeClient: Sendable {
             if case .response(403, _, _) = answer { throw .accessEnded }
             try fence.checkActive()
             switch answer {
-            case .redirected, .tooLarge:
+            case .redirected:
                 return .unavailable
+            case .tooLarge:
+                // A `200` over the size limit is outside the contract: never the fallback.
+                throw .protocolViolation
             case let .failure(reason):
+                // An interrupted run: the next answer starts the consecutive counts again (SRV-ADR-0027).
+                counts.serverErrors = 0
+                counts.conflictRetried = false
                 guard counts.transportRetries < MatrixSessionExchangeBackoff.maxRetries else { throw .transport(reason) }
                 counts.transportRetries += 1
                 try await pause(MatrixSessionExchangeBackoff.delay(retry: counts.transportRetries, retryAfter: nil,
                                                                    unit: unit()), key: key, counts: counts, attempt: nil)
             case let .response(status, retryAfter, _):
-                // Only consecutive server errors count toward the fallback.
+                // Only consecutive server errors, and only consecutive `409`s, count toward the fallback.
                 if !(502...504).contains(status) { counts.serverErrors = 0 }
+                if status != 409 { counts.conflictRetried = false }
                 switch status {
                 case 404, 405:
                     return .unavailable
@@ -351,16 +361,19 @@ public struct MatrixSessionExchangeClient: Sendable {
     /// attempt's valid session for a device a sibling's recovery already owns (`shouldLogoutCancelled` false):
     /// a logout would end that sibling's device, so the session is only dropped.
     private func session(from payload: Data, expectedUserId: String,
-                         shouldLogoutCancelled: (_ deviceId: String) -> Bool) async throws(MatrixClientFailure)
+                         shouldLogoutCancelled: (_ deviceId: String, _ accessToken: String) -> Bool) async throws(MatrixClientFailure)
         -> MatrixExchangeResult {
         let leftover: String?
-        let failure: MatrixClientFailure?
+        let failure: MatrixClientFailure
         switch endpoint.decodeSession(payload, expectedUserId: expectedUserId) {
         case let .session(session):
             guard fence.isInvalidated || Task.isCancelled else { return .session(session) }
-            (leftover, failure) = (shouldLogoutCancelled(session.deviceId) ? session.accessToken : nil, .signedOut)
-        // Outside the contract: the endpoint counts as unavailable.
-        case let .malformed(accessToken): (leftover, failure) = (accessToken, nil)
+            (leftover, failure) = (shouldLogoutCancelled(session.deviceId, session.accessToken) ? session.accessToken : nil,
+                                   .signedOut)
+        // Outside the contract: never the fallback (SRV-ADR-0027 "Availability and fallback" lists what is). Any
+        // token it carries is logged out.
+        case let .malformed(accessToken):
+            (leftover, failure) = (accessToken, fence.isInvalidated || Task.isCancelled ? .signedOut : .protocolViolation)
         case let .wrongUser(accessToken): (leftover, failure) = (accessToken, .forbidden)
         }
         if let leftover {
@@ -370,9 +383,7 @@ public struct MatrixSessionExchangeClient: Sendable {
                                                         loopback: loopback, protocolClass: protocolClass)
             }.value
         }
-        if let failure { throw failure }
-        if fence.isInvalidated || Task.isCancelled { throw .signedOut }
-        return .unavailable
+        throw failure
     }
 
     /// `^[A-Za-z0-9_-]{22,43}$`: 16 to 32 random bytes, base64url without padding.

@@ -209,6 +209,49 @@ final class KeychainSessionVaultTests: XCTestCase {
         }
     }
 
+    func testAStrictOpenRefusesARowTheAppRefusesBeforeMintingAnInstallationId() throws {
+        let scope = try binding()
+        let legacyKey = InMemoryTokenStore(), legacySealed = InMemoryTokenStore()
+        try legacyKey.save(Data(repeating: 3, count: 32))
+        try legacySealed.save(Data("legacy-ciphertext".utf8))
+        let vault = KeychainSessionVault(keyStore: legacyKey, sealedStore: legacySealed)
+        let name = KeychainSessionVault.accountName(scope.issuer), store = vault.item(name), keyItem = vault.item("key-" + name)
+        let key = Data(repeating: 7, count: 32)
+        try keyItem.save(key)
+        // An upgraded entry with no installation ID, whose row is canonical KDV2 JSON with a device ID the app
+        // refuses.
+        let row = try Kdv2SessionVaultCodec.seal(MatrixSessionRecord(role: .app, homeserverOrigin: "https://a.example.test",
+            deviceId: "D!", accessToken: "mat_a", refreshToken: nil, issuedAtMs: 1, pusherIds: []).encoded(),
+            issuer: scope.issuer, account: scope.account, key: key)
+        var entry = try IssuerVaultEntry(issuer: scope.issuer, installationId: nil)
+        try entry.insert(row, for: scope.account)
+        try store.save(entry.encoded())
+        let stored = try XCTUnwrap(store.load())
+        // The vault alone reads it.
+        let appCheck: (MatrixSessionRecord) -> Bool = { record in
+            (try? PersistedMatrixSession(homeserverOrigin: record.homeserverOrigin, serverName: scope.account.serverName,
+                userId: scope.account.userId, deviceId: record.deviceId, accessToken: record.accessToken,
+                refreshToken: record.refreshToken)) != nil
+        }
+        XCTAssertFalse(appCheck(try MatrixSessionRecord.decode(Kdv2SessionVaultCodec.open(row, issuer: scope.issuer,
+                                                                                         account: scope.account, key: key))))
+        XCTAssertThrowsError(try vault.open(scope, allowUnreadableSession: false, validateRecord: appCheck))
+        XCTAssertEqual(try store.load(), stored, "no installation ID minted")
+        XCTAssertNil(try IssuerVaultEntry.decode(XCTUnwrap(store.load())).installationId)
+        XCTAssertEqual(try keyItem.load(), key)
+        XCTAssertEqual(try legacySealed.load(), Data("legacy-ciphertext".utf8), "no legacy item retired")
+        XCTAssertEqual(try legacyKey.load(), Data(repeating: 3, count: 32))
+        // A row the app accepts passes the same open, which then mints the installation ID.
+        let valid = try Kdv2SessionVaultCodec.seal(MatrixSessionRecord(role: .app, homeserverOrigin: "https://a.example.test",
+            deviceId: "KDRVALIDDEVICE", accessToken: "mat_a", refreshToken: nil, issuedAtMs: 1, pusherIds: []).encoded(),
+            issuer: scope.issuer, account: scope.account, key: key)
+        try entry.insert(valid, for: scope.account)
+        try store.save(entry.encoded())
+        let opened = try vault.open(scope, allowUnreadableSession: false, validateRecord: appCheck)
+        XCTAssertEqual(opened.session?.deviceId, "KDRVALIDDEVICE")
+        XCTAssertNotNil(try IssuerVaultEntry.decode(XCTUnwrap(store.load())).installationId)
+    }
+
     func testSwitchPreservesOtherWorkspacesAndIssuersAndRetiresOnlyTheTarget() throws {
         let a = try binding(), b = try binding(a.issuer, "b.example.test"), c = try binding("https://other.example.test")
         let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())

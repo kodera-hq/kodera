@@ -258,7 +258,8 @@ final class AppSessionModel: ObservableObject {
                         // First workspace open migrates even if no conversation is opened.
                         // A storage failure is retried before a Matrix transport can start.
                         // Strict: an unreadable row stops it before anything (an installation ID) is written.
-                        _ = try? self.sessionVault.open(binding, allowUnreadableSession: false)
+                        _ = try? self.sessionVault.open(binding, allowUnreadableSession: false,
+                                                        validateRecord: Self.vaultRecordValidator(binding))
                     }
                 }
             }
@@ -867,7 +868,8 @@ final class AppSessionModel: ObservableObject {
         // An account whose access ended is not restored even to log it out: its homeserver already refused it.
         if matrixSessionToLogout == nil,
            let binding = vaultBinding(), matrixAccessEndedAccounts.isClear(Self.accountKey(binding)),
-           let restored = try? Self.persistedSession(sessionVault.open(binding, allowUnreadableSession: false).session,
+           let restored = try? Self.persistedSession(sessionVault.open(binding, allowUnreadableSession: false,
+                                                                      validateRecord: Self.vaultRecordValidator(binding)).session,
                                                      binding: binding) {
             matrixSessionToLogout = restored
         }
@@ -1326,23 +1328,27 @@ final class AppSessionModel: ObservableObject {
     /// the account recovered (a sibling's own session), moved to a newer `403`, or the fence retired. A pending
     /// removal is left to that removal. A record a sibling repaired before this started (the account clear
     /// again at that same generation) makes the removal pending instead, persisted, for the next admission.
+    /// `accessToken` is the unkept row's own: on a clear account nothing happens once a sibling stored its own
+    /// row since (that row stays, and is never marked pending).
     nonisolated static func removeStoredSessionOfUnkeptWrite(
         _ vault: KeychainSessionVault, binding: SessionVaultBinding, admission: MatrixAccountAdmission?,
-        fence: SessionFence, endedAccounts: MatrixAccessEndedAccounts
+        accessToken: String, fence: SessionFence, endedAccounts: MatrixAccessEndedAccounts
     ) -> Bool {
         let key = accountKey(binding)
         guard !fence.isInvalidated,
-              let generation = endedAccounts.claimUnkeptWriteRemoval(key, admission: admission,
+              let generation = endedAccounts.claimUnkeptWriteRemoval(key, admission: admission, accessToken: accessToken,
                                                                      shouldRecord: { !fence.isInvalidated })
         else { return false }
         // Set when the vault lock found the removal no longer allowed, as opposed to finding no row to remove.
         var activeRefused = false
         do {
             let removed = try vault.removeSession(binding, isActive: {
-                let active = !fence.isInvalidated && endedAccounts.canRemoveUnkeptWrite(key, generation: generation)
+                let active = !fence.isInvalidated
+                    && endedAccounts.canRemoveUnkeptWrite(key, generation: generation, accessToken: accessToken)
                 if !active { activeRefused = true }
                 return active
             })
+            if removed { endedAccounts.unkeptWriteRemoved(key, accessToken: accessToken) }
             if !removed, activeRefused {
                 // A sibling repaired the persisted record while the row was read (the account is clear again at
                 // this same generation): the unkept row is still there, and its removal becomes pending. A newer
@@ -1377,6 +1383,11 @@ final class AppSessionModel: ObservableObject {
                                                             userId: account.userId, generationAtMost: endedGeneration)
         await activeMatrixTransport?.forgetCachedSession(matchingServerName: account.serverName,
                                                          userId: account.userId, generationAtMost: endedGeneration)
+    }
+
+    /// The app's own check of a stored row, run by a strict vault open before anything is written.
+    private nonisolated static func vaultRecordValidator(_ binding: SessionVaultBinding) -> (MatrixSessionRecord) -> Bool {
+        { record in (try? persistedSession(record, binding: binding)) != nil }
     }
 
     private nonisolated static func persistedSession(_ record: MatrixSessionRecord?,
@@ -1463,7 +1474,9 @@ final class AppSessionModel: ObservableObject {
             if endedAccounts.isClear(Self.accountKey(binding)) {
                 // Strict: an unreadable row fails the channel here, before anything (an installation ID) is written.
                 do {
-                    _ = try Self.persistedSession(vault.open(binding, allowUnreadableSession: false).session, binding: binding)
+                    _ = try Self.persistedSession(vault.open(binding, allowUnreadableSession: false,
+                                                            validateRecord: Self.vaultRecordValidator(binding)).session,
+                                                 binding: binding)
                 } catch { return nil }
             }
         case let .tenant(slug):
@@ -1479,7 +1492,8 @@ final class AppSessionModel: ObservableObject {
                 do {
                     // Strict: an unreadable row stops here, before anything (an installation ID) is written.
                     _ = try Self.persistedSession(vault.open(binding, isActive: { !fence.isInvalidated },
-                                                             allowUnreadableSession: false).session,
+                                                             allowUnreadableSession: false,
+                                                             validateRecord: Self.vaultRecordValidator(binding)).session,
                                                   binding: binding)
                 } catch {
                     throw fence.isInvalidated ? .signedOut : .serviceUnavailable
@@ -1512,9 +1526,14 @@ final class AppSessionModel: ObservableObject {
                 },
                 installationId: {
                     guard let binding = box.binding else { throw MatrixClientFailure.identityUnavailable }
-                    // Strict: an unreadable row is never read past to mint and write an installation ID.
-                    return try vault.open(binding, isActive: { !fence.isInvalidated },
-                                          allowUnreadableSession: false).installationId
+                    // Strict: an unreadable row, or one the app refuses, is never read past to mint and write an
+                    // installation ID. A storage failure is the device's: "Messages are not available".
+                    do {
+                        return try vault.open(binding, isActive: { !fence.isInvalidated }, allowUnreadableSession: false,
+                                              validateRecord: Self.vaultRecordValidator(binding)).installationId
+                    } catch {
+                        throw fence.isInvalidated ? MatrixClientFailure.signedOut : MatrixClientFailure.serviceUnavailable
+                    }
                 },
                 idTokens: idTokens,
                 fence: fence,
@@ -1550,7 +1569,8 @@ final class AppSessionModel: ObservableObject {
                 do {
                     // A stored row that cannot be opened or decoded throws too: it is never taken for an empty
                     // slot, so no exchange or sign-in writes over it.
-                    let slot = try vault.open(binding, isActive: { !fence.isInvalidated }, allowUnreadableSession: false)
+                    let slot = try vault.open(binding, isActive: { !fence.isInvalidated }, allowUnreadableSession: false,
+                                              validateRecord: Self.vaultRecordValidator(binding))
                     session = try Self.persistedSession(slot.session, binding: binding)
                 } catch {
                     throw fence.isInvalidated ? .signedOut : .serviceUnavailable
@@ -1571,9 +1591,13 @@ final class AppSessionModel: ObservableObject {
                     // account heard a `403` meanwhile: the transport logs the session out.
                     // `onSaved` (a tapped try's recovery) runs under the same lock, right after the write, and
                     // so does the record of the device and token now stored: a sibling's losing session on
-                    // that device is then never logged out over it, `403` or not.
+                    // that device is then never logged out over it, `403` or not. Stored while the record is
+                    // unconfirmed, that row is marked unkept in the same step: no reader restores it.
+                    // Nothing is stored onto a device whose logout is in flight (a sibling's losing session):
+                    // that logout would end the stored session too.
                     return try vault.sealIfActive(plaintext, binding: binding, isActive: {
                         !fence.isInvalidated && !(exchangeWired && Task.isCancelled) && admissionHolds()
+                            && !endedAccounts.hasActiveDeviceLogout(key, deviceId: stored.deviceId)
                     }, onSaved: {
                         onSaved()
                         endedAccounts.sessionStored(key, deviceId: stored.deviceId, accessToken: stored.accessToken)
@@ -1630,16 +1654,40 @@ final class AppSessionModel: ObservableObject {
                 guard let binding = box.binding else { return nil }
                 return endedAccounts.recovered(Self.accountKey(binding), admission: admission, deviceId: deviceId)
             },
-            forgetEndedVault: { _, _, admission in
+            forgetEndedVault: { _, _, admission, accessToken in
                 guard let binding = box.binding else { return false }
                 return Self.removeStoredSessionOfUnkeptWrite(vault, binding: binding, admission: admission,
-                                                             fence: accountFence, endedAccounts: endedAccounts)
+                                                             accessToken: accessToken, fence: accountFence,
+                                                             endedAccounts: endedAccounts)
             },
             recoverySuperseded: { admission, deviceId, accessToken in
                 // After a sign-out the sibling's session is wiped too: the losing session is always logged out.
                 guard !accountFence.isInvalidated, let binding = box.binding else { return false }
                 return endedAccounts.wasSupersededByRecovery(Self.accountKey(binding), admission: admission,
                                                              deviceId: deviceId, accessToken: accessToken)
+            },
+            beginDeviceLogout: { admission, deviceId, accessToken in
+                // After a sign-out the sibling's session is wiped too: the logout runs, with nothing to reserve.
+                guard !accountFence.isInvalidated, let binding = box.binding else { return MatrixDeviceLogoutLease() }
+                // Under the vault lock: a sibling's seal on that device either finished (and recorded its row,
+                // seen here) or has not checked yet (and is refused while the lease is held).
+                return vault.synchronized {
+                    endedAccounts.beginDeviceLogout(Self.accountKey(binding), deviceId: deviceId, admission: admission,
+                                                    accessToken: accessToken)
+                }
+            },
+            confirmStored: { admission, accessToken in
+                guard let binding = box.binding else { return true }
+                return endedAccounts.confirmStoredSession(Self.accountKey(binding), admission: admission,
+                                                          accessToken: accessToken)
+            },
+            restoredSessionUnkept: { accessToken in
+                guard let binding = box.binding else { return false }
+                return endedAccounts.isUnkeptStoredSession(Self.accountKey(binding), accessToken: accessToken)
+            },
+            beginPresentation: { admission, lease in
+                guard let binding = box.binding else { return true }
+                return endedAccounts.beginPresentation(Self.accountKey(binding), admission: admission, lease: lease)
             },
             sessionFence: fence
         )

@@ -1766,8 +1766,8 @@ extension MatrixSessionExchangeAppTests {
         XCTAssertTrue(accounts.isPersisted, "C repaired the record")
 
         let removed = AppSessionModel.removeStoredSessionOfUnkeptWrite(harness.vault, binding: atelier,
-                                                                       admission: admission, fence: SessionFence(),
-                                                                       endedAccounts: accounts)
+                                                                       admission: admission, accessToken: "mat_exchanged",
+                                                                       fence: SessionFence(), endedAccounts: accounts)
         XCTAssertFalse(removed)
         XCTAssertEqual(accounts.state(key), .removalPending, "the unkept row is held back, never forgotten")
         XCTAssertTrue(accounts.isPersisted)
@@ -1786,9 +1786,10 @@ extension MatrixSessionExchangeAppTests {
     }
 
     /// An upgraded KDV2 entry with no installation ID, whose row for this account cannot be opened (`tampered`)
-    /// or decoded (`invalid JSON`).
+    /// or decoded (`invalid JSON`), or decodes as canonical KDV2 JSON with a device ID the app refuses
+    /// (`appRefused`).
     private func upgradedEntryWithUnreadableRow(_ items: HeldVaultItems, vault: KeychainSessionVault,
-                                                tampered: Bool) throws -> SessionVaultBinding {
+                                                tampered: Bool, appRefused: Bool = false) throws -> SessionVaultBinding {
         let atelier = try binding("atelier.kodera.test")
         let valid = try PersistedMatrixSession(homeserverOrigin: "https://atelier.kodera.test",
             serverName: "atelier.kodera.test", userId: atelier.account.userId, deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVW55",
@@ -1800,7 +1801,11 @@ extension MatrixSessionExchangeAppTests {
         let key = try XCTUnwrap(current[keyName])
         let stored = try IssuerVaultEntry.decode(XCTUnwrap(current[entryName]))
         var row: Data
-        if tampered {
+        if appRefused {
+            row = try Kdv2SessionVaultCodec.seal(MatrixSessionRecord(role: .app, homeserverOrigin: "https://atelier.kodera.test",
+                deviceId: "D!", accessToken: "mat_stored", refreshToken: "mar_stored", issuedAtMs: 1, pusherIds: []).encoded(),
+                issuer: issuer, account: atelier.account, key: key)
+        } else if tampered {
             row = try XCTUnwrap(stored.sessions[atelier.account])
             row[row.count - 1] ^= 1
         } else {
@@ -1810,18 +1815,21 @@ extension MatrixSessionExchangeAppTests {
         try entry.insert(row, for: atelier.account)
         try items.item(entryName).save(entry.encoded())
         XCTAssertNil(try IssuerVaultEntry.decode(XCTUnwrap(items.snapshot()[entryName])).installationId)
-        XCTAssertThrowsError(try vault.open(atelier, allowUnreadableSession: false))
+        // A row the vault reads but the app refuses passes the vault's own strict check: not asked here, where
+        // it would mint an installation ID.
+        if !appRefused { XCTAssertThrowsError(try vault.open(atelier, allowUnreadableSession: false)) }
         return atelier
     }
 
     func testAnUpgradedEntryWithAnUnreadableRowIsLeftByteForByteAloneByEveryOpenBeforeTheChannelFails() async throws {
         for exchangeOn in [false, true] {
-            for tampered in [false, true] {
-                let label = "exchange \(exchangeOn ? "on" : "off"), \(tampered ? "tampered" : "invalid JSON")"
+            for (tampered, appRefused) in [(false, false), (true, false), (false, true)] {
+                let label = "exchange \(exchangeOn ? "on" : "off"), "
+                    + (appRefused ? "device ID the app refuses" : tampered ? "tampered" : "invalid JSON")
                 let items = HeldVaultItems()
                 let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
                                                  items: items.item, wipe: items.wipe)
-                _ = try upgradedEntryWithUnreadableRow(items, vault: vault, tampered: tampered)
+                _ = try upgradedEntryWithUnreadableRow(items, vault: vault, tampered: tampered, appRefused: appRefused)
                 let before = items.snapshot()
                 // The workspace open (switched off), or the workspace start's tenant resolution (exchange on).
                 let harness = try await signedIn(exchangeOn ? Self.on() : .production, vault: vault)

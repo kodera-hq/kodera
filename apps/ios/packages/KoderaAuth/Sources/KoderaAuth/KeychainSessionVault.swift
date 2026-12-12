@@ -84,9 +84,10 @@ public struct KeychainSessionVault: Sendable {
     /// Publish the complete entry before deleting the legacy ciphertext. If deletion is
     /// interrupted, authenticate both copies on retry and keep the committed KDV2 bytes.
     /// `allowUnreadableSession: false` checks the bound row before anything is written: a strict open that throws
-    /// leaves the stored bytes as they were (no installation ID minted, no legacy item retired).
-    private func prepare(_ binding: SessionVaultBinding,
-                         allowUnreadableSession: Bool = true) throws -> (IssuerVaultEntry, Data) {
+    /// leaves the stored bytes as they were (no installation ID minted, no legacy item retired). The check is
+    /// the caller's too (`validateRecord`): a row that decodes but that the app would refuse fails it as well.
+    private func prepare(_ binding: SessionVaultBinding, allowUnreadableSession: Bool = true,
+                         validateRecord: ((MatrixSessionRecord) -> Bool)? = nil) throws -> (IssuerVaultEntry, Data) {
         let name = Self.accountName(binding.issuer)
         let store = item(name)
         let stored = try store.load()
@@ -102,7 +103,8 @@ public struct KeychainSessionVault: Sendable {
         // With a stored entry the key is only read, never created.
         let key = try key(for: name, create: stored == nil)
         if !allowUnreadableSession, let sealed = entry.sessions[binding.account] {
-            _ = try Self.record(sealed, binding, key)
+            let record = try Self.record(sealed, binding, key)
+            if let validateRecord, !validateRecord(record) { throw KoderaMobileFfiError.invalidInput }
         }
         var migrated: Data?
         var retire = false
@@ -145,12 +147,16 @@ public struct KeychainSessionVault: Sendable {
 
     /// `allowUnreadableSession: false` throws for a stored row that cannot be opened (tampered ciphertext,
     /// another binding) or decoded, instead of reading it as an empty slot: a caller that would write into
-    /// an empty slot then never writes over it.
+    /// an empty slot then never writes over it. `validateRecord` (strict opens only) is the caller's own check
+    /// of that row, run before anything is written: a row it refuses throws the same way, with the stored
+    /// bytes untouched.
     public func open(_ binding: SessionVaultBinding, isActive: () -> Bool = { true },
-                     allowUnreadableSession: Bool = true) throws -> (installationId: String, session: MatrixSessionRecord?) {
+                     allowUnreadableSession: Bool = true,
+                     validateRecord: ((MatrixSessionRecord) -> Bool)? = nil) throws -> (installationId: String, session: MatrixSessionRecord?) {
         try Self.gate.withLock {
             guard isActive() else { throw CancellationError() }
-            let (entry, key) = try prepare(binding, allowUnreadableSession: allowUnreadableSession)
+            let (entry, key) = try prepare(binding, allowUnreadableSession: allowUnreadableSession,
+                                           validateRecord: validateRecord)
             guard let id = entry.installationId else { throw KoderaMobileFfiError.invalidInput }
             guard let sealed = entry.sessions[binding.account] else { return (id, nil) }
             if !allowUnreadableSession { return (id, try Self.record(sealed, binding, key)) }
@@ -205,6 +211,12 @@ public struct KeychainSessionVault: Sendable {
             try store.save(entry.encoded())
             return true
         }
+    }
+
+    /// Runs `body` under the vault lock: nothing is sealed, removed or wiped meanwhile, and whatever a seal
+    /// records under that lock (`onSaved`) was recorded before `body` or comes after it.
+    public func synchronized<T>(_ body: () throws -> T) rethrows -> T {
+        try Self.gate.withLock { try body() }
     }
 
     public func wipe() throws { try retireAndWipe {} }

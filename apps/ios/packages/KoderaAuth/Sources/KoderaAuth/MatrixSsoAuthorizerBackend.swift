@@ -46,9 +46,16 @@ public final class MatrixSsoAuthorizerBackend: NSObject {
         guard presenter()?.view.window != nil else {
             throw .identityUnavailable
         }
-        // The caller's own check (a sibling's `403` since it was admitted), here on the main actor: nothing is
-        // presented once it fails.
-        try MatrixSsoPresentation.check()
+        // The caller's own check (a sibling's `403` since it was admitted), here on the main actor, and the
+        // sheet's registration in the same step: nothing is presented once it fails, and a `403` recorded after
+        // it, from any thread, cancels the lease, so the sheet is skipped or, already shown, cancelled.
+        let lease = try MatrixSsoPresentation.begin()
+        defer { lease.end() }
+        lease.whenCancelled {
+            Task { @MainActor [weak self] in
+                self?.activeSession?.cancel()
+            }
+        }
 
         let watchdog = Task { @MainActor [weak self] in
             try? await Task.sleep(for: AppAuthBackend.browserLimit)
@@ -92,12 +99,17 @@ public final class MatrixSsoAuthorizerBackend: NSObject {
                 session.presentationContextProvider = self
                 session.prefersEphemeralWebBrowserSession = false
                 self.activeSession = session
-                // Again in the same main-actor turn as `start()`: nothing can land between this check and the sheet.
+                // Again in the same main-actor turn as `start()`. A `403` recorded after this check cancels the
+                // lease, and its hook cancels the session on the main actor once this turn (and `start()`) is over.
                 let refused: MatrixClientFailure?
                 do throws(MatrixClientFailure) { try MatrixSsoPresentation.check(); refused = nil } catch { refused = error }
+                let cancelled = lease.isCancelled
                 if let refused {
                     self.activeSession = nil
                     continuation.resume(returning: .failure(refused))
+                } else if cancelled {
+                    self.activeSession = nil
+                    continuation.resume(returning: .failure(.accessEnded))
                 } else if fence.isInvalidated || !session.start() {
                     self.activeSession = nil
                     continuation.resume(returning: .failure(fence.isInvalidated ? .signedOut : .identityUnavailable))
@@ -112,6 +124,8 @@ public final class MatrixSsoAuthorizerBackend: NSObject {
         if fence.isInvalidated {
             throw .signedOut
         }
+        // Cancelled under a sibling's `403`: whatever the sheet returned is not used.
+        if lease.isCancelled { throw .accessEnded }
         return try outcome.get()
         #else
         throw .identityUnavailable

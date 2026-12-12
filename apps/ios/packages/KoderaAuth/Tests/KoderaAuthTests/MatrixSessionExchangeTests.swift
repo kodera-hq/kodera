@@ -434,11 +434,58 @@ final class MatrixSessionExchangeTests: XCTestCase {
         XCTAssertEqual(exchangeRequests.count, 6)
         XCTAssertEqual(sleeps.seconds, [15, 30, 5, 15, 30])
 
-        // Transport failures keep their own count: they neither add to nor reset the server errors.
+        // A transport failure interrupts the run: the next `503` is the first of a new run, not the fourth.
         let mixed = SleepLog()
-        ExchangeFixture.install([Self.json(503), .failure(.networkConnectionLost), Self.json(503), Self.json(503), Self.json(503)])
-        do { let observed = await run(try exchanger(FakeIDTokens(), sleeps: mixed)); XCTAssertEqual(observed, .success(.unavailable)) }
+        ExchangeFixture.install([Self.json(503), Self.json(503), Self.json(503), .failure(.networkConnectionLost),
+                                 Self.json(503), Self.json(200, Self.sessionJSON)])
+        guard case .success(.session) = await run(try exchanger(FakeIDTokens(), sleeps: mixed)) else {
+            return XCTFail("503 → 503 → 503 → lost connection → 503 starts the count again: no fallback")
+        }
+        XCTAssertEqual(exchangeRequests.count, 6)
+        XCTAssertEqual(mixed.seconds, [15, 30, 60, 15, 15], "the 503 after the interruption waits as a first retry")
+        // Four consecutive ones still fall back.
+        ExchangeFixture.install([.failure(.networkConnectionLost), Self.json(503), Self.json(503), Self.json(503),
+                                 Self.json(503)])
+        do { let observed = await run(try exchanger(FakeIDTokens())); XCTAssertEqual(observed, .success(.unavailable)) }
         XCTAssertEqual(exchangeRequests.count, 5)
+    }
+
+    func testOnlyAConsecutiveSecondConflictFallsBack() async throws {
+        // 409 → 429 → 409: the `429` ends the run, so the second `409` is retried as a first one.
+        let sleeps = SleepLog()
+        ExchangeFixture.install([Self.json(409), Self.json(429, retryAfter: 5), Self.json(409),
+                                 Self.json(200, Self.sessionJSON)])
+        guard case .success(.session) = await run(try exchanger(FakeIDTokens(), sleeps: sleeps)) else {
+            return XCTFail("409 → 429 → 409 is not two consecutive conflicts")
+        }
+        XCTAssertEqual(exchangeRequests.count, 4)
+        XCTAssertEqual(sleeps.seconds, [30, 5, 30])
+        // 409 → lost connection → 409: the interruption ends the run too.
+        ExchangeFixture.install([Self.json(409), .failure(.networkConnectionLost), Self.json(409),
+                                 Self.json(200, Self.sessionJSON)])
+        guard case .success(.session) = await run(try exchanger(FakeIDTokens())) else {
+            return XCTFail("409 → lost connection → 409 is not two consecutive conflicts")
+        }
+        // 409 → 409 falls back.
+        ExchangeFixture.install([Self.json(409), Self.json(409), Self.json(200, Self.sessionJSON)])
+        do { let observed = await run(try exchanger(FakeIDTokens())); XCTAssertEqual(observed, .success(.unavailable)) }
+        XCTAssertEqual(exchangeRequests.count, 2)
+    }
+
+    func testAStorageFailureReadingTheInstallationIdIsTheServiceNotTheIdentity() async throws {
+        struct KeychainLocked: Error {}
+        let wiring = MatrixSessionExchangeWiring(isEnabled: true, interactiveFallbackAvailable: true,
+                                                 sleep: { _ in }, unit: { 0 })
+        let advertised = try MatrixSessionExchangeLookupBox(.advertised(endpoint()))
+        for (thrown, expected) in [(KeychainLocked() as any Error, MatrixClientFailure.serviceUnavailable),
+                                   (MatrixClientFailure.identityUnavailable, .identityUnavailable),
+                                   (MatrixClientFailure.signedOut, .signedOut)] {
+            let exchanger = wiring.makeExchanger(lookup: { _ in advertised.value }, installationId: { throw thrown },
+                                                 idTokens: FakeIDTokens(), fence: SessionFence(), loopback: .refuse,
+                                                 protocolClass: ExchangeFixture.self)
+            do { let observed = await run(exchanger); XCTAssertEqual(observed, .failure(expected)) }
+        }
+        XCTAssertTrue(exchangeRequests.isEmpty, "nothing sent")
     }
 
     func testTheStatusDecidesBeforeAnOversizedBody() async throws {
@@ -454,9 +501,13 @@ final class MatrixSessionExchangeTests: XCTestCase {
             ExchangeFixture.install([.chunks(status: status, headers: headers, chunks: [big.prefix(40_000), big.suffix(30_000)])])
             do { let observed = await run(try exchanger(FakeIDTokens())); XCTAssertEqual(observed, .failure(expected), "\(status) streamed") }
         }
-        // A 200 that is too large is still outside the contract: unavailable.
+        // A 200 that is too large is outside the contract: a protocol violation, never the fallback.
         ExchangeFixture.install([.chunks(status: 200, headers: ["Content-Type": "application/json"], chunks: [big])])
-        do { let observed = await run(try exchanger(FakeIDTokens())); XCTAssertEqual(observed, .success(.unavailable)) }
+        do { let observed = await run(try exchanger(FakeIDTokens())); XCTAssertEqual(observed, .failure(.protocolViolation)) }
+        // Declared over the limit too.
+        ExchangeFixture.install([.body(status: 200, headers: ["Content-Type": "application/json", "Content-Length": "100000"],
+                                       body: Data("{}".utf8))])
+        do { let observed = await run(try exchanger(FakeIDTokens())); XCTAssertEqual(observed, .failure(.protocolViolation)) }
     }
 
     func testASessionIssuedAsTheAttemptIsAbandonedIsLoggedOut() async throws {
@@ -496,7 +547,7 @@ final class MatrixSessionExchangeTests: XCTestCase {
         guard let exchanger = try exchanger(FakeIDTokens(), fence: fence) else { return XCTFail() }
         // A sibling's recovery of this same device committed: the logout would end the sibling's device.
         let request = MatrixExchangeRequest(reason: .noSession, serverName: Self.server, expectedUserId: Self.userId,
-                                            shouldLogoutCancelled: { devices.record($0); return false })
+                                            shouldLogoutCancelled: { devices.record($0); _ = $1; return false })
         do { _ = try await exchanger(request); XCTFail("an abandoned attempt never returns a session") } catch {
             XCTAssertEqual(error, .signedOut)
         }
@@ -607,9 +658,9 @@ final class MatrixSessionExchangeTests: XCTestCase {
         XCTAssertEqual(try grants.load(), Data("realm-grant".utf8))
     }
 
-    func testABodyOutsideTheContractIsLoggedOutAndCountsAsUnavailable() async throws {
+    func testABodyOutsideTheContractIsLoggedOutAndIsAProtocolViolationNotTheFallback() async throws {
         ExchangeFixture.install([Self.json(200, #"{"user_id":"x","access_token":"mat_bad"}"#), Self.json(200)])
-        do { let observed = await run(try exchanger(FakeIDTokens())); XCTAssertEqual(observed, .success(.unavailable)) }
+        do { let observed = await run(try exchanger(FakeIDTokens())); XCTAssertEqual(observed, .failure(.protocolViolation)) }
         XCTAssertEqual(ExchangeFixture.requests.map { $0.url?.path }, ["/_kodera/matrix/session", "/_matrix/client/v3/logout"])
         XCTAssertEqual(ExchangeFixture.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer mat_bad")
     }
@@ -1079,4 +1130,99 @@ private final class RaceItem: TokenStore, @unchecked Sendable {
         try store.save(data)
     }
     func wipe() throws(TokenStoreFailure) { try store.wipe() }
+}
+
+/// A lookup answer handed to a `@Sendable` closure.
+private struct MatrixSessionExchangeLookupBox: Sendable {
+    let value: TenantExchangeLookup
+    init(_ value: TenantExchangeLookup) { self.value = value }
+}
+
+// MARK: Round 3k
+
+extension MatrixSessionExchangeTests {
+    /// A's exchange runs at generation `0`; sibling B stores its own session on the same device `D` while A's
+    /// `200` is on its way, and A's channel closes as that `200` arrives. A's session is dropped without a
+    /// `/logout`: it would end `D`, and so B's session.
+    func testCancelledGenerationZeroExchangePreservesStoredSiblingDevice() async throws {
+        let issuer = "https://auth.kodera.test/realms/atelier"
+        let device = "KDRABCDEFGHIJKLMNOPQRSTUVWXYZ"
+        let atelier = try SessionVaultBinding(issuer: issuer, account: VaultAccount(serverName: Self.server, userId: Self.userId),
+                                              organisationId: "00000000-0000-4000-8000-000000000001",
+                                              deviceId: "fixture-device")
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
+        _ = try vault.open(atelier)
+        let accounts = MatrixAccessEndedAccounts()
+        let key = MatrixAccessEndedAccounts.accountKey(issuer: issuer, serverName: Self.server, userId: Self.userId)
+        let fence = SessionFence()
+        let siblings = try PersistedMatrixSession(homeserverOrigin: "https://\(Self.server)", serverName: Self.server,
+            userId: Self.userId, deviceId: device, accessToken: "mat_b", refreshToken: "mar_b")
+        let siblingStored = LockedFlag()
+        // A's `200` for (D, mat_1): its headers arrive, then B stores (D, mat_b), then A's channel closes, then
+        // A's body completes.
+        ExchangeFixture.install([
+            .split(status: 200, headers: ["Content-Type": "application/json"], body: Data(Self.sessionJSON.utf8),
+                   between: {
+                       let stored = (try? vault.sealIfActive(siblings.encodeVaultData(), binding: atelier, isActive: {
+                           !accounts.hasActiveDeviceLogout(key, deviceId: device)
+                       }, onSaved: {
+                           accounts.sessionStored(key, deviceId: device, accessToken: "mat_b")
+                       })) ?? false
+                       if stored { siblingStored.set() }
+                       fence.invalidate()
+                   }),
+            Self.json(200),
+        ])
+        let wiring = MatrixSessionExchangeWiring(isEnabled: true, interactiveFallbackAvailable: false,
+                                                 sleep: { _ in }, unit: { 0 })
+        let endpoint = try MatrixSessionExchangeLookupBox(.advertised(endpoint()))
+        guard let exchanger = wiring.makeExchanger(
+            lookup: { _ in endpoint.value }, installationId: { Self.installationId }, idTokens: FakeIDTokens(),
+            fence: fence, loopback: .refuse, protocolClass: ExchangeFixture.self) else { return XCTFail("switched on") }
+        let client = MatrixRoomClient(
+            coreRequester: try CoreRequester(coreApiOrigin: "https://api.kodera.test", loopback: .refuse,
+                                             tokens: FakeIDTokens()),
+            loopback: .refuse, protocolClass: ExchangeFixture.self)
+        let transport = MatrixChannelConversationTransport(
+            roomClient: client, organisationId: atelier.organisationId, organisationSlug: "atelier",
+            matrixDomain: "kodera.test", vaultDeviceId: "01935800-0000-7000-8000-000000000042",
+            initialExpectedSubject: Self.subject,
+            expectedSubjectProvider: { () async throws(MatrixClientFailure) -> String in Self.subject },
+            ssoAuthorizer: { _ throws(MatrixClientFailure) -> MatrixSsoTokenGrant in throw .identityUnavailable },
+            loadVault: { _, _ in nil },
+            saveVault: { _, _, data, admissionHolds, onSaved throws(MatrixClientFailure) -> Bool in
+                do { return try vault.sealIfActive(data, binding: atelier, isActive: admissionHolds, onSaved: onSaved) }
+                catch { throw .protocolViolation }
+            },
+            sessionExchanger: exchanger,
+            interactiveFallbackAvailable: false,
+            admitAccount: { tapped in accounts.admission(key, memberTapped: tapped) { _ in true } },
+            admissionCurrent: { accounts.isCurrent(key, $0) },
+            recoverySuperseded: { accounts.wasSupersededByRecovery(key, admission: $0, deviceId: $1, accessToken: $2) },
+            beginDeviceLogout: { admission, deviceId, accessToken in
+                vault.synchronized {
+                    accounts.beginDeviceLogout(key, deviceId: deviceId, admission: admission, accessToken: accessToken)
+                }
+            },
+            sessionFence: fence)
+        XCTAssertEqual(accounts.generation(key), 0, "no `403` at all")
+        do {
+            _ = try await transport.syncWorkspace()
+            XCTFail("an abandoned attempt never returns a session")
+        } catch {
+            XCTAssertEqual(error, .signedOut)
+        }
+        XCTAssertTrue(siblingStored.value, "B stored its session while A's exchange was in flight")
+        let paths = ExchangeFixture.requests.map { $0.url?.path }
+        XCTAssertEqual(paths, ["/_kodera/matrix/session"], "no `/logout` for mat_1 on D")
+        XCTAssertEqual(try vault.open(atelier).session?.accessToken, "mat_b", "B's session stays")
+        XCTAssertFalse(accounts.hasActiveDeviceLogout(key, deviceId: device))
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var flag = false
+    func set() { lock.withLock { flag = true } }
+    var value: Bool { lock.withLock { flag } }
 }
