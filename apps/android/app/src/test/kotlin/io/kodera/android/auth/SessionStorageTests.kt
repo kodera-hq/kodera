@@ -77,6 +77,7 @@ class SessionStorageTests {
     @Test fun everySessionStoreIsExcludedByNameFromBackupAndTransfer() {
         val stores = listOf(
             SessionStorage.sessionFile(filesDir),
+            SessionStorage.signOutDirectory(filesDir),
             SessionStorage.rustVaultFile(filesDir),
             SessionStorage.vaultV2Directory(filesDir),
             SessionStorage.vaultDeviceIdFile(SessionStorage.sessionDirectory(filesDir)),
@@ -98,6 +99,10 @@ class SessionStorageTests {
         val issuer = SessionStorage.vaultV2Keys(name) as KeystoreSessionKeys
         assertEquals(SessionStorage.VAULT_V2_KEY_ALIAS_PREFIX + name, issuer.alias)
         assertTrue(issuer.alias.startsWith("io.kodera.app.session_vault_v2."))
+        val signOut = SessionStorage.signOutKeys() as KeystoreSessionKeys
+        assertEquals("io.kodera.app.sign_out_intents", signOut.alias)
+        assertEquals("sign-out-intents", SessionStorage.signOutDirectory(filesDir).name)
+        assertEquals(SessionStorage.sessionDirectory(filesDir), SessionStorage.signOutDirectory(filesDir).parentFile)
         val legacy = SessionStorage.legacyVaultKeys() as KeystoreSessionKeys
         assertEquals("io.kodera.app.rust_vault", legacy.alias)
         assertFalse(issuer.alias == legacy.alias)

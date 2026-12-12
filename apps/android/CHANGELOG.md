@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Finish offline sign-outs on reconnect and renew message access quietly while keeping the same device.
+
 - Prepare messages that open without a second sign-in, with plain notices when messages are not available yet, when you no longer have access to a workspace, or when to try again in a moment, and an "Open messages" action. Once access to a workspace ends, every open channel says so at once, even a confidential one, and nothing offers to sign in again. A requested wait is kept even if the app restarts. This is switched off in this version: messages open as before.
 
 - Switching workspaces now keeps you signed in to messaging in each one. After an update, opening your previous workspace moves its saved messaging sign-in into secure storage tied to this device, and it is never included in backups or device transfers.

@@ -1483,4 +1483,23 @@ class KoderaSignInServiceTests {
         }
     }
 
+    @Test fun anEndingGrantCannotBeRestoredOrRewrittenWhileDeviceRevocationFinishes() {
+        val store = InMemoryTokenStore()
+        val backend = FakeBackend { StoredGrant(issuer, "grant-old", "alice") }
+        val service = KoderaSignInService(configuration(), store, backend)
+        val owner = service.signInAccepted(issuer)
+        owner.forgetLocalGrantForSignOut()
+        assertNull(store.load())
+        backend.refreshResults += { FreshToken("access", StoredGrant(issuer, "grant-rotated", "alice"), "fresh-id") }
+        assertEquals("fresh-id", owner.refreshWithIdToken().takeIdToken())
+        assertNull("a revocation refresh must not restore the signed-out member", store.load())
+        assertNull(KoderaSignInService(configuration(), store, backend).restoreAccepted())
+        owner.signOut()
+        assertEquals("grant-rotated", backend.revoked.single().state)
+        backend.authorizeResult = { StoredGrant(issuer, "grant-new", "bob") }
+        service.signInAccepted(issuer)
+        owner.forgetLocalGrantForSignOut()
+        assertNotNull("the old owner must never erase the replacement", store.load())
+    }
+
 }

@@ -1061,4 +1061,26 @@ class RustSessionVaultTests {
         assertEquals("syt_newer", replacement.accessToken)
         assertEquals("a replacement keeps its own refresh token", "syr_syt_newer", replacement.refreshToken)
     }
+    @Test fun signOutSnapshotIsDurableBeforeTheInstallationAndItsKeyCanRetire() {
+        val binding = VaultTestKeys.binding(orgA, device)
+        vault.sealIfActive(VaultTestKeys.persisted(binding, "syt_old"), binding) { true }
+        val old = checkNotNull(vault.open(binding)).installationId
+        var writable = false
+        var recorded: String? = null
+        val retirement = vault.beginRetirement(binding.issuer, sealSignOut = { installation, records ->
+            assertNotNull(keys.issuerKey(binding.issuer))
+            assertEquals("syt_old", records.getValue(binding.account).accessToken)
+            if (!writable) throw TokenStoreException("disk unavailable")
+            recorded = installation
+        })
+        assertThrows(TokenStoreException::class.java) { vault.retire(retirement) }
+        assertTrue(entryFile().exists())
+        assertNotNull(keys.issuerKey(binding.issuer))
+        writable = true
+        assertTrue(vault.retire(retirement))
+        assertEquals(old, recorded)
+        assertNull(keys.issuerKey(binding.issuer))
+        assertNotEquals(old, vault.open(binding)?.installationId)
+    }
+
 }

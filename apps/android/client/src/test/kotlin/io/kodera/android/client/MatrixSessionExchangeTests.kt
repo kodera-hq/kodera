@@ -90,8 +90,8 @@ class MatrixSessionExchangeTests {
         else reply(request, code, "{}", retryAfter?.let { mapOf("Retry-After" to it) } ?: emptyMap(), "application/problem+json")
     }
 
-    @Test fun theSwitchIsCompiledOff() {
-        assertFalse(MatrixSessionExchangeSwitch.isCompiledOn)
+    @Test fun theSwitchIsCompiledOn() {
+        assertTrue(MatrixSessionExchangeSwitch.isCompiledOn)
     }
 
     @Test fun everyUrlOutsideTheRuleIsRefusedBeforeAnyRequest() {

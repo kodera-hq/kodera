@@ -41,6 +41,7 @@ class KoderaSignInService private constructor(
         admissions: RefreshAdmissionGates) : this(configuration, store, backend, SIGN_OUT_WAIT_MILLIS, admissions)
 
     private var acceptedOwner: AcceptedOwner? = null
+    private var signOutDetachedOwner: AcceptedOwner? = null
     private val lock = Any()
     @Volatile private var grant: StoredGrant? = null
     private var admitted: AdmittedIssuer? = null
@@ -274,6 +275,14 @@ class KoderaSignInService private constructor(
      * The ID token a refresh brought is passed on only once the grant recording it is persisted; when
      * nothing was persisted, or the save failed, it is dropped here and never handed out.
      */
+    /** The ending grant stays in memory for revocation, but a crash must never restore it as signed in. */
+    internal fun forgetLocalGrantForSignOut(owner: AcceptedOwner) = synchronized(lock) {
+        if (owns(owner)) {
+            store.wipe()
+            signOutDetachedOwner = owner
+        }
+    }
+
     private fun refreshLocked(owner: AcceptedOwner, forceRefresh: Boolean): OwnerRefresh {
         admissions.before()
         val (current, started) = synchronized(lock) {
@@ -299,7 +308,7 @@ class KoderaSignInService private constructor(
                 fresh.takeIdToken()
                 return OwnerRefresh(AccessToken(fresh.accessToken, started), null, owner)
             }
-            try { persist(fresh.grant) } catch (_: TokenStoreException) {
+            try { if (signOutDetachedOwner !== owner) persist(fresh.grant) } catch (_: TokenStoreException) {
                 fresh.takeIdToken()
                 wipeLocal(SessionEndCause.OTHER)
                 throw AccessTokenException(AccessTokenFailure.SIGNED_OUT)
@@ -414,6 +423,7 @@ class KoderaSignInService private constructor(
         val event = SessionEnded(generation, cause, owner)
         owner?.retire()
         acceptedOwner = null
+        signOutDetachedOwner = null
         generation++
         grant = null
         admitted = null

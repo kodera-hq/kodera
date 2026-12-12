@@ -133,6 +133,8 @@ fun SignedInScreen(
     canActivateProximity: Boolean = true,
     readAttemptId: Long = 0L,
     onOpenProximityChannel: (() -> Unit)? = null,
+    signOutFinishing: Boolean = false,
+    onSignOutRetry: () -> Unit = {},
 ) {
     val context = LocalContext.current
     val animatorScale = remember(context) {
@@ -215,6 +217,10 @@ fun SignedInScreen(
                 ) {
                     when (navigation.selectedTab) {
                         WorkspaceTab.CHANNELS -> ShellColumn {
+                            if (signOutFinishing) {
+                                Text(stringResource(R.string.sign_out_finishing), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                                OutlinedButton(onClick = onSignOutRetry) { Text(stringResource(R.string.conversation_retry_send)) }
+                            }
                             WorkspaceHeader(member = presentation.member, workspace = workspace, onRefresh = onWorkspaceRetry)
                             if (voluntaryProximityController != null) {
                                 ProximityQuickCard(

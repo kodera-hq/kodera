@@ -45,7 +45,17 @@ fun interface AuthenticatedCallDescriptorResolver {
 class TelecomPushCoordinator(
     private val driver: TelecomConnectionDriver? = null,
     private val descriptorResolver: AuthenticatedCallDescriptorResolver? = null,
+    /** Supplied by the provisioned push provider; B1 without a pushkey leaves this absent. */
+    matrixPusher: io.kodera.android.client.MatrixPusherRegistration? = null,
 ) {
+    @Volatile var matrixPusher = matrixPusher
+        private set
+
+    /** The push provider restores its registration at launch before message startup. */
+    fun provisionMatrixPusher(registration: io.kodera.android.client.MatrixPusherRegistration?) {
+        matrixPusher = registration
+    }
+
     private val stateMachine = CallSessionState()
     private var stopped = false
 

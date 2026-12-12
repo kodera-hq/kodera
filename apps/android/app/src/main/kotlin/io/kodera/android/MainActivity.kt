@@ -95,6 +95,8 @@ class MainActivity : ComponentActivity() {
                             onCheckAgain = session::checkMemberAgain,
                             onWorkspaceRetry = session::retryWorkspace,
                             onSignOut = session::signOut,
+                            signOutFinishing = session.signOutFinishing,
+                            onSignOutRetry = session::retrySignOuts,
                             telecomCoordinator = session.telecomCoordinator,
                             voluntaryProximityController = session.voluntaryProximityController,
                             proximityPreparing = session.proximityPreparing,

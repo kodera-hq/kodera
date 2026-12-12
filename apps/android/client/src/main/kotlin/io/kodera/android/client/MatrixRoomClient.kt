@@ -69,6 +69,7 @@ enum class MatrixClientError {
     OPEN_MESSAGES_REQUIRED,
     /** The exchange asked to wait, or no fresh identity was at hand: try again in a moment. Never a fallback. */
     TRY_LATER,
+    SIGN_OUT_FINISHING,
 }
 
 class MatrixClientException(
@@ -2230,6 +2231,8 @@ class MatrixExchangeBinding(
     val logout: (PersistedMatrixSession) -> Unit,
     /** A back-off wait the exchange asked for, taken with no lock held; ends early (throwing) with the fence. */
     val pause: (Long) -> Unit = { millis -> Thread.sleep(millis) },
+    val renewalDue: (PersistedMatrixSession) -> Boolean = { false },
+    val saveExchangedVault: (ByteArray) -> Boolean = saveVault,
 )
 
 /**
@@ -2505,7 +2508,7 @@ class MatrixChannelConversationTransport private constructor(
             rememberedGuard(mode)?.let { checkAccount(it) }
             val account = mode.accountFor(inMem.serverName)
             checkAccount(account)
-            if (!account.isRefused(inMem.accessToken)) return inMem.homeserverOrigin to inMem.accessToken
+            if (!account.isRefused(inMem.accessToken) && resolvedBinding(mode)?.renewalDue?.invoke(inMem) != true) return inMem.homeserverOrigin to inMem.accessToken
             synchronized(stateLock) { if (cachedSession === inMem) cachedSession = null }
         }
         return establishExchanged(strategy, mode, refused = inMem).session.let { it.homeserverOrigin to it.accessToken }
@@ -2916,6 +2919,8 @@ class MatrixChannelConversationTransport private constructor(
      * Exchange mode only: establishes the workspace's session silently (never a prompt or a browser) and
      * runs one workspace-wide `/sync` before any channel opens. Returns `next_batch`.
      */
+    fun maintainSession() { resolveAuthenticatedContext() }
+
     fun syncWorkspace(): String {
         if ((authStrategy as? AuthStrategy.SsoVault)?.exchange == null) throw MatrixClientException(MatrixClientError.INVALID_INPUT)
         return withAuthenticatedRetry { origin, token, _, guard -> roomClient.syncWorkspace(origin, token, guard) }
@@ -3052,7 +3057,7 @@ class MatrixChannelConversationTransport private constructor(
             val exchangeLogouts = ArrayList<() -> Unit>()
             val step: Any? = try { account.lock.withLock {
                 account.checkNotEnded()
-                usable(binding.loadVault, expectedSub, account, refused)?.let { return@withLock it }
+                usable(binding.loadVault, expectedSub, account, refused)?.takeUnless(binding.renewalDue)?.let { return@withLock it }
                 when (val outcome = exchange(reason, { account.markEndedNow() }, exchangeLogouts)) {
                     is MatrixExchangeOutcome.Issued -> outcome.session.also { issued ->
                         owedLogout = issued
@@ -3110,18 +3115,26 @@ class MatrixChannelConversationTransport private constructor(
      * it out, once the account's lock is released (a logout is a network call).
      */
     private fun persistIssued(binding: MatrixExchangeBinding, session: PersistedMatrixSession) {
-        val saved = !roomClient.isFenceInvalidated && binding.saveVault(session.encodeVaultBytes())
+        val saved = !roomClient.isFenceInvalidated && binding.saveExchangedVault(session.encodeVaultBytes())
         if (!saved || roomClient.isFenceInvalidated) throw MatrixClientException(MatrixClientError.SIGNED_OUT)
     }
 
+    private val readinessRecovery = java.util.concurrent.atomic.AtomicBoolean()
+
     private fun adopt(strategy: AuthStrategy.SsoVault, session: PersistedMatrixSession): PersistedMatrixSession {
+        try { strategy.onSessionEstablished?.invoke(session) }
+        catch (error: MatrixClientException) {
+            val mode = strategy.exchange
+            if (error.reason != MatrixClientError.UNAUTHORIZED || mode == null || !readinessRecovery.compareAndSet(false, true)) throw error
+            try { return recoverExchanged(strategy, mode, session).session }
+            finally { readinessRecovery.set(false) }
+        }
         synchronized(stateLock) {
             cachedSession = session
             cachedHomeserverOrigin = session.homeserverOrigin
             currentOwnUserId = session.userId
         }
         exchangeFallbackPending = false
-        strategy.onSessionEstablished?.invoke(session)
         return session
     }
 

@@ -32,12 +32,11 @@ import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLException
 
 /**
- * The build-time switch of the Matrix session exchange (SRV-ADR-0027). Off in this build: no tenant read,
- * no forced ID-token refresh and no exchange request ever happens, and the Matrix sign-in works as before.
- * It is turned on together with the sign-out rule, so no exchanged session exists without it.
+ * The build-time switch of the Matrix session exchange (SRV-ADR-0027). Enabled together with durable
+ * sign-out replay, so an exchanged session always has a revocation owner.
  */
 object MatrixSessionExchangeSwitch {
-    @JvmStatic val isCompiledOn: Boolean = false
+    @JvmStatic val isCompiledOn: Boolean = true
 }
 
 /** An exchange URL Core advertised that passed the check; the URL is rebuilt from the checked host. */
@@ -777,6 +776,45 @@ class MatrixSessionExchangeClient internal constructor(
         try { http.newCall(request).execute().close() } catch (_: IOException) { }
     }
 
+    class SignOutAnswer(val code: Int, val retryAfterSeconds: Long?)
+
+    /** The caller has already checked endpoint and subject binding. Never follows redirects. */
+    fun signOut(url: String, installationId: String, idToken: String): SignOutAnswer {
+        require(validToken(idToken))
+        val body = JsonObject().apply { addProperty("installation_id", installationId) }.toString().toByteArray()
+        val request = Request.Builder().url(url).header("Authorization", "Bearer $idToken")
+            .header("Cache-Control", "no-store").post(oneShotBody(body)).build()
+        return http.newCall(request).execute().use { SignOutAnswer(it.code, retryAfterSeconds(it, clockMillis())) }
+    }
+
+    /** Sends the session's own token directly, even past its refresh lapse. */
+    fun completeLogout(origin: String, accessToken: String): Boolean {
+        require(validToken(accessToken))
+        val request = Request.Builder().url("$origin/_matrix/client/v3/logout")
+            .header("Authorization", "Bearer $accessToken").header("Cache-Control", "no-store")
+            .post(oneShotBody("{}".toByteArray())).build()
+        return http.newCall(request).execute().use { response ->
+            if (response.code == 200) true
+            else if (response.code != 401) false
+            else {
+                val root = readBounded(response)?.let { runCatching { StrictJson.parse(it).objectValue() }.getOrNull() }
+                root?.get("errcode") == JsonValue.StringValue("M_UNKNOWN_TOKEN") &&
+                    (root["soft_logout"] == null || root["soft_logout"] == JsonValue.BooleanValue(false))
+            }
+        }
+    }
+
+    /** Re-set a supplied registration with this device's credential before it can be reported ready. */
+    fun setPusher(session: PersistedMatrixSession, registration: MatrixPusherRegistration) {
+        val request = Request.Builder().url("${session.homeserverOrigin}/_matrix/client/v3/pushers/set")
+            .header("Authorization", "Bearer ${session.accessToken}").header("Cache-Control", "no-store")
+            .post(oneShotBody(registration.json())).build()
+        http.newCall(request).execute().use {
+            if (it.code == 401) throw MatrixClientException(MatrixClientError.UNAUTHORIZED)
+            if (it.code != 200) throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+        }
+    }
+
     private fun issued(body: ByteArray?, endpoint: MatrixSessionExchangeEndpoint, serverName: String,
         expectedUserId: String, fence: SessionFence, discard: (String, String) -> Unit): MatrixExchangeOutcome {
         val root = body?.let { runCatching { StrictJson.parse(it, BODY_LIMIT).objectValue() }.getOrNull() }
@@ -951,4 +989,19 @@ class MatrixSessionExchangeClient internal constructor(
             } finally { fence.unregisterCancellation(registration) }
         }
     }
+}
+
+/** Provider registration supplied by the app's push owner; absent until a provider is provisioned. */
+class MatrixPusherRegistration(private val pushkey: String, private val appId: String, private val gatewayUrl: String) {
+    init {
+        require(pushkey.isNotBlank() && appId.isNotBlank())
+        require(gatewayUrl.startsWith("https://"))
+    }
+    internal fun json(): ByteArray = JsonObject().apply {
+        addProperty("pushkey", pushkey); addProperty("app_id", appId); addProperty("kind", "http")
+        addProperty("app_display_name", "Kodera"); addProperty("device_display_name", "Android")
+        addProperty("lang", "en"); addProperty("append", false)
+        add("data", JsonObject().apply { addProperty("url", gatewayUrl); addProperty("format", "event_id_only") })
+    }.toString().toByteArray()
+    override fun toString() = "MatrixPusherRegistration(<redacted>)"
 }
