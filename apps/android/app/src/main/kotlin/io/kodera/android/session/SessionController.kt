@@ -120,6 +120,7 @@ import java.io.File
 import java.security.SecureRandom
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+import kotlin.concurrent.withLock
 
 /**
  * How the controller reaches the Matrix session exchange (SRV-ADR-0027). Production follows the build's
@@ -1802,6 +1803,18 @@ class SessionController internal constructor(
             exchange = if (matrixSessionExchange.isEnabled) {
                 exchangeMode(org, owner, requester, conversationFence, matrixDomain, isActive, vaultReadFailed)
             } else null,
+            // Fenced by the realm session, not this channel: a channel closed while Matrix answered a refresh
+            // still drops the spent token, so the next channel never sends it again.
+            stripSpentRefreshToken = { _, _, spentAccessToken ->
+                if (vault == null || binding == null) false
+                else try {
+                    vault.stripRefreshTokenIfMatching(binding, spentAccessToken) { !owner.isRetired && generation === owner }
+                } catch (_: TokenStoreException) {
+                    false
+                } finally {
+                    settleDrainedRetirements(vault)
+                }
+            },
         )
         return transport
     }
@@ -1888,6 +1901,7 @@ class SessionController internal constructor(
                     exchangeAccounts.existingAccount("$issuer\n@${subject.orEmpty()}:$slug.$matrixDomain")
                 }
             },
+            tenantPublishReadLock = exchangeAccounts.tenantPublishLock.readLock(),
         )
     }
 
@@ -1939,9 +1953,13 @@ class SessionController internal constructor(
         // one left on disk, whichever of two concurrent resolutions writes last.
         synchronized(tenantWriteLock(owner)) {
             if (owner.isRetired || generation !== owner || !store.writeTenant(realm, organisationId, slug)) return false
-            synchronized(vaultStateLock) {
-                if (owner.isRetired || generation !== owner) return false
-                exchangeAccounts.rememberTenant(exchangeTenantKey(owner.session.issuer, subject, organisationId), slug)
+            // Published under the write side of the tenant-publication lock: a transport between the comparison of
+            // its locked accounts and the commit of its seal holds the read side, so no tenant appears unseen there.
+            exchangeAccounts.tenantPublishLock.writeLock().withLock {
+                synchronized(vaultStateLock) {
+                    if (owner.isRetired || generation !== owner) return false
+                    exchangeAccounts.rememberTenant(exchangeTenantKey(owner.session.issuer, subject, organisationId), slug)
+                }
             }
         }
         return true
@@ -2141,7 +2159,10 @@ class SessionController internal constructor(
         loadedWorkspaceKey = null
         closeChannel()
         stopWorkspaceMessages()
-        if (clearExchangeAccounts) synchronized(vaultStateLock) { exchangeAccounts.clear() }
+        if (clearExchangeAccounts) {
+            // Never while a transport is between the comparison of its locked accounts and its committed seal.
+            exchangeAccounts.tenantPublishLock.writeLock().withLock { synchronized(vaultStateLock) { exchangeAccounts.clear() } }
+        }
         configureSessionCoordinators(null)
         core?.requester?.close()
         core = null

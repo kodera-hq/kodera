@@ -14,8 +14,13 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.nio.channels.FileChannel
+import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.Proxy
@@ -284,8 +289,17 @@ private val REFUSED_DIGEST = Regex("[0-9a-f]{64}")
  * The session ordering both stores share. Every record name starts with its issuer's digest; a record
  * written by this process remembers the epoch of the session that wrote it, and one read from an earlier
  * process counts as epoch 0.
+ *
+ * Two locks, always taken in this order: an I/O lock that serialises every read, write and listing of the
+ * records, and a state lock that guards only the epochs in memory and is never held across any I/O. A
+ * session's start and a retirement take the state lock alone, so a sign-out on the main thread never waits
+ * for a write that is syncing a file. A write the retirement overtook is removed again once it returns.
  */
 abstract class EpochedMatrixExchangeStore : MatrixSessionExchangeDeadlines {
+    /** Guards [epochs], [retiredUpTo] and [writtenAt]; no I/O is ever done while it is held. */
+    private val metaLock = Any()
+    /** Serialises [readRaw], [writeRaw] and [names]; taken before [metaLock], never inside it. */
+    private val ioLock = Any()
     private var epochs = 0L
     private val retiredUpTo = HashMap<String, Long>()
     private val writtenAt = HashMap<String, Long>()
@@ -298,40 +312,66 @@ abstract class EpochedMatrixExchangeStore : MatrixSessionExchangeDeadlines {
     protected abstract fun names(prefix: String): Collection<String>
 
     override fun beginSession(issuer: String, subject: String): MatrixExchangeScope =
-        synchronized(this) { MatrixExchangeScope(issuer, subject, ++epochs) }
+        synchronized(metaLock) { MatrixExchangeScope(issuer, subject, ++epochs) }
 
     override fun beginRetirement(issuer: String): MatrixExchangeRetirement {
-        val upTo = synchronized(this) {
+        val upTo = synchronized(metaLock) {
             val key = digest(issuer)
             epochs.also { retiredUpTo[key] = maxOf(retiredUpTo[key] ?: 0L, it) }
         }
         return MatrixExchangeRetirement { forget(issuer, upTo) }
     }
 
-    override fun load(scope: MatrixExchangeScope, record: String): String? = synchronized(this) {
+    override fun load(scope: MatrixExchangeScope, record: String): String? = synchronized(ioLock) {
         val name = name(scope, record)
-        if (isRetired(name, digest(scope.issuer))) null else readRaw(name)
+        val issuerKey = digest(scope.issuer)
+        if (synchronized(metaLock) { isRetired(name, issuerKey) }) return null
+        val value = readRaw(name)
+        // A retirement that landed during the read: what it covers reads as absent.
+        if (synchronized(metaLock) { isRetired(name, issuerKey) }) null else value
     }
 
-    override fun store(scope: MatrixExchangeScope, record: String, value: String?): Boolean = synchronized(this) {
-        if (scope.epoch <= (retiredUpTo[digest(scope.issuer)] ?: 0L)) return false
+    override fun store(scope: MatrixExchangeScope, record: String, value: String?): Boolean {
+        val issuerKey = digest(scope.issuer)
+        if (synchronized(metaLock) { isRetiredScope(scope, issuerKey) }) return false
         val name = name(scope, record)
-        writtenAt[name] = scope.epoch
-        writeRaw(name, value)
-        true
+        synchronized(ioLock) {
+            synchronized(metaLock) {
+                if (isRetiredScope(scope, issuerKey)) return false
+                writtenAt[name] = scope.epoch
+            }
+            val failure = try { writeRaw(name, value); null } catch (error: MatrixExchangeStorageException) { error }
+            if (synchronized(metaLock) { isRetiredScope(scope, issuerKey) }) {
+                // Retired while the write was syncing: the record is removed again (it already reads as absent, and a
+                // removal that fails is the retirement's clean-up to finish), and the write counts as refused.
+                runCatching { writeRaw(name, null) }
+                synchronized(metaLock) { if (writtenAt[name] == scope.epoch) writtenAt.remove(name) }
+                return false
+            }
+            failure?.let { throw it }
+            return true
+        }
     }
 
-    private fun forget(issuer: String, upTo: Long): Boolean = synchronized(this) {
+    private fun forget(issuer: String, upTo: Long): Boolean = synchronized(ioLock) {
         val retired = try { names(digest(issuer) + "-").toList() } catch (_: MatrixExchangeStorageException) { return false }
         var complete = true
         for (name in retired) {
-            if ((writtenAt[name] ?: 0L) > upTo) continue
+            if (synchronized(metaLock) { (writtenAt[name] ?: 0L) > upTo }) continue
             // A record that stays on disk still reads as absent in this process; the failure is reported.
-            try { writeRaw(name, null); writtenAt.remove(name) } catch (_: MatrixExchangeStorageException) { complete = false }
+            try {
+                writeRaw(name, null)
+                synchronized(metaLock) { writtenAt.remove(name) }
+            } catch (_: MatrixExchangeStorageException) { complete = false }
         }
         complete
     }
 
+    /** Callers hold [metaLock]. */
+    private fun isRetiredScope(scope: MatrixExchangeScope, issuerKey: String): Boolean =
+        scope.epoch <= (retiredUpTo[issuerKey] ?: 0L)
+
+    /** Callers hold [metaLock]. */
     private fun isRetired(name: String, issuerKey: String): Boolean {
         val retired = retiredUpTo[issuerKey] ?: return false
         return (writtenAt[name] ?: 0L) <= retired
@@ -348,10 +388,16 @@ abstract class EpochedMatrixExchangeStore : MatrixSessionExchangeDeadlines {
 
 /**
  * One small file per record in [directory], named by digests (no identifier is written in a file name),
- * replaced atomically and synced. A record that cannot be read, or is malformed, fails closed. A write that
- * fails is kept in memory, so the process still honours it, and the failure is reported to the caller.
+ * replaced atomically and synced: the file before it is moved into place, then [directory] after every
+ * replacement or removal, and, when a write creates [directory], the parent of every directory it created.
+ * A record that cannot be read, or is malformed, fails closed. A write that fails (its directory sync
+ * included) is kept in memory, so the process still honours it, and the failure is reported to the caller.
  */
-class FileMatrixSessionExchangeDeadlines(private val directory: File) : EpochedMatrixExchangeStore() {
+class FileMatrixSessionExchangeDeadlines(
+    private val directory: File,
+    /** Flushes a directory's entries to the storage device. Tests inject a failure. */
+    private val syncDirectory: (Path) -> Unit = { dir -> FileChannel.open(dir, StandardOpenOption.READ).use { it.force(true) } },
+) : EpochedMatrixExchangeStore() {
     private val unsaved = HashMap<String, String?>()
 
     override fun readRaw(name: String): String? {
@@ -380,15 +426,21 @@ class FileMatrixSessionExchangeDeadlines(private val directory: File) : EpochedM
             if (value == null) {
                 // A directory that lists but cannot be searched answers "absent" to `File.exists()`: the delete is
                 // asked of the file system itself, and "nothing deleted" counts only where the directory answers.
-                if (!Files.deleteIfExists(file.toPath()) && !directoryAnswers()) throw IOException("not deleted")
+                if (Files.deleteIfExists(file.toPath())) syncDirectory(directory.toPath())
+                else if (!directoryAnswers()) throw IOException("not deleted")
             } else {
-                if (!directory.isDirectory && !directory.mkdirs()) throw IOException("no directory")
+                ensureDirectory()
                 val temporary = File(directory, "$name.tmp")
                 FileOutputStream(temporary).use { out ->
                     out.write(value.toByteArray(Charsets.UTF_8))
                     out.fd.sync()
                 }
-                if (!temporary.renameTo(file)) throw IOException("not replaced")
+                try {
+                    Files.move(temporary.toPath(), file.toPath(), StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+                } catch (_: AtomicMoveNotSupportedException) {
+                    if (!temporary.renameTo(file)) throw IOException("not replaced")
+                }
+                syncDirectory(directory.toPath())
             }
             unsaved.remove(name)
         } catch (error: IOException) {
@@ -399,6 +451,29 @@ class FileMatrixSessionExchangeDeadlines(private val directory: File) : EpochedM
             throw MatrixExchangeStorageException("not saved", error)
         }
     }
+
+    /**
+     * Creates [directory] with its missing parents, then syncs, outermost first, the parent of each directory
+     * it created, so the new directory's link is durable before any record in it counts as written. A parent
+     * whose sync failed stays owed until one succeeds, so a retry never skips it.
+     */
+    private fun ensureDirectory() {
+        val missing = ArrayList<File>()
+        var cursor: File? = directory.absoluteFile
+        while (cursor != null && !cursor.isDirectory) {
+            missing += cursor
+            cursor = cursor.parentFile
+        }
+        for (created in missing.asReversed()) created.parentFile?.let { pendingParentSyncs += it }
+        if (missing.isNotEmpty() && !directory.mkdirs() && !directory.isDirectory) throw IOException("no directory")
+        for (parent in pendingParentSyncs.toList()) {
+            syncDirectory(parent.toPath())
+            pendingParentSyncs -= parent
+        }
+    }
+
+    /** Parents that gained a directory whose link is not yet known to be durable. */
+    private val pendingParentSyncs = LinkedHashSet<File>()
 
     override fun names(prefix: String): Collection<String> {
         // A directory that lists without being searchable gives names this process could never remove.

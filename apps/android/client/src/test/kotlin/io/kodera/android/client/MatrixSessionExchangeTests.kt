@@ -1000,4 +1000,102 @@ class MatrixSessionExchangeTests {
         // A second `409` in one sequence is still the fallback's.
         assertEquals(MatrixExchangeOutcome.Unavailable, Harness(script = statuses(409, 409, retryAfter = "1")).exchange())
     }
+
+    // ---- Round 8 ----
+
+    /**
+     * Every write that creates the directory syncs the parent of each directory it created, outermost first; every
+     * replacement and every removal syncs the directory itself. A removal of nothing syncs nothing.
+     */
+    @Test fun everyReplacementRemovalAndCreatedDirectoryIsSynced() {
+        val root = java.nio.file.Files.createTempDirectory("exchange-sync").toFile()
+        val directory = java.io.File(root, "a/b")
+        val synced = CopyOnWriteArrayList<java.nio.file.Path>()
+        val store = FileMatrixSessionExchangeDeadlines(directory) { synced.add(it) }
+        val scope = store.beginSession("https://id.kodera.test/realms/kodera", "sub-1")
+        assertTrue(store.writeTenant(scope, "org-1", "atelier"))
+        assertEquals("the created directories' parents, then the directory",
+            listOf(root, java.io.File(root, "a"), directory).map { it.toPath() }, synced.toList())
+        synced.clear()
+        assertTrue(store.writeTenant(scope, "org-1", "studio"))
+        assertEquals(listOf(directory.toPath()), synced.toList())
+        synced.clear()
+        assertTrue(store.store(scope, "tenant\norg-1", null))
+        assertEquals("a removal syncs the directory", listOf(directory.toPath()), synced.toList())
+        synced.clear()
+        assertTrue(store.store(scope, "tenant\norg-1", null))
+        assertTrue("nothing removed, nothing synced", synced.isEmpty())
+    }
+
+    /** A directory sync that fails fails the write closed; the value still holds for the process, and the sync stays owed. */
+    @Test fun aDirectorySyncThatFailsFailsTheWriteClosed() {
+        val root = java.nio.file.Files.createTempDirectory("exchange-sync-fail").toFile()
+        val directory = java.io.File(root, "holds")
+        var failing = true
+        val synced = CopyOnWriteArrayList<java.nio.file.Path>()
+        val store = FileMatrixSessionExchangeDeadlines(directory) { path ->
+            if (failing) throw IOException("sync refused")
+            synced.add(path)
+        }
+        val scope = store.beginSession("https://id.kodera.test/realms/kodera", "sub-1")
+        assertThrows(MatrixExchangeStorageException::class.java) { store.writeTenant(scope, "org-1", "atelier") }
+        assertEquals("honoured in this process", "atelier", store.readTenant(scope, "org-1"))
+        failing = false
+        assertTrue(store.writeTenant(scope, "org-1", "atelier"))
+        assertEquals("the parent's sync was still owed", listOf(root.toPath(), directory.toPath()), synced.toList())
+        failing = true
+        assertThrows(MatrixExchangeStorageException::class.java) { store.store(scope, "tenant\norg-1", null) }
+        assertNull("a removal whose sync failed still reads as absent here", store.readTenant(scope, "org-1"))
+        // The production sync flushes a real directory without failing.
+        val real = FileMatrixSessionExchangeDeadlines(java.io.File(root, "real"))
+        val realScope = real.beginSession("https://id.kodera.test/realms/kodera", "sub-1")
+        assertTrue(real.writeTenant(realScope, "org-1", "atelier"))
+        assertTrue(real.store(realScope, "tenant\norg-1", null))
+    }
+
+    /** A store whose record write stalls until released, as a file and directory sync can. */
+    private class StallingStore : EpochedMatrixExchangeStore() {
+        val records = java.util.concurrent.ConcurrentHashMap<String, String>()
+        @Volatile var stall: java.util.concurrent.CountDownLatch? = null
+        val entered = java.util.concurrent.CountDownLatch(1)
+        override fun readRaw(name: String): String? = records[name]
+        override fun writeRaw(name: String, value: String?) {
+            stall?.let { entered.countDown(); it.await(10, java.util.concurrent.TimeUnit.SECONDS) }
+            if (value == null) records.remove(name) else records[name] = value
+        }
+        override fun names(prefix: String): Collection<String> = records.keys.filter { it.startsWith(prefix) }
+    }
+
+    /**
+     * A write is syncing when the member signs out: the retirement (and a new session's start) never waits for it,
+     * and once the write returns, what it wrote is removed and never reaches the next session.
+     */
+    @Test fun aRetirementNeverWaitsForAStalledWriteAndTheWriteNeverOutlivesIt() {
+        val issuer = "https://id.kodera.test/realms/kodera"
+        val store = StallingStore()
+        val scope = store.beginSession(issuer, "sub-1")
+        val release = java.util.concurrent.CountDownLatch(1)
+        store.stall = release
+        val pool = java.util.concurrent.Executors.newCachedThreadPool()
+        try {
+            val writer = pool.submit<Boolean> { store.writeTenant(scope, "org-1", "atelier") }
+            assertTrue(store.entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            val retirement = pool.submit<MatrixExchangeRetirement> { store.beginRetirement(issuer) }
+                .get(2, java.util.concurrent.TimeUnit.SECONDS)
+            val next = pool.submit<MatrixExchangeScope> { store.beginSession(issuer, "sub-1") }
+                .get(2, java.util.concurrent.TimeUnit.SECONDS)
+            store.stall = null
+            release.countDown()
+            assertFalse("the overtaken write counts as refused", writer.get(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertTrue("removed again once it returned", store.records.isEmpty())
+            assertNull(store.readTenant(next, "org-1"))
+            assertTrue(retirement.forget())
+            // The next session's own writes are kept.
+            assertTrue(store.writeTenant(next, "org-1", "studio"))
+            assertEquals("studio", store.readTenant(next, "org-1"))
+        } finally {
+            release.countDown()
+            pool.shutdownNow()
+        }
+    }
 }

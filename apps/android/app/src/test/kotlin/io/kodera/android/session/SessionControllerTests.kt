@@ -3016,6 +3016,12 @@ class SessionControllerTests {
         @Volatile var onWorkspaceSync: () -> Unit = {}
         /** Runs once a room `/sync` has been answered (its answer already decided). */
         @Volatile var onRoomSync: () -> Unit = {}
+        /** Matrix's answer to `/refresh`; every body sent there is recorded. */
+        @Volatile var refreshReply: () -> io.kodera.android.client.MatrixHttpReply =
+            { io.kodera.android.client.MatrixHttpReply(401, """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray()) }
+        val refreshBodies = java.util.concurrent.CopyOnWriteArrayList<String>()
+        /** Runs on the worker when the homeserver is asked to log a token out, before it answers. */
+        @Volatile var onLogout: () -> Unit = {}
         private var issued = 0
         val clock = java.util.concurrent.atomic.AtomicLong(1_000_000L)
         private val exchangeService = io.kodera.android.client.MatrixHttpStub { request ->
@@ -3047,9 +3053,12 @@ class SessionControllerTests {
             matrixRequests += "${uri.host}${uri.path} ${bearer.orEmpty()}"
             val room = "!room:$tenantServer"
             val reply = when {
-                uri.path.endsWith("/logout") -> { logouts += request.authorizationHeader.orEmpty(); io.kodera.android.client.MatrixHttpReply(200, "{}".toByteArray()) }
+                uri.path.endsWith("/logout") -> {
+                    logouts += request.authorizationHeader.orEmpty(); onLogout()
+                    io.kodera.android.client.MatrixHttpReply(200, "{}".toByteArray())
+                }
                 bearer != null && bearer in refusedTokens -> io.kodera.android.client.MatrixHttpReply(401, """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray())
-                uri.path == "/_matrix/client/v3/refresh" -> io.kodera.android.client.MatrixHttpReply(401, """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray())
+                uri.path == "/_matrix/client/v3/refresh" -> { refreshBodies += request.bodyUtf8.orEmpty(); refreshReply() }
                 uri.path.startsWith("/_matrix/client/v3/directory/room/") || uri.path.endsWith("/join") ->
                     io.kodera.android.client.MatrixHttpReply(200, """{"room_id":"$room"}""".toByteArray())
                 uri.path == "/_matrix/client/v3/sync" -> io.kodera.android.client.MatrixHttpReply(200,
@@ -3089,6 +3098,42 @@ class SessionControllerTests {
         conversation.bootstrap()
         drainWorkers()
         return conversation
+    }
+
+    /**
+     * Switched off, `/refresh` answers an unusable `200` and the channel closes while its rotation is being logged
+     * out. The channel's own seal is refused then, but the spent refresh token is still dropped from the vault row
+     * (fenced by the realm session, not the channel), so the reopened channel never sends it a second time.
+     */
+    @Test fun withTheSwitchOffAChannelClosedMidRefreshStillDropsTheSpentRefreshToken() {
+        val world = ExchangeWorld(enabled = false)
+        world.controller(memberOf(workspaceA)).use { f ->
+            f.signIn("grant-spent")
+            val a = f.binding(workspaceA)
+            assertTrue(f.vault.sealIfActive(f.persisted(a, "syt_old"), a) { true })
+            val conversation = f.openExchangeChannel()
+            assertNull(conversation.messagesNotice)
+            assertEquals(0, world.ssoOpens.get())
+            world.refusedTokens = setOf("syt_old")
+            world.refreshReply = {
+                io.kodera.android.client.MatrixHttpReply(200, """{"access_token":"syt_new","refresh_token":123}""".toByteArray())
+            }
+            val closed = CountDownLatch(1)
+            world.onLogout = {
+                world.onLogout = {}
+                mainQueue.add { f.controller.closeChannel(); closed.countDown() }
+                assertTrue(closed.await(5, TimeUnit.SECONDS))
+            }
+            conversation.refreshSync(); f.drainWorkers()
+            assertNull(f.controller.activeConversation)
+            assertEquals(listOf("Bearer syt_new"), world.logouts.toList())
+            val kept = checkNotNull(f.vault.open(a)?.session)
+            assertEquals("syt_old", kept.accessToken)
+            assertNull("the spent refresh token is gone from the vault", kept.refreshToken)
+            f.openExchangeChannel()
+            assertEquals("no second /refresh", 1, world.refreshBodies.size)
+            assertEquals("the reopened channel signs in again instead", 1, world.ssoOpens.get())
+        }
     }
 
     /**

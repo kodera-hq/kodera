@@ -1040,4 +1040,25 @@ class RustSessionVaultTests {
             fresh.deleteRecursively()
         }
     }
+
+    /**
+     * A refresh token Matrix answered for is dropped from the stored session only while the realm session holds,
+     * and only from the session it belongs to: a replacement stored meanwhile keeps its own.
+     */
+    @Test fun aSpentRefreshTokenIsDroppedOnlyFromItsOwnSessionAndOnlyWhileActive() {
+        val binding = VaultTestKeys.binding(orgA, device)
+        assertTrue(vault.sealIfActive(VaultTestKeys.persisted(binding, "syt_old"), binding) { true })
+        assertFalse("not once the realm session ended", vault.stripRefreshTokenIfMatching(binding, "syt_old") { false })
+        assertEquals("syr_syt_old", vault.open(binding)?.session?.refreshToken)
+        assertTrue(vault.stripRefreshTokenIfMatching(binding, "syt_old") { true })
+        val stripped = checkNotNull(vault.open(binding)?.session)
+        assertEquals("syt_old", stripped.accessToken)
+        assertNull(stripped.refreshToken)
+        assertTrue("already without it", vault.stripRefreshTokenIfMatching(binding, "syt_old") { true })
+        assertTrue(vault.sealIfActive(VaultTestKeys.persisted(binding, "syt_newer"), binding) { true })
+        assertTrue(vault.stripRefreshTokenIfMatching(binding, "syt_old") { true })
+        val replacement = checkNotNull(vault.open(binding)?.session)
+        assertEquals("syt_newer", replacement.accessToken)
+        assertEquals("a replacement keeps its own refresh token", "syr_syt_newer", replacement.refreshToken)
+    }
 }
