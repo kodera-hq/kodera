@@ -388,8 +388,9 @@ def main(argv: list[str]) -> int:
                     reported = 0
                     try:
                         reported = agent.poll_once(wait_s=0)
-                    except CoreUnavailableError:
-                        log.warning("core unavailable, retrying", exc_info=True)
+                    except CoreUnavailableError as exc:
+                        # The class only: a chained cause can carry a proxy's or Core's reason.
+                        log.warning("core unavailable (%s), retrying", type(exc).__name__)
                     except Exception:  # noqa: BLE001 - the loop must outlive any one bad command
                         log.exception("the command loop failed; it continues at the next tick")
                     periodic.run(time.monotonic())

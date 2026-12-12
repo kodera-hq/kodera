@@ -542,7 +542,7 @@ def test_blocked_lookup_does_not_hold_member_update_or_roster_sweep(rig, monkeyp
             update = pool.submit(
                 rig.state.keep, MemberSet(2, frozenset(), frozenset({SUB}), frozenset())
             )
-            assert update.result(timeout=1).revision == 2
+            assert update.result(timeout=1).in_force.revision == 2
             report = pool.submit(guard.enforce).result(timeout=1)
             assert report.removed == [("call", SUB)]
             livekit.remove.assert_called_once_with("call", SUB)

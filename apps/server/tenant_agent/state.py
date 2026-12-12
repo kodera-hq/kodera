@@ -97,6 +97,15 @@ _FSYNC_UNSUPPORTED = frozenset(
 )
 
 
+def _fsync_file(path: Path) -> None:
+    """Flush a file already in place: what a rename whose directory flush failed left behind."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
 def _fsync_directory(path: Path) -> None:
     try:
         directory = os.open(path, os.O_RDONLY)
@@ -217,6 +226,15 @@ class MemberSet:
     erased: frozenset[str] = frozenset()  # inactive subjects of erased people (ADR-0018)
 
 
+@dataclass(frozen=True)
+class KeptMemberSet:
+    """What `State.keep` did: the set now in force, and whether the candidate advanced the
+    stored revision and was written (`applied_new`), or a higher one was kept instead."""
+
+    in_force: MemberSet
+    applied_new: bool
+
+
 class State:
     def __init__(self, directory: Path) -> None:
         self._dir = directory
@@ -302,6 +320,20 @@ class State:
         released only after the result it relies on would survive a power loss."""
         _write_durable(self._ledger(command_id), result)
 
+    def confirm_durable(self, command_id: str) -> None:
+        """Before a replayed result releases a hold: flush that result and the set in force,
+        each with its directory. A rename whose directory flush failed (`EIO`) is visible yet
+        may not survive a power loss; any failure raises and the hold stays."""
+        with self._member_gate, self._lock:
+            path = self._ledger(command_id)
+            _fsync_file(path)
+            _fsync_directory(path.parent)
+            members = self._dir / "member_set.json"
+            if members.exists():
+                _fsync_file(members)
+            # `member_set.json`'s rename, and the `ledger/` entry itself.
+            _fsync_directory(self._dir)
+
     def prune(self, older_than_s: float = 30 * 24 * 3600) -> int:
         """Forget ledger entries past any redelivery: Core's commands expire within 30 days."""
         ledger = self._dir / "ledger"
@@ -327,12 +359,14 @@ class State:
             frozenset(value.get("erased", [])),
         )
 
-    def keep(self, candidate: MemberSet) -> MemberSet:
-        """Store `candidate` unless a higher revision is stored; return the set now in force."""
+    def keep(self, candidate: MemberSet) -> KeptMemberSet:
+        """Store `candidate` unless a higher revision is stored; return the set now in force
+        and whether `candidate` advanced the stored revision (`applied_new`). An older set
+        delivered after a newer one keeps the newer one and applies nothing."""
         with self._member_gate, self._lock:
             current = self.member_set()
             if current is not None and current.revision > candidate.revision:
-                return current
+                return KeptMemberSet(current, applied_new=False)
             # Durable before any member sync hold it satisfies is released.
             _write_durable(
                 self._dir / "member_set.json",
@@ -344,7 +378,9 @@ class State:
                     "erased": sorted(candidate.erased),
                 },
             )
-            return candidate
+            return KeptMemberSet(
+                candidate, applied_new=current is None or candidate.revision > current.revision
+            )
 
     # -- the channel set (ADR-0018) ----------------------------------------------------------
 
@@ -2202,6 +2238,7 @@ class State:
         "resweeps.json",
         "resweeps_completed.json",
         "member_sync_hold.json",
+        "visibility_barrier.json",
     )
 
     def exchange_cleanup_outstanding(self) -> bool:

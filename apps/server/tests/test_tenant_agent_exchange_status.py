@@ -1,5 +1,6 @@
 """ADR-0027 A4: the per-pass exchange-status report and the `run`-only socket (release floor)."""
 
+import errno
 import io
 import json
 import logging
@@ -20,7 +21,7 @@ import pytest
 import yaml
 from test_tenant_agent_exchange_admit import DEVICE, NOW, SUB, USER, connect, rig, rpc  # noqa: F401
 
-from tenant_agent import __main__ as entry, core_api, exchange_socket
+from tenant_agent import __main__ as entry, core_api, exchange_socket, state as state_mod
 from tenant_agent.agent import (
     TRANSIENT_RETRY_S,
     UNSUPPORTED_BACKOFF_S,
@@ -947,8 +948,12 @@ def applying(current):
     def handle(kind, payload):
         active = frozenset({SUB}) if payload["active"] else frozenset()
         inactive = frozenset() if payload["active"] else frozenset({SUB})
-        current.state.keep(MemberSet(payload["revision"], active, inactive, frozenset()))
-        return Outcome("succeeded")
+        kept = current.state.keep(MemberSet(payload["revision"], active, inactive, frozenset()))
+        return Outcome(
+            "succeeded",
+            artefacts={"revision_applied": kept.in_force.revision},
+            applied_new=kept.applied_new,
+        )
 
     return handle
 
@@ -1808,3 +1813,252 @@ def test_tls_verifies_the_tunnel_destination_never_the_proxy(monkeypatch, tunnel
     assert names == (["core.example.test"] if tunnelled else ["proxy.internal"])
     if tunnelled:
         assert request.startswith(b"CONNECT core.example.test:443 HTTP/1.1\r\n")
+
+
+# --- A replay releases only what its own result proves, once durable ------------------------
+
+# Captured at import, before `built` stubs the loop's poll out.
+_POLL_ONCE = Agent.poll_once
+
+
+def reporting_failures(current, before=None):
+    """Like `Handlers.handle`: a write that fails is reported as `internal_error`, not raised."""
+    apply = applying(current)
+
+    def handle(kind, payload):
+        if before is not None:
+            before(payload)
+        try:
+            return apply(kind, payload)
+        except OSError:
+            return Outcome("failed", "internal_error", "the agent failed unexpectedly")
+
+    return handle
+
+
+def restarted(rig, core, handlers, current, clock):  # noqa: F811
+    state = State(rig.config.state_dir)
+    current.state = state
+    return state, Agent(core, handlers, state, rig.config, wall_time=clock)
+
+
+def test_a_replay_never_releases_a_newer_set_whose_result_was_lost(rig, clock, monkeypatch):  # noqa: F811
+    """rev 1's result is recorded; rev 2 is published but its result cannot be recorded. The
+    replay of rev 1 proves rev 1 only: the hold on rev 2 stays."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=applying(current))
+    rev1, rev2 = member_command(1, 61), member_command(2, 62)
+    agent = Agent(core, handlers, rig.state, rig.config, wall_time=clock)
+    core.commands.return_value = [rev1]
+    assert agent.poll_once() == 1
+    assert rig.state.result(rev1["command_id"])["artefacts"] == {"revision_applied": 1}
+    record = rig.state.record
+
+    def failing(command_id, result):
+        if command_id == rev2["command_id"]:
+            raise OSError("disk full")
+        return record(command_id, result)
+
+    monkeypatch.setattr(rig.state, "record", failing)
+    core.commands.return_value = [rev2]
+    with pytest.raises(OSError):
+        agent.poll_once()
+    assert rig.state.member_set().revision == 2
+    assert rig.state.result(rev2["command_id"]) is None
+    assert rig.state.member_sync_hold() == 2
+
+    state, agent = restarted(rig, core, handlers, current, clock)
+    core.commands.return_value = [rev1]
+    assert agent.poll_once() == 1
+    assert state.member_sync_hold() == 2
+    assert State(rig.config.state_dir).member_sync_hold() == 2
+
+
+def test_a_replay_never_releases_a_set_whose_write_failed_after_its_rename(
+    rig,  # noqa: F811
+    clock,
+    monkeypatch,
+):
+    """rev 2's result is recorded; rev 3's `member_set.json` is renamed into place but its
+    directory flush fails (`EIO`): rev 3 fails with `internal_error` and is held. The replay
+    of rev 2 proves rev 2 only: the hold on rev 3 stays."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    state_dir = rig.config.state_dir
+    armed = {"eio": False}
+    flush = state_mod._fsync_directory
+
+    def fsync_directory(path):
+        if armed["eio"] and path == state_dir:
+            armed["eio"] = False
+            raise OSError(errno.EIO, "I/O error")
+        return flush(path)
+
+    monkeypatch.setattr(state_mod, "_fsync_directory", fsync_directory)
+    arm = lambda payload: armed.update(eio=payload["revision"] == 3)  # noqa: E731
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=reporting_failures(current, arm))
+    rev2, rev3 = member_command(2, 63), member_command(3, 64)
+    agent = Agent(core, handlers, rig.state, rig.config, wall_time=clock)
+    core.commands.return_value = [rev2]
+    assert agent.poll_once() == 1
+    assert rig.state.member_sync_hold() is None
+    core.commands.return_value = [rev3]
+    assert agent.poll_once() == 1
+    assert not armed["eio"]  # the flush failed, once
+    assert rig.state.member_set().revision == 3  # renamed into place
+    assert rig.state.result(rev3["command_id"])["error_code"] == "internal_error"
+    assert rig.state.member_sync_hold() == 3
+
+    state, agent = restarted(rig, core, handlers, current, clock)
+    core.commands.return_value = [rev2]
+    assert agent.poll_once() == 1
+    assert core.result.call_args.args[1]["status"] == "succeeded"
+    assert state.member_sync_hold() == 3
+    assert State(state_dir).member_sync_hold() == 3
+
+
+def test_an_older_set_delivered_late_keeps_a_hold_of_unknown_revision(rig, clock):  # noqa: F811
+    """rev 2 is in force and a hold's revision could not be read. rev 1, delivered for the
+    first time, keeps rev 2 and applies nothing new: the hold stays."""
+    rig.state.keep(MemberSet(2, frozenset(), frozenset({SUB}), frozenset()))
+    assert rig.state.keep(MemberSet(1, frozenset({SUB}), frozenset(), frozenset())) == (
+        state_mod.KeptMemberSet(rig.state.member_set(), applied_new=False)
+    )
+    rig.state.hold_member_sync_in_memory(None)
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=applying(current))
+    agent = Agent(core, handlers, rig.state, rig.config, wall_time=clock)
+    core.commands.return_value = [member_command(1, 65)]
+    assert agent.poll_once() == 1
+    assert core.ack.call_count == 1  # a first delivery, not a replay
+    assert rig.state.member_set().revision == 2
+    assert rig.state.member_sync_hold() is not None
+    core.commands.return_value = [member_command(3, 66)]
+    agent.poll_once()
+    assert rig.state.member_sync_hold() is None  # a set newly applied releases it
+
+
+def test_a_replay_releases_nothing_until_its_result_is_durable(rig, clock, monkeypatch):  # noqa: F811
+    """The result is renamed into `ledger/` but the directory flush fails (`EIO`) when it is
+    recorded and again on the first replay: the hold stays, and the replay is not reported.
+    Once a later replay flushes it, the hold clears."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=applying(current))
+    ledger = rig.config.state_dir / "ledger"
+    failing = {"on": True}
+    flush = state_mod._fsync_directory
+
+    def fsync_directory(path):
+        if failing["on"] and path == ledger:
+            raise OSError(errno.EIO, "I/O error")
+        return flush(path)
+
+    monkeypatch.setattr(state_mod, "_fsync_directory", fsync_directory)
+    command = member_command(2, 67)
+    core.commands.return_value = [command]
+    agent = Agent(core, handlers, rig.state, rig.config, wall_time=clock)
+    with pytest.raises(OSError):
+        agent.poll_once()
+    assert rig.state.result(command["command_id"])["status"] == "succeeded"  # renamed
+    assert State(rig.config.state_dir).member_sync_hold() == 2
+
+    state, agent = restarted(rig, core, handlers, current, clock)
+    with pytest.raises(OSError):
+        agent.poll_once()
+    core.result.assert_not_called()
+    assert state.member_sync_hold() == 2
+    assert State(rig.config.state_dir).member_sync_hold() == 2
+
+    failing["on"] = False
+    assert agent.poll_once() == 1
+    assert core.ack.call_count == 1  # replayed, never executed twice
+    assert core.result.call_args.args == (
+        command["command_id"],
+        state.result(command["command_id"]),
+    )
+    assert state.member_sync_hold() is None
+    assert State(rig.config.state_dir).member_sync_hold() is None
+
+
+@pytest.mark.parametrize("barrier", ["corrupt", "far_future"])
+def test_a_repaired_barrier_also_waits_out_the_window_on_the_monotonic_clock(
+    rig,  # noqa: F811
+    clock,
+    barrier,
+):
+    """A barrier replaced at wall 1000 ends no earlier than 300 monotonic seconds later, even
+    when the wall clock steps to 1400 after 10."""
+    path = rig.config.state_dir / "exchange" / "visibility_barrier.json"
+    if barrier == "corrupt":
+        path.write_text("{")
+    else:
+        rig.state.keep_visibility_barrier(1000.0 + 10 * 86400)
+    rig.state.forget_pull()
+    elapsed = Clock(0.0)
+    core = Mock()
+    core.commands.return_value = []
+    agent = Agent(
+        core,
+        SimpleNamespace(kinds=(MEMBER_KIND,)),
+        rig.state,
+        rig.config,
+        wall_time=clock,
+        monotonic=elapsed,
+    )
+    clock.t = 1000.0
+    agent.poll_once()
+    assert rig.state.visibility_barrier() == 1000.0 + VISIBILITY_TIMEOUT_S
+    assert rig.state.last_pull() is None
+    clock.t, elapsed.t = 1400.0, 10.0  # the wall clock jumps; only 10 s have passed
+    agent.poll_once()
+    assert rig.state.last_pull() is None
+    elapsed.t = VISIBILITY_TIMEOUT_S - 1
+    agent.poll_once()
+    assert rig.state.last_pull() is None
+    elapsed.t = VISIBILITY_TIMEOUT_S
+    agent.poll_once()
+    assert rig.state.last_pull() == 1400.0
+
+
+def test_a_visibility_barrier_without_a_ledger_is_exchange_history(rig, tmp_path):  # noqa: F811
+    """A member-only tenant (no Synapse admin) is healthy; a barrier proves the exchange ran
+    here, so a missing device ledger is then a ledger lost."""
+    state = State(tmp_path / "member-only")
+    state.keep(MemberSet(1, frozenset({SUB}), frozenset(), frozenset()))
+    agent = Agent(Mock(), SimpleNamespace(kinds=()), state, rig.config)
+    agent.exchange_synapse = None
+    swept = agent.sweep_exchange()
+    assert swept is True
+    assert agent.exchange_sweep_failing(swept) is False
+    state.keep_visibility_barrier(NOW + VISIBILITY_TIMEOUT_S)
+    swept = agent.sweep_exchange()
+    assert swept is False
+    assert agent.exchange_sweep_failing(swept) is True
+
+
+def test_the_loop_never_logs_the_reason_of_a_failed_command_pull(built, monkeypatch, caplog):
+    """A proxy or Core answers `503` with a reason it chose: the loop logs the class only,
+    never the chained cause."""
+    marker = "private-proxy-reason"
+    monkeypatch.setattr(entry.Agent, "poll_once", _POLL_ONCE)
+
+    def open_(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 503, marker, {}, io.BytesIO(marker.encode()))
+
+    monkeypatch.setattr(
+        core_api.urllib.request, "build_opener", lambda *handlers: SimpleNamespace(open=open_)
+    )
+    caplog.set_level(logging.DEBUG)
+    with pytest.raises(KeyboardInterrupt):
+        entry.main(["tenant_agent", "run"])
+    assert "core unavailable (CoreUnavailableError), retrying" in caplog.text
+    assert marker not in caplog.text
+    for secret in SECRETS:
+        assert secret not in caplog.text
