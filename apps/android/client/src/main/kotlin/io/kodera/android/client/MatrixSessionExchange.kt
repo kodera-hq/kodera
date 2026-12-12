@@ -611,8 +611,17 @@ class MatrixSessionExchangeClient internal constructor(
                             // Only four consecutive server answers lead on to the fallback; a run with a network
                             // failure in it ends as a network failure.
                             val mixed = MatrixExchangeOutcome.Transport(lastReason)
-                            if (next.serverErrors > MAX_SERVER_RETRIES) { clear(); MatrixExchangeOutcome.Unavailable }
-                            else if (next.failures > MAX_SERVER_RETRIES) { clear(); mixed }
+                            // The run is over, but a wait the service asked for still holds the next attempt.
+                            fun spent(outcome: MatrixExchangeOutcome): MatrixExchangeOutcome {
+                                val wait = answer.retryAfterSeconds?.let { seconds(it) } ?: 0L
+                                if (wait > 0) {
+                                    val now = clockMillis()
+                                    put(MatrixExchangeHold(notBeforeMillis = deadline(now, wait), recordedAtMillis = now))
+                                } else clear()
+                                return outcome
+                            }
+                            if (next.serverErrors > MAX_SERVER_RETRIES) spent(MatrixExchangeOutcome.Unavailable)
+                            else if (next.failures > MAX_SERVER_RETRIES) spent(mixed)
                             // Attempts spent before four consecutive server answers: a transient end, never the
                             // fallback's [MatrixExchangeOutcome.Unavailable].
                             else retry(next, withJitter(backoffMillis(next.failures, answer.retryAfterSeconds)),

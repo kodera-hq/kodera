@@ -967,11 +967,25 @@ class MatrixRoomClient private constructor(
             onResponseReceived = onResponseReceived,
         )
         val newAccess = (root["access_token"] as? JsonValue.StringValue)?.value
-        if (newAccess.isNullOrEmpty()) {
+        if (newAccess.isNullOrEmpty() || !isValidMatrixToken(newAccess)) {
             throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
         }
-        return newAccess to (root["refresh_token"] as? JsonValue.StringValue)?.value
+        // Only an omitted (or `null`) refresh token keeps the current one; any other non-token value is a
+        // violation, never a reason to keep the spent token. The rotated access is logged out with it.
+        val newRefresh = when (val value = root["refresh_token"]) {
+            null, JsonValue.NullValue -> null
+            is JsonValue.StringValue -> value.value.takeIf(::isValidMatrixToken)
+            else -> null
+        }
+        if (newRefresh == null && root["refresh_token"].let { it != null && it != JsonValue.NullValue }) {
+            logout(homeserverOrigin, newAccess)
+            throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
+        }
+        return newAccess to newRefresh
     }
+
+    private fun isValidMatrixToken(value: String): Boolean =
+        value.isNotEmpty() && value.length <= 4096 && TrustPolicy.isVisibleASCII(value)
 
     /** Best-effort Matrix device logout (`/logout`) on explicit sign-out. */
     fun logout(homeserverOrigin: String, matrixAccessToken: String) {
@@ -1320,13 +1334,14 @@ class MatrixRoomClient private constructor(
         val request = builder.build()
         beforeDispatch?.invoke()
         return try {
-            executeFencedCall(request, extraFence) { response ->
+            // A `200` is recorded before the fences are checked: a single-use credential it spent stays spent
+            // even when the member leaves as the answer arrives.
+            executeFencedCall(request, extraFence, onResponse = { if (it.code == 200) onResponseReceived?.invoke() }) { response ->
                 if (response.code in 300..399) {
                     throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
                 }
                 when (response.code) {
                     200 -> {
-                        onResponseReceived?.invoke()
                         val bytes = readBounded(response, responseByteLimit)
                             ?: throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
                         try {
@@ -1357,6 +1372,8 @@ class MatrixRoomClient private constructor(
     private inline fun <T> executeFencedCall(
         request: Request,
         extraFence: SessionFence? = null,
+        /** Runs as soon as the answer arrives, before the fences are checked again. */
+        onResponse: (Response) -> Unit = {},
         reader: (Response) -> T,
     ): T {
         fence.checkActive()
@@ -1366,6 +1383,7 @@ class MatrixRoomClient private constructor(
         val token2 = extraFence?.registerCancellation { call.cancel() }
         try {
             call.execute().use { response ->
+                onResponse(response)
                 fence.checkActive()
                 extraFence?.checkActive()
                 return reader(response)
@@ -1953,17 +1971,26 @@ class MatrixExchangeAccount(private val record: MatrixExchangeAccountRecord? = n
         if (ended) throw MatrixClientException(MatrixClientError.ACCESS_ENDED)
     }
 
-    /** @throws MatrixClientException [MatrixClientError.ACCESS_ENDED] once ended, after retrying a pending removal. */
+    /**
+     * @throws MatrixClientException [MatrixClientError.ACCESS_ENDED] once ended, after retrying a pending removal.
+     * An end already published with no removal pending throws at once, never waiting for [lock]: a writer
+     * holding it (the exchange that saw the `403`) does not hold this check back.
+     */
     fun checkNotEnded() {
-        if (!isAccessEnded) return
-        retryRemoval()
+        if (ended) {
+            // A removal an earlier process left pending is still found; an unreadable record changes nothing here.
+            try { load() } catch (_: MatrixClientException) { }
+        } else if (!isAccessEnded) return
+        if (synchronized(this) { pendingRemoval } != null) retryRemoval()
         throw MatrixClientException(MatrixClientError.ACCESS_ENDED)
     }
 
     /**
      * Matrix refused this access token and its refresh, or its refresh token was spent: no transport restores
      * it, in this process or (with a [record]) a later one. Known in memory at once, then kept on disk.
-     * @throws MatrixClientException [MatrixClientError.SERVICE_UNAVAILABLE] when the kept state cannot be read.
+     * @throws MatrixClientException [MatrixClientError.SERVICE_UNAVAILABLE] when the kept state cannot be read
+     * or the refusal cannot be written (it still holds for this process: the caller must make sure no later
+     * process finds the refused session usable), [MatrixClientError.SIGNED_OUT] once the realm session ended.
      */
     fun markRefused(accessToken: String) {
         load()
@@ -1972,8 +1999,11 @@ class MatrixExchangeAccount(private val record: MatrixExchangeAccountRecord? = n
             while (refusedTokens.size > MAX_REFUSED) refusedTokens.remove(refusedTokens.first())
             refusedTokens.toList()
         }
-        // A write that fails is still honoured by the record's store for the process.
-        try { record?.writeRefused?.invoke(kept) } catch (_: MatrixExchangeStorageException) { }
+        val source = record ?: return
+        val written = try { source.writeRefused(kept) } catch (_: MatrixExchangeStorageException) {
+            throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+        }
+        if (!written) throw MatrixClientException(MatrixClientError.SIGNED_OUT)
     }
 
     /** @throws MatrixClientException [MatrixClientError.SERVICE_UNAVAILABLE] when the kept state cannot be read. */
@@ -2599,12 +2629,15 @@ class MatrixChannelConversationTransport private constructor(
         refused: PersistedMatrixSession?,
     ): Established {
         // Without the tenant read, the tenant this organisation resolved to before ends this path too, at every
-        // step: an end recorded for it meanwhile (a sibling's `403`) stops the sign-in on today's homeserver.
-        val remembered = if (binding == null) rememberedTenant(mode) else null
+        // step: an end recorded for it meanwhile (a sibling's `403`) stops the sign-in on today's homeserver. It
+        // is read again at each step, so a tenant remembered (or ended) while the browser was open still counts.
         val serverName = matrixServerName
         val account = mode.accountFor(serverName)
-        val guarded = listOfNotNull(remembered, serverName to account)
-        fun checkAll() { guarded.forEach { checkAccount(it.second) } }
+        fun guards(): List<Pair<String, MatrixExchangeAccount>> =
+            listOfNotNull(if (binding == null) rememberedTenant(mode) else null, serverName to account)
+        /** The accounts the last [checkAll] read: the main thread checks these without reading anything. */
+        val lastGuarded = java.util.concurrent.atomic.AtomicReference(listOf(serverName to account))
+        fun checkAll() { guards().also { lastGuarded.set(it) }.forEach { checkAccount(it.second) } }
         checkAll()
         val load = binding?.loadVault ?: { strategy.loadVault(strategy.organisationId, strategy.vaultDeviceId) }
         if (binding != null) usable(load, expectedSub, account, refused)?.let { return Established(adopt(strategy, it), false) }
@@ -2631,7 +2664,7 @@ class MatrixChannelConversationTransport private constructor(
                     // The browser is shown later, on the main thread: an end recorded while it was queued there
                     // still stops it, with a check that never blocks that thread.
                     return strategy.ssoAuthorizer.authorize(request) {
-                        guarded.forEach { it.second.checkNotEndedNow() }
+                        lastGuarded.get().forEach { it.second.checkNotEndedNow() }
                         beforePresent()
                     }
                 }
@@ -2641,9 +2674,10 @@ class MatrixChannelConversationTransport private constructor(
         )
         val bytes = authenticated.encodeVaultBytes()
         val saved = try {
-            withAccountLocks(guarded) {
-                // The access may have ended while the browser was open: the new session is not kept then.
-                guarded.none { it.second.isAccessEnded } &&
+            withAccountLocks(guards()) {
+                // The access may have ended while the browser was open: the new session is not kept then. The
+                // remembered tenant is read once more under the locks, so one remembered meanwhile still counts.
+                guards().none { it.second.isAccessEnded } &&
                     (binding?.saveVault?.invoke(bytes) ?: strategy.saveVault(strategy.organisationId, strategy.vaultDeviceId, bytes))
             }
         } catch (error: Exception) {
@@ -2663,7 +2697,10 @@ class MatrixChannelConversationTransport private constructor(
      * rotation, a new exchange) is used with no `/refresh`; otherwise [current]'s single-use refresh token is
      * spent once and the rotated session sealed before the lock is released, so no other transport refreshes
      * it again or overwrites a newer or purged slot. When Matrix refuses the refresh too (or there is none),
-     * [current] is marked refused for every transport and a silent re-exchange follows.
+     * [current] is marked refused for every transport and a silent re-exchange follows. Without the tenant read
+     * (the session came from the fallback), the tenant this organisation last resolved to ends it too: read
+     * again before the refresh is sent and before the rotation is sealed. A refusal that cannot be written
+     * surfaces as [MatrixClientError.SERVICE_UNAVAILABLE], and the spent refresh token leaves the vault row.
      */
     private fun recoverExchanged(
         strategy: AuthStrategy.SsoVault,
@@ -2674,19 +2711,56 @@ class MatrixChannelConversationTransport private constructor(
         val account = mode.accountFor(current.serverName)
         val binding = exchangeBinding
         val load = binding?.loadVault ?: { strategy.loadVault(strategy.organisationId, strategy.vaultDeviceId) }
-        val recovered = account.lock.withLock {
+        val save: (ByteArray) -> Boolean = { bytes ->
+            binding?.saveVault?.invoke(bytes) ?: strategy.saveVault(strategy.organisationId, strategy.vaultDeviceId, bytes)
+        }
+        /** The remembered tenant's account, read live; null once the tenant is read or where none was kept. */
+        fun remembered(): Pair<String, MatrixExchangeAccount>? = if (binding == null) rememberedTenant(mode) else null
+        /** Every account that ends this session, checked without retrying a removal (other locks are held). */
+        fun checkEnded() {
+            listOfNotNull(remembered()?.second, account).forEach { guard ->
+                if (guard.isAccessEnded) {
+                    synchronized(stateLock) { cachedSession = null }
+                    throw MatrixClientException(MatrixClientError.ACCESS_ENDED)
+                }
+            }
+        }
+        /**
+         * The spent refresh token could not be recorded as spent: the vault row that holds it keeps only its
+         * access token, so no later process sends that refresh token again. Best effort; the caller fails closed.
+         */
+        fun forgetSpentRefresh() {
+            runCatching {
+                if (current.refreshToken != null && restored(load, expectedSub)?.accessToken == current.accessToken) {
+                    save(current.copy(refreshToken = null).encodeVaultBytes())
+                }
+            }
+        }
+        remembered()?.let { checkAccount(it.second) }
+        checkAccount(account)
+        val guards = listOfNotNull(remembered(), current.serverName to account)
+        val recovered = withAccountLocks(guards) {
             checkAccount(account)
+            checkEnded()
             restored(load, expectedSub)?.takeIf { it.accessToken != current.accessToken && !account.isRefused(it.accessToken) }
-                ?.let { return@withLock it }
+                ?.let { return@withAccountLocks it }
             // A sibling already had this refresh refused: its single-use token is not spent again.
             val refreshToken = current.refreshToken?.takeUnless { account.isRefused(current.accessToken) }
             var answered = false
+            var unrecorded: MatrixClientException? = null
             val refreshed = if (refreshToken == null) null else try {
+                // The last check before the single-use token goes out: an end recorded meanwhile keeps it unsent.
+                checkEnded()
                 // Matrix answered `200`: the single-use refresh token is spent from now on, whatever the body
                 // holds, in this process and (kept on disk) the next.
                 val (newAccess, newRefresh) = roomClient.refreshSession(current.homeserverOrigin, refreshToken) {
                     answered = true
-                    account.markRefused(current.accessToken)
+                    try { account.markRefused(current.accessToken) } catch (error: MatrixClientException) { unrecorded = error }
+                }
+                unrecorded?.let { error ->
+                    // Spent, but not recorded as spent: the rotation is not kept and the spent row is forgotten.
+                    runCatching { roomClient.logout(current.homeserverOrigin, newAccess) }
+                    throw error
                 }
                 try {
                     current.copy(accessToken = newAccess, refreshToken = newRefresh ?: refreshToken)
@@ -2696,19 +2770,28 @@ class MatrixChannelConversationTransport private constructor(
                     throw invalid
                 }
             } catch (refreshErr: MatrixClientException) {
-                if (refreshErr.reason != MatrixClientError.UNAUTHORIZED && refreshErr.reason != MatrixClientError.FORBIDDEN) {
+                if (answered || refreshErr.reason != MatrixClientError.UNAUTHORIZED && refreshErr.reason != MatrixClientError.FORBIDDEN) {
                     // Spent but unusable (or the answer could not be read): the held session goes with it.
                     if (answered) synchronized(stateLock) { if (cachedSession === current) cachedSession = null }
+                    unrecorded?.let { error -> forgetSpentRefresh(); throw error }
                     throw refreshErr
                 }
                 null
             }
             // Spent either way: the old row's refresh token never goes out again, even if the save below fails.
-            account.markRefused(current.accessToken)
-            if (refreshed == null) return@withLock null
+            if (!answered) {
+                try { account.markRefused(current.accessToken) } catch (error: MatrixClientException) {
+                    synchronized(stateLock) { if (cachedSession === current) cachedSession = null }
+                    forgetSpentRefresh()
+                    throw error
+                }
+            }
+            if (refreshed == null) return@withAccountLocks null
             val bytes = refreshed.encodeVaultBytes()
             val saved = try {
-                binding?.saveVault?.invoke(bytes) ?: strategy.saveVault(strategy.organisationId, strategy.vaultDeviceId, bytes)
+                // The tenant may have ended while `/refresh` was in flight: the rotation is not kept then.
+                checkEnded()
+                save(bytes)
             } catch (error: Exception) {
                 runCatching { roomClient.logout(refreshed.homeserverOrigin, refreshed.accessToken) }
                 throw error

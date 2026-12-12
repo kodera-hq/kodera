@@ -93,6 +93,10 @@ internal class AppAuthBackend(
     private val loopback: LoopbackPolicy,
     callbackHandler: MatrixSsoCallbackHandler = AndroidMatrixSsoCallbackHandler(context.applicationContext),
     private val receipts: IdTokenReceipts = IdTokenReceipts(),
+    /** How long a worker waits for one main-thread call: [CALL_SECONDS], shorter in host tests. */
+    private val callMillis: Long = CALL_SECONDS * 1000L,
+    /** Runs on the worker once a main-thread call timed out, before the failure surfaces: a host-test seam. */
+    private val afterMainTimeout: () -> Unit = {},
 ) : AuthorizationBackend,
     BrowserAuthorization {
     private val context = context.applicationContext
@@ -162,8 +166,9 @@ internal class AppAuthBackend(
         AppAuthChecks.requireS256(request.codeVerifierChallengeMethod)
         browser.presenting(claim)
         browser.ensureLive(claim)
-        val presented = onMain<Boolean> { call ->
+        val presented = onMain<Boolean>(onTimeout = { call -> browser.abandon(claim) { !call.isAnswered } }) { call ->
             browser.presentIfLive(claim) {
+                if (call.isAbandoned) throw failure(BackendFailure.CANCELLED)
                 val target = synchronized(lock) { presenter }
                 call.answer(try { target?.present(authorizationService().getAuthorizationRequestIntent(request)) == true }
                     catch (_: ActivityNotFoundException) { false })
@@ -264,8 +269,13 @@ internal class AppAuthBackend(
             // browser shows, so an end recorded meanwhile (a sibling's `access-ended`) still shows nothing. The
             // claim is checked in the same critical section as cancellation: a step cancelled or timed out while
             // the launch was queued presents nothing (the call fails as cancelled).
-            val presented = onMain<Pair<Boolean, MatrixClientException?>> { call ->
+            // A launch still queued when the wait gives up never shows: its claim is cancelled and released under
+            // the step's lock, the one the launch checks it under, before the worker reports the timeout.
+            val presented = onMain<Pair<Boolean, MatrixClientException?>>(
+                onTimeout = { call -> browser.abandon(claim) { !call.isAnswered } },
+            ) { call ->
                 browser.presentIfLive(claim) {
+                    if (call.isAbandoned) throw failure(BackendFailure.CANCELLED)
                     val stopped = try { beforePresent(); null } catch (error: MatrixClientException) { error }
                         catch (_: RuntimeException) { MatrixClientException(MatrixClientError.ACCESS_ENDED) }
                     if (stopped != null) {
@@ -336,11 +346,17 @@ internal class AppAuthBackend(
     private fun connections(): ConnectionBuilder = LoopbackAwareConnections(loopback)
 
     /**
-     * Runs [block] on the main thread and waits for its single answer. Past [CALL_SECONDS] the caller
+     * Runs [block] on the main thread and waits for its single answer. Past [callMillis] the caller
      * gets "unavailable"; an answer that still arrives goes to [late] (on the main thread), so a
      * refresh that rotated the token is not silently lost. Without [late], a late answer is dropped.
+     * [onTimeout] runs first when the wait gives up, while the call may still be answered: what it
+     * stops (a queued launch) then never runs, and an answer that won the race is still taken.
      */
-    private fun <T> onMain(late: ((T) -> Unit)? = null, block: (call: MainCall<T>) -> Unit): T {
+    private fun <T> onMain(
+        late: ((T) -> Unit)? = null,
+        onTimeout: ((MainCall<T>) -> Unit)? = null,
+        block: (call: MainCall<T>) -> Unit,
+    ): T {
         if (Looper.myLooper() == Looper.getMainLooper()) error("AppAuthBackend blocks; call it off the main thread")
         val call = MainCall<T>()
         main.post {
@@ -348,7 +364,12 @@ internal class AppAuthBackend(
             catch (error: BackendException) { call.fail(error.failure) }
             catch (_: RuntimeException) { call.fail(BackendFailure.PROTOCOL_VIOLATION) }
         }
-        return call.await(CALL_SECONDS, late)
+        return try {
+            call.await(callMillis, late, onTimeout?.let { stop -> { stop(call) } })
+        } catch (error: BackendException) {
+            if (call.isAbandoned) afterMainTimeout()
+            throw error
+        }
     }
 
     /** One main-thread call's answer, or its failure, handed to the waiting worker exactly once. */
@@ -379,8 +400,16 @@ internal class AppAuthBackend(
             }
         }
 
-        fun await(seconds: Long, late: ((T) -> Unit)?): T {
-            try { latch.await(seconds, TimeUnit.SECONDS) } catch (_: InterruptedException) { Thread.currentThread().interrupt() }
+        val isAnswered: Boolean get() = synchronized(this) { answered }
+
+        /** The waiting worker gave up on this call: whatever it would still start must not start. */
+        val isAbandoned: Boolean get() = synchronized(this) { abandoned != null }
+
+        fun await(millis: Long, late: ((T) -> Unit)?, onTimeout: (() -> Unit)? = null): T {
+            val inTime = try { latch.await(millis, TimeUnit.MILLISECONDS) }
+                catch (_: InterruptedException) { Thread.currentThread().interrupt(); false }
+            // Outside this call's monitor: [onTimeout] takes the lock the main-thread block answers under.
+            if (!inTime) onTimeout?.invoke()
             synchronized(this) {
                 if (!answered) {
                     abandoned = late ?: {}

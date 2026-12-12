@@ -3673,4 +3673,81 @@ class SessionControllerTests {
             assertEquals("atelier-two", f.controller.rememberedExchangeTenant(issuer, vaultSubject, organisationA))
         }
     }
+
+    /** Delegates to [inner]; an armed [pauseAfterTenant] runs once, right after a tenant slug was written. */
+    private class PausingStore(private val inner: io.kodera.android.client.MatrixSessionExchangeDeadlines) :
+        io.kodera.android.client.MatrixSessionExchangeDeadlines by inner {
+        @Volatile var pauseAfterTenant: (() -> Unit)? = null
+        override fun store(scope: io.kodera.android.client.MatrixExchangeScope, record: String, value: String?): Boolean {
+            val written = inner.store(scope, record, value)
+            if (record.startsWith("tenant\n")) synchronized(this) { pauseAfterTenant.also { pauseAfterTenant = null } }?.invoke()
+            return written
+        }
+    }
+
+    /**
+     * Owner A's slug reaches the disk, and A pauses before publishing it. Sign-out retires A and clears the
+     * shared state; owner B (the same member) signs in and remembers its own tenant. A resumes: it publishes
+     * nothing, and B's tenant stands.
+     */
+    @Test fun aRetiredOwnerPausedAfterItsTenantWriteNeverOverwritesTheReplacementsTenant() {
+        val store = PausingStore(io.kodera.android.client.MatrixSessionExchangeDeadlines.InMemory())
+        val world = ExchangeWorld(store = store)
+        world.controller(memberOf(workspaceA), memberOf(workspaceA)).use { f ->
+            f.signIn("grant-first")
+            f.drainWorkers()
+            val retired = checkNotNull(f.service.captureAcceptedOwner())
+            val written = java.util.concurrent.CountDownLatch(1)
+            val resume = java.util.concurrent.CountDownLatch(1)
+            store.pauseAfterTenant = { written.countDown(); resume.await(10, java.util.concurrent.TimeUnit.SECONDS) }
+            val pool = java.util.concurrent.Executors.newSingleThreadExecutor()
+            try {
+                val late = pool.submit<Boolean> { f.controller.rememberExchangeTenant(retired, vaultSubject, organisationA, "stale-tenant") }
+                assertTrue("A's slug is on disk", written.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                f.controller.signOut()
+                f.drainWorkers()
+                f.signIn("grant-second")
+                f.drainWorkers()
+                assertEquals(WorkspaceMessagesState.Synced, f.controller.workspaceMessages)
+                assertNotSame(retired, f.service.captureAcceptedOwner())
+                assertEquals("atelier", f.controller.rememberedExchangeTenant(issuer, vaultSubject, organisationA))
+                resume.countDown()
+                assertFalse("the retired owner publishes nothing", late.get(10, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals("B's tenant stands", "atelier", f.controller.rememberedExchangeTenant(issuer, vaultSubject, organisationA))
+            } finally {
+                resume.countDown()
+                pool.shutdownNow()
+            }
+        }
+    }
+
+    /**
+     * A retired owner asking for an account after sign-out is refused, and leaves nothing in the shared map: the
+     * replacement session of the same member gets an account bound to its own realm session, which records.
+     */
+    @Test fun aRetiredOwnersAccountRequestNeverRegistersItsClosuresForTheReplacement() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), memberOf(workspaceA)).use { f ->
+            f.signIn("grant-first")
+            f.drainWorkers()
+            val retired = checkNotNull(f.service.captureAcceptedOwner())
+            f.controller.signOut()
+            f.drainWorkers()
+            f.signIn("grant-second")
+            f.drainWorkers()
+            val active = checkNotNull(f.service.captureAcceptedOwner())
+            assertNotSame(retired, active)
+            val other = "other.kodera.test"
+            val refused = org.junit.Assert.assertThrows(io.kodera.android.client.MatrixClientException::class.java) {
+                f.controller.exchangeAccount(retired, vaultSubject, organisationA, other)
+            }
+            assertEquals(io.kodera.android.client.MatrixClientError.SIGNED_OUT, refused.reason)
+            val account = f.controller.exchangeAccount(active, vaultSubject, organisationA, other)
+            // Bound to the active realm session: its refusal is kept, never refused as a retired owner's would be.
+            account.markRefused("syt-probe")
+            assertTrue(account.isRefused("syt-probe"))
+            assertFalse(account.isAccessEnded)
+            assertSame(account, f.controller.exchangeAccount(active, vaultSubject, organisationA, other))
+        }
+    }
 }

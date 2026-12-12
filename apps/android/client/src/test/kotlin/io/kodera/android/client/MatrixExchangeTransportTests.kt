@@ -61,6 +61,10 @@ class MatrixExchangeTransportTests {
         var onDiscover: () -> Unit = {}
         /** Runs while the browser is open, before it returns its login token. */
         var onAuthorize: () -> Unit = {}
+        /** Runs when Matrix is asked to redeem the login token, before it answers. */
+        var onLogin: () -> Unit = {}
+        /** Runs as an account starts writing its refused digests. */
+        var onWriteRefused: () -> Unit = {}
         val mode get() = MatrixExchangeMode(resolve = { if (tenantReadable) binding else null },
             fallbackAvailable = { fallbackAvailable },
             accountFor = { server -> accounts.account(server) {
@@ -70,7 +74,7 @@ class MatrixExchangeTransportTests {
                     write = { state -> store.writeAccount(scope, server, state) },
                     remove = { recordRemovals++; remove() },
                     readRefused = { store.readRefused(scope, server) },
-                    writeRefused = { digests -> store.writeRefused(scope, server, digests) },
+                    writeRefused = { digests -> onWriteRefused(); store.writeRefused(scope, server, digests) },
                 ))
             } },
             rememberTenant = { slug -> accounts.rememberTenant(orgId, slug); if (store != null && scope != null) store.writeTenant(scope, orgId, slug) else true },
@@ -87,8 +91,8 @@ class MatrixExchangeTransportTests {
                     else MatrixHttpReply(200, """{"next_batch":"s-$bearer"}""".toByteArray())
                 }
                 "/_matrix/client/v3/refresh" -> { refreshBodies += request.bodyUtf8.orEmpty(); onRefresh(); refreshReply() }
-                "/_matrix/client/v3/login" -> MatrixHttpReply(200, ("""{"user_id":"${ssoSession.userId}","device_id":"$device",""" +
-                    """"access_token":"${ssoSession.accessToken}","refresh_token":"syr-sso"}""").toByteArray())
+                "/_matrix/client/v3/login" -> onLogin().let { MatrixHttpReply(200, ("""{"user_id":"${ssoSession.userId}","device_id":"$device",""" +
+                    """"access_token":"${ssoSession.accessToken}","refresh_token":"syr-sso"}""").toByteArray()) }
                 "/_matrix/client/v3/logout" -> { logouts += bearer.orEmpty(); MatrixHttpReply(200) }
                 "/.well-known/matrix/client" -> { onDiscover(); MatrixHttpReply(404) }
                 else -> MatrixHttpReply(404)
@@ -797,7 +801,7 @@ class MatrixExchangeTransportTests {
             f.transport.syncWorkspace()
             f.refusedTokens = setOf("syt-old")
             f.refreshReply = { MatrixHttpReply(200, """{"access_token":"syt-new","refresh_token":""}""".toByteArray()) }
-            assertEquals(MatrixClientError.INVALID_INPUT, f.failure { f.transport.syncWorkspace() })
+            assertEquals(MatrixClientError.PROTOCOL_VIOLATION, f.failure { f.transport.syncWorkspace() })
             assertEquals("the unusable rotation is logged out", listOf("syt-new"), f.logouts.toList())
             assertTrue(f.accounts.account(tenantServer).isRefused("syt-old"))
             f.requests.clear()
@@ -812,7 +816,7 @@ class MatrixExchangeTransportTests {
             f.transport.syncWorkspace()
             f.refusedTokens = setOf("syt-old")
             f.refreshReply = { MatrixHttpReply(200, """{"access_token":"syt\nbad","refresh_token":"syr-rot"}""".toByteArray()) }
-            assertEquals(MatrixClientError.INVALID_INPUT, f.failure { f.transport.syncWorkspace() })
+            assertEquals(MatrixClientError.PROTOCOL_VIOLATION, f.failure { f.transport.syncWorkspace() })
             assertTrue(f.accounts.account(tenantServer).isRefused("syt-old"))
             f.requests.clear()
             assertEquals("s-syt-ex", f.transport.syncWorkspace())
@@ -943,7 +947,7 @@ class MatrixExchangeTransportTests {
             assertEquals("s-syt-old", f.transport.syncWorkspace())
             f.refusedTokens = setOf("syt-old")
             f.refreshReply = { MatrixHttpReply(200, """{"access_token":"syt-new","refresh_token":""}""".toByteArray()) }
-            assertEquals(MatrixClientError.INVALID_INPUT, f.failure { f.transport.syncWorkspace() })
+            assertEquals(MatrixClientError.PROTOCOL_VIOLATION, f.failure { f.transport.syncWorkspace() })
             assertEquals("the unusable rotation is logged out", listOf("syt-new"), f.logouts.toList())
             assertEquals(1, f.refreshBodies.size)
         }
@@ -1005,6 +1009,198 @@ class MatrixExchangeTransportTests {
             assertEquals(MatrixClientError.TRY_LATER, f.failure { f.transport.asMemberAction { f.transport.syncWorkspace() } })
             assertTrue(f.ssoRequests.isEmpty())
             assertTrue(f.requests.isEmpty())
+        }
+    }
+
+    /**
+     * Core's tenant read fails and today's homeserver session restores and syncs. The remembered tenant ends while
+     * a `/sync` is in flight, which then answers `401`: the recovery spends no refresh token and keeps nothing.
+     */
+    @Test fun aFallbackRecoveryNeverRefreshesOnceTheRememberedTenantEnded() {
+        Fixture(tenantReadable = false, fallbackAvailable = true).use { f ->
+            f.accounts.rememberTenant(orgId, "atelier")
+            f.legacyStored = session("syt-acme", refresh = "syr-acme", server = orgServer)
+            assertEquals("s-syt-acme", f.transport.asMemberAction { f.transport.syncWorkspace() })
+            f.onSync = { bearer ->
+                if (bearer == "syt-acme") {
+                    f.refusedTokens = setOf("syt-acme")
+                    f.accounts.account(tenantServer).endAccess { true }
+                }
+            }
+            f.refreshReply = rotated
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.syncWorkspace() })
+            assertTrue("no refresh token is spent", f.refreshBodies.isEmpty())
+            assertTrue(f.requests.none { "/_matrix/client/v3/refresh" in it })
+            assertTrue("nothing is kept", f.legacySaved.isEmpty() && f.saved.isEmpty())
+        }
+        // The tenant ends while `/refresh` is in flight: the rotation is logged out, never sealed.
+        Fixture(tenantReadable = false, fallbackAvailable = true).use { f ->
+            f.accounts.rememberTenant(orgId, "atelier")
+            f.legacyStored = session("syt-acme", refresh = "syr-acme", server = orgServer)
+            assertEquals("s-syt-acme", f.transport.asMemberAction { f.transport.syncWorkspace() })
+            f.refusedTokens = setOf("syt-acme")
+            f.refreshReply = rotated
+            f.onRefresh = { f.accounts.account(tenantServer).markEndedNow() }
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.syncWorkspace() })
+            assertEquals(1, f.refreshBodies.size)
+            assertEquals("the rotation is logged out", listOf("syt-rot"), f.logouts.toList())
+            assertTrue("nothing is kept", f.legacySaved.isEmpty() && f.saved.isEmpty())
+            assertTrue(f.requests.none { "syt-rot" in it && "/sync" in it })
+        }
+    }
+
+    /** A tenant remembered (and ended) while the browser is open stops the fallback before `/login` or its seal. */
+    @Test fun aTenantRememberedWhileTheBrowserIsOpenStillStopsTheFallback() {
+        Fixture(tenantReadable = false, fallbackAvailable = true).use { f ->
+            f.ssoGrant = "login-1"
+            f.onAuthorize = {
+                f.accounts.rememberTenant(orgId, "atelier")
+                f.accounts.account(tenantServer).endAccess { true }
+            }
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.asMemberAction { f.transport.syncWorkspace() } })
+            assertEquals("the browser did open", 1, f.ssoRequests.size)
+            assertTrue("no login", f.requests.none { "/_matrix/client/v3/login" in it })
+            assertTrue(f.legacySaved.isEmpty() && f.saved.isEmpty())
+        }
+        // Remembered and ended while the login token is redeemed: the new session is logged out, never sealed.
+        Fixture(tenantReadable = false, fallbackAvailable = true).use { f ->
+            f.ssoGrant = "login-1"
+            f.ssoSession = session("syt-sso", server = orgServer)
+            f.onLogin = {
+                f.accounts.rememberTenant(orgId, "atelier")
+                f.accounts.account(tenantServer).endAccess { true }
+            }
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.asMemberAction { f.transport.syncWorkspace() } })
+            assertTrue(f.requests.any { "/_matrix/client/v3/login" in it })
+            assertEquals(listOf("syt-sso"), f.logouts.toList())
+            assertTrue(f.legacySaved.isEmpty() && f.saved.isEmpty())
+        }
+    }
+
+    /** An end already published while an exchange holds the account's lock is reported at once, never behind the lock. */
+    @Test fun anEndPublishedWhileAWriterHoldsTheLockIsReportedWithoutWaiting() {
+        val accounts = listOf(MatrixExchangeAccount(), MatrixExchangeAccount(MatrixExchangeAccountRecord(
+            read = { MatrixExchangeAccountState() }, write = { true }, remove = { true })))
+        for (account in accounts) {
+            val held = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            val writer = async {
+                account.lock.lock()
+                try {
+                    account.markEndedNow()
+                    held.countDown()
+                    release.await(10, java.util.concurrent.TimeUnit.SECONDS)
+                } finally { account.lock.unlock() }
+                "released"
+            }
+            try {
+                assertTrue(held.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                val check = async { try { account.checkNotEnded(); "open" } catch (error: MatrixClientException) { error.reason.name } }
+                assertEquals(MatrixClientError.ACCESS_ENDED.name, check.get(2, java.util.concurrent.TimeUnit.SECONDS))
+                assertTrue(account.lock.isLocked)
+            } finally {
+                release.countDown()
+            }
+            assertEquals("released", writer.get(10, java.util.concurrent.TimeUnit.SECONDS))
+        }
+    }
+
+    /**
+     * `/refresh` answers `200` (a body that is not JSON) while the exchange directory cannot be written: the
+     * refusal cannot be kept, so the failure surfaces and the vault row loses the spent refresh token. A new
+     * process over the surviving vault row, with the directory writable again, never sends `syr-old`.
+     */
+    @Test fun aRefusalThatCannotBeWrittenSurfacesAndTheSpentRefreshTokenLeavesTheVault() {
+        val directory = java.nio.file.Files.createTempDirectory("exchange-refused-unwritable").toFile()
+        val path = directory.toPath()
+        var surviving: PersistedMatrixSession? = null
+        try {
+            Fixture(store = FileMatrixSessionExchangeDeadlines(directory)).use { f ->
+                f.stored = session("syt-old", refresh = "syr-old")
+                assertEquals("s-syt-old", f.transport.syncWorkspace())
+                f.refusedTokens = setOf("syt-old")
+                f.onRefresh = {
+                    java.nio.file.Files.setPosixFilePermissions(path, java.nio.file.attribute.PosixFilePermissions.fromString("r-x------"))
+                }
+                f.refreshReply = { MatrixHttpReply(200, "not json".toByteArray()) }
+                assertEquals(MatrixClientError.SERVICE_UNAVAILABLE, f.failure { f.transport.syncWorkspace() })
+                assertEquals(1, f.refreshBodies.size)
+                assertTrue("still refused for this process", f.accounts.account(tenantServer).isRefused("syt-old"))
+                surviving = f.stored
+                assertEquals("syt-old", surviving?.accessToken)
+                assertNull("the spent refresh token left the vault row", surviving?.refreshToken)
+            }
+        } finally {
+            java.nio.file.Files.setPosixFilePermissions(path, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))
+        }
+        val reopened = FileMatrixSessionExchangeDeadlines(directory)
+        assertTrue("the refusal never reached the disk", reopened.readRefused(reopened.beginSession(realmIssuer, subject), tenantServer).isEmpty())
+        Fixture(mutableListOf(MatrixExchangeOutcome.Issued(session("syt-ex"))), store = FileMatrixSessionExchangeDeadlines(directory)).use { f ->
+            f.stored = surviving
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = rotated
+            assertEquals("s-syt-ex", f.transport.syncWorkspace())
+            assertTrue("syr-old is never resubmitted", f.refreshBodies.isEmpty())
+            assertEquals(listOf(MatrixExchangeReason.REFRESH_REFUSED), f.reasons.toList())
+        }
+    }
+
+    /**
+     * The member leaves as Matrix's `200` to `/refresh` arrives: the call fails closed, the old access token is
+     * already refused (in memory and on disk), and no rotation is kept. Nothing sends `syr-old` again.
+     */
+    @Test fun aFenceThatClosesAsTheRefreshIsAnsweredStillLeavesTheOldTokenRefused() {
+        val directory = java.nio.file.Files.createTempDirectory("exchange-refused-fence").toFile()
+        Fixture(store = FileMatrixSessionExchangeDeadlines(directory)).use { f ->
+            f.stored = session("syt-old", refresh = "syr-old")
+            assertEquals("s-syt-old", f.transport.syncWorkspace())
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = rotated
+            // The answer is in: the fence closes while its arrival is being recorded, before any fence check.
+            f.onWriteRefused = { f.fence.invalidate() }
+            assertEquals(MatrixClientError.SIGNED_OUT, f.failure { f.transport.syncWorkspace() })
+            assertTrue(f.accounts.account(tenantServer).isRefused("syt-old"))
+            assertTrue("no rotation is kept after the member left", f.saved.isEmpty())
+            assertEquals("syr-old", f.stored?.refreshToken)
+            assertEquals(1, f.refreshBodies.size)
+        }
+        val reopened = FileMatrixSessionExchangeDeadlines(directory)
+        assertEquals(listOf(digestOf("syt-old")), reopened.readRefused(reopened.beginSession(realmIssuer, subject), tenantServer))
+        Fixture(mutableListOf(MatrixExchangeOutcome.Issued(session("syt-ex"))), store = FileMatrixSessionExchangeDeadlines(directory)).use { f ->
+            f.stored = session("syt-old", refresh = "syr-old")
+            f.refusedTokens = setOf("syt-old")
+            assertEquals("s-syt-ex", f.transport.syncWorkspace())
+            assertTrue("syr-old is never resubmitted", f.refreshBodies.isEmpty())
+            assertTrue(f.requests.none { "syt-old" in it })
+        }
+    }
+
+    /** A `refresh_token` that is present but not a token is a violation: never a reason to keep the spent one. */
+    @Test fun aRefreshTokenThatIsNotATokenIsAViolationAndNeverKeepsTheSpentOne() {
+        for (value in listOf("123", "true", "{}", "[]", "\"\"", "\"syr\\u0000bad\"")) {
+            Fixture(mutableListOf(MatrixExchangeOutcome.Issued(session("syt-ex")))).use { f ->
+                f.stored = session("syt-old", refresh = "syr-old")
+                assertEquals("s-syt-old", f.transport.syncWorkspace())
+                f.refusedTokens = setOf("syt-old")
+                f.refreshReply = { MatrixHttpReply(200, """{"access_token":"syt-new","refresh_token":$value}""".toByteArray()) }
+                assertEquals(value, MatrixClientError.PROTOCOL_VIOLATION, f.failure { f.transport.syncWorkspace() })
+                assertEquals(value, listOf("syt-new"), f.logouts.toList())
+                assertTrue(value, f.accounts.account(tenantServer).isRefused("syt-old"))
+                assertTrue("the vault is not updated: $value", f.saved.isEmpty())
+                assertEquals(value, "syr-old", f.stored?.refreshToken)
+            }
+        }
+        // Omitted, or `null`: Matrix keeps the refresh token, and so does the rotation.
+        for (body in listOf("""{"access_token":"syt-new"}""", """{"access_token":"syt-new","refresh_token":null}""")) {
+            Fixture().use { f ->
+                f.stored = session("syt-old", refresh = "syr-old")
+                assertEquals("s-syt-old", f.transport.syncWorkspace())
+                f.refusedTokens = setOf("syt-old")
+                f.refreshReply = { MatrixHttpReply(200, body.toByteArray()) }
+                assertEquals(body, "s-syt-new", f.transport.syncWorkspace())
+                assertEquals(body, "syr-old", f.saved.single().refreshToken)
+                assertTrue(body, f.logouts.isEmpty())
+            }
         }
     }
 }

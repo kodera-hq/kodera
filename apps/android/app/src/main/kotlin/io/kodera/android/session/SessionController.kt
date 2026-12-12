@@ -1870,19 +1870,7 @@ class SessionController internal constructor(
                 )
             },
             fallbackAvailable = matrixSessionExchange.fallbackAvailable,
-            accountFor = { serverName ->
-                exchangeAccounts.account("$issuer\n@${subject.orEmpty()}:$serverName") {
-                    if (subject == null) MatrixExchangeAccount()
-                    else MatrixExchangeAccount(MatrixExchangeAccountRecord(
-                        read = { store.readAccount(scope() ?: throw MatrixClientException(MatrixClientError.SIGNED_OUT), serverName) },
-                        write = { state -> sessionActive() && scope()?.let { store.writeAccount(it, serverName, state) } == true },
-                        // An earlier process's pending removal: the slot is named without a tenant read.
-                        remove = { removeEndedSession(vault, issuer, subject, serverName, org.id, sessionActive) },
-                        readRefused = { store.readRefused(scope() ?: throw MatrixClientException(MatrixClientError.SIGNED_OUT), serverName) },
-                        writeRefused = { digests -> sessionActive() && scope()?.let { store.writeRefused(it, serverName, digests) } == true },
-                    ))
-                }
-            },
+            accountFor = { serverName -> exchangeAccount(owner, subject, org.id, serverName) },
             rememberTenant = { slug -> rememberExchangeTenant(owner, subject, org.id, slug) },
             rememberedTenant = { exchangeAccounts.tenant(tenantKey) ?: scope()?.let { store.readTenant(it, org.id) } },
         )
@@ -1892,16 +1880,51 @@ class SessionController internal constructor(
         "$issuer\n$subject\n${organisationId.lowercase()}"
 
     /**
+     * The process's shared [MatrixExchangeAccount] of [serverName] for [owner]'s member ([subject] as its transport
+     * was built with), created with [owner]'s own record closures. Admitted under [vaultStateLock], where every
+     * owner retirement happens: a retired owner answering late never registers its closures in the shared map,
+     * where a newer session of the same member would find them.
+     * @throws MatrixClientException [MatrixClientError.SIGNED_OUT] once [owner] is retired.
+     */
+    internal fun exchangeAccount(owner: AcceptedOwner, subject: String?, organisationId: String, serverName: String): MatrixExchangeAccount {
+        val issuer = owner.session.issuer
+        val store = matrixSessionExchange.client?.store
+        val vault = rustSessionVault
+        val sessionActive = { !owner.isRetired && generation === owner }
+        val scope = { exchangeScopeFor(owner) }
+        return synchronized(vaultStateLock) {
+            if (!sessionActive()) throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+            exchangeAccounts.account("$issuer\n@${subject.orEmpty()}:$serverName") {
+                if (subject == null || store == null || vault == null) MatrixExchangeAccount()
+                else MatrixExchangeAccount(MatrixExchangeAccountRecord(
+                    read = { store.readAccount(scope() ?: throw MatrixClientException(MatrixClientError.SIGNED_OUT), serverName) },
+                    write = { state -> sessionActive() && scope()?.let { store.writeAccount(it, serverName, state) } == true },
+                    // An earlier process's pending removal: the slot is named without a tenant read.
+                    remove = { removeEndedSession(vault, issuer, subject, serverName, organisationId, sessionActive) },
+                    readRefused = { store.readRefused(scope() ?: throw MatrixClientException(MatrixClientError.SIGNED_OUT), serverName) },
+                    writeRefused = { digests -> sessionActive() && scope()?.let { store.writeRefused(it, serverName, digests) } == true },
+                ))
+            }
+        }
+    }
+
+    /**
      * Keeps [slug] as the tenant [organisationId] resolved to for [owner] ([subject] as its transport was built
      * with). Kept in memory only once this realm session was admitted and the slug is on disk: a retired owner
      * answering late is refused (false) and never overwrites the tenant a newer session of the same member
-     * remembers. Throws [MatrixExchangeStorageException] when the slug cannot be made durable.
+     * remembers. The slug is written outside [vaultStateLock] (a write never holds a sign-out back); the final
+     * admission and the publication run together under it, where every owner retirement happens, so an owner
+     * retired after its write publishes nothing. Throws [MatrixExchangeStorageException] when the slug cannot
+     * be made durable.
      */
     internal fun rememberExchangeTenant(owner: AcceptedOwner, subject: String?, organisationId: String, slug: String): Boolean {
         val store = matrixSessionExchange.client?.store ?: return false
         val realm = exchangeScopeFor(owner) ?: return false
         if (owner.isRetired || generation !== owner || !store.writeTenant(realm, organisationId, slug)) return false
-        exchangeAccounts.rememberTenant(exchangeTenantKey(owner.session.issuer, subject, organisationId), slug)
+        synchronized(vaultStateLock) {
+            if (owner.isRetired || generation !== owner) return false
+            exchangeAccounts.rememberTenant(exchangeTenantKey(owner.session.issuer, subject, organisationId), slug)
+        }
         return true
     }
 
@@ -2099,7 +2122,7 @@ class SessionController internal constructor(
         loadedWorkspaceKey = null
         closeChannel()
         stopWorkspaceMessages()
-        if (clearExchangeAccounts) exchangeAccounts.clear()
+        if (clearExchangeAccounts) synchronized(vaultStateLock) { exchangeAccounts.clear() }
         configureSessionCoordinators(null)
         core?.requester?.close()
         core = null

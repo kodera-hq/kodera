@@ -970,6 +970,25 @@ class MatrixSessionExchangeTests {
         assertEquals(at + 600_000L, h.sent.last().atMillis)
     }
 
+    /** The twelfth attempt is the fourth consecutive `503`, with `Retry-After: 600`: the fallback's, and its wait holds. */
+    @Test fun aFourthConsecutiveServerErrorOnTheLastAttemptKeepsItsRetryAfter() {
+        val codes = intArrayOf(503, 503, 503, 429, 503, 503, 503, 429, 503, 503, 503, 503, 200)
+        val h = Harness { n, request ->
+            reply(request, codes[n - 1], if (codes[n - 1] == 200) session() else "{}",
+                mapOf("Retry-After" to if (n == 12) "600" else "1"),
+                if (codes[n - 1] == 200) "application/json" else "application/problem+json")
+        }
+        assertEquals(MatrixExchangeOutcome.Unavailable, h.exchange())
+        assertEquals(MatrixSessionExchangeClient.MAX_ATTEMPTS, h.sent.size)
+        val at = h.now
+        assertEquals(MatrixExchangeOutcome.Deferred(at + 600_000L), h.exchange())
+        assertEquals("nothing goes out before the deadline", MatrixSessionExchangeClient.MAX_ATTEMPTS, h.sent.size)
+        // Without a Retry-After the spent run leaves nothing behind.
+        val plain = Harness(script = statuses(503, 503, 503, 503, 200))
+        assertEquals(MatrixExchangeOutcome.Unavailable, plain.exchange())
+        assertTrue(plain.exchange() is MatrixExchangeOutcome.Issued)
+    }
+
     /** The twelfth attempt is the first `409`, with `Retry-After: 600`: transient, never the fallback, and its wait holds. */
     @Test fun aFirstConflictOnTheLastAttemptIsNeverTheFallback() {
         val h = Harness(script = mixed(409, "600"))

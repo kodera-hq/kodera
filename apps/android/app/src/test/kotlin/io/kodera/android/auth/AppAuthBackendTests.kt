@@ -266,4 +266,48 @@ class AppAuthBackendTests {
             backend.close()
         }
     }
+
+    /**
+     * The worker's wait for the queued Matrix launch times out. The main thread runs the launch right after the
+     * timeout, before the worker's failure surfaces: nothing is presented, and the step is already free.
+     */
+    @Test fun aMatrixLaunchThatTimedOutWhileQueuedNeverPresentsAndFreesTheStep() {
+        val timedOut = CountDownLatch(1)
+        val proceed = CountDownLatch(1)
+        val backend = AppAuthBackend(org.robolectric.RuntimeEnvironment.getApplication(),
+            io.kodera.android.domain.LoopbackPolicy.REFUSE, callbackHandler = { true }, callMillis = 200L,
+            afterMainTimeout = { timedOut.countDown(); proceed.await(10, TimeUnit.SECONDS) })
+        val presented = AtomicInteger()
+        backend.attach { presented.incrementAndGet(); true }
+        val request = io.kodera.android.client.MatrixRoomClient.buildSsoRedirectRequest(url("https", "atelier.kodera.test"),
+            loopback = io.kodera.android.domain.LoopbackPolicy.REFUSE)
+        val checks = AtomicInteger()
+        val pool = Executors.newSingleThreadExecutor()
+        val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        try {
+            val launch = pool.submit<io.kodera.android.client.MatrixClientError?> {
+                try {
+                    backend.authorizeMatrixSso(request) { checks.incrementAndGet() }
+                    null
+                } catch (error: io.kodera.android.client.MatrixClientException) { error.reason }
+            }
+            val queued = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (main.isIdle && System.nanoTime() < queued) Thread.sleep(5)
+            assertFalse("the launch is queued on the main thread", main.isIdle)
+            // The wait gives up with the launch still queued; the worker is held right after its timeout.
+            assertTrue(timedOut.await(10, TimeUnit.SECONDS))
+            assertFalse("the step is released before the timeout surfaces", backend.cancelAuthorization())
+            main.idle()
+            assertEquals("a launch the worker gave up on presents nothing", 0, presented.get())
+            assertEquals(0, checks.get())
+            proceed.countDown()
+            assertNotNull("the call fails", launch.get(10, TimeUnit.SECONDS))
+            main.idle()
+            assertEquals(0, presented.get())
+        } finally {
+            proceed.countDown()
+            pool.shutdownNow()
+            backend.close()
+        }
+    }
 }
