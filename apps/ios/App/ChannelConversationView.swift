@@ -141,6 +141,8 @@ final class ChannelConversationModel: ObservableObject {
     /// the timeline instead, and a failed send through its own message row.
     var channelStatusKey: String? {
         guard roomId != nil else { return nil }
+        // Lost access is terminal: it is said before the channel's confidentiality, whatever that is.
+        if connectionLost, accessEnded, let key = exchangeNoticeKey?(.accessEnded) { return key }
         if isConfidential != false { return "conversation.status_secure_transport_required" }
         if connectionLost {
             return lastFailure.flatMap { exchangeNoticeKey?($0) } ?? "conversation.status_connection_lost"

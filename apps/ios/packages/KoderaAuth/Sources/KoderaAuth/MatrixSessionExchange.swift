@@ -79,10 +79,11 @@ public final class MatrixSessionExchangeDeadlines: @unchecked Sendable {
 
     func peek(_ key: String) -> Kept? { lock.withLock { kept[key] } }
 
-    /// Keeps a wait. A later deadline already kept by another attempt is never shortened.
+    /// Keeps a wait. A later deadline already kept is never shortened, whoever kept it: two long waits that
+    /// no attempt sleeps through (both without an owner) keep the later one too.
     func keep(_ key: String, _ value: Kept) {
         lock.withLock {
-            if let current = kept[key], current.owner != value.owner, current.notBefore > value.notBefore { return }
+            if let current = kept[key], current.notBefore > value.notBefore { return }
             kept[key] = value
         }
     }
@@ -218,15 +219,11 @@ public struct MatrixSessionExchangeClient: Sendable {
             try fence.checkActive()
             // Before every submission, this attempt's first and each retry: a wait the endpoint asked for and
             // that is not over (this attempt's own excepted) means nothing is sent and no ID token is asked for.
-            switch deadlines.admit(key, attempt: attempt, now: now()) {
-            case .clear: break
-            case let .resume(serverErrors, conflictRetried):
-                counts.serverErrors = max(counts.serverErrors, serverErrors)
-                counts.conflictRetried = counts.conflictRetried || conflictRetried
-            case .wait: throw .rateLimited
-            }
+            try admit(key, attempt: attempt, counts: &counts)
             let idToken = try await freshIDToken()
             try fence.checkActive()
+            // Again once the ID token arrived: another attempt may have kept a wait while this one was refreshing.
+            try admit(key, attempt: attempt, counts: &counts)
             let answer = await ExchangeHTTPTransport(protocolClass: protocolClass, fence: fence)
                 .post(endpoint.url, bearer: idToken, body: body)
             // A completed `200` comes before the fence: if the attempt was abandoned meanwhile, the session it
@@ -277,6 +274,17 @@ public struct MatrixSessionExchangeClient: Sendable {
                     throw .protocolViolation
                 }
             }
+        }
+    }
+
+    /// `.rateLimited` while a wait kept for the endpoint is not over; another attempt's counts carry on here.
+    private func admit(_ key: String, attempt: UUID, counts: inout Counts) throws(MatrixClientFailure) {
+        switch deadlines.admit(key, attempt: attempt, now: now()) {
+        case .clear: break
+        case let .resume(serverErrors, conflictRetried):
+            counts.serverErrors = max(counts.serverErrors, serverErrors)
+            counts.conflictRetried = counts.conflictRetried || conflictRetried
+        case .wait: throw .rateLimited
         }
     }
 

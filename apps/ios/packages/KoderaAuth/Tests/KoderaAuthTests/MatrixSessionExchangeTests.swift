@@ -313,6 +313,72 @@ final class MatrixSessionExchangeTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(deadlines.notBefore(advertised.url)), 600, accuracy: 0.001)
     }
 
+    func testTwoLongWaitsInFlightNeverShortenTheKeptDeadline() async throws {
+        for longer in [900, 600] {
+            let clock = TestClock(), deadlines = MatrixSessionExchangeDeadlines()
+            let first = DispatchSemaphore(value: 0), second = DispatchSemaphore(value: 0)
+            let advertised = try endpoint()
+            // Both POSTs are in flight before either answer arrives; the longer wait comes back first.
+            ExchangeFixture.install([.gated(first, Self.json(429, retryAfter: longer)),
+                                     .gated(second, Self.json(429, retryAfter: 400)), Self.json(200, Self.sessionJSON)])
+            guard let a = try exchanger(FakeIDTokens(), clock: clock, deadlines: deadlines),
+                  let b = try exchanger(FakeIDTokens(), clock: clock, deadlines: deadlines) else { return XCTFail() }
+            let request = Self.request
+            let aTask = Task { () -> Result<MatrixExchangeResult, MatrixClientFailure> in
+                do throws(MatrixClientFailure) { return .success(try await a(request)) } catch { return .failure(error) }
+            }
+            try await until { ExchangeFixture.requests.count == 1 }
+            let bTask = Task { () -> Result<MatrixExchangeResult, MatrixClientFailure> in
+                do throws(MatrixClientFailure) { return .success(try await b(request)) } catch { return .failure(error) }
+            }
+            try await until { ExchangeFixture.requests.count == 2 }
+            first.signal()
+            do { let observed = await aTask.value; XCTAssertEqual(observed, .failure(.rateLimited)) }
+            second.signal()
+            do { let observed = await bTask.value; XCTAssertEqual(observed, .failure(.rateLimited)) }
+            XCTAssertEqual(try XCTUnwrap(deadlines.notBefore(advertised.url)), Double(longer), accuracy: 0.001)
+
+            // A third caller at 400 s is still held: nothing sent.
+            clock.set(400)
+            do { let observed = await run(try exchanger(FakeIDTokens(), clock: clock, deadlines: deadlines))
+                 XCTAssertEqual(observed, .failure(.rateLimited)) }
+            XCTAssertEqual(exchangeRequests.count, 2)
+            // Once the longer deadline is reached it goes on.
+            clock.set(Double(longer))
+            guard case .success(.session) = await run(try exchanger(FakeIDTokens(), clock: clock, deadlines: deadlines))
+            else { return XCTFail() }
+            XCTAssertEqual(exchangeRequests.count, 3)
+        }
+    }
+
+    func testADeadlineKeptDuringTheIDTokenRefreshStopsTheSubmission() async throws {
+        let clock = TestClock(), deadlines = MatrixSessionExchangeDeadlines(), held = HeldIDTokens()
+        let advertised = try endpoint()
+        // Only B's POST is answered (`429 Retry-After: 600`); an early POST from A would get `404`.
+        ExchangeFixture.install([Self.json(429, retryAfter: 600), Self.json(404)])
+        guard let a = MatrixSessionExchangeWiring(isEnabled: true, interactiveFallbackAvailable: false,
+            sleep: { clock.advance($0) }, unit: { 0 }, now: { clock.now }, deadlines: deadlines)
+            .makeExchanger(lookup: { _ in .advertised(advertised) }, installationId: { Self.installationId },
+                           idTokens: held, fence: SessionFence(), loopback: .refuse, protocolClass: ExchangeFixture.self)
+        else { return XCTFail() }
+        let request = Self.request
+        // A passes admission, then waits for its forced ID-token refresh.
+        let aTask = Task { () -> Result<MatrixExchangeResult, MatrixClientFailure> in
+            do throws(MatrixClientFailure) { return .success(try await a(request)) } catch { return .failure(error) }
+        }
+        try await until { held.entered }
+        // Meanwhile B submits and the endpoint asks for 600 s.
+        do { let observed = await run(try exchanger(FakeIDTokens(), clock: clock, deadlines: deadlines))
+             XCTAssertEqual(observed, .failure(.rateLimited)) }
+        XCTAssertEqual(try XCTUnwrap(deadlines.notBefore(advertised.url)), 600, accuracy: 0.001)
+        XCTAssertEqual(exchangeRequests.count, 1)
+        // A's refresh completes at clock time zero: it sends nothing and is rate limited, never unavailable.
+        held.release()
+        do { let observed = await aTask.value; XCTAssertEqual(observed, .failure(.rateLimited)) }
+        XCTAssertEqual(exchangeRequests.count, 1)
+        XCTAssertEqual(try XCTUnwrap(deadlines.notBefore(advertised.url)), 600, accuracy: 0.001)
+    }
+
     func testAnInterruptedShortWaitKeepsItsDeadlineForTheNextAttempt() async throws {
         let clock = TestClock(), deadlines = MatrixSessionExchangeDeadlines(), tokens = FakeIDTokens()
         let advertised = try endpoint()
@@ -523,6 +589,20 @@ private actor FakeIDTokens: ExchangeIDTokenSource, AccessTokenProvider {
     func accessToken(forceRefresh: Bool) async throws(AccessTokenFailure) -> AccessToken { AccessToken(value: "at", session: 1) }
     func signOut() async throws(SessionNotWiped) { signOuts += 1 }
     func endSessionLocally(servedBy session: UInt64) async throws(SessionNotWiped) { localEnds += 1 }
+}
+
+/// An ID-token source whose refresh waits until the test releases it.
+private final class HeldIDTokens: ExchangeIDTokenSource, @unchecked Sendable {
+    private let lock = NSLock()
+    private var isEntered = false
+    private let gate = TaskGate()
+    var entered: Bool { lock.withLock { isEntered } }
+    func release() { Task { await gate.open() } }
+    func exchangeIDToken() async throws(AccessTokenFailure) -> String {
+        lock.withLock { isEntered = true }
+        await gate.wait()
+        return "idt-held"
+    }
 }
 
 private final class SleepLog: @unchecked Sendable {

@@ -427,7 +427,7 @@ private actor CallChatFixture: ChannelConversationTransport {
 
     func testCompanionPollAuthorityFailuresImmediatelyRetireRingingAndConnectedCalls() async throws {
         for connected in [false, true] {
-            for failure in [MatrixClientFailure.unauthorized, .forbidden, .notFound, .plaintextForbidden,
+            for failure in [MatrixClientFailure.unauthorized, .forbidden, .accessEnded, .notFound, .plaintextForbidden,
                             .protocolViolation, .signedOut, .signedOutNotWiped, .identityUnavailable] {
                 let media = CallMediaFixture(); let chat = CallChatFixture(); let presenter = CallPresenterFixture()
                 let coordinator = try NativeCallCoordinator(organisationId: callOrg, localPartyId: "local",
@@ -441,6 +441,21 @@ private actor CallChatFixture: ChannelConversationTransport {
                 let requests = await chat.requests(); XCTAssertEqual(requests, ["!room:example.org|one"])
             }
         }
+    }
+
+    func testAccessEndedOnCompanionPollsEndsTheConnectedCallAndMutesTheMicrophone() async throws {
+        let media = CallMediaFixture(); let chat = CallChatFixture(); let presenter = CallPresenterFixture()
+        let coordinator = try NativeCallCoordinator(organisationId: callOrg, localPartyId: "local",
+            resolver: ImmediateCallResolver(), media: media, conversation: chat, now: { 100 })
+        coordinator.bind(presenter); try await coordinator.receive(callWake())
+        try await coordinator.answer(callId: callId); await coordinator.audioSession(active: true)
+        XCTAssertTrue(media.microphoneEnabled)
+        // The homeserver ends the member's access (exchange `403`) while the call is connected.
+        await chat.failSync(.accessEnded); await coordinator.pollCompanionTimeline(); await coordinator.pollCompanionTimeline()
+        XCTAssertNil(coordinator.call); XCTAssertTrue(coordinator.ring.records.isEmpty)
+        XCTAssertFalse(media.microphoneEnabled)
+        XCTAssertEqual(media.disconnects, 1)
+        XCTAssertEqual(presenter.reasons, [.revoked])
     }
 
     func testLimitedCallTimelineResetsCursorAndRecoversOmittedAnswerOrAuthority() async throws {
@@ -632,7 +647,7 @@ private actor CallChatFixture: ChannelConversationTransport {
         }
     }
     func testLiveTransportAuthorityFailuresRevokeButTransientFailuresPreserveCall() async throws {
-        for failure in [MatrixClientFailure.notFound, .forbidden, .unauthorized, .plaintextForbidden, .protocolViolation, .identityUnavailable] {
+        for failure in [MatrixClientFailure.notFound, .forbidden, .unauthorized, .accessEnded, .plaintextForbidden, .protocolViolation, .identityUnavailable] {
             let media = CallMediaFixture()
             let coordinator = try NativeCallCoordinator(organisationId: callOrg, localPartyId: "local", resolver: ImmediateCallResolver(), media: media, conversation: CallChatFixture(), now: { 100 })
             try await coordinator.receive(callWake()); try await coordinator.answer(callId: callId)

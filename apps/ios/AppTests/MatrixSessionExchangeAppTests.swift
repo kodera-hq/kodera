@@ -31,6 +31,7 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
 
     private func signedIn(_ wiring: MatrixSessionExchangeWiring, _ options: ExchangeAppScenario.Options = .init(),
                           vault injected: KeychainSessionVault? = nil,
+                          endedStore: (any MatrixAccessEndedStore)? = nil,
                           beforeSignIn: (ExchangeAppScenario) -> Void = { _ in }) async throws -> Harness {
         let defaultsName = "matrix-exchange-app-\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: defaultsName))
@@ -66,7 +67,8 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
                 }
             },
             matrixProtocolClass: ExchangeAppProtocol.self,
-            matrixSessionExchange: wiring
+            matrixSessionExchange: wiring,
+            matrixAccessEndedStore: endedStore
         )
         addTeardownBlock {
             await model.stopObservingSessionEnds()
@@ -598,6 +600,231 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
             harness.model.closeChannel()
         }
     }
+
+    // MARK: Round 3b
+
+    func testAPendingRemovalSurvivesARelaunchAndIsRetriedBeforeTheStaleSessionIsSent() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ended-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let items = FlakyVaultItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe)
+        let atelier = try binding("atelier.kodera.test")
+        do {
+            let first = try await signedIn(Self.on(), .init(exchangeStatuses: [200, 403]), vault: vault,
+                                           endedStore: FileMatrixAccessEndedStore(directory: directory))
+            try await until("the workspace syncs") { first.model.workspaceMessages == .synced }
+            let conversation = try openFirstChannel(first)
+            do { let observed = await conversation.bootstrap(); XCTAssertTrue(observed) }
+            // A 403 whose Keychain removal fails; then iOS ends the process.
+            items.failSaves = true
+            first.scenario.revokeExchangedSession()
+            do { let observed = await conversation.refreshSync(); XCTAssertFalse(observed) }
+            XCTAssertEqual(conversation.lastFailure, .accessEnded)
+            first.model.closeChannel()
+            await first.model.stopObservingSessionEnds()
+        }
+        XCTAssertEqual(try vault.open(atelier).session?.accessToken, "mat_exchanged", "the Keychain row survived")
+        // Only account keys are kept, never a token.
+        let persisted = try String(contentsOf: directory.appendingPathComponent(FileMatrixAccessEndedStore.fileName),
+                                   encoding: .utf8)
+        XCTAssertTrue(persisted.contains("atelier.kodera.test"))
+        XCTAssertFalse(persisted.contains("mat_") || persisted.contains("mar_") || persisted.contains("id-"))
+        let excluded = try directory.appendingPathComponent(FileMatrixAccessEndedStore.fileName)
+            .resourceValues(forKeys: [.isExcludedFromBackupKey]).isExcludedFromBackup
+        XCTAssertEqual(excluded, true)
+
+        // Relaunch: a fresh model and a fresh account record on the same file, and the surviving row. The
+        // Keychain works again: the first workspace start retries the removal and sends nothing stale.
+        items.failSaves = false
+        let relaunched = try await signedIn(Self.on(), .init(exchangeStatuses: [200]), vault: vault,
+                                            endedStore: FileMatrixAccessEndedStore(directory: directory))
+        try await settled(relaunched)
+        XCTAssertEqual(relaunched.model.workspaceMessages, .failed(.accessEnded))
+        XCTAssertNil(try vault.open(atelier).session, "the removal was retried and succeeded")
+        XCTAssertFalse(relaunched.scenario.bearers.contains("Bearer mat_exchanged"))
+        XCTAssertTrue(relaunched.scenario.matrixHosts.isEmpty)
+        XCTAssertTrue(relaunched.scenario.exchangeBodies.isEmpty)
+        // The removal succeeded: nothing is pending any more, so nothing is kept on disk.
+        XCTAssertTrue(FileMatrixAccessEndedStore(directory: directory).load().isEmpty)
+        XCTAssertEqual(relaunched.ssoPrompts.value, 0)
+    }
+
+    func testACallerCancelledWhileWaitingForTheVaultLockStoresNothingAndLogsTheSessionOut() async throws {
+        let items = HeldVaultItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe)
+        // No workspace start exchange: Core cannot say which tenant until the channel opens.
+        let harness = try await signedIn(Self.on(), .init(tenantsStatus: 503), vault: vault)
+        try await settled(harness)
+        harness.scenario.setTenantsStatus(200)
+        let conversation = try openFirstChannel(harness)
+        harness.scenario.holdExchange()
+        let loading = Task { await conversation.bootstrap() }
+        try await until("the exchange is submitted") { harness.scenario.exchangeBodies.count == 1 }
+        let writes = items.saves
+
+        // Another vault operation holds the lock while the `200` arrives and its store waits for the lock.
+        let atelier = try binding("atelier.kodera.test")
+        items.holdNextLoad()
+        DispatchQueue.global().async { _ = try? vault.open(atelier) }
+        try await until("the lock is held") { items.isHolding }
+        harness.scenario.releaseExchange()
+        try await Task.sleep(nanoseconds: 300_000_000)
+        // The channel goes away while the store still waits; then the lock is released.
+        loading.cancel()
+        items.releaseHeldLoad()
+        do { let observed = await loading.value; XCTAssertFalse(observed) }
+
+        XCTAssertEqual(items.saves, writes, "nothing was written")
+        XCTAssertNil(try vault.open(atelier).session)
+        try await until("the issued session is logged out") {
+            harness.scenario.paths.filter { $0 == "/_matrix/client/v3/logout" }.count == 1
+        }
+        XCTAssertEqual(harness.ssoPrompts.value, 0)
+    }
+
+    func testATimerPollOfALoadedChannelShowsOpenMessagesWhereTheFallbackWorks() async throws {
+        let harness = try await signedIn(Self.on(fallback: true), .init(exchangeStatuses: [200, 404]))
+        try await until("the workspace syncs") { harness.model.workspaceMessages == .synced }
+        let conversation = try openFirstChannel(harness)
+        do { let observed = await conversation.bootstrap(); XCTAssertTrue(observed) }
+        // While the member reads, a timer poll (no sheet allowed) finds the token and refresh refused, and 404.
+        harness.scenario.revokeExchangedSession()
+        do { let observed = await conversation.refreshSync(allowsSignInPrompt: false); XCTAssertFalse(observed) }
+        XCTAssertEqual(conversation.lastFailure, .interactionRequired)
+        XCTAssertEqual(conversation.channelStatusActionKey, "messages.open")
+        XCTAssertEqual(conversation.connectionAnnouncementKey, "messages.open")
+        XCTAssertEqual(localized("messages.open", "en"), "Open messages")
+        XCTAssertEqual(localized("messages.open", "fr"), "Ouvrir les messages")
+        XCTAssertEqual(harness.ssoPrompts.value, 0)
+        harness.model.closeChannel()
+    }
+
+    func testAConfidentialLoadedChannelStillShowsAndAnnouncesLostAccess() async throws {
+        for confidential in [true, nil] as [Bool?] {
+            let channel = WorkspaceChannel(id: "33333333-3333-4333-8333-333333333333", kind: .text, name: "general",
+                                           templateKey: nil, topic: "", lifecycle: .active, roomState: .ready,
+                                           isConfidential: confidential)
+            let scope = try XCTUnwrap(ChannelConversationScope(organisationId: orgId, channel: channel))
+            let conversation = ChannelConversationModel(scope: scope, transport: SyncAccessEndedTransport(),
+                                                        announce: { _ in },
+                                                        exchangeNoticeKey: { AppSessionModel.messagesNoticeKey(for: $0) })
+            do { let observed = await conversation.bootstrap(); XCTAssertTrue(observed) }
+            XCTAssertEqual(conversation.channelStatusKey, "conversation.status_secure_transport_required")
+            do { let observed = await conversation.refreshSync(); XCTAssertFalse(observed) }
+            XCTAssertTrue(conversation.accessEnded)
+            XCTAssertEqual(conversation.channelStatusKey, "messages.access_ended", "\(String(describing: confidential))")
+            XCTAssertEqual(conversation.connectionAnnouncementKey, "messages.access_ended")
+            XCTAssertEqual(localized("messages.access_ended", "en"), "You no longer have access to this workspace.")
+            XCTAssertEqual(localized("messages.access_ended", "fr"), "Vous n’avez plus accès à cet espace de travail.")
+            conversation.clear()
+        }
+    }
+
+    func testFailedWorkspaceStartsLeaveNoHandlerOnTheSessionFence() async throws {
+        let harness = try await signedIn(Self.on(), .init(tenantsStatus: 503))
+        try await settled(harness)
+        XCTAssertEqual(harness.model.workspaceMessages, .failed(.serviceUnavailable))
+        let registrations = harness.model.activeSessionFenceRegistrations
+        // The member reloads the workspace again and again during a Core outage.
+        for _ in 0..<3 {
+            let reads = harness.scenario.tenantQueries.count
+            harness.model.retryChannels()
+            try await until("the start is retried and fails") {
+                harness.scenario.tenantQueries.count > reads && harness.model.workspaceMessages == .failed(.serviceUnavailable)
+            }
+        }
+        XCTAssertEqual(harness.model.activeSessionFenceRegistrations, registrations)
+        // A start that succeeds still stops with the session: its fence stays registered.
+        harness.scenario.setTenantsStatus(200)
+        harness.model.retryChannels()
+        try await until("the workspace syncs") { harness.model.workspaceMessages == .synced }
+        XCTAssertEqual(harness.model.activeSessionFenceRegistrations, registrations + 1)
+    }
+}
+
+/// A loaded room whose next sync meets an exchange `403`.
+private final class SyncAccessEndedTransport: ChannelConversationTransport, @unchecked Sendable {
+    let ownUserId = "@6f1d2e3c-8a4b-4c5d-9e6f-0a1b2c3d4e5f:atelier.kodera.test"
+    private let room = "!general:atelier.kodera.test"
+
+    func bootstrapRoom(organisationId: String, channelId: String) async throws(MatrixClientFailure) -> (roomId: String, initialBatch: MatrixSyncBatch) {
+        (room, MatrixSyncBatch(nextBatch: "s0", roomEvents: [:]))
+    }
+    func syncRoom(roomId: String, since: String?) async throws(MatrixClientFailure) -> MatrixSyncBatch {
+        throw .accessEnded
+    }
+    func backfillRoomMessages(roomId: String, fromToken: String, limit: Int,
+                              allowsSignInPrompt: Bool) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] { [] }
+    func sendMessage(roomId: String, transactionId: String, body: String, replyToEventId: String?,
+                     attachments: [AttachmentMetadataRef]) async throws(MatrixClientFailure) -> String { throw .forbidden }
+    func editMessage(roomId: String, transactionId: String, targetEventId: String,
+                     newBody: String) async throws(MatrixClientFailure) -> String { throw .forbidden }
+    func redactEvent(roomId: String, transactionId: String, targetEventId: String) async throws(MatrixClientFailure) -> String {
+        throw .forbidden
+    }
+    func sendReaction(roomId: String, transactionId: String, targetEventId: String,
+                      emojiKey: String) async throws(MatrixClientFailure) -> String { throw .forbidden }
+    func uploadAttachment(organisationId: String, channelId: String,
+                          payload: AttachmentUploadPayload) async throws(MatrixClientFailure) -> AttachmentMetadataRef {
+        throw .forbidden
+    }
+}
+
+/// The vault's Keychain items, counting writes; one load can be held (inside the vault lock) until released.
+private final class HeldVaultItems: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stores: [String: InMemoryTokenStore] = [:]
+    private var writes = 0
+    private var armed = false
+    private var holding = false
+    private let released = DispatchSemaphore(value: 0)
+
+    var saves: Int { lock.withLock { writes } }
+    var isHolding: Bool { lock.withLock { holding } }
+    func holdNextLoad() { lock.withLock { armed = true } }
+    func releaseHeldLoad() { released.signal() }
+
+    func item(_ name: String) -> any TokenStore {
+        let inner: InMemoryTokenStore = lock.withLock {
+            if let store = stores[name] { return store }
+            let store = InMemoryTokenStore()
+            stores[name] = store
+            return store
+        }
+        return HeldVaultItem(inner: inner, owner: self)
+    }
+
+    func wipe() { lock.withLock { stores.removeAll() } }
+
+    fileprivate func willLoad() {
+        let hold: Bool = lock.withLock {
+            guard armed else { return false }
+            armed = false; holding = true
+            return true
+        }
+        guard hold else { return }
+        _ = released.wait(timeout: .now() + 5)
+        lock.withLock { holding = false }
+    }
+
+    fileprivate func didSave() { lock.withLock { writes += 1 } }
+}
+
+private final class HeldVaultItem: TokenStore, @unchecked Sendable {
+    private let inner: InMemoryTokenStore
+    private let owner: HeldVaultItems
+    init(inner: InMemoryTokenStore, owner: HeldVaultItems) { self.inner = inner; self.owner = owner }
+    func load() throws(TokenStoreFailure) -> Data? {
+        owner.willLoad()
+        return try inner.load()
+    }
+    func save(_ data: Data) throws(TokenStoreFailure) {
+        try inner.save(data)
+        owner.didSave()
+    }
+    func wipe() throws(TokenStoreFailure) { try inner.wipe() }
 }
 
 /// A loaded room whose next sync is limited and whose backfill meets an exchange `403`.
