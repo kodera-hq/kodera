@@ -61,6 +61,8 @@ import io.kodera.android.client.MatrixExchangeAccount
 import io.kodera.android.client.MatrixExchangeAccountRecord
 import io.kodera.android.client.MatrixExchangeAccounts
 import io.kodera.android.client.MatrixExchangeScope
+import io.kodera.android.client.MatrixSpentRefreshTokens
+import io.kodera.android.client.MatrixTenantLookup
 import io.kodera.android.client.MatrixExchangeStorageException
 import io.kodera.android.client.readAccount
 import io.kodera.android.client.readRefused
@@ -281,6 +283,8 @@ class SessionController internal constructor(
     private val matrixSessionExchange: MatrixSessionExchangeWiring = MatrixSessionExchangeWiring.disabled,
     /** Blocks, on a worker. Core's tenant read; read only while the exchange is enabled. */
     private val fetchTenant: (CoreTenantClient, String) -> TenantResolution = CoreTenantClient::resolve,
+    /** Flushes a directory's entries to the storage device. Tests inject a failure. */
+    private val syncDirectory: (java.nio.file.Path) -> Unit = ::syncDirectoryChannel,
 ) : AutoCloseable {
     // Exact service-issued receipt returned by the accepted sign-in or restore.
     @Volatile private var generation: AcceptedOwner? = null
@@ -298,6 +302,15 @@ class SessionController internal constructor(
     private val tenantWriteLocks = java.util.WeakHashMap<AcceptedOwner, Any>()
 
     private fun tenantWriteLock(owner: AcceptedOwner): Any = synchronized(tenantWriteLocks) { tenantWriteLocks.getOrPut(owner) { Any() } }
+
+    /**
+     * Without exchange mode: the refresh tokens Matrix already answered for, per accepted owner, shared by every
+     * transport of that realm session: a channel reopened while a spent token's clean-up is blocked never sends it.
+     */
+    private val spentRefreshTokens = java.util.WeakHashMap<AcceptedOwner, MatrixSpentRefreshTokens>()
+
+    private fun spentRefreshTokens(owner: AcceptedOwner): MatrixSpentRefreshTokens =
+        synchronized(spentRefreshTokens) { spentRefreshTokens.getOrPut(owner) { MatrixSpentRefreshTokens() } }
     @Volatile private var vaultNotWiped = false
     /**
      * Advances at every session start, session end and push-ID registration. A late clean-up deletes
@@ -347,6 +360,14 @@ class SessionController internal constructor(
      */
     private val owedExchangeCleanups = HashMap<String, Long>()
     private var exchangeCleanupSerial = 0L
+    /**
+     * Directories that gained a directory (the session directory, or one of its parents) whose link is not yet
+     * known to be durable: synced, outermost first, before the next clean-up flag counts as kept. Guarded by
+     * [vaultStateLock].
+     */
+    private val pendingFlagParentSyncs = LinkedHashSet<File>()
+    /** Clean-up flags deleted whose directory sync has not succeeded yet. Guarded by [vaultStateLock]. */
+    private val pendingFlagDeleteSyncs = HashSet<String>()
     @Volatile private var activeMatrixSession: PersistedMatrixSession? = null
     /** Cancellations still registered on the live session fence: for leak checks. */
     internal val sessionFenceCancellations: Int get() = activeSessionFence.pendingCancellations
@@ -1815,6 +1836,7 @@ class SessionController internal constructor(
                     settleDrainedRetirements(vault)
                 }
             },
+            spentRefreshTokens = spentRefreshTokens(owner),
         )
         return transport
     }
@@ -1894,7 +1916,7 @@ class SessionController internal constructor(
             fallbackAvailable = matrixSessionExchange.fallbackAvailable,
             accountFor = { serverName -> exchangeAccount(owner, subject, org.id, serverName) },
             rememberTenant = { slug -> rememberExchangeTenant(owner, subject, org.id, slug) },
-            rememberedTenant = { exchangeAccounts.tenant(tenantKey) ?: scope()?.let { store.readTenant(it, org.id) } },
+            rememberedTenant = { rememberedTenant(owner, tenantKey, org.id, store, scope) },
             // Memory only (no disk, no lock): asked on the main thread just before the browser shows.
             rememberedTenantNow = {
                 exchangeAccounts.tenant(tenantKey)?.let { slug ->
@@ -1907,6 +1929,34 @@ class SessionController internal constructor(
 
     private fun exchangeTenantKey(issuer: String, subject: String?, organisationId: String): String =
         "$issuer\n$subject\n${organisationId.lowercase()}"
+
+    /**
+     * The tenant [organisationId] last resolved to for [owner], read from disk at most once per process and key:
+     * what that read found (a slug, or none) is held in memory from then on, so a slug a sibling wrote to disk but
+     * has not yet published (under the publication write lock) never appears between two reads of one section
+     * holding the read lock. The disk read runs with no lock held; a failed read is never held (it throws again).
+     */
+    private fun rememberedTenant(
+        owner: AcceptedOwner,
+        tenantKey: String,
+        organisationId: String,
+        store: MatrixSessionExchangeDeadlines,
+        scope: () -> MatrixExchangeScope?,
+    ): String? {
+        when (val held = exchangeAccounts.tenantLookup(tenantKey)) {
+            is MatrixTenantLookup.Found -> return held.slug
+            MatrixTenantLookup.KnownAbsent -> return null
+            MatrixTenantLookup.Unloaded -> Unit
+        }
+        val realm = scope() ?: return null
+        val read = store.readTenant(realm, organisationId)
+        // Held only for the owner that is still the session: a read that overtook the sign-out's clear never
+        // leaves an ended session's tenant (or its absence) for the next one.
+        return synchronized(vaultStateLock) {
+            if (owner.isRetired || generation !== owner) read
+            else exchangeAccounts.cacheTenantIfUnloaded(tenantKey, read)
+        }
+    }
 
     /**
      * The process's shared [MatrixExchangeAccount] of [serverName] for [owner]'s member ([subject] as its transport
@@ -1965,6 +2015,18 @@ class SessionController internal constructor(
         return true
     }
 
+    /** The remembered tenant as [owner]'s transports read it (memory first, the disk at most once); for tests. */
+    internal fun readRememberedExchangeTenant(owner: AcceptedOwner, subject: String?, organisationId: String): String? {
+        val store = matrixSessionExchange.client?.store ?: return null
+        return rememberedTenant(owner, exchangeTenantKey(owner.session.issuer, subject, organisationId), organisationId, store) {
+            exchangeScopeFor(owner)
+        }
+    }
+
+    /** The tenant-publication lock every transport of this process shares; for tests. */
+    internal val exchangeTenantPublishLock: java.util.concurrent.locks.ReentrantReadWriteLock
+        get() = exchangeAccounts.tenantPublishLock
+
     /** The tenant slug this process remembers for [organisationId] of [issuer]'s [subject]; null when none. */
     internal fun rememberedExchangeTenant(issuer: String, subject: String?, organisationId: String): String? =
         exchangeAccounts.tenant(exchangeTenantKey(issuer, subject, organisationId))
@@ -1998,7 +2060,7 @@ class SessionController internal constructor(
         } ?: false
         if (!flagged && issuer !in owedExchangeCleanups) return
         if (!store.beginRetirement(issuer).forget()) throw MatrixExchangeStorageException("clean-up owed")
-        if (flag != null && !deleteFileStrict(flag)) throw MatrixExchangeStorageException("clean-up flag kept")
+        if (flag != null && !deleteFlagDurablyLocked(flag)) throw MatrixExchangeStorageException("clean-up flag kept")
         owedExchangeCleanups.remove(issuer)
     }
 
@@ -2015,9 +2077,12 @@ class SessionController internal constructor(
         owedExchangeCleanups[issuer] = serial
         val dir = sessionStateDir ?: return OwedExchangeCleanup(serial, flagPersisted = true)
         val persisted = try {
-            if (!dir.isDirectory && !dir.mkdirs()) throw java.io.IOException("no directory")
+            ensureFlagDirectoryLocked(dir)
             val flag = exchangeCleanupFlag(dir, issuer)
             java.io.FileOutputStream(flag).use { out -> out.write(byteArrayOf('1'.code.toByte())); out.fd.sync() }
+            // The flag's link in its directory is durable only once the directory itself is synced.
+            syncDirectory(dir.toPath())
+            pendingFlagDeleteSyncs -= flag.absolutePath
             true
         } catch (_: java.io.IOException) {
             false
@@ -2031,7 +2096,44 @@ class SessionController internal constructor(
     private fun settleExchangeCleanupLocked(issuer: String, serial: Long) {
         if (owedExchangeCleanups[issuer] != serial) return
         val dir = sessionStateDir
-        if (dir == null || deleteFileStrict(exchangeCleanupFlag(dir, issuer))) owedExchangeCleanups.remove(issuer)
+        if (dir == null || deleteFlagDurablyLocked(exchangeCleanupFlag(dir, issuer))) owedExchangeCleanups.remove(issuer)
+    }
+
+    /**
+     * Callers hold [vaultStateLock]. Creates [dir] with its missing parents, then syncs, outermost first, the parent
+     * of each directory created; a parent whose sync failed stays owed until one succeeds, so a retry never skips it.
+     */
+    private fun ensureFlagDirectoryLocked(dir: File) {
+        val missing = ArrayList<File>()
+        var cursor: File? = dir.absoluteFile
+        while (cursor != null && !cursor.isDirectory) {
+            missing += cursor
+            cursor = cursor.parentFile
+        }
+        for (created in missing.asReversed()) created.parentFile?.let { pendingFlagParentSyncs += it }
+        if (missing.isNotEmpty() && !dir.mkdirs() && !dir.isDirectory) throw java.io.IOException("no directory")
+        for (parent in pendingFlagParentSyncs.toList()) {
+            syncDirectory(parent.toPath())
+            pendingFlagParentSyncs -= parent
+        }
+    }
+
+    /**
+     * Callers hold [vaultStateLock]. Deletes a clean-up [flag] and syncs its directory; false while either fails. A
+     * deletion whose sync failed stays owed: a retry that finds nothing left to delete still syncs before it counts.
+     */
+    private fun deleteFlagDurablyLocked(flag: File): Boolean = try {
+        val key = flag.absolutePath
+        if (java.nio.file.Files.deleteIfExists(flag.toPath())) pendingFlagDeleteSyncs += key
+        if (key in pendingFlagDeleteSyncs) {
+            syncDirectory(flag.absoluteFile.parentFile.toPath())
+            pendingFlagDeleteSyncs -= key
+        }
+        true
+    } catch (_: java.io.IOException) {
+        false
+    } catch (_: SecurityException) {
+        false
     }
 
     /** One flag per issuer, named by a digest of it (no identifier is written in a file name). */
@@ -2568,4 +2670,9 @@ class SessionController internal constructor(
             )
         }
     }
+}
+
+/** Flushes [directory]'s entries (a created, replaced or deleted file's link) to the storage device. */
+internal fun syncDirectoryChannel(directory: java.nio.file.Path) {
+    java.nio.channels.FileChannel.open(directory, java.nio.file.StandardOpenOption.READ).use { it.force(true) }
 }

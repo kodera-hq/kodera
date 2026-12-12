@@ -399,6 +399,8 @@ class FileMatrixSessionExchangeDeadlines(
     private val syncDirectory: (Path) -> Unit = { dir -> FileChannel.open(dir, StandardOpenOption.READ).use { it.force(true) } },
 ) : EpochedMatrixExchangeStore() {
     private val unsaved = HashMap<String, String?>()
+    /** A removal left [directory] unsynced: every later removal (and write) syncs it before it counts. */
+    private var pendingDeleteSync = false
 
     override fun readRaw(name: String): String? {
         if (unsaved.containsKey(name)) return unsaved[name]
@@ -426,8 +428,14 @@ class FileMatrixSessionExchangeDeadlines(
             if (value == null) {
                 // A directory that lists but cannot be searched answers "absent" to `File.exists()`: the delete is
                 // asked of the file system itself, and "nothing deleted" counts only where the directory answers.
-                if (Files.deleteIfExists(file.toPath())) syncDirectory(directory.toPath())
-                else if (!directoryAnswers()) throw IOException("not deleted")
+                // A removal whose directory sync failed is gone from the listing but not yet durable: the sync stays
+                // owed, and a retry that finds nothing left to delete still runs it before the removal counts.
+                val removed = Files.deleteIfExists(file.toPath())
+                if (removed) pendingDeleteSync = true
+                if (pendingDeleteSync) {
+                    syncDirectory(directory.toPath())
+                    pendingDeleteSync = false
+                } else if (!directoryAnswers()) throw IOException("not deleted")
             } else {
                 ensureDirectory()
                 val temporary = File(directory, "$name.tmp")
@@ -441,6 +449,8 @@ class FileMatrixSessionExchangeDeadlines(
                     if (!temporary.renameTo(file)) throw IOException("not replaced")
                 }
                 syncDirectory(directory.toPath())
+                // The same directory sync made every earlier removal durable too.
+                pendingDeleteSync = false
             }
             unsaved.remove(name)
         } catch (error: IOException) {

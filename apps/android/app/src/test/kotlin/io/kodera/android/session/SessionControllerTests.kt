@@ -2114,10 +2114,16 @@ class SessionControllerTests {
         var exchange: MatrixSessionExchangeWiring = MatrixSessionExchangeWiring.disabled,
         private val tenants: (String) -> io.kodera.android.client.TenantResolution = { io.kodera.android.client.TenantResolution.Unavailable },
         private val ssoAuthorizer: io.kodera.android.client.MatrixSsoAuthorizer? = null,
+        /** The session directory, when not [directory] itself. */
+        stateDir: java.io.File? = null,
     ) : AutoCloseable {
+        /** Every directory sync the controller asked for; [syncDirectory] decides how each one goes. */
+        val directorySyncs = java.util.concurrent.CopyOnWriteArrayList<java.nio.file.Path>()
+        @Volatile var syncDirectory: (java.nio.file.Path) -> Unit = {}
         /** Core tenant reads the controller made. */
         val tenantReads = AtomicInteger()
         val directory: java.io.File = java.nio.file.Files.createTempDirectory("vaulted-controller").toFile()
+        val sessionDir: java.io.File = stateDir ?: directory
         val keys = ControllerVaultKeys()
         val entries = java.io.File(directory, "vault-v2")
         val legacyFile = java.io.File(directory, "rust-vault.bin")
@@ -2141,7 +2147,8 @@ class SessionControllerTests {
             },
             fetchMember = { (answers.poll() ?: lastAnswer).also { lastAnswer = it } },
             fetchWorkspace = { _, id -> loaded("General", id) },
-            rustSessionVault = vault, sessionStateDir = directory,
+            rustSessionVault = vault, sessionStateDir = sessionDir,
+            syncDirectory = { path -> directorySyncs.add(path); syncDirectory(path) },
             registerPush = { _, deviceId, _, _, _ -> registeredPush += deviceId; onRegisterPush(deviceId) },
             revokePush = revokePush, matrixHttpStub = matrixHttpStub, matrixSsoAuthorizer = ssoAuthorizer,
             matrixSessionExchange = exchange, fetchTenant = { _, id -> tenantReads.incrementAndGet(); tenants(id) })
@@ -2216,6 +2223,9 @@ class SessionControllerTests {
             runMainUntil("vaulted workspace") { controller.workspace is WorkspaceViewState.Loaded }
             drainWorkers()
         }
+
+        /** Worker tasks still running now. */
+        fun runningTasks(): List<java.util.concurrent.FutureTask<Unit>> = submitted.filter { !it.isDone }
 
         fun drainWorkers() {
             val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
@@ -3076,9 +3086,10 @@ class SessionControllerTests {
         fun controller(vararg members: MeOutcome, slug: String = "atelier", url: String? = exchangeUrl,
             tenants: (String) -> io.kodera.android.client.TenantResolution =
                 { io.kodera.android.client.TenantResolution.Tenant(io.kodera.android.client.ResolvedTenant(slug, url)) },
+            stateDir: java.io.File? = null,
         ) = VaultedController(*members,
             matrixHttpStub = matrix, exchange = wiring, ssoAuthorizer = sso,
-            tenants = tenants,
+            tenants = tenants, stateDir = stateDir,
         ).also { f ->
             var n = 0
             f.browser.refreshAnswer = { grant, force ->
@@ -3837,6 +3848,170 @@ class SessionControllerTests {
             assertTrue(account.isRefused("syt-probe"))
             assertFalse(account.isAccessEnded)
             assertSame(account, f.controller.exchangeAccount(active, vaultSubject, organisationA, other))
+        }
+    }
+
+    // ---- Round 9 ----
+
+    /**
+     * Switched off, `/refresh` answers an unusable `200` and the logout of that rotation stays blocked. The channel
+     * closes and reopens meanwhile: the reopened channel never sends the spent refresh token, whether the vault row
+     * already lost it (stripped on the answer, before the logout) or the strip could not be written (the realm
+     * session's shared record of spent tokens stands in).
+     */
+    @Test fun withTheSwitchOffAChannelReopenedWhileTheLogoutIsBlockedNeverResendsTheSpentToken() {
+        for (stripLands in listOf(true, false)) {
+            val world = ExchangeWorld(enabled = false)
+            world.controller(memberOf(workspaceA)).use { f ->
+                f.signIn("grant-blocked")
+                val a = f.binding(workspaceA)
+                assertTrue(f.vault.sealIfActive(f.persisted(a, "syt_old"), a) { true })
+                val conversation = f.openExchangeChannel()
+                assertNull(conversation.messagesNotice)
+                world.refusedTokens = setOf("syt_old")
+                world.refreshReply = {
+                    io.kodera.android.client.MatrixHttpReply(200, """{"access_token":"syt_new","refresh_token":123}""".toByteArray())
+                }
+                val entered = CountDownLatch(1)
+                val release = CountDownLatch(1)
+                world.onLogout = { world.onLogout = {}; entered.countDown(); release.await(10, TimeUnit.SECONDS) }
+                try {
+                    if (!stripLands) check(f.entries.setWritable(false, false))
+                    conversation.refreshSync()
+                    assertTrue(entered.await(5, TimeUnit.SECONDS))
+                    assertEquals("stripLands=$stripLands", if (stripLands) null else "syr_syt_old",
+                        f.vault.open(a)?.session?.refreshToken)
+                    val held = f.runningTasks()
+                    f.controller.closeChannel()
+                    f.controller.openChannel(exchangeChannel, organisationA)
+                    checkNotNull(f.controller.activeConversation).bootstrap()
+                    f.awaitWorkersExcept(held)
+                    assertEquals("stripLands=$stripLands: no second /refresh", 1, world.refreshBodies.size)
+                    assertTrue(world.matrixRequests.none { "/refresh" in it && "syt_old" in it })
+                } finally {
+                    release.countDown()
+                    f.entries.setWritable(true, false)
+                }
+                f.drainWorkers()
+                assertEquals(listOf("Bearer syt_new"), world.logouts.toList())
+                assertEquals(1, world.refreshBodies.size)
+            }
+        }
+    }
+
+    /**
+     * The remembered tenant read from disk once, as absent, is held as absent: a sibling's slug that reaches the disk
+     * while a transport holds the publication read lock (the sibling waits to publish) stays unseen there, so two
+     * reads of that section agree. Once the sibling publishes it, every read sees it, and the next sync of a channel
+     * whose tenant read fails stops on that tenant's end with nothing sent.
+     */
+    @Test fun aTenantWrittenToDiskButNotYetPublishedStaysUnseenUnderThePublicationReadLock() {
+        val exchangeState = java.nio.file.Files.createTempDirectory("exchange-tenant-cache").toFile()
+        val world = ExchangeWorld(store = io.kodera.android.client.FileMatrixSessionExchangeDeadlines(exchangeState))
+        world.controller(memberOf(workspaceA), tenants = { io.kodera.android.client.TenantResolution.Unavailable }).use { f ->
+            f.signIn("grant-cache")
+            f.drainWorkers()
+            val owner = checkNotNull(f.service.captureAcceptedOwner())
+            assertNull("nothing is remembered yet", f.controller.rememberedExchangeTenant(issuer, vaultSubject, organisationA))
+            val lock = f.controller.exchangeTenantPublishLock
+            val pool = java.util.concurrent.Executors.newSingleThreadExecutor()
+            try {
+                lock.readLock().lock()
+                val sibling = try {
+                    assertNull("read once from disk: absent", f.controller.readRememberedExchangeTenant(owner, vaultSubject, organisationA))
+                    val sibling = pool.submit<Boolean> {
+                        f.controller.rememberExchangeTenant(owner, vaultSubject, organisationA, "atelier").also {
+                            // Ended by the sibling right as it publishes.
+                            f.controller.exchangeAccount(owner, vaultSubject, organisationA, tenantServer).markEndedNow()
+                        }
+                    }
+                    val deadline = System.nanoTime() + 10_000_000_000L
+                    while (!lock.hasQueuedThreads() && System.nanoTime() < deadline) Thread.sleep(5)
+                    assertTrue("the sibling waits to publish", lock.hasQueuedThreads())
+                    assertTrue("its slug is on disk", exchangeState.listFiles()!!.isNotEmpty())
+                    assertNull("the second read of the section agrees with the first",
+                        f.controller.readRememberedExchangeTenant(owner, vaultSubject, organisationA))
+                    sibling
+                } finally { lock.readLock().unlock() }
+                assertTrue(sibling.get(10, TimeUnit.SECONDS))
+            } finally { pool.shutdownNow() }
+            assertEquals("atelier", f.controller.readRememberedExchangeTenant(owner, vaultSubject, organisationA))
+            world.matrixRequests.clear()
+            val conversation = f.openExchangeChannel()
+            assertEquals(io.kodera.android.client.MatrixClientError.ACCESS_ENDED, conversation.messagesNotice)
+            assertTrue("nothing is sent", world.matrixRequests.isEmpty())
+        }
+    }
+
+    /**
+     * A sign-out's clean-up flag is durable only once its directory is: the parents of every directory created for
+     * it are synced outermost first, then the directory after the flag is written. Its deletion syncs the directory too.
+     */
+    @Test fun theCleanUpFlagsCreationAndDeletionSyncTheirDirectories() {
+        val root = java.nio.file.Files.createTempDirectory("flag-dirs").toFile()
+        val dir = java.io.File(root, "state/a")
+        val world = ExchangeWorld(store = io.kodera.android.client.FileMatrixSessionExchangeDeadlines(
+            java.nio.file.Files.createTempDirectory("flag-exchange").toFile()))
+        world.controller(memberOf(workspaceA), stateDir = dir).use { f ->
+            f.signIn("grant-flag")
+            f.drainWorkers()
+            // Gone before the sign-out: the flag's write creates it again.
+            java.io.File(root, "state").deleteRecursively()
+            val flagSyncs = java.util.concurrent.CopyOnWriteArrayList<Pair<java.nio.file.Path, Boolean>>()
+            f.syncDirectory = { path -> flagSyncs += path to (dir.listFiles().orEmpty().any { it.name.startsWith("exchange-cleanup-") }) }
+            f.controller.signOut()
+            f.drainWorkers()
+            val paths = flagSyncs.map { it.first }
+            val created = listOf(root, java.io.File(root, "state"), dir).map { it.toPath() }
+            assertEquals("the created directories' parents, outermost first, then the directory",
+                created, paths.filter { it in created }.take(3))
+            assertEquals("the directory is synced once the flag is in it", dir.toPath() to true,
+                flagSyncs.first { it.first == dir.toPath() })
+            assertTrue("the flag is gone", dir.listFiles().orEmpty().none { it.name.startsWith("exchange-cleanup-") })
+            assertEquals("its deletion synced the directory", dir.toPath() to false, flagSyncs.last())
+        }
+    }
+
+    /**
+     * The flag's deletion lands but its directory sync fails: the clean-up stays owed. The next session's first use
+     * retries that sync (failing closed while it fails), and only a sync that succeeds settles the debt.
+     */
+    @Test fun aFlagDeletionWhoseDirectorySyncFailsKeepsTheCleanUpOwed() {
+        val world = ExchangeWorld(store = io.kodera.android.client.FileMatrixSessionExchangeDeadlines(
+            java.nio.file.Files.createTempDirectory("flag-delete").toFile()))
+        world.controller(memberOf(workspaceA), memberOf(workspaceA)).use { f ->
+            f.signIn("grant-first")
+            f.drainWorkers()
+            assertEquals(WorkspaceMessagesState.Synced, f.controller.workspaceMessages)
+            fun flagged() = f.directory.listFiles()!!.any { it.name.startsWith("exchange-cleanup-") }
+            val deletionSyncs = AtomicInteger()
+            val failing = java.util.concurrent.atomic.AtomicBoolean(true)
+            f.syncDirectory = { path ->
+                if (path == f.directory.toPath() && !flagged()) {
+                    deletionSyncs.incrementAndGet()
+                    if (failing.get()) throw java.io.IOException("sync refused")
+                }
+            }
+            f.controller.signOut()
+            f.drainWorkers()
+            assertFalse("the flag itself is deleted", flagged())
+            assertEquals("its directory sync was tried", 1, deletionSyncs.get())
+
+            f.signIn("grant-second")
+            f.drainWorkers()
+            assertEquals("the owed sync is retried before the store is read, and fails closed",
+                WorkspaceMessagesState.Failed(io.kodera.android.client.MatrixClientError.SERVICE_UNAVAILABLE), f.controller.workspaceMessages)
+            assertTrue(deletionSyncs.get() >= 2)
+            val exchanges = world.exchangeRequests.size
+
+            failing.set(false)
+            val before = deletionSyncs.get()
+            f.controller.onBackground(); f.controller.onForeground(); f.settle()
+            assertEquals(WorkspaceMessagesState.Synced, f.controller.workspaceMessages)
+            assertEquals("the owed sync ran once more, and settled the debt", before + 1, deletionSyncs.get())
+            assertEquals(exchanges + 1, world.exchangeRequests.size)
+            f.controller.onBackground(); f.controller.onForeground(); f.settle()
+            assertEquals("nothing more is owed", before + 1, deletionSyncs.get())
         }
     }
 }

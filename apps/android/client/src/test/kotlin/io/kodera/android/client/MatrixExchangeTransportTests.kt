@@ -114,7 +114,7 @@ class MatrixExchangeTransportTests {
             loadVault = { load() },
             saveVault = { save(it) },
             endAccess = { ended++; remove() },
-            logout = { logouts += it.accessToken },
+            logout = { onBindingLogout(it); logouts += it.accessToken },
             pause = { pause(it) },
         )
         private val built = CopyOnWriteArrayList<AutoCloseable>()
@@ -122,9 +122,14 @@ class MatrixExchangeTransportTests {
         /** Another transport of the same member in the same process: its own Matrix client, the shared state. */
         /** Seals into the organisation slug's slot. */
         var legacySave: (ByteArray) -> Boolean = { bytes -> legacySaved += bytes; true }
+        /** Reads the organisation slug's slot. */
+        var legacyLoad: () -> ByteArray? = { legacyStored?.encodeVaultBytes() }
+        /** Runs as the binding logs an issued session out, before it is recorded. */
+        var onBindingLogout: (PersistedMatrixSession) -> Unit = {}
 
         fun newTransport(fence: SessionFence = SessionFence(), exchanged: Boolean = true,
-            strip: ((String, String, String) -> Boolean)? = null): MatrixChannelConversationTransport {
+            strip: ((String, String, String) -> Boolean)? = null,
+            spent: MatrixSpentRefreshTokens? = null): MatrixChannelConversationTransport {
             val room = MatrixRoomClient(requester, LoopbackPolicy.REFUSE, fence, stub)
             return MatrixChannelConversationTransport(
                 roomClient = room,
@@ -140,10 +145,11 @@ class MatrixExchangeTransportTests {
                     onAuthorize()
                     MatrixSsoTokenGrant(grant, "kodera://matrix")
                 },
-                loadVault = { _, _ -> legacyStored?.encodeVaultBytes() },
+                loadVault = { _, _ -> legacyLoad() },
                 saveVault = { _, _, bytes -> legacySave(bytes) },
                 exchange = if (exchanged) mode else null,
                 stripSpentRefreshToken = strip,
+                spentRefreshTokens = spent,
             ).also { built += it }
         }
 
@@ -1467,10 +1473,13 @@ class MatrixExchangeTransportTests {
             assertEquals("s-syt-old", transport.syncWorkspaceLegacy())
             f.refusedTokens = setOf("syt-old")
             f.refreshReply = unusableRotation
+            // The strip runs on the answer itself, before the unusable rotation is logged out; a replacement stored
+            // during that logout is never touched.
             f.onLogout = { f.legacyStored = session("syt-newer", refresh = "syr-newer", server = orgServer) }
             assertEquals(MatrixClientError.PROTOCOL_VIOLATION, f.failure { transport.syncWorkspaceLegacy() })
             assertEquals("syr-newer", f.legacyStored?.refreshToken)
-            assertTrue(f.legacySaved.isEmpty())
+            assertEquals("only the spent row was stripped", listOf(null),
+                f.legacySaved.map { PersistedMatrixSession.decodeVaultBytes(it) }.filter { it.accessToken == "syt-old" }.map { it.refreshToken })
         }
     }
 
@@ -1581,5 +1590,217 @@ class MatrixExchangeTransportTests {
             assertTrue("nothing is sealed", f.legacySaved.isEmpty() && f.saved.isEmpty())
             assertEquals("the rotation is logged out once", listOf("syt-rot"), f.logouts.toList())
         }
+    }
+
+    // ---- Round 9 ----
+
+    /**
+     * Without the exchange, `/refresh` answers an unusable `200` and the logout of that rotation stays blocked. The
+     * channel closes and reopens meanwhile: the reopened transport never sends the spent refresh token again, whether
+     * the stored row already lost it (the strip runs on the answer, before the logout) or the strip was refused (the
+     * realm session's shared record of spent tokens stands in).
+     */
+    @Test fun aChannelReopenedWhileTheUnusableRotationsLogoutIsBlockedNeverResendsTheSpentToken() {
+        for (stripLands in listOf(true, false)) Fixture().use { f ->
+            f.legacyStored = session("syt-old", refresh = "syr-old", server = orgServer)
+            f.legacySave = { bytes -> f.legacySaved += bytes; f.legacyStored = PersistedMatrixSession.decodeVaultBytes(bytes); true }
+            val spent = MatrixSpentRefreshTokens()
+            val strip: (String, String, String) -> Boolean = if (stripLands) realmStrip(f) else { _, _, _ -> false }
+            val channel = SessionFence()
+            val first = f.newTransport(channel, exchanged = false, strip = strip, spent = spent)
+            assertEquals("s-syt-old", first.syncWorkspaceLegacy())
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = unusableRotation
+            val entered = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            f.onLogout = { entered.countDown(); release.await(10, java.util.concurrent.TimeUnit.SECONDS) }
+            val pending = async { first.syncWorkspaceLegacy() }
+            try {
+                assertTrue(entered.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                assertEquals("stripLands=$stripLands", if (stripLands) null else "syr-old", f.legacyStored?.refreshToken)
+                channel.invalidate()
+                val reopened = f.newTransport(SessionFence(), exchanged = false, strip = strip, spent = spent)
+                assertEquals(MatrixClientError.SSO_CALLBACK_UNAVAILABLE, f.failure { reopened.syncWorkspaceLegacy() })
+                assertEquals("stripLands=$stripLands: no second /refresh", 1, f.refreshBodies.size)
+                assertTrue(f.refreshBodies.none { it != """{"refresh_token":"syr-old"}""" })
+            } finally {
+                release.countDown()
+            }
+            outcomeOf(pending)
+            assertEquals(1, f.refreshBodies.size)
+        }
+    }
+
+    /**
+     * Without the exchange, `/refresh` rotates validly but the rotation cannot be kept: the channel's seal is refused,
+     * or it throws. Either way the rotation is logged out, the stored row loses the spent refresh token, and a
+     * reopened transport never sends that token again.
+     */
+    @Test fun aValidRotationThatCannotBeKeptIsLoggedOutAndLeavesNoSpentTokenBehind() {
+        for (failure in listOf("refused", "throws")) for (hooked in listOf(true, false)) Fixture().use { f ->
+            f.legacyStored = session("syt-old", refresh = "syr-old", server = orgServer)
+            f.legacySave = { bytes ->
+                val row = PersistedMatrixSession.decodeVaultBytes(bytes)
+                when {
+                    row.accessToken != "syt-rot" -> { f.legacySaved += bytes; f.legacyStored = row; true }
+                    failure == "refused" -> false
+                    else -> throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+                }
+            }
+            val strip = if (hooked) realmStrip(f) else null
+            val transport = f.newTransport(exchanged = false, strip = strip)
+            assertEquals("s-syt-old", transport.syncWorkspaceLegacy())
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = rotated
+            val error = f.failure { transport.syncWorkspaceLegacy() }
+            assertEquals("$failure/$hooked", if (failure == "refused") MatrixClientError.SIGNED_OUT else MatrixClientError.SERVICE_UNAVAILABLE, error)
+            assertEquals("$failure/$hooked: the rotation is logged out", listOf("syt-rot"), f.logouts.toList())
+            assertEquals("syt-old", f.legacyStored?.accessToken)
+            assertNull("$failure/$hooked: the spent refresh token is stripped", f.legacyStored?.refreshToken)
+            val reopened = f.newTransport(exchanged = false, strip = strip)
+            assertEquals(MatrixClientError.SSO_CALLBACK_UNAVAILABLE, f.failure { reopened.syncWorkspaceLegacy() })
+            assertEquals("$failure/$hooked: no second /refresh", 1, f.refreshBodies.size)
+        }
+    }
+
+    /**
+     * Two transports share one vault row with no app strip hook. One spends the row's refresh token on an unusable
+     * answer, and its stand-in strip has loaded the old row when the other stores a new sign-in: that save waits for
+     * the strip, so the newer session is never overwritten with the old one.
+     */
+    @Test fun theStandInStripNeverOverwritesASiblingsNewerSignIn() {
+        Fixture().use { f ->
+            f.legacySave = { bytes -> f.legacySaved += bytes; f.legacyStored = PersistedMatrixSession.decodeVaultBytes(bytes); true }
+            f.legacyStored = session("syt-b", refresh = null, server = orgServer)
+            val sibling = f.newTransport(exchanged = false)
+            assertEquals("s-syt-b", sibling.syncWorkspaceLegacy())
+            f.legacyStored = session("syt-old", refresh = "syr-old", server = orgServer)
+            val spender = f.newTransport(exchanged = false)
+            assertEquals("s-syt-old", spender.syncWorkspaceLegacy())
+            f.refusedTokens = setOf("syt-old", "syt-b")
+            f.refreshReply = unusableRotation
+            f.ssoGrant = "login-1"
+            f.ssoSession = session("syt-sso", server = orgServer)
+            val armed = java.util.concurrent.atomic.AtomicBoolean(false)
+            val signIn = java.util.concurrent.atomic.AtomicReference<java.util.concurrent.Future<String>>()
+            val siblingAtSave = java.util.concurrent.CountDownLatch(1)
+            val loadOk = f.legacyLoad
+            f.onRefresh = { armed.set(true) }
+            f.onLogin = { siblingAtSave.countDown() }
+            f.legacyLoad = {
+                val snapshot = loadOk()
+                if (armed.compareAndSet(true, false)) {
+                    // The strip holds the old row; the sibling signs in and reaches its save meanwhile.
+                    signIn.set(async { sibling.syncWorkspaceLegacy() })
+                    assertTrue(siblingAtSave.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                    Thread.sleep(300)
+                }
+                snapshot
+            }
+            assertEquals(MatrixClientError.PROTOCOL_VIOLATION, f.failure { spender.syncWorkspaceLegacy() })
+            assertEquals("s-syt-sso", signIn.get().get(10, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals("the newer sign-in is the row", "syt-sso", f.legacyStored?.accessToken)
+            assertEquals("syr-sso", f.legacyStored?.refreshToken)
+            assertEquals("the strip landed before the sign-in's save",
+                listOf("syt-old", "syt-sso"), f.legacySaved.map { PersistedMatrixSession.decodeVaultBytes(it).accessToken })
+        }
+    }
+
+    /**
+     * The tenant read under the account locks flips (remembered, then not, then remembered again): the comparison
+     * fails once and the locks are re-taken; the seal is never committed outside the publication read lock.
+     */
+    @Test fun aFlappingRememberedTenantNeverLetsTheSealRunUnlocked() {
+        Fixture(tenantReadable = false, fallbackAvailable = true).use { f ->
+            f.accounts.rememberTenant(orgId, "atelier")
+            f.ssoGrant = "login-1"
+            f.ssoSession = session("syt-sso", server = orgServer)
+            val holdsAtSeal = CopyOnWriteArrayList<Int>()
+            f.legacySave = { bytes -> holdsAtSeal += f.accounts.tenantPublishLock.readHoldCount; f.legacySaved += bytes; true }
+            var reads = -1
+            f.onLogin = { reads = 0 }
+            // After the login: the read that chooses the locks finds `atelier`, the comparison finds none, the next finds it.
+            f.rememberedHook = { reads >= 0 && ++reads == 2 }
+            assertEquals("s-syt-sso", f.transport.asMemberAction { f.transport.syncWorkspace() })
+            assertEquals("committed under the publication read lock", listOf(1), holdsAtSeal.toList())
+            assertTrue("the locks were taken again", reads >= 4)
+        }
+    }
+
+    /**
+     * A rotation sealed after its guards changed finds the slot replaced by a sibling: it is logged out, with every
+     * account lock and the publication read lock released, so a sign-out's write lock is never held behind it.
+     */
+    @Test fun aReplacedRotationIsLoggedOutWithNoLockHeld() {
+        Fixture(tenantReadable = false, fallbackAvailable = true).use { f ->
+            f.legacyStored = session("syt-acme", refresh = "syr-acme", server = orgServer)
+            assertEquals("s-syt-acme", f.transport.asMemberAction { f.transport.syncWorkspace() })
+            f.refusedTokens = setOf("syt-acme")
+            f.refreshReply = rotated
+            // While `/refresh` is in flight a tenant is remembered (the guards change) and a sibling replaces the slot.
+            f.onRefresh = {
+                f.accounts.rememberTenant(orgId, "atelier")
+                f.legacyStored = session("syt-other", refresh = "syr-other", server = orgServer)
+            }
+            val readHolds = CopyOnWriteArrayList<Int>()
+            val accountLocksHeld = CopyOnWriteArrayList<Boolean>()
+            val writerGotIn = CopyOnWriteArrayList<Boolean>()
+            f.onLogout = { token ->
+                if (token == "syt-rot") {
+                    readHolds += f.accounts.tenantPublishLock.readHoldCount
+                    accountLocksHeld += listOf(orgServer, tenantServer).any { f.accounts.account(it).lock.isHeldByCurrentThread }
+                    // A sign-out takes the write lock while this logout is still open.
+                    writerGotIn += async {
+                        val lock = f.accounts.tenantPublishLock.writeLock()
+                        lock.tryLock(2, java.util.concurrent.TimeUnit.SECONDS).also { if (it) lock.unlock() }
+                    }.get(10, java.util.concurrent.TimeUnit.SECONDS)
+                }
+            }
+            assertEquals("s-syt-other", f.transport.syncWorkspace())
+            assertEquals(listOf("syt-rot"), f.logouts.toList())
+            assertEquals(listOf(0), readHolds.toList())
+            assertEquals(listOf(false), accountLocksHeld.toList())
+            assertEquals(listOf(true), writerGotIn.toList())
+            assertTrue("nothing overwrote the sibling's row", f.legacySaved.isEmpty())
+        }
+    }
+
+    /** Exchange mode: an issued session that cannot be sealed, and an unusable rotation, are logged out with no lock held. */
+    @Test fun exchangeLogoutsNeverRunUnderTheAccountLock() {
+        Fixture(mutableListOf(MatrixExchangeOutcome.Issued(session("syt-refused")))).use { f ->
+            f.save = { false }
+            val held = CopyOnWriteArrayList<Boolean>()
+            f.onBindingLogout = { held += f.accounts.account(tenantServer).lock.isHeldByCurrentThread }
+            assertEquals(MatrixClientError.SIGNED_OUT, f.failure { f.transport.syncWorkspace() })
+            assertEquals(listOf("syt-refused"), f.logouts.toList())
+            assertEquals(listOf(false), held.toList())
+        }
+        Fixture(mutableListOf(MatrixExchangeOutcome.Issued(session("syt-ex")))).use { f ->
+            f.stored = session("syt-old", refresh = "syr-old")
+            f.transport.syncWorkspace()
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = unusableRotation
+            val held = CopyOnWriteArrayList<Boolean>()
+            f.onLogout = { held += f.accounts.account(tenantServer).lock.isHeldByCurrentThread || f.accounts.tenantPublishLock.readHoldCount > 0 }
+            assertEquals(MatrixClientError.PROTOCOL_VIOLATION, f.failure { f.transport.syncWorkspace() })
+            assertEquals(listOf("syt-new"), f.logouts.toList())
+            assertEquals(listOf(false), held.toList())
+        }
+    }
+
+    /** What a process holds for a tenant: unread, read as absent, or a slug; a slug published meanwhile wins over a read. */
+    @Test fun theTenantCacheTellsUnreadFromAbsentAndNeverOverridesAPublication() {
+        val accounts = MatrixExchangeAccounts()
+        assertEquals(MatrixTenantLookup.Unloaded, accounts.tenantLookup("k"))
+        assertNull(accounts.cacheTenantIfUnloaded("k", null))
+        assertEquals(MatrixTenantLookup.KnownAbsent, accounts.tenantLookup("k"))
+        assertNull(accounts.tenant("k"))
+        assertNull("a later read never replaces what is held", accounts.cacheTenantIfUnloaded("k", "atelier"))
+        accounts.rememberTenant("k", "atelier")
+        assertEquals(MatrixTenantLookup.Found("atelier"), accounts.tenantLookup("k"))
+        assertEquals("atelier", accounts.cacheTenantIfUnloaded("k", "studio"))
+        assertEquals("studio", accounts.cacheTenantIfUnloaded("j", "studio"))
+        accounts.clear()
+        assertEquals(MatrixTenantLookup.Unloaded, accounts.tenantLookup("k"))
     }
 }
