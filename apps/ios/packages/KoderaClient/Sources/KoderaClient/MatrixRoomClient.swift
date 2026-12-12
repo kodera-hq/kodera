@@ -489,10 +489,11 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// Per account, the Matrix device ID of the session whose recovery last committed. A session that lost to
     /// that recovery is spared its logout only when it was issued for that same device.
     private var recoveredDeviceIds: [String: String] = [:]
-    /// Per account, the Matrix device and access token of the session last stored for it (under the vault
-    /// lock, `sessionStored`). A session issued for that same device with another token lost to it: a logout
-    /// of the losing session would end the stored session's device too.
-    private var establishedDevices: [String: (deviceId: String, accessToken: String)] = [:]
+    /// Per account and vault slot (one row per organisation binding), the Matrix device and access token of
+    /// the session last stored there (under the vault lock, `sessionStored`). A session issued for one of
+    /// those devices with another token lost to it: a logout of the losing session would end that slot's
+    /// stored session too, whichever organisation's slot it is.
+    private var establishedSlots: [String: [String: (deviceId: String, accessToken: String)]] = [:]
     /// Per account, the access tokens of rows their writers did not keep: stored while the persisted record
     /// was unconfirmed (`sessionStored`, under the vault lock), or refused by their writer once the lock was
     /// released (`confirmStoredSession`). No reader restores such a row (`isUnkeptStoredSession`). Each token
@@ -634,7 +635,7 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
             guard shouldEnd() else { return nil }
             states[key] = .removalPending
             recoveredDeviceIds.removeValue(forKey: key)
-            establishedDevices.removeValue(forKey: key)
+            establishedSlots.removeValue(forKey: key)
             bump(key)
             persistPending()
             return generations[key, default: 0]
@@ -731,6 +732,8 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
                 // is stale and changes nothing.
                 guard generations[key, default: 0] == generation, states[key] == .removalPending else { return nil }
                 states[key] = .ended
+                // The pending removal took a row: no slot's record of a stored session is relied on any more.
+                establishedSlots.removeValue(forKey: key)
                 guard persistPending(), memberTapped else { return nil }
                 return MatrixAccountAdmission(generation: generation, memberTapped: true, wasEnded: true,
                                               deviceLogoutSeq: deviceLogoutSeq[key, default: 0])
@@ -767,26 +770,43 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// unconfirmed (another account's marker write failed after the write). Never a pending removal (that
     /// removal takes the row) and never a sibling's recovery at a newer generation. The vault asks this under
     /// its own lock, right before it removes anything. With `accessToken`, a clear account's row is removed
-    /// only while the row last stored for it is still that token's: a sibling's row stored since stays.
-    public func canRemoveUnkeptWrite(_ key: String, generation: UInt64, accessToken: String? = nil) -> Bool {
+    /// only while the row last stored in `slot` is still that token's: a sibling's row stored since stays.
+    /// A clear account that moved past the writer's admission (`admissionGeneration`, a losing tapped
+    /// recovery whose winner stored in another organisation's slot) also gives up a row that is still marked
+    /// unkept and is still the one last stored in `slot`: only that slot's row goes, and the account is left
+    /// as it is. At the admission's own generation a repaired record still refuses here (the removal then
+    /// becomes pending).
+    public func canRemoveUnkeptWrite(_ key: String, generation: UInt64, accessToken: String? = nil,
+                                     slot: String = "", admissionGeneration: UInt64? = nil) -> Bool {
         locked {
             guard generations[key, default: 0] == generation else { return false }
             switch states[key] {
             case .ended: return true
             case nil:
-                guard loadFailed || saveUnconfirmed else { return false }
-                return accessToken.map { isLatestStored(key, accessToken: $0) } ?? true
+                if loadFailed || saveUnconfirmed {
+                    return accessToken.map { isLatestStored(key, slot: slot, accessToken: $0) } ?? true
+                }
+                guard let accessToken, let admissionGeneration, generation > admissionGeneration else { return false }
+                return isOwnUnkeptSlot(key, slot: slot, accessToken: accessToken)
             case .removalPending: return false
             }
         }
     }
 
-    /// A row stored with `accessToken` and found unkept was removed: the record of it as the account's stored
-    /// session goes (nothing on its device is stored any more). Its unkept mark stays: a reader that read the
-    /// row before its removal still refuses it.
-    public func unkeptWriteRemoved(_ key: String, accessToken: String) {
+    /// Under `lock`: `accessToken` is still marked unkept and is the token last recorded in `slot` under the
+    /// vault lock (never a slot this record knows nothing of).
+    private func isOwnUnkeptSlot(_ key: String, slot: String, accessToken: String) -> Bool {
+        unkeptTokens[key]?.contains(accessToken) == true && establishedSlots[key]?[slot]?.accessToken == accessToken
+    }
+
+    /// A row stored in `slot` with `accessToken` and found unkept was removed: the record of it as that slot's
+    /// stored session goes (nothing on its device is stored there any more); every other slot's record stays.
+    /// Its unkept mark stays: a reader that read the row before its removal still refuses it.
+    public func unkeptWriteRemoved(_ key: String, accessToken: String, slot: String = "") {
         locked {
-            if establishedDevices[key]?.accessToken == accessToken { establishedDevices.removeValue(forKey: key) }
+            guard establishedSlots[key]?[slot]?.accessToken == accessToken else { return }
+            establishedSlots[key]?.removeValue(forKey: slot)
+            if establishedSlots[key]?.isEmpty == true { establishedSlots.removeValue(forKey: key) }
         }
     }
 
@@ -809,43 +829,56 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
 
     /// Whether a session issued under `admission` for `deviceId` lost to a sibling's session on that same
     /// device: either the account moved past that admission and is clear again, and the recovery that
-    /// committed was for `deviceId`; or the account is still at that admission's generation (no `403` at all
-    /// is needed) and the session last stored for it is on `deviceId` with another access token than
-    /// `accessToken` (`nil`: not asked). The sibling's session is the account's now; a logout of the losing
-    /// session would end that device too. A losing session on another device, or the stored session itself
-    /// (same token), is not superseded: it is logged out, or Synapse would keep it. The persisted record's
-    /// state is not asked: another account's failed marker write says nothing about this account's sessions.
+    /// committed was for `deviceId`; or a session stored for it since, in any organisation's slot and at any
+    /// generation, is on `deviceId` with another access token than `accessToken` (`nil`: the account moved
+    /// past that admission). The sibling's session is the account's now; a logout of the losing session would
+    /// end that device too. A losing session on another device, or the stored session itself (same token), is
+    /// not superseded: it is logged out, or Synapse would keep it. The persisted record's state is not asked:
+    /// another account's failed marker write says nothing about this account's sessions.
     public func wasSupersededByRecovery(_ key: String, admission: MatrixAccountAdmission, deviceId: String,
                                         accessToken: String? = nil) -> Bool {
         locked { superseded(key, admission: admission, deviceId: deviceId, accessToken: accessToken) }
     }
 
-    /// Under `lock`: whether no other row than `accessToken`'s was stored for `key` since (none recorded at
-    /// all: a vault that records nothing under its lock).
-    private func isLatestStored(_ key: String, accessToken: String) -> Bool {
-        establishedDevices[key].map { $0.accessToken == accessToken } ?? true
+    /// Under `lock`: whether no other row than `accessToken`'s was stored in `slot` since (none recorded
+    /// there: a vault that records nothing under its lock).
+    private func isLatestStored(_ key: String, slot: String, accessToken: String) -> Bool {
+        establishedSlots[key]?[slot].map { $0.accessToken == accessToken } ?? true
     }
 
-    /// Under `lock`: `wasSupersededByRecovery`.
-    private func superseded(_ key: String, admission: MatrixAccountAdmission, deviceId: String,
+    /// Under `lock`: `wasSupersededByRecovery`, also for a losing session whose device is unknown (`nil`, a
+    /// malformed answer whose token is readable but whose device is not). That one is conservatively taken as
+    /// superseded once a recovery committed past its admission, or once any slot holds a stored session with
+    /// another token: its device may be that session's.
+    /// An ended account holds nothing back here (its sessions are gone). A pending removal still does, while a
+    /// sibling's slot is recorded: that row is still in the vault, and only the unkept row's removal is owed.
+    private func superseded(_ key: String, admission: MatrixAccountAdmission, deviceId: String?,
                             accessToken: String?) -> Bool {
-        guard states[key] == nil else { return false }
+        guard states[key] != .ended else { return false }
         let generation = generations[key, default: 0]
-        if generation > admission.generation, recoveredDeviceIds[key] == deviceId { return true }
-        guard generation == admission.generation, let current = establishedDevices[key],
-              current.deviceId == deviceId else { return false }
-        return accessToken.map { current.accessToken != $0 } ?? false
+        let movedOn = generation > admission.generation
+        let recovered = states[key] == nil && movedOn ? recoveredDeviceIds[key] : nil
+        let slots = establishedSlots[key].map { Array($0.values) } ?? []
+        guard let deviceId else {
+            if recovered != nil { return true }
+            return slots.contains { slot in accessToken.map { slot.accessToken != $0 } ?? true }
+        }
+        if recovered == deviceId { return true }
+        return slots.contains { slot in
+            slot.deviceId == deviceId && (accessToken.map { slot.accessToken != $0 } ?? movedOn)
+        }
     }
 
-    /// A session for `key` was stored: called under the vault lock, right after the write (and after any
-    /// recovery it committed), so `wasSupersededByRecovery` knows which device and token the account holds.
+    /// A session for `key` was stored in `slot` (its organisation binding's vault row): called under the vault
+    /// lock, right after the write (and after any recovery it committed), so `wasSupersededByRecovery` knows
+    /// which device and token each slot holds.
     /// Stored while the persisted record is unconfirmed, the row is marked unkept in the same step, before the
     /// vault lock is released: no reader restores it (`isUnkeptStoredSession`) until its writer confirms it
     /// (`confirmStoredSession`). A row stored with the record confirmed clears only its own token's mark: an
     /// earlier unkept token stays marked.
-    public func sessionStored(_ key: String, deviceId: String, accessToken: String) {
+    public func sessionStored(_ key: String, slot: String = "", deviceId: String, accessToken: String) {
         locked {
-            establishedDevices[key] = (deviceId, accessToken)
+            establishedSlots[key, default: [:]][slot] = (deviceId, accessToken)
             if loadFailed || saveUnconfirmed {
                 unkeptTokens[key, default: []].insert(accessToken)
             } else {
@@ -867,6 +900,12 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// stored: another organisation's row for the same account, or one this run did not write, is kept.
     public func isUnkeptStoredSession(_ key: String, accessToken: String) -> Bool {
         locked { unkeptTokens[key]?.contains(accessToken) == true }
+    }
+
+    /// The writer of the row stored with `accessToken` will not keep it (its tapped recovery lost): the row is
+    /// marked unkept, so no reader restores it before its cleanup, and a stale copy is refused after it.
+    public func markUnkeptStoredSession(_ key: String, accessToken: String) {
+        locked { _ = unkeptTokens[key, default: []].insert(accessToken) }
     }
 
     /// The writer of the row stored with `accessToken` under `admission` checks, once the vault lock is
@@ -891,19 +930,21 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// (it ends this session too). Otherwise no session is stored onto `deviceId` (`hasActiveDeviceLogout`)
     /// until the lease is finished, once the logout is over. Asked under the vault lock, so a sibling's store
     /// on that device either came first (and is seen here) or waits for the lease.
-    /// A `nil` device (a malformed answer whose token is readable but whose device is not) reserves every
-    /// device of the account: none is stored onto while that logout is in flight.
+    /// A `nil` device (a malformed answer whose token is readable but whose device is not) is asked the same
+    /// question first: once a recovery committed past its admission, or any slot holds a stored session with
+    /// another token, no logout runs (its device may be that session's). Otherwise it reserves every device of
+    /// the account: none is stored onto while that logout is in flight.
     /// Once the lease is finished, a session issued under an admission from before it is never stored onto
     /// that device (`canStoreOnDevice`): the logout may have revoked it.
     public func beginDeviceLogout(_ key: String, deviceId: String?, admission: MatrixAccountAdmission?,
                                   accessToken: String) -> MatrixDeviceLogoutLease? {
         locked {
+            if let admission, superseded(key, admission: admission, deviceId: deviceId, accessToken: accessToken) {
+                return nil
+            }
             guard let deviceId else {
                 activeAccountLogouts[key, default: 0] += 1
                 return MatrixDeviceLogoutLease { [weak self] in self?.finishDeviceLogout(key, deviceId: nil) }
-            }
-            if let admission, superseded(key, admission: admission, deviceId: deviceId, accessToken: accessToken) {
-                return nil
             }
             guard activeDeviceLogouts[key]?[deviceId, default: 0] ?? 0 == 0 else { return nil }
             activeDeviceLogouts[key, default: [:]][deviceId, default: 0] += 1
@@ -989,22 +1030,39 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// record's state is not asked again: a sibling may have repaired it after the write was found unkept, and
     /// the row is still unkept. Returns whether it was recorded.
     /// With `accessToken` (the unkept row's own), a clear account records nothing once another row was stored
-    /// for it since (a sibling's replacement): that row stays, and no logout of its device is reserved over it.
+    /// in `slot` since (a sibling's replacement): that row stays, and no logout of its device is reserved over
+    /// it. A sibling's row in another organisation's slot does not stop it: the unkept row is still in its own
+    /// slot, and only its removal is pending. That sibling's slot stays recorded, so a logout of its device is
+    /// still never reserved over it.
     @discardableResult
     public func recordUnkeptRemovalFailed(_ key: String, generation: UInt64, accessToken: String? = nil,
-                                          shouldRecord: () -> Bool) -> Bool {
+                                          slot: String = "", shouldRecord: () -> Bool) -> Bool {
         locked {
             guard shouldRecord(), generations[key, default: 0] == generation, states[key] != .removalPending else {
                 return false
             }
-            if states[key] == nil, let accessToken, !isLatestStored(key, accessToken: accessToken) { return false }
-            states[key] = .removalPending
-            recoveredDeviceIds.removeValue(forKey: key)
-            establishedDevices.removeValue(forKey: key)
-            bump(key)
-            persistPending()
+            if states[key] == nil, let accessToken, !isLatestStored(key, slot: slot, accessToken: accessToken) {
+                return false
+            }
+            markRemovalPendingForUnkeptRow(key, slot: slot, accessToken: accessToken)
             return true
         }
+    }
+
+    /// Under `lock`: an unkept row in `slot` is owed a removal. The account is held back (pending, persisted);
+    /// the record of that slot's row goes, while every other slot's stays (its row is still in the vault).
+    private func markRemovalPendingForUnkeptRow(_ key: String, slot: String, accessToken: String?) {
+        states[key] = .removalPending
+        recoveredDeviceIds.removeValue(forKey: key)
+        if let accessToken {
+            if establishedSlots[key]?[slot]?.accessToken == accessToken { establishedSlots[key]?.removeValue(forKey: slot) }
+            if establishedSlots[key]?.isEmpty == true { establishedSlots.removeValue(forKey: key) }
+        } else {
+            // Which row is unkept is not known: no slot's record is relied on.
+            establishedSlots.removeValue(forKey: key)
+        }
+        bump(key)
+        persistPending()
     }
 
     /// Claims the removal of a row stored under `admission` and then found unkept, as one step under the
@@ -1014,10 +1072,14 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// (by a sibling) after the write was found unkept, the account is still clear at that generation but the
     /// row is still unkept: while `shouldRecord` holds, its removal becomes pending, persisted, so no start
     /// restores it and the next admission removes it first; `nil` then too.
-    /// On a clear account, all of this holds only while the row last stored is still `accessToken`'s (the
-    /// writer's own): a sibling's row stored since on that account is never marked, removed or forgotten.
+    /// On a clear account, all of this holds only while the row last stored in `slot` is still `accessToken`'s
+    /// (the writer's own): a sibling's row stored since in that slot is never marked, removed or forgotten.
+    /// A clear account that moved past the admission (a sibling's tapped recovery won, in another
+    /// organisation's slot) gives its generation for this slot's row alone, while that row is still marked
+    /// unkept and is still the one last stored there: the row is never restorable, the account stays clear,
+    /// and the sibling's slot is untouched.
     public func claimUnkeptWriteRemoval(_ key: String, admission: MatrixAccountAdmission?, accessToken: String,
-                                        shouldRecord: () -> Bool) -> UInt64? {
+                                        slot: String = "", shouldRecord: () -> Bool) -> UInt64? {
         locked {
             let generation = generations[key, default: 0]
             switch states[key] {
@@ -1026,15 +1088,15 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
             case .removalPending:
                 return nil
             case nil:
-                guard let admission, admission.generation == generation,
-                      isLatestStored(key, accessToken: accessToken) else { return nil }
+                guard let admission else { return nil }
+                if generation > admission.generation {
+                    return isOwnUnkeptSlot(key, slot: slot, accessToken: accessToken) ? generation : nil
+                }
+                guard admission.generation == generation,
+                      isLatestStored(key, slot: slot, accessToken: accessToken) else { return nil }
                 if loadFailed || saveUnconfirmed { return generation }
                 guard shouldRecord() else { return nil }
-                states[key] = .removalPending
-                recoveredDeviceIds.removeValue(forKey: key)
-                establishedDevices.removeValue(forKey: key)
-                bump(key)
-                persistPending()
+                markRemovalPendingForUnkeptRow(key, slot: slot, accessToken: accessToken)
                 return nil
             }
         }
@@ -1079,8 +1141,8 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
             for key in recoveredDeviceIds.keys where issuer == nil || Self.issuer(of: key) == issuer {
                 recoveredDeviceIds.removeValue(forKey: key)
             }
-            for key in establishedDevices.keys where issuer == nil || Self.issuer(of: key) == issuer {
-                establishedDevices.removeValue(forKey: key)
+            for key in establishedSlots.keys where issuer == nil || Self.issuer(of: key) == issuer {
+                establishedSlots.removeValue(forKey: key)
             }
             for key in unkeptTokens.keys where issuer == nil || Self.issuer(of: key) == issuer {
                 unkeptTokens.removeValue(forKey: key)
@@ -2817,6 +2879,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     /// Whether a row read from the vault, by its access token, is one its writer has not kept yet: it is
     /// never restored.
     private let restoredSessionUnkept: (@Sendable (_ accessToken: String) -> Bool)?
+    /// Marks the row stored with an access token as one its writer will not keep (a tapped recovery that
+    /// lost): no reader restores it, before or after its cleanup.
+    private let markUnkept: (@Sendable (_ accessToken: String) -> Void)?
     /// Admits a sign-in sheet under an admission and registers its lease to be cancelled, in one step.
     private let beginPresentation: (@Sendable (MatrixAccountAdmission, MatrixSsoPresentationLease) -> Bool)?
     /// The session this transport belongs to: an issued session is never stored once it ended.
@@ -2867,6 +2932,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         self.canStoreOnDevice = nil
         self.confirmStored = nil
         self.restoredSessionUnkept = nil
+        self.markUnkept = nil
         self.beginPresentation = nil
         self.sessionFence = nil
     }
@@ -2899,6 +2965,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         canStoreOnDevice: (@Sendable (MatrixAccountAdmission, _ deviceId: String) -> Bool)? = nil,
         confirmStored: (@Sendable (MatrixAccountAdmission, _ accessToken: String) -> Bool)? = nil,
         restoredSessionUnkept: (@Sendable (_ accessToken: String) -> Bool)? = nil,
+        markUnkept: (@Sendable (_ accessToken: String) -> Void)? = nil,
         beginPresentation: (@Sendable (MatrixAccountAdmission, MatrixSsoPresentationLease) -> Bool)? = nil,
         sessionFence: SessionFence? = nil
     ) {
@@ -2918,6 +2985,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         self.canStoreOnDevice = canStoreOnDevice
         self.confirmStored = confirmStored
         self.restoredSessionUnkept = restoredSessionUnkept
+        self.markUnkept = markUnkept
         self.beginPresentation = beginPresentation
         self.sessionFence = sessionFence
         let serverName = "\(organisationSlug.lowercased()).\(matrixDomain.lowercased())"
@@ -3084,6 +3152,27 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             }
             return committed
         }
+        if issued, let admission, admission.wasEnded, let recover {
+            // A tapped try on an ended account whose recovery did not commit under the vault lock (a vault that
+            // does not run `onSaved`, or a marker write that failed then). The recovery is asked first: a
+            // confirmation before it would clear the row's unkept mark, and a recovery that then loses (a `403`,
+            // or a sibling's tapped recovery, maybe in another organisation's slot) would leave the row
+            // restorable.
+            if let recovered = recover(admission, session.deviceId) {
+                guard keptAfterWrite(recovered, accessToken: session.accessToken) else {
+                    await unkept(session, admission: recovered, organisationId: organisationId,
+                                 vaultDeviceId: vaultDeviceId)
+                    throw .accessEnded
+                }
+                return recovered
+            }
+            // It lost: the row stays marked unkept, and goes only where it is still this write's to remove; the
+            // logout is reserved through the device's lease, so a sibling's session on that device that owns
+            // the account now is never logged out.
+            markUnkept?(session.accessToken)
+            await unkept(session, admission: admission, organisationId: organisationId, vaultDeviceId: vaultDeviceId)
+            throw .accessEnded
+        }
         if !keptAfterWrite(admission, accessToken: session.accessToken) {
             // The account moved on after the write (a vault that commits nothing under its lock can let a
             // `403`'s removal run before it), or the persisted record became unconfirmed. This call's session is
@@ -3093,16 +3182,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         }
         guard issued, let admission, let recover else { return admission }
         // A vault that does not run `onSaved`: the recovery is recorded now.
-        if let recovered = recover(admission, session.deviceId) { return recovered }
-        if admission.wasEnded {
-            // The account was ended when this try was admitted and did not recover: a `403` came in, or a
-            // sibling's tapped recovery committed first. The row goes only where it is still this write's to
-            // remove, and the logout is reserved through the device's lease: a sibling's session on that device
-            // that owns the account now is never logged out.
-            await unkept(session, admission: admission, organisationId: organisationId, vaultDeviceId: vaultDeviceId)
-            throw .accessEnded
-        }
-        return admission
+        return recover(admission, session.deviceId) ?? admission
     }
 
     /// A session issued under `admission` that will not be kept: it is dropped and logged out, unless a

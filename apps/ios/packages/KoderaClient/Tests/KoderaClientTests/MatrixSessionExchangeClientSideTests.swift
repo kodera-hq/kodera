@@ -255,7 +255,8 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         private let lock = NSLock()
         private var _requests: [MatrixExchangeRequest] = []
         private var _prompts = 0
-        private var _saved: Data?
+        /// The vault's rows, one per slot (organisation binding), as the app's vault keeps them.
+        private var _rows: [String: Data] = [:]
         private var _forgotten = 0
         private var _accessEnded = 0
         private var _workspaceReads = 0
@@ -304,10 +305,11 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         var endedRemovals: Int { lock.withLock { _endedRemovals } }
         /// The app's removal of a row a store wrote under `admission` and then found unkept, as
         /// `AppSessionModel.removeStoredSessionOfUnkeptWrite` does it.
-        func removeUnkept(_ admission: MatrixAccountAdmission?, accessToken: String) -> Bool {
+        func removeUnkept(_ admission: MatrixAccountAdmission?, accessToken: String,
+                          slot: String = MatrixSessionExchangeClientSideTests.defaultSlot) -> Bool {
             let key = MatrixSessionExchangeClientSideTests.userId
             guard let generation = ended.claimUnkeptWriteRemoval(key, admission: admission, accessToken: accessToken,
-                                                                 shouldRecord: { true })
+                                                                 slot: slot, shouldRecord: { true })
             else { return false }
             takeAtUnkeptRemoval()?()
             enum Outcome { case removed, refused, failed }
@@ -315,22 +317,23 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
             let outcome: Outcome = vaultLock.withLock {
                 // Under the vault lock, as `KeychainSessionVault.removeSession(_:isActive:)`: the check, then the
                 // delete, which the Keychain may refuse (it throws).
-                guard ended.canRemoveUnkeptWrite(key, generation: generation, accessToken: accessToken) else {
+                guard ended.canRemoveUnkeptWrite(key, generation: generation, accessToken: accessToken, slot: slot,
+                                                 admissionGeneration: admission?.generation) else {
                     return .refused
                 }
                 if keychainFails { return .failed }
-                lock.withLock { _saved = nil; _endedRemovals += 1 }
+                lock.withLock { _rows[slot] = nil; _endedRemovals += 1 }
                 return .removed
             }
             takeAfterUnkeptRemovalLock()?()
             switch outcome {
             case .removed:
-                ended.unkeptWriteRemoved(key, accessToken: accessToken)
+                ended.unkeptWriteRemoved(key, accessToken: accessToken, slot: slot)
                 return true
             case .refused, .failed:
                 // Both of the app's branches: the removal refused under the lock, and the Keychain's failure.
                 let recorded = ended.recordUnkeptRemovalFailed(key, generation: generation, accessToken: accessToken,
-                                                               shouldRecord: { true })
+                                                               slot: slot, shouldRecord: { true })
                 recordUnkeptFailure(recorded)
                 return false
             }
@@ -390,25 +393,31 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         }
         var workspaceReads: Int { lock.withLock { _workspaceReads } }
         func readWorkspace() -> Int { lock.withLock { _workspaceReads += 1; return _workspaceReads } }
-        /// The vault removal: fails while `removeFails`, otherwise drops the stored session.
-        func remove() -> Bool {
+        /// The vault removal of `slot`'s row: fails while `removeFails`, otherwise drops the stored session.
+        func remove(slot: String = MatrixSessionExchangeClientSideTests.defaultSlot) -> Bool {
             lock.withLock {
                 guard !_removeFails else { return false }
-                _saved = nil; _forgotten += 1
+                _rows[slot] = nil; _forgotten += 1
                 return true
             }
         }
         var reasons: [MatrixExchangeReason] { lock.withLock { _requests.map(\.reason) } }
         var requests: [MatrixExchangeRequest] { lock.withLock { _requests } }
         var prompts: Int { lock.withLock { _prompts } }
-        var saved: Data? { lock.withLock { _saved } }
+        /// The default slot's row (the single organisation most tests use).
+        var saved: Data? { lock.withLock { _rows[MatrixSessionExchangeClientSideTests.defaultSlot] } }
+        func saved(in slot: String) -> Data? { lock.withLock { _rows[slot] } }
         var forgotten: Int { lock.withLock { _forgotten } }
         var accessEnded: Int { lock.withLock { _accessEnded } }
         func request(_ r: MatrixExchangeRequest) { lock.withLock { _requests.append(r) } }
         func prompt() { lock.withLock { _prompts += 1 } }
-        func save(_ d: Data) { lock.withLock { _saved = d } }
+        func save(_ d: Data, slot: String = MatrixSessionExchangeClientSideTests.defaultSlot) {
+            lock.withLock { _rows[slot] = d }
+        }
         /// A session already stored by an earlier run.
-        func preload(_ d: Data) { lock.withLock { _saved = d } }
+        func preload(_ d: Data, slot: String = MatrixSessionExchangeClientSideTests.defaultSlot) {
+            lock.withLock { _rows[slot] = d }
+        }
         func accessEndedHeard(_ generation: UInt64? = nil) {
             lock.withLock { _accessEnded += 1; _endedGenerations.append(generation) }
         }
@@ -425,7 +434,14 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         func admissionChecked() { lock.withLock { _admissionChecks }?() }
     }
 
+    /// The vault slot of an organisation binding, as `AppSessionModel.vaultSlotKey` builds it.
+    fileprivate static func slot(organisationId: String, vaultDeviceId: String = vaultDeviceId) -> String {
+        "\(organisationId)\n\(vaultDeviceId)"
+    }
+    fileprivate static var defaultSlot: String { slot(organisationId: orgId) }
+
     private func transport(_ calls: Calls, fallback: Bool = true, organisationSlug: String = "atelier",
+                           organisationId: String = orgId,
                            homeserverSlug: String? = nil,
                            workspace: (@Sendable (Int) -> WorkspaceOutcome?)? = nil, fence: SessionFence? = nil,
                            wired: Bool = true,
@@ -452,7 +468,7 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
             }
         }
         return MatrixChannelConversationTransport(
-            roomClient: client, organisationId: Self.orgId, organisationSlug: organisationSlug, matrixDomain: "kodera.test",
+            roomClient: client, organisationId: organisationId, organisationSlug: organisationSlug, matrixDomain: "kodera.test",
             vaultDeviceId: Self.vaultDeviceId, initialExpectedSubject: Self.subject,
             expectedSubjectProvider: { () async throws(MatrixClientFailure) -> String in
                 guard let subject else { return Self.subject }
@@ -475,12 +491,13 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
                 calls.takeAtPrompt()?()
                 return try MatrixRoomClient.consumeSsoCallbackURI("\(req.callbackURI)&loginToken=sso_tok", expectedState: req.state)
             },
-            loadVault: { _, _ in
-                let row = calls.saved
+            loadVault: { org, vaultDevice in
+                let row = calls.saved(in: Self.slot(organisationId: org, vaultDeviceId: vaultDevice))
                 if row != nil { calls.takeAfterRead()?() }
                 return row
             },
-            saveVault: { _, _, data, admissionHolds, onSaved throws(MatrixClientFailure) in
+            saveVault: { org, vaultDevice, data, admissionHolds, onSaved throws(MatrixClientFailure) in
+                let slot = Self.slot(organisationId: org, vaultDeviceId: vaultDevice)
                 calls.takeAtSaveStart()?()
                 if calls.saveFails { throw .protocolViolation }
                 let device = (try? PersistedMatrixSession.decodeVaultData(data))?.deviceId ?? ""
@@ -491,13 +508,14 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
                     calls.refusedSave()
                     return false
                 }
-                calls.save(data)
+                calls.save(data, slot: slot)
                 calls.takeAfterWrite()?()
                 if calls.runsOnSaved {
                     onSaved()
                     // As the app's vault does under its lock: the device and token now stored.
                     if let stored = try? PersistedMatrixSession.decodeVaultData(data) {
-                        calls.ended.sessionStored(Self.userId, deviceId: stored.deviceId, accessToken: stored.accessToken)
+                        calls.ended.sessionStored(Self.userId, slot: slot, deviceId: stored.deviceId,
+                                                  accessToken: stored.accessToken)
                     }
                 }
                 calls.takeAfterSaved()?()
@@ -514,12 +532,17 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
             sessionExchanger: sessionExchanger,
             interactiveFallbackAvailable: fallback,
             homeserverSlug: resolver,
-            forgetVault: { _, _ in
-                let ended = calls.ended.endRecordingGeneration(Self.userId) { _ in calls.remove() }
+            forgetVault: { org, vaultDevice in
+                let slot = Self.slot(organisationId: org, vaultDeviceId: vaultDevice)
+                let ended = calls.ended.endRecordingGeneration(Self.userId) { _ in calls.remove(slot: slot) }
                 calls.takeAfterForget()?()
                 return ended.generation
             },
-            admitAccount: { tapped in calls.ended.admission(Self.userId, memberTapped: tapped) { _ in calls.remove() } },
+            admitAccount: { tapped in
+                calls.ended.admission(Self.userId, memberTapped: tapped) { _ in
+                    calls.remove(slot: Self.slot(organisationId: organisationId))
+                }
+            },
             admissionCurrent: { admission in
                 calls.admissionChecked()
                 return calls.ended.isCurrent(Self.userId, admission)
@@ -529,9 +552,10 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
                 calls.takeAtRecovery()?()
                 return calls.ended.recovered(Self.userId, admission: admission, deviceId: deviceId)
             },
-            forgetEndedVault: { _, _, admission, accessToken in
+            forgetEndedVault: { org, vaultDevice, admission, accessToken in
                 calls.takeAtUnkeptCleanup()?()
-                return calls.removeUnkept(admission, accessToken: accessToken)
+                return calls.removeUnkept(admission, accessToken: accessToken,
+                                          slot: Self.slot(organisationId: org, vaultDeviceId: vaultDevice))
             },
             recoverySuperseded: {
                 calls.ended.wasSupersededByRecovery(Self.userId, admission: $0, deviceId: $1, accessToken: $2)
@@ -545,6 +569,7 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
             canStoreOnDevice: { calls.ended.canStoreOnDevice(Self.userId, deviceId: $1, admission: $0) },
             confirmStored: { calls.ended.confirmStoredSession(Self.userId, admission: $0, accessToken: $1) },
             restoredSessionUnkept: { calls.ended.isUnkeptStoredSession(Self.userId, accessToken: $0) },
+            markUnkept: { calls.ended.markUnkeptStoredSession(Self.userId, accessToken: $0) },
             beginPresentation: { calls.ended.beginPresentation(Self.userId, admission: $0, lease: $1) },
             sessionFence: fence)
     }
@@ -1852,6 +1877,26 @@ extension MatrixSessionExchangeClientSideTests {
 // MARK: Round 3k
 
 extension MatrixSessionExchangeClientSideTests {
+    private struct WaitFailed: Error {}
+
+    /// Waits until `condition` holds, for 5 seconds at most. Fails (and throws) at once when the awaited task
+    /// already exited without it, or once the deadline passed: a lost race never hangs the suite.
+    fileprivate static func waitUntil(_ what: String, exited: ExitFlag? = nil, file: StaticString = #filePath,
+                                      line: UInt = #line, _ condition: @Sendable () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !condition() {
+            if exited?.isSet == true, !condition() {
+                XCTFail("\(what): the awaited task already exited", file: file, line: line)
+                throw WaitFailed()
+            }
+            guard ContinuousClock.now < deadline else {
+                XCTFail("\(what): not within 5 seconds", file: file, line: line)
+                throw WaitFailed()
+            }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+    }
+
     /// Runs `operation` on another task and waits for it here, synchronously, from inside a vault hook.
     private static func runAndWait(_ operation: @escaping @Sendable () async -> Void) {
         let done = DispatchSemaphore(value: 0)
@@ -1936,8 +1981,12 @@ extension MatrixSessionExchangeClientSideTests {
             .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s3"}"#.utf8)]),
             .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
         ])
-        let bSync = Task { [b] in await Self.tappedSyncDetached(b) }
-        while calls.requests.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        let bExited = ExitFlag()
+        let bSync = Task { [b] in
+            defer { bExited.set() }
+            return await Self.tappedSyncDetached(b)
+        }
+        try await Self.waitUntil("B's exchange started", exited: bExited) { !calls.requests.isEmpty }
         calls.atNextWrite { Self.failOtherAccountsMarkerWrite(calls, store) }
         let bResult = ReaderOutcome()
         calls.atNextUnkeptCleanup {
@@ -2072,8 +2121,12 @@ extension MatrixSessionExchangeClientSideTests {
             .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s3"}"#.utf8)]),
             .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
         ])
-        let bSync = Task { [b] in await Self.tappedSyncDetached(b) }
-        while calls.requests.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        let bExited = ExitFlag()
+        let bSync = Task { [b] in
+            defer { bExited.set() }
+            return await Self.tappedSyncDetached(b)
+        }
+        try await Self.waitUntil("B's exchange started", exited: bExited) { !calls.requests.isEmpty }
         calls.atNextWrite { Self.failOtherAccountsMarkerWrite(calls, store) }
         let bResult = ReaderOutcome()
         hook(calls) {
@@ -2182,8 +2235,12 @@ extension MatrixSessionExchangeClientSideTests {
             .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2"}"#.utf8)]),
             .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
         ])
-        let bSync = Task { [b] in await Self.tappedSyncDetached(b) }
-        while calls.requests.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        let bExited = ExitFlag()
+        let bSync = Task { [b] in
+            defer { bExited.set() }
+            return await Self.tappedSyncDetached(b)
+        }
+        try await Self.waitUntil("B's exchange started", exited: bExited) { !calls.requests.isEmpty }
         // A's row is stored while the record is unconfirmed: it is marked unkept.
         calls.atNextWrite { Self.failOtherAccountsMarkerWrite(calls, store) }
         let readerFailure = ReaderOutcome()
@@ -2231,8 +2288,12 @@ extension MatrixSessionExchangeClientSideTests {
             .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2"}"#.utf8)]),
             .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
         ])
-        let bSync = Task { [b] in await Self.tappedSyncDetached(b) }
-        while calls.requests.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        let bExited = ExitFlag()
+        let bSync = Task { [b] in
+            defer { bExited.set() }
+            return await Self.tappedSyncDetached(b)
+        }
+        try await Self.waitUntil("B's exchange started", exited: bExited) { !calls.requests.isEmpty }
         // A's write lands while another account's marker write failed: A's in-lock recovery is refused.
         calls.atNextWrite { Self.failOtherAccountsMarkerWrite(calls, store) }
         let bResult = ReaderOutcome()
@@ -2349,8 +2410,12 @@ extension MatrixSessionExchangeClientSideTests {
             .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
             .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2"}"#.utf8)]),
         ])
-        let bSync = Task { [b] in await Self.tappedSyncDetached(b) }
-        while calls.requests.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        let bExited = ExitFlag()
+        let bSync = Task { [b] in
+            defer { bExited.set() }
+            return await Self.tappedSyncDetached(b)
+        }
+        try await Self.waitUntil("B's exchange started", exited: bExited) { !calls.requests.isEmpty }
         let aFailure = await tappedSync(a)
         XCTAssertNotNil(aFailure)
         XCTAssertFalse(calls.ended.hasActiveDeviceLogout(Self.userId, deviceId: Self.deviceId), "A's logout is over")
@@ -2445,6 +2510,219 @@ extension MatrixSessionExchangeClientSideTests {
         XCTAssertNil(late.performIfActive { XCTFail("no sheet starts after the `403`") })
         XCTAssertTrue(late.isCancelled)
     }
+}
+
+// MARK: Round 3m
+
+extension MatrixSessionExchangeClientSideTests {
+    /// A second organisation on the same homeserver account: its own vault slot.
+    private static let otherOrgId = "00000000-0000-4000-8000-000000000002"
+    private static var otherSlot: String { slot(organisationId: otherOrgId) }
+    /// Another Matrix device than D.
+    private static let otherDeviceId = "KDREEEEEEEEEEEEEEEEEEEEEEEEEE"
+
+    private static func syncAuthorizations() -> [String?] {
+        URLProtocolFixture.requests.filter { $0.url?.path == "/_matrix/client/v3/sync" }
+            .map { $0.value(forHTTPHeaderField: "Authorization") }
+    }
+
+    func testAMalformedAnswerWithNoReadableDeviceNeverLogsOutAfterASiblingStoredOnTheAccount() async throws {
+        let calls = Calls()
+        let siblings = try session(access: "mat_b")
+        let b = try transport(calls) { _ in .session(siblings) }
+        let a = try transport(calls) { request throws(MatrixClientFailure) -> MatrixExchangeResult in
+            // B stores (D, mat_b) and syncs first; A's answer then carries mat_a and no readable device.
+            do throws(MatrixClientFailure) {
+                _ = try await b.syncRoom(roomId: "!room:atelier.kodera.test", since: "s1", allowsSignInPrompt: true,
+                                         allowsInteractiveFallback: true)
+            } catch {
+                XCTFail("B syncs: \(error)")
+            }
+            return try await Self.malformedAnswer(request, deviceId: nil, accessToken: "mat_a")
+        }
+        URLProtocolFixture.install(sequence: [
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2"}"#.utf8)]),
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s3"}"#.utf8)]),
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
+        ])
+        let failure = await tappedSync(a)
+        XCTAssertEqual(failure, .protocolViolation)
+        XCTAssertNil(calls.ended.beginDeviceLogout(Self.userId, deviceId: nil,
+                                                   admission: MatrixAccountAdmission(generation: 0, memberTapped: true),
+                                                   accessToken: "mat_a"),
+                     "no logout of an unknown device is granted over B's row")
+        XCTAssertFalse(Self.bearers().contains { $0.hasPrefix("/_matrix/client/v3/logout") }, "no `/logout`: \(Self.bearers())")
+        XCTAssertFalse(calls.ended.hasActiveDeviceLogout(Self.userId, deviceId: Self.deviceId), "nothing is reserved")
+        XCTAssertEqual(try PersistedMatrixSession.decodeVaultData(XCTUnwrap(calls.saved)), siblings, "B's device stays")
+        // B's device survives: an untapped reader restores B's row and syncs with it.
+        let reader = try transport(calls) { _ in XCTFail("B's row is restored"); return .notOffered }
+        let read = await Self.untappedSync(reader)
+        XCTAssertNil(read)
+        XCTAssertEqual(Self.syncAuthorizations(), ["Bearer mat_b", "Bearer mat_b"])
+    }
+
+    func testADelayedMalformedAnswerNeverLogsOutADeviceASiblingStoredOnAfterARecoveryOnAnotherDevice() async throws {
+        let calls = Calls()
+        let siblings = try session(access: "mat_b")
+        // A is admitted at generation G (clear); its answer is delayed.
+        let aAnswer = OneShotGate()
+        let a = try transport(calls) { request throws(MatrixClientFailure) -> MatrixExchangeResult in
+            await aAnswer.wait()
+            return try await Self.malformedAnswer(request, deviceId: Self.deviceId, accessToken: "mat_a")
+        }
+        let b = try transport(calls) { _ in .session(siblings) }
+        URLProtocolFixture.install(sequence: [
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2"}"#.utf8)]),
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
+        ])
+        let aExited = ExitFlag()
+        let aSync = Task { [a] in
+            defer { aExited.set() }
+            return await Self.tappedSyncDetached(a)
+        }
+        try await Self.waitUntil("A's exchange started", exited: aExited) { !calls.requests.isEmpty }
+        let admittedAt = calls.ended.generation(Self.userId)
+        // The account ends, then a tapped try recovers it on device E.
+        XCTAssertNotNil(calls.ended.endRecordingGeneration(Self.userId) { _ in calls.remove() }.generation)
+        let tapped = try XCTUnwrap(calls.ended.admission(Self.userId, memberTapped: true) { _ in true })
+        XCTAssertNotNil(calls.ended.recovered(Self.userId, admission: tapped, deviceId: Self.otherDeviceId))
+        XCTAssertGreaterThan(calls.ended.generation(Self.userId), admittedAt)
+        // B, admitted after the recovery, stores (D, mat_b) and syncs.
+        let bFailure = await tappedSync(b)
+        XCTAssertNil(bFailure, "B stored and synced")
+        // A's delayed answer names D, with mat_a.
+        aAnswer.open()
+        let aFailure = await aSync.value
+        XCTAssertNotNil(aFailure, "A's answer is never used")
+        XCTAssertNil(calls.ended.beginDeviceLogout(Self.userId, deviceId: Self.deviceId,
+                                                   admission: MatrixAccountAdmission(generation: admittedAt,
+                                                                                     memberTapped: true),
+                                                   accessToken: "mat_a"),
+                     "no logout of D is granted over B's row, across generations")
+        XCTAssertFalse(Self.bearers().contains { $0.hasPrefix("/_matrix/client/v3/logout") }, "no `/logout`: \(Self.bearers())")
+        XCTAssertEqual(try PersistedMatrixSession.decodeVaultData(XCTUnwrap(calls.saved)), siblings, "B's row stays")
+        XCTAssertEqual(Self.syncAuthorizations(), ["Bearer mat_b"])
+    }
+
+    func testALosingTappedRecoveryInAnotherOrganisationsSlotKeepsItsRowUnkeptAndRemovesOnlyItsOwnSlot() async throws {
+        let store = SwitchableEndedStore()
+        let calls = Calls(store: store)
+        calls.ended.record(Self.userId, removed: true)
+        let ended = calls.ended.generation(Self.userId)
+        let mine = try session(access: "mat_a")
+        let siblings = try session(access: "mat_b")
+        XCTAssertEqual(siblings.deviceId, mine.deviceId, "both on device D")
+        // Both tries are tapped at the same ended generation, each in its own organisation's slot. B waits.
+        let bAnswer = OneShotGate()
+        let b = try transport(calls, organisationId: Self.otherOrgId) { _ in
+            await bAnswer.wait()
+            return .session(siblings)
+        }
+        let a = try transport(calls) { _ in .session(mine) }
+        URLProtocolFixture.install(sequence: [
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2"}"#.utf8)]),
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
+        ])
+        let bExited = ExitFlag()
+        let bSync = Task { [b] in
+            defer { bExited.set() }
+            return await Self.tappedSyncDetached(b)
+        }
+        try await Self.waitUntil("B's exchange started", exited: bExited) { !calls.requests.isEmpty }
+        // A's write lands while another account's marker write failed: A's in-lock recovery is refused.
+        calls.atNextWrite { Self.failOtherAccountsMarkerWrite(calls, store) }
+        let bResult = ReaderOutcome()
+        calls.atNextSaved {
+            XCTAssertTrue(calls.ended.isUnkeptStoredSession(Self.userId, accessToken: "mat_a"))
+            // The record is repaired; B stores in its own slot and recovers D before A's next recovery call.
+            Self.repairMarkerWrite(calls, store)
+            calls.atNextRecovery {
+                Self.runAndWait {
+                    bAnswer.open()
+                    bResult.set(await bSync.value)
+                }
+            }
+        }
+        let failure = await tappedSync(a)
+        XCTAssertEqual(failure, .accessEnded)
+        XCTAssertNil(bResult.value, "B recovered and synced")
+        XCTAssertNil(calls.ended.state(Self.userId), "B's recovery stands, with nothing pending")
+        XCTAssertGreaterThan(calls.ended.generation(Self.userId), ended)
+        XCTAssertTrue(calls.ended.isUnkeptStoredSession(Self.userId, accessToken: "mat_a"), "mat_a stays marked unkept")
+        XCTAssertNil(calls.saved(in: Self.defaultSlot), "A's slot is removed: never restorable after a relaunch")
+        XCTAssertEqual(calls.endedRemovals, 1)
+        XCTAssertEqual(try PersistedMatrixSession.decodeVaultData(XCTUnwrap(calls.saved(in: Self.otherSlot))), siblings,
+                       "B's slot survives")
+        XCTAssertFalse(Self.bearers().contains { $0.hasPrefix("/_matrix/client/v3/logout") },
+                       "no `/logout` for D: it would end B's session: \(Self.bearers())")
+        XCTAssertEqual(Self.syncAuthorizations(), ["Bearer mat_b"])
+    }
+
+    func testAnUnkeptRowTheKeychainKeptStaysPendingAcrossARelaunchWhileAnotherOrganisationsSlotSparesItsDevice() async throws {
+        let store = SwitchableEndedStore()
+        let calls = Calls(store: store)
+        let mine = try session(access: "mat_a")
+        let siblings = try session(access: "mat_b")
+        XCTAssertEqual(siblings.deviceId, mine.deviceId, "both on device D")
+        // B, in another organisation's slot, is admitted before anything fails and waits on its exchange.
+        let bAnswer = OneShotGate()
+        let b = try transport(calls, organisationId: Self.otherOrgId) { _ in
+            await bAnswer.wait()
+            return .session(siblings)
+        }
+        let a = try transport(calls) { _ in .session(mine) }
+        URLProtocolFixture.install(sequence: [
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data(#"{"next_batch":"s2"}"#.utf8)]),
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
+        ])
+        let bExited = ExitFlag()
+        let bSync = Task { [b] in
+            defer { bExited.set() }
+            return await Self.tappedSyncDetached(b)
+        }
+        try await Self.waitUntil("B's exchange started", exited: bExited) { !calls.requests.isEmpty }
+        // A's row is stored while the record is unconfirmed: unkept, and A claims its removal.
+        calls.atNextWrite { Self.failOtherAccountsMarkerWrite(calls, store) }
+        let bResult = ReaderOutcome()
+        // The Keychain refuses the delete of A's slot; before A records that, the record is repaired and B
+        // stores (D, mat_b) in its own slot.
+        calls.atNextUnkeptRemoval { calls.removeFails = true }
+        calls.afterNextUnkeptRemovalLock {
+            calls.removeFails = false
+            Self.repairMarkerWrite(calls, store)
+            Self.runAndWait {
+                bAnswer.open()
+                bResult.set(await bSync.value)
+            }
+        }
+        let failure = await tappedSync(a)
+        XCTAssertEqual(failure, .accessEnded)
+        XCTAssertNil(bResult.value, "B stored and synced")
+        XCTAssertEqual(calls.unkeptFailuresRecorded, [true], "A's failed removal is recorded for its own slot")
+        XCTAssertEqual(calls.ended.state(Self.userId), .removalPending)
+        XCTAssertNotNil(calls.saved(in: Self.defaultSlot), "the Keychain kept A's row")
+        XCTAssertEqual(try PersistedMatrixSession.decodeVaultData(XCTUnwrap(calls.saved(in: Self.otherSlot))), siblings)
+        // A relaunch reads the pending removal back: A's row is removed before anything is restored.
+        let relaunched = MatrixAccessEndedAccounts(store: store)
+        XCTAssertEqual(relaunched.state(Self.userId), .removalPending)
+        XCTAssertNil(relaunched.admission(Self.userId, memberTapped: false) { _ in false },
+                     "nothing is admitted while A's removal is owed")
+        // B's device D is spared: no logout of it, in this run or granted later over B's row.
+        XCTAssertNil(calls.ended.beginDeviceLogout(Self.userId, deviceId: Self.deviceId,
+                                                   admission: MatrixAccountAdmission(generation: 0, memberTapped: true),
+                                                   accessToken: "mat_a"))
+        XCTAssertFalse(Self.bearers().contains { $0.hasPrefix("/_matrix/client/v3/logout") },
+                       "no `/logout` for D: \(Self.bearers())")
+        XCTAssertEqual(Self.syncAuthorizations(), ["Bearer mat_b"])
+    }
+}
+
+/// Set once the task it was given to has exited.
+private final class ExitFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var exited = false
+    var isSet: Bool { lock.withLock { exited } }
+    func set() { lock.withLock { exited = true } }
 }
 
 private final class EventLog: @unchecked Sendable {

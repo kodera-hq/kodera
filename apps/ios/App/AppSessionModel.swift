@@ -1277,6 +1277,12 @@ final class AppSessionModel: ObservableObject {
                                              userId: binding.account.userId)
     }
 
+    /// The vault row `binding` stores into: one per organisation and installation, so two organisations on
+    /// the same homeserver account keep two rows, tracked apart (`MatrixAccessEndedAccounts.sessionStored`).
+    private nonisolated static func vaultSlotKey(_ binding: SessionVaultBinding) -> String {
+        "\(binding.organisationId)\n\(binding.deviceId)"
+    }
+
     /// Removes the stored session of an account whose access ended, for the removal that started at
     /// `generation`. `false` when the Keychain refused the removal, the session already ended, or that removal
     /// is no longer the account's current one (checked under the vault lock, right before anything is removed:
@@ -1335,34 +1341,35 @@ final class AppSessionModel: ObservableObject {
         _ vault: KeychainSessionVault, binding: SessionVaultBinding, admission: MatrixAccountAdmission?,
         accessToken: String, fence: SessionFence, endedAccounts: MatrixAccessEndedAccounts
     ) -> Bool {
-        let key = accountKey(binding)
+        let key = accountKey(binding), slot = vaultSlotKey(binding)
         guard !fence.isInvalidated,
               let generation = endedAccounts.claimUnkeptWriteRemoval(key, admission: admission, accessToken: accessToken,
-                                                                     shouldRecord: { !fence.isInvalidated })
+                                                                     slot: slot, shouldRecord: { !fence.isInvalidated })
         else { return false }
         // Set when the vault lock found the removal no longer allowed, as opposed to finding no row to remove.
         var activeRefused = false
         do {
             let removed = try vault.removeSession(binding, isActive: {
                 let active = !fence.isInvalidated
-                    && endedAccounts.canRemoveUnkeptWrite(key, generation: generation, accessToken: accessToken)
+                    && endedAccounts.canRemoveUnkeptWrite(key, generation: generation, accessToken: accessToken,
+                                                          slot: slot, admissionGeneration: admission?.generation)
                 if !active { activeRefused = true }
                 return active
             })
-            if removed { endedAccounts.unkeptWriteRemoved(key, accessToken: accessToken) }
+            if removed { endedAccounts.unkeptWriteRemoved(key, accessToken: accessToken, slot: slot) }
             if !removed, activeRefused {
                 // A sibling repaired the persisted record while the row was read (the account is clear again at
                 // this same generation): the unkept row is still there, and its removal becomes pending. A newer
                 // generation (a recovery, a newer `403`) or a retired fence records nothing.
                 _ = endedAccounts.recordUnkeptRemovalFailed(key, generation: generation, accessToken: accessToken,
-                                                            shouldRecord: { !fence.isInvalidated })
+                                                            slot: slot, shouldRecord: { !fence.isInvalidated })
             }
             return removed
         } catch {
             // The Keychain refused: the unkept row is still there. Its removal becomes pending (and persisted), so
             // no start restores it once the record recovers; the removal is retried before anything else.
             _ = endedAccounts.recordUnkeptRemovalFailed(key, generation: generation, accessToken: accessToken,
-                                                        shouldRecord: { !fence.isInvalidated })
+                                                        slot: slot, shouldRecord: { !fence.isInvalidated })
             return false
         }
     }
@@ -1586,7 +1593,7 @@ final class AppSessionModel: ObservableObject {
                 guard let binding = box.binding else { return false }
                 let stored: PersistedMatrixSession
                 do { stored = try PersistedMatrixSession.decodeVaultData(plaintext) } catch { throw .protocolViolation }
-                let key = Self.accountKey(binding)
+                let key = Self.accountKey(binding), slot = Self.vaultSlotKey(binding)
                 do {
                     // Checked under the vault lock, on entry and right before the write. With the exchange wired,
                     // a caller that gave up while waiting for the lock stores nothing, and neither does one whose
@@ -1602,7 +1609,8 @@ final class AppSessionModel: ObservableObject {
                             && !endedAccounts.hasActiveDeviceLogout(key, deviceId: stored.deviceId)
                     }, onSaved: {
                         onSaved()
-                        endedAccounts.sessionStored(key, deviceId: stored.deviceId, accessToken: stored.accessToken)
+                        endedAccounts.sessionStored(key, slot: slot, deviceId: stored.deviceId,
+                                                    accessToken: stored.accessToken)
                     })
                 } catch {
                     throw MatrixClientFailure.protocolViolation
@@ -1692,6 +1700,10 @@ final class AppSessionModel: ObservableObject {
             restoredSessionUnkept: { accessToken in
                 guard let binding = box.binding else { return false }
                 return endedAccounts.isUnkeptStoredSession(Self.accountKey(binding), accessToken: accessToken)
+            },
+            markUnkept: { accessToken in
+                guard let binding = box.binding else { return }
+                endedAccounts.markUnkeptStoredSession(Self.accountKey(binding), accessToken: accessToken)
             },
             beginPresentation: { admission, lease in
                 guard let binding = box.binding else { return true }
