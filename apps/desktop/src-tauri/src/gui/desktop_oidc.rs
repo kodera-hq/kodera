@@ -882,6 +882,7 @@ impl NativeOidcServices {
         if let Ok(mut slots) = self.refresh_locks.lock() {
             slots.retain(|_, slot| Arc::strong_count(slot) > 1);
         }
+        self.matrix_sessions.prune_idle();
     }
     fn clear_args(&self, body: &str) -> NativeResult<ClearArgs> {
         let args: ClearArgs =
@@ -2628,6 +2629,29 @@ fn clearing_unused_realms_does_not_allocate_slots_or_generations() {
             json!({"realm":format!("unused-{realm}"), "issuer_origin":"https://auth.kodera.io"});
         assert!(!services.prepare_clear_session(&body.to_string()).unwrap());
     }
+    assert!(services.refresh_locks.lock().unwrap().is_empty());
+    assert_eq!(services.matrix_sessions.issuer_generation_count(), 0);
+}
+
+#[test]
+fn pruning_cleared_realms_releases_slots_and_generations() {
+    let services = one_shot_test_services(None);
+    let issuers: Vec<_> = (0..256)
+        .map(|realm| format!("https://auth.kodera.io/realms/active-{realm}"))
+        .collect();
+    let mut runtimes = Vec::new();
+    for issuer in &issuers {
+        let runtime = matrix_test_runtime(&services, issuer, "example.test");
+        let (origin, realm) = issuer.split_once("/realms/").unwrap();
+        let body = json!({"realm":realm, "issuer_origin":origin});
+        assert!(!services.prepare_clear_session(&body.to_string()).unwrap());
+        runtimes.push(runtime);
+    }
+    assert_eq!(services.refresh_locks.lock().unwrap().len(), 256);
+    assert_eq!(services.matrix_sessions.issuer_generation_count(), 256);
+
+    drop(runtimes);
+    services.prune_idle_refresh_slots();
     assert!(services.refresh_locks.lock().unwrap().is_empty());
     assert_eq!(services.matrix_sessions.issuer_generation_count(), 0);
 }

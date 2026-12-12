@@ -370,6 +370,10 @@ export async function signInToMatrixDesktop(
         },
       }
     }
+    const refuseSignIn = (endSession?: () => void): never => {
+      endSession?.()
+      throw new MatrixSignInFailed('refused')
+    }
     const hostSession = async (
       binding: NonNullable<ReturnType<typeof captureTarget>>,
       refresh: boolean,
@@ -382,12 +386,12 @@ export async function signInToMatrixDesktop(
         user?.identity?.issuer !== issuer || user.identity.subject !== expectedSub
           ? undefined
           : { issuer, subject: expectedSub, realm: user.realm }
-      if (!current()) throw new MatrixSignInFailed('refused')
+      if (!current()) return refuseSignIn(endSession)
       let result
       try {
         result = await desktopMatrixExchangeSession(binding.target, expectedSub, refresh)
       } catch (error) {
-        if (!current()) throw new MatrixSignInFailed('refused')
+        if (!current()) return refuseSignIn(endSession)
         if (
           error instanceof DesktopMatrixExchangeRefused &&
           (error.problem === 'matrix_access_ended' ||
@@ -397,14 +401,14 @@ export async function signInToMatrixDesktop(
           if (endSession === undefined) void recovery
           else {
             await recovery
-            if (!current()) throw new MatrixSignInFailed('refused')
+            if (!current()) return refuseSignIn(endSession)
             endSession()
           }
         }
         throw error
       }
       if (!current() || (result !== undefined && result.baseUrl !== binding.targetOrigin))
-        throw new MatrixSignInFailed('refused')
+        return refuseSignIn(endSession)
       return result
     }
     const binding = captureTarget()
@@ -418,12 +422,9 @@ export async function signInToMatrixDesktop(
       )
         clearMatrixSession()
     }
-    if (binding === undefined) {
-      endSession()
-      throw new MatrixSignInFailed('refused')
-    }
+    if (binding === undefined) return refuseSignIn(endSession)
     const bootstrap = await hostSession(binding, false, binding.current, endSession)
-    if (!binding.current()) throw new MatrixSignInFailed('refused')
+    if (!binding.current()) return refuseSignIn(endSession)
     if (sessionGeneration !== generation) throw new MatrixSignInFailed('unexpected-callback')
     if (bootstrap !== undefined) {
       const sessionStamp = {}
@@ -444,8 +445,18 @@ export async function signInToMatrixDesktop(
           let renewed
           try {
             renewed = await hostSession(target, options?.hardUnknownToken !== true, current)
-          } catch {
-            return refuse()
+          } catch (error) {
+            if (
+              !current() ||
+              (error instanceof MatrixSignInFailed && error.problem === 'refused') ||
+              (error instanceof DesktopMatrixExchangeRefused &&
+                (error.problem === 'matrix_access_ended' ||
+                  error.problem === 'matrix_realm_sign_in_required' ||
+                  error.problem === 'matrix_protocol' ||
+                  error.problem === 'matrix_other_person'))
+            )
+              return refuse()
+            throw error
           }
           if (
             !current() ||

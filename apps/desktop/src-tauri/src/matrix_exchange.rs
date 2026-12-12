@@ -4,7 +4,7 @@ use crate::keychain::{
     KeychainError,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -336,6 +336,22 @@ impl SessionState {
     fn expire_holds(&mut self, now: Instant) {
         self.holds.retain(|_, (until, _)| *until > now);
     }
+
+    fn prune_idle(&mut self, now: Instant) {
+        self.expire_holds(now);
+        self.locks.retain(|_, slot| Arc::strong_count(slot) > 1);
+        if self.issuer_generations.is_empty() {
+            return;
+        }
+        let live_issuers: BTreeSet<_> = self
+            .holds
+            .keys()
+            .chain(self.locks.keys())
+            .map(|key| key.0.as_str())
+            .collect();
+        self.issuer_generations
+            .retain(|issuer, _| live_issuers.contains(issuer.as_str()));
+    }
 }
 
 impl SessionCoordinator {
@@ -357,7 +373,7 @@ impl SessionCoordinator {
 
     pub(crate) fn invalidate_issuer(&self, issuer: &str) -> Result<()> {
         let mut state = self.state.lock().map_err(|_| "matrix_storage")?;
-        state.expire_holds(Instant::now());
+        state.prune_idle(Instant::now());
         let has_hold = state.holds.keys().any(|key| key.0 == issuer);
         let in_use = state
             .locks
@@ -384,8 +400,14 @@ impl SessionCoordinator {
 
     pub(crate) fn slot(&self, key: &SessionKey) -> Result<Arc<SessionSlot>> {
         let mut state = self.state.lock().map_err(|_| "matrix_storage")?;
-        state.locks.retain(|_, slot| Arc::strong_count(slot) > 1);
+        state.prune_idle(Instant::now());
         Ok(state.locks.entry(key.clone()).or_default().clone())
+    }
+
+    pub(crate) fn prune_idle(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.prune_idle(Instant::now());
+        }
     }
 
     pub(crate) fn check(&self, key: &SessionKey, stamp: CooldownStamp, now: Instant) -> Result<()> {

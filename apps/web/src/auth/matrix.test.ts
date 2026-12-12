@@ -831,9 +831,7 @@ describe('host-owned messaging sign-in', () => {
       await setup()
       const desktopOidc = await import('./desktopOidc')
       const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')
-      const session = renewal
-        ? (await signInToMatrixDesktop(HS, '/', SUB, target)).session
-        : undefined
+      const { session } = await signInToMatrixDesktop(HS, '/', SUB, target)
       type Bootstrap = Awaited<ReturnType<typeof desktopOidc.desktopMatrixExchangeSession>>
       let release!: (value: Bootstrap) => void
       const hostSession = vi.spyOn(desktopOidc, 'desktopMatrixExchangeSession').mockReturnValueOnce(
@@ -841,7 +839,7 @@ describe('host-owned messaging sign-in', () => {
           release = resolve
         })
       )
-      const pending = session
+      const pending = renewal
         ? session.refresh(session.refreshToken)
         : signInToMatrixDesktop(HS, '/', SUB, target)
       const rejected = renewal
@@ -861,7 +859,7 @@ describe('host-owned messaging sign-in', () => {
       })
       await rejected
       expect(getMatrixSession()).toBeUndefined()
-      if (session) expect(session.accessToken).toBe(ready.access_token)
+      expect(session.accessToken).toBe(ready.access_token)
     }
   )
   it('refuses renewal after Core changes the exchange origin', async () => {
@@ -924,15 +922,55 @@ describe('host-owned messaging sign-in', () => {
     expect(session.accessToken).toBe(ready.access_token)
     expect(getMatrixSession()).toBeUndefined()
   })
-  it.each(['matrix_access_ended', 'matrix_realm_sign_in_required'])(
-    'ends renewal after %s',
-    async (problem) => {
+  it.each([false, true])(
+    'clears only the captured registration on in-flight sign-in withdrawal: replaced=%s',
+    async (replaced) => {
       const invoke = await setup()
+      const { signInToMatrixDesktop, updateDesktopMatrixExchangeTarget } = await import('./matrix')
+      const { session } = await signInToMatrixDesktop(HS, '/', SUB, target)
+      expect(getMatrixSession()).toBe(session)
+      let release!: (value: unknown) => void
+      invoke.mockReturnValueOnce(
+        new Promise((resolve) => {
+          release = resolve
+        })
+      )
+      const pending = signInToMatrixDesktop(HS, '/', SUB, target).catch((error: unknown) => error)
+      await vi.waitFor(() => expect(invoke).toHaveBeenCalledTimes(2))
+      const replacement = { ...session, userId: '@other:acme-sa.kodera.io' }
+      if (replaced) registerMatrixSession(replacement)
+      updateDesktopMatrixExchangeTarget(target.serverName, undefined)
+      release(ready)
+      const error = await pending
+      expect(error).toBeInstanceOf(MatrixSignInFailed)
+      expect(error).toMatchObject({ problem: 'refused' })
+      expect(getMatrixSession()).toBe(replaced ? replacement : undefined)
+    }
+  )
+  it.each([
+    'matrix_access_ended',
+    'matrix_realm_sign_in_required',
+    'matrix_protocol',
+    'matrix_other_person',
+  ])('ends renewal after %s', async (problem) => {
+    const invoke = await setup()
+    const { signInToMatrixDesktop } = await import('./matrix')
+    const { session } = await signInToMatrixDesktop(HS, '/', SUB, target)
+    invoke.mockResolvedValueOnce({ outcome: 'refused', problem })
+    await expect(session.refresh(session.refreshToken)).rejects.toBeInstanceOf(RefreshRefused)
+    expect(getMatrixSession()).toBeUndefined()
+  })
+  it.each(['matrix_retry_later', 'matrix_rate_limited'] as const)(
+    'keeps the registered session and the original renewal error after %s',
+    async (problem) => {
+      await setup()
+      const desktopOidc = await import('./desktopOidc')
       const { signInToMatrixDesktop } = await import('./matrix')
       const { session } = await signInToMatrixDesktop(HS, '/', SUB, target)
-      invoke.mockResolvedValueOnce({ outcome: 'refused', problem })
-      await expect(session.refresh(session.refreshToken)).rejects.toBeInstanceOf(RefreshRefused)
-      expect(getMatrixSession()).toBeUndefined()
+      const error = new desktopOidc.DesktopMatrixExchangeRefused(problem)
+      vi.spyOn(desktopOidc, 'desktopMatrixExchangeSession').mockRejectedValueOnce(error)
+      await expect(session.refresh(session.refreshToken)).rejects.toBe(error)
+      expect(getMatrixSession()).toBe(session)
     }
   )
   it('refuses renewal immediately while account-scoped sign-in is still pending', async () => {
