@@ -10,10 +10,11 @@ import os
 import subprocess
 import sys
 from datetime import UTC, datetime, timedelta
+from io import StringIO
 
 import pytest
 import time_machine
-from django.core.management import load_command_class
+from django.core.management import call_command, load_command_class
 from django.core.management.base import CommandError
 from django.db import IntegrityError, transaction
 from django.utils import timezone
@@ -257,6 +258,27 @@ def test_enabling_again_moves_the_host_without_another_member_set(capsys, w):
 
 
 @pytest.mark.parametrize(
+    ("again", "reason"),
+    [
+        (None, "the tenant's exchange is already enabled on that host"),
+        (f"API.ALPINE.{SUFFIX.upper()}", "the tenant's exchange is already enabled on that host"),
+        (f"HTTPS://api.alpine.{SUFFIX}", "the tenant's exchange is already enabled on that host"),
+        (f"api.alpine.{SUFFIX}.", "under the tenant's server name"),
+    ],
+)
+def test_enabling_again_on_the_same_host_is_refused_and_writes_nothing(capsys, w, again, reason):
+    assert enable(capsys, w, w.alpine)[0] == 0
+    before = (state(w.alpine), rows(w.alpine), list(EngineMemberSet.objects.values_list("id")))
+
+    refused(enable(capsys, w, w.alpine, client_api_host=again), reason)
+
+    assert (state(w.alpine), rows(w.alpine), list(EngineMemberSet.objects.values_list("id"))) == (
+        before
+    )
+    assert not AuditEvent.objects.filter(action="tenant.matrix_exchange_host_updated").exists()
+
+
+@pytest.mark.parametrize(
     ("case", "reason"),
     [
         ("invalid host", "under the tenant's server name"),
@@ -483,6 +505,40 @@ def test_the_database_bounds_the_override_reason(w, reason):
         refusal.value.__cause__.diag.constraint_name
         == "tenancy_exchange_stop_override_reason_valid"
     )
+
+
+# --- the profile's suffix and the migration's reversal --------------------------------------------
+
+
+@pytest.mark.parametrize("suffix", [None, "", 7])
+@pytest.mark.parametrize("action", ["enable", "disable", "override-stop"])
+def test_an_operator_profile_without_a_suffix_is_refused_cleanly(
+    capsys, w, settings, action, suffix
+):
+    if suffix is None:
+        del settings.KODERA_MATRIX_DOMAIN_SUFFIX
+    else:
+        settings.KODERA_MATRIX_DOMAIN_SUFFIX = suffix
+    argv = {
+        "enable": ["--client-api-host", host(w.alpine)],
+        "disable": [],
+        "override-stop": ["--reason", "agent host lost"],
+    }[action]
+    result = run(
+        capsys, action, "--staff-identity", str(w.operator.id), "--tenant", str(w.alpine.id), *argv
+    )
+    refused(result, "KODERA_MATRIX_DOMAIN_SUFFIX is not configured")
+    nothing_written(w)
+
+
+def test_unapplying_the_override_migration_sets_its_timeouts_before_any_drop():
+    out = StringIO()
+    call_command("sqlmigrate", "tenancy", "0010_exchange_stop_override", backwards=True, stdout=out)
+    sql = out.getvalue()
+    timeouts = sql.index("SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '30s'")
+    drops = [sql.index(word) for word in ("DROP CONSTRAINT", "DROP COLUMN")]
+    assert timeouts < min(drops), sql
+    assert sql.count("DROP CONSTRAINT") == 2 and sql.count("DROP COLUMN") == 3, sql
 
 
 # --- the operator profiles read the suffix from the environment -----------------------------------

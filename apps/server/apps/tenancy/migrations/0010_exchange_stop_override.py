@@ -2,7 +2,8 @@
 
 The three columns are nullable without a default, so adding them rewrites no row. Every existing
 row holds three NULLs, so both checks validate on a scan of a table that holds one row per tenant;
-the short lock timeout fails the migration rather than queueing traffic behind it.
+the short lock timeout fails the migration, in either direction, rather than queueing traffic
+behind it.
 """
 
 from django.db import migrations, models
@@ -53,5 +54,11 @@ class Migration(migrations.Migration):
                 | models.Q(matrix_session_exchange_stop_override_reason__length__range=(1, 500)),
                 name="tenancy_exchange_stop_override_reason_valid",
             ),
+        ),
+        # Last forwards, so first when unapplied: the reversal drops its constraints and columns
+        # under the same timeouts.
+        migrations.RunSQL(
+            migrations.RunSQL.noop,
+            "SET LOCAL lock_timeout = '5s'; SET LOCAL statement_timeout = '30s'",
         ),
     ]

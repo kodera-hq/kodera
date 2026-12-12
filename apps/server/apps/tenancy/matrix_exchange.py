@@ -12,7 +12,7 @@ from psycopg.errors import UniqueViolation
 
 from config.environment import MATRIX_DOMAIN_SUFFIX
 
-from .models import Tenant, is_reserved_tenant_slug
+from .models import STOP_OVERRIDE_FIELDS, Tenant, is_reserved_tenant_slug
 from .services import SLUG_PATTERN
 
 try:
@@ -68,13 +68,6 @@ def validate_client_api_host(client_api_host: str, *, slug: str, suffix: str) ->
     return host
 
 
-STOP_OVERRIDE_FIELDS = (
-    "matrix_session_exchange_stop_override_at",
-    "matrix_session_exchange_stop_override_by",
-    "matrix_session_exchange_stop_override_reason",
-)
-
-
 def _clear_stop_override(tenant: Tenant) -> None:
     """An override confirms one disable only; it never carries over to a later one."""
     for field in STOP_OVERRIDE_FIELDS:
@@ -83,22 +76,33 @@ def _clear_stop_override(tenant: Tenant) -> None:
 
 def _stop_overridden(tenant: Tenant, now: datetime) -> bool:
     """An operator's audited override, still held to the full floor from the later of the disable
-    and the override itself."""
+    and the override itself, whichever order the clock put them in.
+
+    A serving report received at or after the earlier of the two voids the override: the agent
+    proved it was still up. Only a report from strictly before both leaves it standing, the case of
+    an agent host lost before its exchange was disabled."""
     disabled = tenant.matrix_session_exchange_disabled_at
     overridden = tenant.matrix_session_exchange_stop_override_at
+    if disabled is None or overridden is None:
+        return False
+    reported = tenant.matrix_session_exchange_reported_at
+    if (
+        tenant.matrix_session_exchange_socket_serving is True
+        and reported is not None
+        and reported >= min(disabled, overridden)
+    ):
+        return False
     return (
-        disabled is not None
-        and overridden is not None
-        and disabled <= overridden
-        and tenant.matrix_session_exchange_stop_override_by is not None
+        tenant.matrix_session_exchange_stop_override_by is not None
         and bool(tenant.matrix_session_exchange_stop_override_reason)
         and now - max(disabled, overridden) >= STOP_FLOOR
     )
 
 
 def _confirmed_stopped(tenant: Tenant, now: datetime) -> bool:
-    if _stop_overridden(tenant, now):
-        return True
+    if tenant.matrix_session_exchange_stop_override_at is not None:
+        # A recorded override owns the decision: reports that predate it never shorten its floor.
+        return _stop_overridden(tenant, now)
     disabled = tenant.matrix_session_exchange_disabled_at
     stopped = tenant.matrix_session_exchange_stopped_at
     reported = tenant.matrix_session_exchange_reported_at

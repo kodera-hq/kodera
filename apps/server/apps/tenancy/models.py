@@ -25,6 +25,11 @@ TENANT_STATUSES = (
 )
 # The longest reason an operator records with a stop override, in characters.
 STOP_OVERRIDE_REASON_MAX = 500
+STOP_OVERRIDE_FIELDS = (
+    "matrix_session_exchange_stop_override_at",
+    "matrix_session_exchange_stop_override_by",
+    "matrix_session_exchange_stop_override_reason",
+)
 SLUG = r"^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$"
 # Labels a tenant may not take: the platform's own hosts, and punycode (`xn--`), which can render
 # as another name. A closed list: adding a name is a contract change and a migration. Since contract

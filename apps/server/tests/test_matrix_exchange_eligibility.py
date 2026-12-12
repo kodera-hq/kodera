@@ -5,6 +5,7 @@ from datetime import UTC, datetime, timedelta
 from importlib import import_module
 from queue import Queue
 from threading import Barrier
+from uuid import UUID
 
 import pytest
 import time_machine
@@ -22,7 +23,7 @@ from apps.tenancy.matrix_exchange import (
     validate_client_api_host,
 )
 from apps.tenancy.models import Tenant
-from apps.tenancy.services import delete_ordered_tenant
+from apps.tenancy.services import delete_ordered_tenant, record_exchange_status
 
 SUFFIX = "staging.example.test"
 SERVER = f"alpine.{SUFFIX}"
@@ -537,3 +538,142 @@ def test_waiting_former_owner_reclaims_after_unconfirmed_handoff_rolls_back():
     old.refresh_from_db()
     assert not successor.matrix_session_exchange and successor.matrix_client_api_host is None
     assert old.matrix_session_exchange and old.matrix_client_api_host == f"api.{SERVER}"
+
+
+# --- the operator's stop override -----------------------------------------------------------------
+
+NOON = datetime(2030, 1, 1, 12, tzinfo=UTC)
+OPERATOR_ID = "00000000-0000-4000-8000-0000000000aa"
+
+
+def at(minutes, seconds=0):
+    return NOON + timedelta(minutes=minutes, seconds=seconds)
+
+
+def overridden(*, disabled, override, **reports):
+    """An unsaved row: disabled, then an audited override, plus whatever the agent reported."""
+    return Tenant(
+        matrix_session_exchange=False,
+        matrix_session_exchange_disabled_at=disabled,
+        matrix_session_exchange_stop_override_at=override,
+        matrix_session_exchange_stop_override_by=OPERATOR_ID,
+        matrix_session_exchange_stop_override_reason="agent host lost",
+        **reports,
+    )
+
+
+def test_a_serving_report_after_the_disable_voids_the_override_in_memory():
+    row = overridden(
+        disabled=at(0),
+        override=at(1),
+        matrix_session_exchange_socket_serving=True,
+        matrix_session_exchange_reported_at=at(15),
+    )
+    for now in (at(16), at(60)):
+        assert matrix_exchange._confirmed_stopped(row, now) is False
+
+
+def test_a_serving_report_from_before_the_disable_leaves_the_override_standing():
+    # The agent host was lost before the disable: its last report still says serving.
+    row = overridden(
+        disabled=at(0),
+        override=at(1),
+        matrix_session_exchange_socket_serving=True,
+        matrix_session_exchange_reported_at=at(-1),
+    )
+    assert matrix_exchange._confirmed_stopped(row, at(16, -1)) is False
+    assert matrix_exchange._confirmed_stopped(row, at(16)) is True
+
+
+def test_reports_before_an_override_never_shorten_its_floor():
+    row = overridden(
+        disabled=at(0),
+        override=at(15),
+        matrix_session_exchange_stopped_at=at(1),
+        matrix_session_exchange_socket_serving=False,
+        matrix_session_exchange_reported_at=at(14),
+    )
+    # Without the override these reports alone would confirm the stop at 12:16.
+    assert matrix_exchange._confirmed_stopped(row, at(16)) is False
+    assert matrix_exchange._confirmed_stopped(row, at(29, 59)) is False
+    assert matrix_exchange._confirmed_stopped(row, at(30)) is True
+
+
+def test_an_override_stamped_before_the_disable_by_a_clock_step_still_holds_the_floor():
+    row = overridden(disabled=at(0), override=at(0, -1))
+    assert matrix_exchange._confirmed_stopped(row, at(14, 59)) is False
+    assert matrix_exchange._confirmed_stopped(row, at(15)) is True
+
+
+def report(row, received_at, *, serving):
+    assert record_exchange_status(
+        tenant_id=row.pk,
+        organisation_id=row.organisation_id,
+        received_at=received_at,
+        socket_serving=serving,
+        sweep_failing=False,
+        last_sweep_at=received_at,
+    )
+
+
+def override_fields(row):
+    row.refresh_from_db()
+    return (
+        row.matrix_session_exchange_stop_override_at,
+        row.matrix_session_exchange_stop_override_by,
+        row.matrix_session_exchange_stop_override_reason,
+    )
+
+
+def disabled_and_overridden(old, *, override=1):
+    with time_machine.travel(at(-10), tick=False):
+        enable(old)
+    with time_machine.travel(at(0), tick=False):
+        disable(old)
+    Tenant.objects.filter(pk=old.pk).update(
+        matrix_session_exchange_stop_override_at=at(override),
+        matrix_session_exchange_stop_override_by=OPERATOR_ID,
+        matrix_session_exchange_stop_override_reason="agent host lost",
+    )
+
+
+@pytest.mark.parametrize("out_of_order", [False, True])
+def test_a_serving_report_after_the_disable_clears_the_override_in_the_database(pair, out_of_order):
+    old, new = pair
+    disabled_and_overridden(old)
+    if out_of_order:
+        # A later non-serving receipt committed first; the serving one still voids the override.
+        report(old, at(15, 30), serving=False)
+    report(old, at(15), serving=True)
+    assert override_fields(old) == (None, None, None)
+    assert matrix_exchange._confirmed_stopped(old, at(16)) is False
+    with time_machine.travel(at(16), tick=False):
+        with pytest.raises(ExchangeEligibilityError, match="not confirmed"):
+            enable(new)
+    new.refresh_from_db()
+    assert new.matrix_session_exchange is False
+
+
+def test_a_serving_report_between_a_backdated_override_and_the_disable_clears_it(pair):
+    old, _ = pair
+    disabled_and_overridden(old, override=-2)
+    report(old, at(-1), serving=True)
+    assert override_fields(old) == (None, None, None)
+
+
+def test_a_serving_report_from_before_the_disable_keeps_the_override(pair):
+    old, new = pair
+    disabled_and_overridden(old)
+    report(old, at(-1), serving=True)
+    assert override_fields(old) == (at(1), UUID(OPERATOR_ID), "agent host lost")
+    with time_machine.travel(at(16), tick=False):
+        enable(new)
+    new.refresh_from_db()
+    assert new.matrix_session_exchange is True
+
+
+def test_a_non_serving_report_keeps_the_override(pair):
+    old, _ = pair
+    disabled_and_overridden(old)
+    report(old, at(15), serving=False)
+    assert override_fields(old) == (at(1), UUID(OPERATOR_ID), "agent host lost")

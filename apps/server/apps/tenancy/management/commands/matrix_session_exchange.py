@@ -53,7 +53,9 @@ class Command(BaseCommand):
 
         staff: UUID = options["staff_identity"]
         tenant: UUID = options["tenant"]
-        suffix: str = settings.KODERA_MATRIX_DOMAIN_SUFFIX
+        suffix = getattr(settings, "KODERA_MATRIX_DOMAIN_SUFFIX", None)
+        if not isinstance(suffix, str) or not suffix:
+            self._refused(tenant, staff, "KODERA_MATRIX_DOMAIN_SUFFIX is not configured")
         try:
             principal = principal_for(staff)
             if options["action"] == "enable":

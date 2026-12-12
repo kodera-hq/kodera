@@ -65,6 +65,9 @@ def enable_exchange(
         )
         tenant.refresh_from_db()
         host = tenant.matrix_client_api_host
+        if was_enabled and host == previous_host:
+            # Compared after normalization, so a case or scheme variant is the same host too.
+            raise ExchangeRefusedError("the tenant's exchange is already enabled on that host")
         if was_enabled:
             action = "tenant.matrix_exchange_host_updated"
             metadata: dict[str, object] = {"from": previous_host, "to": host}
