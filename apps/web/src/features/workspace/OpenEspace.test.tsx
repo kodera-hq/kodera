@@ -115,7 +115,7 @@ it.each([false, true])(
               },
               expect.any(Function),
             ]
-          : [])
+          : [undefined, undefined, 'https://auth.kodera.io/realms/community'])
       )
     )
     expect(browserSignin).not.toHaveBeenCalled()

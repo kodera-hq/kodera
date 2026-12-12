@@ -1157,6 +1157,71 @@ describe('host-owned messaging sign-in', () => {
     await expect(pending).rejects.toThrow()
     expect(getMatrixSession()).toBe(replacement)
   })
+  it('keeps the selected tenant and shows a typed refusal while its sign-out is pending', async () => {
+    const invoke = await setup()
+    const { signInToMatrixDesktop } = await import('./matrixDesktop')
+    const tenantId = 'ba360b5e-14e4-4a64-a8f2-4c070e372684'
+    invoke.mockResolvedValueOnce({ outcome: 'refused', problem: 'matrix_sign_out_pending' })
+    await expect(
+      signInToMatrixDesktop(HS, '/workspace', SUB, { ...target, tenantId })
+    ).rejects.toMatchObject({ problem: 'matrix_sign_out_pending' })
+    expect(invoke).toHaveBeenCalledOnce()
+    expect(invoke).toHaveBeenCalledWith(
+      'desktop_matrix_exchange_session',
+      expect.objectContaining({ tenant_id: tenantId })
+    )
+    expect(getMatrixSession()).toBeUndefined()
+  })
+
+  it('registers and rotates the fallback session in the host before exposing it', async () => {
+    const invoke = await setup()
+    invoke.mockImplementation(async (command, args) => {
+      switch (command) {
+        case 'desktop_matrix_sign_out_status':
+          return { pending: false }
+        case 'desktop_matrix_sso_loopback':
+          return {
+            ok: true,
+            callback_uri: `http://127.0.0.1:49152/espace/callback?state=${String(args?.['state'])}&loginToken=one-use`,
+          }
+        case 'desktop_matrix_remember_fallback':
+          expect(getMatrixSession()).toBeUndefined()
+          expect(args).toMatchObject({
+            issuer: target.issuer,
+            origin: HS,
+            device_id: login.device_id,
+            access_token: login.access_token,
+            refresh_token: login.refresh_token,
+          })
+          return { ok: true }
+        case 'desktop_matrix_refresh_fallback':
+          expect(args).not.toHaveProperty('refresh_token')
+          return { access_token: 'renewed_access_fixture' }
+        default:
+          throw new Error('Unexpected command')
+      }
+    })
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => json(200, login))
+    )
+    const { signInToMatrixDesktop } = await import('./matrixDesktop')
+    const { session } = await signInToMatrixDesktop(
+      HS,
+      '/workspace',
+      SUB,
+      undefined,
+      undefined,
+      target.issuer
+    )
+    expect(session.refreshToken).toBe('desktop-host-owned')
+    await expect(session.refresh(session.refreshToken)).resolves.toEqual({
+      accessToken: 'renewed_access_fixture',
+    })
+    expect(takeMatrixSessionForSignOut()).toBeUndefined()
+    expect(getMatrixSession()).toBeUndefined()
+  })
+
   it.each(['disabled', 'unavailable'])(
     'preserves interactive desktop opening for %s only on this explicit sign-in',
     async (outcome) => {

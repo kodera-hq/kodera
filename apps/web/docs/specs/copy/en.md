@@ -138,6 +138,7 @@ translates it key for key. CI fails when a key exists in one file and not the ot
 
 | Key | Text |
 |---|---|
+| `console.login._.sign-out-finishing` | Finishing sign-out for all workspaces that use this sign-in. |
 | `console.login.realm.title` | Sign in to your console |
 | `console.login.realm.subtitle` | Enter your work email address. |
 | `console.login.realm.subtitle-slug` | Enter your organisation identifier. |

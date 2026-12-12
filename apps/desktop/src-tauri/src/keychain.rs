@@ -21,13 +21,21 @@ use zeroize::Zeroize;
 
 mod exchange;
 mod os_backend;
-pub(crate) use exchange::valid_homeserver_origin;
 pub use exchange::{
     canonical_exchange_issuer, ExchangeMatrixSession, IssuerExchangeEntry, IssuerExchangeStore,
+};
+pub(crate) use exchange::{
+    valid_homeserver_origin, valid_tenant_id, IntentBinding, MatrixSignOutIntent, ReplayState,
 };
 pub use os_backend::{LocalExchangeBackend, MachineIdentityProvider};
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+pub(crate) use tests::{
+    test_exchange_legacy_retirement, test_exchange_store, test_exchange_store_fixture,
+    test_exchange_store_with_error, test_exchange_store_with_faults,
+    test_exchange_store_with_fingerprint_switch, test_linux_oidc_keychain,
+};
 
 pub use os_backend::{
     default_keychain_index_path, OsKeychainExecOutput, OsKeychainProcessRunner,

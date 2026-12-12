@@ -751,7 +751,8 @@ export class OidcAuthAdapter implements AuthAdapter {
     } catch {
       // Storage policy does not prevent ending the in-memory session.
     }
-    if (desktopRealm !== undefined) await desktopOidcClearSession({ realm: desktopRealm })
+    if (desktopRealm !== undefined)
+      await desktopOidcClearSession({ realm: desktopRealm, issuerOrigin: keycloakUrl() })
     if (retired) return removed
     // Report the retirement failure, not a secondary removal one.
     await removed?.catch(() => {})

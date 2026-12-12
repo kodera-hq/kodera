@@ -200,6 +200,7 @@ export type TenantPhase = 'preparing' | 'failed' | 'closed' | 'open'
 
 /** What the workspace reads of the organisation's tenant: the rest of the row is not its concern. */
 export interface WorkspaceTenant {
+  id?: string | undefined
   matrix_session_exchange_url?: string | null | undefined
   hostingMode?: 'community' | 'cloud-shared' | 'cloud-dedicated' | undefined
   hosting_mode?: 'community' | 'cloud-shared' | 'cloud-dedicated' | undefined
@@ -219,6 +220,7 @@ const hostingModeSchema = z
   )
 
 const tenantSchema = z.object({
+  id: z.string().uuid().optional().catch(undefined),
   matrix_session_exchange_url: z.string().max(2048).nullable().optional().catch(undefined),
   telemetryEnabled: z.boolean().optional(),
   telemetry_enabled: z.boolean().optional(),

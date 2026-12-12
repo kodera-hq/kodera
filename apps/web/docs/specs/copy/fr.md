@@ -143,6 +143,7 @@ when a key is present here and missing there, or present in one language and not
 
 | Key | Texte |
 |---|---|
+| `console.login._.sign-out-finishing` | Déconnexion en cours pour tous les espaces liés à cette connexion. |
 | `console.login.realm.title` | Se connecter à votre console |
 | `console.login.realm.subtitle` | Indiquez votre adresse e-mail professionnelle. |
 | `console.login.realm.subtitle-slug` | Indiquez l'identifiant de votre organisation. |

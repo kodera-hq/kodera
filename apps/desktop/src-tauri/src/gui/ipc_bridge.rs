@@ -720,11 +720,19 @@ impl DesktopWebViewBridge {
             "desktop_oidc_exchange_loopback"
             | "desktop_oidc_refresh_session"
             | "desktop_oidc_clear_session"
+            | "desktop_matrix_refresh_fallback"
+            | "desktop_matrix_remember_fallback"
+            | "desktop_matrix_sign_out_retry"
+            | "desktop_matrix_sign_out_status"
             | "desktop_matrix_sso_loopback"
             | "desktop_matrix_exchange_session" => {
-                let global_clear = cmd_raw == "desktop_oidc_clear_session"
-                    && self.native_oidc.prepare_clear_session(json_body) == Ok(true);
-                if global_clear {
+                let clear_fence = (cmd_raw == "desktop_oidc_clear_session")
+                    .then(|| self.native_oidc.fence_matrix_clear(json_body))
+                    .flatten();
+                let prepared_clear = (cmd_raw == "desktop_oidc_clear_session")
+                    .then(|| self.native_oidc.prepare_clear_session(json_body));
+                let global_clear = matches!(prepared_clear, Some(Ok(true)));
+                if matches!(prepared_clear, Some(Ok(_))) {
                     self.core_requests.abort_all();
                 }
                 if cmd_raw == "desktop_oidc_exchange_loopback" || global_clear {
@@ -736,17 +744,24 @@ impl DesktopWebViewBridge {
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     self.native_oidc.prune_idle_refresh_slots();
                 }
-                let interactive_slot = if cmd_raw == "desktop_oidc_exchange_loopback" {
-                    self.native_oidc.admit_interactive_slot(json_body)
-                } else {
-                    None
+                let issuer_slot = match cmd_raw {
+                    "desktop_oidc_exchange_loopback" => {
+                        self.native_oidc.admit_interactive_slot(json_body)
+                    }
+                    "desktop_matrix_remember_fallback"
+                    | "desktop_matrix_refresh_fallback"
+                    | "desktop_matrix_exchange_session" => {
+                        self.native_oidc.admit_matrix_slot(json_body)
+                    }
+                    _ => None,
                 };
                 return Ok(dispatch(NativeIpcTask::Oidc(NativeOidcTask {
-                    interactive_slot,
+                    issuer_slot,
+                    clear_fence,
                     services: self.native_oidc.clone(),
                     policy: self.policy.clone(),
                     command: cmd_raw.to_owned(),
-                    body: json_body.to_owned(),
+                    body: zeroize::Zeroizing::new(json_body.to_owned()),
                     document_id: document_id.to_owned(),
                     request_id: req_id,
                     epoch: self

@@ -1,4 +1,4 @@
-//! Dark storage seam: no caller exchanges or migrates an organisation credential here.
+//! Device-local messaging sessions and sealed sign-out state.
 use super::{os_backend::LocalExchangeBackend, *};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
@@ -9,7 +9,7 @@ pub const MAX_EXCHANGE_ENTRY_BYTES: usize = 1600;
 // Also serializes distinct store handles targeting the same local item in this process.
 static EXCHANGE_IO: Mutex<()> = Mutex::new(());
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct ExchangeSecret(#[serde(with = "secret_wire")] RedactedSessionSecret);
 mod secret_wire {
     use super::*;
@@ -61,6 +61,10 @@ pub struct ExchangeMatrixSession {
     installation_id: ExchangeSecret,
     access_token: ExchangeSecret,
     refresh_token: ExchangeSecret,
+    #[serde(default, rename = "at", skip_serializing_if = "is_zero")]
+    exchanged_at: u64,
+    #[serde(default, rename = "tenant", skip_serializing_if = "Option::is_none")]
+    tenant_id: Option<String>,
 }
 
 fn deserialize_homeserver_origin<'de, D: serde::Deserializer<'de>>(
@@ -88,6 +92,19 @@ pub struct IssuerExchangeEntry {
     machine_fingerprint: String,
     installation_id: ExchangeSecret,
     sessions: Vec<ExchangeMatrixSession>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    admissions: Vec<MatrixSignOutIntent>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    retired_installations: Vec<RetiredInstallation>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    retired: bool,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RetiredInstallation {
+    installation_id: ExchangeSecret,
+    intents: Vec<MatrixSignOutIntent>,
 }
 macro_rules! redacted {
     ($($t:ty),+) => {$(
@@ -136,7 +153,7 @@ fn installation_valid(raw: &str) -> bool {
     }
     last & ((1 << (raw.len() * 6 % 8)) - 1) == 0
 }
-fn installation_encode(bytes: &[u8]) -> Zeroizing<String> {
+fn base64url_encode(bytes: &[u8]) -> Zeroizing<String> {
     let mut output = Zeroizing::new(String::with_capacity((bytes.len() * 8).div_ceil(6)));
     let mut bits = 0u32;
     let mut count = 0;
@@ -187,11 +204,16 @@ impl ExchangeMatrixSession {
             installation_id: ExchangeSecret(RedactedSessionSecret::new(installation)?),
             access_token: ExchangeSecret(RedactedSessionSecret::new(access)?),
             refresh_token: ExchangeSecret(RedactedSessionSecret::new(refresh)?),
+            exchanged_at: 0,
+            tenant_id: None,
         };
         value.validate(installation, "")?;
         Ok(value)
     }
     fn validate(&self, installation: &str, issuer: &str) -> Result<(), KeychainError> {
+        if self.tenant_id().is_some_and(|id| !valid_tenant_id(id)) {
+            return Err(KeychainError::InvalidOrganisation);
+        }
         validate_docs_host(&self.server_name)
             .map_err(|_| KeychainError::InvalidHomeserverDomain)?;
         if self
@@ -237,6 +259,22 @@ impl ExchangeMatrixSession {
         }
         Ok(())
     }
+    pub(crate) fn bind_exchange(&mut self, tenant: Option<&str>, exchanged_at: u64) {
+        self.tenant_id = tenant.map(str::to_owned);
+        self.exchanged_at = exchanged_at;
+    }
+    pub(crate) fn tenant_id(&self) -> Option<&str> {
+        self.tenant_id.as_deref()
+    }
+    pub(crate) fn exchanged_at(&self) -> u64 {
+        self.exchanged_at
+    }
+    pub(crate) fn subject(&self) -> &str {
+        self.user_id[1..]
+            .split_once(':')
+            .expect("validated user ID")
+            .0
+    }
     pub fn server_name(&self) -> &str {
         &self.server_name
     }
@@ -260,14 +298,44 @@ impl IssuerExchangeEntry {
     fn new(issuer: &str, machine_fingerprint: String) -> Result<Self, KeychainError> {
         let mut bytes = Zeroizing::new([0u8; 16]);
         getrandom::fill(bytes.as_mut()).map_err(|_| KeychainError::BackendUnavailable)?;
-        let id = installation_encode(bytes.as_ref());
+        let id = base64url_encode(bytes.as_ref());
         Ok(Self {
             version: 1,
             machine_fingerprint,
             issuer: issuer.into(),
             installation_id: ExchangeSecret(RedactedSessionSecret::new(&id)?),
             sessions: Vec::new(),
+            admissions: Vec::new(),
+            retired_installations: Vec::new(),
+            retired: false,
         })
+    }
+    pub(crate) fn sessions(&self) -> &[ExchangeMatrixSession] {
+        &self.sessions
+    }
+    pub(crate) fn intents(&self) -> &[MatrixSignOutIntent] {
+        if self.retired {
+            &self.admissions
+        } else {
+            &[]
+        }
+    }
+    pub(crate) fn sign_out_intents(&self) -> impl Iterator<Item = (&str, &MatrixSignOutIntent)> {
+        self.intents()
+            .iter()
+            .map(|intent| (self.installation_id(), intent))
+            .chain(self.retired_installations.iter().flat_map(|installation| {
+                installation.intents.iter().map(|intent| {
+                    (
+                        installation.installation_id.0.expose_for_keychain_write(),
+                        intent,
+                    )
+                })
+            }))
+    }
+
+    fn sign_out_pending(&self) -> bool {
+        self.retired || !self.retired_installations.is_empty()
     }
     pub fn installation_id(&self) -> &str {
         self.installation_id.0.expose_for_keychain_write()
@@ -282,6 +350,8 @@ impl IssuerExchangeEntry {
             || self.issuer != issuer
             || !installation_valid(self.installation_id())
             || self.sessions.len() > MAX_KEYCHAIN_SLOTS_PER_ORG
+            || self.admissions.len() > MAX_KEYCHAIN_SLOTS_PER_ORG
+            || (self.retired && !self.sessions.is_empty())
         {
             return Err(KeychainError::InvalidInstallation);
         }
@@ -309,6 +379,23 @@ impl IssuerExchangeEntry {
                 return Err(KeychainError::SecretLeakedInMetadata);
             }
         }
+        for intent in &self.admissions {
+            intent.validate()?;
+        }
+        let mut installations = std::collections::BTreeSet::from([self.installation_id()]);
+        for retired in &self.retired_installations {
+            let id = retired.installation_id.0.expose_for_keychain_write();
+            if !installation_valid(id)
+                || !installations.insert(id)
+                || retired.intents.is_empty()
+                || retired.intents.len() > MAX_KEYCHAIN_SLOTS_PER_ORG
+            {
+                return Err(KeychainError::InvalidInstallation);
+            }
+            for intent in &retired.intents {
+                intent.validate()?;
+            }
+        }
         let mut keys = std::collections::BTreeSet::new();
         for session in &self.sessions {
             session.validate(self.installation_id(), issuer)?;
@@ -334,6 +421,10 @@ impl IssuerExchangeStore {
     pub fn with_backend(backend: LocalExchangeBackend) -> Self {
         Self { backend }
     }
+    pub(crate) fn is_missing_linux_secret_tool(&self) -> bool {
+        self.backend.is_missing_linux_secret_tool()
+    }
+
     fn read(
         &self,
         issuer: &str,
@@ -379,7 +470,11 @@ impl IssuerExchangeStore {
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
         let fingerprint = self.backend.machine_fingerprint()?;
-        self.read(&issuer, &fingerprint)
+        let mut entry = self.read(&issuer, &fingerprint)?;
+        if let Some(entry) = &mut entry {
+            self.apply_sign_out_progress(&issuer, &fingerprint, entry)?;
+        }
+        Ok(entry)
     }
     pub fn ensure_issuer(&self, issuer: &str) -> Result<IssuerExchangeEntry, KeychainError> {
         let issuer = canonical_exchange_issuer(issuer)?;
@@ -407,6 +502,9 @@ impl IssuerExchangeStore {
         let mut entry = self
             .read(&issuer, &fingerprint)?
             .ok_or(KeychainError::InvalidInstallation)?;
+        if entry.retired {
+            return Err(KeychainError::InvalidInstallation);
+        }
         session.validate(entry.installation_id(), &issuer)?;
         entry
             .sessions
@@ -442,7 +540,8 @@ impl IssuerExchangeStore {
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
         let fingerprint = self.backend.machine_fingerprint()?;
-        self.backend.delete(&issuer, &fingerprint)
+        self.backend.delete(&issuer, &fingerprint)?;
+        self.delete_progress(&issuer, &fingerprint)
     }
     pub fn rotate_issuer(&self, issuer: &str) -> Result<IssuerExchangeEntry, KeychainError> {
         let issuer = canonical_exchange_issuer(issuer)?;
@@ -450,8 +549,10 @@ impl IssuerExchangeStore {
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
         let fingerprint = self.backend.machine_fingerprint()?;
-        let entry = IssuerExchangeEntry::new(&issuer, fingerprint.clone())?;
+        let mut entry = IssuerExchangeEntry::new(&issuer, fingerprint.clone())?;
+        self.preserve_retired_installations(&issuer, &fingerprint, &mut entry)?;
         self.write(&issuer, &fingerprint, &entry)?;
+        self.apply_sign_out_progress(&issuer, &fingerprint, &mut entry)?;
         Ok(entry)
     }
     pub fn clear_ram_cache(&self) { /* No credentials retained between operations. */
@@ -478,6 +579,10 @@ impl Drop for IssuerExchangeEntry {
     }
 }
 
+mod sign_out;
+use sign_out::is_zero;
+pub(crate) use sign_out::{valid_tenant_id, IntentBinding, MatrixSignOutIntent, ReplayState};
+
 fn serialization_error(error: serde_json::Error) -> KeychainError {
     if error.io_error_kind() == Some(std::io::ErrorKind::WriteZero) {
         KeychainError::SecretTooLarge
@@ -491,12 +596,12 @@ mod validation_tests {
     #[test]
     fn installation_encoding_is_canonical_for_the_entire_contract_range() {
         for size in 16..=32 {
-            let raw = installation_encode(&vec![255; size]);
+            let raw = base64url_encode(&vec![255; size]);
             assert!(installation_valid(&raw));
             assert!(!installation_valid(&format!("{}=", raw.as_str())));
         }
         assert_eq!(
-            installation_encode(&[0; 16]).as_str(),
+            base64url_encode(&[0; 16]).as_str(),
             "AAAAAAAAAAAAAAAAAAAAAA"
         );
         for raw in [
@@ -511,7 +616,7 @@ mod validation_tests {
     }
     #[test]
     fn installation_encoding_matches_base64url_known_answer() {
-        let encoded = installation_encode(&[0xff; 16]);
+        let encoded = base64url_encode(&[0xff; 16]);
         assert_eq!(encoded.as_str(), "_____________________w");
         assert!(installation_valid(&encoded));
         let mut decoded = Vec::new();

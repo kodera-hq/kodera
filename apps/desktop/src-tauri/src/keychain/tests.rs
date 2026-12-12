@@ -183,8 +183,12 @@ impl OsKeychainProcessRunner for RecordedOsKeychainRunner {
                     })
                 }
                 Some("lookup") => {
-                    let key = (args[2].clone(), args[4].clone());
-                    if let Some(sec) = vault.get(&key) {
+                    let secret = if args == ["lookup", "service", "io.kodera.desktop.probe"] {
+                        None
+                    } else {
+                        vault.get(&(args[2].clone(), args[4].clone()))
+                    };
+                    if let Some(sec) = secret {
                         Ok(OsKeychainExecOutput {
                             status_code: Some(0),
                             stdout: Zeroizing::new(sec.as_bytes().to_vec()),
@@ -1019,6 +1023,7 @@ struct LocalExchangeRunner {
     values: Mutex<BTreeMap<String, Zeroizing<Vec<u8>>>>,
     calls: Mutex<Vec<LocalExchangeCall>>,
     fail_write: AtomicBool,
+    fail_account: Mutex<Option<String>>,
     unseal_error: Mutex<Option<KeychainError>>,
 }
 impl OsKeychainProcessRunner for LocalExchangeRunner {
@@ -1038,7 +1043,9 @@ impl OsKeychainProcessRunner for LocalExchangeRunner {
         let mut status = 0;
         let mut stderr_has_bytes = false;
         let mut values = self.values.lock().unwrap();
-        if args
+        if args == ["lookup", "service", "io.kodera.desktop.probe"] {
+            status = 1;
+        } else if args
             .last()
             .is_some_and(|s| s == os_backend::WINDOWS_LOCAL_DPAPI)
         {
@@ -1105,7 +1112,9 @@ impl OsKeychainProcessRunner for LocalExchangeRunner {
             };
             match args[0].as_str() {
                 "store" => {
-                    if self.fail_write.load(Ordering::SeqCst) {
+                    if self.fail_write.load(Ordering::SeqCst)
+                        || self.fail_account.lock().unwrap().as_ref() == Some(&account)
+                    {
                         return Err(KeychainError::BackendFailure);
                     }
                     values.insert(account, Zeroizing::new(input.into()));
@@ -1170,12 +1179,226 @@ fn local_exchange_store(
     root: Option<PathBuf>,
     runner: Arc<LocalExchangeRunner>,
 ) -> IssuerExchangeStore {
-    IssuerExchangeStore::with_backend(LocalExchangeBackend::with_machine_identity(
+    IssuerExchangeStore::with_backend(local_exchange_backend(platform, root, runner))
+}
+fn local_exchange_backend(
+    platform: OsKeychainPlatform,
+    root: Option<PathBuf>,
+    runner: Arc<dyn OsKeychainProcessRunner>,
+) -> LocalExchangeBackend {
+    LocalExchangeBackend::with_machine_identity(
         platform,
         local_exchange_test_root(platform, root),
         runner,
         Arc::new(TestMachine("M1")),
+    )
+}
+pub(crate) fn test_exchange_store() -> IssuerExchangeStore {
+    local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, Arc::default())
+}
+pub(crate) fn test_exchange_store_fixture() -> (impl Fn() -> IssuerExchangeStore, impl Fn(bool)) {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let backend = runner.clone();
+    (
+        move || local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, backend.clone()),
+        move |fail| runner.fail_write.store(fail, Ordering::SeqCst),
+    )
+}
+
+pub(crate) fn test_exchange_store_with_faults(
+) -> (IssuerExchangeStore, impl Fn(Option<KeychainError>)) {
+    #[derive(Default)]
+    struct FaultRunner {
+        fault: Mutex<Option<KeychainError>>,
+        inner: LocalExchangeRunner,
+    }
+
+    impl OsKeychainProcessRunner for FaultRunner {
+        fn run_piped(
+            &self,
+            program: &str,
+            args: &[String],
+            input: Option<&[u8]>,
+        ) -> Result<OsKeychainExecOutput, KeychainError> {
+            let mut fault = self.fault.lock().unwrap();
+            match *fault {
+                Some(KeychainError::BackendUnavailable) => Ok(OsKeychainExecOutput {
+                    status_code: None,
+                    stdout: Zeroizing::default(),
+                    stderr_has_bytes: false,
+                    missing_program: true,
+                    timed_out: false,
+                }),
+                Some(KeychainError::BackendTimeout)
+                    if args.first().is_some_and(|arg| arg == "store") =>
+                {
+                    *fault = None;
+                    Err(KeychainError::BackendTimeout)
+                }
+                _ => self.inner.run_piped(program, args, input),
+            }
+        }
+    }
+
+    let runner = Arc::new(FaultRunner::default());
+    let store = IssuerExchangeStore::with_backend(local_exchange_backend(
+        OsKeychainPlatform::LinuxSecretTool,
+        None,
+        runner.clone(),
+    ));
+    (store, move |fault| *runner.fault.lock().unwrap() = fault)
+}
+
+pub(crate) fn test_exchange_store_with_fingerprint_switch(
+) -> (impl Fn() -> IssuerExchangeStore, impl Fn(bool)) {
+    #[derive(Default)]
+    struct SwitchableIdentity(AtomicBool);
+    impl MachineIdentityProvider for SwitchableIdentity {
+        fn admit_fixed_volume(&self) -> Result<(), KeychainError> {
+            Ok(())
+        }
+
+        fn machine_fingerprint(&self) -> Result<String, KeychainError> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err(KeychainError::BackendUnavailable);
+            }
+            TestMachine("M1").machine_fingerprint()
+        }
+    }
+
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let identity = Arc::new(SwitchableIdentity::default());
+    let reopened_identity = identity.clone();
+    (
+        move || {
+            IssuerExchangeStore::with_backend(LocalExchangeBackend::with_machine_identity(
+                OsKeychainPlatform::LinuxSecretTool,
+                None,
+                runner.clone(),
+                reopened_identity.clone(),
+            ))
+        },
+        move |fail| identity.0.store(fail, Ordering::SeqCst),
+    )
+}
+
+pub(crate) fn test_linux_oidc_keychain(
+    missing_program: bool,
+) -> (Arc<Mutex<KeychainCredentialStore>>, impl Drop) {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let platform = OsKeychainPlatform::LinuxSecretTool;
+    let runner = RecordedOsKeychainRunner::for_platform(platform);
+    runner.missing.store(missing_program, Ordering::SeqCst);
+    let scratch = Scratch(fresh_keychain_test_dir("oidc-retirement"));
+    let backend = OsNativeKeychainBackend::with_custom_runner(
+        platform,
+        Some(scratch.0.join("index.json")),
+        runner,
+        Arc::new(kodera_rs::system_unix_secs),
+        true,
+    );
+    (
+        Arc::new(Mutex::new(KeychainCredentialStore::with_backend(Arc::new(
+            backend,
+        )))),
+        scratch,
+    )
+}
+
+#[test]
+fn missing_secret_tool_requires_a_linux_program_missing_result() {
+    let platform = OsKeychainPlatform::LinuxSecretTool;
+    let runner = RecordedOsKeychainRunner::for_platform(platform);
+    let store =
+        IssuerExchangeStore::with_backend(local_exchange_backend(platform, None, runner.clone()));
+    assert!(!store.is_missing_linux_secret_tool());
+    assert_eq!(
+        runner.invocations.lock().unwrap().as_slice(),
+        &[(
+            os_backend::resolve_linux_secret_tool_program(),
+            vec![
+                "lookup".into(),
+                "service".into(),
+                "io.kodera.desktop.probe".into()
+            ],
+            String::new(),
+        )]
+    );
+    runner.fail_all.store(true, Ordering::SeqCst);
+    assert!(!store.is_missing_linux_secret_tool());
+    runner.timeout_all.store(true, Ordering::SeqCst);
+    assert!(!store.is_missing_linux_secret_tool());
+    runner.timeout_all.store(false, Ordering::SeqCst);
+    runner.missing.store(true, Ordering::SeqCst);
+    assert!(store.is_missing_linux_secret_tool());
+    runner.invocations.lock().unwrap().clear();
+    for platform in [
+        OsKeychainPlatform::MacOsSecurity,
+        OsKeychainPlatform::WindowsPasswordVault,
+    ] {
+        assert!(
+            !local_exchange_backend(platform, None, runner.clone()).is_missing_linux_secret_tool()
+        );
+    }
+    assert!(runner.invocations.lock().unwrap().is_empty());
+}
+
+pub(crate) fn test_exchange_store_with_error(error: KeychainError) -> IssuerExchangeStore {
+    struct FailingRunner(KeychainError);
+    impl OsKeychainProcessRunner for FailingRunner {
+        fn run_piped(
+            &self,
+            _: &str,
+            _: &[String],
+            _: Option<&[u8]>,
+        ) -> Result<OsKeychainExecOutput, KeychainError> {
+            if self.0 != KeychainError::BackendUnavailable {
+                return Err(self.0);
+            }
+            Ok(OsKeychainExecOutput {
+                status_code: None,
+                stdout: Zeroizing::default(),
+                stderr_has_bytes: false,
+                missing_program: true,
+                timed_out: false,
+            })
+        }
+    }
+    IssuerExchangeStore::with_backend(local_exchange_backend(
+        OsKeychainPlatform::LinuxSecretTool,
+        None,
+        Arc::new(FailingRunner(error)),
     ))
+}
+
+const EXCHANGE_INDEX_KEY: &str = "kodera:desktop:exchange-issuer-index:v1";
+
+pub(crate) fn test_exchange_legacy_retirement(
+    issuer: &str,
+    binding: &IntentBinding,
+) -> impl Fn() -> IssuerExchangeStore {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let backend =
+        move || local_exchange_backend(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let local = backend();
+    let reopen = move || IssuerExchangeStore::with_backend(backend());
+    let store = reopen();
+    let entry = store.ensure_issuer(issuer).unwrap();
+    store
+        .admit(issuer, entry.installation_id(), binding)
+        .unwrap();
+    let owner = local.machine_fingerprint().unwrap();
+    let raw = serde_json::json!({"owner":owner, "issuers":{(issuer):true}});
+    local
+        .write(EXCHANGE_INDEX_KEY, &owner, raw.to_string().as_bytes())
+        .unwrap();
+    reopen
 }
 fn exchange_session(id: &str, user: &str) -> ExchangeMatrixSession {
     ExchangeMatrixSession::new(
@@ -2300,6 +2523,11 @@ fn ended_messaging_access_clears_only_the_refused_subject_on_the_same_server() {
     use crate::matrix_exchange::{exchange_with_gate, Request, Response, Runtime};
     struct Refused;
     impl Runtime for Refused {
+        fn reserve_issuer(&self) -> Result<impl Drop, &'static str> {
+            static LOCK: Mutex<()> = Mutex::new(());
+            LOCK.lock().map_err(|_| "matrix_storage")
+        }
+
         fn clear_cooldown(&self) -> Result<(), &'static str> {
             Ok(())
         }
@@ -2344,6 +2572,8 @@ fn ended_messaging_access_clears_only_the_refused_subject_on_the_same_server() {
         issuer: EXCHANGE_ISSUER,
         server: "chat.example.org",
         subject: "bob",
+        tenant_id: None,
+        renewal_of: None,
     };
     assert!(matches!(
         exchange_with_gate(true, &request, &Refused, &store),
@@ -2382,6 +2612,11 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
         posts: Cell<u8>,
     }
     impl Runtime for Replies {
+        fn reserve_issuer(&self) -> Result<impl Drop, &'static str> {
+            static LOCK: Mutex<()> = Mutex::new(());
+            LOCK.lock().map_err(|_| "matrix_storage")
+        }
+
         fn clear_cooldown(&self) -> Result<(), &'static str> {
             Ok(())
         }
@@ -2438,19 +2673,21 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
         issuer: EXCHANGE_ISSUER,
         server: "chat.example.org",
         subject: "alice",
+        tenant_id: None,
+        renewal_of: None,
     };
     assert!(matches!(
         matrix_exchange::exchange_with_gate(true, &request, &runtime, &store),
         Ok(Outcome::Ready(_))
     ));
-    let raw = runner
+    let key = runner
         .values
         .lock()
         .unwrap()
-        .values()
-        .next()
-        .unwrap()
-        .clone();
+        .iter()
+        .find_map(|(key, value)| value.starts_with(b"{\"version\":").then(|| key.clone()))
+        .unwrap();
+    let raw = runner.values.lock().unwrap()[&key].clone();
     let other_origin = Request {
         url: Some("https://matrix-b.chat.example.org/_kodera/matrix/session"),
         ..request
@@ -2461,7 +2698,7 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
         Err("matrix_protocol")
     ));
     assert_eq!(runtime.posts.get() - posts_before, 0);
-    assert_eq!(*runner.values.lock().unwrap().values().next().unwrap(), raw);
+    assert_eq!(runner.values.lock().unwrap()[&key], raw);
 
     // Prior entries without an origin and entries with an invalid origin cannot be renewed.
     let origin_field = r#""origin":"https://matrix-a.chat.example.org","#;
@@ -2477,18 +2714,19 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
                 .replace(origin_field, replacement)
                 .into_bytes(),
         );
-        *runner.values.lock().unwrap().values_mut().next().unwrap() = stored.clone();
+        runner
+            .values
+            .lock()
+            .unwrap()
+            .insert(key.clone(), stored.clone());
         assert!(matches!(
             matrix_exchange::refresh_with_gate(true, &request, &runtime, &store),
             Err("matrix_protocol")
         ));
         assert_eq!(runtime.posts.get() - posts_before, 0);
-        assert_eq!(
-            *runner.values.lock().unwrap().values().next().unwrap(),
-            stored
-        );
+        assert_eq!(runner.values.lock().unwrap()[&key], stored);
     }
-    *runner.values.lock().unwrap().values_mut().next().unwrap() = raw;
+    runner.values.lock().unwrap().insert(key, raw);
     assert!(matches!(
         matrix_exchange::refresh_with_gate(true, &request, &runtime, &store),
         Ok(Outcome::Ready(_))
@@ -2542,4 +2780,355 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
         ));
     }
     assert_eq!(runtime.ids.get(), 5);
+}
+
+#[test]
+fn issuer_refusal_survives_a_failed_seal_and_restart_without_blocking_another_realm() {
+    use crate::keychain::IntentBinding;
+    const OTHER: &str = "https://auth.example.org/realms/beta";
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let reopen = || local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let store = reopen();
+    let original = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    let other = store.ensure_issuer(OTHER).unwrap();
+    store
+        .store_session(
+            EXCHANGE_ISSUER,
+            exchange_session(original.installation_id(), "@alice:chat.example.org"),
+        )
+        .unwrap();
+    store
+        .store_session(
+            OTHER,
+            exchange_session(other.installation_id(), "@bob:chat.example.org"),
+        )
+        .unwrap();
+    let binding = IntentBinding {
+        subject: "bob".into(),
+        server: "chat.example.org".into(),
+        origin: "https://chat.example.org".into(),
+        tenant_id: None,
+        fallback_device: None,
+    };
+    let failed_account = runner
+        .values
+        .lock()
+        .unwrap()
+        .iter()
+        .find_map(|(key, value)| {
+            std::str::from_utf8(value)
+                .unwrap()
+                .contains(EXCHANGE_ISSUER)
+                .then(|| key.clone())
+        })
+        .unwrap();
+    *runner.fail_account.lock().unwrap() = Some(failed_account);
+    assert_eq!(
+        store.seal_sign_out(EXCHANGE_ISSUER).unwrap_err(),
+        KeychainError::BackendFailure
+    );
+    assert!(reopen().blocked(EXCHANGE_ISSUER).unwrap());
+    assert!(!reopen().blocked(OTHER).unwrap());
+    assert!(reopen()
+        .admit(OTHER, other.installation_id(), &binding)
+        .unwrap());
+    assert!(reopen()
+        .admit(EXCHANGE_ISSUER, original.installation_id(), &binding)
+        .is_err());
+    *runner.fail_account.lock().unwrap() = None;
+
+    let resumed = reopen();
+    assert!(resumed.seal_sign_out(EXCHANGE_ISSUER).unwrap());
+    let sealed = resumed.load(EXCHANGE_ISSUER).unwrap().unwrap();
+    assert!(sealed.sessions().is_empty());
+    assert_eq!(sealed.installation_id(), original.installation_id());
+    assert_eq!(sealed.intents().len(), 1);
+    assert_eq!(sealed.intents()[0].binding.subject, "alice");
+    assert!(sealed.intents()[0].access().is_some());
+    assert!(sealed.intents()[0].refresh().is_none());
+    assert!(resumed.finish_sign_out(EXCHANGE_ISSUER).is_err());
+    assert!(resumed.blocked(EXCHANGE_ISSUER).unwrap());
+
+    resumed
+        .update_intent(
+            EXCHANGE_ISSUER,
+            sealed.installation_id(),
+            &sealed.intents()[0].binding,
+            None,
+        )
+        .unwrap();
+    assert!(resumed.finish_sign_out(EXCHANGE_ISSUER).is_err());
+    resumed.finish_oidc_retirement(EXCHANGE_ISSUER).unwrap();
+    resumed.finish_sign_out(EXCHANGE_ISSUER).unwrap();
+    let replacement = reopen().ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    assert_ne!(replacement.installation_id(), original.installation_id());
+    assert_eq!(
+        reopen().load(OTHER).unwrap().unwrap().installation_id(),
+        other.installation_id()
+    );
+}
+
+#[test]
+fn a_full_legacy_issuer_index_can_seal_without_growing() {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let local = local_exchange_backend(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let store = local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, runner);
+    let owner = local.machine_fingerprint().unwrap();
+    let issuers: BTreeMap<_, _> = (0..32)
+        .map(|team| {
+            (
+                format!("https://auth.kodera.io/realms/team-{team:02}"),
+                false,
+            )
+        })
+        .collect();
+    let issuer = issuers.first_key_value().unwrap().0;
+    store.ensure_issuer(issuer).unwrap();
+    let legacy =
+        serde_json::to_vec(&serde_json::json!({"owner":owner, "issuers":issuers})).unwrap();
+    assert!(legacy.len() > 1540);
+    local.write(EXCHANGE_INDEX_KEY, &owner, &legacy).unwrap();
+
+    assert!(store.seal_sign_out(issuer).unwrap());
+    assert!(store.oidc_retire_pending(issuer).unwrap());
+    let compact = local.read(EXCHANGE_INDEX_KEY, &owner).unwrap().unwrap();
+    assert_eq!(compact.len(), legacy.len() - 4 * issuers.len());
+    let index: serde_json::Value = serde_json::from_slice(&compact).unwrap();
+    for realm in issuers.keys() {
+        assert_eq!(index["issuers"][realm], if realm == issuer { 7 } else { 0 });
+    }
+}
+
+#[test]
+fn issuer_index_reads_legacy_statuses_and_rejects_noncanonical_bits() {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let local = local_exchange_backend(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let store = local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, runner);
+    let owner = local.machine_fingerprint().unwrap();
+    let write = |status| {
+        let raw = serde_json::json!({"owner":owner, "issuers":{(EXCHANGE_ISSUER):status}});
+        local
+            .write(EXCHANGE_INDEX_KEY, &owner, raw.to_string().as_bytes())
+            .unwrap();
+    };
+    for (status, blocked, retire_pending) in [
+        (serde_json::json!(false), false, false),
+        (serde_json::json!(true), true, true),
+        (serde_json::json!(0), false, false),
+        (serde_json::json!(1), true, false),
+        (serde_json::json!(3), true, false),
+        (serde_json::json!(5), true, true),
+        (serde_json::json!(7), true, true),
+        (
+            serde_json::json!({"seal_required":false, "oidc_retire_pending":true}),
+            true,
+            true,
+        ),
+    ] {
+        write(status);
+        assert_eq!(store.blocked(EXCHANGE_ISSUER).unwrap(), blocked);
+        assert_eq!(
+            store.oidc_retire_pending(EXCHANGE_ISSUER).unwrap(),
+            retire_pending
+        );
+    }
+    for status in [2, 4, 6, 8, 255, 256, -1] {
+        write(serde_json::json!(status));
+        assert_eq!(
+            store.oidc_retire_pending(EXCHANGE_ISSUER),
+            Err(KeychainError::BackendFailure)
+        );
+    }
+}
+
+#[test]
+fn sign_out_progress_leaves_near_capacity_sealed_entries_byte_for_byte_unchanged() {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let local = local_exchange_backend(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let reopen = || local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let fingerprint = local.machine_fingerprint().unwrap();
+    let sidecar = format!("kodera:desktop:exchange-signout-cooldown:v1:{EXCHANGE_ISSUER}");
+    let binding = IntentBinding {
+        subject: "alice".into(),
+        server: "chat.example.org".into(),
+        origin: "https://api.chat.example.org".into(),
+        tenant_id: Some(ORG.into()),
+        fallback_device: None,
+    };
+    for (access_len, entry_len) in [(1219, 1585), (1229, 1595)] {
+        let store = reopen();
+        let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+        let id = entry.installation_id();
+        let access = "x".repeat(access_len);
+        store.admit(EXCHANGE_ISSUER, id, &binding).unwrap();
+        store
+            .finish_attempt(EXCHANGE_ISSUER, &binding, false, Some(&access))
+            .unwrap();
+        store.seal_sign_out(EXCHANGE_ISSUER).unwrap();
+        let sealed = local.read(EXCHANGE_ISSUER, &fingerprint).unwrap().unwrap();
+        assert_eq!(sealed.len(), entry_len);
+        for (state, deadline) in [
+            (ReplayState::SignOut, u64::MAX - 2),
+            (ReplayState::RetryAfter(u64::MAX - 1), 0),
+            (ReplayState::Logout, 0),
+            (ReplayState::Logout, u64::MAX),
+        ] {
+            reopen()
+                .update_intent(EXCHANGE_ISSUER, id, &binding, Some((state, deadline)))
+                .unwrap();
+            let latest = reopen().load(EXCHANGE_ISSUER).unwrap().unwrap();
+            let intent = &latest.intents()[0];
+            assert!(intent.state == state);
+            assert_eq!(intent.retry_not_before, deadline);
+            assert_eq!(intent.access(), Some(access.as_str()));
+            let raw = local.read(EXCHANGE_ISSUER, &fingerprint).unwrap().unwrap();
+            assert!(raw.as_slice() == sealed.as_slice());
+        }
+        assert!(local.read(&sidecar, &fingerprint).unwrap().is_some());
+        reopen()
+            .update_intent(EXCHANGE_ISSUER, id, &binding, None)
+            .unwrap();
+        assert!(local.read(&sidecar, &fingerprint).unwrap().is_none());
+        reopen().finish_oidc_retirement(EXCHANGE_ISSUER).unwrap();
+        reopen().finish_sign_out(EXCHANGE_ISSUER).unwrap();
+        assert!(reopen().load(EXCHANGE_ISSUER).unwrap().is_none());
+    }
+}
+
+#[test]
+fn sign_out_progress_merges_legacy_deadlines_and_finishes_after_interrupted_cleanup() {
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let local = local_exchange_backend(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let reopen = || local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, runner.clone());
+    let fingerprint = local.machine_fingerprint().unwrap();
+    let sidecar = format!("kodera:desktop:exchange-signout-cooldown:v1:{EXCHANGE_ISSUER}");
+    let binding = IntentBinding {
+        subject: "alice".into(),
+        server: "chat.example.org".into(),
+        origin: "https://api.chat.example.org".into(),
+        tenant_id: None,
+        fallback_device: None,
+    };
+    let store = reopen();
+    let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    let id = entry.installation_id();
+    store.admit(EXCHANGE_ISSUER, id, &binding).unwrap();
+    store.seal_sign_out(EXCHANGE_ISSUER).unwrap();
+    let raw = local.read(EXCHANGE_ISSUER, &fingerprint).unwrap().unwrap();
+    let mut legacy: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    legacy["admissions"][0]["r"] = serde_json::json!({"retry_after":340});
+    legacy["admissions"][0]["retry_not_before"] = serde_json::json!(220);
+    local
+        .write(EXCHANGE_ISSUER, &fingerprint, legacy.to_string().as_bytes())
+        .unwrap();
+
+    for (step, cooldown, expected_step, expected_cooldown) in
+        [(300, 240, 340, 240), (360, 200, 360, 220)]
+    {
+        store
+            .update_intent(
+                EXCHANGE_ISSUER,
+                id,
+                &binding,
+                Some((ReplayState::RetryAfter(step), cooldown)),
+            )
+            .unwrap();
+        let reopened = reopen().load(EXCHANGE_ISSUER).unwrap().unwrap();
+        assert!(reopened.intents()[0].state == ReplayState::RetryAfter(expected_step));
+        assert_eq!(reopened.intents()[0].retry_not_before, expected_cooldown);
+    }
+
+    let orphan = local.read(&sidecar, &fingerprint).unwrap().unwrap();
+    store
+        .update_intent(EXCHANGE_ISSUER, id, &binding, None)
+        .unwrap();
+    local.write(&sidecar, &fingerprint, &orphan).unwrap();
+    store.finish_oidc_retirement(EXCHANGE_ISSUER).unwrap();
+    reopen().finish_sign_out(EXCHANGE_ISSUER).unwrap();
+    assert!(local.read(&sidecar, &fingerprint).unwrap().is_none());
+}
+
+#[test]
+fn rotation_keeps_retired_admissions_bound_to_their_installations() {
+    let (reopen, _) = test_exchange_store_fixture();
+    let store = reopen();
+    let original = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
+    let binding = IntentBinding {
+        subject: "alice".into(),
+        server: "chat.example.org".into(),
+        origin: "https://api.chat.example.org".into(),
+        tenant_id: None,
+        fallback_device: None,
+    };
+    assert!(store
+        .admit(EXCHANGE_ISSUER, original.installation_id(), &binding)
+        .unwrap());
+    assert!(store.seal_sign_out(EXCHANGE_ISSUER).unwrap());
+    let second = store.rotate_issuer(EXCHANGE_ISSUER).unwrap();
+    let latest = store.rotate_issuer(EXCHANGE_ISSUER).unwrap();
+    assert_ne!(original.installation_id(), second.installation_id());
+    assert_ne!(second.installation_id(), latest.installation_id());
+    assert!(reopen().blocked(EXCHANGE_ISSUER).unwrap());
+    assert!(store
+        .admit(EXCHANGE_ISSUER, latest.installation_id(), &binding)
+        .is_err());
+    assert!(store.oidc_retire_pending(EXCHANGE_ISSUER).unwrap());
+    let intents: Vec<_> = latest.sign_out_intents().collect();
+    assert_eq!(intents.len(), 1);
+    assert_eq!(intents[0].0, original.installation_id());
+
+    store.resume_sign_out(EXCHANGE_ISSUER).unwrap();
+    store.finish_oidc_retirement(EXCHANGE_ISSUER).unwrap();
+    store
+        .update_intent(EXCHANGE_ISSUER, original.installation_id(), &binding, None)
+        .unwrap();
+    store.finish_sign_out(EXCHANGE_ISSUER).unwrap();
+    let reopened = reopen();
+    assert!(!reopened.blocked(EXCHANGE_ISSUER).unwrap());
+    assert_eq!(
+        reopened
+            .load(EXCHANGE_ISSUER)
+            .unwrap()
+            .unwrap()
+            .installation_id(),
+        latest.installation_id()
+    );
+    assert!(reopened
+        .admit(EXCHANGE_ISSUER, latest.installation_id(), &binding)
+        .unwrap());
+}
+
+#[test]
+fn fallback_refresh_rotates_the_durable_access_used_for_offline_sign_out() {
+    let store = test_exchange_store();
+    let binding = IntentBinding {
+        subject: "alice".into(),
+        server: "chat.example.org".into(),
+        origin: "https://api.chat.example.org".into(),
+        tenant_id: None,
+        fallback_device: Some("DESKTOP".into()),
+    };
+    let mut record = MatrixSignOutIntent::new(binding.clone(), ReplayState::Logout);
+    record.set_access("fallback_access_fixture").unwrap();
+    record.set_refresh("fallback_refresh_fixture").unwrap();
+    store.remember_fallback(EXCHANGE_ISSUER, record).unwrap();
+
+    let mut record = store
+        .load_fallback(EXCHANGE_ISSUER, &binding)
+        .unwrap()
+        .unwrap();
+    record.set_access("fallback_access_successor").unwrap();
+    store.remember_fallback(EXCHANGE_ISSUER, record).unwrap();
+    store.seal_sign_out(EXCHANGE_ISSUER).unwrap();
+    assert!(store
+        .load_fallback(EXCHANGE_ISSUER, &binding)
+        .unwrap()
+        .is_none());
+    let sealed = store.load(EXCHANGE_ISSUER).unwrap().unwrap();
+    assert!(sealed.intents()[0].state == ReplayState::Logout);
+    assert_eq!(
+        sealed.intents()[0].access(),
+        Some("fallback_access_successor")
+    );
+    assert!(sealed.intents()[0].refresh().is_none());
 }

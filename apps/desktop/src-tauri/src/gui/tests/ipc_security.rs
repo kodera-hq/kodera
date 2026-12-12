@@ -1245,7 +1245,7 @@ mod native_auth {
     }
 
     #[test]
-    fn scoped_clear_fences_only_its_grant_and_invalid_clears_do_not_cancel_requests() {
+    fn scoped_clear_fences_only_its_grant_and_invalid_clears_preserve_oidc_requests() {
         use std::sync::atomic::Ordering;
         let origin_a = "https://auth.kodera.io";
         let origin_b = "https://alternate.example.org";
@@ -1374,7 +1374,7 @@ mod native_auth {
             }
             assert_eq!(bridge.native_oidc.epoch.load(Ordering::SeqCst), 0);
             assert_eq!(bridge.native_oidc.revision.load(Ordering::SeqCst), 0);
-            assert_eq!(bridge.core_requests.epoch(), core_epoch);
+            assert_eq!(bridge.core_requests.epoch() != core_epoch, error.is_none());
             // Exercise both dispatch cancellation and a refresh that starts after dispatch,
             // with the same epoch and old grant, before the clear worker deletes it.
             let refresh_first = same_slot && !clear_before_read;
@@ -2170,7 +2170,52 @@ mod native_core_api {
     }
 
     #[test]
-    fn sign_out_retires_reserved_core_workers_and_fences_late_replies() {
+    fn scoped_and_global_sign_out_retire_reserved_core_workers() {
+        for issuer in [None, Some("https://auth.kodera.io")] {
+            let mut bridge = DesktopWebViewBridge::new(false, None);
+            bridge.document_capability = Some("c".repeat(64));
+            let origin = format!("{INTERNAL_ASSET_ORIGIN}/");
+            let mut reserved = None;
+            bridge
+                .handle_ipc_request_with_native_dispatch(
+                    &origin,
+                    &frame(
+                        "desktop_core_api_request",
+                        &payload("https://api.kodera.io/api/v1/me"),
+                    ),
+                    |task| {
+                        reserved = Some(task);
+                        WebViewIpcOutcome {
+                            eval_scripts: vec![],
+                            window_action: None,
+                        }
+                    },
+                )
+                .unwrap();
+            let epoch = bridge.core_requests.epoch();
+            let mut clear = json!({"command":"desktop_oidc_clear_session","realm":"community"});
+            if let Some(issuer) = issuer {
+                clear["issuer_origin"] = json!(issuer);
+            }
+            bridge
+                .handle_ipc_request_with_native_dispatch(
+                    &origin,
+                    &frame("desktop_oidc_clear_session", &clear),
+                    |_| WebViewIpcOutcome {
+                        eval_scripts: vec![],
+                        window_action: None,
+                    },
+                )
+                .unwrap();
+            assert_ne!(epoch, bridge.core_requests.epoch());
+            assert!(reserved.unwrap().run().eval_scripts.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_rejected_sign_out_leaves_a_reserved_core_worker_current() {
+        use super::super::super::ipc_bridge::NativeIpcTask;
+
         let mut bridge = DesktopWebViewBridge::new(false, None);
         bridge.document_capability = Some("c".repeat(64));
         let origin = format!("{INTERNAL_ASSET_ORIGIN}/");
@@ -2191,22 +2236,14 @@ mod native_core_api {
                 },
             )
             .unwrap();
-        let epoch = bridge.core_requests.epoch();
-        bridge
-            .handle_ipc_request_with_native_dispatch(
-                &origin,
-                &frame(
-                    "desktop_oidc_clear_session",
-                    &json!({"command":"desktop_oidc_clear_session","realm":"community"}),
-                ),
-                |_| WebViewIpcOutcome {
-                    eval_scripts: vec![],
-                    window_action: None,
-                },
-            )
+        let command = "desktop_oidc_clear_session";
+        let invalid =
+            json!({"command":command,"realm":"bad/realm","issuer_origin":"https://auth.kodera.io"});
+        let result = bridge
+            .handle_ipc_request(&origin, &frame(command, &invalid))
             .unwrap();
-        assert_ne!(epoch, bridge.core_requests.epoch());
-        assert!(reserved.unwrap().run().eval_scripts.is_empty());
+        assert!(result.eval_scripts[0].contains("oidc_invalid_args"));
+        assert!(matches!(reserved, Some(NativeIpcTask::Core { guard, .. }) if guard.is_current()));
     }
 
     #[test]
@@ -2464,8 +2501,19 @@ mod native_core_api {
 }
 
 #[test]
-fn messaging_exchange_requires_current_internal_document_authority_and_a_worker() {
-    let command = "desktop_matrix_exchange_session";
+fn messaging_lifecycle_requires_current_internal_document_authority_and_a_worker() {
+    for command in [
+        "desktop_matrix_exchange_session",
+        "desktop_matrix_refresh_fallback",
+        "desktop_matrix_remember_fallback",
+        "desktop_matrix_sign_out_retry",
+        "desktop_matrix_sign_out_status",
+    ] {
+        check_messaging_command_authority(command);
+    }
+}
+
+fn check_messaging_command_authority(command: &str) {
     for dev in [false, true] {
         let mut bridge = DesktopWebViewBridge::new(dev, None);
         bridge.begin_document(7);
@@ -2514,7 +2562,12 @@ fn messaging_exchange_requires_current_internal_document_authority_and_a_worker(
             .unwrap();
         assert!(outcome.eval_scripts.is_empty());
         let outcome = task.unwrap().run();
-        assert!(outcome.eval_scripts[0].contains("disabled"));
+        let expected = if command.starts_with("desktop_matrix_sign_out_") {
+            r#""pending":false"#
+        } else {
+            "matrix_invalid_args"
+        };
+        assert!(outcome.eval_scripts[0].contains(expected));
         assert!(outcome.window_action.is_none());
         bridge.document_capability = None;
         assert_eq!(

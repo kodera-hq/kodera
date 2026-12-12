@@ -645,6 +645,7 @@
   "console.invoices.summary.loading-address": "Chargement de l’adresse de facturation",
   "console.invoices.summary.title-address": "Adresse de facturation",
   "console.invoices.summary.title-payment": "Moyens de paiement",
+  "console.login._.sign-out-finishing": "Déconnexion en cours pour tous les espaces liés à cette connexion.",
   "console.login.handoff.a11y-redirecting": "Redirection en cours.",
   "console.login.handoff.action-continue": "Continuer",
   "console.login.handoff.android-return-failed": "La connexion n’a pas abouti dans Kodera. Fermez cet onglet, revenez dans l’application Kodera et réessayez. Si vous n’avez pas annulé la connexion, vérifiez que Kodera peut ouvrir les liens compatibles dans les réglages de l’appareil.",

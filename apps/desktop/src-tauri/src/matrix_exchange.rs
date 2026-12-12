@@ -1,7 +1,7 @@
 //! Host-owned messaging sessions. The release gate precedes all credential and storage work.
 use crate::keychain::{
-    canonical_exchange_issuer, valid_homeserver_origin, ExchangeMatrixSession, IssuerExchangeStore,
-    KeychainError,
+    canonical_exchange_issuer, valid_homeserver_origin, ExchangeMatrixSession, IntentBinding,
+    IssuerExchangeStore, KeychainError,
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -10,7 +10,9 @@ use std::{
 };
 use zeroize::Zeroizing;
 
-pub const MATRIX_SESSION_EXCHANGE_COMPILED_ON: bool = false;
+pub(crate) mod sign_out;
+
+pub const MATRIX_SESSION_EXCHANGE_COMPILED_ON: bool = true;
 const PATH: &str = "/_kodera/matrix/session";
 const MAX_RESPONSE: usize = 32 * 1024;
 type Result<T> = std::result::Result<T, &'static str>;
@@ -31,6 +33,23 @@ pub(crate) struct Response {
 pub(crate) trait Runtime {
     fn fresh_id(&self, subject: &str) -> Result<Zeroizing<String>>;
     fn post(&self, url: &str, bearer: Option<&str>, body: &str) -> Result<Response>;
+    fn reserve_issuer(&self) -> Result<impl Drop>;
+
+    fn fresh_exchange_id(&self, request: &Request<'_>) -> Result<Option<Zeroizing<String>>> {
+        self.fresh_id(request.subject).map(Some)
+    }
+    fn post_exchange(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: &str,
+        before_send: impl FnOnce() -> Result<()>,
+        received_access: impl FnOnce(&str),
+    ) -> Result<Response> {
+        let _ = received_access;
+        before_send()?;
+        self.post(url, Some(bearer), body)
+    }
     fn wait(&self, seconds: u64, jitter: bool) -> Result<()>;
     fn current(&self) -> bool;
     fn check_cooldown(&self) -> Result<()>;
@@ -41,10 +60,47 @@ pub(crate) trait Runtime {
 pub(crate) trait Store {
     fn installation(&self, issuer: &str) -> Result<Zeroizing<String>>;
     fn persist(&self, issuer: &str, session: ExchangeMatrixSession) -> Result<()>;
+    fn admit(&self, _: &str, _: &str, _: &IntentBinding) -> Result<bool> {
+        Ok(false)
+    }
+    fn finish_attempt(&self, _: &str, _: &IntentBinding, _: bool, _: Option<&str>) -> Result<()> {
+        Ok(())
+    }
+    fn complete_exchange(
+        &self,
+        issuer: &str,
+        _: &IntentBinding,
+        session: ExchangeMatrixSession,
+    ) -> Result<()> {
+        self.persist(issuer, session)
+    }
     fn existing_device(&self, issuer: &str, server: &str, user: &str) -> Result<Option<String>>;
     fn delete(&self, issuer: &str, server: &str, user: &str) -> Result<()>;
 }
 impl Store for IssuerExchangeStore {
+    fn admit(&self, issuer: &str, installation: &str, binding: &IntentBinding) -> Result<bool> {
+        self.admit(issuer, installation, binding)
+            .map_err(|_| "matrix_storage")
+    }
+    fn finish_attempt(
+        &self,
+        issuer: &str,
+        binding: &IntentBinding,
+        remove: bool,
+        access: Option<&str>,
+    ) -> Result<()> {
+        self.finish_attempt(issuer, binding, remove, access)
+            .map_err(|_| "matrix_storage")
+    }
+    fn complete_exchange(
+        &self,
+        issuer: &str,
+        binding: &IntentBinding,
+        session: ExchangeMatrixSession,
+    ) -> Result<()> {
+        self.complete_exchange(issuer, binding, session)
+            .map_err(|_| "matrix_storage")
+    }
     fn existing_device(&self, issuer: &str, server: &str, user: &str) -> Result<Option<String>> {
         Ok(self
             .load(issuer)
@@ -65,7 +121,7 @@ impl Store for IssuerExchangeStore {
             .map_err(|_| "matrix_storage")
     }
     fn delete(&self, issuer: &str, server: &str, user: &str) -> Result<()> {
-        self.delete_session(issuer, server, user)
+        self.archive_ended_session(issuer, server, user)
             .map_err(|_| "matrix_storage")
     }
 }
@@ -457,7 +513,7 @@ fn retry_wait(
 ) -> Result<()> {
     runtime.hold(seconds, problem)?;
     let bound = seconds.saturating_mul(if jitter { 1200 } else { 1000 });
-    if spent.saturating_add(bound) > 75_000 {
+    if spent.saturating_add(bound) > 130_000 {
         return Err(problem);
     }
     *spent += bound;
@@ -466,6 +522,13 @@ fn retry_wait(
 fn secret_valid(raw: &str) -> bool {
     !raw.is_empty() && raw.len() <= 8192 && raw.bytes().all(|b| (0x21..=0x7e).contains(&b))
 }
+fn non_issuing_status(status: u16) -> bool {
+    matches!(
+        status,
+        400 | 401 | 403 | 404 | 405 | 409 | 410 | 413 | 415 | 422 | 431
+    )
+}
+
 fn device_valid(raw: &str) -> bool {
     raw.len() == 29
         && raw.starts_with("KDR")
@@ -529,11 +592,22 @@ fn revoke(runtime: &impl Runtime, origin: &str, access: Option<&str>) {
     }
 }
 
+pub(crate) fn unix_time() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
+
+pub(crate) const REEXCHANGE_AGE: u64 = 20 * 3600;
+
 pub(crate) struct Request<'a> {
     pub url: Option<&'a str>,
     pub server: &'a str,
     pub issuer: &'a str,
     pub subject: &'a str,
+    pub tenant_id: Option<&'a str>,
+    pub renewal_of: Option<&'a str>,
 }
 
 pub(crate) fn exchange_with_gate(
@@ -554,7 +628,24 @@ pub(crate) fn exchange_with_gate(
     let issuer = canonical_exchange_issuer(request.issuer).map_err(|_| "matrix_invalid_args")?;
     let user = format!("@{}:{}", request.subject, request.server);
     runtime.check_cooldown()?;
-    let installation = store.installation(&issuer)?;
+    let installation = {
+        let _issuer = runtime.reserve_issuer()?;
+        let installation = store.installation(&issuer)?;
+        if request
+            .renewal_of
+            .is_some_and(|expected| expected != installation.as_str())
+        {
+            return Err("matrix_cancelled");
+        }
+        installation
+    };
+    let binding = IntentBinding {
+        subject: request.subject.into(),
+        server: request.server.into(),
+        origin: origin.clone(),
+        tenant_id: request.tenant_id.map(str::to_owned),
+        fallback_device: None,
+    };
     let mut spent = 0;
     let body = Zeroizing::new(format!(
         "{{\"installation_id\":\"{}\",\"role\":\"app\",\"initial_device_display_name\":\"Kodera Desktop\"}}", installation.as_str()));
@@ -564,25 +655,71 @@ pub(crate) fn exchange_with_gate(
         if !runtime.current() {
             return Err("matrix_cancelled");
         }
-        let id = runtime.fresh_id(request.subject)?;
+        let issuer_guard = runtime.reserve_issuer()?;
+        let Some(id) = runtime.fresh_exchange_id(request)? else {
+            return Ok(Outcome::Unavailable);
+        };
         if !secret_valid(&id) {
             return Err("matrix_unauthenticated");
         }
-        let response = runtime.post(request.url.unwrap(), Some(&id), &body);
+        let mut admission = None;
+        let mut sent = false;
+        let response = runtime.post_exchange(
+            request.url.expect("validated exchange address"),
+            &id,
+            &body,
+            || {
+                if !runtime.current() {
+                    return Err("matrix_cancelled");
+                }
+                admission = Some(store.admit(&issuer, &installation, &binding)?);
+                if !runtime.current() {
+                    return Err("matrix_cancelled");
+                }
+                sent = true;
+                Ok(())
+            },
+            |access| {
+                // A failed transfer can still contain an issued credential.
+                let _ = store.finish_attempt(&issuer, &binding, false, Some(access));
+            },
+        );
         drop(id);
+        if let Some(created) = admission {
+            let remove = created
+                && (!sent
+                    || response
+                        .as_ref()
+                        .is_ok_and(|reply| non_issuing_status(reply.status)));
+            let access = response
+                .as_ref()
+                .ok()
+                .filter(|reply| reply.status == 200)
+                .and_then(|reply| issued_access(&reply.body));
+            store.finish_attempt(
+                &issuer,
+                &binding,
+                remove,
+                access.as_ref().map(|secret| secret.as_str()),
+            )?;
+        }
         let response = response?;
+        if response.status != 200 {
+            drop(issuer_guard);
+        }
         if let Some(seconds) = response
             .retry_after
             .filter(|seconds| response.status != 200 && *seconds > 75)
         {
-            runtime.hold(
-                seconds,
-                if response.status == 429 {
-                    "matrix_rate_limited"
-                } else {
-                    "matrix_retry_later"
-                },
-            )?;
+            let problem = if response.status == 429 {
+                "matrix_rate_limited"
+            } else {
+                "matrix_retry_later"
+            };
+            runtime.hold(seconds, problem)?;
+            if matches!(response.status, 409 | 429 | 502..=504) {
+                return Err(problem);
+            }
         }
         if !matches!(response.status, 502..=504) {
             unavailable = 0;
@@ -614,7 +751,7 @@ pub(crate) fn exchange_with_gate(
                     if !runtime.current() {
                         return Err("matrix_cancelled");
                     }
-                    let stored = ExchangeMatrixSession::new(
+                    let mut stored = ExchangeMatrixSession::new(
                         request.server,
                         &origin,
                         &session.user_id,
@@ -630,7 +767,8 @@ pub(crate) fn exchange_with_gate(
                     {
                         return Err("matrix_protocol");
                     }
-                    store.persist(&issuer, stored)?;
+                    stored.bind_exchange(request.tenant_id, unix_time());
+                    store.complete_exchange(&issuer, &binding, stored)?;
                     runtime.clear_cooldown()?;
                     Ok(Outcome::Ready(Bootstrap {
                         base_url: origin.clone(),
@@ -639,7 +777,7 @@ pub(crate) fn exchange_with_gate(
                         access_token: session.access_token,
                     }))
                 })();
-                if validated.is_err() {
+                if matches!(validated, Err("matrix_protocol" | "matrix_other_person")) {
                     revoke(runtime, &origin, access.as_deref().map(String::as_str));
                 }
                 return validated;
@@ -668,7 +806,7 @@ pub(crate) fn exchange_with_gate(
                     response
                         .retry_after
                         .unwrap_or(15)
-                        .max(15 << (unavailable - 1)),
+                        .max((15u64 << (unavailable - 1)).min(60)),
                     true,
                     &mut spent,
                     "matrix_retry_later",
@@ -702,6 +840,49 @@ pub(crate) fn exchange_with_gate(
     Err("matrix_retry_later")
 }
 
+pub(crate) fn post_refresh(
+    runtime: &impl Runtime,
+    origin: &str,
+    refresh: &str,
+) -> Result<Response> {
+    let mut body = Zeroizing::new(vec![0; 16384]);
+    let length = {
+        let mut writer = std::io::Cursor::new(body.as_mut_slice());
+        serde_json::to_writer(
+            &mut writer,
+            &std::collections::BTreeMap::from([("refresh_token", refresh)]),
+        )
+        .map_err(|_| "matrix_protocol")?;
+        writer.position() as usize
+    };
+    body.truncate(length);
+    runtime.post(
+        &format!("{origin}/_matrix/client/v3/refresh"),
+        None,
+        std::str::from_utf8(&body).map_err(|_| "matrix_protocol")?,
+    )
+}
+
+pub(crate) fn rotated_tokens(
+    response: &Response,
+) -> Result<(Zeroizing<String>, Option<Zeroizing<String>>)> {
+    if response.oversized || response.body.len() > MAX_RESPONSE {
+        return Err("matrix_protocol");
+    }
+    let next = SessionFields::parse(&response.body, true)?;
+    let access = next.access_token.ok_or("matrix_protocol")?;
+    if !secret_valid(&access)
+        || next
+            .refresh_token
+            .as_ref()
+            .is_some_and(|token| !secret_valid(token))
+        || next.expires_in_ms == Some(0)
+    {
+        return Err("matrix_protocol");
+    }
+    Ok((access, next.refresh_token))
+}
+
 /// The host is the sole owner of the refresh chain. A refused chain re-exchanges silently.
 pub(crate) fn refresh_with_gate(
     enabled: bool,
@@ -717,9 +898,7 @@ pub(crate) fn refresh_with_gate(
         .url
         .and_then(|url| exchange_origin(url, request.server))
         .ok_or("matrix_invalid_args")?;
-    if !runtime.current() {
-        return Err("matrix_cancelled");
-    }
+    let issuer_guard = runtime.reserve_issuer()?;
     let user = format!("@{}:{}", request.subject, request.server);
     let Some(entry) = store.load(request.issuer).map_err(|error| {
         if error == KeychainError::InvalidHomeserverDomain {
@@ -729,34 +908,23 @@ pub(crate) fn refresh_with_gate(
         }
     })?
     else {
+        drop(issuer_guard);
         return exchange_with_gate(enabled, request, runtime, store);
     };
     let Some(session) = entry.session(request.server, &user) else {
+        drop(issuer_guard);
         return exchange_with_gate(enabled, request, runtime, store);
     };
     if session.homeserver_origin() != Some(origin.as_str()) {
         return Err("matrix_protocol");
     }
-    let mut body = Zeroizing::new(vec![0; 16384]);
-    let length = {
-        let mut writer = std::io::Cursor::new(body.as_mut_slice());
-        serde_json::to_writer(
-            &mut writer,
-            &std::collections::BTreeMap::from([(
-                "refresh_token",
-                session.refresh_token().expose_for_keychain_write(),
-            )]),
-        )
-        .map_err(|_| "matrix_protocol")?;
-        writer.position() as usize
-    };
-    body.truncate(length);
-    let response = runtime.post(
-        &format!("{origin}/_matrix/client/v3/refresh"),
-        None,
-        std::str::from_utf8(&body).map_err(|_| "matrix_protocol")?,
+    let response = post_refresh(
+        runtime,
+        &origin,
+        session.refresh_token().expose_for_keychain_write(),
     )?;
     if matches!(response.status, 401 | 403) {
+        drop(issuer_guard);
         return exchange_with_gate(enabled, request, runtime, store);
     }
     if response.status == 429 {
@@ -774,23 +942,12 @@ pub(crate) fn refresh_with_gate(
     }
     let access = issued_access(&response.body);
     let result = (|| {
-        if response.oversized || response.body.len() > MAX_RESPONSE {
-            return Err("matrix_protocol");
-        }
-        let next = SessionFields::parse(&response.body, true)?;
-        let access_token = next.access_token.ok_or("matrix_protocol")?;
-        let refresh = next
-            .refresh_token
-            .as_ref()
-            .map(|value| value.as_str())
-            .unwrap_or(session.refresh_token().expose_for_keychain_write());
-        if !secret_valid(&access_token) || !secret_valid(refresh) || next.expires_in_ms == Some(0) {
-            return Err("matrix_protocol");
-        }
-        if !runtime.current() {
-            return Err("matrix_cancelled");
-        }
-        let next_session = ExchangeMatrixSession::new(
+        let (access_token, refresh_token) = rotated_tokens(&response)?;
+        let refresh = refresh_token.as_ref().map_or_else(
+            || session.refresh_token().expose_for_keychain_write(),
+            |token| token.as_str(),
+        );
+        let mut next_session = ExchangeMatrixSession::new(
             request.server,
             &origin,
             &user,
@@ -800,7 +957,11 @@ pub(crate) fn refresh_with_gate(
             refresh,
         )
         .map_err(|_| "matrix_protocol")?;
+        next_session.bind_exchange(session.tenant_id(), session.exchanged_at());
         store.persist(request.issuer, next_session)?;
+        if !runtime.current() {
+            return Err("matrix_cancelled");
+        }
         runtime.clear_cooldown()?;
         Ok(Outcome::Ready(Bootstrap {
             base_url: origin.clone(),
@@ -809,7 +970,7 @@ pub(crate) fn refresh_with_gate(
             access_token,
         }))
     })();
-    if result.is_err() {
+    if matches!(result, Err("matrix_protocol")) {
         revoke(runtime, &origin, access.as_deref().map(String::as_str));
     }
     result
@@ -886,9 +1047,39 @@ pub(crate) mod http {
         out.push('"');
     }
     pub(crate) fn post(url: &str, bearer: Option<&str>, body: &str) -> Result<Response> {
+        transfer(
+            url,
+            bearer,
+            Some(body),
+            || Ok(()),
+            |access| {
+                let origin = url
+                    .strip_suffix(PATH)
+                    .or_else(|| url.strip_suffix("/_matrix/client/v3/refresh"));
+                if let Some(origin) = origin {
+                    let _ = post(
+                        &format!("{origin}/_matrix/client/v3/logout"),
+                        Some(access),
+                        "{}",
+                    );
+                }
+            },
+        )
+    }
+
+    pub(crate) fn get(url: &str, bearer: &str) -> Result<Response> {
+        transfer(url, Some(bearer), None, || Ok(()), |_| {})
+    }
+
+    pub(crate) fn transfer(
+        url: &str,
+        bearer: Option<&str>,
+        body: Option<&str>,
+        before_send: impl FnOnce() -> Result<()>,
+        on_failure: impl FnOnce(&str),
+    ) -> Result<Response> {
         if bearer.is_some_and(|value| !secret_valid(value))
-            || body.len() > 16384
-            || body.contains(['\n', '\r', '\0'])
+            || body.is_some_and(|body| body.len() > 16384 || body.contains(['\n', '\r', '\0']))
         {
             return Err("matrix_protocol");
         }
@@ -896,7 +1087,10 @@ pub(crate) mod http {
         let mut config = Zeroizing::new(String::with_capacity(65536));
         config.push_str("url = ");
         quote(&mut config, url);
-        config.push_str("\nrequest = \"POST\"\nheader = \"Content-Type: application/json\"\n");
+        config.push('\n');
+        if body.is_some() {
+            config.push_str("request = \"POST\"\nheader = \"Content-Type: application/json\"\n");
+        }
         if let Some(bearer) = bearer {
             config.push_str("header = \"Authorization: Bearer ");
             for c in bearer.chars() {
@@ -907,9 +1101,11 @@ pub(crate) mod http {
             }
             config.push_str("\"\n");
         }
-        config.push_str("data-binary = ");
-        quote(&mut config, body);
-        config.push('\n');
+        if let Some(body) = body {
+            config.push_str("data-binary = ");
+            quote(&mut config, body);
+            config.push('\n');
+        }
         let mut child = command()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -917,6 +1113,7 @@ pub(crate) mod http {
             .spawn()
             .map_err(|_| "matrix_unreachable")?;
         let result = (|| {
+            before_send()?;
             child
                 .stdin
                 .take()
@@ -954,18 +1151,7 @@ pub(crate) mod http {
                 &raw,
                 status.success() && !read_failed,
                 length > CAP,
-                |access| {
-                    let origin = url
-                        .strip_suffix(PATH)
-                        .or_else(|| url.strip_suffix("/_matrix/client/v3/refresh"));
-                    if let Some(origin) = origin {
-                        let _ = post(
-                            &format!("{origin}/_matrix/client/v3/logout"),
-                            Some(access),
-                            "{}",
-                        );
-                    }
-                },
+                on_failure,
             )
         })();
         let _ = child.kill();
@@ -981,9 +1167,12 @@ pub(crate) mod http {
         let response = parse_response(raw, overflow);
         if !success && !overflow {
             if let Ok(response) = &response {
-                if response.status == 429 {
+                // These headers still guide fallback or backoff when the body was truncated.
+                // Admission retention is classified separately.
+                if non_issuing_status(response.status) || matches!(response.status, 300..=399 | 429)
+                {
                     return Ok(Response {
-                        status: 429,
+                        status: response.status,
                         retry_after: response.retry_after,
                         body: Zeroizing::new(Vec::new()),
                         oversized: true,
@@ -1043,6 +1232,10 @@ mod tests {
     use std::{
         cell::{Cell, RefCell},
         collections::VecDeque,
+        sync::{
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
     };
     const SERVER: &str = "chat.example.org";
     const URL: &str = "https://api.chat.example.org/_kodera/matrix/session";
@@ -1056,6 +1249,8 @@ mod tests {
             issuer: ISSUER,
             server: SERVER,
             subject: SUBJECT,
+            tenant_id: None,
+            renewal_of: None,
         }
     }
     fn success() -> String {
@@ -1074,8 +1269,14 @@ mod tests {
     type PostedRequest = (String, Zeroizing<String>, Zeroizing<String>);
     #[derive(Default)]
     struct Fake {
+        reservation: Arc<Mutex<()>>,
+        before_reserve: Option<Box<dyn Fn()>>,
+        advertised: Option<Arc<AtomicBool>>,
         responses: RefCell<VecDeque<Response>>,
         issued: Cell<usize>,
+        checks: Cell<usize>,
+        cancel_at: Cell<Option<usize>>,
+        withdraw_after: Cell<Option<usize>>,
         posts: RefCell<Vec<PostedRequest>>,
         waits: RefCell<Vec<(u64, bool)>>,
         persisted: RefCell<Vec<ExchangeMatrixSession>>,
@@ -1110,6 +1311,13 @@ mod tests {
         }
     }
     impl Runtime for Fake {
+        fn reserve_issuer(&self) -> Result<impl Drop> {
+            if let Some(before) = &self.before_reserve {
+                before();
+            }
+            self.reservation.lock().map_err(|_| "matrix_storage")
+        }
+
         fn clear_cooldown(&self) -> Result<()> {
             self.coordinator.clear(&self.key(), (0, 0))
         }
@@ -1125,6 +1333,15 @@ mod tests {
             let n = self.issued.get() + 1;
             self.issued.set(n);
             Ok(Zeroizing::new(format!("one_shot_id_fixture_{n}")))
+        }
+        fn fresh_exchange_id(&self, request: &Request<'_>) -> Result<Option<Zeroizing<String>>> {
+            let id = self.fresh_id(request.subject)?;
+            Ok((self.withdraw_after.get() != Some(self.issued.get())
+                && self
+                    .advertised
+                    .as_ref()
+                    .is_none_or(|value| value.load(Ordering::SeqCst)))
+            .then_some(id))
         }
         fn post(&self, url: &str, bearer: Option<&str>, body: &str) -> Result<Response> {
             self.posts.borrow_mut().push((
@@ -1146,7 +1363,11 @@ mod tests {
             Ok(())
         }
         fn current(&self) -> bool {
-            true
+            let check = self.checks.get() + 1;
+            self.checks.set(check);
+            self.cancel_at
+                .get()
+                .is_none_or(|cancelled| check < cancelled)
         }
     }
     impl Store for Fake {
@@ -1177,16 +1398,170 @@ mod tests {
         }
     }
     #[test]
+    fn only_a_send_with_an_unknown_outcome_survives_definite_refusals() {
+        for status in [400, 401, 403, 404, 405, 409, 410, 413, 415, 422, 431] {
+            let store = crate::keychain::test_exchange_store();
+            let fake = Fake::statuses(&[status, status]);
+            let _ = exchange_with_gate(true, &request(), &fake, &store);
+            assert!(store.seal_sign_out(ISSUER).unwrap(), "{status}");
+            assert!(
+                store.load(ISSUER).unwrap().unwrap().intents().is_empty(),
+                "{status}"
+            );
+        }
+        for status in [302, 429] {
+            let store = crate::keychain::test_exchange_store();
+            let fake = Fake::statuses(&[status]);
+            if status == 429 {
+                fake.responses.borrow_mut()[0].retry_after = Some(120);
+            }
+            let result = exchange_with_gate(true, &request(), &fake, &store);
+            if status == 429 {
+                assert!(matches!(result, Err("matrix_rate_limited")));
+            }
+            assert_eq!(fake.posts.borrow().len(), 1);
+            assert!(store.seal_sign_out(ISSUER).unwrap(), "{status}");
+            assert_eq!(
+                store.load(ISSUER).unwrap().unwrap().intents().len(),
+                1,
+                "{status}"
+            );
+        }
+        let store = crate::keychain::test_exchange_store();
+        let fake = Fake::statuses(&[503, 401, 401]);
+        assert!(matches!(
+            exchange_with_gate(true, &request(), &fake, &store),
+            Err("matrix_unauthenticated")
+        ));
+        assert!(store.seal_sign_out(ISSUER).unwrap());
+        let sealed = store.load(ISSUER).unwrap().unwrap();
+        assert_eq!(sealed.intents().len(), 1);
+        assert_eq!(sealed.intents()[0].binding.subject, SUBJECT);
+        assert_eq!(
+            sealed.intents()[0].binding.origin,
+            "https://api.chat.example.org"
+        );
+        assert!(sealed.intents()[0].access().is_none());
+    }
+
+    #[test]
+    fn waiting_exchange_checks_core_after_reserving_its_issuer() {
+        let reservation = Arc::new(Mutex::new(()));
+        let advertised = Arc::new(AtomicBool::new(true));
+        let (ready, waiting) = mpsc::channel();
+        let (start, proceed) = mpsc::channel();
+        let (contended, observed) = mpsc::channel();
+        let worker_reservation = reservation.clone();
+        let worker_advertised = advertised.clone();
+        let worker = std::thread::spawn(move || {
+            let calls = Cell::new(0);
+            let observed_reservation = worker_reservation.clone();
+            let fake = Fake {
+                reservation: worker_reservation,
+                advertised: Some(worker_advertised),
+                before_reserve: Some(Box::new(move || {
+                    if calls.replace(calls.get() + 1) == 1 {
+                        ready.send(()).unwrap();
+                        proceed.recv_timeout(Duration::from_secs(3)).unwrap();
+                        assert!(matches!(
+                            observed_reservation.try_lock(),
+                            Err(std::sync::TryLockError::WouldBlock)
+                        ));
+                        contended.send(()).unwrap();
+                    }
+                })),
+                ..Fake::statuses(&[200])
+            };
+            assert!(matches!(fake.run(), Ok(Outcome::Unavailable)));
+            assert!(fake.posts.borrow().is_empty());
+        });
+        waiting.recv_timeout(Duration::from_secs(3)).unwrap();
+        let held = reservation.lock().unwrap();
+        start.send(()).unwrap();
+        observed.recv_timeout(Duration::from_secs(3)).unwrap();
+        advertised.store(false, Ordering::SeqCst);
+        drop(held);
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn pre_send_cancellation_rolls_back_the_admission() {
+        let store = crate::keychain::test_exchange_store();
+        let fake = Fake::statuses(&[200]);
+        fake.cancel_at.set(Some(3)); // After the durable admission and before transport.
+        assert!(matches!(
+            exchange_with_gate(true, &request(), &fake, &store),
+            Err("matrix_cancelled")
+        ));
+        assert!(fake.posts.borrow().is_empty());
+        store.seal_sign_out(ISSUER).unwrap();
+        assert!(store.load(ISSUER).unwrap().unwrap().intents().is_empty());
+    }
+
+    #[test]
+    fn revalidates_core_after_rate_limit_and_never_renews_a_retired_installation() {
+        let fake = Fake::statuses(&[429, 200]);
+        fake.responses.borrow_mut()[0].retry_after = Some(3);
+        fake.withdraw_after.set(Some(2));
+        assert!(matches!(fake.run(), Ok(Outcome::Unavailable)));
+        assert_eq!(&*fake.waits.borrow(), &[(3, false)]);
+        assert_eq!(fake.issued.get(), 2);
+        assert_eq!(fake.posts.borrow().len(), 1);
+        let fake = Fake::statuses(&[200]);
+        let request = Request {
+            renewal_of: Some("retired_installation_fixture"),
+            ..request()
+        };
+        assert!(matches!(
+            exchange_with_gate(true, &request, &fake, &fake),
+            Err("matrix_cancelled")
+        ));
+        assert_eq!(fake.issued.get(), 0);
+        assert!(fake.posts.borrow().is_empty());
+    }
+
+    #[test]
+    fn deleted_device_recovers_once_with_current_core_address_and_keeps_installation_and_device() {
+        let store = crate::keychain::test_exchange_store();
+        let initial = Fake::statuses(&[200]);
+        assert!(matches!(
+            exchange_with_gate(true, &request(), &initial, &store),
+            Ok(Outcome::Ready(_))
+        ));
+        let before = store.load(ISSUER).unwrap().unwrap();
+        let user = format!("@{SUBJECT}:{SERVER}");
+        let session = before.session(SERVER, &user).unwrap();
+
+        let withdrawn = Fake::statuses(&[401, 200]);
+        withdrawn.withdraw_after.set(Some(1));
+        assert!(matches!(
+            refresh_with_gate(true, &request(), &withdrawn, &store),
+            Ok(Outcome::Unavailable)
+        ));
+        assert_eq!(withdrawn.posts.borrow().len(), 1);
+        assert!(withdrawn.posts.borrow()[0].0.ends_with("/refresh"));
+
+        let recovery = Fake::statuses(&[401, 200]);
+        assert!(matches!(
+            refresh_with_gate(true, &request(), &recovery, &store),
+            Ok(Outcome::Ready(_))
+        ));
+        assert_eq!(recovery.issued.get(), 1);
+        assert_eq!(recovery.posts.borrow().len(), 2);
+        let after = store.load(ISSUER).unwrap().unwrap();
+        assert_eq!(after.installation_id(), before.installation_id());
+        assert_eq!(
+            after.session(SERVER, &user).unwrap().device_id(),
+            session.device_id()
+        );
+    }
+
+    #[test]
     fn release_gate_and_unadvertised_or_invalid_urls_precede_every_side_effect() {
         let fake = Fake::default();
-        const { assert!(!MATRIX_SESSION_EXCHANGE_COMPILED_ON) };
+        const { assert!(MATRIX_SESSION_EXCHANGE_COMPILED_ON) };
         assert!(matches!(
-            exchange_with_gate(
-                MATRIX_SESSION_EXCHANGE_COMPILED_ON,
-                &request(),
-                &fake,
-                &fake
-            ),
+            exchange_with_gate(false, &request(), &fake, &fake),
             Ok(Outcome::Disabled)
         ));
         for url in [
@@ -1216,25 +1591,16 @@ mod tests {
         );
     }
     #[test]
-    fn direct_production_entry_points_are_dark() {
+    fn runtime_off_precedes_store_and_refresh_work() {
         let fake = Fake::default();
         let store = IssuerExchangeStore::new();
+        const { assert!(MATRIX_SESSION_EXCHANGE_COMPILED_ON) };
         assert!(matches!(
-            exchange_with_gate(
-                MATRIX_SESSION_EXCHANGE_COMPILED_ON,
-                &request(),
-                &fake,
-                &fake
-            ),
+            exchange_with_gate(false, &request(), &fake, &fake),
             Ok(Outcome::Disabled)
         ));
         assert!(matches!(
-            refresh_with_gate(
-                MATRIX_SESSION_EXCHANGE_COMPILED_ON,
-                &request(),
-                &fake,
-                &store
-            ),
+            refresh_with_gate(false, &request(), &fake, &store),
             Ok(Outcome::Disabled)
         ));
         fake.no_side_effects();
@@ -1307,12 +1673,16 @@ mod tests {
     fn unavailable_backoff_is_bounded_and_account_not_ready_budget_is_cumulative() {
         for status in [502, 503, 504] {
             let fake = Fake::statuses(&[status, status, status, status]);
-            assert!(matches!(fake.run(), Err("matrix_retry_later")));
-            assert_eq!(*fake.waits.borrow(), [(15, true), (30, true)]);
-            assert_eq!(fake.issued.get(), 3);
-            assert!(matches!(fake.run(), Err("matrix_retry_later")));
-            assert_eq!(fake.issued.get(), 3);
+            assert!(matches!(fake.run(), Ok(Outcome::Unavailable)));
+            assert_eq!(*fake.waits.borrow(), [(15, true), (30, true), (60, true)]);
+            assert_eq!(fake.posts.borrow().len(), 4);
+            assert_eq!(fake.issued.get(), 4);
         }
+        let fake = Fake::statuses(&[503, 503, 503, 503]);
+        fake.responses.borrow_mut()[0].retry_after = Some(75);
+        assert!(matches!(fake.run(), Err("matrix_retry_later")));
+        assert_eq!(*fake.waits.borrow(), [(75, true), (30, true)]);
+        assert_eq!(fake.posts.borrow().len(), 3);
         let fake = Fake::statuses(&[503, 409, 503, 200]);
         fake.responses.borrow_mut()[1].retry_after = Some(9);
         assert!(matches!(fake.run(), Ok(Outcome::Ready(_))));
@@ -1331,12 +1701,12 @@ mod tests {
             (429, "matrix_rate_limited"),
         ] {
             let fake = Fake::statuses(&[status, 200]);
-            fake.responses.borrow_mut()[0].retry_after = Some(86400);
+            fake.responses.borrow_mut()[0].retry_after = Some(76);
             assert!(matches!(fake.run(), Err(e) if e == error));
             assert!(fake.waits.borrow().is_empty());
             assert!(matches!(fake.run(), Err(e) if e == error));
             assert_eq!(fake.posts.borrow().len(), 1);
-            fake.clock.set(86400);
+            fake.clock.set(76);
             assert!(matches!(fake.run(), Ok(Outcome::Ready(_))));
             assert_eq!(fake.posts.borrow().len(), 2);
         }
@@ -1588,6 +1958,10 @@ mod tests {
             resume: mpsc::Receiver<()>,
         }
         impl Runtime for Waiting {
+            fn reserve_issuer(&self) -> Result<impl Drop> {
+                self.fake.reserve_issuer()
+            }
+
             fn clear_cooldown(&self) -> Result<()> {
                 self.fake.clear_cooldown()
             }

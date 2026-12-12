@@ -16,11 +16,19 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use zeroize::{Zeroize, Zeroizing};
 
+mod matrix_lifecycle;
+use matrix_lifecycle::{ClearFence, MatrixLifecycle};
+
 const BROWSER_LAUNCH_GRACE: Duration = Duration::from_millis(300);
 const INTERACTIVE_TIMEOUT_MS: u64 = 180_000;
 const MAX_RESPONSE_BYTES: u64 = 128 * 1024;
 type NativeResult<T> = Result<T, String>;
 type RefreshLocks = Arc<Mutex<std::collections::BTreeMap<String, Arc<RefreshSlot>>>>;
+enum TokenDestination<'a> {
+    Active(&'a RefreshSlot, Option<&'a crate::RedactedSessionSecret>),
+    Detached(&'a mut crate::RedactedSessionSecret),
+}
+
 struct TokenRevision {
     reset: u64,
     slot: u64,
@@ -29,6 +37,8 @@ struct TokenRevision {
 #[derive(Default)]
 struct RefreshSlot {
     lock: Mutex<()>,
+    matrix_operation: Mutex<()>,
+    realm_transition: Mutex<()>,
     revision: AtomicU64,
     clear_epoch: AtomicU64,
 }
@@ -46,12 +56,12 @@ impl Drop for RefreshLease<'_> {
     }
 }
 
-pub(super) struct AdmittedInteractiveSlot {
+pub(super) struct AdmittedIssuerSlot {
     locks: RefreshLocks,
     slot: Option<Arc<RefreshSlot>>,
     clear_epoch: u64,
 }
-impl Drop for AdmittedInteractiveSlot {
+impl Drop for AdmittedIssuerSlot {
     fn drop(&mut self) {
         if let Ok(mut slots) = self.locks.lock() {
             self.slot.take();
@@ -606,6 +616,7 @@ pub(super) struct NativeOidcServices {
     pub epoch: Arc<AtomicU64>,
     refresh_locks: RefreshLocks,
     matrix_sessions: Arc<crate::matrix_exchange::SessionCoordinator>,
+    matrix_lifecycle: Arc<MatrixLifecycle>,
 }
 impl Default for NativeOidcServices {
     fn default() -> Self {
@@ -619,6 +630,7 @@ impl Default for NativeOidcServices {
             epoch: Arc::new(AtomicU64::new(0)),
             refresh_locks: Arc::default(),
             matrix_sessions: Arc::default(),
+            matrix_lifecycle: Arc::default(),
         }
     }
 }
@@ -627,11 +639,12 @@ pub(super) struct NativeOidcTask {
     pub services: NativeOidcServices,
     pub policy: DeepLinkAdmissionPolicy,
     pub command: String,
-    pub body: String,
+    pub body: Zeroizing<String>,
     pub document_id: String,
     pub request_id: u64,
     pub epoch: u64,
-    pub(super) interactive_slot: Option<AdmittedInteractiveSlot>,
+    pub(super) issuer_slot: Option<AdmittedIssuerSlot>,
+    pub(super) clear_fence: Option<ClearFence>,
 }
 impl NativeOidcTask {
     pub fn run(self) -> WebViewIpcOutcome {
@@ -644,8 +657,12 @@ impl NativeOidcTask {
             &self.body,
             &self.policy,
             self.epoch,
-            self.interactive_slot.as_ref(),
+            self.issuer_slot.as_ref(),
         );
+        drop(self.clear_fence);
+        if self.command == "desktop_oidc_clear_session" {
+            self.services.schedule_matrix_maintenance();
+        }
         let ok = result.is_ok();
         let payload = result.unwrap_or_else(|error| json!({"ok":false,"error":error}));
         WebViewIpcOutcome {
@@ -694,7 +711,11 @@ fn encode(raw: &str) -> String {
 }
 fn form(pairs: &[(&str, &str)]) -> Zeroizing<String> {
     use std::fmt::Write as _;
-    let mut result = Zeroizing::new(String::new());
+    let capacity: usize = pairs
+        .iter()
+        .map(|(key, value)| key.len() + 2 + 3 * value.len())
+        .sum();
+    let mut result = Zeroizing::new(String::with_capacity(capacity));
     for (index, (key, value)) in pairs.iter().enumerate() {
         if index > 0 {
             result.push('&');
@@ -795,7 +816,8 @@ fn secret<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Zeroizing<Str
 }
 #[derive(Deserialize)]
 struct TokenResponse {
-    access_token: Option<String>,
+    #[serde(default, deserialize_with = "secret")]
+    access_token: Option<Zeroizing<String>>,
     expires_in: Option<u64>,
     #[serde(default, deserialize_with = "secret")]
     refresh_token: Option<Zeroizing<String>>,
@@ -928,17 +950,31 @@ impl NativeOidcServices {
             Ok(true)
         }
     }
-    pub(super) fn admit_interactive_slot(&self, body: &str) -> Option<AdmittedInteractiveSlot> {
+    pub(super) fn admit_interactive_slot(&self, body: &str) -> Option<AdmittedIssuerSlot> {
         let args = self
             .oidc_args("desktop_oidc_exchange_loopback", body)
             .ok()?;
-        let mut slots = self.refresh_locks.lock().ok()?;
-        let slot = slots
-            .entry(format!("{}/realms/{}", args.issuer_origin, args.realm))
-            .or_default()
-            .clone();
+        self.admit_issuer_slot(&args.issuer_origin, &args.realm)
+    }
+
+    pub(super) fn admit_matrix_slot(&self, body: &str) -> Option<AdmittedIssuerSlot> {
+        #[derive(Deserialize)]
+        struct Target {
+            issuer: String,
+        }
+        let target: Target = serde_json::from_str(body).ok()?;
+        let issuer = crate::keychain::canonical_exchange_issuer(&target.issuer).ok()?;
+        let (origin, realm) = issuer.split_once("/realms/")?;
+        if self.allowlist.validate_admitted_origin(origin).as_deref() != Ok(origin) {
+            return None;
+        }
+        self.admit_issuer_slot(origin, realm)
+    }
+
+    fn admit_issuer_slot(&self, origin: &str, realm: &str) -> Option<AdmittedIssuerSlot> {
+        let slot = self.refresh_slot(origin, realm).ok()?;
         let clear_epoch = slot.clear_epoch.load(Ordering::SeqCst);
-        Some(AdmittedInteractiveSlot {
+        Some(AdmittedIssuerSlot {
             locks: self.refresh_locks.clone(),
             slot: Some(slot),
             clear_epoch,
@@ -983,6 +1019,10 @@ impl NativeOidcServices {
                     .keychain
                     .lock()
                     .map_err(|_| "oidc_keychain".to_string())?;
+                let issuer = format!("{}/realms/{}", args.issuer_origin, args.realm);
+                if self.oidc_retirement_pending(&issuer, &store)? {
+                    return Err("oidc_cancelled".into());
+                }
                 // Read the grant and its revision together, excluding sign-in writes.
                 let revision = TokenRevision {
                     reset: self.revision.load(Ordering::SeqCst),
@@ -1000,7 +1040,14 @@ impl NativeOidcServices {
                 ("client_id", &args.client_id),
                 ("refresh_token", stored.1.expose_for_keychain_write()),
             ]);
-            self.token(args, &body, None, revision, epoch, slot)
+            self.token_into(
+                args,
+                &body,
+                None,
+                revision,
+                epoch,
+                TokenDestination::Active(slot, Some(&stored.1)),
+            )
         })
     }
     fn delete(
@@ -1036,14 +1083,14 @@ impl NativeOidcServices {
         }
         Ok(())
     }
-    fn token(
+    fn token_into(
         &self,
         args: &OidcArgs,
         body: &str,
         nonce: Option<&str>,
         revision: TokenRevision,
         epoch: u64,
-        slot: &RefreshSlot,
+        destination: TokenDestination<'_>,
     ) -> NativeResult<(Value, OneShotIdToken)> {
         let refreshing = nonce.is_none();
         let TokenRevision {
@@ -1071,13 +1118,15 @@ impl NativeOidcServices {
                 )
             });
             if let Some(error) = refusal {
-                if refreshing {
-                    self.delete(
-                        credential_slot(&args.issuer_origin, &args.realm),
-                        Some((revision, slot, slot_revision)),
-                        Some(slot),
-                        epoch,
-                    )?;
+                if let TokenDestination::Active(slot, _) = destination {
+                    if refreshing {
+                        self.delete(
+                            credential_slot(&args.issuer_origin, &args.realm),
+                            Some((revision, slot, slot_revision)),
+                            Some(slot),
+                            epoch,
+                        )?;
+                    }
                 }
                 return Err(format!("oidc_refused:{error}"));
             }
@@ -1092,7 +1141,7 @@ impl NativeOidcServices {
             })
             .ok_or_else(|| "oidc_invalid_response".to_string())?;
         if token.id_token.as_ref().is_some_and(|id| {
-            id.as_str() == access
+            id.as_str() == access.as_str()
                 || token
                     .refresh_token
                     .as_ref()
@@ -1173,23 +1222,62 @@ impl NativeOidcServices {
         }) {
             return Err("oidc_invalid_refresh".into());
         }
+        let (slot, predecessor) = match destination {
+            TokenDestination::Active(slot, predecessor) => (slot, predecessor),
+            TokenDestination::Detached(grant) => {
+                if let Some(refresh) = token.refresh_token {
+                    *grant = crate::RedactedSessionSecret::new(&refresh)
+                        .map_err(|_| "oidc_invalid_refresh")?;
+                }
+                return Ok((
+                    json!({"access_token":access.as_str()}),
+                    OneShotIdToken(token.id_token, claims.sub),
+                ));
+            }
+        };
         let (org, user) = credential_slot(&args.issuer_origin, &args.realm);
         let mut store = self
             .keychain
             .lock()
             .map_err(|_| "oidc_keychain".to_string())?;
-        // Interactive sign-in replaces the current slot after any completed rotation.
-        let slot_revision = if refreshing {
-            slot_revision
-        } else {
-            slot.revision.load(Ordering::SeqCst)
-        };
-        if self.revision.load(Ordering::SeqCst) != revision
-            || slot.revision.load(Ordering::SeqCst) != slot_revision
-            || slot.clear_epoch.load(Ordering::SeqCst) != clear_epoch
-            || self.epoch.load(Ordering::SeqCst) != epoch
-        {
+        if !refreshing && self.oidc_retirement_pending(&issuer, &store)? {
             return Err("oidc_cancelled".into());
+        }
+        let current = || {
+            !self.matrix_lifecycle.is_clearing(&issuer)
+                && self.revision.load(Ordering::SeqCst) == revision
+                && slot.clear_epoch.load(Ordering::SeqCst) == clear_epoch
+                && self.epoch.load(Ordering::SeqCst) == epoch
+        };
+        let active_revision = slot.revision.load(Ordering::SeqCst);
+        if !current() || (refreshing && active_revision != slot_revision) {
+            let Some(predecessor) = predecessor else {
+                return Err("oidc_cancelled".into());
+            };
+            let Some(successor) = &token.refresh_token else {
+                return Err("oidc_cancelled".into());
+            };
+            if self
+                .matrix_lifecycle
+                .rotate_detached(&issuer, predecessor, successor)?
+            {
+                return Err("oidc_cancelled".into());
+            }
+            // Clear has been admitted but has yet to detach the grant. Finish its rotation
+            // under the same keychain lock that the clear worker will use to read it.
+            let still_active = self.matrix_lifecycle.is_clearing(&issuer)
+                && store
+                    .load_credential_secret(KeychainSecretKind::OidcRefresh, &org, &user)
+                    .map_err(|_| "oidc_keychain")?
+                    .is_some_and(|(_, stored)| {
+                        constant_time_equal(
+                            stored.expose_for_keychain_write().as_bytes(),
+                            predecessor.expose_for_keychain_write().as_bytes(),
+                        )
+                    });
+            if !still_active {
+                return Err("oidc_cancelled".into());
+            }
         }
         let wrote_refresh = token.refresh_token.is_some();
         if let Some(refresh) = token.refresh_token {
@@ -1212,32 +1300,24 @@ impl NativeOidcServices {
                 .delete_credential(KeychainSecretKind::OidcRefresh, &org, &user)
                 .map_err(|_| "oidc_keychain".to_string())?;
         }
-        // A navigation or sign-out may retire an operation during an OS keychain write.
-        if self.epoch.load(Ordering::SeqCst) != epoch
-            || self.revision.load(Ordering::SeqCst) != revision
-            || slot.clear_epoch.load(Ordering::SeqCst) != clear_epoch
-            || if wrote_refresh || !refreshing {
-                slot.revision
-                    .compare_exchange(
-                        slot_revision,
-                        slot_revision.wrapping_add(1),
-                        Ordering::SeqCst,
-                        Ordering::SeqCst,
-                    )
-                    .is_err()
-            } else {
-                slot.revision.load(Ordering::SeqCst) != slot_revision
-            }
-        {
+        // A clear admitted during the write will detach this successor under the keychain lock.
+        // Other retired requests must release any credential they just wrote.
+        if !current() && !self.matrix_lifecycle.is_clearing(&issuer) {
             if wrote_refresh {
                 store
                     .delete_credential(KeychainSecretKind::OidcRefresh, &org, &user)
-                    .map_err(|_| "oidc_keychain".to_string())?;
+                    .map_err(|_| "oidc_keychain")?;
             }
             return Err("oidc_cancelled".into());
         }
+        if wrote_refresh || !refreshing {
+            slot.revision.fetch_add(1, Ordering::SeqCst);
+        }
+        if !current() {
+            return Err("oidc_cancelled".into());
+        }
         Ok((
-            json!({"ok":true,"access_token":access,"expires_in":expires,"realm":args.realm,"issuer":issuer,"subject":claims.sub.clone(),"amr":claims.amr.unwrap_or_default()}),
+            json!({"ok":true,"access_token":access.as_str(),"expires_in":expires,"realm":args.realm,"issuer":issuer,"subject":claims.sub.clone(),"amr":claims.amr.unwrap_or_default()}),
             OneShotIdToken(if refreshing { token.id_token } else { None }, claims.sub),
         ))
     }
@@ -1278,9 +1358,9 @@ impl NativeOidcServices {
         body: &str,
         policy: &DeepLinkAdmissionPolicy,
         epoch: u64,
-        interactive_slot: Option<&AdmittedInteractiveSlot>,
+        issuer_slot: Option<&AdmittedIssuerSlot>,
     ) -> NativeResult<Value> {
-        if self.epoch.load(Ordering::SeqCst) != epoch {
+        if command != "desktop_oidc_clear_session" && self.epoch.load(Ordering::SeqCst) != epoch {
             return Err("oidc_cancelled".into());
         }
         if command == "desktop_oidc_clear_session" {
@@ -1297,16 +1377,14 @@ impl NativeOidcServices {
             for origin in origins.iter().map(Some).chain(std::iter::once(None)) {
                 // Acquire the slot before the keychain, without waiting on the refresh mutex.
                 let result = if let Some(origin) = origin {
-                    self.refresh_slot(origin, &args.realm).and_then(|slot| {
-                        self.delete(
-                            credential_slot(origin, &args.realm),
-                            None,
-                            Some(&slot),
-                            epoch,
-                        )
-                    })
+                    self.retire_matrix_issuer(origin, &args.realm)
                 } else {
-                    self.delete(legacy_credential_slot(&args.realm), None, None, epoch)
+                    self.delete(
+                        legacy_credential_slot(&args.realm),
+                        None,
+                        None,
+                        self.epoch.load(Ordering::SeqCst),
+                    )
                 };
                 if let Err(error) = result {
                     first_error.get_or_insert(error);
@@ -1318,8 +1396,18 @@ impl NativeOidcServices {
             }
             return Ok(json!({"ok":true}));
         }
+        if command == "desktop_matrix_sign_out_status" || command == "desktop_matrix_sign_out_retry"
+        {
+            return self.matrix_sign_out_status(command, body);
+        }
+        if matches!(
+            command,
+            "desktop_matrix_refresh_fallback" | "desktop_matrix_remember_fallback"
+        ) {
+            return self.matrix_fallback(command, body, epoch, issuer_slot);
+        }
         if command == "desktop_matrix_exchange_session" {
-            return self.matrix_exchange(body, epoch);
+            return self.matrix_exchange(body, epoch, issuer_slot);
         }
         if command == "desktop_matrix_sso_loopback" {
             let args: MatrixArgs =
@@ -1332,11 +1420,20 @@ impl NativeOidcServices {
         let revision = self.revision.load(Ordering::SeqCst);
         let args = self.oidc_args(command, body)?;
         let origin = &args.issuer_origin;
+        self.recover_before_realm_auth(origin, &args.realm)?;
         if command == "desktop_oidc_refresh_session" {
             return self.refresh(&args, epoch).map(|(payload, _)| payload);
         }
         let sign_in = |slot: &RefreshSlot, clear_epoch| {
-            if slot.clear_epoch.load(Ordering::SeqCst) != clear_epoch {
+            let _transition = slot.realm_transition.lock().map_err(|_| "oidc_keychain")?;
+            let retired = || {
+                self.epoch.load(Ordering::SeqCst) != epoch
+                    || slot.clear_epoch.load(Ordering::SeqCst) != clear_epoch
+                    || self
+                        .matrix_lifecycle
+                        .is_clearing(&format!("{origin}/realms/{}", args.realm))
+            };
+            if retired() {
                 return Err("oidc_cancelled".into());
             }
             let listener =
@@ -1376,7 +1473,7 @@ impl NativeOidcServices {
             } else {
                 "auth"
             };
-            if slot.clear_epoch.load(Ordering::SeqCst) != clear_epoch {
+            if retired() {
                 return Err("oidc_cancelled".into());
             }
             let launcher_failed = self.browser.open(&format!(
@@ -1385,9 +1482,10 @@ impl NativeOidcServices {
             ))?;
             let callback = listener
                 .accept_once_interactive_until(session, policy, self.timeout_ms, || {
-                    launcher_failed.load(Ordering::SeqCst)
+                    retired() || launcher_failed.load(Ordering::SeqCst)
                 })
                 .map_err(|error| match error {
+                    _ if retired() => "oidc_cancelled".to_string(),
                     OidcLoopbackError::ListenerAborted => "oidc_browser".to_string(),
                     _ => "oidc_loopback".to_string(),
                 })?;
@@ -1404,7 +1502,10 @@ impl NativeOidcServices {
                     callback.code_verifier.expose_for_token_exchange(),
                 ),
             ]);
-            self.token(
+            if self.matrix_lifecycle.is_clearing(&issuer) {
+                return Err("oidc_cancelled".into());
+            }
+            self.token_into(
                 &args,
                 &body,
                 Some(&nonce),
@@ -1414,10 +1515,10 @@ impl NativeOidcServices {
                     clear_epoch,
                 },
                 epoch,
-                slot,
+                TokenDestination::Active(slot, None),
             )
         };
-        if let Some(admitted) = interactive_slot {
+        if let Some(admitted) = issuer_slot {
             sign_in(
                 admitted.slot.as_ref().expect("admitted slot"),
                 admitted.clear_epoch,
@@ -1427,7 +1528,10 @@ impl NativeOidcServices {
                 sign_in(slot, slot.clear_epoch.load(Ordering::SeqCst))
             })
         }
-        .map(|(payload, _)| payload)
+        .map(|(payload, _)| {
+            self.schedule_matrix_maintenance();
+            payload
+        })
     }
 
     fn matrix(&self, args: MatrixArgs, policy: &DeepLinkAdmissionPolicy) -> NativeResult<Value> {
@@ -1985,13 +2089,14 @@ fn dropping_unstarted_interactive_task_prunes_its_admitted_slot() {
         services: services.clone(),
         policy: DeepLinkAdmissionPolicy::default(),
         command: "desktop_oidc_exchange_loopback".into(),
-        interactive_slot: services.admit_interactive_slot(&body),
-        body,
+        issuer_slot: services.admit_interactive_slot(&body),
+        clear_fence: None,
+        body: Zeroizing::new(body),
         document_id: "a".repeat(32),
         request_id: 1,
         epoch: 0,
     };
-    assert!(task.interactive_slot.is_some());
+    assert!(task.issuer_slot.is_some());
     assert_eq!(services.refresh_locks.lock().unwrap().len(), 1);
     drop(task);
     assert_eq!(services.refresh_locks.lock().unwrap().len(), 0);
@@ -2242,7 +2347,7 @@ fn stale_refresh_refusal_preserves_a_replacement_interactive_credential() {
     let args = serde_json::from_value(json!({"issuer_origin":"https://auth.kodera.io","realm":"community","client_id":"kodera-desktop"})).unwrap();
     services
         .with_refresh_slot(&args, false, |slot| {
-            services.token(
+            services.token_into(
                 &args,
                 "interactive",
                 Some("fixture-nonce"),
@@ -2252,7 +2357,7 @@ fn stale_refresh_refusal_preserves_a_replacement_interactive_credential() {
                     clear_epoch: slot.clear_epoch.load(Ordering::SeqCst),
                 },
                 0,
-                slot,
+                TokenDestination::Active(slot, None),
             )
         })
         .unwrap();
@@ -2279,6 +2384,7 @@ struct MatrixExchangeArgs {
     exchange_url: Option<String>,
     #[serde(default)]
     refresh: bool,
+    tenant_id: Option<String>,
 }
 fn matrix_session_key(
     issuer: &str,
@@ -2312,13 +2418,57 @@ struct MatrixExchangeRuntime<'a> {
     key: crate::matrix_exchange::SessionKey,
 }
 impl crate::matrix_exchange::Runtime for MatrixExchangeRuntime<'_> {
+    fn reserve_issuer(&self) -> Result<impl Drop, &'static str> {
+        if !self.current() {
+            return Err("matrix_cancelled");
+        }
+        let guard = self
+            .slot
+            .matrix_operation
+            .lock()
+            .map_err(|_| "matrix_storage")?;
+        if !self.current() {
+            return Err("matrix_cancelled");
+        }
+        Ok(guard)
+    }
+    fn fresh_exchange_id(
+        &self,
+        request: &crate::matrix_exchange::Request<'_>,
+    ) -> Result<Option<Zeroizing<String>>, &'static str> {
+        let tenant = request.tenant_id.ok_or("matrix_invalid_args")?;
+        let (access, id) = self
+            .services
+            .active_matrix_grant(self.origin, self.realm, self.epoch)
+            .map_err(|problem| matrix_realm_problem(&problem))?;
+        let id = matrix_lifecycle::checked_id(id, request.subject)?;
+        let url = matrix_lifecycle::core_exchange_url(tenant, self.realm, request.server, &access)?;
+        Ok((url.as_deref() == request.url).then_some(id))
+    }
+    fn post_exchange(
+        &self,
+        url: &str,
+        bearer: &str,
+        body: &str,
+        before_send: impl FnOnce() -> Result<(), &'static str>,
+        received_access: impl FnOnce(&str),
+    ) -> Result<crate::matrix_exchange::Response, &'static str> {
+        crate::matrix_exchange::http::transfer(
+            url,
+            Some(bearer),
+            Some(body),
+            before_send,
+            received_access,
+        )
+    }
     fn clear_cooldown(&self) -> Result<(), &'static str> {
         self.services
             .matrix_sessions
             .clear(&self.key, self.cooldown_stamp)
     }
     fn current(&self) -> bool {
-        self.services.epoch.load(Ordering::SeqCst) == self.epoch
+        !self.services.matrix_lifecycle.is_clearing(&self.key.0)
+            && self.services.epoch.load(Ordering::SeqCst) == self.epoch
             && self.slot.clear_epoch.load(Ordering::SeqCst) == self.clear_epoch
             && self.services.matrix_sessions.stamp(&self.key.0).ok() == Some(self.cooldown_stamp)
     }
@@ -2386,12 +2536,20 @@ impl NativeOidcServices {
         realm: &'a str,
         epoch: u64,
         key: crate::matrix_exchange::SessionKey,
+        admitted: Option<&AdmittedIssuerSlot>,
     ) -> Result<MatrixExchangeRuntime<'a>, &'static str> {
-        let slot = self
-            .refresh_slot(origin, realm)
-            .map_err(|_| "matrix_storage")?;
-        let clear_epoch = slot.clear_epoch.load(Ordering::SeqCst);
-        // Keep the chain in use from admission so a scoped clear sees queued calls too.
+        let (slot, clear_epoch) = if let Some(admitted) = admitted {
+            (
+                admitted.slot.as_ref().expect("admitted slot").clone(),
+                admitted.clear_epoch,
+            )
+        } else {
+            let slot = self
+                .refresh_slot(origin, realm)
+                .map_err(|_| "matrix_storage")?;
+            let clear_epoch = slot.clear_epoch.load(Ordering::SeqCst);
+            (slot, clear_epoch)
+        };
         let chain = self.matrix_sessions.slot(&key)?;
         let cooldown_stamp = self.matrix_sessions.stamp(&key.0)?;
         Ok(MatrixExchangeRuntime {
@@ -2427,12 +2585,18 @@ impl NativeOidcServices {
             std::thread::sleep(Duration::from_millis(10));
         }
     }
-    fn matrix_exchange(&self, body: &str, epoch: u64) -> NativeResult<Value> {
+    fn matrix_exchange(
+        &self,
+        body: &str,
+        epoch: u64,
+        admitted: Option<&AdmittedIssuerSlot>,
+    ) -> NativeResult<Value> {
         self.matrix_exchange_with_gate(
             body,
             epoch,
             crate::matrix_exchange::MATRIX_SESSION_EXCHANGE_COMPILED_ON,
             Duration::from_secs(5),
+            admitted,
         )
     }
 
@@ -2442,6 +2606,7 @@ impl NativeOidcServices {
         epoch: u64,
         enabled: bool,
         queue_timeout: Duration,
+        admitted: Option<&AdmittedIssuerSlot>,
     ) -> NativeResult<Value> {
         use crate::matrix_exchange::{self, Outcome};
         // This precedes argument decoding, issuer storage and forced refresh, including refresh IPC.
@@ -2469,17 +2634,20 @@ impl NativeOidcServices {
             subject: &args.subject,
             server: &server_name,
             url: args.exchange_url.as_deref(),
+            tenant_id: args.tenant_id.as_deref(),
+            renewal_of: None,
         };
         let result = (|| {
             let key = matrix_session_key(&issuer, &server_name, &args.subject);
-            let runtime = self.matrix_runtime(origin, realm, epoch, key)?;
+            let runtime = self.matrix_runtime(origin, realm, epoch, key, admitted)?;
             // A slow account never holds another account's refresh chain; queued calls are bounded.
             let _chain = Self::acquire_session_slot(&runtime, queue_timeout)?;
-            let store = crate::keychain::IssuerExchangeStore::new();
+            let store = &self.matrix_lifecycle.store;
+            self.before_matrix_exchange(&issuer, &runtime.slot)?;
             if args.refresh {
-                matrix_exchange::refresh_with_gate(enabled, &request, &runtime, &store)
+                matrix_exchange::refresh_with_gate(enabled, &request, &runtime, store)
             } else {
-                matrix_exchange::exchange_with_gate(enabled, &request, &runtime, &store)
+                matrix_exchange::exchange_with_gate(enabled, &request, &runtime, store)
             }
         })();
         match result {
@@ -2507,8 +2675,8 @@ fn dark_messaging_command_never_refreshes_even_with_an_advertised_address() {
         ..NativeOidcServices::default()
     };
     for refresh in [false, true] {
-        let reply = services.matrix_exchange(&json!({"issuer":"https://auth.kodera.io/realms/work",
-            "server_name":"chat.example.org", "subject":"member", "exchange_url":"https://chat.example.org/_kodera/matrix/session", "refresh":refresh}).to_string(), 0).unwrap();
+        let reply = services.matrix_exchange_with_gate(&json!({"issuer":"https://auth.kodera.io/realms/work",
+            "server_name":"chat.example.org", "subject":"member", "exchange_url":"https://chat.example.org/_kodera/matrix/session", "refresh":refresh}).to_string(), 0, false, Duration::ZERO, None).unwrap();
         assert_eq!(reply, json!({"outcome":"disabled"}));
     }
     assert!(services.refresh_locks.lock().unwrap().is_empty());
@@ -2544,6 +2712,7 @@ fn matrix_test_runtime<'a>(
             realm,
             services.epoch.load(Ordering::SeqCst),
             matrix_session_key(issuer, server, "account-fixture"),
+            None,
         )
         .unwrap()
 }
@@ -2672,6 +2841,7 @@ fn session_dispatch_timeout_returns_a_typed_ipc_refusal() {
             first.epoch,
             true,
             Duration::from_millis(20),
+            None,
         )
         .unwrap();
     assert_eq!(
