@@ -90,7 +90,8 @@ def clock(monkeypatch):
     now = Clock()
     monkeypatch.setattr("tenant_agent.exchange.wall_time", now)
     monkeypatch.setattr("tenant_agent.state.time", SimpleNamespace(time=now))
-    monkeypatch.setattr("tenant_agent.agent.time", SimpleNamespace(time=now))
+    # One hand-moved clock for both: a test that needs them apart injects its own.
+    monkeypatch.setattr("tenant_agent.agent.time", SimpleNamespace(time=now, monotonic=now))
     return now
 
 
@@ -1276,7 +1277,8 @@ def once(built):
 def once_clock(built, monkeypatch):
     """Wall-clock seconds for separate `once` invocations (each a fresh process's objects)."""
     now = Clock(0.0)
-    monkeypatch.setattr("tenant_agent.agent.time", SimpleNamespace(time=now))
+    # One hand-moved clock for both: a test that needs them apart injects its own.
+    monkeypatch.setattr("tenant_agent.agent.time", SimpleNamespace(time=now, monotonic=now))
     bind = Mock(side_effect=AssertionError("once bound the socket"))
     monkeypatch.setattr(exchange_socket._Server, "server_bind", bind)
     monkeypatch.setattr(SocketSupervisor, "reconcile", bind)
@@ -1347,7 +1349,8 @@ def test_once_latches_an_unreported_failure_across_invocations(built, once_clock
 
 def test_once_confirms_the_stop_after_run_and_honours_runs_back_off(built, monkeypatch):
     now = Clock(0.0)
-    monkeypatch.setattr("tenant_agent.agent.time", SimpleNamespace(time=now))
+    # One hand-moved clock for both: a test that needs them apart injects its own.
+    monkeypatch.setattr("tenant_agent.agent.time", SimpleNamespace(time=now, monotonic=now))
     with pytest.raises(KeyboardInterrupt):
         entry.main(["tenant_agent", "run"])
     assert [r["socket_serving"] for r in built.reports] == [True, True]
@@ -1398,3 +1401,410 @@ def test_run_logs_no_secret_through_report_and_socket_failures(built, monkeypatc
     assert "exchange socket unavailable" in caplog.text
     for secret in SECRETS:
         assert secret not in caplog.text
+
+
+# --- The visibility window is measured when the page is requested ---------------------------
+
+
+def test_a_page_requested_inside_the_window_never_refreshes_the_pull(rig, clock):  # noqa: F811
+    """Core selects the page when the request arrives: one requested at 299 s and answered
+    empty at 301 s proves nothing, and the next request, made at 301 s, does."""
+    core = Mock()
+    agent = Agent(
+        core, SimpleNamespace(kinds=(MEMBER_KIND,)), rig.state, rig.config, wall_time=clock
+    )
+    agent.forget_pull()  # armed at NOW on both clocks
+
+    def answered_late(kinds, wait_s):
+        clock.t = NOW + VISIBILITY_TIMEOUT_S + 1
+        return []
+
+    clock.t = NOW + VISIBILITY_TIMEOUT_S - 1
+    core.commands.side_effect = answered_late
+    agent.poll_once()
+    assert rig.state.last_pull() is None
+    core.commands.side_effect = None
+    core.commands.return_value = []
+    agent.poll_once()  # requested at 301 s
+    assert rig.state.last_pull() == NOW + VISIBILITY_TIMEOUT_S + 1
+
+
+def test_a_forward_wall_clock_step_never_ends_the_window_early(rig, clock):  # noqa: F811
+    elapsed = Clock(0.0)
+    core = Mock()
+    core.commands.return_value = []
+    agent = Agent(
+        core,
+        SimpleNamespace(kinds=(MEMBER_KIND,)),
+        rig.state,
+        rig.config,
+        wall_time=clock,
+        monotonic=elapsed,
+    )
+    agent.forget_pull()
+    clock.t, elapsed.t = NOW + 400, 10.0  # the wall clock jumps; only 10 s have passed
+    agent.poll_once()
+    assert rig.state.last_pull() is None
+    elapsed.t = VISIBILITY_TIMEOUT_S - 1
+    agent.poll_once()
+    assert rig.state.last_pull() is None
+    elapsed.t = VISIBILITY_TIMEOUT_S
+    agent.poll_once()
+    assert rig.state.last_pull() == NOW + 400
+
+
+# --- The member sync hold: in memory, on replay, and only after a durable record -------------
+
+
+def test_a_failed_hold_write_closes_admission_while_the_pull_is_fresh(rig, monkeypatch):  # noqa: F811
+    """A revocation arrives, its hold cannot be written, and its ack fails: the pull is
+    seconds old, yet admission closes at once."""
+    core = Mock()
+    core.commands.return_value = [member_command(2, 41)]
+    core.ack.side_effect = CoreUnavailableError("private-bearer")
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=Mock())
+    agent = Agent(core, handlers, rig.state, rig.config)
+    assert rig.admit()["status"] == "ready"
+    write = rig.state._write_exchange
+
+    def failing(name, value, **kwargs):
+        if name == "member_sync_hold.json":
+            raise OSError("disk full")
+        return write(name, value, **kwargs)
+
+    monkeypatch.setattr(rig.state, "_write_exchange", failing)
+    with pytest.raises(CoreUnavailableError):
+        agent.poll_once()
+    handlers.handle.assert_not_called()
+    assert not (rig.config.state_dir / "exchange" / "member_sync_hold.json").exists()
+    assert rig.state.last_pull() == NOW  # fresh: well inside PULL_MAX_AGE_S
+    assert rig.state.member_sync_hold() == 2  # held in memory
+    assert rig.admit()["status"] == "unavailable"
+
+
+class ProcessExit(BaseException):
+    """The process stops here: nothing after it runs, and no handler catches it."""
+
+
+@pytest.mark.parametrize("higher", [False, True])
+def test_a_result_recorded_before_a_crash_releases_its_hold_on_replay(
+    rig,  # noqa: F811
+    clock,
+    monkeypatch,
+    higher,
+):
+    """The process records rev 2's result and stops before releasing the hold. Core accepts
+    the replayed result and never sends rev 2 again: the replay itself releases the hold, but
+    never a hold on rev 3 that is still awaited."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=applying(current))
+    rev2, rev3 = member_command(2, 51), member_command(3, 52)
+    core.commands.return_value = [rev2, rev3] if higher else [rev2]
+    agent = Agent(core, handlers, rig.state, rig.config, wall_time=clock)
+    monkeypatch.setattr(rig.state, "clear_member_sync_hold", Mock(side_effect=ProcessExit()))
+    with pytest.raises(ProcessExit):
+        agent.poll_once()
+    assert rig.state.result(rev2["command_id"])["status"] == "succeeded"
+    assert rig.state.member_set().revision == 2
+    assert rig.state.member_sync_hold() == (3 if higher else 2)
+    core.result.assert_not_called()
+
+    clock.t = NOW + 10
+    state = State(rig.config.state_dir)  # restart
+    current.state = rig.service.state = state
+    agent = Agent(core, handlers, state, rig.config, wall_time=clock)
+    core.commands.return_value = [rev2]  # redelivered; rev 3 is still hidden
+    assert agent.poll_once() == 1
+    assert core.ack.call_count == 1  # replayed, never executed twice
+    replayed_id, replayed = core.result.call_args.args
+    assert replayed_id == rev2["command_id"] and replayed["status"] == "succeeded"
+    assert state.member_set().revision == 2
+    assert state.member_sync_hold() == (3 if higher else None)
+    assert State(rig.config.state_dir).member_sync_hold() == (3 if higher else None)
+    core.commands.return_value = []
+    agent.poll_once()
+    assert state.last_pull() == (NOW if higher else NOW + 10)
+    assert rig.admit(iat=NOW + 10)["status"] == ("unavailable" if higher else "ended")
+
+
+@pytest.mark.parametrize(
+    "status", ["expired", "invalid_payload", "internal_error", "service_unhealthy"]
+)
+def test_a_replayed_failure_never_releases_a_hold(rig, clock, status):  # noqa: F811
+    """Even a hold the set in force would satisfy: only an applied result releases one."""
+    command = member_command(2, 53)
+    rig.state.keep(MemberSet(2, frozenset({SUB}), frozenset(), frozenset()))
+    rig.state.record(command["command_id"], Outcome("failed", status).as_dict())
+    rig.state.hold_member_sync(2)
+    core = Mock()
+    core.commands.return_value = [command]
+    agent = Agent(
+        core, SimpleNamespace(kinds=(MEMBER_KIND,)), rig.state, rig.config, wall_time=clock
+    )
+    assert agent.poll_once() == 1
+    assert rig.state.member_sync_hold() == 2
+
+
+def test_a_hold_of_unknown_revision_is_released_only_by_a_newly_applied_set(rig, clock):  # noqa: F811
+    """A replay proves only what was applied before; a hold whose revision could not be read
+    waits for a set applied now."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=applying(current))
+    agent = Agent(core, handlers, rig.state, rig.config, wall_time=clock)
+    replayed = member_command(2, 57)
+    rig.state.keep(MemberSet(2, frozenset(), frozenset({SUB}), frozenset()))
+    rig.state.record(replayed["command_id"], Outcome("succeeded").as_dict())
+    rig.state.hold_member_sync_in_memory(None)
+    core.commands.return_value = [replayed]
+    agent.poll_once()
+    assert rig.state.member_sync_hold() is not None
+    core.commands.return_value = [member_command(3, 58)]
+    agent.poll_once()
+    assert rig.state.member_set().revision == 3
+    assert rig.state.member_sync_hold() is None
+
+
+def test_a_result_that_cannot_be_recorded_never_releases_the_hold(rig, clock, monkeypatch):  # noqa: F811
+    """Ordering: the hold is released only after `State.record` succeeds."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=applying(current))
+    core.commands.return_value = [member_command(2, 54)]
+    agent = Agent(core, handlers, rig.state, rig.config, wall_time=clock)
+    monkeypatch.setattr(rig.state, "record", Mock(side_effect=OSError("disk full")))
+    with pytest.raises(OSError):
+        agent.poll_once()
+    assert rig.state.member_set().revision == 2  # applied, but its result is not recorded
+    assert rig.state.member_sync_hold() == 2
+    assert State(rig.config.state_dir).member_sync_hold() == 2
+    core.result.assert_not_called()
+    core.commands.return_value = []
+    clock.t = NOW + 10
+    agent.poll_once()
+    assert rig.state.last_pull() == NOW
+    assert rig.admit(iat=NOW + 10)["status"] == "unavailable"
+
+
+def test_the_member_set_and_result_are_flushed_before_the_hold_is_released(
+    rig,  # noqa: F811
+    clock,
+    monkeypatch,
+):
+    """Power loss, not only a crash: the set in force and its result are flushed (file, then
+    rename, then directory) before the hold that protects them is released."""
+    core = Mock()
+    core.ack.return_value = {"cancelled": False}
+    current = SimpleNamespace(state=rig.state)
+    handlers = SimpleNamespace(kinds=(MEMBER_KIND,), handle=applying(current))
+    command = member_command(2, 55)
+    core.commands.return_value = [command]
+    agent = Agent(core, handlers, rig.state, rig.config, wall_time=clock)
+    events, paths = [], {}
+    real_open, real_fsync, real_replace = os.open, os.fsync, os.replace
+
+    def open_(path, *args, **kwargs):
+        fd = real_open(path, *args, **kwargs)
+        paths[fd] = Path(path)
+        return fd
+
+    def fsync(fd):
+        events.append(("fsync", paths.get(fd)))
+        return real_fsync(fd)
+
+    def replace_(source, target):
+        events.append(("replace", Path(target)))
+        return real_replace(source, target)
+
+    clear = rig.state.clear_member_sync_hold
+
+    def clear_(*args, **kwargs):
+        events.append(("clear", None))
+        return clear(*args, **kwargs)
+
+    monkeypatch.setattr(os, "open", open_)
+    monkeypatch.setattr(os, "fsync", fsync)
+    monkeypatch.setattr(os, "replace", replace_)
+    monkeypatch.setattr(rig.state, "clear_member_sync_hold", clear_)
+    agent.poll_once()
+    assert rig.state.member_sync_hold() is None
+    released = events.index(("clear", None))
+    state_dir = rig.config.state_dir
+    ledger = state_dir / "ledger"
+    for target in (state_dir / "member_set.json", ledger / f"{command['command_id']}.json"):
+        renamed = max(i for i, e in enumerate(events) if e == ("replace", target))
+        flushed = max(
+            i
+            for i, e in enumerate(events[:renamed])
+            if e == ("fsync", target.with_name(f".{target.name}.tmp"))
+        )
+        directory = events.index(("fsync", target.parent), renamed)
+        assert flushed < renamed < directory < released, target.name
+
+
+# --- The report: a clamped deadline is stored, a latch must meet the contract ---------------
+
+
+def test_a_clamped_deadline_is_stored_for_every_later_reporter(rig, api, monkeypatch):  # noqa: F811
+    """A deadline left by a clock now behind is shortened once, to 900 s, for good: fresh
+    reporters (each `once`) keep that deadline instead of starting their own 900 s."""
+    rig.state.keep_status_report({"not_before": 10060.0, "unsupported": 3, "failing": False})
+    path = rig.config.state_dir / "exchange" / "status_report.json"
+    sent = []
+    monkeypatch.setattr(api, "_opener", opener(sent))
+    now = Clock(1000.0)
+    assert report(ExchangeStatusReporter(api, State(rig.config.state_dir), clock=now)) is False
+    assert json.loads(path.read_text())["not_before"] == 1000.0 + UNSUPPORTED_BACKOFF_S[-1]
+    now.t = 1899.0
+    assert report(ExchangeStatusReporter(api, State(rig.config.state_dir), clock=now)) is False
+    assert json.loads(path.read_text())["not_before"] == 1900.0
+    assert sent == []
+    now.t = 1900.0
+    assert report(ExchangeStatusReporter(api, State(rig.config.state_dir), clock=now)) is True
+    assert len(sent) == 1
+    assert json.loads(path.read_text()) == {"not_before": None, "unsupported": 0, "failing": False}
+
+
+def test_once_keeps_a_clamped_deadline_across_invocations(built, once_clock):
+    state = State(built.config.state_dir)
+    state.keep_status_report({"not_before": 10060.0, "unsupported": 3, "failing": False})
+    path = built.config.state_dir / "exchange" / "status_report.json"
+    once_clock.t = 1000.0
+    assert once(built) == 0
+    assert built.reports == []
+    assert json.loads(path.read_text())["not_before"] == 1900.0
+    once_clock.t = 1899.0
+    assert once(built) == 0
+    assert built.reports == []
+    once_clock.t = 1900.0
+    assert once(built) == 0
+    assert len(built.reports) == 1
+
+
+def test_a_latch_with_an_impossible_date_reports_a_valid_failure(rig, api, monkeypatch):  # noqa: F811
+    latch = rig.config.state_dir / "exchange" / "sweep_failure_latch.json"
+    latch.write_text('{"last_sweep_at": "2026-02-31T00:00:00.000Z"}')
+    with pytest.raises(ValueError):
+        rig.state.sweep_failure_latch()
+    sent = []
+    monkeypatch.setattr(api, "_opener", opener(sent))
+    reporter = ExchangeStatusReporter(api, State(rig.config.state_dir), clock=Clock(0.0))
+    assert report(reporter, serving=True, at="2026-12-12T00:00:01.000Z") is True
+    (call,) = sent
+    assert call.request.get_method() == "POST"
+    assert json.loads(call.request.data) == {
+        "socket_serving": True,
+        "sweep_failing": True,
+        "last_sweep_at": "2026-12-12T00:00:01.000Z",
+    }
+    assert not latch.exists()
+
+
+# --- No Synapse admin: a ledger lost after the exchange was active --------------------------
+
+
+def test_a_missing_ledger_after_exchange_history_is_failing_without_a_sweeper(rig):  # noqa: F811
+    rig.state.keep_sweep_work({"blocked": False, "recovery": None, "targets": []})
+    (rig.config.state_dir / "exchange" / "devices.json").unlink()
+    state = State(rig.config.state_dir)
+    assert state.last_pull() == NOW
+    agent = Agent(Mock(), SimpleNamespace(kinds=()), state, rig.config)
+    agent.exchange_synapse = None
+    swept = agent.sweep_exchange()
+    assert swept is False
+    assert agent.exchange_sweep_failing(swept) is True
+
+
+def test_a_tenant_with_no_exchange_history_is_not_failing_without_a_sweeper(rig, tmp_path):  # noqa: F811
+    agent = Agent(Mock(), SimpleNamespace(kinds=()), State(tmp_path / "virgin"), rig.config)
+    agent.exchange_synapse = None
+    swept = agent.sweep_exchange()
+    assert swept is True
+    assert agent.exchange_sweep_failing(swept) is False
+
+
+# --- Transport ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("route", ["commands", "report"])
+def test_409_outside_a_command_ack_or_result_is_core_unavailable(api, monkeypatch, route):
+    monkeypatch.setattr(api, "_opener", opener([], status=409))
+    with pytest.raises(CoreUnavailableError) as raised:
+        if route == "commands":
+            api.commands((MEMBER_KIND,), 0)
+        else:
+            api.report_exchange_status(
+                socket_serving=False, sweep_failing=False, last_sweep_at=sweep_instant()
+            )
+    assert not isinstance(raised.value, core_api.CommandGoneError)
+
+
+def test_409_on_a_command_ack_or_result_is_gone(api, monkeypatch):
+    monkeypatch.setattr(api, "_opener", opener([], status=409))
+    command_id = "c0ffee00-1111-4222-8333-000000000056"
+    with pytest.raises(core_api.CommandGoneError):
+        api.ack(command_id)
+    with pytest.raises(core_api.CommandGoneError):
+        api.result(command_id, {"status": "succeeded"})
+
+
+class TunnelSocket:
+    """One end of a socket pair, standing in for the TCP connection to the proxy."""
+
+    def __init__(self, sock):
+        self._sock = sock
+
+    def setsockopt(self, *args):
+        pass
+
+    def sendall(self, data):
+        self._sock.sendall(data)
+
+    def makefile(self, *args, **kwargs):
+        return self._sock.makefile(*args, **kwargs)
+
+    def close(self):
+        self._sock.close()
+
+
+@pytest.mark.parametrize("tunnelled", [True, False])
+def test_tls_verifies_the_tunnel_destination_never_the_proxy(monkeypatch, tunnelled):
+    from tenant_agent import synapse
+
+    ours, proxy = socket.socketpair()
+    proxy.sendall(b"HTTP/1.1 200 Connection established\r\n\r\n")
+    dialled = []
+
+    def open_within(host, port, deadline):
+        dialled.append((host, port))
+        return TunnelSocket(ours)
+
+    monkeypatch.setattr(synapse, "_open_within", open_within)
+    names = []
+
+    class Context:
+        def wrap_socket(self, sock, *, server_hostname, do_handshake_on_connect):
+            names.append(server_hostname)
+            return sock
+
+    connection = synapse._DeadlineHTTPSConnection(
+        "proxy.internal", port=3128, deadline=synapse._Deadline(5.0, None), context=Context()
+    )
+    if tunnelled:
+        connection.set_tunnel("core.example.test", 443)
+    try:
+        with pytest.raises(OSError, match="not deadline-bound"):
+            connection.connect()
+    finally:
+        ours.close()
+        proxy.settimeout(1.0)
+        request = proxy.recv(4096) if tunnelled else b""
+        proxy.close()
+    assert dialled == [("proxy.internal", 3128)]
+    assert names == (["core.example.test"] if tunnelled else ["proxy.internal"])
+    if tunnelled:
+        assert request.startswith(b"CONNECT core.example.test:443 HTTP/1.1\r\n")

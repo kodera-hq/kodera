@@ -34,6 +34,11 @@ def wall_clock() -> float:
     return time.time()
 
 
+def monotonic_clock() -> float:
+    """Elapsed seconds within this process: no step of the wall clock moves it."""
+    return time.monotonic()
+
+
 def _expired(command: dict[str, Any]) -> bool:
     """Fail closed: a command whose expiry is missing or unreadable is treated as expired."""
     try:
@@ -138,8 +143,13 @@ class ExchangeStatusReporter:
                     self._storage_failed()
         now = self._clock()
         if self._not_before is not None:
-            # A clock set back must not stretch a wait beyond the longest step.
-            self._not_before = min(self._not_before, now + UNSUPPORTED_BACKOFF_S[-1])
+            # A clock set back must not stretch a wait beyond the longest step. The shortened
+            # deadline is stored before returning, so the next `once` or restart keeps it
+            # instead of starting another full wait from its own clock.
+            ceiling = now + UNSUPPORTED_BACKOFF_S[-1]
+            if self._not_before > ceiling:
+                self._not_before = ceiling
+                self._keep_schedule()
             if now < self._not_before:
                 return False
         if self._latched is not None:
@@ -193,18 +203,21 @@ class Agent:
         *,
         visibility_timeout_s: float = VISIBILITY_TIMEOUT_S,
         wall_time: Callable[[], float] = wall_clock,
+        monotonic: Callable[[], float] = monotonic_clock,
     ) -> None:
         self._api, self._handlers, self._state = api, handlers, state
         self.exchange_config = config
         self._pending_commands: set[str] = set()
-        self._unapplied_member_sync = False
         self._warned_unapplied = False
         self._warned_unswept = False
         self.exchange_synapse: Synapse | None = None
         self.visibility_timeout_s = visibility_timeout_s
-        self._wall_time = wall_time
+        self._wall_time, self._monotonic = wall_time, monotonic
         # Mirrors the durable barrier, so a failed write still holds this process.
         self._barrier_until: float | None = None
+        # When this process last armed the barrier, on the monotonic clock: a full window must
+        # also elapse on it, so a forward step of the wall clock cannot end the wait early.
+        self._barrier_armed_at: float | None = None
 
     def sweep_exchange(self) -> bool:
         """Cleanup runs with the flag on or off; no listener is started here."""
@@ -273,11 +286,21 @@ class Agent:
     def _arm_visibility_barrier(self) -> None:
         # Armed now, it ends no earlier than any barrier armed before (the clock moves forward;
         # one set back is clamped at the check).
+        self._barrier_armed_at = self._monotonic()
         until = self._wall_time() + self.visibility_timeout_s
         self._barrier_until = until
         self._state.keep_visibility_barrier(until)
 
-    def _visibility_barrier_open(self, now: float) -> bool:
+    def _visibility_barrier_open(self, now: float, now_monotonic: float) -> bool:
+        """Whether a page requested at `now` (wall) and `now_monotonic` may still miss a hidden
+        command. Both are read before the request: Core fixes its selection time when the
+        request arrives, so a page selected inside the window proves nothing, whenever its
+        answer arrives."""
+        if (
+            self._barrier_armed_at is not None
+            and now_monotonic - self._barrier_armed_at < self.visibility_timeout_s
+        ):
+            return True
         horizon = now + self.visibility_timeout_s
         if self._barrier_until is not None:
             self._barrier_until = min(self._barrier_until, horizon)
@@ -321,6 +344,44 @@ class Agent:
         if required > current:
             self._state.hold_member_sync(required)
 
+    def _hold_in_memory(self, revision: object) -> None:
+        """A failed hold, clear or read leaves this process held, visible to admission through
+        `State.member_sync_hold`, until a set at least this recent is applied and recorded.
+        Without a revision, the next one after the set in force is required; if even that
+        cannot be read, only a set newly applied releases the hold (never a replay)."""
+        if type(revision) is int and revision >= 1:
+            self._state.hold_member_sync_in_memory(revision)
+            return
+        try:
+            members = self._state.member_set()
+        except (OSError, ValueError, KeyError, TypeError):
+            self._state.hold_member_sync_in_memory(None)
+            return
+        self._state.hold_member_sync_in_memory(members.revision + 1 if members is not None else 1)
+
+    @staticmethod
+    def _page_revision(commands: list[dict[str, Any]]) -> int | None:
+        revisions = [
+            command["payload"]["revision"]
+            for command in commands
+            if command.get("kind") == MEMBER_KIND
+            and isinstance(command.get("payload"), dict)
+            and type(command["payload"].get("revision")) is int
+        ]
+        return max(revisions) if revisions else None
+
+    def _release_satisfied_hold(self, *, newly_applied: bool) -> None:
+        """After a member set is applied and its result recorded (durably, both): release what
+        the set in force satisfies, never a hold on a higher revision. A replay
+        (`newly_applied=False`) never releases a hold whose revision is unknown."""
+        members = None
+        try:
+            members = self._state.member_set()
+            if members is not None:
+                self._state.clear_member_sync_hold(members.revision, newly_applied=newly_applied)
+        except (OSError, ValueError, KeyError, TypeError):
+            self._hold_in_memory(None if members is None else members.revision)
+
     def _exchange_active(self) -> bool:
         return self.exchange_config is not None and self.exchange_config.exchange_socket_configured
 
@@ -351,6 +412,8 @@ class Agent:
         """Process every command Core returns now. Returns how many were reported."""
         reported = 0
         active = self._exchange_active()
+        # Read before the request: what the page can prove is fixed when Core selects it.
+        poll_started, poll_started_monotonic = self._wall_time(), self._monotonic()
         try:
             commands = self._api.commands(self._handlers.kinds, wait_s)
         except Exception:
@@ -376,7 +439,7 @@ class Agent:
             try:
                 self._retain_unapplied_members(commands)
             except (OSError, ValueError, KeyError, TypeError):
-                self._unapplied_member_sync = True
+                self._hold_in_memory(self._page_revision(commands))
         for command in commands:
             command_id = str(command.get("command_id", ""))
             if not _COMMAND_ID.fullmatch(command_id):
@@ -387,7 +450,7 @@ class Agent:
                             (members.revision + 1) if members is not None else 1
                         )
                     except (OSError, ValueError, KeyError, TypeError):
-                        self._unapplied_member_sync = True
+                        self._hold_in_memory(None)
                 log.warning("ignored a command without a well-formed command_id")
                 continue
             stored = self._state.result(command_id)
@@ -399,9 +462,9 @@ class Agent:
                     and stored.get("status") == "failed"
                     and stored.get("error_code") in ("expired", "invalid_payload", "internal_error")
                 ):
+                    payload = command.get("payload")
+                    target_rev = payload.get("revision") if isinstance(payload, dict) else None
                     try:
-                        payload = command.get("payload")
-                        target_rev = payload.get("revision") if isinstance(payload, dict) else None
                         members = self._state.member_set()
                         if (
                             members is None
@@ -414,7 +477,17 @@ class Agent:
                                 else ((members.revision + 1) if members is not None else 1)
                             )
                     except (OSError, ValueError, KeyError, TypeError):
-                        self._unapplied_member_sync = True
+                        self._hold_in_memory(target_rev)
+                elif (
+                    self._exchange_active()
+                    and command.get("kind") == MEMBER_KIND
+                    and stored.get("status") != "failed"
+                ):
+                    # The process may have stopped after recording this result and before
+                    # releasing the hold its set satisfies: Core accepts the replay and never
+                    # sends that revision again, so reconcile now. A hold on a higher revision
+                    # stays; a failed result never releases anything.
+                    self._release_satisfied_hold(newly_applied=False)
                 self._pending_commands.discard(command_id)
                 try:
                     self._api.result(command_id, stored)
@@ -440,8 +513,8 @@ class Agent:
                 outcome = self._handlers.handle(str(command.get("kind", "")), payload)
             applied_members = False
             if self._exchange_active() and command.get("kind") == MEMBER_KIND:
+                target_rev = payload.get("revision") if isinstance(payload, dict) else None
                 try:
-                    target_rev = payload.get("revision") if isinstance(payload, dict) else None
                     members = self._state.member_set()
                     if (
                         outcome.error_code in ("expired", "invalid_payload", "internal_error")
@@ -457,21 +530,16 @@ class Agent:
                     else:
                         applied_members = True
                 except (OSError, ValueError, KeyError, TypeError):
-                    self._unapplied_member_sync = True
+                    self._hold_in_memory(target_rev)
             result = outcome.as_dict()
             # Recorded before it is reported: a crash between the two replays the same result.
+            # A failed `record` raises here, before any hold is released.
             self._state.record(command_id, result)
             self._pending_commands.discard(command_id)
             if applied_members:
-                # Only now, applied and recorded, may the hold this set satisfies clear.
-                try:
-                    held = self._state.member_sync_hold()
-                    members = self._state.member_set()
-                    if held is None or (members is not None and members.revision >= held):
-                        self._state.clear_member_sync_hold()
-                        self._unapplied_member_sync = False
-                except (OSError, ValueError, KeyError, TypeError):
-                    self._unapplied_member_sync = True
+                # Only now, applied and recorded (both durably), may the hold this set
+                # satisfies clear.
+                self._release_satisfied_hold(newly_applied=True)
             try:
                 self._api.result(command_id, result)
             except CommandGoneError:
@@ -483,10 +551,10 @@ class Agent:
                 hold_active = self._state.member_sync_hold() is not None
             except (OSError, ValueError, KeyError, TypeError):
                 hold_active = True
-                self._unapplied_member_sync = True
-            unapplied = bool(self._pending_commands) or self._unapplied_member_sync or hold_active
-            # Within Core's visibility window an empty page may hide a delivered command.
-            hidden = self._visibility_barrier_open(self._wall_time())
+            unapplied = bool(self._pending_commands) or hold_active
+            # Within Core's visibility window an empty page may hide a delivered command: the
+            # page counts only if it was requested after the whole window, on both clocks.
+            hidden = self._visibility_barrier_open(poll_started, poll_started_monotonic)
             if not commands:
                 if unapplied or hidden:
                     if not self._warned_unapplied:

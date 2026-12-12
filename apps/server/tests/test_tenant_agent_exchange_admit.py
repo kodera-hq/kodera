@@ -1242,7 +1242,13 @@ def test_exchange_state_errors_preserve_results_and_later_commands(
     for command in (member, channel):
         assert rig.state.result(command["command_id"])["status"] == "succeeded"
     assert api.result.call_count == 2
-    assert agent._unapplied_member_sync
+    # The failure leaves this process held, and admission sees it (or the read still fails).
+    if operation == "member_sync_hold":
+        assert rig.state._member_sync_hold_memory is None
+    else:
+        assert rig.state._member_sync_hold_memory is not None or (
+            rig.state._member_sync_hold_unknown
+        )
     api.commands.return_value = []
     rig.state.record_pull(now=NOW - 601)
     assert agent.poll_once() == 0
@@ -1280,8 +1286,10 @@ def test_member_sync_hold_is_monotonic_durable_and_independent_of_pull(rig):
     assert json.loads(path.read_text()) == {"required_revision": 3}
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert state.last_pull() == NOW
-    state.clear_member_sync_hold()
-    state.clear_member_sync_hold()
+    state.clear_member_sync_hold(2)
+    assert state.member_sync_hold() == 3  # a higher hold survives an older applied set
+    state.clear_member_sync_hold(3)
+    state.clear_member_sync_hold(3)
     assert state.member_sync_hold() is None
     assert state.last_pull() == NOW
 

@@ -222,9 +222,13 @@ class _DeadlineHTTPSConnection(http.client.HTTPSConnection):
         return _open_within(address[0], address[1], self._deadline)
 
     def connect(self) -> None:
-        http.client.HTTPConnection.connect(self)  # the deadline-bound TCP connection
+        # The deadline-bound TCP connection, and the proxy's `CONNECT` tunnel when there is one.
+        http.client.HTTPConnection.connect(self)
+        # Through a tunnel the peer is the tunnel's destination, never the proxy (as in
+        # `http.client.HTTPSConnection.connect`).
+        server_hostname = self._tunnel_host or self.host  # type: ignore[attr-defined]
         sock = self._context.wrap_socket(  # type: ignore[attr-defined]
-            self.sock, server_hostname=self.host, do_handshake_on_connect=False
+            self.sock, server_hostname=server_hostname, do_handshake_on_connect=False
         )
         self.sock = sock
         if not isinstance(sock, _DeadlineSSLSocket):

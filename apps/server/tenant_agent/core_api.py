@@ -19,7 +19,8 @@ class CoreUnavailableError(Exception):
 
 
 class CommandGoneError(Exception):
-    """Core answered 409 on ack: the command is terminal, cancelled or expired. Do not execute."""
+    """Core answered 409 on a command's ack or result: the command is terminal, cancelled or
+    expired. Do not execute. On any other route a 409 is `CoreUnavailableError`."""
 
 
 class ExchangeStatusUnsupportedError(Exception):
@@ -34,6 +35,18 @@ EXCHANGE_STATUS_TIMEOUT_S = 10.0
 _UTC_INSTANT = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:[.][0-9]{1,9})?Z"
 )
+
+
+def utc_instant_valid(value: object) -> bool:
+    """Whether `value` meets the outgoing `last_sweep_at` contract: an RFC 3339 UTC instant
+    that is also a real calendar instant (no February 31)."""
+    if not isinstance(value, str) or not _UTC_INSTANT.fullmatch(value):
+        return False
+    try:
+        datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
 
 
 def now() -> str:
@@ -56,10 +69,12 @@ class CoreApi:
         *,
         timeout: float | None = None,
         not_found: type[Exception] | None = None,
+        gone: bool = False,
         read: bool = True,
     ) -> tuple[int, Any]:
         """One request: its status and, when `read`, its decoded body. With `read=False` the
-        response is closed unread, whatever its size. Never longer than its time limit."""
+        response is closed unread, whatever its size. Never longer than its time limit. Only a
+        call made with `gone` (a command's ack or result) reads `409` as `CommandGoneError`."""
         limit = self._timeout if timeout is None else timeout
         request = _Request(  # Core's own URL, from config
             self._base + path,
@@ -79,7 +94,7 @@ class CoreApi:
         except urllib.error.HTTPError as exc:
             if exc.code == 404 and not_found is not None:
                 raise not_found(f"{method} {path} answered 404") from exc
-            if exc.code == 409:
+            if exc.code == 409 and gone:
                 raise CommandGoneError(path) from exc
             # A 3xx lands here too: `_NoRedirect` answers it as the error it is.
             raise CoreUnavailableError(f"{method} {path} answered {exc.code}") from exc
@@ -99,8 +114,9 @@ class CoreApi:
         *,
         timeout: float | None = None,
         not_found: type[Exception] | None = None,
+        gone: bool = False,
     ) -> Any:
-        return self._call(method, path, body, timeout=timeout, not_found=not_found)[1]
+        return self._call(method, path, body, timeout=timeout, not_found=not_found, gone=gone)[1]
 
     def commands(self, kinds: tuple[str, ...], wait_s: int) -> list[dict[str, Any]]:
         """Strict: only `200` with `{"commands": [<object>, ...]}` is a page. Anything else
@@ -125,6 +141,7 @@ class CoreApi:
             "POST",
             f"/agent/v1/commands/{command_id}/ack",
             {"accepted_at": now(), "agent_version": AGENT_VERSION, "boot_id": self._boot_id},
+            gone=True,
         )
         return answer
 
@@ -140,7 +157,7 @@ class CoreApi:
             body["error_detail"] = outcome["detail"]
         if outcome.get("artefacts") is not None:
             body["artefacts"] = outcome["artefacts"]
-        self._request("POST", f"/agent/v1/commands/{command_id}/result", body)
+        self._request("POST", f"/agent/v1/commands/{command_id}/result", body, gone=True)
 
     def report_exchange_status(
         self, *, socket_serving: bool, sweep_failing: bool, last_sweep_at: str
@@ -151,9 +168,8 @@ class CoreApi:
         Raises `ExchangeStatusUnsupportedError` on a pre-C3 Core (`404`)."""
         if type(socket_serving) is not bool or type(sweep_failing) is not bool:
             raise TypeError("exchange status flags must be booleans")
-        if not isinstance(last_sweep_at, str) or not _UTC_INSTANT.fullmatch(last_sweep_at):
+        if not utc_instant_valid(last_sweep_at):
             raise ValueError("last_sweep_at must be an RFC 3339 UTC instant")
-        datetime.fromisoformat(last_sweep_at.replace("Z", "+00:00"))  # a real calendar instant
         status, _ = self._call(
             "POST",
             EXCHANGE_STATUS_PATH,
