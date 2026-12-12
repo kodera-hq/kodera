@@ -2,6 +2,7 @@ package io.kodera.android.session
 
 import io.kodera.android.DevelopmentBuild
 import io.kodera.android.client.readAccount
+import io.kodera.android.client.readTenant
 import io.kodera.android.client.ProximityCheckInReceipt
 import io.kodera.android.client.ProximityBrokerPeer
 import io.kodera.android.client.ProximityRefusedException
@@ -3678,8 +3679,10 @@ class SessionControllerTests {
     private class PausingStore(private val inner: io.kodera.android.client.MatrixSessionExchangeDeadlines) :
         io.kodera.android.client.MatrixSessionExchangeDeadlines by inner {
         @Volatile var pauseAfterTenant: (() -> Unit)? = null
+        /** The realm session that last wrote a tenant slug. */
+        @Volatile var lastTenantScope: io.kodera.android.client.MatrixExchangeScope? = null
         override fun store(scope: io.kodera.android.client.MatrixExchangeScope, record: String, value: String?): Boolean {
-            val written = inner.store(scope, record, value)
+            val written = synchronized(this) { inner.store(scope, record, value).also { if (it && record.startsWith("tenant\n")) lastTenantScope = scope } }
             if (record.startsWith("tenant\n")) synchronized(this) { pauseAfterTenant.also { pauseAfterTenant = null } }?.invoke()
             return written
         }
@@ -3714,6 +3717,47 @@ class SessionControllerTests {
                 resume.countDown()
                 assertFalse("the retired owner publishes nothing", late.get(10, java.util.concurrent.TimeUnit.SECONDS))
                 assertEquals("B's tenant stands", "atelier", f.controller.rememberedExchangeTenant(issuer, vaultSubject, organisationA))
+            } finally {
+                resume.countDown()
+                pool.shutdownNow()
+            }
+        }
+    }
+
+    /**
+     * Two resolutions of the same active owner keep different slugs at once: `old` reaches the disk and pauses
+     * before it is published, while `new` is asked for. Whatever the order, the slug kept in memory is the one
+     * the last write left on disk.
+     */
+    @Test fun concurrentTenantWritesOfOneOwnerKeepMemoryAndDiskTheSame() {
+        val store = PausingStore(io.kodera.android.client.MatrixSessionExchangeDeadlines.InMemory())
+        val world = ExchangeWorld(store = store)
+        world.controller(memberOf(workspaceA), memberOf(workspaceA)).use { f ->
+            f.signIn("grant-first")
+            f.drainWorkers()
+            val owner = checkNotNull(f.service.captureAcceptedOwner())
+            val written = java.util.concurrent.CountDownLatch(1)
+            val resume = java.util.concurrent.CountDownLatch(1)
+            store.pauseAfterTenant = { written.countDown(); resume.await(10, java.util.concurrent.TimeUnit.SECONDS) }
+            val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+            try {
+                val first = pool.submit<Boolean> { f.controller.rememberExchangeTenant(owner, vaultSubject, organisationA, "old") }
+                assertTrue("`old` is on disk", written.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                val secondThread = java.util.concurrent.atomic.AtomicReference<Thread>()
+                val second = pool.submit<Boolean> {
+                    secondThread.set(Thread.currentThread())
+                    f.controller.rememberExchangeTenant(owner, vaultSubject, organisationA, "new")
+                }
+                // `new` either finishes on its own (nothing serialises it) or waits behind `old`.
+                val deadline = System.nanoTime() + 10_000_000_000L
+                while (!second.isDone && secondThread.get()?.state != Thread.State.BLOCKED && System.nanoTime() < deadline) Thread.sleep(5)
+                resume.countDown()
+                assertTrue(first.get(10, java.util.concurrent.TimeUnit.SECONDS))
+                assertTrue(second.get(10, java.util.concurrent.TimeUnit.SECONDS))
+                val onDisk = store.readTenant(checkNotNull(store.lastTenantScope), organisationA)
+                assertEquals("new", onDisk)
+                assertEquals("memory matches the disk", onDisk,
+                    f.controller.rememberedExchangeTenant(issuer, vaultSubject, organisationA))
             } finally {
                 resume.countDown()
                 pool.shutdownNow()

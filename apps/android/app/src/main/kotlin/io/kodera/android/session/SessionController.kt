@@ -288,6 +288,15 @@ class SessionController internal constructor(
         private set
     private enum class MarkerState { ABSENT, PRESENT, UNAVAILABLE }
     private val vaultStateLock = Any()
+
+    /**
+     * One lock per accepted owner, serialising [rememberExchangeTenant]'s disk write with its publication. Taken
+     * before [vaultStateLock], never inside it, and never by a sign-out or retirement; per owner, so a retired
+     * owner's stalled write never holds back the tenant of the session that replaced it.
+     */
+    private val tenantWriteLocks = java.util.WeakHashMap<AcceptedOwner, Any>()
+
+    private fun tenantWriteLock(owner: AcceptedOwner): Any = synchronized(tenantWriteLocks) { tenantWriteLocks.getOrPut(owner) { Any() } }
     @Volatile private var vaultNotWiped = false
     /**
      * Advances at every session start, session end and push-ID registration. A late clean-up deletes
@@ -1873,6 +1882,12 @@ class SessionController internal constructor(
             accountFor = { serverName -> exchangeAccount(owner, subject, org.id, serverName) },
             rememberTenant = { slug -> rememberExchangeTenant(owner, subject, org.id, slug) },
             rememberedTenant = { exchangeAccounts.tenant(tenantKey) ?: scope()?.let { store.readTenant(it, org.id) } },
+            // Memory only (no disk, no lock): asked on the main thread just before the browser shows.
+            rememberedTenantNow = {
+                exchangeAccounts.tenant(tenantKey)?.let { slug ->
+                    exchangeAccounts.existingAccount("$issuer\n@${subject.orEmpty()}:$slug.$matrixDomain")
+                }
+            },
         )
     }
 
@@ -1920,10 +1935,14 @@ class SessionController internal constructor(
     internal fun rememberExchangeTenant(owner: AcceptedOwner, subject: String?, organisationId: String, slug: String): Boolean {
         val store = matrixSessionExchange.client?.store ?: return false
         val realm = exchangeScopeFor(owner) ?: return false
-        if (owner.isRetired || generation !== owner || !store.writeTenant(realm, organisationId, slug)) return false
-        synchronized(vaultStateLock) {
-            if (owner.isRetired || generation !== owner) return false
-            exchangeAccounts.rememberTenant(exchangeTenantKey(owner.session.issuer, subject, organisationId), slug)
+        // One writer at a time, from the disk write to the publication: the slug kept in memory is always the
+        // one left on disk, whichever of two concurrent resolutions writes last.
+        synchronized(tenantWriteLock(owner)) {
+            if (owner.isRetired || generation !== owner || !store.writeTenant(realm, organisationId, slug)) return false
+            synchronized(vaultStateLock) {
+                if (owner.isRetired || generation !== owner) return false
+                exchangeAccounts.rememberTenant(exchangeTenantKey(owner.session.issuer, subject, organisationId), slug)
+            }
         }
         return true
     }
