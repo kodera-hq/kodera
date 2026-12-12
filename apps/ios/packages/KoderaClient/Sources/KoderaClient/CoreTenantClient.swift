@@ -41,8 +41,9 @@ public struct MatrixSessionExchangeEndpoint: Equatable, Sendable {
     /// What a `200` body came to, checked field by field before anything is stored.
     public enum SessionAnswer: Equatable, Sendable {
         case session(PersistedMatrixSession)
-        /// Outside the contract. `accessToken` is the issued token to log out, when one was readable.
-        case malformed(accessToken: String?)
+        /// Outside the contract. `accessToken` is the issued token to log out, when one was readable, and
+        /// `deviceId` its device, when that was readable and valid: the logout is reserved for that device.
+        case malformed(accessToken: String?, deviceId: String?)
         /// A well-formed session for someone else, or on another homeserver: logged out, never kept.
         case wrongUser(accessToken: String)
     }
@@ -53,11 +54,13 @@ public struct MatrixSessionExchangeEndpoint: Equatable, Sendable {
         let root = (try? StrictJSON.parse(payload, byteLimit: 65_536))?.object
         let rawAccess = root?["access_token"]?.string
         let access = rawAccess.flatMap { Self.validToken($0) ? $0 : nil }
+        let rawDevice = root?["device_id"]?.string
+        let device = rawDevice.flatMap { Self.validDeviceId($0) ? $0 : nil }
         guard let root, Set(root.keys) == ["user_id", "device_id", "access_token", "refresh_token", "expires_in_ms"],
               let userId = root["user_id"]?.string, let deviceId = root["device_id"]?.string,
               let access, let refresh = root["refresh_token"]?.string, Self.validToken(refresh),
               let expires = root["expires_in_ms"]?.integer, expires >= 1, Self.validDeviceId(deviceId) else {
-            return .malformed(accessToken: access)
+            return .malformed(accessToken: access, deviceId: device)
         }
         guard userId == expectedUserId, userId.hasSuffix(":" + serverName),
               let session = try? PersistedMatrixSession(homeserverOrigin: origin, serverName: serverName, userId: userId,

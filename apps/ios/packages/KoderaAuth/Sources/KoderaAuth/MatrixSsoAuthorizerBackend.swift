@@ -14,11 +14,18 @@ public final class MatrixSsoAuthorizerBackend: NSObject {
     #if os(iOS)
     public typealias Presenter = @MainActor () -> UIViewController?
     private let presenter: Presenter
-    private var activeSession: ASWebAuthenticationSession?
+    /// The open sheet and the presentation it belongs to: a cancellation names its own presentation, so a late
+    /// one never reaches a later presentation's sheet on this shared backend.
+    private let slot = MatrixSsoSheetSlot<ASWebAuthenticationSession>()
 
     public init(presenter: @escaping Presenter) {
         self.presenter = presenter
         super.init()
+    }
+
+    /// Cancels presentation `id`'s sheet, and only while that presentation still holds the slot.
+    private func cancelSession(id: UUID) {
+        slot.sheet(for: id)?.cancel()
     }
     #else
     public override init() {
@@ -40,12 +47,14 @@ public final class MatrixSsoAuthorizerBackend: NSObject {
     ) async throws(MatrixClientFailure) -> MatrixSsoTokenGrant {
         try fence.checkActive()
         #if os(iOS)
-        guard activeSession == nil else {
+        guard !slot.isOccupied else {
             throw .identityUnavailable
         }
         guard presenter()?.view.window != nil else {
             throw .identityUnavailable
         }
+        // This presentation's own identity: every cancellation below names it.
+        let presentationId = UUID()
         // The caller's own check (a sibling's `403` since it was admitted), here on the main actor, and the
         // sheet's registration in the same step: nothing is presented once it fails, and a `403` recorded after
         // it, from any thread, cancels the lease, so the sheet is skipped or, already shown, cancelled.
@@ -53,20 +62,20 @@ public final class MatrixSsoAuthorizerBackend: NSObject {
         defer { lease.end() }
         lease.whenCancelled {
             Task { @MainActor [weak self] in
-                self?.activeSession?.cancel()
+                self?.cancelSession(id: presentationId)
             }
         }
 
         let watchdog = Task { @MainActor [weak self] in
             try? await Task.sleep(for: AppAuthBackend.browserLimit)
             guard !Task.isCancelled else { return }
-            self?.activeSession?.cancel()
+            self?.cancelSession(id: presentationId)
         }
         defer { watchdog.cancel() }
 
         let fenceToken = fence.registerCancellation { [weak self] in
             Task { @MainActor in
-                self?.activeSession?.cancel()
+                self?.cancelSession(id: presentationId)
             }
         }
         defer { fence.unregisterCancellation(fenceToken) }
@@ -98,29 +107,36 @@ public final class MatrixSsoAuthorizerBackend: NSObject {
                 }
                 session.presentationContextProvider = self
                 session.prefersEphemeralWebBrowserSession = false
-                self.activeSession = session
-                // Again in the same main-actor turn as `start()`. A `403` recorded after this check cancels the
-                // lease, and its hook cancels the session on the main actor once this turn (and `start()`) is over.
-                let refused: MatrixClientFailure?
-                do throws(MatrixClientFailure) { try MatrixSsoPresentation.check(); refused = nil } catch { refused = error }
-                let cancelled = lease.isCancelled
-                if let refused {
-                    self.activeSession = nil
-                    continuation.resume(returning: .failure(refused))
-                } else if cancelled {
-                    self.activeSession = nil
+                self.slot.open(session, id: presentationId)
+                // Again in the same main-actor turn as `start()`.
+                do throws(MatrixClientFailure) { try MatrixSsoPresentation.check() } catch {
+                    self.slot.close(id: presentationId)
+                    continuation.resume(returning: .failure(error))
+                    return
+                }
+                // The lease's check and `start()` as one step under the lease's lock: a `403` recorded on any
+                // thread either cancelled the lease before (nothing starts) or waits until `start()` returned,
+                // and its hook then cancels this presentation's started sheet.
+                let started: Bool? = lease.performIfActive {
+                    guard !fence.isInvalidated else { return false }
+                    return session.start()
+                }
+                guard let started else {
+                    self.slot.close(id: presentationId)
                     continuation.resume(returning: .failure(.accessEnded))
-                } else if fence.isInvalidated || !session.start() {
-                    self.activeSession = nil
+                    return
+                }
+                if !started {
+                    self.slot.close(id: presentationId)
                     continuation.resume(returning: .failure(fence.isInvalidated ? .signedOut : .identityUnavailable))
                 }
             }
         } onCancel: {
             Task { @MainActor [weak self] in
-                self?.activeSession?.cancel()
+                self?.cancelSession(id: presentationId)
             }
         }
-        activeSession = nil
+        slot.close(id: presentationId)
         if fence.isInvalidated {
             throw .signedOut
         }

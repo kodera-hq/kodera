@@ -1329,7 +1329,8 @@ final class AppSessionModel: ObservableObject {
     /// removal is left to that removal. A record a sibling repaired before this started (the account clear
     /// again at that same generation) makes the removal pending instead, persisted, for the next admission.
     /// `accessToken` is the unkept row's own: on a clear account nothing happens once a sibling stored its own
-    /// row since (that row stays, and is never marked pending).
+    /// row since (that row stays, and is never marked pending), whether that is seen before the removal or
+    /// only once it was refused or failed.
     nonisolated static func removeStoredSessionOfUnkeptWrite(
         _ vault: KeychainSessionVault, binding: SessionVaultBinding, admission: MatrixAccountAdmission?,
         accessToken: String, fence: SessionFence, endedAccounts: MatrixAccessEndedAccounts
@@ -1353,14 +1354,15 @@ final class AppSessionModel: ObservableObject {
                 // A sibling repaired the persisted record while the row was read (the account is clear again at
                 // this same generation): the unkept row is still there, and its removal becomes pending. A newer
                 // generation (a recovery, a newer `403`) or a retired fence records nothing.
-                _ = endedAccounts.recordUnkeptRemovalFailed(key, generation: generation,
+                _ = endedAccounts.recordUnkeptRemovalFailed(key, generation: generation, accessToken: accessToken,
                                                             shouldRecord: { !fence.isInvalidated })
             }
             return removed
         } catch {
             // The Keychain refused: the unkept row is still there. Its removal becomes pending (and persisted), so
             // no start restores it once the record recovers; the removal is retried before anything else.
-            _ = endedAccounts.recordUnkeptRemovalFailed(key, generation: generation, shouldRecord: { !fence.isInvalidated })
+            _ = endedAccounts.recordUnkeptRemovalFailed(key, generation: generation, accessToken: accessToken,
+                                                        shouldRecord: { !fence.isInvalidated })
             return false
         }
     }
@@ -1675,6 +1677,12 @@ final class AppSessionModel: ObservableObject {
                     endedAccounts.beginDeviceLogout(Self.accountKey(binding), deviceId: deviceId, admission: admission,
                                                     accessToken: accessToken)
                 }
+            },
+            canStoreOnDevice: { admission, deviceId in
+                // Asked under the vault lock, inside the seal's own check: a session issued before a device
+                // logout finished is never stored onto that device.
+                guard let binding = box.binding else { return true }
+                return endedAccounts.canStoreOnDevice(Self.accountKey(binding), deviceId: deviceId, admission: admission)
             },
             confirmStored: { admission, accessToken in
                 guard let binding = box.binding else { return true }

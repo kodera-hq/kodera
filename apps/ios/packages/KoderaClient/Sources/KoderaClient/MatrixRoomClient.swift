@@ -157,6 +157,17 @@ public final class MatrixSsoPresentationLease: @unchecked Sendable {
 
     public var isCancelled: Bool { lock.withLock { cancelled } }
 
+    /// Runs `body` only while the lease is not cancelled, as one step with that check: a `cancel()` from any
+    /// thread waits until `body` returned, so a sheet started here is always seen by the cancellation that
+    /// follows. `nil` when the lease was already cancelled (`body` did not run). `body` must not call back into
+    /// this lease.
+    public func performIfActive<T>(_ body: () -> T) -> T? {
+        lock.withLock {
+            guard !cancelled else { return nil }
+            return body()
+        }
+    }
+
     /// Runs `hook` once the lease is cancelled; at once when it already is.
     public func whenCancelled(_ hook: @escaping @Sendable () -> Void) {
         let now: Bool = lock.withLock {
@@ -261,13 +272,16 @@ public struct MatrixExchangeRequest: Equatable, Sendable {
     /// cancelled), with its device ID and access token: `false` when a sibling's session on that same device
     /// already owns the account (a recovery, or a session stored at the same generation with another token),
     /// so a logout would end the sibling's device too. The session is then dropped without a logout.
-    public let shouldLogoutCancelled: @Sendable (_ deviceId: String, _ accessToken: String) -> Bool
+    /// Also asked before a malformed answer's readable token is logged out, with its device when that was
+    /// readable (`nil` otherwise): `true` reserves the device (every device of the account when `nil`) until
+    /// the exchange returned.
+    public let shouldLogoutCancelled: @Sendable (_ deviceId: String?, _ accessToken: String) -> Bool
     /// Run before every ID token is asked for and again before every `POST`, the first and each retry: a
     /// sibling's `403` recorded meanwhile ends the attempt (`.accessEnded`) before anything more is sent.
     public let beforeSubmit: (@Sendable () throws(MatrixClientFailure) -> Void)?
 
     public init(reason: MatrixExchangeReason, serverName: String, expectedUserId: String,
-                shouldLogoutCancelled: @escaping @Sendable (_ deviceId: String, _ accessToken: String) -> Bool = { _, _ in true },
+                shouldLogoutCancelled: @escaping @Sendable (_ deviceId: String?, _ accessToken: String) -> Bool = { _, _ in true },
                 beforeSubmit: (@Sendable () throws(MatrixClientFailure) -> Void)? = nil) {
         self.reason = reason
         self.serverName = serverName
@@ -440,11 +454,16 @@ public struct MatrixAccountAdmission: Equatable, Sendable {
     /// The account's stored session was removed (`.ended`, or a pending removal that just succeeded): no
     /// session held in memory from before is used under this admission.
     public let wasEnded: Bool
+    /// The account's count of finished device logouts when it was admitted: a session issued under it is
+    /// never stored onto a device whose logout finished after that (`canStoreOnDevice`), since that logout may
+    /// already have revoked it.
+    public let deviceLogoutSeq: UInt64
 
-    public init(generation: UInt64, memberTapped: Bool, wasEnded: Bool = false) {
+    public init(generation: UInt64, memberTapped: Bool, wasEnded: Bool = false, deviceLogoutSeq: UInt64 = 0) {
         self.generation = generation
         self.memberTapped = memberTapped
         self.wasEnded = wasEnded
+        self.deviceLogoutSeq = deviceLogoutSeq
     }
 }
 
@@ -474,14 +493,26 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// lock, `sessionStored`). A session issued for that same device with another token lost to it: a logout
     /// of the losing session would end the stored session's device too.
     private var establishedDevices: [String: (deviceId: String, accessToken: String)] = [:]
-    /// Per account, the access token of the row last stored while the persisted record was unconfirmed
-    /// (`sessionStored`, under the vault lock): that row is not kept until its writer confirms it
-    /// (`confirmStoredSession`), and no reader restores it meanwhile (`isUnkeptStoredSession`). A later row
-    /// stored with the record confirmed (a sibling's), any recorded `403` or recovery, clears it.
-    private var unkeptTokens: [String: String] = [:]
+    /// Per account, the access tokens of rows their writers did not keep: stored while the persisted record
+    /// was unconfirmed (`sessionStored`, under the vault lock), or refused by their writer once the lock was
+    /// released (`confirmStoredSession`). No reader restores such a row (`isUnkeptStoredSession`). Each token
+    /// leaves only when its own writer confirms it; a sibling's row, a `403`, a recovery or the row's removal
+    /// never clears another token's mark, so a reader holding a stale copy still refuses it. Only a vault wipe
+    /// drops the account's marks.
+    private var unkeptTokens: [String: Set<String>] = [:]
     /// Per account and Matrix device, the logouts of a losing session in flight (`beginDeviceLogout`): no
     /// session is stored onto that device until they are over, so none is kept that the logout ends.
     private var activeDeviceLogouts: [String: [String: Int]] = [:]
+    /// Per account, the logouts in flight whose device is unknown (a malformed answer's token): no session is
+    /// stored onto any device of that account until they are over.
+    private var activeAccountLogouts: [String: Int] = [:]
+    /// Per account, the count of finished device logouts; never reset, not even by a vault wipe, so an
+    /// admission from before a logout never compares as after it (`MatrixAccountAdmission.deviceLogoutSeq`).
+    private var deviceLogoutSeq: [String: UInt64] = [:]
+    /// Per account and Matrix device, the `deviceLogoutSeq` at which that device's last logout finished.
+    private var lastLoggedOutDeviceSeq: [String: [String: UInt64]] = [:]
+    /// Per account, the `deviceLogoutSeq` at which the last logout of an unknown device finished.
+    private var lastLoggedOutAnyDeviceSeq: [String: UInt64] = [:]
     /// Per account, the sign-in sheets admitted to present (`beginPresentation`): every one is cancelled as
     /// soon as the account moves past the admission it was begun under, or the record becomes unconfirmed.
     private var presentations: [String: [UUID: MatrixSsoPresentationLease]] = [:]
@@ -622,11 +653,10 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
         return (ended, generation)
     }
 
-    /// Under `lock`. Every admission begun before goes: its sheets are cancelled, and an unkept row's mark is
-    /// dropped (the newer state, a pending removal or a recovery, owns the row now).
+    /// Under `lock`. Every admission begun before goes, and its sheets are cancelled. Unkept rows stay marked:
+    /// a reader that read one before this step still refuses it.
     private func bump(_ key: String) {
         generations[key, default: 0] &+= 1
-        unkeptTokens.removeValue(forKey: key)
         dueCancel(key)
     }
 
@@ -676,14 +706,17 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
         let first: First = locked {
             guard reloadIfNeeded(), !saveUnconfirmed || persistPending() else { return .held }
             let generation = generations[key, default: 0]
+            let seq = deviceLogoutSeq[key, default: 0]
             switch states[key] {
             case .removalPending:
                 return .retry(generation)
             case .ended:
                 guard memberTapped else { return .held }
-                return .admitted(MatrixAccountAdmission(generation: generation, memberTapped: true, wasEnded: true))
+                return .admitted(MatrixAccountAdmission(generation: generation, memberTapped: true, wasEnded: true,
+                                                        deviceLogoutSeq: seq))
             case nil:
-                return .admitted(MatrixAccountAdmission(generation: generation, memberTapped: memberTapped))
+                return .admitted(MatrixAccountAdmission(generation: generation, memberTapped: memberTapped,
+                                                        deviceLogoutSeq: seq))
             }
         }
         switch first {
@@ -699,7 +732,8 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
                 guard generations[key, default: 0] == generation, states[key] == .removalPending else { return nil }
                 states[key] = .ended
                 guard persistPending(), memberTapped else { return nil }
-                return MatrixAccountAdmission(generation: generation, memberTapped: true, wasEnded: true)
+                return MatrixAccountAdmission(generation: generation, memberTapped: true, wasEnded: true,
+                                              deviceLogoutSeq: deviceLogoutSeq[key, default: 0])
             }
         }
     }
@@ -747,11 +781,11 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
         }
     }
 
-    /// A row stored with `accessToken` and found unkept was removed: its mark goes, and so does the record of
-    /// it as the account's stored session (nothing on its device is stored any more).
+    /// A row stored with `accessToken` and found unkept was removed: the record of it as the account's stored
+    /// session goes (nothing on its device is stored any more). Its unkept mark stays: a reader that read the
+    /// row before its removal still refuses it.
     public func unkeptWriteRemoved(_ key: String, accessToken: String) {
         locked {
-            if unkeptTokens[key] == accessToken { unkeptTokens.removeValue(forKey: key) }
             if establishedDevices[key]?.accessToken == accessToken { establishedDevices.removeValue(forKey: key) }
         }
     }
@@ -807,32 +841,46 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// recovery it committed), so `wasSupersededByRecovery` knows which device and token the account holds.
     /// Stored while the persisted record is unconfirmed, the row is marked unkept in the same step, before the
     /// vault lock is released: no reader restores it (`isUnkeptStoredSession`) until its writer confirms it
-    /// (`confirmStoredSession`) or removes it. A row stored with the record confirmed (a sibling's) replaces
-    /// the older row, and its mark goes with it.
+    /// (`confirmStoredSession`). A row stored with the record confirmed clears only its own token's mark: an
+    /// earlier unkept token stays marked.
     public func sessionStored(_ key: String, deviceId: String, accessToken: String) {
         locked {
             establishedDevices[key] = (deviceId, accessToken)
             if loadFailed || saveUnconfirmed {
-                unkeptTokens[key] = accessToken
+                unkeptTokens[key, default: []].insert(accessToken)
             } else {
-                unkeptTokens.removeValue(forKey: key)
+                unmarkUnkept(key, accessToken: accessToken)
             }
         }
     }
 
-    /// Whether the row read for `key`, with `accessToken`, is one its writer has not kept yet: it is never
-    /// restored, cached or sent.
+    /// Under `lock`: `accessToken`'s unkept mark goes, and only that one.
+    private func unmarkUnkept(_ key: String, accessToken: String) {
+        guard var tokens = unkeptTokens[key] else { return }
+        tokens.remove(accessToken)
+        unkeptTokens[key] = tokens.isEmpty ? nil : tokens
+    }
+
+    /// Whether the row read for `key`, with `accessToken`, is one its writer has not kept (or refused): it is
+    /// never restored, cached or sent. The mark outlives a sibling's later write, so a copy read before that
+    /// write is still refused. A token that was never marked is not refused for differing from the row last
+    /// stored: another organisation's row for the same account, or one this run did not write, is kept.
     public func isUnkeptStoredSession(_ key: String, accessToken: String) -> Bool {
-        locked { unkeptTokens[key] == accessToken }
+        locked { unkeptTokens[key]?.contains(accessToken) == true }
     }
 
     /// The writer of the row stored with `accessToken` under `admission` checks, once the vault lock is
     /// released, whether it keeps it: only while `admission` still holds (`isCurrent`). Its unkept mark
-    /// then goes in the same step, so a reader restores that row from now on. `false`: the row is not kept.
+    /// then goes in the same step, so a reader restores that row from now on. `false`: the row is not kept,
+    /// and is marked unkept in the same step (a marker write that failed after the row was stored), so no
+    /// reader restores it before its cleanup.
     public func confirmStoredSession(_ key: String, admission: MatrixAccountAdmission, accessToken: String) -> Bool {
         locked {
-            guard !loadFailed, !saveUnconfirmed, generations[key, default: 0] == admission.generation else { return false }
-            if unkeptTokens[key] == accessToken { unkeptTokens.removeValue(forKey: key) }
+            guard !loadFailed, !saveUnconfirmed, generations[key, default: 0] == admission.generation else {
+                unkeptTokens[key, default: []].insert(accessToken)
+                return false
+            }
+            unmarkUnkept(key, accessToken: accessToken)
             return true
         }
     }
@@ -843,9 +891,17 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// (it ends this session too). Otherwise no session is stored onto `deviceId` (`hasActiveDeviceLogout`)
     /// until the lease is finished, once the logout is over. Asked under the vault lock, so a sibling's store
     /// on that device either came first (and is seen here) or waits for the lease.
-    public func beginDeviceLogout(_ key: String, deviceId: String, admission: MatrixAccountAdmission?,
+    /// A `nil` device (a malformed answer whose token is readable but whose device is not) reserves every
+    /// device of the account: none is stored onto while that logout is in flight.
+    /// Once the lease is finished, a session issued under an admission from before it is never stored onto
+    /// that device (`canStoreOnDevice`): the logout may have revoked it.
+    public func beginDeviceLogout(_ key: String, deviceId: String?, admission: MatrixAccountAdmission?,
                                   accessToken: String) -> MatrixDeviceLogoutLease? {
         locked {
+            guard let deviceId else {
+                activeAccountLogouts[key, default: 0] += 1
+                return MatrixDeviceLogoutLease { [weak self] in self?.finishDeviceLogout(key, deviceId: nil) }
+            }
             if let admission, superseded(key, admission: admission, deviceId: deviceId, accessToken: accessToken) {
                 return nil
             }
@@ -855,22 +911,52 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
         }
     }
 
-    private func finishDeviceLogout(_ key: String, deviceId: String) {
+    private func finishDeviceLogout(_ key: String, deviceId: String?) {
         locked {
-            guard let count = activeDeviceLogouts[key]?[deviceId] else { return }
-            if count > 1 {
-                activeDeviceLogouts[key]?[deviceId] = count - 1
+            if let deviceId {
+                guard let count = activeDeviceLogouts[key]?[deviceId] else { return }
+                if count > 1 {
+                    activeDeviceLogouts[key]?[deviceId] = count - 1
+                } else {
+                    activeDeviceLogouts[key]?.removeValue(forKey: deviceId)
+                    if activeDeviceLogouts[key]?.isEmpty == true { activeDeviceLogouts.removeValue(forKey: key) }
+                }
             } else {
-                activeDeviceLogouts[key]?.removeValue(forKey: deviceId)
-                if activeDeviceLogouts[key]?.isEmpty == true { activeDeviceLogouts.removeValue(forKey: key) }
+                guard let count = activeAccountLogouts[key] else { return }
+                activeAccountLogouts[key] = count > 1 ? count - 1 : nil
+            }
+            deviceLogoutSeq[key, default: 0] &+= 1
+            let seq = deviceLogoutSeq[key, default: 0]
+            if let deviceId {
+                lastLoggedOutDeviceSeq[key, default: [:]][deviceId] = seq
+            } else {
+                lastLoggedOutAnyDeviceSeq[key] = seq
             }
         }
     }
 
-    /// Whether a logout of `deviceId` for `key` is in flight: a session is not stored onto that device now.
-    /// The vault asks this under its own lock, right before it writes.
+    /// Under `lock`: `hasActiveDeviceLogout`.
+    private func hasActiveDeviceLogoutUnlocked(_ key: String, deviceId: String) -> Bool {
+        (activeDeviceLogouts[key]?[deviceId] ?? 0) > 0 || (activeAccountLogouts[key] ?? 0) > 0
+    }
+
+    /// Whether a logout of `deviceId` (or of an unknown device) for `key` is in flight: a session is not
+    /// stored onto that device now. The vault asks this under its own lock, right before it writes.
     public func hasActiveDeviceLogout(_ key: String, deviceId: String) -> Bool {
-        locked { (activeDeviceLogouts[key]?[deviceId] ?? 0) > 0 }
+        locked { hasActiveDeviceLogoutUnlocked(key, deviceId: deviceId) }
+    }
+
+    /// Whether a session issued under `admission` may be stored onto `deviceId` now: no logout of that device
+    /// is in flight, and none finished since `admission` was taken (that logout may have revoked the session
+    /// before it was delivered). An admission taken after the logout finished stores again. The vault asks
+    /// this under its own lock, right before it writes.
+    public func canStoreOnDevice(_ key: String, deviceId: String, admission: MatrixAccountAdmission?) -> Bool {
+        locked {
+            guard !hasActiveDeviceLogoutUnlocked(key, deviceId: deviceId) else { return false }
+            guard let admission else { return true }
+            return (lastLoggedOutDeviceSeq[key]?[deviceId] ?? 0) <= admission.deviceLogoutSeq
+                && (lastLoggedOutAnyDeviceSeq[key] ?? 0) <= admission.deviceLogoutSeq
+        }
     }
 
     /// Admits a sign-in sheet under `admission` as one step under the lock: `false` once the account moved
@@ -878,13 +964,16 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// registered until it ends, and is cancelled the moment the account moves past that admission.
     public func beginPresentation(_ key: String, admission: MatrixAccountAdmission,
                                   lease: MatrixSsoPresentationLease) -> Bool {
-        locked {
-            guard !loadFailed, !saveUnconfirmed, generations[key, default: 0] == admission.generation else { return false }
+        let registered: UUID? = locked {
+            guard !loadFailed, !saveUnconfirmed, generations[key, default: 0] == admission.generation else { return nil }
             let id = UUID()
             presentations[key, default: [:]][id] = lease
-            lease.onEnd { [weak self] in self?.endPresentation(key, id: id) }
-            return true
+            return id
         }
+        guard let registered else { return false }
+        // Outside this record's lock: the lease's own lock is never taken while this one is held.
+        lease.onEnd { [weak self] in self?.endPresentation(key, id: registered) }
+        return true
     }
 
     private func endPresentation(_ key: String, id: UUID) {
@@ -899,12 +988,16 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// pending, persisted, so no later start restores the row before a retried removal succeeds. The persisted
     /// record's state is not asked again: a sibling may have repaired it after the write was found unkept, and
     /// the row is still unkept. Returns whether it was recorded.
+    /// With `accessToken` (the unkept row's own), a clear account records nothing once another row was stored
+    /// for it since (a sibling's replacement): that row stays, and no logout of its device is reserved over it.
     @discardableResult
-    public func recordUnkeptRemovalFailed(_ key: String, generation: UInt64, shouldRecord: () -> Bool) -> Bool {
+    public func recordUnkeptRemovalFailed(_ key: String, generation: UInt64, accessToken: String? = nil,
+                                          shouldRecord: () -> Bool) -> Bool {
         locked {
             guard shouldRecord(), generations[key, default: 0] == generation, states[key] != .removalPending else {
                 return false
             }
+            if states[key] == nil, let accessToken, !isLatestStored(key, accessToken: accessToken) { return false }
             states[key] = .removalPending
             recoveredDeviceIds.removeValue(forKey: key)
             establishedDevices.removeValue(forKey: key)
@@ -961,7 +1054,8 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
             states[key] = nil
             recoveredDeviceIds[key] = deviceId
             bump(key)
-            return MatrixAccountAdmission(generation: generations[key, default: 0], memberTapped: true)
+            return MatrixAccountAdmission(generation: generations[key, default: 0], memberTapped: true,
+                                          deviceLogoutSeq: deviceLogoutSeq[key, default: 0])
         }
     }
 
@@ -987,6 +1081,9 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
             }
             for key in establishedDevices.keys where issuer == nil || Self.issuer(of: key) == issuer {
                 establishedDevices.removeValue(forKey: key)
+            }
+            for key in unkeptTokens.keys where issuer == nil || Self.issuer(of: key) == issuer {
+                unkeptTokens.removeValue(forKey: key)
             }
             return persistPending()
         }
@@ -2706,9 +2803,14 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     /// Reserves the logout of a losing session's device, as one step with the `recoverySuperseded` question:
     /// `nil` when no logout may run (a sibling's session on that device owns the account, or that device's
     /// logout is already in flight). While the lease is held no session is stored onto that device; it is
-    /// finished once the logout is over. Preferred over `recoverySuperseded` when given.
-    private let beginDeviceLogout: (@Sendable (MatrixAccountAdmission?, _ deviceId: String, _ accessToken: String)
+    /// finished once the logout is over. Preferred over `recoverySuperseded` when given. A `nil` device (a
+    /// malformed answer's) reserves every device of the account.
+    private let beginDeviceLogout: (@Sendable (MatrixAccountAdmission?, _ deviceId: String?, _ accessToken: String)
         -> MatrixDeviceLogoutLease?)?
+    /// Asked under the vault lock, right before a session issued under an admission is written onto its
+    /// device: `false` while that device's logout is in flight, or once one finished after the admission was
+    /// taken (it may have revoked the session before it arrived). Nothing is stored then.
+    private let canStoreOnDevice: (@Sendable (MatrixAccountAdmission, _ deviceId: String) -> Bool)?
     /// Once a store's vault lock is released, whether its writer keeps the row it stored under an admission
     /// with that access token (the admission still holds); clears the row's unkept mark in the same step.
     private let confirmStored: (@Sendable (MatrixAccountAdmission, _ accessToken: String) -> Bool)?
@@ -2762,6 +2864,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         self.forgetEndedVault = nil
         self.recoverySuperseded = nil
         self.beginDeviceLogout = nil
+        self.canStoreOnDevice = nil
         self.confirmStored = nil
         self.restoredSessionUnkept = nil
         self.beginPresentation = nil
@@ -2791,8 +2894,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         onAccountRecovered: (@Sendable (MatrixAccountAdmission, _ deviceId: String) -> MatrixAccountAdmission?)? = nil,
         forgetEndedVault: (@Sendable (String, String, MatrixAccountAdmission?, _ accessToken: String) -> Bool)? = nil,
         recoverySuperseded: (@Sendable (MatrixAccountAdmission, _ deviceId: String, _ accessToken: String?) -> Bool)? = nil,
-        beginDeviceLogout: (@Sendable (MatrixAccountAdmission?, _ deviceId: String, _ accessToken: String)
+        beginDeviceLogout: (@Sendable (MatrixAccountAdmission?, _ deviceId: String?, _ accessToken: String)
             -> MatrixDeviceLogoutLease?)? = nil,
+        canStoreOnDevice: (@Sendable (MatrixAccountAdmission, _ deviceId: String) -> Bool)? = nil,
         confirmStored: (@Sendable (MatrixAccountAdmission, _ accessToken: String) -> Bool)? = nil,
         restoredSessionUnkept: (@Sendable (_ accessToken: String) -> Bool)? = nil,
         beginPresentation: (@Sendable (MatrixAccountAdmission, MatrixSsoPresentationLease) -> Bool)? = nil,
@@ -2811,6 +2915,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         self.forgetEndedVault = forgetEndedVault
         self.recoverySuperseded = recoverySuperseded
         self.beginDeviceLogout = beginDeviceLogout
+        self.canStoreOnDevice = canStoreOnDevice
         self.confirmStored = confirmStored
         self.restoredSessionUnkept = restoredSessionUnkept
         self.beginPresentation = beginPresentation
@@ -2946,7 +3051,11 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         var committed: MatrixAccountAdmission?
         do {
             let gate = admissionCurrent
+            let deviceGate = canStoreOnDevice
             saved = try saveVault(organisationId, vaultDeviceId, try session.encodeVaultData(), {
+                // Under the vault lock: never onto a device whose logout is in flight or finished since this
+                // admission was taken.
+                if let deviceGate, let admission, !deviceGate(admission, session.deviceId) { return false }
                 guard let admission, let gate else { return true }
                 return gate(admission)
             }, {
@@ -2967,8 +3076,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         }
         if let committed {
             // Again once the vault lock is released: a `403`, or a failed marker write that a relaunch could
-            // lose, may have landed between the recovery and here.
-            guard admissionHolds(committed) else {
+            // lose, may have landed between the recovery and here. A refused row is marked unkept in the same
+            // step, so no reader restores it before its cleanup.
+            guard keptAfterWrite(committed, accessToken: session.accessToken) else {
                 await unkept(session, admission: committed, organisationId: organisationId, vaultDeviceId: vaultDeviceId)
                 throw .accessEnded
             }
@@ -2985,10 +3095,11 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         // A vault that does not run `onSaved`: the recovery is recorded now.
         if let recovered = recover(admission, session.deviceId) { return recovered }
         if admission.wasEnded {
-            // The account was ended when this try was admitted and a `403` came in before it could recover:
-            // that `403`'s removal takes the row, and this session is not used.
-            dropCachedSession()
-            await dispose(session)
+            // The account was ended when this try was admitted and did not recover: a `403` came in, or a
+            // sibling's tapped recovery committed first. The row goes only where it is still this write's to
+            // remove, and the logout is reserved through the device's lease: a sibling's session on that device
+            // that owns the account now is never logged out.
+            await unkept(session, admission: admission, organisationId: organisationId, vaultDeviceId: vaultDeviceId)
             throw .accessEnded
         }
         return admission
@@ -3199,13 +3310,13 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         // token, asked with the session's own token): that logout would end the sibling's device. The device's
         // logout is reserved in the same step and released once the exchange (and its logout) returned.
         let leases = DeviceLogoutLeases()
-        let shouldLogoutCancelled: @Sendable (String, String) -> Bool = { deviceId, accessToken in
+        let shouldLogoutCancelled: @Sendable (String?, String) -> Bool = { deviceId, accessToken in
             if let reserve {
                 guard let lease = reserve(admission, deviceId, accessToken) else { return false }
                 leases.add(lease)
                 return true
             }
-            guard let admission, let superseded else { return true }
+            guard let deviceId, let admission, let superseded else { return true }
             return !superseded(admission, deviceId, accessToken)
         }
         defer { leases.finishAll() }

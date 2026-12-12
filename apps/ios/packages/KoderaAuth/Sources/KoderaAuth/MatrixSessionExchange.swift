@@ -213,10 +213,11 @@ public struct MatrixSessionExchangeClient: Sendable {
 
     /// `shouldLogoutCancelled` is asked for a valid `200` session that arrived once the attempt was abandoned
     /// (`false`: a sibling's recovery of that device owns the account, and the session is dropped without a
-    /// logout). `beforeSubmit` runs before every ID token is asked for and before every `POST`, retries included:
+    /// logout), and for a malformed `200`'s readable token, with its device when readable (`nil` otherwise),
+    /// before that token is logged out. `beforeSubmit` runs before every ID token is asked for and before every `POST`, retries included:
     /// it throws to end the attempt with nothing more sent.
     public func exchange(expectedUserId: String,
-                         shouldLogoutCancelled: @Sendable (_ deviceId: String, _ accessToken: String) -> Bool = { _, _ in true },
+                         shouldLogoutCancelled: @Sendable (_ deviceId: String?, _ accessToken: String) -> Bool = { _, _ in true },
                          beforeSubmit: (@Sendable () throws(MatrixClientFailure) -> Void)? = nil)
         async throws(MatrixClientFailure) -> MatrixExchangeResult {
         guard Self.validInstallationId(installationId),
@@ -251,12 +252,14 @@ public struct MatrixSessionExchangeClient: Sendable {
             // A completed `403` too: the homeserver ended the member's access whether or not the attempt is still
             // wanted, and the caller must remove the account's stored session rather than read a sign-out.
             if case .response(403, _, _) = answer { throw .accessEnded }
+            // A `200` over the size limit is outside the contract, whether or not the attempt is still wanted
+            // (its body is read to its end once its headers arrived): never the fallback, never a sign-out.
+            if case .tooLarge = answer { throw .protocolViolation }
             try fence.checkActive()
             switch answer {
             case .redirected:
                 return .unavailable
             case .tooLarge:
-                // A `200` over the size limit is outside the contract: never the fallback.
                 throw .protocolViolation
             case let .failure(reason):
                 // An interrupted run: the next answer starts the consecutive counts again (SRV-ADR-0027).
@@ -359,9 +362,12 @@ public struct MatrixSessionExchangeClient: Sendable {
     /// that arrives once the attempt was abandoned (signed out, channel closed, task cancelled), is logged out
     /// at once: the tokens it carries are never kept, and never left behind. The one exception is an abandoned
     /// attempt's valid session for a device a sibling's recovery already owns (`shouldLogoutCancelled` false):
-    /// a logout would end that sibling's device, so the session is only dropped.
+    /// a logout would end that sibling's device, so the session is only dropped. A malformed answer's token is
+    /// logged out under the same reservation (its device, or every device of the account when unreadable), and
+    /// is skipped when a sibling's session on that device owns the account; it is a `.protocolViolation` in
+    /// every case, abandoned or not.
     private func session(from payload: Data, expectedUserId: String,
-                         shouldLogoutCancelled: (_ deviceId: String, _ accessToken: String) -> Bool) async throws(MatrixClientFailure)
+                         shouldLogoutCancelled: (_ deviceId: String?, _ accessToken: String) -> Bool) async throws(MatrixClientFailure)
         -> MatrixExchangeResult {
         let leftover: String?
         let failure: MatrixClientFailure
@@ -372,8 +378,9 @@ public struct MatrixSessionExchangeClient: Sendable {
                                    .signedOut)
         // Outside the contract: never the fallback (SRV-ADR-0027 "Availability and fallback" lists what is). Any
         // token it carries is logged out.
-        case let .malformed(accessToken):
-            (leftover, failure) = (accessToken, fence.isInvalidated || Task.isCancelled ? .signedOut : .protocolViolation)
+        case let .malformed(accessToken, deviceId):
+            (leftover, failure) = (accessToken.flatMap { shouldLogoutCancelled(deviceId, $0) ? $0 : nil },
+                                   .protocolViolation)
         case let .wrongUser(accessToken): (leftover, failure) = (accessToken, .forbidden)
         }
         if let leftover {
