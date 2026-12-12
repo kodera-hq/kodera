@@ -466,11 +466,24 @@ impl NativeOidcServices {
         issuer: &str,
         slot: &RefreshSlot,
         detached: &DetachedGrants,
+        protected: Option<&DetachedGrants>,
     ) -> MatrixResult<()> {
         // A browser sign-in can reuse the same realm session. Serialize against its
         // authorization and check the new grant before logging out a retired session.
         let Ok(_transition) = slot.realm_transition.try_lock() else {
             return Ok(());
+        };
+        // The issuer operation serializes the queues. Release the protected lock
+        // before taking the other queue or accessing the keychain.
+        let retained_protected = if let Some(protected) = protected {
+            protected
+                .lock()
+                .map_err(|_| "matrix_storage")?
+                .get(issuer)
+                .cloned()
+                .unwrap_or_default()
+        } else {
+            Vec::new()
         };
         let mut grants = detached
             .lock()
@@ -490,6 +503,12 @@ impl NativeOidcServices {
                 .map_err(|_| "matrix_storage")
         })();
         grants.retain(|grant| {
+            if !retained_protected
+                .iter()
+                .all(|other| distinct_realm_sessions(other, grant))
+            {
+                return true;
+            }
             if !matches!(&active, Ok(None))
                 && !active.as_ref().is_ok_and(|value| {
                     value
@@ -565,7 +584,12 @@ impl NativeOidcServices {
             match store.blocked(issuer) {
                 Ok(blocked) => blocked,
                 Err(KeychainError::BackendUnavailable) if store.is_missing_linux_secret_tool() => {
-                    self.revoke_detached(issuer, slot, &matrix.ephemeral_detached)?;
+                    self.revoke_detached(
+                        issuer,
+                        slot,
+                        &matrix.ephemeral_detached,
+                        Some(&matrix.detached),
+                    )?;
                     return Ok(false);
                 }
                 Err(_) => return Err("matrix_storage"),
@@ -622,8 +646,13 @@ impl NativeOidcServices {
                 }
             }
         }
-        self.revoke_detached(issuer, slot, &matrix.detached)?;
-        self.revoke_detached(issuer, slot, &matrix.ephemeral_detached)?;
+        self.revoke_detached(issuer, slot, &matrix.detached, None)?;
+        self.revoke_detached(
+            issuer,
+            slot,
+            &matrix.ephemeral_detached,
+            Some(&matrix.detached),
+        )?;
         if blocked {
             store
                 .finish_sign_out(issuer)
@@ -997,6 +1026,7 @@ mod tests {
 
     struct InteractiveFixture {
         services: NativeOidcServices,
+        sid: &'static str,
         nonce: Mutex<Option<String>>,
         callback: Mutex<Option<TcpStream>>,
     }
@@ -1042,14 +1072,14 @@ mod tests {
             } else {
                 assert!(body.contains(&format!(
                     "refresh_token={}",
-                    fixture_grant("new", "signed-in")
+                    fixture_grant(self.sid, "signed-in")
                 )));
             }
             let payload = base64url(claims.to_string().as_bytes());
             let mut token = json!({
                 "access_token":format!("e30.{payload}.YWNjZXNz"),
                 "expires_in":300,
-                "refresh_token":fixture_grant("new", if interactive { "signed-in" } else { "refreshed" }),
+                "refresh_token":fixture_grant(self.sid, if interactive { "signed-in" } else { "refreshed" }),
             });
             if interactive {
                 token["id_token"] = json!(format!("e30.{payload}.c2ln"));
@@ -1064,6 +1094,7 @@ mod tests {
     fn interactive_services(
         store: IssuerExchangeStore,
         keychain: Arc<Mutex<KeychainCredentialStore>>,
+        sid: &'static str,
     ) -> NativeOidcServices {
         let mut services = NativeOidcServices {
             keychain,
@@ -1075,6 +1106,7 @@ mod tests {
         };
         let fixture = Arc::new(InteractiveFixture {
             services: services.clone(),
+            sid,
             nonce: Mutex::default(),
             callback: Mutex::default(),
         });
@@ -1105,7 +1137,7 @@ mod tests {
             Err(KeychainError::BackendUnavailable)
         );
         let (keychain, _scratch) = test_linux_oidc_keychain(true);
-        let services = interactive_services(store, keychain);
+        let services = interactive_services(store, keychain, "new");
         assert_eq!(
             services.recover_before_realm_auth(ORIGIN, "example"),
             Ok(())
@@ -1147,6 +1179,7 @@ mod tests {
         let broken = interactive_services(
             crate::keychain::test_exchange_store_with_error(KeychainError::BackendFailure),
             Arc::default(),
+            "new",
         );
         assert_eq!(
             broken.recover_before_realm_auth(ORIGIN, "example"),
@@ -1156,7 +1189,11 @@ mod tests {
 
     #[test]
     fn the_first_interactive_sign_in_can_recover_an_interrupted_retirement() {
-        let services = interactive_services(crate::keychain::test_exchange_store(), Arc::default());
+        let services = interactive_services(
+            crate::keychain::test_exchange_store(),
+            Arc::default(),
+            "new",
+        );
         let coordinates = credential_slot(ORIGIN, "example");
         let stale = fixture_grant("retiring", "first");
         seed_refresh_slot(&services, &coordinates, &stale);
@@ -1427,15 +1464,26 @@ mod tests {
 
     #[test]
     fn maintenance_preserves_a_rate_limited_sign_out_grant_while_linux_secret_tool_is_missing() {
+        #[derive(Default)]
+        struct LogoutRequests(Mutex<Vec<String>>);
+        impl NativeOidcHttpClient for LogoutRequests {
+            fn post_form(&self, url: &str, body: &str) -> NativeResult<NativeOidcHttpResponse> {
+                assert_eq!(url, format!("{ISSUER}/protocol/openid-connect/logout"));
+                self.0.lock().unwrap().push(body.into());
+                Ok(NativeOidcHttpResponse {
+                    status: 204,
+                    body: Zeroizing::default(),
+                })
+            }
+        }
+
         let (store, fail_with) = test_exchange_store_with_faults();
-        let http = Arc::new(LogoutFixture::default());
-        let services = NativeOidcServices {
+        let (keychain, _scratch) = test_linux_oidc_keychain(true);
+        let services = interactive_services(store, keychain, "shared-sid");
+        let http = Arc::new(LogoutRequests::default());
+        let maintenance = NativeOidcServices {
             http: http.clone(),
-            matrix_lifecycle: Arc::new(MatrixLifecycle {
-                store,
-                ..Default::default()
-            }),
-            ..one_shot_test_services(None)
+            ..services.clone()
         };
         let lifecycle = &services.matrix_lifecycle;
         let store = &lifecycle.store;
@@ -1445,7 +1493,7 @@ mod tests {
             .admit(ISSUER, entry.installation_id(), &binding)
             .unwrap());
         let coordinates = credential_slot(ORIGIN, "example");
-        let grant = fixture_grant("retiring", "first");
+        let grant = fixture_grant("shared-sid", "first");
         seed_refresh_slot(&services, &coordinates, &grant);
         services.retire_matrix_issuer(ORIGIN, "example").unwrap();
         assert!(read_refresh_slot(&services, &coordinates).is_none());
@@ -1454,7 +1502,8 @@ mod tests {
         let replay = |now, status| {
             let _operation = slot.matrix_operation.lock().unwrap();
             let calls = std::cell::Cell::new(0);
-            let pending = services
+            let logouts_before = http.0.lock().unwrap().len();
+            let pending = maintenance
                 .replay_issuer_with(ISSUER, &slot, |intent, installation| {
                     sign_out::replay(
                         intent,
@@ -1480,7 +1529,7 @@ mod tests {
                                 serde_json::from_str::<Value>(body).unwrap()["installation_id"],
                                 entry.installation_id()
                             );
-                            assert_eq!(http.0.load(Ordering::SeqCst), 0);
+                            assert_eq!(http.0.lock().unwrap().len(), logouts_before);
                             calls.set(calls.get() + 1);
                             Ok(matrix_exchange::Response {
                                 status,
@@ -1515,21 +1564,72 @@ mod tests {
             Err(KeychainError::BackendUnavailable)
         );
         assert!(store.is_missing_linux_secret_tool());
+
+        assert_eq!(
+            example_auth(&services, "desktop_oidc_exchange_loopback").unwrap()["ok"],
+            true
+        );
+        let shared_grant = fixture_grant("shared-sid", "signed-in");
+        assert_eq!(
+            read_refresh_slot(&services, &coordinates).as_deref(),
+            Some(shared_grant.as_str())
+        );
+        let clear = || {
+            let body = json!({"issuer_origin":ORIGIN,"realm":"example"}).to_string();
+            services
+                .execute(
+                    "desktop_oidc_clear_session",
+                    &body,
+                    &DeepLinkAdmissionPolicy::default(),
+                    0,
+                    None,
+                )
+                .unwrap();
+            assert!(read_refresh_slot(&services, &coordinates).is_none());
+        };
+        clear();
         assert_eq!(
             services.pending_issuers(true).unwrap(),
             BTreeSet::from([ISSUER.into()])
         );
-        services.maintain_matrix_issuer(ISSUER).unwrap();
-        assert_eq!(http.0.load(Ordering::SeqCst), 0);
-        assert_eq!(
-            lifecycle.detached.lock().unwrap()[ISSUER][0].expose_for_keychain_write(),
-            grant
-        );
+        let assert_queued = |queue: &DetachedGrants, expected: &str| {
+            let queue = queue.lock().unwrap();
+            let grants = &queue[ISSUER];
+            assert_eq!(grants.len(), 1);
+            assert_eq!(grants[0].expose_for_keychain_write(), expected);
+        };
+        maintenance.maintain_matrix_issuer(ISSUER).unwrap();
+        assert!(http.0.lock().unwrap().is_empty());
+        assert_queued(&lifecycle.detached, &grant);
+        assert_queued(&lifecycle.ephemeral_detached, &shared_grant);
+
+        let distinct_grant = fixture_grant("distinct-sid", "signed-in");
+        seed_refresh_slot(&services, &coordinates, &distinct_grant);
+        clear();
+        maintenance.maintain_matrix_issuer(ISSUER).unwrap();
+        let logout_body = |refresh_token: &str| {
+            form(&[
+                ("client_id", "kodera-desktop"),
+                ("refresh_token", refresh_token),
+            ])
+            .to_string()
+        };
+        assert_eq!(*http.0.lock().unwrap(), [logout_body(&distinct_grant)]);
+        assert_queued(&lifecycle.detached, &grant);
+        assert_queued(&lifecycle.ephemeral_detached, &shared_grant);
 
         fail_with(None);
         assert!(!replay(220, 204));
-        assert_eq!(http.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            *http.0.lock().unwrap(),
+            [
+                logout_body(&distinct_grant),
+                logout_body(&grant),
+                logout_body(&shared_grant)
+            ]
+        );
         assert!(lifecycle.detached.lock().unwrap().is_empty());
+        assert!(lifecycle.ephemeral_detached.lock().unwrap().is_empty());
         assert!(!store.blocked(ISSUER).unwrap());
     }
 
