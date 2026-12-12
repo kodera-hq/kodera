@@ -868,4 +868,117 @@ class MatrixSessionExchangeTests {
         val reopened = FileMatrixSessionExchangeDeadlines(directory)
         assertEquals(MatrixExchangeAccountState(), reopened.readAccount(reopened.beginSession(ISSUER, "sub-1"), server))
     }
+
+    // ---- Round 5 ----
+
+    /**
+     * `403` against a warm account: the end is published in memory before the account's record is written, so
+     * a check made while that write runs (non-blocking or not) already sees it.
+     */
+    @Test fun accessEndedIsPublishedInMemoryBeforeItIsWritten() {
+        val inner = MatrixSessionExchangeDeadlines.InMemory()
+        val scope = inner.beginSession(ISSUER, "sub-1")
+        val account = MatrixExchangeAccount(MatrixExchangeAccountRecord(
+            read = { inner.readAccount(scope, server) },
+            write = { state -> inner.writeAccount(scope, server, state) },
+            remove = { true },
+        ))
+        account.checkNotEnded()
+        account.checkNotEndedNow()
+        val seenAtWrite = CopyOnWriteArrayList<String>()
+        val store = object : MatrixSessionExchangeDeadlines by inner {
+            override fun store(scope: MatrixExchangeScope, record: String, value: String?): Boolean {
+                if (record.startsWith("account\n")) {
+                    seenAtWrite += runCatching { account.checkNotEndedNow() }.exceptionOrNull()
+                        ?.let { (it as MatrixClientException).reason.name } ?: "live"
+                    seenAtWrite += runCatching { account.checkNotEnded() }.exceptionOrNull()
+                        ?.let { (it as MatrixClientException).reason.name } ?: "live"
+                }
+                return inner.store(scope, record, value)
+            }
+        }
+        val h = Harness(store = store, script = statuses(403))
+        h.scope = scope
+        val outcome = h.client.exchange(endpoint, server, user, installation, { "idt-1" }, h.fence, scope = scope,
+            onAccessEnded = { account.markEndedNow() })
+        assertEquals(MatrixExchangeOutcome.AccessEnded, outcome)
+        assertEquals(listOf(MatrixClientError.ACCESS_ENDED.name, MatrixClientError.ACCESS_ENDED.name), seenAtWrite.toList())
+        // A realm session that already ended publishes nothing.
+        var published = 0
+        val inactive = Harness(script = statuses(403))
+        inactive.sessionActive = { false }
+        assertThrows(MatrixClientException::class.java) {
+            inactive.client.exchange(endpoint, server, user, installation, { "idt-1" }, inactive.fence, scope = inactive.scope,
+                sessionActive = { false }, onAccessEnded = { published++ })
+        }
+        assertEquals(0, published)
+    }
+
+    /**
+     * A store directory that lists but cannot be searched (mode `0400`): listing fails closed, a removal is never
+     * taken as done, and the ended account's record stays on disk until the directory answers again.
+     */
+    @Test fun aListableButUnsearchableDirectoryNeverReportsAFinishedCleanUp() {
+        val directory = java.nio.file.Files.createTempDirectory("exchange-0400").toFile()
+        val store = FileMatrixSessionExchangeDeadlines(directory)
+        val scope = store.beginSession(ISSUER, "sub-1")
+        store.writeAccount(scope, server, MatrixExchangeAccountState(accessEnded = true, removalPending = true))
+        val path = directory.toPath()
+        val retirement = FileMatrixSessionExchangeDeadlines(directory).beginRetirement(ISSUER)
+        try {
+            java.nio.file.Files.setPosixFilePermissions(path, java.nio.file.attribute.PosixFilePermissions.fromString("r--------"))
+            assertEquals("names are listable", 1, directory.list()?.size)
+            val other = FileMatrixSessionExchangeDeadlines(directory)
+            val again = other.beginSession(ISSUER, "sub-1")
+            assertThrows(MatrixExchangeStorageException::class.java) { other.readAccount(again, server) }
+            assertThrows("a removal is asked of the file system",
+                MatrixExchangeStorageException::class.java) { other.writeAccount(again, server, MatrixExchangeAccountState()) }
+            assertFalse("the clean-up is not done", retirement.forget())
+            assertFalse(FileMatrixSessionExchangeDeadlines(directory).beginRetirement(ISSUER).forget())
+        } finally {
+            java.nio.file.Files.setPosixFilePermissions(path, java.nio.file.attribute.PosixFilePermissions.fromString("rwx------"))
+        }
+        assertEquals("the ended account's record is untouched", 1, directory.listFiles()!!.size)
+        val reader = FileMatrixSessionExchangeDeadlines(directory)
+        assertEquals(MatrixExchangeAccountState(accessEnded = true, removalPending = true),
+            reader.readAccount(reader.beginSession(ISSUER, "sub-1"), server))
+        // Searchable again: the owed clean-up finishes.
+        assertTrue(retirement.forget())
+        assertTrue(directory.listFiles()!!.isEmpty())
+    }
+
+    private fun mixed(last: Int, lastRetryAfter: String): (Int, Request) -> Response = { n, request ->
+        val codes = intArrayOf(503, 503, 503, 429, 503, 503, 503, 429, 503, 503, 429, last, 200)
+        reply(request, codes[n - 1], if (codes[n - 1] == 200) session() else "{}",
+            mapOf("Retry-After" to if (n == 12) lastRetryAfter else "1"),
+            if (codes[n - 1] == 200) "application/json" else "application/problem+json")
+    }
+
+    /** The twelfth attempt answers `503` with `Retry-After: 600`: the attempts are spent, the wait still holds. */
+    @Test fun aServerWaitOnTheLastAttemptIsKeptOnceTheAttemptsAreSpent() {
+        val h = Harness(script = mixed(503, "600"))
+        assertEquals(MatrixExchangeOutcome.RateLimited, h.exchange())
+        assertEquals(MatrixSessionExchangeClient.MAX_ATTEMPTS, h.sent.size)
+        val at = h.now
+        assertEquals(MatrixExchangeOutcome.Deferred(at + 600_000L), h.exchange())
+        assertEquals(MatrixExchangeOutcome.Deferred(at + 600_000L), h.exchange(waitOutside = true))
+        h.now = at + 599_999L
+        assertEquals(MatrixExchangeOutcome.Deferred(at + 600_000L), h.exchange())
+        assertEquals("nothing goes out before the deadline", MatrixSessionExchangeClient.MAX_ATTEMPTS, h.sent.size)
+        h.now = at + 600_000L
+        assertTrue(h.exchange() is MatrixExchangeOutcome.Issued)
+        assertEquals(at + 600_000L, h.sent.last().atMillis)
+    }
+
+    /** The twelfth attempt is the first `409`, with `Retry-After: 600`: transient, never the fallback, and its wait holds. */
+    @Test fun aFirstConflictOnTheLastAttemptIsNeverTheFallback() {
+        val h = Harness(script = mixed(409, "600"))
+        assertEquals(MatrixExchangeOutcome.RateLimited, h.exchange())
+        assertEquals(MatrixSessionExchangeClient.MAX_ATTEMPTS, h.sent.size)
+        val at = h.now
+        assertEquals(MatrixExchangeOutcome.Deferred(at + 600_000L), h.exchange())
+        assertEquals(MatrixSessionExchangeClient.MAX_ATTEMPTS, h.sent.size)
+        // A second `409` in one sequence is still the fallback's.
+        assertEquals(MatrixExchangeOutcome.Unavailable, Harness(script = statuses(409, 409, retryAfter = "1")).exchange())
+    }
 }

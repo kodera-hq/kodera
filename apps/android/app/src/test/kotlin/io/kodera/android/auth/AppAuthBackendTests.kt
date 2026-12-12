@@ -229,4 +229,41 @@ class AppAuthBackendTests {
             backend.close()
         }
     }
+
+    /**
+     * The Matrix sign-in's step is cancelled (or timed out) while its launch waits on the main thread, the
+     * caller's own check still passing: the launch, when it runs, presents nothing and the call fails.
+     */
+    @Test fun aMatrixLaunchWhoseStepEndedWhileQueuedPresentsNothing() {
+        val backend = AppAuthBackend(org.robolectric.RuntimeEnvironment.getApplication(),
+            io.kodera.android.domain.LoopbackPolicy.REFUSE, callbackHandler = { true })
+        val presented = AtomicInteger()
+        backend.attach { presented.incrementAndGet(); true }
+        val request = io.kodera.android.client.MatrixRoomClient.buildSsoRedirectRequest(url("https", "atelier.kodera.test"),
+            loopback = io.kodera.android.domain.LoopbackPolicy.REFUSE)
+        val checks = AtomicInteger()
+        val pool = Executors.newSingleThreadExecutor()
+        val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        try {
+            val launch = pool.submit<io.kodera.android.client.MatrixClientError?> {
+                try {
+                    backend.authorizeMatrixSso(request) { checks.incrementAndGet() }
+                    null
+                } catch (error: io.kodera.android.client.MatrixClientException) { error.reason }
+            }
+            val queued = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (main.isIdle && System.nanoTime() < queued) Thread.sleep(5)
+            assertFalse("the launch is queued on the main thread", main.isIdle)
+            // The step ends before the main thread runs the launch.
+            assertTrue(backend.cancelAuthorization())
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!launch.isDone && System.nanoTime() < end) { main.idle(); Thread.sleep(5) }
+            assertNotNull("the call fails", launch.get(1, TimeUnit.SECONDS))
+            assertEquals("no browser for a dead step", 0, presented.get())
+            assertEquals(0, checks.get())
+        } finally {
+            pool.shutdownNow()
+            backend.close()
+        }
+    }
 }

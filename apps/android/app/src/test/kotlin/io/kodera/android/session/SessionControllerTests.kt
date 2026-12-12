@@ -3575,4 +3575,102 @@ class SessionControllerTests {
             assertEquals("each run released the previous run's registration", baseline, f.controller.sessionFenceCancellations)
         }
     }
+
+    // ---- Round 5 ----
+
+    private fun java.io.File.mode(mode: String) =
+        java.nio.file.Files.setPosixFilePermissions(toPath(), java.nio.file.attribute.PosixFilePermissions.fromString(mode))
+
+    /** The session directory refuses the clean-up flag of [issuer] (a directory holds its name); nothing else. */
+    private fun VaultedController.blockCleanUpFlag(): java.io.File = java.io.File(directory, "exchange-cleanup-" +
+        java.security.MessageDigest.getInstance("SHA-256").digest(issuer.toByteArray(Charsets.UTF_8))
+            .take(16).joinToString("") { "%02x".format(it) } + ".flag").also { check(it.mkdir()) }
+
+    /**
+     * Signed out while the session directory refuses the clean-up flag, the exchange store still writable: the
+     * clean-up runs at once, so no stop before the worker can revive the ended access, and nothing is owed.
+     */
+    @Test fun aSignOutThatCannotFlagItsCleanUpRemovesTheExchangeStateAtOnce() {
+        val exchangeState = java.nio.file.Files.createTempDirectory("exchange-unflagged").toFile()
+        val world = ExchangeWorld(exchangeStatus = 403, store = io.kodera.android.client.FileMatrixSessionExchangeDeadlines(exchangeState))
+        world.controller(memberOf(workspaceA)).use { f ->
+            f.signIn("grant-ended")
+            f.drainWorkers()
+            assertEquals(WorkspaceMessagesState.Failed(accessEnded), f.controller.workspaceMessages)
+            assertTrue("the ended access is recorded", exchangeState.listFiles()!!.isNotEmpty())
+            val blocker = f.blockCleanUpFlag()
+            f.controller.signOut()
+            assertTrue("removed before sign-out returns, not left to the worker", exchangeState.listFiles()!!.isEmpty())
+            f.drainWorkers()
+            assertFalse("nothing is owed", blocker.exists())
+            assertNotEquals(R.string.session_not_wiped, f.controller.notice)
+
+            // A new process: no stale access-ended comes back for the next session.
+            world.exchangeStatus = 200
+            f.exchange = world.wiringOver(io.kodera.android.client.FileMatrixSessionExchangeDeadlines(exchangeState))
+            f.restart()
+            f.signIn("grant-next")
+            f.drainWorkers()
+            assertEquals(WorkspaceMessagesState.Synced, f.controller.workspaceMessages)
+            assertEquals(2, world.exchangeRequests.size)
+        }
+    }
+
+    /**
+     * Neither the clean-up flag nor the removal can be committed at sign-out: the sign-out says its wipe is
+     * incomplete, and the next sign-in of the same process fails closed, sending nothing, until storage recovers.
+     */
+    @Test fun aSignOutThatCanNeitherFlagNorRemoveItsExchangeStateReportsAnIncompleteWipe() {
+        val exchangeState = java.nio.file.Files.createTempDirectory("exchange-unflagged-ro").toFile()
+        val world = ExchangeWorld(exchangeStatus = 403, store = io.kodera.android.client.FileMatrixSessionExchangeDeadlines(exchangeState))
+        world.controller(memberOf(workspaceA)).use { f ->
+            f.signIn("grant-ended")
+            f.drainWorkers()
+            val recorded = exchangeState.listFiles()!!.size
+            try {
+                f.blockCleanUpFlag()
+                exchangeState.mode("r-x------")
+                f.controller.signOut()
+                f.drainWorkers()
+                runMainUntil("incomplete wipe reported") { f.controller.notice == R.string.session_not_wiped }
+                assertEquals("nothing was removed", recorded, exchangeState.listFiles()!!.size)
+
+                world.exchangeStatus = 200
+                f.signIn("grant-blocked")
+                f.drainWorkers()
+                assertEquals(WorkspaceMessagesState.Failed(io.kodera.android.client.MatrixClientError.SERVICE_UNAVAILABLE),
+                    f.controller.workspaceMessages)
+                assertEquals("no exchange is sent over unretired state", 1, world.exchangeRequests.size)
+                assertTrue(world.matrixRequests.isEmpty())
+            } finally { exchangeState.mode("rwx------") }
+            // Storage recovers: the old records go first, and the new session is not ended.
+            f.controller.onBackground(); f.controller.onForeground(); f.settle()
+            assertEquals(WorkspaceMessagesState.Synced, f.controller.workspaceMessages)
+            assertEquals(2, world.exchangeRequests.size)
+        }
+    }
+
+    /** A retired owner's late tenant is refused and never replaces the tenant a newer session remembers. */
+    @Test fun aRetiredOwnersLateTenantNeverReplacesTheActiveSessionsTenant() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), memberOf(workspaceA)).use { f ->
+            f.signIn("grant-first")
+            f.drainWorkers()
+            val retired = checkNotNull(f.service.captureAcceptedOwner())
+            f.controller.signOut()
+            f.drainWorkers()
+            f.signIn("grant-second")
+            f.drainWorkers()
+            assertEquals(WorkspaceMessagesState.Synced, f.controller.workspaceMessages)
+            assertEquals("atelier", f.controller.rememberedExchangeTenant(issuer, vaultSubject, organisationA))
+            assertNotSame(retired, f.service.captureAcceptedOwner())
+
+            assertFalse(f.controller.rememberExchangeTenant(retired, vaultSubject, organisationA, "stale-tenant"))
+            assertEquals("atelier", f.controller.rememberedExchangeTenant(issuer, vaultSubject, organisationA))
+            // The active owner still keeps its own.
+            assertTrue(f.controller.rememberExchangeTenant(checkNotNull(f.service.captureAcceptedOwner()), vaultSubject,
+                organisationA, "atelier-two"))
+            assertEquals("atelier-two", f.controller.rememberedExchangeTenant(issuer, vaultSubject, organisationA))
+        }
+    }
 }

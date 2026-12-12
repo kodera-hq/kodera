@@ -261,22 +261,26 @@ internal class AppAuthBackend(
             browser.presenting(claim)
             browser.ensureLive(claim)
             // The launch waits its turn on the main thread: the caller's last check runs there, right before the
-            // browser shows, so an end recorded meanwhile (a sibling's `access-ended`) still shows nothing.
+            // browser shows, so an end recorded meanwhile (a sibling's `access-ended`) still shows nothing. The
+            // claim is checked in the same critical section as cancellation: a step cancelled or timed out while
+            // the launch was queued presents nothing (the call fails as cancelled).
             val presented = onMain<Pair<Boolean, MatrixClientException?>> { call ->
-                val stopped = try { beforePresent(); null } catch (error: MatrixClientException) { error }
-                    catch (_: RuntimeException) { MatrixClientException(MatrixClientError.ACCESS_ENDED) }
-                if (stopped != null) {
-                    call.answer(false to stopped)
-                    return@onMain
-                }
-                val target = synchronized(lock) { presenter }
-                call.answer(
-                    try {
-                        (target?.present(authorizationService().getEndSessionRequestIntent(ssoRequest)) == true) to null
-                    } catch (_: ActivityNotFoundException) {
-                        false to null
+                browser.presentIfLive(claim) {
+                    val stopped = try { beforePresent(); null } catch (error: MatrixClientException) { error }
+                        catch (_: RuntimeException) { MatrixClientException(MatrixClientError.ACCESS_ENDED) }
+                    if (stopped != null) {
+                        call.answer(false to stopped)
+                    } else {
+                        val target = synchronized(lock) { presenter }
+                        call.answer(
+                            try {
+                                (target?.present(authorizationService().getEndSessionRequestIntent(ssoRequest)) == true) to null
+                            } catch (_: ActivityNotFoundException) {
+                                false to null
+                            }
+                        )
                     }
-                )
+                }
             }
             presented.second?.let { throw it }
             if (!presented.first) throw MatrixClientException(MatrixClientError.IDENTITY_UNAVAILABLE)

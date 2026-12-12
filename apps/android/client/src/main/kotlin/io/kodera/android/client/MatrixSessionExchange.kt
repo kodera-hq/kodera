@@ -253,6 +253,33 @@ fun MatrixSessionExchangeDeadlines.writeTenant(scope: MatrixExchangeScope, organ
 
 private val TENANT_SLUG = Regex("[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
 
+/** How many refused access-token digests one homeserver account keeps, the newest last. */
+const val MAX_REFUSED_TOKEN_DIGESTS = 16
+
+/**
+ * The SHA-256 digests (lowercase hex) of [serverName]'s access tokens Matrix refused, or whose single-use
+ * refresh token was spent, oldest first; empty when none is kept. Throws [MatrixExchangeStorageException]
+ * when the record cannot be read or is malformed.
+ */
+fun MatrixSessionExchangeDeadlines.readRefused(scope: MatrixExchangeScope, serverName: String): List<String> =
+    load(scope, "refused\n${serverName.lowercase()}")?.let { raw ->
+        val body = raw.trim().takeIf { it.startsWith("r1;") }?.removePrefix("r1;") ?: throw MatrixExchangeStorageException("malformed refused")
+        val digests = if (body.isEmpty()) emptyList() else body.split(',')
+        if (digests.size > MAX_REFUSED_TOKEN_DIGESTS || digests.any { !REFUSED_DIGEST.matches(it) }) {
+            throw MatrixExchangeStorageException("malformed refused")
+        }
+        digests
+    } ?: emptyList()
+
+/** Keeps the last [MAX_REFUSED_TOKEN_DIGESTS] of [digests]; false, with nothing written, once [scope] is retired. */
+fun MatrixSessionExchangeDeadlines.writeRefused(scope: MatrixExchangeScope, serverName: String, digests: List<String>): Boolean {
+    val kept = digests.takeLast(MAX_REFUSED_TOKEN_DIGESTS)
+    require(kept.all { REFUSED_DIGEST.matches(it) })
+    return store(scope, "refused\n${serverName.lowercase()}", if (kept.isEmpty()) null else "r1;" + kept.joinToString(","))
+}
+
+private val REFUSED_DIGEST = Regex("[0-9a-f]{64}")
+
 /**
  * The session ordering both stores share. Every record name starts with its issuer's digest; a record
  * written by this process remembers the epoch of the session that wrote it, and one read from an earlier
@@ -351,7 +378,9 @@ class FileMatrixSessionExchangeDeadlines(private val directory: File) : EpochedM
         val file = File(directory, name)
         try {
             if (value == null) {
-                if (file.exists() && !file.delete()) throw IOException("not deleted")
+                // A directory that lists but cannot be searched answers "absent" to `File.exists()`: the delete is
+                // asked of the file system itself, and "nothing deleted" counts only where the directory answers.
+                if (!Files.deleteIfExists(file.toPath()) && !directoryAnswers()) throw IOException("not deleted")
             } else {
                 if (!directory.isDirectory && !directory.mkdirs()) throw IOException("no directory")
                 val temporary = File(directory, "$name.tmp")
@@ -372,6 +401,8 @@ class FileMatrixSessionExchangeDeadlines(private val directory: File) : EpochedM
     }
 
     override fun names(prefix: String): Collection<String> {
+        // A directory that lists without being searchable gives names this process could never remove.
+        if (!directoryAnswersAbsent() && !directoryAnswers()) throw MatrixExchangeStorageException("unlisted")
         val listed = try { directory.listFiles() } catch (error: SecurityException) {
             throw MatrixExchangeStorageException("unlisted", error)
         }
@@ -438,6 +469,9 @@ class MatrixSessionExchangeClient internal constructor(
      * A `200` that arrives after [fence] was invalidated, or that fails the contract, is logged out at once
      * with its own token before this returns or throws.
      *
+     * [onAccessEnded] runs on a `403`, while the realm session holds, before anything about it is written: the
+     * caller publishes the end in memory first, so no check made while the record is being written misses it.
+     *
      * @throws MatrixClientException [MatrixClientError.SIGNED_OUT] when [fence] was invalidated or the realm
      *   session ended.
      */
@@ -451,6 +485,7 @@ class MatrixSessionExchangeClient internal constructor(
         scope: MatrixExchangeScope? = null,
         waitOutside: Boolean = false,
         sessionActive: () -> Boolean = { true },
+        onAccessEnded: (() -> Unit)? = null,
     ): MatrixExchangeOutcome {
         fence.checkActive()
         if (!INSTALLATION_ID.matches(installationId)) return MatrixExchangeOutcome.Unavailable
@@ -466,9 +501,18 @@ class MatrixSessionExchangeClient internal constructor(
             if (!sessionActive() || !deadlines.write(realm, url, hold)) throw MatrixClientException(MatrixClientError.SIGNED_OUT)
         }
         fun clear() = put(null)
-        /** Records [next] with a deadline [waitMillis] away, unless the attempts are spent. */
+        /**
+         * Records [next] with a deadline [waitMillis] away, unless the attempts are spent. Spent, the counts start
+         * over, but a wait the service asked for still holds the next attempt (SRV-ADR-0027): it is kept.
+         */
         fun retry(next: MatrixExchangeHold, waitMillis: Long, spent: MatrixExchangeOutcome): MatrixExchangeOutcome? {
-            if (next.attempts >= MAX_ATTEMPTS) { clear(); return spent }
+            if (next.attempts >= MAX_ATTEMPTS) {
+                if (waitMillis > 0) {
+                    val now = clockMillis()
+                    put(MatrixExchangeHold(notBeforeMillis = deadline(now, waitMillis), recordedAtMillis = now))
+                } else clear()
+                return spent
+            }
             val now = clockMillis()
             put(if (waitMillis <= 0) next else next.copy(notBeforeMillis = deadline(now, waitMillis), recordedAtMillis = now))
             return null
@@ -536,16 +580,21 @@ class MatrixSessionExchangeClient internal constructor(
                             // The account's end is written first, with its removal pending: a process stopped
                             // before the caller ends the account still never restores or sends its session, even
                             // once Core stops advertising this URL. A retired realm session records neither.
-                            if (sessionActive()) try {
-                                deadlines.writeAccount(realm, serverName, MatrixExchangeAccountState(accessEnded = true, removalPending = true))
-                            } catch (_: MatrixExchangeStorageException) { }
+                            if (sessionActive()) {
+                                onAccessEnded?.invoke()
+                                try {
+                                    deadlines.writeAccount(realm, serverName, MatrixExchangeAccountState(accessEnded = true, removalPending = true))
+                                } catch (_: MatrixExchangeStorageException) { }
+                            }
                             try { put(MatrixExchangeHold(accessEnded = true)) } catch (_: MatrixExchangeStorageException) { }
                             MatrixExchangeOutcome.AccessEnded
                         }
                         409 -> {
                             val next = counted.copy(conflicts = counted.conflicts + 1, serverErrors = 0, transportErrors = 0, failures = 0)
                             if (next.conflicts > 1) { clear(); MatrixExchangeOutcome.Unavailable }
-                            else retry(next, seconds(answer.retryAfterSeconds ?: CONFLICT_DEFAULT_SECONDS), MatrixExchangeOutcome.Unavailable)
+                            // A first `409` that spends the last attempt is transient: only a second one is the fallback's.
+                            else retry(next, seconds(answer.retryAfterSeconds ?: CONFLICT_DEFAULT_SECONDS),
+                                if (counted.transportErrors > 0) MatrixExchangeOutcome.Transport(lastReason) else MatrixExchangeOutcome.RateLimited)
                         }
                         429 -> {
                             val next = counted.copy(rateLimited = counted.rateLimited + 1, serverErrors = 0, transportErrors = 0, failures = 0)

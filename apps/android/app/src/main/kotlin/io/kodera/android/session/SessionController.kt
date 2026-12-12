@@ -63,8 +63,10 @@ import io.kodera.android.client.MatrixExchangeAccounts
 import io.kodera.android.client.MatrixExchangeScope
 import io.kodera.android.client.MatrixExchangeStorageException
 import io.kodera.android.client.readAccount
+import io.kodera.android.client.readRefused
 import io.kodera.android.client.readTenant
 import io.kodera.android.client.writeAccount
+import io.kodera.android.client.writeRefused
 import io.kodera.android.client.writeTenant
 import io.kodera.android.client.MatrixExchangeBinding
 import io.kodera.android.client.MatrixExchangeMode
@@ -743,7 +745,7 @@ class SessionController internal constructor(
         // Decided before sign-in is possible again: a replacement's first open or seal of this issuer runs
         // it first, so the clean-up below can never wipe what a newer session stores.
         val retirement = beginVaultRetirement(issuerAtSignOut, legacyOrganisations, retiringFence, logoutAccount)
-        retireExchangeState(issuerAtSignOut)
+        val exchangeRetired = retireExchangeState(issuerAtSignOut)
         invalidateRead(retainPresentation = false)
         endCore()
         phase = SessionPhase.SignedOut
@@ -777,7 +779,7 @@ class SessionController internal constructor(
             }
             val wiped = wipeVaultBlocking(clearPushDeviceId = true, retiringFence = retiringFence, retirement = retirement,
                 retiringEpoch = retiringEpoch)
-            if (!wiped) {
+            if (!wiped || !exchangeRetired) {
                 main.execute {
                     if (!closed && phase == SessionPhase.SignedOut) {
                         notice = R.string.session_not_wiped
@@ -815,7 +817,7 @@ class SessionController internal constructor(
             activeMemberOrganisation = null
             activeVaultOrganisationId = null
             val retirement = beginVaultRetirement(endedIssuer, legacyOrganisations, retiringFence)
-            retireExchangeState(endedIssuer)
+            val exchangeRetired = retireExchangeState(endedIssuer)
             invalidateRead(retainPresentation = false)
             endCore()
             if (phase is SessionPhase.SignedIn) member = MemberState.CoreUnavailable
@@ -823,7 +825,7 @@ class SessionController internal constructor(
                 workers.execute {
                     runCatching { matrixToClose?.close() }
                     if (!wipeVaultBlocking(clearPushDeviceId = true, retiringFence = retiringFence, retirement = retirement,
-                            retiringEpoch = retiringEpoch)) {
+                            retiringEpoch = retiringEpoch) || !exchangeRetired) {
                         main.execute {
                             if (!closed) notice = R.string.session_not_wiped
                         }
@@ -857,7 +859,7 @@ class SessionController internal constructor(
         preferredOrganisationSlug = null
         activeVaultOrganisationId = null
         val retirement = beginVaultRetirement(endedIssuer, legacyOrganisations, retiringFence)
-        retireExchangeState(endedIssuer)
+        val exchangeRetired = retireExchangeState(endedIssuer)
         invalidateRead(retainPresentation = false)
         endCore()
         phase = SessionPhase.SignedOut
@@ -867,7 +869,7 @@ class SessionController internal constructor(
             workers.execute {
                 runCatching { matrixToClose?.close() }
                 if (!wipeVaultBlocking(clearPushDeviceId = true, retiringFence = retiringFence, retirement = retirement,
-                        retiringEpoch = retiringEpoch)) {
+                        retiringEpoch = retiringEpoch) || !exchangeRetired) {
                     main.execute {
                         if (!closed && phase == SessionPhase.SignedOut) {
                             notice = R.string.session_not_wiped
@@ -1816,7 +1818,7 @@ class SessionController internal constructor(
         val sessionActive = { !owner.isRetired && generation === owner }
         val store = client.store
         val subject = owner.authenticatedSubject()
-        val tenantKey = "$issuer\n$subject\n${org.id.lowercase()}"
+        val tenantKey = exchangeTenantKey(issuer, subject, org.id)
         // Taken on a worker, at first use: it throws [MatrixExchangeStorageException] while an ended session's
         // exchange state is still owed its removal, so nothing of that session is read or written meanwhile.
         val scope = { exchangeScopeFor(owner) }
@@ -1833,14 +1835,14 @@ class SessionController internal constructor(
                 MatrixExchangeBinding(
                     serverSlug = tenant.slug,
                     exchange = endpoint?.let { checked ->
-                        exchange@{ _: MatrixExchangeReason ->
+                        exchange@{ _: MatrixExchangeReason, onAccessEnded: () -> Unit ->
                             val realm = try { scope() } catch (_: MatrixExchangeStorageException) {
                                 return@exchange MatrixExchangeOutcome.StorageUnavailable
                             } ?: throw MatrixClientException(MatrixClientError.SIGNED_OUT)
                             val installationId = installationId(vault, binding, isActive)
                             client.exchange(checked, serverName, account.userId, installationId,
                                 idToken = { freshIdToken(owner) }, fence = fence, scope = realm,
-                                waitOutside = true, sessionActive = sessionActive)
+                                waitOutside = true, sessionActive = sessionActive, onAccessEnded = onAccessEnded)
                         }
                     },
                     loadVault = {
@@ -1876,17 +1878,36 @@ class SessionController internal constructor(
                         write = { state -> sessionActive() && scope()?.let { store.writeAccount(it, serverName, state) } == true },
                         // An earlier process's pending removal: the slot is named without a tenant read.
                         remove = { removeEndedSession(vault, issuer, subject, serverName, org.id, sessionActive) },
+                        readRefused = { store.readRefused(scope() ?: throw MatrixClientException(MatrixClientError.SIGNED_OUT), serverName) },
+                        writeRefused = { digests -> sessionActive() && scope()?.let { store.writeRefused(it, serverName, digests) } == true },
                     ))
                 }
             },
-            rememberTenant = { slug ->
-                exchangeAccounts.rememberTenant(tenantKey, slug)
-                val realm = scope()
-                realm != null && sessionActive() && store.writeTenant(realm, org.id, slug)
-            },
+            rememberTenant = { slug -> rememberExchangeTenant(owner, subject, org.id, slug) },
             rememberedTenant = { exchangeAccounts.tenant(tenantKey) ?: scope()?.let { store.readTenant(it, org.id) } },
         )
     }
+
+    private fun exchangeTenantKey(issuer: String, subject: String?, organisationId: String): String =
+        "$issuer\n$subject\n${organisationId.lowercase()}"
+
+    /**
+     * Keeps [slug] as the tenant [organisationId] resolved to for [owner] ([subject] as its transport was built
+     * with). Kept in memory only once this realm session was admitted and the slug is on disk: a retired owner
+     * answering late is refused (false) and never overwrites the tenant a newer session of the same member
+     * remembers. Throws [MatrixExchangeStorageException] when the slug cannot be made durable.
+     */
+    internal fun rememberExchangeTenant(owner: AcceptedOwner, subject: String?, organisationId: String, slug: String): Boolean {
+        val store = matrixSessionExchange.client?.store ?: return false
+        val realm = exchangeScopeFor(owner) ?: return false
+        if (owner.isRetired || generation !== owner || !store.writeTenant(realm, organisationId, slug)) return false
+        exchangeAccounts.rememberTenant(exchangeTenantKey(owner.session.issuer, subject, organisationId), slug)
+        return true
+    }
+
+    /** The tenant slug this process remembers for [organisationId] of [issuer]'s [subject]; null when none. */
+    internal fun rememberedExchangeTenant(issuer: String, subject: String?, organisationId: String): String? =
+        exchangeAccounts.tenant(exchangeTenantKey(issuer, subject, organisationId))
 
     /** The exchange store's realm session of [owner]: one per accepted owner, begun on its first use. */
     private fun exchangeScopeFor(owner: AcceptedOwner): MatrixExchangeScope? {
@@ -1921,18 +1942,29 @@ class SessionController internal constructor(
         owedExchangeCleanups.remove(issuer)
     }
 
-    /** Callers hold [vaultStateLock]. Records that [issuer]'s ended sessions owe their exchange state's removal. */
-    private fun oweExchangeCleanupLocked(issuer: String): Long {
+    /** What [oweExchangeCleanupLocked] recorded: the debt's serial, and whether its flag reached the disk. */
+    private class OwedExchangeCleanup(val serial: Long, val flagPersisted: Boolean)
+
+    /**
+     * Callers hold [vaultStateLock]. Records that [issuer]'s ended sessions owe their exchange state's removal:
+     * always in the process, and on disk where [sessionStateDir] takes the flag. A flag that could not be
+     * written or synced is reported, never taken as kept.
+     */
+    private fun oweExchangeCleanupLocked(issuer: String): OwedExchangeCleanup {
         val serial = ++exchangeCleanupSerial
         owedExchangeCleanups[issuer] = serial
-        val dir = sessionStateDir ?: return serial
-        // Best effort on disk; the process keeps it regardless, and the clean-up below usually finishes first.
-        runCatching {
-            if (!dir.isDirectory) dir.mkdirs()
+        val dir = sessionStateDir ?: return OwedExchangeCleanup(serial, flagPersisted = true)
+        val persisted = try {
+            if (!dir.isDirectory && !dir.mkdirs()) throw java.io.IOException("no directory")
             val flag = exchangeCleanupFlag(dir, issuer)
             java.io.FileOutputStream(flag).use { out -> out.write(byteArrayOf('1'.code.toByte())); out.fd.sync() }
+            true
+        } catch (_: java.io.IOException) {
+            false
+        } catch (_: SecurityException) {
+            false
         }
-        return serial
+        return OwedExchangeCleanup(serial, persisted)
     }
 
     /** Callers hold [vaultStateLock]. The removal owed under [serial] finished; a later retirement still owes its own. */
@@ -1963,19 +1995,30 @@ class SessionController internal constructor(
      * cannot finish stays owed, in memory and flagged on disk: the issuer's next session (in this process or a
      * later one) finishes it before reading the store, and fails closed until it can. The process's shared
      * account states go in [endCore].
+     *
+     * Where the flag cannot be made durable, the removal runs here, at once: a process stopped before the
+     * worker ran would otherwise lose the debt and revive the ended session's records. False when neither the
+     * flag nor that removal could be committed: the caller reports the sign-out's wipe as incomplete, and the
+     * debt stays owed in this process.
      */
-    private fun retireExchangeState(issuer: String?) {
+    private fun retireExchangeState(issuer: String?): Boolean {
         synchronized(vaultStateLock) { exchangeScope = null }
-        val store = matrixSessionExchange.client?.store ?: return
-        if (issuer == null) return
+        val store = matrixSessionExchange.client?.store ?: return true
+        if (issuer == null) return true
         // Owed (and flagged on disk) before the retirement: a removal that fails, or never runs because the
         // process stops, is finished before the issuer's next session reads the store.
-        val serial = synchronized(vaultStateLock) { oweExchangeCleanupLocked(issuer) }
+        val owed = synchronized(vaultStateLock) { oweExchangeCleanupLocked(issuer) }
         val retirement = store.beginRetirement(issuer)
+        if (!owed.flagPersisted) {
+            val removed = try { retirement.forget() } catch (_: RuntimeException) { false }
+            if (removed) synchronized(vaultStateLock) { settleExchangeCleanupLocked(issuer, owed.serial) }
+            return removed
+        }
         workers.execute {
             val removed = try { retirement.forget() } catch (_: RuntimeException) { false }
-            if (removed) synchronized(vaultStateLock) { settleExchangeCleanupLocked(issuer, serial) }
+            if (removed) synchronized(vaultStateLock) { settleExchangeCleanupLocked(issuer, owed.serial) }
         }
+        return true
     }
 
     /** The issuer's `installation_id`, read from its vault entry (made there on first use). */
