@@ -3,40 +3,59 @@ use super::*;
 const ISSUER_INDEX: &str = "kodera:desktop:exchange-issuer-index:v1";
 type IssuerIndex = BTreeMap<String, IssuerStatus>;
 
-#[derive(Clone, Copy, Serialize, Deserialize)]
-#[serde(untagged)]
-enum IssuerStatus {
-    Tracked(bool),
-    Refusal {
-        seal_required: bool,
-        oidc_retire_pending: bool,
-    },
-}
+#[derive(Clone, Copy, Default, Serialize)]
+#[serde(transparent)]
+struct IssuerStatus(u8);
 
 impl IssuerStatus {
+    const BLOCKED: u8 = 0x01;
+    const SEAL_REQUIRED: u8 = 0x02;
+    const OIDC_RETIRE_PENDING: u8 = 0x04;
+
+    fn refusal(seal_required: bool, oidc_retire_pending: bool) -> Self {
+        Self(
+            Self::BLOCKED
+                | (u8::from(seal_required) * Self::SEAL_REQUIRED)
+                | (u8::from(oidc_retire_pending) * Self::OIDC_RETIRE_PENDING),
+        )
+    }
+
     fn blocked(self) -> bool {
-        !matches!(self, Self::Tracked(false))
+        self.0 & Self::BLOCKED != 0
     }
 
     fn seal_required(self) -> bool {
-        matches!(
-            self,
-            Self::Tracked(true)
-                | Self::Refusal {
-                    seal_required: true,
-                    ..
-                }
-        )
+        self.0 & Self::SEAL_REQUIRED != 0
     }
 
     fn oidc_retire_pending(self) -> bool {
-        matches!(
-            self,
-            Self::Refusal {
-                oidc_retire_pending: true,
-                ..
-            }
-        )
+        self.0 & Self::OIDC_RETIRE_PENDING != 0
+    }
+}
+
+impl<'de> Deserialize<'de> for IssuerStatus {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged, deny_unknown_fields)]
+        enum Wire {
+            Bits(u8),
+            Tracked(bool),
+            Refusal {
+                seal_required: bool,
+                oidc_retire_pending: bool,
+            },
+        }
+
+        match Wire::deserialize(deserializer)? {
+            Wire::Bits(bits @ (0 | 1 | 3 | 5 | 7)) => Ok(Self(bits)),
+            Wire::Bits(_) => Err(serde::de::Error::custom("invalid issuer status")),
+            Wire::Tracked(false) => Ok(Self::default()),
+            Wire::Tracked(true) => Ok(Self::refusal(true, true)),
+            Wire::Refusal {
+                seal_required,
+                oidc_retire_pending,
+            } => Ok(Self::refusal(seal_required, oidc_retire_pending)),
+        }
     }
 }
 
@@ -44,6 +63,83 @@ impl IssuerStatus {
 struct LocalIssuerIndex {
     owner: String,
     issuers: IssuerIndex,
+}
+
+type ProgressKey = [u8; 16];
+type SignOutProgress = BTreeMap<ProgressKey, (ReplayState, u64)>;
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalSignOutProgress<'a> {
+    owner: &'a str,
+    progress: &'a str,
+}
+
+fn cooldown_item(issuer: &str) -> String {
+    format!("kodera:desktop:exchange-signout-cooldown:v1:{issuer}")
+}
+
+fn progress_key(installation: &str, binding: &IntentBinding) -> Result<ProgressKey, KeychainError> {
+    let raw =
+        Zeroizing::new(serde_json::to_vec(&(installation, binding)).map_err(serialization_error)?);
+    let digest = kodera_rs::sha256(&raw);
+    Ok(digest[..16].try_into().expect("128-bit binding key"))
+}
+
+// Each 33-byte row encodes to 44 characters: a binding key, a step, and two u64
+// deadlines. This is smaller than the shortest replayable intent in the sealed journal.
+const PROGRESS_ROW_BYTES: usize = 33;
+const PROGRESS_ROW_CHARS: usize = 44;
+
+fn decode_progress(encoded: &str) -> Result<SignOutProgress, KeychainError> {
+    if encoded.len() % PROGRESS_ROW_CHARS != 0 {
+        return Err(KeychainError::BackendFailure);
+    }
+    let mut progress = SignOutProgress::new();
+    for row in encoded.as_bytes().chunks_exact(PROGRESS_ROW_CHARS) {
+        let mut raw = [0; PROGRESS_ROW_BYTES];
+        for (encoded, decoded) in row.chunks_exact(4).zip(raw.chunks_exact_mut(3)) {
+            let mut bits = 0u32;
+            for byte in encoded {
+                let digit = BASE64URL
+                    .iter()
+                    .position(|value| value == byte)
+                    .ok_or(KeychainError::BackendFailure)?;
+                bits = (bits << 6) | digit as u32;
+            }
+            decoded.copy_from_slice(&bits.to_be_bytes()[1..]);
+        }
+        let key = raw[..16].try_into().expect("128-bit binding key");
+        let step_until = u64::from_be_bytes(raw[17..25].try_into().expect("step deadline"));
+        let cooldown = u64::from_be_bytes(raw[25..].try_into().expect("cooldown deadline"));
+        let state = match (raw[16], step_until) {
+            (0, 0) => ReplayState::SignOut,
+            (1, until) => ReplayState::RetryAfter(until),
+            (2, 0) => ReplayState::Logout,
+            _ => return Err(KeychainError::BackendFailure),
+        };
+        if progress.insert(key, (state, cooldown)).is_some() {
+            return Err(KeychainError::BackendFailure);
+        }
+    }
+    Ok(progress)
+}
+
+fn encode_progress(progress: &SignOutProgress) -> Result<Zeroizing<String>, KeychainError> {
+    let mut raw = Vec::with_capacity(progress.len() * PROGRESS_ROW_BYTES);
+    for (key, &(state, cooldown)) in progress {
+        let (step, step_until) = match state {
+            ReplayState::SignOut => (0, 0),
+            ReplayState::RetryAfter(until) => (1, until),
+            ReplayState::Logout => (2, 0),
+            ReplayState::Unbound => return Err(KeychainError::InvalidInstallation),
+        };
+        raw.extend_from_slice(key);
+        raw.push(step);
+        raw.extend_from_slice(&step_until.to_be_bytes());
+        raw.extend_from_slice(&cooldown.to_be_bytes());
+    }
+    Ok(base64url_encode(&raw))
 }
 
 pub(super) fn is_zero(value: &u64) -> bool {
@@ -160,6 +256,29 @@ impl MatrixSignOutIntent {
         }
         Ok(())
     }
+
+    fn apply_progress(
+        &mut self,
+        installation: &str,
+        progress: &SignOutProgress,
+    ) -> Result<(), KeychainError> {
+        if let Some(&(state, cooldown)) = progress.get(&progress_key(installation, &self.binding)?)
+        {
+            self.retry_not_before = self.retry_not_before.max(cooldown);
+            self.state = match (self.state, state) {
+                (ReplayState::Unbound, _) => ReplayState::Unbound,
+                (ReplayState::Logout, _) | (_, ReplayState::Logout) => ReplayState::Logout,
+                (ReplayState::RetryAfter(legacy), ReplayState::RetryAfter(until)) => {
+                    ReplayState::RetryAfter(legacy.max(until))
+                }
+                (ReplayState::RetryAfter(legacy), ReplayState::SignOut) => {
+                    ReplayState::RetryAfter(legacy)
+                }
+                (_, state) => state,
+            };
+        }
+        Ok(())
+    }
 }
 
 fn archive_session(admissions: &mut Vec<MatrixSignOutIntent>, session: &ExchangeMatrixSession) {
@@ -189,6 +308,80 @@ fn archive_session(admissions: &mut Vec<MatrixSignOutIntent>, session: &Exchange
 }
 
 impl IssuerExchangeStore {
+    fn read_progress(
+        &self,
+        issuer: &str,
+        fingerprint: &str,
+    ) -> Result<SignOutProgress, KeychainError> {
+        let Some(raw) = self.backend.read(&cooldown_item(issuer), fingerprint)? else {
+            return Ok(SignOutProgress::new());
+        };
+        if raw.len() > MAX_EXCHANGE_ENTRY_BYTES {
+            return Err(KeychainError::SecretTooLarge);
+        }
+        let sidecar: LocalSignOutProgress<'_> =
+            serde_json::from_slice(&raw).map_err(|_| KeychainError::BackendFailure)?;
+        if sidecar.owner != fingerprint {
+            return Ok(SignOutProgress::new());
+        }
+        decode_progress(sidecar.progress)
+    }
+
+    fn write_progress(
+        &self,
+        issuer: &str,
+        fingerprint: &str,
+        progress: &SignOutProgress,
+    ) -> Result<(), KeychainError> {
+        if progress.is_empty() {
+            return self.delete_progress(issuer, fingerprint);
+        }
+        let encoded = encode_progress(progress)?;
+        let raw = serde_json::to_vec(&LocalSignOutProgress {
+            owner: fingerprint,
+            progress: &encoded,
+        })
+        .map_err(serialization_error)?;
+        self.backend
+            .write(&cooldown_item(issuer), fingerprint, &raw)
+    }
+
+    pub(super) fn delete_progress(
+        &self,
+        issuer: &str,
+        fingerprint: &str,
+    ) -> Result<(), KeychainError> {
+        self.backend.delete(&cooldown_item(issuer), fingerprint)
+    }
+
+    pub(super) fn apply_sign_out_progress(
+        &self,
+        issuer: &str,
+        fingerprint: &str,
+        entry: &mut IssuerExchangeEntry,
+    ) -> Result<(), KeychainError> {
+        if entry.sign_out_intents().next().is_none() {
+            return Ok(());
+        }
+        let progress = self.read_progress(issuer, fingerprint)?;
+        if progress.is_empty() {
+            return Ok(());
+        }
+        if entry.retired {
+            let installation = entry.installation_id.0.expose_for_keychain_write();
+            for intent in &mut entry.admissions {
+                intent.apply_progress(installation, &progress)?;
+            }
+        }
+        for row in &mut entry.retired_installations {
+            let installation = row.installation_id.0.expose_for_keychain_write();
+            for intent in &mut row.intents {
+                intent.apply_progress(installation, &progress)?;
+            }
+        }
+        Ok(())
+    }
+
     fn index(&self, fingerprint: &str) -> Result<IssuerIndex, KeychainError> {
         match self.backend.read(ISSUER_INDEX, fingerprint)? {
             Some(data) => {
@@ -261,7 +454,7 @@ impl IssuerExchangeStore {
             return Err(KeychainError::InvalidInstallation);
         }
         if !index.contains_key(issuer) {
-            index.insert(issuer.to_owned(), IssuerStatus::Tracked(false));
+            index.insert(issuer.to_owned(), IssuerStatus::default());
             self.write_index(&fingerprint, &index)?;
         }
         if entry
@@ -353,13 +546,7 @@ impl IssuerExchangeStore {
         };
         let mut index = self.index(&fingerprint)?;
         // Record both obligations before rewriting the entry or touching the active grant.
-        index.insert(
-            issuer.into(),
-            IssuerStatus::Refusal {
-                seal_required: !entry.retired,
-                oidc_retire_pending: true,
-            },
-        );
+        index.insert(issuer.into(), IssuerStatus::refusal(!entry.retired, true));
         self.write_index(&fingerprint, &index)?;
         self.seal_entry(issuer, &fingerprint, &mut entry)?;
         Ok(true)
@@ -418,15 +605,12 @@ impl IssuerExchangeStore {
             .map_err(|_| KeychainError::BackendFailure)?;
         let fingerprint = self.backend.machine_fingerprint()?;
         let mut index = self.index(&fingerprint)?;
-        if let Some(IssuerStatus::Refusal {
-            oidc_retire_pending,
-            ..
-        }) = index.get_mut(issuer)
+        if let Some(status) = index
+            .get_mut(issuer)
+            .filter(|status| status.oidc_retire_pending())
         {
-            if *oidc_retire_pending {
-                *oidc_retire_pending = false;
-                self.write_index(&fingerprint, &index)?;
-            }
+            status.0 &= !IssuerStatus::OIDC_RETIRE_PENDING;
+            self.write_index(&fingerprint, &index)?;
         }
         Ok(())
     }
@@ -438,10 +622,7 @@ impl IssuerExchangeStore {
         replacement: &mut IssuerExchangeEntry,
     ) -> Result<(), KeychainError> {
         let mut index = self.index(fingerprint)?;
-        let status = index
-            .get(issuer)
-            .copied()
-            .unwrap_or(IssuerStatus::Tracked(false));
+        let status = index.get(issuer).copied().unwrap_or_default();
         if let Some(mut previous) = self.read(issuer, fingerprint)? {
             if status.seal_required() {
                 self.seal_entry(issuer, fingerprint, &mut previous)?;
@@ -462,10 +643,7 @@ impl IssuerExchangeStore {
             // installation active even if the old entry had no remaining intents.
             index.insert(
                 issuer.into(),
-                IssuerStatus::Refusal {
-                    seal_required: false,
-                    oidc_retire_pending: status.oidc_retire_pending(),
-                },
+                IssuerStatus::refusal(false, status.oidc_retire_pending()),
             );
             self.write_index(fingerprint, &index)?;
         }
@@ -526,7 +704,7 @@ impl IssuerExchangeStore {
             return Err(KeychainError::InvalidInstallation);
         }
         if !index.contains_key(issuer) {
-            index.insert(issuer.to_owned(), IssuerStatus::Tracked(false));
+            index.insert(issuer.to_owned(), IssuerStatus::default());
             self.write_index(&fingerprint, &index)?;
         }
         entry.admissions.retain(|v| v.binding != intent.binding);
@@ -541,30 +719,48 @@ impl IssuerExchangeStore {
         binding: &IntentBinding,
         progress: Option<(ReplayState, u64)>,
     ) -> Result<(), KeychainError> {
-        self.update(issuer, |entry| {
-            let intents = if entry.retired && installation == entry.installation_id() {
-                &mut entry.admissions
-            } else {
-                &mut entry
-                    .retired_installations
-                    .iter_mut()
-                    .find(|row| row.installation_id.0.expose_for_keychain_write() == installation)
-                    .ok_or(KeychainError::InvalidInstallation)?
-                    .intents
-            };
-            if let Some((state, retry_not_before)) = progress {
-                if let Some(intent) = intents.iter_mut().find(|v| v.binding == *binding) {
-                    intent.state = state;
-                    intent.retry_not_before = retry_not_before;
-                }
-            } else {
-                intents.retain(|v| v.binding != *binding);
-                entry
-                    .retired_installations
-                    .retain(|row| !row.intents.is_empty());
+        let _guard = EXCHANGE_IO
+            .lock()
+            .map_err(|_| KeychainError::BackendFailure)?;
+        let fingerprint = self.backend.machine_fingerprint()?;
+        let mut entry = self
+            .read(issuer, &fingerprint)?
+            .ok_or(KeychainError::InvalidInstallation)?;
+        let intents = if entry.retired && installation == entry.installation_id() {
+            &mut entry.admissions
+        } else {
+            &mut entry
+                .retired_installations
+                .iter_mut()
+                .find(|row| row.installation_id.0.expose_for_keychain_write() == installation)
+                .ok_or(KeychainError::InvalidInstallation)?
+                .intents
+        };
+        let mut sidecar = self.read_progress(issuer, &fingerprint)?;
+        let previous_count = sidecar.len();
+        if let Some(progress) = progress {
+            if !intents.iter().any(|intent| intent.binding == *binding) {
+                return Ok(());
             }
-            Ok(())
-        })
+            sidecar.insert(progress_key(installation, binding)?, progress);
+        } else {
+            // Remove the intent first so an interrupted cleanup cannot lose its cooldown.
+            intents.retain(|intent| intent.binding != *binding);
+            entry
+                .retired_installations
+                .retain(|row| !row.intents.is_empty());
+            self.write(issuer, &fingerprint, &entry)?;
+        }
+        // A crash after the journal write can leave an orphaned sidecar record.
+        let live_keys = entry
+            .sign_out_intents()
+            .map(|(id, intent)| progress_key(id, &intent.binding))
+            .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+        sidecar.retain(|key, _| live_keys.contains(key));
+        if progress.is_some() || sidecar.len() != previous_count {
+            self.write_progress(issuer, &fingerprint, &sidecar)?;
+        }
+        Ok(())
     }
 
     pub(crate) fn finish_sign_out(&self, issuer: &str) -> Result<(), KeychainError> {
@@ -573,22 +769,21 @@ impl IssuerExchangeStore {
             .map_err(|_| KeychainError::BackendFailure)?;
         let fingerprint = self.backend.machine_fingerprint()?;
         let mut index = self.index(&fingerprint)?;
-        let status = index
-            .get(issuer)
-            .copied()
-            .unwrap_or(IssuerStatus::Tracked(false));
+        let status = index.get(issuer).copied().unwrap_or_default();
         if status.oidc_retire_pending() {
             return Err(KeychainError::InvalidInstallation);
         }
-        if let Some(entry) = self.read(issuer, &fingerprint)? {
-            if entry.sign_out_intents().next().is_some()
-                || (!entry.retired && status.seal_required())
-            {
-                return Err(KeychainError::InvalidInstallation);
-            }
+        let entry = self.read(issuer, &fingerprint)?;
+        if entry.as_ref().is_some_and(|entry| {
+            entry.sign_out_intents().next().is_some() || (!entry.retired && status.seal_required())
+        }) {
+            return Err(KeychainError::InvalidInstallation);
+        }
+        self.delete_progress(issuer, &fingerprint)?;
+        if let Some(entry) = entry {
             if !entry.retired {
                 if status.blocked() {
-                    index.insert(issuer.into(), IssuerStatus::Tracked(false));
+                    index.insert(issuer.into(), IssuerStatus::default());
                     self.write_index(&fingerprint, &index)?;
                 }
                 return Ok(());

@@ -153,7 +153,7 @@ fn installation_valid(raw: &str) -> bool {
     }
     last & ((1 << (raw.len() * 6 % 8)) - 1) == 0
 }
-fn installation_encode(bytes: &[u8]) -> Zeroizing<String> {
+fn base64url_encode(bytes: &[u8]) -> Zeroizing<String> {
     let mut output = Zeroizing::new(String::with_capacity((bytes.len() * 8).div_ceil(6)));
     let mut bits = 0u32;
     let mut count = 0;
@@ -298,7 +298,7 @@ impl IssuerExchangeEntry {
     fn new(issuer: &str, machine_fingerprint: String) -> Result<Self, KeychainError> {
         let mut bytes = Zeroizing::new([0u8; 16]);
         getrandom::fill(bytes.as_mut()).map_err(|_| KeychainError::BackendUnavailable)?;
-        let id = installation_encode(bytes.as_ref());
+        let id = base64url_encode(bytes.as_ref());
         Ok(Self {
             version: 1,
             machine_fingerprint,
@@ -466,7 +466,11 @@ impl IssuerExchangeStore {
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
         let fingerprint = self.backend.machine_fingerprint()?;
-        self.read(&issuer, &fingerprint)
+        let mut entry = self.read(&issuer, &fingerprint)?;
+        if let Some(entry) = &mut entry {
+            self.apply_sign_out_progress(&issuer, &fingerprint, entry)?;
+        }
+        Ok(entry)
     }
     pub fn ensure_issuer(&self, issuer: &str) -> Result<IssuerExchangeEntry, KeychainError> {
         let issuer = canonical_exchange_issuer(issuer)?;
@@ -532,7 +536,8 @@ impl IssuerExchangeStore {
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
         let fingerprint = self.backend.machine_fingerprint()?;
-        self.backend.delete(&issuer, &fingerprint)
+        self.backend.delete(&issuer, &fingerprint)?;
+        self.delete_progress(&issuer, &fingerprint)
     }
     pub fn rotate_issuer(&self, issuer: &str) -> Result<IssuerExchangeEntry, KeychainError> {
         let issuer = canonical_exchange_issuer(issuer)?;
@@ -543,6 +548,7 @@ impl IssuerExchangeStore {
         let mut entry = IssuerExchangeEntry::new(&issuer, fingerprint.clone())?;
         self.preserve_retired_installations(&issuer, &fingerprint, &mut entry)?;
         self.write(&issuer, &fingerprint, &entry)?;
+        self.apply_sign_out_progress(&issuer, &fingerprint, &mut entry)?;
         Ok(entry)
     }
     pub fn clear_ram_cache(&self) { /* No credentials retained between operations. */
@@ -586,12 +592,12 @@ mod validation_tests {
     #[test]
     fn installation_encoding_is_canonical_for_the_entire_contract_range() {
         for size in 16..=32 {
-            let raw = installation_encode(&vec![255; size]);
+            let raw = base64url_encode(&vec![255; size]);
             assert!(installation_valid(&raw));
             assert!(!installation_valid(&format!("{}=", raw.as_str())));
         }
         assert_eq!(
-            installation_encode(&[0; 16]).as_str(),
+            base64url_encode(&[0; 16]).as_str(),
             "AAAAAAAAAAAAAAAAAAAAAA"
         );
         for raw in [
@@ -606,7 +612,7 @@ mod validation_tests {
     }
     #[test]
     fn installation_encoding_matches_base64url_known_answer() {
-        let encoded = installation_encode(&[0xff; 16]);
+        let encoded = base64url_encode(&[0xff; 16]);
         assert_eq!(encoded.as_str(), "_____________________w");
         assert!(installation_valid(&encoded));
         let mut decoded = Vec::new();

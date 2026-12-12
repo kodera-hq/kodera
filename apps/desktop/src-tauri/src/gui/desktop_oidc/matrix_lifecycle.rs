@@ -2,7 +2,7 @@ use super::*;
 use crate::{
     keychain::{
         canonical_exchange_issuer, valid_homeserver_origin, valid_tenant_id, IntentBinding,
-        IssuerExchangeStore, MatrixSignOutIntent, ReplayState,
+        IssuerExchangeStore, KeychainError, MatrixSignOutIntent, ReplayState,
     },
     matrix_exchange::{
         self, http,
@@ -231,6 +231,9 @@ impl NativeOidcServices {
         let _operation = slot.matrix_operation.lock().map_err(|_| "oidc_keychain")?;
         let matrix = &self.matrix_lifecycle;
         let sealed = matrix.store.seal_sign_out(&issuer);
+        if matches!(sealed, Err(KeychainError::BackendUnavailable)) {
+            return self.detach_oidc_grant(&issuer, origin, realm, &slot, true);
+        }
         let mut failed = matrix.failed_seals.lock().map_err(|_| "matrix_storage")?;
         if sealed.is_err() {
             failed.insert(issuer.clone());
@@ -243,7 +246,7 @@ impl NativeOidcServices {
         failed.remove(&issuer);
         drop(failed);
 
-        self.detach_oidc_grant(&issuer, origin, realm, &slot)?;
+        self.detach_oidc_grant(&issuer, origin, realm, &slot, true)?;
         matrix
             .store
             .finish_oidc_retirement(&issuer)
@@ -257,6 +260,7 @@ impl NativeOidcServices {
         origin: &str,
         realm: &str,
         slot: &RefreshSlot,
+        bump_clear_epoch: bool,
     ) -> NativeResult<()> {
         let (org, user) = credential_slot(origin, realm);
         let mut store = self.keychain.lock().map_err(|_| "oidc_keychain")?;
@@ -280,7 +284,9 @@ impl NativeOidcServices {
             }
         }
         slot.revision.fetch_add(1, Ordering::SeqCst);
-        slot.clear_epoch.fetch_add(1, Ordering::SeqCst);
+        if bump_clear_epoch {
+            slot.clear_epoch.fetch_add(1, Ordering::SeqCst);
+        }
         store
             .delete_credential(KeychainSecretKind::OidcRefresh, &org, &user)
             .map(|_| ())
@@ -294,7 +300,7 @@ impl NativeOidcServices {
             .map_err(|_| "matrix_storage")?
         {
             let (origin, realm) = issuer.split_once("/realms/").ok_or("matrix_invalid_args")?;
-            self.detach_oidc_grant(issuer, origin, realm, slot)
+            self.detach_oidc_grant(issuer, origin, realm, slot, false)
                 .map_err(|_| "oidc_keychain")?;
             store
                 .finish_oidc_retirement(issuer)
@@ -313,10 +319,11 @@ impl NativeOidcServices {
         {
             return Err("oidc_cancelled".into());
         }
-        matrix
-            .store
-            .oidc_retire_pending(issuer)
-            .map_err(|_| "matrix_storage".into())
+        match matrix.store.oidc_retire_pending(issuer) {
+            Ok(pending) => Ok(pending),
+            Err(KeychainError::BackendUnavailable) => Ok(false),
+            Err(_) => Err("matrix_storage".into()),
+        }
     }
 
     pub(super) fn recover_before_realm_auth(&self, origin: &str, realm: &str) -> NativeResult<()> {
@@ -515,7 +522,7 @@ impl NativeOidcServices {
         if failed || store.blocked(issuer).map_err(|_| "matrix_storage")? {
             if failed && !store.seal_sign_out(issuer).map_err(|_| "matrix_storage")? {
                 let (origin, realm) = issuer.split_once("/realms/").ok_or("matrix_invalid_args")?;
-                self.detach_oidc_grant(issuer, origin, realm, slot)
+                self.detach_oidc_grant(issuer, origin, realm, slot, false)
                     .map_err(|_| "oidc_keychain")?;
             }
             self.recover_oidc_retirement(issuer, slot)?;
@@ -536,12 +543,6 @@ impl NativeOidcServices {
                             Ok(Replay::Done) => None,
                             Ok(Replay::Pending(state, retry_not_before)) => {
                                 Some((state, retry_not_before))
-                            }
-                            Err(_)
-                                if intent.retry_not_before != 0
-                                    && intent.retry_not_before <= unix_time() =>
-                            {
-                                Some((intent.state, 0))
                             }
                             Err(_) => break,
                         };
@@ -885,6 +886,7 @@ impl NativeOidcServices {
 mod tests {
     use super::*;
     use std::sync::mpsc;
+    use std::{io::Write, net::TcpStream};
 
     const ORIGIN: &str = "https://auth.kodera.io";
     const ISSUER: &str = "https://auth.kodera.io/realms/example";
@@ -905,6 +907,180 @@ mod tests {
             tenant_id: Some(TENANT.into()),
             fallback_device: None,
         }
+    }
+
+    struct InteractiveFixture {
+        services: NativeOidcServices,
+        nonce: Mutex<Option<String>>,
+        callback: Mutex<Option<TcpStream>>,
+    }
+
+    impl NativeBrowserLauncher for InteractiveFixture {
+        fn open(&self, url: &str) -> NativeResult<Arc<AtomicBool>> {
+            assert!(
+                read_refresh_slot(&self.services, &credential_slot(ORIGIN, "example")).is_none()
+            );
+            let query: BTreeMap<_, _> = url
+                .split_once('?')
+                .unwrap()
+                .1
+                .split('&')
+                .map(|pair| {
+                    let (key, value) = pair.split_once('=').unwrap();
+                    (key, decode_query(value).unwrap())
+                })
+                .collect();
+            *self.nonce.lock().unwrap() = Some(query["nonce"].clone());
+            let (authority, path) = query["redirect_uri"]
+                .strip_prefix("http://")
+                .unwrap()
+                .split_once('/')
+                .unwrap();
+            let mut stream = TcpStream::connect(authority).unwrap();
+            write!(stream, "GET /{path}?code=one-use-code&state={}&iss={} HTTP/1.1\r\nHost: {authority}\r\n\r\n",
+                query["state"], encode(ISSUER)).unwrap();
+            *self.callback.lock().unwrap() = Some(stream);
+            Ok(Arc::default())
+        }
+    }
+
+    impl NativeOidcHttpClient for InteractiveFixture {
+        fn post_form(&self, url: &str, body: &str) -> NativeResult<NativeOidcHttpResponse> {
+            assert_eq!(url, format!("{ISSUER}/protocol/openid-connect/token"));
+            let mut claims =
+                json!({"iss":ISSUER,"sub":"alice","aud":"kodera-desktop","exp":u64::MAX});
+            let interactive = body.contains("grant_type=authorization_code");
+            if interactive {
+                assert!(body.contains("code=one-use-code"));
+                claims["nonce"] = json!(self.nonce.lock().unwrap().take().unwrap());
+            } else {
+                assert!(body.contains(&format!(
+                    "refresh_token={}",
+                    fixture_grant("new", "signed-in")
+                )));
+            }
+            let payload = base64url(claims.to_string().as_bytes());
+            let mut token = json!({
+                "access_token":format!("e30.{payload}.YWNjZXNz"),
+                "expires_in":300,
+                "refresh_token":fixture_grant("new", if interactive { "signed-in" } else { "refreshed" }),
+            });
+            if interactive {
+                token["id_token"] = json!(format!("e30.{payload}.c2ln"));
+            }
+            Ok(NativeOidcHttpResponse {
+                status: 200,
+                body: Zeroizing::new(token.to_string().into_bytes()),
+            })
+        }
+    }
+
+    fn interactive_services(store: IssuerExchangeStore) -> NativeOidcServices {
+        let mut services = NativeOidcServices {
+            matrix_lifecycle: Arc::new(MatrixLifecycle {
+                store,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let fixture = Arc::new(InteractiveFixture {
+            services: services.clone(),
+            nonce: Mutex::default(),
+            callback: Mutex::default(),
+        });
+        services.browser = fixture.clone();
+        services.http = fixture;
+        services
+    }
+
+    fn example_auth(services: &NativeOidcServices, command: &str) -> NativeResult<Value> {
+        let body = json!({"issuer_origin":ORIGIN,"realm":"example","client_id":"kodera-desktop"})
+            .to_string();
+        let admitted = services.admit_interactive_slot(&body).unwrap();
+        services.execute(
+            command,
+            &body,
+            &DeepLinkAdmissionPolicy::default(),
+            0,
+            Some(&admitted),
+        )
+    }
+
+    #[test]
+    fn oidc_sign_in_refresh_and_clear_work_without_the_exchange_backend() {
+        let store =
+            crate::keychain::test_exchange_store_with_error(KeychainError::BackendUnavailable);
+        assert_eq!(
+            store.oidc_retire_pending(ISSUER),
+            Err(KeychainError::BackendUnavailable)
+        );
+        let services = interactive_services(store);
+        assert_eq!(
+            services.recover_before_realm_auth(ORIGIN, "example"),
+            Ok(())
+        );
+        assert_eq!(
+            example_auth(&services, "desktop_oidc_exchange_loopback").unwrap()["ok"],
+            true
+        );
+        assert_eq!(
+            example_auth(&services, "desktop_oidc_refresh_session").unwrap()["ok"],
+            true
+        );
+
+        services.retire_matrix_issuer(ORIGIN, "example").unwrap();
+        assert!(read_refresh_slot(&services, &credential_slot(ORIGIN, "example")).is_none());
+        let lifecycle = &services.matrix_lifecycle;
+        let detached = lifecycle.detached.lock().unwrap();
+        assert_eq!(
+            detached[ISSUER][0].expose_for_keychain_write(),
+            fixture_grant("new", "refreshed")
+        );
+        let mut failed = lifecycle.failed_seals.lock().unwrap();
+        assert!(failed.is_empty());
+        failed.insert(ISSUER.into());
+        drop(failed);
+        assert_eq!(
+            services.oidc_retirement_pending(ISSUER),
+            Err("oidc_cancelled".into())
+        );
+
+        let broken = interactive_services(crate::keychain::test_exchange_store_with_error(
+            KeychainError::BackendFailure,
+        ));
+        assert_eq!(
+            broken.recover_before_realm_auth(ORIGIN, "example"),
+            Err("matrix_storage".into())
+        );
+    }
+
+    #[test]
+    fn the_first_interactive_sign_in_can_recover_an_interrupted_retirement() {
+        let services = interactive_services(crate::keychain::test_exchange_store());
+        let coordinates = credential_slot(ORIGIN, "example");
+        let stale = fixture_grant("retiring", "first");
+        seed_refresh_slot(&services, &coordinates, &stale);
+        let store = &services.matrix_lifecycle.store;
+        store.ensure_issuer(ISSUER).unwrap();
+        store.seal_sign_out(ISSUER).unwrap();
+        let slot = services.refresh_slot(ORIGIN, "example").unwrap();
+
+        assert_eq!(
+            example_auth(&services, "desktop_oidc_exchange_loopback").unwrap()["ok"],
+            true
+        );
+        assert_eq!(slot.clear_epoch.load(Ordering::SeqCst), 0);
+        assert_eq!(slot.revision.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            services.matrix_lifecycle.detached.lock().unwrap()[ISSUER][0]
+                .expose_for_keychain_write(),
+            stale
+        );
+        assert_eq!(
+            read_refresh_slot(&services, &coordinates).as_deref(),
+            Some(fixture_grant("new", "signed-in").as_str())
+        );
+        assert!(!store.oidc_retire_pending(ISSUER).unwrap());
     }
 
     #[test]
@@ -951,7 +1127,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_replay_detaches_the_grant_left_by_an_interrupted_sign_out() {
+    fn startup_replay_seals_a_legacy_interrupted_sign_out_and_detaches_the_grant() {
         struct LogoutFixture(AtomicBool);
         impl NativeOidcHttpClient for LogoutFixture {
             fn post_form(&self, url: &str, body: &str) -> NativeResult<NativeOidcHttpResponse> {
@@ -967,12 +1143,9 @@ mod tests {
                 })
             }
         }
-        let (reopen, _) = crate::keychain::test_exchange_store_fixture();
-        let store = reopen();
-        let original = store.ensure_issuer(ISSUER).unwrap();
-        assert!(store
-            .admit(ISSUER, original.installation_id(), &admission())
-            .unwrap());
+        let reopen = crate::keychain::test_exchange_legacy_retirement(ISSUER, &admission());
+        let original = reopen().load(ISSUER).unwrap().unwrap();
+        assert!(original.intents().is_empty());
         let coordinates = credential_slot(ORIGIN, "example");
         let original_process = one_shot_test_services(None);
         seed_refresh_slot(
@@ -981,7 +1154,6 @@ mod tests {
             &fixture_grant("retiring", "first"),
         );
         let keychain = original_process.keychain.clone();
-        assert!(store.seal_sign_out(ISSUER).unwrap());
         drop(original_process);
 
         let http = Arc::new(LogoutFixture(AtomicBool::new(false)));
@@ -1153,6 +1325,97 @@ mod tests {
         assert!(store
             .admit(ISSUER, replacement.installation_id(), &admission())
             .unwrap());
+    }
+
+    #[test]
+    fn near_capacity_replay_keeps_each_cooldown_and_logout_step_across_restarts() {
+        let (reopen, _) = crate::keychain::test_exchange_store_fixture();
+        let store = reopen();
+        let original = store.ensure_issuer(ISSUER).unwrap();
+        let binding = admission();
+        let access = "x".repeat(1219);
+        store
+            .admit(ISSUER, original.installation_id(), &binding)
+            .unwrap();
+        store
+            .finish_attempt(ISSUER, &binding, false, Some(&access))
+            .unwrap();
+        store.seal_sign_out(ISSUER).unwrap();
+        let sign_out = "/_kodera/matrix/session/sign-out";
+        let logout = "/_matrix/client/v3/logout";
+        for (now, replies, expected) in [
+            (
+                100,
+                &[(sign_out, 429)][..],
+                Some((ReplayState::SignOut, 220)),
+            ),
+            (219, &[][..], Some((ReplayState::SignOut, 220))),
+            (
+                220,
+                &[(sign_out, 503)][..],
+                Some((ReplayState::RetryAfter(340), 0)),
+            ),
+            (339, &[][..], Some((ReplayState::RetryAfter(340), 0))),
+            (
+                340,
+                &[(sign_out, 503), (logout, 429)][..],
+                Some((ReplayState::Logout, 460)),
+            ),
+            (459, &[][..], Some((ReplayState::Logout, 460))),
+            (460, &[(logout, 200)][..], None),
+        ] {
+            let services = NativeOidcServices {
+                matrix_lifecycle: Arc::new(MatrixLifecycle {
+                    store: reopen(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let slot = services.refresh_slot(ORIGIN, "example").unwrap();
+            let _operation = slot.matrix_operation.lock().unwrap();
+            let responses = std::cell::RefCell::new(replies.iter());
+            let pending = services
+                .replay_issuer_with(ISSUER, &slot, |intent, installation| {
+                    assert_eq!(installation, original.installation_id());
+                    sign_out::replay(
+                        intent,
+                        installation,
+                        || now,
+                        || {
+                            assert_eq!(responses.borrow().as_slice().first().unwrap().0, sign_out);
+                            Ok(Some((
+                                Zeroizing::new("identity_fixture".into()),
+                                Some(format!("{}/_kodera/matrix/session", binding.origin)),
+                            )))
+                        },
+                        |url, bearer, _| {
+                            let &(path, status) =
+                                responses.borrow_mut().next().expect("unexpected replay");
+                            assert_eq!(url, format!("{}{path}", binding.origin));
+                            if path == logout {
+                                assert_eq!(bearer, Some(access.as_str()));
+                            }
+                            Ok(matrix_exchange::Response {
+                                status,
+                                retry_after: Some(120),
+                                oversized: false,
+                                body: Zeroizing::default(),
+                            })
+                        },
+                    )
+                })
+                .unwrap();
+            assert!(responses.borrow().as_slice().is_empty());
+            assert_eq!(pending, expected.is_some());
+            let latest = reopen().load(ISSUER).unwrap();
+            if let Some((state, deadline)) = expected {
+                let latest = latest.unwrap();
+                assert!(latest.intents()[0].state == state);
+                assert_eq!(latest.intents()[0].retry_not_before, deadline);
+            } else {
+                assert!(latest.is_none());
+            }
+        }
     }
 
     #[test]

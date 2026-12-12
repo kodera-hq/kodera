@@ -729,9 +729,10 @@ impl DesktopWebViewBridge {
                 let clear_fence = (cmd_raw == "desktop_oidc_clear_session")
                     .then(|| self.native_oidc.fence_matrix_clear(json_body))
                     .flatten();
-                let global_clear = cmd_raw == "desktop_oidc_clear_session"
-                    && self.native_oidc.prepare_clear_session(json_body) == Ok(true);
-                if cmd_raw == "desktop_oidc_clear_session" {
+                let prepared_clear = (cmd_raw == "desktop_oidc_clear_session")
+                    .then(|| self.native_oidc.prepare_clear_session(json_body));
+                let global_clear = matches!(prepared_clear, Some(Ok(true)));
+                if matches!(prepared_clear, Some(Ok(_))) {
                     self.core_requests.abort_all();
                 }
                 if cmd_raw == "desktop_oidc_exchange_loopback" || global_clear {

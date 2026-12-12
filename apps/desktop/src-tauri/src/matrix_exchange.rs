@@ -1412,7 +1412,14 @@ mod tests {
         for status in [302, 429] {
             let store = crate::keychain::test_exchange_store();
             let fake = Fake::statuses(&[status]);
-            let _ = exchange_with_gate(true, &request(), &fake, &store);
+            if status == 429 {
+                fake.responses.borrow_mut()[0].retry_after = Some(120);
+            }
+            let result = exchange_with_gate(true, &request(), &fake, &store);
+            if status == 429 {
+                assert!(matches!(result, Err("matrix_rate_limited")));
+            }
+            assert_eq!(fake.posts.borrow().len(), 1);
             assert!(store.seal_sign_out(ISSUER).unwrap(), "{status}");
             assert_eq!(
                 store.load(ISSUER).unwrap().unwrap().intents().len(),

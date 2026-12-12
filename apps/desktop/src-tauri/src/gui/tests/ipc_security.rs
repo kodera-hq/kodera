@@ -1374,7 +1374,7 @@ mod native_auth {
             }
             assert_eq!(bridge.native_oidc.epoch.load(Ordering::SeqCst), 0);
             assert_eq!(bridge.native_oidc.revision.load(Ordering::SeqCst), 0);
-            assert_ne!(bridge.core_requests.epoch(), core_epoch);
+            assert_eq!(bridge.core_requests.epoch() != core_epoch, error.is_none());
             // Exercise both dispatch cancellation and a refresh that starts after dispatch,
             // with the same epoch and old grant, before the clear worker deletes it.
             let refresh_first = same_slot && !clear_before_read;
@@ -2210,6 +2210,40 @@ mod native_core_api {
             assert_ne!(epoch, bridge.core_requests.epoch());
             assert!(reserved.unwrap().run().eval_scripts.is_empty());
         }
+    }
+
+    #[test]
+    fn a_rejected_sign_out_leaves_a_reserved_core_worker_current() {
+        use super::super::super::ipc_bridge::NativeIpcTask;
+
+        let mut bridge = DesktopWebViewBridge::new(false, None);
+        bridge.document_capability = Some("c".repeat(64));
+        let origin = format!("{INTERNAL_ASSET_ORIGIN}/");
+        let mut reserved = None;
+        bridge
+            .handle_ipc_request_with_native_dispatch(
+                &origin,
+                &frame(
+                    "desktop_core_api_request",
+                    &payload("https://api.kodera.io/api/v1/me"),
+                ),
+                |task| {
+                    reserved = Some(task);
+                    WebViewIpcOutcome {
+                        eval_scripts: vec![],
+                        window_action: None,
+                    }
+                },
+            )
+            .unwrap();
+        let command = "desktop_oidc_clear_session";
+        let invalid =
+            json!({"command":command,"realm":"bad/realm","issuer_origin":"https://auth.kodera.io"});
+        let result = bridge
+            .handle_ipc_request(&origin, &frame(command, &invalid))
+            .unwrap();
+        assert!(result.eval_scripts[0].contains("oidc_invalid_args"));
+        assert!(matches!(reserved, Some(NativeIpcTask::Core { guard, .. }) if guard.is_current()));
     }
 
     #[test]
