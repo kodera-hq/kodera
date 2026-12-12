@@ -1502,4 +1502,22 @@ class KoderaSignInServiceTests {
         assertNotNull("the old owner must never erase the replacement", store.load())
     }
 
+    @Test fun replacementSignInRevokesTheDetachedOwnersLatestGrant() {
+        val store = InMemoryTokenStore()
+        val backend = FakeBackend { StoredGrant(issuer, "old", "alice") }
+        val service = KoderaSignInService(configuration(), store, backend)
+        val old = service.signInAccepted(issuer)
+        old.forgetLocalGrantForSignOut()
+        backend.refreshResults += { FreshToken("access", StoredGrant(issuer, "rotated", "alice"), "fresh-id") }
+        old.refreshWithIdToken().takeIdToken()
+        backend.authorizeResult = { StoredGrant(issuer, "new", "bob") }
+        val replacement = service.signInAccepted(issuer)
+        assertTrue(old.isRetired)
+        assertFalse(replacement.isRetired)
+        assertEquals("rotated", backend.revoked.single().state)
+        old.signOut()
+        assertEquals(1, backend.revoked.size)
+        assertNotNull(store.load())
+    }
+
 }

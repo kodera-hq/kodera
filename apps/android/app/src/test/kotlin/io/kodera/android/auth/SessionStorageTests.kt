@@ -109,4 +109,28 @@ class SessionStorageTests {
         assertEquals("AndroidKeyStore", KeystoreSessionKeys.PROVIDER)
         assertEquals("vault-v2", SessionStorage.vaultV2Directory(filesDir).name)
     }
+    @Test fun unknownAdmissionsShareTheEncryptedDirectoryExcludedFromEveryBackupAndTransfer() {
+        val directory = SessionStorage.signOutDirectory(filesDir)
+        val key = javax.crypto.KeyGenerator.getInstance("AES").run { init(256); generateKey() }
+        val keys = object : io.kodera.android.client.SessionKeys {
+            override fun existing() = key
+            override fun getOrCreate() = key
+            override fun destroy() {}
+        }
+        val client = io.kodera.android.client.MatrixSessionExchangeClient(io.kodera.android.client.MatrixHttpStub {
+            throw java.io.IOException("offline")
+        }, { 0L }, { _, _ -> }, { 0.0 })
+        val store = io.kodera.android.client.SignOutIntentStore(directory, keys, client)
+        try {
+            store.admit(io.kodera.android.client.SignOutIntent(url("https", "id.kodera.test/realms/acme"), "member",
+                url("https", "acme.kodera.test"), "acme.kodera.test",
+                url("https", "acme.kodera.test/_kodera/matrix/session/sign-out"), "installation"))
+            val admission = directory.listFiles()!!.single { it.extension == "admission" }
+            assertEquals(directory, admission.parentFile)
+            assertFalse(admission.readText().contains("installation"))
+            val excluded = directory.relativeTo(filesDir).invariantSeparatorsPath
+            for ((name, section) in sections()) assertTrue(name, excludes(section, excluded))
+        } finally { directory.deleteRecursively() }
+    }
+
 }

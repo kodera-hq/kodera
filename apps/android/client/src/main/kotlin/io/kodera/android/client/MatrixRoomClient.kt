@@ -61,6 +61,7 @@ enum class MatrixClientError {
     IDENTITY_UNAVAILABLE,
     SSO_CALLBACK_UNAVAILABLE,
     TRANSPORT,
+    NETWORK,
     /** The exchange answered `access-ended`: this homeserver's session and pushers are gone. Terminal. */
     ACCESS_ENDED,
     /** No exchanged session, and the interactive fallback does not work on this device: Retry tries again. */

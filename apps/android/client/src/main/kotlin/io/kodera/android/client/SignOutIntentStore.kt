@@ -49,19 +49,20 @@ class SignOutIntentStore(
     private val client: MatrixSessionExchangeClient,
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val loopback: LoopbackPolicy = LoopbackPolicy.REFUSE,
+    private val sync: (File) -> Unit = RustSessionVault::fsync,
 ) {
     /** Nonblocking reservation closes the UI-to-worker gap before the vault can be read and sealed. */
     fun reserveIssuer(issuer: String): () -> Unit {
         val counter = RESERVATIONS.computeIfAbsent(directory.absolutePath + "\n" + issuer) { java.util.concurrent.atomic.AtomicInteger() }
         counter.incrementAndGet()
         val released = java.util.concurrent.atomic.AtomicBoolean()
-        return { if (released.compareAndSet(false, true)) counter.decrementAndGet(); Unit }
+        return { if (released.compareAndSet(false, true)) counter.decrementAndGet() }
     }
 
     fun seal(intent: SignOutIntent) = synchronized(GATE) {
         validate(intent)
         val file = File(directory, name(intent))
-        if (Files.exists(file.toPath())) { read(file); return@synchronized }
+        if (Files.exists(file.toPath())) { read(file); storage { syncParents(); sync(directory) }; return@synchronized }
         write(file, intent)
     }
 
@@ -69,58 +70,81 @@ class SignOutIntentStore(
         entries().map { read(it) }.filter { issuer == null || it.issuer == issuer }
     }
 
-    /** No new exchange can overtake an unfinished sign-out, even for another member of this issuer. */
-    fun <T> beforeExchange(issuer: String, grant: SignOutGrant?, block: () -> T): T = synchronized(GATE) {
-        fun reserved() = (RESERVATIONS[directory.absolutePath + "\n" + issuer]?.get() ?: 0) > 0
-        if (reserved() || !replay(issuer, grant) || reserved()) throw SignOutPendingException()
-        block()
+    /** Unknown HTTP outcomes survive process death under the same independent encrypted key. */
+    fun admit(intent: SignOutIntent) = synchronized(GATE) {
+        validate(intent)
+        write(File(directory, name(intent).removeSuffix(".sealed") + ".admission"), intent)
     }
 
-    /** A single pass, with durable Retry-After state. Called at launch, reconnect, foreground and Retry. */
-    fun replay(issuer: String? = null, grant: SignOutGrant? = null, waitForRetry: Boolean = false): Boolean = synchronized(GATE) {
-        var complete = true
-        for (file in entries()) {
-            var intent = read(file)
-            if (issuer != null && intent.issuer != issuer) continue
-            if (clockMs() < intent.notBeforeMs) { complete = false; continue }
+    fun admissions(issuer: String? = null): List<SignOutIntent> = synchronized(GATE) {
+        entries(".admission").map(::read).filter { issuer == null || it.issuer == issuer }
+    }
+
+    fun forgetAdmission(intent: SignOutIntent) = synchronized(GATE) {
+        val file = File(directory, name(intent).removeSuffix(".sealed") + ".admission")
+        if (file.exists()) remove(file)
+    }
+
+    /** The admission and reservation check is atomic; the caller's HTTP work runs outside the gate. */
+    fun <T> beforeExchange(issuer: String, grant: SignOutGrant?, block: () -> T): T {
+        fun reserved() = (RESERVATIONS[directory.absolutePath + "\n" + issuer]?.get() ?: 0) > 0
+        if (synchronized(GATE) { reserved() } || !replay(issuer, grant)) throw SignOutPendingException()
+        synchronized(GATE) {
+            if (reserved() || pending(issuer).isNotEmpty()) throw SignOutPendingException()
+        }
+        return block()
+    }
+
+    /** Claims serialize each intent, without holding the disk gate during network calls or sleeps. */
+    fun replay(issuer: String? = null, grant: SignOutGrant? = null, waitForRetry: Boolean = false,
+        grantDefinitelyAbsent: Boolean = false, subject: String? = null, fence: SessionFence = SessionFence()): Boolean {
+        val files = synchronized(GATE) { entries() }
+        var retryWait = 0L
+        for (file in files) {
+            val claimed = synchronized(GATE) { CLAIMS.add(file.absolutePath) }
+            if (!claimed) continue
             try {
+                fence.checkActive()
+                var intent = synchronized(GATE) { if (file.exists()) read(file) else null } ?: continue
+                if ((issuer != null && intent.issuer != issuer) || (subject != null && intent.subject != subject) ||
+                    clockMs() < intent.notBeforeMs) continue
+                // Compare the authenticated current value before every mutation. No stale update can
+                // resurrect a removed intent or overwrite a later deadline.
+                fun update(next: SignOutIntent?): Boolean = synchronized(GATE) {
+                    if (!file.exists() || Gson().toJson(read(file)) != Gson().toJson(intent)) false
+                    else { if (next == null) remove(file) else write(file, next); true }
+                }
                 if (!intent.matrixLogout) {
-                    val bearer = grant?.takeIf { it.issuer == intent.issuer && it.subject == intent.subject }?.freshIdToken?.invoke()
-                    if (bearer == null) {
-                        if (intent.accessToken == null) { complete = false; continue }
-                        intent = intent.fallback()
-                        write(file, intent)
-                    } else {
-                        val answer = client.signOut(checkNotNull(intent.exchangeSignOutUrl), checkNotNull(intent.installationId), bearer)
-                        if (answer.code == 204) { remove(file); continue }
-                        if (answer.code == 503 && intent.unavailableCount == 0) {
+                    val bearer = grant?.takeIf { it.issuer == intent.issuer && it.subject == intent.subject }
+                        ?.freshIdToken?.invoke()
+                    if (bearer == null && !grantDefinitelyAbsent) continue
+                    if (bearer != null) {
+                        val answer = client.signOut(checkNotNull(intent.exchangeSignOutUrl), checkNotNull(intent.installationId), bearer, fence)
+                        if (answer.code == 204) { update(null); continue }
+                        if ((answer.code == 503 && intent.unavailableCount == 0) || answer.code == 429) {
                             val wait = (answer.retryAfterSeconds ?: 15L).coerceIn(1, 2_147_483_647L) * 1000L
-                            write(file, intent.delayed(clockMs() + wait, 1))
-                            if (waitForRetry && wait <= 60_000L) {
-                                client.pause(wait, SessionFence())
-                                return@synchronized replay(issuer, grant, waitForRetry)
-                            }
-                            complete = false
+                            val count = if (answer.code == 503) 1 else intent.unavailableCount
+                            if (update(intent.delayed(clockMs() + wait, count)) && waitForRetry && wait <= 60_000L)
+                                retryWait = maxOf(retryWait, wait)
                             continue
                         }
-                        // Persistent 503, rolled-back flag or unavailable owning route: step 2.
-                        if (answer.code == 429) {
-                            write(file, intent.delayed(clockMs() + (answer.retryAfterSeconds ?: 15L).coerceIn(1, 2_147_483_647L) * 1000L,
-                                intent.unavailableCount))
-                            complete = false
-                            continue
-                        }
-                        if (intent.accessToken == null) { complete = false; continue }
-                        intent = intent.fallback()
-                        write(file, intent)
+                        if (answer.code !in listOf(404, 405, 503)) continue
                     }
+                    if (intent.accessToken == null) continue
+                    val fallback = intent.fallback()
+                    if (!update(fallback)) continue
+                    intent = fallback
                 }
                 val token = intent.accessToken
-                if (token != null && client.completeLogout(intent.homeserverOrigin, token)) remove(file)
-                else complete = false
-            } catch (_: IOException) { complete = false }
+                if (token != null && client.completeLogout(intent.homeserverOrigin, token, fence)) update(null)
+            } catch (_: IOException) { /* Keep the same step after an offline or identity refresh failure. */ }
+            finally { synchronized(GATE) { CLAIMS.remove(file.absolutePath) } }
         }
-        complete
+        if (retryWait > 0) {
+            client.pause(retryWait, fence)
+            return replay(issuer, grant, false, grantDefinitelyAbsent, subject, fence)
+        }
+        return pending(issuer).none { subject == null || it.subject == subject }
     }
 
     private fun validate(intent: SignOutIntent) {
@@ -141,10 +165,10 @@ class SignOutIntentStore(
         .digest(Gson().toJson(listOf(intent.issuer, intent.subject, intent.homeserverOrigin, intent.serverName,
             intent.installationId, intent.accessToken)).toByteArray()).joinToString("") { "%02x".format(it) } + ".sealed"
 
-    private fun entries(): List<File> {
+    private fun entries(suffix: String = ".sealed"): List<File> {
         if (Files.notExists(directory.toPath())) return emptyList()
         return (directory.listFiles() ?: throw TokenStoreException("sign-out intents unreadable"))
-            .filter { it.name.endsWith(".sealed") }.sortedBy { it.name }
+            .filter { it.name.endsWith(suffix) }.sortedBy { it.name }
     }
 
     private fun read(file: File): SignOutIntent = storage {
@@ -167,17 +191,21 @@ class SignOutIntentStore(
         require(sealed.size <= 65536)
         if (!directory.isDirectory && !directory.mkdirs() && !directory.isDirectory) throw IOException("no directory")
         // Sync parents on every write: a previous process may have crashed after mkdir/rename.
-        directory.parentFile?.parentFile?.let(RustSessionVault::fsync)
-        directory.parentFile?.let(RustSessionVault::fsync)
+        syncParents()
         val pending = File(directory, file.name + ".pending")
         FileOutputStream(pending).use { it.write(sealed); it.fd.sync() }
         Files.move(pending.toPath(), file.toPath(), StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
-        RustSessionVault.fsync(directory)
+        sync(directory)
+    }
+
+    private fun syncParents() {
+        directory.parentFile?.parentFile?.let(sync)
+        directory.parentFile?.let(sync)
     }
 
     private fun remove(file: File) = storage {
         Files.delete(file.toPath())
-        RustSessionVault.fsync(directory)
+        sync(directory)
     }
 
     private inline fun <T> storage(block: () -> T): T = try { block() }
@@ -185,6 +213,7 @@ class SignOutIntentStore(
 
     private companion object {
         val GATE = Any()
+        val CLAIMS = HashSet<String>()
         val RESERVATIONS = java.util.concurrent.ConcurrentHashMap<String, java.util.concurrent.atomic.AtomicInteger>()
     }
 }

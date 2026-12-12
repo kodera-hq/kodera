@@ -102,6 +102,8 @@ fun OrganisationEntryScreen(
     onCancel: () -> Unit,
     onSelect: (String) -> Unit,
     signIn: SignInPanel = SignInPanel(),
+    signOutFinishing: Boolean = false,
+    onSignOutRetry: () -> Unit = {},
     onSignIn: (issuer: String, organisationId: String?, organisationSlug: String?) -> Unit = { _, _, _ -> },
     onCancelSignIn: () -> Unit = {},
     /** One tap into Community: `null` signs in, [AuthPrompt.CREATE] opens account creation. */
@@ -136,6 +138,7 @@ fun OrganisationEntryScreen(
                     .padding(horizontal = KoderaTokens.Space.s6, vertical = KoderaTokens.Space.s8),
                 verticalArrangement = Arrangement.spacedBy(KoderaTokens.Space.s8),
             ) {
+                if (signOutFinishing) io.kodera.android.session.SignOutFinishingBanner(onSignOutRetry)
                 EntryHero(animate)
                 CommunityCard(state = state, signIn = signIn, busyStart = busyStart, onCommunityAccess = { prompt ->
                     start = if (prompt == AuthPrompt.CREATE) EntryStart.CREATE else EntryStart.COMMUNITY

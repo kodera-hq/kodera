@@ -29,13 +29,14 @@ class MatrixReexchangeJobServiceTests {
         assertEquals("io.kodera.android.session.MatrixReexchangeJobService", job.service.className)
     }
 
-    @Test fun serviceRunsSilentMaintenanceAndDoesNotFinishAStoppedInvocation() {
+    @Test fun serviceCancelsStoppedWorkAndFinishesEveryInvocationOnce() {
         val host = Robolectric.buildService(MatrixReexchangeJobService::class.java).create()
         val service = host.get()
         val parameters = Shadow.newInstanceOf(JobParameters::class.java)
         var completion: (() -> Unit)? = null
         var finished = 0
-        service.maintain = { completion = it }
+        var fence: io.kodera.android.client.SessionFence? = null
+        service.maintain = { active, done -> fence = active; completion = done }
         service.finish = { params, retry -> assertSame(parameters, params); assertFalse(retry); finished++ }
         assertTrue(service.onStartJob(parameters))
         assertEquals(0, finished)
@@ -43,8 +44,21 @@ class MatrixReexchangeJobServiceTests {
         assertEquals(1, finished)
         assertTrue(service.onStartJob(parameters))
         assertTrue(service.onStopJob(parameters))
+        assertTrue(checkNotNull(fence).isInvalidated)
         checkNotNull(completion).invoke()
+        assertEquals(2, finished)
+        host.destroy()
+    }
+    @Test fun thrownMaintenanceAlsoFinishesExactlyOnce() {
+        val host = Robolectric.buildService(MatrixReexchangeJobService::class.java).create()
+        val service = host.get()
+        val parameters = Shadow.newInstanceOf(JobParameters::class.java)
+        var finished = 0
+        service.maintain = { _, done -> done(); throw IllegalStateException("interrupted") }
+        service.finish = { _, _ -> finished++ }
+        assertTrue(service.onStartJob(parameters))
         assertEquals(1, finished)
         host.destroy()
     }
+
 }

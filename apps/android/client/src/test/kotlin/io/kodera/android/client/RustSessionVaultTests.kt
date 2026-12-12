@@ -1069,7 +1069,7 @@ class RustSessionVaultTests {
         var recorded: String? = null
         val retirement = vault.beginRetirement(binding.issuer, sealSignOut = { installation, records ->
             assertNotNull(keys.issuerKey(binding.issuer))
-            assertEquals("syt_old", records.getValue(binding.account).accessToken)
+            assertEquals("syt_old", records.single { it.first == binding.account }.second.accessToken)
             if (!writable) throw TokenStoreException("disk unavailable")
             recorded = installation
         })
@@ -1081,6 +1081,42 @@ class RustSessionVaultTests {
         assertEquals(old, recorded)
         assertNull(keys.issuerKey(binding.issuer))
         assertNotEquals(old, vault.open(binding)?.installationId)
+    }
+
+    @Test fun retirementSkipsAnUnauthenticSlotAndKeepsEveryReadableLegacyAndCurrentRecord() {
+        val binding = VaultTestKeys.binding(orgA, device)
+        val other = VaultTestKeys.binding(orgB, device, slug = "other")
+        vault.sealIfActive(VaultTestKeys.persisted(binding, "current"), binding) { true }
+        vault.sealIfActive(VaultTestKeys.persisted(other, "corrupt"), other) { true }
+        val entry = IssuerVaultEntry.fromCanonicalJson(entryFile().readBytes())
+        val sealed = checkNotNull(entry.sealedSession(other.account))
+        sealed[sealed.lastIndex] = (sealed.last() + 1).toByte()
+        entry.insertSealed(other.account, sealed)
+        entryFile().writeBytes(entry.toCanonicalBytes())
+        writeLegacy(binding, VaultTestKeys.persisted(binding, "legacy"))
+        val snapshot = ArrayList<String>()
+        val retirement = vault.beginRetirement(binding.issuer, listOf(orgA), sealSignOut = { _, records ->
+            snapshot += records.map { it.second.accessToken }
+        })
+        assertTrue(vault.retire(retirement, device))
+        assertEquals(listOf("current", "legacy"), snapshot)
+        assertFalse(entryFile().exists())
+        assertFalse(legacyFile.exists())
+        assertNull(keys.issuerKey(binding.issuer))
+    }
+
+    @Test fun markerRecoverySnapshotsTheReadableLegacyRecordBeforeDestroyingItsKey() {
+        val binding = VaultTestKeys.binding(orgA, device)
+        writeLegacy(binding, VaultTestKeys.persisted(binding, "legacy-only"))
+        val snapshots = ArrayList<String>()
+        val recovery = RustSessionVault(File(root, "session/vault-v2"), keys::keys, legacyFile, keys.legacy,
+            sealBeforeWipe = { _, _, records ->
+                assertNotNull(keys.legacy.key)
+                snapshots += records.map { it.second.accessToken }
+            })
+        recovery.retireAndWipe(null, listOf(orgA), device)
+        assertEquals(listOf("legacy-only"), snapshots)
+        assertNull(keys.legacy.key)
     }
 
 }

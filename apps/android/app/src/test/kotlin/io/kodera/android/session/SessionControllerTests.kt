@@ -2130,11 +2130,24 @@ class SessionControllerTests {
         val keys = ControllerVaultKeys()
         val entries = java.io.File(directory, "vault-v2")
         val legacyFile = java.io.File(directory, "rust-vault.bin")
+        @Volatile var intentSync: (java.io.File) -> Unit = io.kodera.android.client.RustSessionVault::fsync
         val intents = if (durableSignOut) io.kodera.android.client.SignOutIntentStore(java.io.File(sessionDir, "sign-out-intents"),
-            keys.Soft(), checkNotNull(exchange.client), clockMs) else null
+            keys.Soft(), checkNotNull(exchange.client), clockMs, sync = { intentSync(it) }) else null
         val vault = io.kodera.android.client.RustSessionVault(entries, keys::issuer, legacyFile, keys.legacy, clockMs)
         val browser = FakeBrowser().apply { subject = vaultSubject }
-        val service = KoderaSignInService(configuration, InMemoryTokenStore(), browser)
+        @Volatile var failGrantWipe = false
+        @Volatile var beforeGrantWipe: () -> Unit = {}
+        val coreStore = object : TokenStore {
+            private val memory = InMemoryTokenStore()
+            override fun load() = memory.load()
+            override fun save(data: ByteArray) = memory.save(data)
+            override fun wipe() {
+                beforeGrantWipe()
+                if (failGrantWipe) throw io.kodera.android.client.TokenStoreException("storage unavailable")
+                memory.wipe()
+            }
+        }
+        val service = KoderaSignInService(configuration, coreStore, browser)
         private val answers = LinkedBlockingQueue(members.toList())
         @Volatile private var lastAnswer: MeOutcome = members.last()
         private val submitted = java.util.concurrent.CopyOnWriteArrayList<java.util.concurrent.FutureTask<Unit>>()
@@ -4331,6 +4344,234 @@ class SessionControllerTests {
             assertTrue(checkNotNull(f.intents).pending().isEmpty())
             assertFalse(f.controller.signOutFinishing)
         }
+    }
+
+    @Test fun refusalMarkerOutlivesVaultRetirementUntilTheDiskGrantIsForgotten() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            f.signIn("grant-atomic")
+            f.beforeGrantWipe = {
+                assertFalse(f.entryFile.exists())
+                assertTrue(java.io.File(f.sessionDir, "vault-unwiped.flag").isFile)
+            }
+            f.failGrantWipe = true
+            f.controller.signOut(); f.drainWorkers()
+            assertNotNull(f.coreStore.load())
+            assertTrue(java.io.File(f.sessionDir, "vault-unwiped.flag").isFile)
+            f.restart()
+            assertEquals(SessionPhase.SignedOut, f.controller.phase)
+            assertEquals(R.string.session_not_wiped, f.controller.notice)
+            f.failGrantWipe = false
+            f.controller.retrySignOuts(); f.drainWorkers()
+            assertNull(f.coreStore.load())
+            assertFalse(java.io.File(f.sessionDir, "vault-unwiped.flag").exists())
+            f.beforeGrantWipe = {}
+        }
+    }
+
+    @Test fun offlineDetachedOwnerFinishesThroughItsOwningRouteOnRetry() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            f.signIn("grant-detached")
+            val owner = checkNotNull(f.service.captureAcceptedOwner())
+            world.offline = true
+            f.controller.signOut(); f.drainWorkers()
+            assertFalse(owner.isRetired)
+            assertNull(f.coreStore.load())
+            assertFalse(checkNotNull(f.intents).pending().single().matrixLogout)
+            world.offline = false
+            f.controller.retrySignOuts(); f.drainWorkers()
+            assertTrue(owner.isRetired)
+            assertEquals(1, world.revocations.size)
+            assertTrue(world.logouts.isEmpty())
+            assertFalse(f.controller.signOutFinishing)
+        }
+    }
+
+    @Test fun definiteNonIssuingExchangeAnswersLeaveNoDurableUnknownAdmission() {
+        for (status in listOf(404, 405, 409, 400, 401, 403, 429, 503)) {
+            val world = ExchangeWorld(exchangeStatus = status)
+            world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+                f.signIn("grant-non-issuing")
+                assertTrue("status=$status", checkNotNull(f.intents).admissions().isEmpty())
+                world.offline = true
+                f.controller.signOut(); f.drainWorkers()
+                assertTrue("status=$status", f.intents.pending().isEmpty())
+            }
+        }
+    }
+
+    @Test fun workspaceSignOutSealsADurableUnknownAdmissionEvenWithoutAStoredSession() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            f.signIn("grant-unknown")
+            val binding = f.tenantBinding()
+            val installation = checkNotNull(f.vault.open(binding)).installationId
+            f.vault.removeSessionIfActive(binding) { true }
+            checkNotNull(f.intents).admit(io.kodera.android.client.SignOutIntent(issuer, vaultSubject,
+                url(ConnectionPolicy.HTTPS, tenantServer), tenantServer, "$exchangeUrl/sign-out", installation))
+            world.offline = true
+            f.controller.signOutWorkspace(workspaceA.id); f.drainWorkers()
+            assertTrue(f.intents.admissions().isEmpty())
+            assertEquals(installation, f.intents.pending().single().installationId)
+            assertNull(f.intents.pending().single().accessToken)
+            world.offline = false
+            f.controller.retrySignOuts(); f.drainWorkers()
+            assertTrue(f.intents.pending().isEmpty())
+            assertEquals(1, world.revocations.size)
+        }
+    }
+
+    @Test fun maintenanceNeverOpensAnUnvisitedWorkspaceOrRegistersItsPusher() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA, workspaceB), tenants = { id ->
+            io.kodera.android.client.TenantResolution.Tenant(io.kodera.android.client.ResolvedTenant(
+                if (id == workspaceA.id) "atelier" else "unvisited", if (id == workspaceA.id) exchangeUrl else null))
+        }).use { f ->
+            f.signIn("grant-unvisited", organisationId = workspaceA.id)
+            f.controller.onBackground()
+            val exchanges = world.exchangeRequests.size
+            var completed = 0
+            f.controller.runBackgroundMaintenance { completed++ }; f.drainWorkers()
+            assertEquals(1, completed)
+            assertEquals(exchanges, world.exchangeRequests.size)
+            assertTrue(world.pushers.isEmpty())
+            assertTrue(world.matrixRequests.none { "unvisited" in it || "beta-sa" in it })
+        }
+    }
+
+    @Test fun maintenanceCompletesImmediatelyWhenLoadingOrSignedOutAndHonoursCancellation() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA)).use { f ->
+            var completed = 0
+            f.controller.runBackgroundMaintenance { completed++ }
+            runQueuedMainTasks()
+            assertEquals(1, completed)
+            f.signIn("grant-stop")
+            val fence = io.kodera.android.client.SessionFence()
+            fence.invalidate()
+            f.controller.runBackgroundMaintenance(fence) { completed++ }; f.drainWorkers()
+            assertEquals(2, completed)
+        }
+    }
+
+    @Test fun ordinaryForegroundKeepsTheExistingTransportWithoutAnotherPusher() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA)).use { f ->
+            f.signIn("grant-foreground")
+            val scope = f.controller.workspaceMessages
+            val exchanges = world.exchangeRequests.size
+            f.controller.onBackground(); f.controller.onForeground(); f.drainWorkers()
+            assertEquals(scope, f.controller.workspaceMessages)
+            assertEquals(exchanges, world.exchangeRequests.size)
+            assertTrue(world.pushers.isEmpty())
+        }
+    }
+
+    @Test fun switchedOnWorkspaceSignOutUsesTheAdvertisedOwningRoute() {
+        assertTrue(io.kodera.android.client.MatrixSessionExchangeSwitch.isCompiledOn)
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            f.signIn("grant-workspace-route")
+            f.controller.signOutWorkspace(workspaceA.id); f.drainWorkers()
+            assertEquals(1, world.revocations.size)
+            assertTrue(world.logouts.isEmpty())
+            assertNull(f.vault.open(f.tenantBinding())?.session)
+            assertTrue(f.service.isSignedIn)
+        }
+    }
+
+    @Test fun anAdvertisedHostChangeFallsBackToTheStoredSessionsOwnOrigin() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            f.signIn("grant-origin")
+            val binding = f.tenantBinding()
+            val different = io.kodera.android.client.PersistedMatrixSession(url(ConnectionPolicy.HTTPS, "matrix.$tenantServer"), tenantServer,
+                "@$vaultSubject:$tenantServer", exchangedDevice, "old-origin", "old-refresh")
+            f.vault.sealExchangedIfActive(different.encodeVaultBytes(), binding) { true }
+            f.controller.signOutWorkspace(workspaceA.id); f.drainWorkers()
+            assertTrue(world.revocations.isEmpty())
+            assertEquals(listOf("Bearer old-origin"), world.logouts.toList())
+        }
+    }
+
+    @Test fun aSharedDurableTenantMappingPreventsSigningOutItsSiblingWorkspace() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA, workspaceB.copy(realm = "beta-sa")), durableSignOut = true).use { f ->
+            f.signIn("grant-shared-tenant")
+            val owner = checkNotNull(f.service.captureAcceptedOwner())
+            assertTrue(f.controller.rememberExchangeTenant(owner, vaultSubject, workspaceB.id, "atelier"))
+            f.restart()
+            f.controller.signOutWorkspace(workspaceA.id); f.drainWorkers()
+            assertTrue(world.revocations.isEmpty())
+            assertNotNull(f.vault.open(f.tenantBinding())?.session)
+        }
+    }
+
+    @Test fun failedWorkspaceSealingAlwaysReleasesItsIssuerReservation() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            f.signIn("grant-reservation")
+            val directory = java.io.File(f.sessionDir, "sign-out-intents")
+            directory.deleteRecursively(); directory.writeText("unavailable")
+            f.controller.signOutWorkspace(workspaceA.id); f.drainWorkers()
+            assertTrue(f.controller.signOutFinishing)
+            directory.delete(); directory.mkdirs()
+            var exchanged = false
+            checkNotNull(f.intents).beforeExchange(issuer, null) { exchanged = true }
+            assertTrue(exchanged)
+        }
+    }
+
+    @Test fun storageUnavailableClearsTheCurrentInstallationsUnknownAdmissionWithoutSending() {
+        val memory = io.kodera.android.client.MatrixSessionExchangeDeadlines.InMemory()
+        val blocked = object : io.kodera.android.client.MatrixSessionExchangeDeadlines by memory {
+            override fun load(scope: io.kodera.android.client.MatrixExchangeScope, record: String): String? {
+                if (record.startsWith("endpoint\n")) throw io.kodera.android.client.MatrixExchangeStorageException("unavailable")
+                return memory.load(scope, record)
+            }
+        }
+        val world = ExchangeWorld(store = blocked)
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            val installation = checkNotNull(f.vault.open(f.tenantBinding())).installationId
+            checkNotNull(f.intents).admit(io.kodera.android.client.SignOutIntent(issuer, vaultSubject,
+                url(ConnectionPolicy.HTTPS, tenantServer), tenantServer, "$exchangeUrl/sign-out", installation))
+            f.signIn("grant-storage-unavailable")
+            assertTrue(world.exchangeRequests.isEmpty())
+            assertTrue(f.intents.admissions().isEmpty())
+        }
+    }
+
+    @Test fun anAdmissionSyncFailureBeforeHttpClearsTheNonIssuingRecord() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA), durableSignOut = true).use { f ->
+            var failed = false
+            f.intentSync = { file ->
+                if (!failed && file.name == "sign-out-intents" && file.listFiles().orEmpty().any { it.extension == "admission" }) {
+                    failed = true
+                    throw java.io.IOException("directory unavailable")
+                }
+                io.kodera.android.client.RustSessionVault.fsync(file)
+            }
+            f.signIn("grant-admission-storage")
+            assertTrue(failed)
+            assertTrue(world.exchangeRequests.isEmpty())
+            assertTrue(checkNotNull(f.intents).admissions().isEmpty())
+        }
+    }
+
+    @Test fun anUnavailableGrantOwnerNeverClearsAnInterruptedSignOutMarker() {
+        val directory = java.nio.file.Files.createTempDirectory("grant-owner-unavailable").toFile()
+        val marker = java.io.File(directory, "vault-unwiped.flag").apply { writeText("1") }
+        val controller = SessionController(Deployment(null, null, null, null), null, null,
+            Executor { mainQueue.add(it) }, { Thread.currentThread() === testThread }, workers,
+            sessionStateDir = directory)
+        try {
+            controller.start()
+            runMainUntil("unavailable grant owner") { controller.phase == SessionPhase.SignedOut }
+            assertTrue(marker.isFile)
+            assertEquals(R.string.session_not_wiped, controller.notice)
+        } finally { controller.close(); directory.deleteRecursively() }
     }
 
 }

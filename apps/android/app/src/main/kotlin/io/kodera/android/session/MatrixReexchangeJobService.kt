@@ -9,24 +9,40 @@ import android.content.Context
 
 /** Same-process maintenance: shares the controller's realm owner and account refresh locks. */
 class MatrixReexchangeJobService : JobService() {
-    internal var maintain: (() -> Unit) -> Unit = { done -> SessionController.get(this).runBackgroundMaintenance(done) }
+    internal var maintain: (io.kodera.android.client.SessionFence, () -> Unit) -> Unit = { fence, done ->
+        SessionController.get(this).runBackgroundMaintenance(fence, done)
+    }
     internal var finish: (JobParameters, Boolean) -> Unit = ::jobFinished
-    private var running: JobParameters? = null
+    private class Execution(val parameters: JobParameters) {
+        val fence = io.kodera.android.client.SessionFence()
+        val finished = java.util.concurrent.atomic.AtomicBoolean()
+    }
+    private var running: Execution? = null
+
+    private fun complete(execution: Execution) {
+        if (execution.finished.compareAndSet(false, true)) {
+            if (running === execution) running = null
+            finish(execution.parameters, false)
+        }
+    }
 
     override fun onStartJob(params: JobParameters): Boolean {
-        running = params
-        maintain {
-            if (running === params) {
-                running = null
-                finish(params, false)
-            }
-        }
+        running?.let { it.fence.invalidate(); complete(it) }
+        val execution = Execution(params)
+        running = execution
+        try { maintain(execution.fence) { complete(execution) } }
+        catch (_: Exception) { complete(execution) }
         return true
     }
 
     override fun onStopJob(params: JobParameters): Boolean {
-        if (running === params) running = null
+        running?.takeIf { it.parameters === params }?.let { it.fence.invalidate(); complete(it) }
         return true
+    }
+
+    override fun onDestroy() {
+        running?.let { it.fence.invalidate(); complete(it) }
+        super.onDestroy()
     }
 
     companion object {

@@ -594,6 +594,9 @@ class MatrixSessionExchangeClient internal constructor(
         sessionActive: () -> Boolean = { true },
         onAccessEnded: (() -> Unit)? = null,
         owedLogouts: MutableList<() -> Unit>? = null,
+        beforeAttempt: () -> Unit = {},
+        afterResponse: () -> Unit = {},
+        cancelInFlight: Boolean = false,
     ): MatrixExchangeOutcome {
         fence.checkActive()
         /** An issued token that cannot be kept: logged out now, or owed to the caller. */
@@ -659,7 +662,10 @@ class MatrixSessionExchangeClient internal constructor(
                 val latest = deadlines.read(realm, url) ?: MatrixExchangeHold()
                 pending(latest)?.let { if (it === SLEPT) continue else return it }
                 val counted = latest.copy(notBeforeMillis = 0L, recordedAtMillis = 0L, attempts = latest.attempts + 1)
-                val outcome: MatrixExchangeOutcome? = when (val answer = send(endpoint, token, body, fence)) {
+                beforeAttempt()
+                val answer = send(endpoint, token, body, fence, cancelInFlight)
+                if (answer is Answer.Status) afterResponse()
+                val outcome: MatrixExchangeOutcome? = when (answer) {
                     is Answer.Session -> {
                         // The session is issued: whatever the store says, it reaches [issued], which logs it out
                         // when it cannot be kept. A state that cannot be cleared on disk is cleared for the process.
@@ -779,21 +785,21 @@ class MatrixSessionExchangeClient internal constructor(
     class SignOutAnswer(val code: Int, val retryAfterSeconds: Long?)
 
     /** The caller has already checked endpoint and subject binding. Never follows redirects. */
-    fun signOut(url: String, installationId: String, idToken: String): SignOutAnswer {
-        require(validToken(idToken))
+    fun signOut(url: String, installationId: String, idToken: String, fence: SessionFence = SessionFence()): SignOutAnswer {
+        require(idToken.length in 1..8192 && idToken.all { it.code in 0x21..0x7e })
         val body = JsonObject().apply { addProperty("installation_id", installationId) }.toString().toByteArray()
         val request = Request.Builder().url(url).header("Authorization", "Bearer $idToken")
             .header("Cache-Control", "no-store").post(oneShotBody(body)).build()
-        return http.newCall(request).execute().use { SignOutAnswer(it.code, retryAfterSeconds(it, clockMillis())) }
+        return fencedRequest(request, fence) { SignOutAnswer(it.code, retryAfterSeconds(it, clockMillis())) }
     }
 
     /** Sends the session's own token directly, even past its refresh lapse. */
-    fun completeLogout(origin: String, accessToken: String): Boolean {
+    fun completeLogout(origin: String, accessToken: String, fence: SessionFence = SessionFence()): Boolean {
         require(validToken(accessToken))
         val request = Request.Builder().url("$origin/_matrix/client/v3/logout")
             .header("Authorization", "Bearer $accessToken").header("Cache-Control", "no-store")
             .post(oneShotBody("{}".toByteArray())).build()
-        return http.newCall(request).execute().use { response ->
+        return fencedRequest(request, fence) { response ->
             if (response.code == 200) true
             else if (response.code != 401) false
             else {
@@ -805,14 +811,16 @@ class MatrixSessionExchangeClient internal constructor(
     }
 
     /** Re-set a supplied registration with this device's credential before it can be reported ready. */
-    fun setPusher(session: PersistedMatrixSession, registration: MatrixPusherRegistration) {
+    fun setPusher(session: PersistedMatrixSession, registration: MatrixPusherRegistration, fence: SessionFence = SessionFence()) {
         val request = Request.Builder().url("${session.homeserverOrigin}/_matrix/client/v3/pushers/set")
             .header("Authorization", "Bearer ${session.accessToken}").header("Cache-Control", "no-store")
             .post(oneShotBody(registration.json())).build()
-        http.newCall(request).execute().use {
-            if (it.code == 401) throw MatrixClientException(MatrixClientError.UNAUTHORIZED)
-            if (it.code != 200) throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
-        }
+        try {
+            fencedRequest(request, fence) {
+                if (it.code == 401) throw MatrixClientException(MatrixClientError.UNAUTHORIZED)
+                if (it.code != 200) throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+            }
+        } catch (_: IOException) { throw MatrixClientException(MatrixClientError.NETWORK) }
     }
 
     private fun issued(body: ByteArray?, endpoint: MatrixSessionExchangeEndpoint, serverName: String,
@@ -851,7 +859,16 @@ class MatrixSessionExchangeClient internal constructor(
         class Failed(val reason: TransportFailure) : Answer
     }
 
-    private fun send(endpoint: MatrixSessionExchangeEndpoint, idToken: String, body: ByteArray, fence: SessionFence): Answer {
+    private fun <T> fencedRequest(request: Request, fence: SessionFence, block: (Response) -> T): T {
+        fence.checkActive()
+        val call = http.newCall(request)
+        val registration = fence.registerCancellation { call.cancel() }
+        try { fence.checkActive(); return call.execute().use(block) }
+        finally { fence.unregisterCancellation(registration) }
+    }
+
+    private fun send(endpoint: MatrixSessionExchangeEndpoint, idToken: String, body: ByteArray, fence: SessionFence,
+        cancelInFlight: Boolean): Answer {
         val request = try {
             Request.Builder().url(endpoint.url)
                 .header("Authorization", "Bearer $idToken")
@@ -861,10 +878,10 @@ class MatrixSessionExchangeClient internal constructor(
                 .post(oneShotBody(body))
                 .build()
         } catch (_: IllegalArgumentException) { return Answer.Status(0, null) }
-        // Never cancelled by [fence]: a session the service already issued must reach [issued], which logs it
-        // out when the member has left. The call is bounded by its own timeouts.
+        // Foreground issuance drains its answer for logout; maintenance cancellation instead leaves
+        // an encrypted unknown-outcome admission for durable device revocation.
         return try {
-            http.newCall(request).execute().use { response ->
+            val receive: (Response) -> Answer = { response ->
                 val redirected = response.code in 300..399 || response.priorResponse != null ||
                     response.request.url.toString() != endpoint.url
                 // The status decides first; an error body is never read, whatever its size.
@@ -872,6 +889,7 @@ class MatrixSessionExchangeClient internal constructor(
                 else if (response.code == 200) Answer.Session(readBounded(response))
                 else Answer.Status(response.code, retryAfterSeconds(response, clockMillis()))
             }
+            if (cancelInFlight) fencedRequest(request, fence, receive) else http.newCall(request).execute().use(receive)
         } catch (error: IOException) {
             fence.checkActive()
             Answer.Failed(reason(error))

@@ -207,7 +207,7 @@ class KoderaSignInService private constructor(
     private fun wipeHeld(): Revoking? = synchronized(lock) {
         val stored = try { store.load() != null } catch (_: TokenStoreException) { true }
         if (grant == null && !stored) return@synchronized null
-        val overtaken = if (signOutTarget == generation) grant?.let { g -> admitted?.let { Revoking(g, it) } } else null
+        val overtaken = if (signOutTarget == generation || signOutDetachedOwner === acceptedOwner && signOutDetachedOwner != null) grant?.let { g -> admitted?.let { Revoking(g, it) } } else null
         wipeLocal(if (overtaken != null) SessionEndCause.EXPLICIT_SIGN_OUT else SessionEndCause.REPLACED,
             endingStoredCopy = true)
         overtaken
@@ -355,6 +355,11 @@ class KoderaSignInService private constructor(
     internal fun endSessionFor(owner: AcceptedOwner, token: AccessToken) {
         synchronized(lock) { if (!owns(owner) || token.session != owner.generation) return }
         end(token.session, revoke = false)
+    }
+
+    override fun forgetStoredGrantForSignOut() = synchronized(lock) {
+        store.wipe()
+        leftover = false
     }
 
     override fun signOut() {

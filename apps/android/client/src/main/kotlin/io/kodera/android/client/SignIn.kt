@@ -165,6 +165,8 @@ interface SignInService : AccessTokenProvider {
      * that replaced it while it waited has revoked it already).
      */
     fun signOut()
+    /** Strict disk cleanup for interrupted sign-out recovery; failures must retain the refusal marker. */
+    fun forgetStoredGrantForSignOut() { signOut() }
     /** Whether a session is held in memory right now. Never blocks, never touches the store. */
     val isSignedIn: Boolean
     /**

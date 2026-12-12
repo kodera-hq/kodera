@@ -38,7 +38,8 @@ class SignOutIntentStoreTests {
             assertFalse(file.readText().contains(installation))
         }
         answer = { MatrixHttpReply(if (it.url == endpoint) 204 else 200) }
-        assertTrue(store().replay(grant = grant()))
+        assertFalse(store().replay(grant = grant()))
+        assertTrue(store().replay(grant = grant("bob")))
         assertTrue(store().pending().isEmpty())
     }
 
@@ -60,9 +61,12 @@ class SignOutIntentStoreTests {
         store.seal(intent())
         answer = { MatrixHttpReply(500) }
         assertThrows(SignOutPendingException::class.java) { store.beforeExchange(issuer, grant("bob")) { fail("exchange started") } }
+        assertTrue(requests.isEmpty())
+        assertFalse(store.replay(grantDefinitelyAbsent = true))
         assertEquals("$origin/_matrix/client/v3/logout", requests.single().url)
         assertEquals("Bearer expired-alice", requests.single().authorizationHeader)
         answer = { MatrixHttpReply(200) }
+        assertTrue(store().replay(grantDefinitelyAbsent = true))
         store().beforeExchange(issuer, grant("bob")) { assertEquals(2, requests.size) }
         assertTrue(requests.none { it.authorizationHeader == "Bearer fresh-bob" })
     }
@@ -146,6 +150,111 @@ class SignOutIntentStoreTests {
         store.seal(intent())
         release(); release()
         store.beforeExchange(issuer, grant()) { assertTrue(store.pending().isEmpty()) }
+    }
+
+
+    @Test fun missingOrOfflineIdentityNeverPermanentlyDowngradesTheOwningRoute() {
+        store().seal(intent())
+        assertFalse(store().replay())
+        assertFalse(store().replay(grant = SignOutGrant(issuer, "alice") { null }))
+        assertFalse(store().pending().single().matrixLogout)
+        assertTrue(requests.isEmpty())
+        assertTrue(store().replay(grant = grant()))
+        assertEquals(endpoint, requests.single().url)
+    }
+
+    @Test fun signOutAcceptsAFiveKiBIdentityAndClassifiesPusherNetworkFailure() {
+        store().seal(intent())
+        assertTrue(store().replay(grant = SignOutGrant(issuer, "alice") { "i".repeat(5120) }))
+        assertEquals(5127, requests.single().authorizationHeader?.length)
+        answer = { throw IOException("offline") }
+        val session = PersistedMatrixSession(origin, server, "@alice:$server", "KDRdevice", "access", null)
+        val registration = MatrixPusherRegistration("push", "io.kodera.app", "https://push.kodera.test/notify")
+        assertEquals(MatrixClientError.NETWORK, assertThrows(MatrixClientException::class.java) {
+            client.setPusher(session, registration)
+        }.reason)
+    }
+
+    @Test fun existingIntentRetriesTheFailedDirectorySyncBeforeRetirementCanProceed() {
+        val directory = File(temporary.root, "session/sign-out-intents")
+        var fail = true
+        var syncs = 0
+        val store = SignOutIntentStore(directory, keys, client, { now }, sync = { file ->
+            syncs++
+            if (file == directory && fail) throw IOException("directory unavailable")
+            RustSessionVault.fsync(file)
+        })
+        assertThrows(TokenStoreException::class.java) { store.seal(intent()) }
+        val first = syncs
+        assertThrows(TokenStoreException::class.java) { store.seal(intent()) }
+        assertTrue(syncs > first)
+        fail = false
+        store.seal(intent())
+        assertEquals(1, store.pending().size)
+    }
+
+    @Test fun unknownAdmissionsAreEncryptedDurableAndCanBeSealedWithoutASession() {
+        val admission = intent(access = null)
+        store().admit(admission)
+        assertEquals(installation, store().admissions(issuer).single().installationId)
+        val file = File(temporary.root, "session/sign-out-intents").listFiles()!!.single()
+        assertFalse(file.readText().contains(installation))
+        assertFalse(file.readText().contains("alice"))
+        store().seal(store().admissions().single())
+        store().forgetAdmission(admission)
+        assertTrue(store().admissions().isEmpty())
+        assertTrue(store().replay(grant = grant()))
+    }
+
+    @Test fun aBlockedRequestDoesNotHoldTheDiskGateOrAllowADuplicateReplay() {
+        val entered = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        store().seal(intent())
+        answer = { entered.countDown(); assertTrue(release.await(5, java.util.concurrent.TimeUnit.SECONDS)); MatrixHttpReply(204) }
+        val pool = java.util.concurrent.Executors.newFixedThreadPool(2)
+        try {
+            val replay = pool.submit<Boolean> { store().replay(grant = grant()) }
+            assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val disk = pool.submit<Int> {
+                store().seal(intent("bob", "other"))
+                assertFalse(store().replay(issuer, grant()))
+                store().pending().size
+            }
+            assertEquals(2, disk.get(2, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals(1, requests.size)
+            release.countDown()
+            assertFalse(replay.get(5, java.util.concurrent.TimeUnit.SECONDS))
+        } finally { release.countDown(); pool.shutdownNow() }
+    }
+
+    @Test fun completedDeviceSignOutLeavesTheOldRefreshCredentialRefused() {
+        var revoked = false
+        answer = { request ->
+            when {
+                request.url == endpoint -> { revoked = true; MatrixHttpReply(204) }
+                request.url.endsWith("/refresh") && revoked -> MatrixHttpReply(401,
+                    """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray())
+                else -> MatrixHttpReply(500)
+            }
+        }
+        store().seal(intent())
+        assertTrue(store().replay(grant = grant()))
+        val matrix = MatrixRoomClient(CoreRequester("https://core.kodera.test", io.kodera.android.domain.LoopbackPolicy.REFUSE, FakeTokens()),
+            io.kodera.android.domain.LoopbackPolicy.REFUSE, httpStub = MatrixHttpStub { request -> requests += request; answer(request) })
+        assertEquals(MatrixClientError.UNAUTHORIZED, assertThrows(MatrixClientException::class.java) {
+            matrix.refreshSession(origin, "old-refresh")
+        }.reason)
+        assertTrue(requests.last().bodyUtf8.orEmpty().contains("old-refresh"))
+    }
+
+    @Test fun exchangeBlockAndRetrySleepLeaveTheDiskGateAvailable() {
+        val pool = java.util.concurrent.Executors.newSingleThreadExecutor()
+        try {
+            store().beforeExchange(issuer, null) {
+                pool.submit { store().seal(intent()) }.get(2, java.util.concurrent.TimeUnit.SECONDS)
+            }
+            assertEquals(1, store().pending().size)
+        } finally { pool.shutdownNow() }
     }
 
 }
