@@ -103,6 +103,19 @@ final class AppSessionModel: ObservableObject {
     private(set) var nativeCalls: NativeVoIPRuntime?
     private var activeMatrixTransport: MatrixChannelConversationTransport?
     private var activeMatrixSession: PersistedMatrixSession?
+    /// With the exchange on: the active workspace's start, which resolves its tenant, exchanges and runs the
+    /// first sync before any channel opens (SRV-ADR-0027 "At app start"). Its value is the tenant slug, `nil`
+    /// when Core could not say. Nothing of it exists while the exchange is switched off.
+    private var workspaceMatrixStart: (organisationId: String, task: Task<String?, Never>)?
+    private var workspaceMatrixTransport: MatrixChannelConversationTransport?
+    /// The active organisation's newest tenant slug, once Core gave it (exchange on only).
+    private var resolvedTenantSlug: (organisationId: String, slug: String)?
+    /// Where the active workspace's messages stand before any channel opens (exchange on only).
+    enum WorkspaceMessagesState: Equatable {
+        case idle, connecting, synced
+        case failed(MatrixClientFailure)
+    }
+    @Published private(set) var workspaceMessages: WorkspaceMessagesState = .idle
     private var pendingOrganisationSelection: (id: String?, slug: String?) = (nil, nil)
     /// The signed-in session's Core clients: one `CoreRequester`, bound to the configured Core origin and
     /// shared by every Core client of that session. Nil when signed out or when Core is not configured.
@@ -203,7 +216,9 @@ final class AppSessionModel: ObservableObject {
                 }
                 if self.activeVaultOrganisationId != snapshot.organisationId {
                     self.activeVaultOrganisationId = snapshot.organisationId
-                    if let binding = self.vaultBinding(), binding.organisationId == snapshot.organisationId {
+                    // With the exchange on, the slot is the tenant's: the workspace start opens it once resolved.
+                    if !self.matrixSessionExchange.isEnabled,
+                       let binding = self.vaultBinding(), binding.organisationId == snapshot.organisationId {
                         // First workspace open migrates even if no conversation is opened.
                         // A storage failure is retried before a Matrix transport can start.
                         _ = try? self.sessionVault.open(binding)
@@ -219,6 +234,9 @@ final class AppSessionModel: ObservableObject {
                         conversation.updateChannelSecurity(isConfidential: channel.isConfidential)
                     }
                 }
+            }
+            if let self, case let .loaded(snapshot) = state.workspace {
+                self.startWorkspaceMessages(organisationId: snapshot.organisationId)
             }
             if let self {
                 if case let .loaded(snapshot) = state.workspace {
@@ -850,6 +868,11 @@ final class AppSessionModel: ObservableObject {
         }
         _ = parentFenceToken
         let transport: (any ChannelConversationTransport)?
+        // The exchange's own notices and "Open messages", only while it is on: switched off, today's copy.
+        var exchangeNoticeKey: ((MatrixClientFailure) -> String?)?
+        if matrixSessionExchange.isEnabled {
+            exchangeNoticeKey = { failure in Self.messagesNoticeKey(for: failure) }
+        }
         if let customFactory = conversationTransportFactory {
             transport = customFactory(scope, core?.requester)
         } else {
@@ -872,7 +895,8 @@ final class AppSessionModel: ObservableObject {
             onSecurityBoundaryChanged: { [weak self] in
                 guard !conversationFence.isInvalidated else { return }
                 self?.nativeCalls?.coordinator.revoke()
-            }
+            },
+            exchangeNoticeKey: exchangeNoticeKey
         )
     }
 
@@ -911,6 +935,11 @@ final class AppSessionModel: ObservableObject {
     private func rotateSessionFence() -> SessionFence {
         let retiring = activeSessionFence
         activeSessionFence = SessionFence()
+        // The workspace start is fenced by the retiring session: it stops with it.
+        workspaceMatrixStart = nil
+        workspaceMatrixTransport = nil
+        resolvedTenantSlug = nil
+        workspaceMessages = .idle
         retiring.invalidate()
         replaceFailedSends()
         return retiring
@@ -962,25 +991,127 @@ final class AppSessionModel: ObservableObject {
         return minted
     }
 
-    private func vaultBinding() -> SessionVaultBinding? {
+    /// What a vault binding needs besides the homeserver's slug.
+    private struct VaultBindingParts: Sendable {
+        let issuer, subject, matrixDomain, organisationId, deviceId: String
+
+        /// The account `@{sub}:{slug}.{matrix domain}`.
+        func binding(slug: String) -> SessionVaultBinding? {
+            let server = "\(slug.lowercased()).\(matrixDomain.lowercased())"
+            guard let account = try? VaultAccount(serverName: server, userId: "@\(subject):\(server)") else { return nil }
+            return SessionVaultBinding(issuer: issuer, account: account, organisationId: organisationId, deviceId: deviceId)
+        }
+    }
+
+    private func vaultBindingParts() -> VaultBindingParts? {
         guard let issuer = core?.session.issuer, let subject = vaultSubject,
               let org = channels.loadedOrganisation, let origin = configuration.coreApiOrigin,
               let domain = MatrixRoomClient.deriveMatrixDomain(fromCoreApiOrigin: origin, loopback: AppConfiguration.loopback),
               let deviceId = loadOrMintVaultDeviceId() else { return nil }
-        let server = "\(org.slug.lowercased()).\(domain.lowercased())"
-        guard let account = try? VaultAccount(serverName: server, userId: "@\(subject):\(server)") else { return nil }
-        return SessionVaultBinding(issuer: issuer, account: account, organisationId: org.id, deviceId: deviceId)
+        return VaultBindingParts(issuer: issuer, subject: subject, matrixDomain: domain, organisationId: org.id,
+                                 deviceId: deviceId)
+    }
+
+    /// The active workspace's vault slot. Its homeserver is the organisation's slug while the exchange is off;
+    /// with the exchange on, the resolved tenant's slug once Core gave it (the two can differ).
+    private func vaultBinding() -> SessionVaultBinding? {
+        guard let parts = vaultBindingParts(), let org = channels.loadedOrganisation else { return nil }
+        var slug = org.slug
+        if matrixSessionExchange.isEnabled, let resolved = resolvedTenantSlug, resolved.organisationId == org.id {
+            slug = resolved.slug
+        }
+        return parts.binding(slug: slug)
     }
 
     /// Plain copy for what the Matrix session exchange could not recover from. `nil` for the failures the
-    /// conversation already explains.
+    /// conversation already explains. "Open messages" (`.interactionRequired`) is an action, not a notice.
     nonisolated static func messagesNoticeKey(for failure: MatrixClientFailure) -> String? {
         switch failure {
-        case .forbidden: "messages.access_ended"
+        case .accessEnded: "messages.access_ended"
         case .serviceUnavailable: "messages.not_available"
         case .rateLimited, .identityUnavailable: "messages.try_again_later"
         default: nil
         }
+    }
+
+    /// With the exchange on, the active workspace exchanges and syncs as soon as it loads, before any channel
+    /// opens (SRV-ADR-0027 "At app start"). Never opens a sign-in sheet. Switched off, it does nothing: no
+    /// tenant read, no ID token, no exchange.
+    private func startWorkspaceMessages(organisationId: String) {
+        guard matrixSessionExchange.isEnabled, conversationTransportFactory == nil,
+              workspaceMatrixStart?.organisationId != organisationId,
+              let org = channels.loadedOrganisation, org.id == organisationId,
+              let requester = core?.requester, service is any ExchangeIDTokenSource else { return }
+        let fence = SessionFence()
+        _ = activeSessionFence.registerCancellation { fence.invalidate() }
+        workspaceMessages = .connecting
+        let task = Task { @MainActor [weak self] () -> String? in
+            let resolution = await CoreTenantClient(requester: requester).resolveTenant(organisationId: organisationId)
+            guard let self, !fence.isInvalidated else { return nil }
+            guard case let .tenant(tenant) = resolution else {
+                // Core could not say which homeserver: nothing is exchanged, nothing opens by itself.
+                self.workspaceMessages = .failed(.serviceUnavailable)
+                return nil
+            }
+            self.resolvedTenantSlug = (organisationId, tenant.slug)
+            guard let transport = self.makeMatrixTransport(organisationId: organisationId, fence: fence,
+                                                           homeserver: .tenant({ tenant.slug })) else {
+                self.workspaceMessages = .failed(.serviceUnavailable)
+                return tenant.slug
+            }
+            self.workspaceMatrixTransport = transport
+            do throws(MatrixClientFailure) {
+                _ = try await transport.syncWorkspace()
+                if !fence.isInvalidated { self.workspaceMessages = .synced }
+            } catch {
+                if !fence.isInvalidated { self.workspaceMessages = .failed(error) }
+            }
+            return tenant.slug
+        }
+        workspaceMatrixStart = (organisationId, task)
+    }
+
+    /// The homeserver slug a channel of the active workspace uses (exchange on): the workspace start's tenant
+    /// once it finished (so the channel restores the session it stored rather than exchanging again), else a
+    /// fresh tenant read, else the organisation's slug. Closing the channel stops the wait.
+    private func workspaceTenantSlug(organisationId: String, organisationSlug: String, fence: SessionFence) async -> String {
+        if let start = workspaceMatrixStart, start.organisationId == organisationId,
+           let slug = await Self.firstValue(of: start.task, fence: fence) {
+            return slug
+        }
+        guard !fence.isInvalidated else { return organisationSlug }
+        if let resolved = resolvedTenantSlug, resolved.organisationId == organisationId { return resolved.slug }
+        guard let requester = core?.requester else { return organisationSlug }
+        guard case let .tenant(tenant) = await CoreTenantClient(requester: requester).resolveTenant(organisationId: organisationId),
+              !fence.isInvalidated else { return organisationSlug }
+        if channels.loadedOrganisation?.id == organisationId { resolvedTenantSlug = (organisationId, tenant.slug) }
+        return tenant.slug
+    }
+
+    /// `task`'s value, or `nil` as soon as the caller is cancelled or `fence` invalidated. The task itself goes on.
+    private nonisolated static func firstValue(of task: Task<String?, Never>, fence: SessionFence) async -> String? {
+        let once = ResumeOnce()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { (continuation: CheckedContinuation<String?, Never>) in
+                once.install(continuation)
+                let token = fence.registerCancellation { once.resume(nil) }
+                Task {
+                    once.resume(await task.value)
+                    fence.unregisterCancellation(token)
+                }
+            }
+        } onCancel: {
+            once.resume(nil)
+        }
+    }
+
+    /// A homeserver ended the member's access (exchange `403`): the transport that heard it dropped its session
+    /// and removed it from the vault; the other copies in memory go too. Other homeservers are untouched.
+    private func matrixAccessEnded(fence: SessionFence) async {
+        guard !fence.isInvalidated else { return }
+        activeMatrixSession = nil
+        await workspaceMatrixTransport?.forgetCachedSession()
+        await activeMatrixTransport?.forgetCachedSession()
     }
 
     private nonisolated static func persistedSession(_ record: MatrixSessionRecord?,
@@ -995,20 +1126,80 @@ final class AppSessionModel: ObservableObject {
         scope: ChannelConversationScope,
         fence: SessionFence
     ) -> (any ChannelConversationTransport)? {
+        guard let org = channels.loadedOrganisation, org.id == scope.organisationId else { return nil }
+        let homeserver: HomeserverSource
+        if matrixSessionExchange.isEnabled {
+            let organisationId = org.id, organisationSlug = org.slug
+            homeserver = .tenant({ [weak self] in
+                await self?.workspaceTenantSlug(organisationId: organisationId, organisationSlug: organisationSlug,
+                                                fence: fence) ?? organisationSlug
+            })
+        } else {
+            homeserver = .organisation
+        }
+        guard let transport = makeMatrixTransport(organisationId: scope.organisationId, fence: fence,
+                                                  homeserver: homeserver) else { return nil }
+        activeMatrixTransport = transport
+        return transport
+    }
+
+    /// How a Matrix transport names its homeserver.
+    private enum HomeserverSource {
+        /// The organisation's slug: the path while the exchange is switched off, unchanged.
+        case organisation
+        /// The workspace's newest tenant (exchange on), resolved before the first authenticated operation.
+        case tenant(@Sendable () async -> String)
+    }
+
+    private final class VaultBindingBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var stored: SessionVaultBinding?
+        var binding: SessionVaultBinding? { lock.withLock { stored } }
+        func set(_ value: SessionVaultBinding) { lock.withLock { stored = value } }
+    }
+
+    private func makeMatrixTransport(
+        organisationId: String,
+        fence: SessionFence,
+        homeserver: HomeserverSource
+    ) -> MatrixChannelConversationTransport? {
         guard let clients = core,
               let service,
               let coreOrigin = configuration.coreApiOrigin,
               let org = channels.loadedOrganisation,
-              org.id == scope.organisationId,
+              org.id == organisationId,
               let matrixDomain = MatrixRoomClient.deriveMatrixDomain(
                   fromCoreApiOrigin: coreOrigin,
                   loopback: AppConfiguration.loopback
               ),
-              let binding = vaultBinding(), binding.organisationId == org.id else {
+              let parts = vaultBindingParts(), parts.organisationId == org.id else {
             return nil
         }
         let vault = sessionVault
-        do { _ = try Self.persistedSession(vault.open(binding).session, binding: binding) } catch { return nil }
+        let box = VaultBindingBox()
+        var resolveSlug: (@Sendable () async throws(MatrixClientFailure) -> String)?
+        switch homeserver {
+        case .organisation:
+            guard let binding = parts.binding(slug: org.slug) else { return nil }
+            do { _ = try Self.persistedSession(vault.open(binding).session, binding: binding) } catch { return nil }
+            box.set(binding)
+        case let .tenant(slug):
+            resolveSlug = { () async throws(MatrixClientFailure) -> String in
+                try fence.checkActive()
+                let resolved = await slug()
+                try fence.checkActive()
+                guard let binding = parts.binding(slug: resolved) else { throw .invalidInput }
+                // Opening the slot migrates a KDV1 session; a locked Keychain stops here, before any credential moves.
+                do {
+                    _ = try Self.persistedSession(vault.open(binding, isActive: { !fence.isInvalidated }).session,
+                                                  binding: binding)
+                } catch {
+                    throw fence.isInvalidated ? .signedOut : .serviceUnavailable
+                }
+                box.set(binding)
+                return resolved
+            }
+        }
         // The transport's load callback cannot throw. Carry a failed read to the SSO callback
         // so a locked Keychain cannot prompt for or overwrite credentials.
         let vaultReadFailed = OSAllocatedUnfairLock(initialState: false)
@@ -1027,27 +1218,30 @@ final class AppSessionModel: ObservableObject {
             protocolClass: matrixProtocolClass
         )
         // Nil while the exchange is switched off, or without an ID token source: today's path, and no tenant read.
+        // The homeserver and the member's user ID come with each request, from the resolved tenant.
         var exchanger: MatrixSessionExchanger?
         if let idTokens = service as? any ExchangeIDTokenSource {
             exchanger = matrixSessionExchange.makeExchanger(
-                lookup: { [requester = clients.requester, serverName = binding.account.serverName] in
+                lookup: { [requester = clients.requester] serverName in
                     await CoreTenantClient(requester: requester).exchangeEndpoint(
-                        organisationId: org.id, serverName: serverName, matrixDomain: matrixDomain)
+                        organisationId: organisationId, serverName: serverName, matrixDomain: matrixDomain)
                 },
-                installationId: { try vault.open(binding, isActive: { !fence.isInvalidated }).installationId },
+                installationId: {
+                    guard let binding = box.binding else { throw MatrixClientFailure.identityUnavailable }
+                    return try vault.open(binding, isActive: { !fence.isInvalidated }).installationId
+                },
                 idTokens: idTokens,
-                expectedUserId: binding.account.userId,
                 fence: fence,
                 loopback: AppConfiguration.loopback,
                 protocolClass: matrixProtocolClass
             )
         }
-        let transport = MatrixChannelConversationTransport(
+        return MatrixChannelConversationTransport(
             roomClient: roomClient,
-            organisationId: scope.organisationId,
+            organisationId: organisationId,
             organisationSlug: org.slug,
             matrixDomain: matrixDomain,
-            vaultDeviceId: binding.deviceId,
+            vaultDeviceId: parts.deviceId,
             expectedSubjectProvider: { () async throws(MatrixClientFailure) -> String in
                 try fence.checkActive()
                 guard let sub = await service.authenticatedSubject(),
@@ -1062,6 +1256,7 @@ final class AppSessionModel: ObservableObject {
                 return try await ssoAuthorizer(request)
             },
             loadVault: { _, _ in
+                guard let binding = box.binding else { return nil }
                 do {
                     let slot = try vault.open(binding, isActive: { !fence.isInvalidated })
                     let data = try Self.persistedSession(slot.session, binding: binding)?.encodeVaultData()
@@ -1073,6 +1268,7 @@ final class AppSessionModel: ObservableObject {
                 }
             },
             saveVault: { (_, _, plaintext: Data) throws(MatrixClientFailure) -> Bool in
+                guard let binding = box.binding else { return false }
                 do {
                     return try vault.sealIfActive(plaintext, binding: binding, isActive: { !fence.isInvalidated })
                 } catch {
@@ -1087,10 +1283,16 @@ final class AppSessionModel: ObservableObject {
             },
             fetchWorkspace: fetchWorkspace ?? { await clients.workspace.fetch(organisationId: $0) },
             sessionExchanger: exchanger,
-            interactiveFallbackAvailable: matrixSessionExchange.interactiveFallbackAvailable
+            interactiveFallbackAvailable: matrixSessionExchange.interactiveFallbackAvailable,
+            homeserverSlug: resolveSlug,
+            forgetVault: { _, _ in
+                guard let binding = box.binding else { return }
+                _ = try? vault.removeSession(binding, isActive: { !fence.isInvalidated })
+            },
+            onAccessEnded: { [weak self] in
+                Task { @MainActor in await self?.matrixAccessEnded(fence: fence) }
+            }
         )
-        activeMatrixTransport = transport
-        return transport
     }
 
     private func enter(_ session: Session, subject: String?) {
@@ -1158,5 +1360,34 @@ private final class SessionEpoch: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         value &+= 1
+    }
+}
+
+/// A continuation resumed once, by whichever of its callers comes first; a resume before the continuation is
+/// installed is kept for it.
+private final class ResumeOnce: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuation: CheckedContinuation<String?, Never>?
+    private var early: String??
+    private var resumed = false
+
+    func install(_ continuation: CheckedContinuation<String?, Never>) {
+        let pending: String?? = lock.withLock {
+            if let early { return early }
+            self.continuation = continuation
+            return nil
+        }
+        if let pending { continuation.resume(returning: pending) }
+    }
+
+    func resume(_ value: String?) {
+        let target: CheckedContinuation<String?, Never>? = lock.withLock {
+            guard !resumed else { return nil }
+            resumed = true
+            guard let continuation else { early = .some(value); return nil }
+            self.continuation = nil
+            return continuation
+        }
+        target?.resume(returning: value)
     }
 }

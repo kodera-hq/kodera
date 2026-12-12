@@ -22,19 +22,28 @@ final class MatrixSessionExchangeTests: XCTestCase {
 
     private func exchanger(_ tokens: FakeIDTokens, sleeps: SleepLog = SleepLog(), unit: Double = 0,
                            fence: SessionFence = SessionFence(), enabled: Bool = true,
-                           lookup: TenantExchangeLookup? = nil, lookups: SleepLog = SleepLog()) throws -> MatrixSessionExchanger? {
+                           lookup: TenantExchangeLookup? = nil, lookups: SleepLog = SleepLog(),
+                           clock: TestClock = TestClock(),
+                           deadlines: MatrixSessionExchangeDeadlines = MatrixSessionExchangeDeadlines()) throws -> MatrixSessionExchanger? {
         let advertised = try lookup ?? .advertised(endpoint())
         let wiring = MatrixSessionExchangeWiring(isEnabled: enabled, interactiveFallbackAvailable: false,
-                                                 sleep: { sleeps.record($0) }, unit: { unit })
-        return wiring.makeExchanger(lookup: { lookups.record(.zero); return advertised },
-            installationId: { Self.installationId }, idTokens: tokens, expectedUserId: Self.userId,
+                                                 sleep: { sleeps.record($0); clock.advance($0) }, unit: { unit },
+                                                 now: { clock.now }, deadlines: deadlines)
+        return wiring.makeExchanger(lookup: { _ in lookups.record(.zero); return advertised },
+            installationId: { Self.installationId }, idTokens: tokens,
             fence: fence, loopback: .refuse, protocolClass: ExchangeFixture.self)
+    }
+
+    private static var request: MatrixExchangeRequest {
+        MatrixExchangeRequest(reason: .noSession, serverName: server, expectedUserId: userId)
     }
 
     private func run(_ exchanger: MatrixSessionExchanger?) async -> Result<MatrixExchangeResult, MatrixClientFailure> {
         guard let exchanger else { return .success(.notOffered) }
-        do { return .success(try await exchanger(.noSession)) } catch { return .failure(error) }
+        do { return .success(try await exchanger(Self.request)) } catch { return .failure(error) }
     }
+
+    private var exchangeRequests: [URLRequest] { ExchangeFixture.requests.filter { $0.url?.path == "/_kodera/matrix/session" } }
 
     private static func json(_ status: Int, _ body: String = "{}", retryAfter: Int? = nil) -> ExchangeFixture.Response {
         var headers = ["Content-Type": status == 200 ? "application/json" : "application/problem+json"]
@@ -55,9 +64,8 @@ final class MatrixSessionExchangeTests: XCTestCase {
         switch off { case .none: break; case .some: XCTFail("the switch is off") }
         let advertised = TenantExchangeLookup.advertised(try endpoint())
         let production = MatrixSessionExchangeWiring.production.makeExchanger(
-            lookup: { lookups.record(.zero); return advertised }, installationId: { Self.installationId },
-            idTokens: tokens, expectedUserId: Self.userId, fence: SessionFence(), loopback: .refuse,
-            protocolClass: ExchangeFixture.self)
+            lookup: { _ in lookups.record(.zero); return advertised }, installationId: { Self.installationId },
+            idTokens: tokens, fence: SessionFence(), loopback: .refuse, protocolClass: ExchangeFixture.self)
         switch production { case .none: break; case .some: XCTFail("production is compiled off") }
         XCTAssertTrue(lookups.values.isEmpty)
         do { let observed = await tokens.issued; XCTAssertEqual(observed, 0) }
@@ -177,17 +185,29 @@ final class MatrixSessionExchangeTests: XCTestCase {
         guard case .success(.session) = await run(try exchanger(second)) else { return XCTFail() }
     }
 
+    func testUnauthenticatedIsRetriedOnceWithAFreshIDToken() async throws {
+        let tokens = FakeIDTokens(), sleeps = SleepLog()
+        ExchangeFixture.install([Self.json(401), Self.json(200, Self.sessionJSON)])
+        guard case .success(.session) = await run(try exchanger(tokens, sleeps: sleeps)) else { return XCTFail() }
+        XCTAssertEqual(ExchangeFixture.requests.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer idt-1", "Bearer idt-2"])
+        XCTAssertTrue(sleeps.values.isEmpty)
+        do { let observed = await tokens.localEnds; XCTAssertEqual(observed, 0) }
+        do { let observed = await tokens.signOuts; XCTAssertEqual(observed, 0) }
+    }
+
     func testUnauthenticatedForbiddenAndRateLimitedNeverFallBack() async throws {
         let tokens = FakeIDTokens(), sleeps = SleepLog()
         ExchangeFixture.install([Self.json(401)])
         do { let observed = await run(try exchanger(tokens, sleeps: sleeps)); XCTAssertEqual(observed, .failure(.identityUnavailable)) }
-        XCTAssertEqual(ExchangeFixture.requests.count, 1)
+        // A second 401, with a second fresh ID token, ends the attempt.
+        XCTAssertEqual(ExchangeFixture.requests.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer idt-1", "Bearer idt-2"])
+        do { let observed = await tokens.issued; XCTAssertEqual(observed, 2) }
         // A 401 from the exchange is not Core's 401: the Core session is neither ended nor signed out.
         do { let observed = await tokens.localEnds; XCTAssertEqual(observed, 0) }
         do { let observed = await tokens.signOuts; XCTAssertEqual(observed, 0) }
 
         ExchangeFixture.install([Self.json(403)])
-        do { let observed = await run(try exchanger(FakeIDTokens(), sleeps: sleeps)); XCTAssertEqual(observed, .failure(.forbidden)) }
+        do { let observed = await run(try exchanger(FakeIDTokens(), sleeps: sleeps)); XCTAssertEqual(observed, .failure(.accessEnded)) }
         XCTAssertEqual(ExchangeFixture.requests.count, 1)
         XCTAssertTrue(sleeps.values.isEmpty)
 
@@ -198,13 +218,161 @@ final class MatrixSessionExchangeTests: XCTestCase {
         XCTAssertEqual(limited.seconds, [12, 12, 12])
     }
 
-    func testAWaitLongerThanTheForegroundAllowsEndsTheAttempt() async throws {
-        let sleeps = SleepLog()
-        ExchangeFixture.install([Self.json(503, retryAfter: 86_400)])
-        do { let observed = await run(try exchanger(FakeIDTokens(), sleeps: sleeps)); XCTAssertEqual(observed, .success(.unavailable)) }
-        ExchangeFixture.install([Self.json(429, retryAfter: 86_400)])
-        do { let observed = await run(try exchanger(FakeIDTokens(), sleeps: sleeps)); XCTAssertEqual(observed, .failure(.rateLimited)) }
+    func testTheForegroundSleepCapIs360SecondsJitterIncluded() {
+        XCTAssertEqual(MatrixSessionExchangeBackoff.longestWait, 300)
+        XCTAssertEqual(MatrixSessionExchangeBackoff.longestForegroundSleep, 360)
+    }
+
+    func testALongServerErrorWaitIsKeptAndNeverFallsBackAtTheFirstError() async throws {
+        let clock = TestClock(), deadlines = MatrixSessionExchangeDeadlines(), sleeps = SleepLog()
+        let tokens = FakeIDTokens()
+        ExchangeFixture.install([Self.json(503, retryAfter: 600), Self.json(503, retryAfter: 15)])
+        // The first 503 asks for 600 s: not slept, not a fallback, "try again in a moment".
+        do { let observed = await run(try exchanger(tokens, sleeps: sleeps, clock: clock, deadlines: deadlines))
+             XCTAssertEqual(observed, .failure(.rateLimited)) }
+        XCTAssertEqual(exchangeRequests.count, 1)
         XCTAssertTrue(sleeps.values.isEmpty)
+        XCTAssertEqual(try XCTUnwrap(deadlines.notBefore(endpoint().url)), 600, accuracy: 0.001)
+
+        // A poll before the deadline: no ID token, no request.
+        clock.set(599)
+        do { let observed = await run(try exchanger(tokens, sleeps: sleeps, clock: clock, deadlines: deadlines))
+             XCTAssertEqual(observed, .failure(.rateLimited)) }
+        XCTAssertEqual(exchangeRequests.count, 1)
+        do { let observed = await tokens.issued; XCTAssertEqual(observed, 1) }
+
+        // Once due, the count goes on: three more 503s make the fourth consecutive one, which falls back.
+        clock.set(600)
+        do { let observed = await run(try exchanger(tokens, sleeps: sleeps, clock: clock, deadlines: deadlines))
+             XCTAssertEqual(observed, .success(.unavailable)) }
+        XCTAssertEqual(exchangeRequests.count, 4)
+        XCTAssertEqual(sleeps.seconds, [30, 60])
+        XCTAssertNil(try deadlines.notBefore(endpoint().url))
+        XCTAssertEqual(Set(exchangeRequests.compactMap { $0.value(forHTTPHeaderField: "Authorization") }).count, 4)
+    }
+
+    func testARateLimitDeadlineIsKeptAcrossPollsAndResumesWithAFreshIDToken() async throws {
+        let clock = TestClock(), deadlines = MatrixSessionExchangeDeadlines(), sleeps = SleepLog()
+        let tokens = FakeIDTokens()
+        ExchangeFixture.install([Self.json(429, retryAfter: 600), Self.json(200, Self.sessionJSON)])
+        do { let observed = await run(try exchanger(tokens, sleeps: sleeps, clock: clock, deadlines: deadlines))
+             XCTAssertEqual(observed, .failure(.rateLimited)) }
+        XCTAssertEqual(exchangeRequests.count, 1)
+        // A poll, then Try again, before the deadline: nothing is sent and no ID token is asked for.
+        for at in [10.0, 599.9] {
+            clock.set(at)
+            do { let observed = await run(try exchanger(tokens, sleeps: sleeps, clock: clock, deadlines: deadlines))
+                 XCTAssertEqual(observed, .failure(.rateLimited)) }
+        }
+        XCTAssertEqual(exchangeRequests.count, 1)
+        do { let observed = await tokens.issued; XCTAssertEqual(observed, 1) }
+        // At the deadline: a fresh ID token, and the session.
+        clock.set(600)
+        guard case .success(.session) = await run(try exchanger(tokens, sleeps: sleeps, clock: clock, deadlines: deadlines))
+        else { return XCTFail() }
+        XCTAssertEqual(exchangeRequests.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer idt-1", "Bearer idt-2"])
+        XCTAssertTrue(sleeps.values.isEmpty)
+        XCTAssertNil(try deadlines.notBefore(endpoint().url))
+    }
+
+    func testSpentRateLimitRetriesKeepTheirDeadline() async throws {
+        let clock = TestClock(), deadlines = MatrixSessionExchangeDeadlines()
+        ExchangeFixture.install([Self.json(429, retryAfter: 12)])
+        do { let observed = await run(try exchanger(FakeIDTokens(), clock: clock, deadlines: deadlines))
+             XCTAssertEqual(observed, .failure(.rateLimited)) }
+        XCTAssertEqual(exchangeRequests.count, 4)
+        XCTAssertEqual(try XCTUnwrap(deadlines.notBefore(endpoint().url)), 48, accuracy: 0.001)
+    }
+
+    func testOnlyConsecutiveServerErrorsCountTowardTheFallback() async throws {
+        let sleeps = SleepLog()
+        ExchangeFixture.install([Self.json(503), Self.json(503), Self.json(429, retryAfter: 5), Self.json(503), Self.json(503),
+                                 Self.json(200, Self.sessionJSON)])
+        guard case .success(.session) = await run(try exchanger(FakeIDTokens(), sleeps: sleeps)) else {
+            return XCTFail("503 → 503 → 429 → 503 → 503 is two consecutive server errors, not four")
+        }
+        XCTAssertEqual(exchangeRequests.count, 6)
+        XCTAssertEqual(sleeps.seconds, [15, 30, 5, 15, 30])
+
+        // Transport failures keep their own count: they neither add to nor reset the server errors.
+        let mixed = SleepLog()
+        ExchangeFixture.install([Self.json(503), .failure(.networkConnectionLost), Self.json(503), Self.json(503), Self.json(503)])
+        do { let observed = await run(try exchanger(FakeIDTokens(), sleeps: mixed)); XCTAssertEqual(observed, .success(.unavailable)) }
+        XCTAssertEqual(exchangeRequests.count, 5)
+    }
+
+    func testTheStatusDecidesBeforeAnOversizedBody() async throws {
+        let big = Data(repeating: 0x61, count: 70_000)
+        for (status, expected) in [(403, MatrixClientFailure.accessEnded), (429, .rateLimited)] {
+            // Declared: Content-Length over 64 KiB.
+            var headers = ["Content-Type": "application/problem+json", "Content-Length": "100000"]
+            if status == 429 { headers["Retry-After"] = "1" }
+            ExchangeFixture.install([.body(status: status, headers: headers, body: Data("{}".utf8))])
+            do { let observed = await run(try exchanger(FakeIDTokens())); XCTAssertEqual(observed, .failure(expected), "\(status) declared") }
+            // Streamed: no length, more than 64 KiB in pieces.
+            headers.removeValue(forKey: "Content-Length")
+            ExchangeFixture.install([.chunks(status: status, headers: headers, chunks: [big.prefix(40_000), big.suffix(30_000)])])
+            do { let observed = await run(try exchanger(FakeIDTokens())); XCTAssertEqual(observed, .failure(expected), "\(status) streamed") }
+        }
+        // A 200 that is too large is still outside the contract: unavailable.
+        ExchangeFixture.install([.chunks(status: 200, headers: ["Content-Type": "application/json"], chunks: [big])])
+        do { let observed = await run(try exchanger(FakeIDTokens())); XCTAssertEqual(observed, .success(.unavailable)) }
+    }
+
+    func testASessionIssuedAsTheAttemptIsAbandonedIsLoggedOut() async throws {
+        let fence = SessionFence()
+        // The member closes the channel after the 200's headers arrived, before its body completes.
+        ExchangeFixture.install([.split(status: 200, headers: ["Content-Type": "application/json"],
+                                        body: Data(Self.sessionJSON.utf8), between: { fence.invalidate() }),
+                                 Self.json(200)])
+        do { let observed = await run(try exchanger(FakeIDTokens(), fence: fence)); XCTAssertEqual(observed, .failure(.signedOut)) }
+        XCTAssertEqual(ExchangeFixture.requests.map { $0.url?.path }, ["/_kodera/matrix/session", "/_matrix/client/v3/logout"])
+        XCTAssertEqual(ExchangeFixture.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer mat_1")
+
+
+        // The awaiting task is cancelled in the same window: the same cleanup.
+        let box = TaskBox(), gate = TaskGate()
+        ExchangeFixture.install([.split(status: 200, headers: ["Content-Type": "application/json"],
+                                        body: Data(Self.sessionJSON.utf8), between: { box.cancel() }),
+                                 Self.json(200)])
+        guard let exchanger = try exchanger(FakeIDTokens()) else { return XCTFail() }
+        let request = Self.request
+        let task = Task { () -> Result<MatrixExchangeResult, MatrixClientFailure> in
+            await gate.wait()
+            do throws(MatrixClientFailure) { return .success(try await exchanger(request)) } catch { return .failure(error) }
+        }
+        box.set(task)
+        await gate.open()
+        do { let observed = await task.value; XCTAssertEqual(observed, .failure(.signedOut)) }
+        XCTAssertEqual(ExchangeFixture.requests.map { $0.url?.path }, ["/_kodera/matrix/session", "/_matrix/client/v3/logout"])
+        XCTAssertEqual(ExchangeFixture.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer mat_1")
+    }
+
+    func testAccessEndedRemovesOnlyThatHomeserversSessionAndKeepsTheRealmGrant() throws {
+        let issuer = "https://auth.kodera.test/realms/atelier"
+        func binding(_ server: String) throws -> SessionVaultBinding {
+            try SessionVaultBinding(issuer: issuer, account: VaultAccount(serverName: server, userId: "@\(Self.subject):\(server)"),
+                                    organisationId: "00000000-0000-4000-8000-000000000001", deviceId: "fixture-device")
+        }
+        let atelier = try binding("atelier.kodera.test"), annexe = try binding("annexe.kodera.test")
+        let grants = InMemoryTokenStore()
+        try grants.save(Data("realm-grant".utf8))
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
+        for scope in [atelier, annexe] {
+            let record = try PersistedMatrixSession(homeserverOrigin: "https://" + scope.account.serverName,
+                serverName: scope.account.serverName, userId: scope.account.userId, deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVWXYZ",
+                accessToken: "mat_" + scope.account.serverName, refreshToken: "mar_1").encodeVaultData()
+            XCTAssertTrue(try vault.sealIfActive(record, binding: scope) { true })
+        }
+        let id = try vault.open(atelier).installationId
+        XCTAssertFalse(try vault.removeSession(atelier) { false })
+        XCTAssertNotNil(try vault.open(atelier).session)
+        XCTAssertTrue(try vault.removeSession(atelier) { true })
+        XCTAssertNil(try vault.open(atelier).session)
+        XCTAssertFalse(try vault.removeSession(atelier) { true })
+        XCTAssertEqual(try vault.open(annexe).session?.accessToken, "mat_annexe.kodera.test")
+        XCTAssertEqual(try vault.open(annexe).installationId, id)
+        XCTAssertEqual(try grants.load(), Data("realm-grant".utf8))
     }
 
     func testABodyOutsideTheContractIsLoggedOutAndCountsAsUnavailable() async throws {
@@ -219,6 +387,14 @@ final class MatrixSessionExchangeTests: XCTestCase {
         ExchangeFixture.install([Self.json(200, foreign), Self.json(200)])
         do { let observed = await run(try exchanger(FakeIDTokens())); XCTAssertEqual(observed, .failure(.forbidden)) }
         XCTAssertEqual(ExchangeFixture.requests.map { $0.url?.path }, ["/_kodera/matrix/session", "/_matrix/client/v3/logout"])
+        // A lookup for another homeserver than the one requested is not offered.
+        let other = MatrixExchangeRequest(reason: .noSession, serverName: "annexe.kodera.test",
+                                          expectedUserId: "@\(Self.subject):annexe.kodera.test")
+        ExchangeFixture.install([Self.json(200, Self.sessionJSON)])
+        guard let otherExchanger = try exchanger(FakeIDTokens()) else { return XCTFail() }
+        let observed = try await otherExchanger(other)
+        XCTAssertEqual(observed, .notOffered)
+        XCTAssertTrue(ExchangeFixture.requests.isEmpty)
     }
 
     func testAnEndedSessionStopsTheBackOff() async throws {
@@ -306,12 +482,55 @@ private actor IDTokenBackend: AuthorizationBackend {
     func revoke(grant: StoredGrant, issuer: AdmittedIssuer, configuration: SignInConfiguration) async {}
 }
 
+/// The wiring's clock, in seconds; sleeps move it forward.
+private final class UncheckedLoad: @unchecked Sendable {
+    let protocolLoad: URLProtocol
+    init(_ load: URLProtocol) { protocolLoad = load }
+}
+
+private final class TaskBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var task: Task<Result<MatrixExchangeResult, MatrixClientFailure>, Never>?
+    func set(_ value: Task<Result<MatrixExchangeResult, MatrixClientFailure>, Never>) { lock.withLock { task = value } }
+    func cancel() { lock.withLock { task }?.cancel() }
+}
+
+private actor TaskGate {
+    private var opened = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+    func wait() async {
+        if opened { return }
+        await withCheckedContinuation { waiters.append($0) }
+    }
+    func open() {
+        opened = true
+        waiters.forEach { $0.resume() }
+        waiters = []
+    }
+}
+
+private final class TestClock: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Double = 0
+    var now: Double { lock.withLock { value } }
+    func set(_ seconds: Double) { lock.withLock { value = seconds } }
+    func advance(_ duration: Duration) {
+        let seconds = Double(duration.components.seconds) + Double(duration.components.attoseconds) / 1e18
+        lock.withLock { value += seconds }
+    }
+}
+
 /// Scripted answers for the exchange and logout requests, in order; the last one repeats.
 final class ExchangeFixture: URLProtocol, @unchecked Sendable {
     enum Response: Sendable {
         case body(status: Int, headers: [String: String], body: Data)
         case redirect(status: Int, location: String)
         case failure(URLError.Code)
+        /// The body in several pieces, with no declared length.
+        case chunks(status: Int, headers: [String: String], chunks: [Data])
+        /// Runs `between` after the headers and before the body, and `after` once the load finished.
+        case split(status: Int, headers: [String: String], body: Data, between: @Sendable () -> Void,
+                   after: @Sendable () -> Void = {})
     }
     private static let lock = NSLock()
     private nonisolated(unsafe) static var responses: [Response] = []
@@ -359,6 +578,22 @@ final class ExchangeFixture: URLProtocol, @unchecked Sendable {
             client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: URL(string: location)!), redirectResponse: response)
         case let .failure(code):
             client?.urlProtocol(self, didFailWithError: URLError(code))
+        case let .chunks(status, headers, chunks):
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                headerFields: headers)!, cacheStoragePolicy: .notAllowed)
+            for chunk in chunks { client?.urlProtocol(self, didLoad: chunk) }
+            client?.urlProtocolDidFinishLoading(self)
+        case let .split(status, headers, body, between, after):
+            client?.urlProtocol(self, didReceive: HTTPURLResponse(url: url, statusCode: status, httpVersion: "HTTP/1.1",
+                headerFields: headers)!, cacheStoragePolicy: .notAllowed)
+            // Once the session's delegate has the headers: the window between a `200`'s headers and its body.
+            let load = UncheckedLoad(self)
+            DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) {
+                between()
+                load.protocolLoad.client?.urlProtocol(load.protocolLoad, didLoad: body)
+                load.protocolLoad.client?.urlProtocolDidFinishLoading(load.protocolLoad)
+                after()
+            }
         }
     }
 

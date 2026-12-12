@@ -89,27 +89,74 @@ public enum TenantExchangeLookup: Equatable, Sendable {
     case unavailable
 }
 
+/// The organisation's newest tenant that is not `deleted`, as Core's tenant read gave it.
+public struct ResolvedTenant: Equatable, Sendable {
+    /// `Tenant.slug`: the workspace homeserver is `{slug}.{matrix domain}`. It can differ from the organisation's slug.
+    public let slug: String
+    /// `matrix_session_exchange_url`, unchecked. `MatrixSessionExchangeEndpoint.validate` decides whether it is used.
+    public let exchangeURL: String?
+
+    public init(slug: String, exchangeURL: String?) {
+        self.slug = slug
+        self.exchangeURL = exchangeURL
+    }
+
+    /// `{slug}.{matrix domain}`, lower case.
+    public func serverName(matrixDomain: String) -> String { "\(slug).\(matrixDomain.lowercased())" }
+}
+
+/// What Core's tenant read came to.
+public enum TenantResolution: Equatable, Sendable {
+    case tenant(ResolvedTenant)
+    /// Every tenant of the organisation is `deleted`, or it has none.
+    case none
+    /// Core could not be read, a page was malformed, or the page bound was reached first.
+    case unavailable
+}
+
 /// Reads `listTenants` through the session's `CoreRequester` and picks the organisation's newest tenant
 /// that is not `deleted`, whose slug names the homeserver (`{slug}.{matrix domain}`). Only
 /// `matrix_session_exchange_url` is read; `matrix_session_exchange` is Fleet's, never a client's.
 public actor CoreTenantClient {
+    /// The most pages one resolution reads (Core's default page is 50 tenants, so 400 rows). Core lists
+    /// tenants newest first, so the first page that holds a tenant that is not `deleted` holds the newest one,
+    /// and the read stops there. Reaching this bound first counts as `.unavailable`: nothing is sent.
+    public static let maxTenantPages = 8
+
     private let requester: CoreRequester
 
     public init(requester: CoreRequester) { self.requester = requester }
 
+    /// The newest tenant that is not `deleted`, following `next_cursor` while `has_more` is true.
+    public func resolveTenant(organisationId: String) async -> TenantResolution {
+        guard TrustPolicy.canonicalNonNilUUID(organisationId) else { return .unavailable }
+        let path = "/api/v1/organisations/\(organisationId)/tenants"
+        var cursor: String?
+        for _ in 0..<Self.maxTenantPages {
+            let reply = await requester.get(path: path, query: cursor.map { [("cursor", $0)] } ?? [])
+            guard case let .answered(200, body) = reply else { return .unavailable }
+            let page: TenantPage
+            do { page = try Self.tenantPage(body) } catch { return .unavailable }
+            if let newest = page.newest { return .tenant(ResolvedTenant(slug: newest.slug, exchangeURL: newest.exchangeURL)) }
+            guard page.hasMore else { return .none }
+            guard let next = page.nextCursor else { return .unavailable }
+            cursor = next
+        }
+        return .unavailable
+    }
+
+    /// The exchange URL for `serverName`, when the newest tenant is that homeserver and its URL passes the check.
     public func exchangeEndpoint(organisationId: String, serverName: String, matrixDomain: String) async
         -> TenantExchangeLookup {
-        guard TrustPolicy.canonicalNonNilUUID(organisationId) else { return .notAdvertised }
-        switch await requester.get(path: "/api/v1/organisations/\(organisationId)/tenants") {
-        case let .answered(200, body):
-            let newest: TenantRow?
-            do { newest = try Self.newestTenant(body) } catch { return .unavailable }
-            guard let tenant = newest,
-                  "\(tenant.slug).\(matrixDomain.lowercased())" == serverName.lowercased(),
+        switch await resolveTenant(organisationId: organisationId) {
+        case let .tenant(tenant):
+            guard tenant.serverName(matrixDomain: matrixDomain) == serverName.lowercased(),
                   let endpoint = MatrixSessionExchangeEndpoint.validate(tenant.exchangeURL, serverName: serverName)
             else { return .notAdvertised }
             return .advertised(endpoint)
-        default:
+        case .none:
+            return .notAdvertised
+        case .unavailable:
             return .unavailable
         }
     }
@@ -120,10 +167,34 @@ public actor CoreTenantClient {
         let exchangeURL: String?
     }
 
-    /// `nil` when the organisation has no tenant that is not `deleted`. Throws on a malformed page.
+    struct TenantPage: Equatable {
+        /// The page's newest tenant that is not `deleted`.
+        let newest: TenantRow?
+        let hasMore: Bool
+        let nextCursor: String?
+    }
+
+    /// `nil` when the page has no tenant that is not `deleted`. Throws on a malformed page.
     static func newestTenant(_ body: Data) throws -> TenantRow? {
+        try tenantPage(body).newest
+    }
+
+    /// One `CursorPage` of tenants. `has_more` absent reads as false; `true` needs a `next_cursor`.
+    static func tenantPage(_ body: Data) throws -> TenantPage {
         guard let root = try StrictJSON.parse(body, byteLimit: coreResponseByteLimit).object,
               let rows = root["data"]?.array else { throw WorkspaceFailure.protocolViolation }
+        var hasMore = false
+        if let value = root["has_more"], !value.isNull {
+            guard case let .boolean(flag) = value else { throw WorkspaceFailure.protocolViolation }
+            hasMore = flag
+        }
+        var nextCursor: String?
+        if let value = root["next_cursor"], !value.isNull {
+            guard let text = value.string, (1...512).contains(text.utf8.count) else {
+                throw WorkspaceFailure.protocolViolation
+            }
+            nextCursor = text
+        }
         let dates = ISO8601DateFormatter()
         let precise = ISO8601DateFormatter()
         precise.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
@@ -143,7 +214,7 @@ public actor CoreTenantClient {
                 newest = TenantRow(slug: slug, createdAt: createdAt, exchangeURL: exchangeURL)
             }
         }
-        return newest
+        return TenantPage(newest: newest, hasMore: hasMore, nextCursor: nextCursor)
     }
 
     /// `^[a-z0-9][a-z0-9-]{1,30}[a-z0-9]$`, as Core's `Tenant.slug`.

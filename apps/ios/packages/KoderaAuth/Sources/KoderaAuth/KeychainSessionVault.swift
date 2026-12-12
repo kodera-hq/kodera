@@ -152,6 +152,23 @@ public struct KeychainSessionVault: Sendable {
         }
     }
 
+    /// Removes the bound account's Matrix session and its pusher records, and nothing else: the issuer's other
+    /// homeservers, its installation ID and the realm grant (kept in the token store, not here) stay. Used when
+    /// that homeserver ended the member's access (SRV-ADR-0027 `403`). Returns whether a session was removed.
+    @discardableResult
+    public func removeSession(_ binding: SessionVaultBinding, isActive: () -> Bool) throws -> Bool {
+        try Self.gate.withLock {
+            guard isActive() else { return false }
+            let store = item(Self.accountName(binding.issuer))
+            guard let stored = try store.load() else { return false }
+            var entry = try IssuerVaultEntry.decode(stored)
+            guard entry.issuer == binding.issuer else { throw KoderaMobileFfiError.invalidInput }
+            guard entry.remove(binding.account) else { return false }
+            try store.save(entry.encoded())
+            return true
+        }
+    }
+
     public func wipe() throws { try retireAndWipe {} }
 
     public func retireAndWipe(issuer: String? = nil, _ retire: () -> Void) throws {

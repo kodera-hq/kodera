@@ -263,6 +263,13 @@ public struct IssuerVaultEntry: Sendable {
         self = next
     }
 
+    /// Drops one account's sealed session, with the pusher IDs it carries. Every other account of this issuer,
+    /// and the installation ID, stay. Returns whether a session was there.
+    @discardableResult
+    public mutating func remove(_ account: VaultAccount) -> Bool {
+        sessions.removeValue(forKey: account) != nil
+    }
+
     public func withInstallationId(_ id: String) throws -> Self {
         var next = try Self(issuer: issuer, installationId: id)
         next.sessions = sessions

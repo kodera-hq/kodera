@@ -23,13 +23,18 @@ extension KoderaSignInService: ExchangeIDTokenSource {}
 
 /// The client's waits (SRV-ADR-0027 "Availability and fallback").
 public enum MatrixSessionExchangeBackoff {
-    /// Consecutive `502`/`503`/`504` (or transport) retries before the endpoint counts as unavailable.
+    /// Consecutive `502`/`503`/`504` retries before the endpoint counts as unavailable: the fourth consecutive
+    /// one falls back. Transport failures have their own count and never fall back.
     public static let maxRetries = 3
     /// The wait an answer without `Retry-After` stands for.
     public static let defaultRetryAfter = 15
-    /// A `Retry-After` longer than this is not slept through in the foreground: the attempt ends as if its
-    /// retries were spent, and the member can try again later.
+    /// The longest base wait slept through in the foreground: 300 s.
     public static let longestWait = 300
+    /// The longest sleep, jitter included: `longestWait` plus its 20 % jitter allowance, 360 s. A longer wait
+    /// (a `Retry-After` from `409`, `429` or `502`/`503`/`504`, or a back-off) is not slept through: the endpoint's
+    /// deadline is kept, the attempt ends as "try again in a moment", and nothing is sent to that endpoint, and
+    /// no ID token is asked for, before the deadline (`MatrixSessionExchangeDeadlines`).
+    public static let longestForegroundSleep = longestWait * 6 / 5
 
     /// The n-th consecutive retry (n ≥ 1) waits `max(R, min(60, 15 × 2^(n−1)))` seconds plus a uniform extra
     /// of 0 to 20 % of that wait (`unit` in `[0, 1)`): about 15, 30 and 60 s when `R` is 15. A longer
@@ -42,52 +47,85 @@ public enum MatrixSessionExchangeBackoff {
     }
 }
 
+/// What each exchange endpoint asked the client to wait for, kept across attempts: a poll, Try again or a
+/// reopened channel. Keyed by the endpoint URL; one store per `MatrixSessionExchangeWiring`.
+public final class MatrixSessionExchangeDeadlines: @unchecked Sendable {
+    struct Kept: Equatable {
+        /// On the wiring's clock (`now`), in seconds.
+        var notBefore: Double
+        /// Consecutive `502`/`503`/`504` so far: the count goes on once the wait is over.
+        var serverErrors: Int
+        /// The one `409` retry was already used.
+        var conflictRetried: Bool
+    }
+
+    private let lock = NSLock()
+    private var kept: [String: Kept] = [:]
+
+    public init() {}
+
+    func take(_ key: String) -> Kept? { lock.withLock { kept.removeValue(forKey: key) } }
+    func peek(_ key: String) -> Kept? { lock.withLock { kept[key] } }
+    func keep(_ key: String, _ value: Kept) { lock.withLock { kept[key] = value } }
+
+    /// When the endpoint may be asked again, on the wiring's clock; `nil` when nothing is kept.
+    public func notBefore(_ url: URL) -> Double? { peek(url.absoluteString)?.notBefore }
+}
+
 /// The exchange's own composition: the switch, whether the interactive fallback works on this platform,
-/// and the wait seams tests replace.
+/// the kept deadlines, and the clock and wait seams tests replace.
 public struct MatrixSessionExchangeWiring: Sendable {
     public let isEnabled: Bool
     /// B13's native callbacks in Synapse's `sso.client_whitelist` and the iOS scene-lifecycle fix must both
     /// have merged before the sign-in sheet may stand in for an unavailable exchange. Until then the member
-    /// sees "Messages are not available yet" with Retry, never a broken sheet.
+    /// sees "Messages are not available yet" with Retry, never a broken sheet. Even then, it opens only
+    /// behind the member's own tap ("Open messages" or Try again).
     public let interactiveFallbackAvailable: Bool
+    public let deadlines: MatrixSessionExchangeDeadlines
     let sleep: @Sendable (Duration) async throws -> Void
     let unit: @Sendable () -> Double
+    let now: @Sendable () -> Double
 
     public static let production = MatrixSessionExchangeWiring(
         isEnabled: MatrixSessionExchangeSwitch.isCompiledOn, interactiveFallbackAvailable: false)
 
     public init(isEnabled: Bool, interactiveFallbackAvailable: Bool,
                 sleep: @escaping @Sendable (Duration) async throws -> Void = { try await Task.sleep(for: $0) },
-                unit: @escaping @Sendable () -> Double = { Double.random(in: 0..<1) }) {
+                unit: @escaping @Sendable () -> Double = { Double.random(in: 0..<1) },
+                now: @escaping @Sendable () -> Double = { ProcessInfo.processInfo.systemUptime },
+                deadlines: MatrixSessionExchangeDeadlines = MatrixSessionExchangeDeadlines()) {
         self.isEnabled = isEnabled
         self.interactiveFallbackAvailable = interactiveFallbackAvailable
         self.sleep = sleep
         self.unit = unit
+        self.now = now
+        self.deadlines = deadlines
     }
 
     /// `nil` while the switch is off: the transport then keeps today's path and never asks Core about the
     /// exchange. Otherwise every attempt reads Core's tenant first and sends nothing unless it advertises a
-    /// URL that passes the check.
+    /// URL for the requested homeserver that passes the check.
     public func makeExchanger(
-        lookup: @escaping @Sendable () async -> TenantExchangeLookup,
+        lookup: @escaping @Sendable (_ serverName: String) async -> TenantExchangeLookup,
         installationId: @escaping @Sendable () throws -> String,
         idTokens: any ExchangeIDTokenSource,
-        expectedUserId: String,
         fence: SessionFence,
         loopback: LoopbackPolicy,
         protocolClass: URLProtocol.Type? = nil
     ) -> MatrixSessionExchanger? {
         guard isEnabled else { return nil }
         let wiring = self
-        return { _ throws(MatrixClientFailure) -> MatrixExchangeResult in
+        return { request throws(MatrixClientFailure) -> MatrixExchangeResult in
             try fence.checkActive()
-            guard case let .advertised(endpoint) = await lookup() else { return .notOffered }
+            guard case let .advertised(endpoint) = await lookup(request.serverName),
+                  endpoint.serverName == request.serverName.lowercased() else { return .notOffered }
             try fence.checkActive()
             let id: String
             do { id = try installationId() } catch { throw .identityUnavailable }
             let client = MatrixSessionExchangeClient(endpoint: endpoint, installationId: id, idTokens: idTokens,
-                fence: fence, loopback: loopback, protocolClass: protocolClass, sleep: wiring.sleep, unit: wiring.unit)
-            return try await client.exchange(expectedUserId: expectedUserId)
+                fence: fence, loopback: loopback, protocolClass: protocolClass, sleep: wiring.sleep, unit: wiring.unit,
+                now: wiring.now, deadlines: wiring.deadlines)
+            return try await client.exchange(expectedUserId: request.expectedUserId)
         }
     }
 }
@@ -96,14 +134,18 @@ public struct MatrixSessionExchangeWiring: Sendable {
 ///
 /// | Answer | What the client does |
 /// |---|---|
-/// | `200` | checks every field and that `user_id` is the member's on `server_name`; a session that fails is logged out |
+/// | `200` | checks every field and that `user_id` is the member's on `server_name`; a session that fails, or that arrives after the attempt was abandoned, is logged out |
 /// | `3xx`, `404`, `405` | unavailable: the fallback rule |
 /// | `409` | waits `Retry-After`, retries once with a fresh ID token, then unavailable |
-/// | `502`, `503`, `504`, transport | back-off (about 15, 30, 60 s with jitter, a longer `Retry-After` honoured), unavailable after the third retry |
-/// | `401` | `.identityUnavailable`; never falls back, and is not Core's `401`: the Core session is untouched |
-/// | `403` | `.forbidden`: access to this homeserver ended; never falls back |
+/// | `502`, `503`, `504` | back-off (about 15, 30, 60 s with jitter, a longer `Retry-After` honoured), unavailable at the fourth consecutive one |
+/// | transport | the same back-off on its own count; `.transport` after the third retry, never a fallback |
+/// | `401` | one retry with a fresh ID token; a second `401` is `.identityUnavailable`. Never falls back, and is not Core's `401`: the Core session is untouched |
+/// | `403` | `.accessEnded`: access to this homeserver ended; never falls back |
 /// | `429` | waits `Retry-After` and retries; `.rateLimited` once the retries are spent; never falls back |
 /// | other | `.protocolViolation` |
+///
+/// The status is read from the headers: a non-`200` body is never read, so its size cannot change the
+/// answer. A wait longer than `MatrixSessionExchangeBackoff.longestForegroundSleep` is kept per endpoint.
 public struct MatrixSessionExchangeClient: Sendable {
     public static let role = "app"
     static let responseByteLimit = 65_536
@@ -117,55 +159,83 @@ public struct MatrixSessionExchangeClient: Sendable {
     let protocolClass: URLProtocol.Type?
     let sleep: @Sendable (Duration) async throws -> Void
     let unit: @Sendable () -> Double
+    let now: @Sendable () -> Double
+    let deadlines: MatrixSessionExchangeDeadlines
+
+    /// The counts one attempt carries, and keeps with a deadline.
+    private struct Counts {
+        var serverErrors = 0
+        var conflictRetried = false
+        var transportRetries = 0
+        var rateRetries = 0
+        var unauthenticatedRetried = false
+    }
 
     public func exchange(expectedUserId: String) async throws(MatrixClientFailure) -> MatrixExchangeResult {
         guard Self.validInstallationId(installationId),
               (try? MatrixUserId(expectedUserId)) != nil,
               expectedUserId.hasSuffix(":" + endpoint.serverName) else { throw .invalidInput }
+        let key = endpoint.url.absoluteString
+        var counts = Counts()
+        if let kept = deadlines.peek(key) {
+            // The endpoint asked for a wait that is not over: nothing is sent and no ID token is asked for.
+            guard now() >= kept.notBefore else { throw .rateLimited }
+            _ = deadlines.take(key)
+            counts.serverErrors = kept.serverErrors
+            counts.conflictRetried = kept.conflictRetried
+        }
         // Only the app role: iOS asks for no notifications session until the extension ships (B2, ruling 2).
         let body = Data(#"{"installation_id":"\#(installationId)","role":"\#(Self.role)"}"#.utf8)
-        var retries = 0
-        var conflictRetried = false
-        var rateRetries = 0
         while true {
             try fence.checkActive()
             let idToken = try await freshIDToken()
             try fence.checkActive()
             let answer = await ExchangeHTTPTransport(protocolClass: protocolClass, fence: fence)
                 .post(endpoint.url, bearer: idToken, body: body)
+            // A completed `200` comes before the fence: if the attempt was abandoned meanwhile, the session it
+            // carries is logged out here, never dropped.
+            if case let .response(200, _, payload) = answer {
+                return try await session(from: payload, expectedUserId: expectedUserId)
+            }
             try fence.checkActive()
             switch answer {
             case .redirected, .tooLarge:
                 return .unavailable
             case let .failure(reason):
-                guard retries < MatrixSessionExchangeBackoff.maxRetries else { throw .transport(reason) }
-                retries += 1
-                guard try await wait(MatrixSessionExchangeBackoff.delay(retry: retries, retryAfter: nil, unit: unit()))
-                else { throw .transport(reason) }
-            case let .response(status, retryAfter, payload):
+                guard counts.transportRetries < MatrixSessionExchangeBackoff.maxRetries else { throw .transport(reason) }
+                counts.transportRetries += 1
+                try await pause(MatrixSessionExchangeBackoff.delay(retry: counts.transportRetries, retryAfter: nil,
+                                                                   unit: unit()), key: key, counts: counts)
+            case let .response(status, retryAfter, _):
+                // Only consecutive server errors count toward the fallback.
+                if !(502...504).contains(status) { counts.serverErrors = 0 }
                 switch status {
-                case 200:
-                    return try await session(from: payload, expectedUserId: expectedUserId)
                 case 404, 405:
                     return .unavailable
                 case 409:
-                    guard !conflictRetried else { return .unavailable }
-                    conflictRetried = true
-                    guard try await wait(.seconds(retryAfter ?? 30)) else { return .unavailable }
+                    guard !counts.conflictRetried else { return .unavailable }
+                    counts.conflictRetried = true
+                    try await pause(.seconds(retryAfter ?? 30), key: key, counts: counts)
                 case 502, 503, 504:
-                    guard retries < MatrixSessionExchangeBackoff.maxRetries else { return .unavailable }
-                    retries += 1
-                    guard try await wait(MatrixSessionExchangeBackoff.delay(retry: retries, retryAfter: retryAfter,
-                                                                           unit: unit())) else { return .unavailable }
+                    guard counts.serverErrors < MatrixSessionExchangeBackoff.maxRetries else { return .unavailable }
+                    counts.serverErrors += 1
+                    try await pause(MatrixSessionExchangeBackoff.delay(retry: counts.serverErrors,
+                                                                       retryAfter: retryAfter, unit: unit()),
+                                    key: key, counts: counts)
                 case 401:
-                    throw .identityUnavailable
+                    // One retry with a fresh ID token (the loop asks for one); a second `401` ends the attempt.
+                    guard !counts.unauthenticatedRetried else { throw .identityUnavailable }
+                    counts.unauthenticatedRetried = true
                 case 403:
-                    throw .forbidden
+                    throw .accessEnded
                 case 429:
-                    guard rateRetries < MatrixSessionExchangeBackoff.maxRetries else { throw .rateLimited }
-                    rateRetries += 1
-                    guard try await wait(.seconds(retryAfter ?? MatrixSessionExchangeBackoff.defaultRetryAfter))
-                    else { throw .rateLimited }
+                    let wait = Duration.seconds(retryAfter ?? MatrixSessionExchangeBackoff.defaultRetryAfter)
+                    guard counts.rateRetries < MatrixSessionExchangeBackoff.maxRetries else {
+                        keep(wait, key: key, counts: counts)
+                        throw .rateLimited
+                    }
+                    counts.rateRetries += 1
+                    try await pause(wait, key: key, counts: counts)
                 default:
                     throw .protocolViolation
                 }
@@ -190,35 +260,50 @@ public struct MatrixSessionExchangeClient: Sendable {
         return token
     }
 
-    /// False when the wait is longer than the foreground allows. A cancelled wait ends the attempt.
-    private func wait(_ duration: Duration) async throws(MatrixClientFailure) -> Bool {
-        guard duration <= .seconds(MatrixSessionExchangeBackoff.longestWait * 6 / 5) else { return false }
+    /// Sleeps `duration`; a cancelled wait ends the attempt. A wait longer than the foreground allows is not
+    /// slept: the endpoint's deadline and counts are kept for the next attempt, which this one ends as
+    /// `.rateLimited` ("Try again in a moment"), never as a fallback.
+    private func pause(_ duration: Duration, key: String, counts: Counts) async throws(MatrixClientFailure) {
+        guard duration <= .seconds(MatrixSessionExchangeBackoff.longestForegroundSleep) else {
+            keep(duration, key: key, counts: counts)
+            throw .rateLimited
+        }
         do { try await sleep(duration) } catch {
             throw fence.isInvalidated ? .signedOut : .transport(.other)
         }
         try fence.checkActive()
-        return true
     }
 
-    /// The `200` body, checked field by field before anything is stored. A session that fails a check is
-    /// logged out at once: the tokens it carries are never kept.
+    private func keep(_ wait: Duration, key: String, counts: Counts) {
+        let seconds = Double(wait.components.seconds) + Double(wait.components.attoseconds) / 1e18
+        deadlines.keep(key, .init(notBefore: now() + seconds, serverErrors: counts.serverErrors,
+                                  conflictRetried: counts.conflictRetried))
+    }
+
+    /// The `200` body, checked field by field before anything is stored. A session that fails a check, or
+    /// that arrives once the attempt was abandoned (signed out, channel closed, task cancelled), is logged out
+    /// at once: the tokens it carries are never kept, and never left behind.
     private func session(from payload: Data, expectedUserId: String) async throws(MatrixClientFailure)
         -> MatrixExchangeResult {
         let leftover: String?
         let failure: MatrixClientFailure?
         switch endpoint.decodeSession(payload, expectedUserId: expectedUserId) {
         case let .session(session):
-            guard fence.isInvalidated else { return .session(session) }
+            guard fence.isInvalidated || Task.isCancelled else { return .session(session) }
             (leftover, failure) = (session.accessToken, .signedOut)
         // Outside the contract: the endpoint counts as unavailable.
         case let .malformed(accessToken): (leftover, failure) = (accessToken, nil)
         case let .wrongUser(accessToken): (leftover, failure) = (accessToken, .forbidden)
         }
         if let leftover {
-            await MatrixRoomClient.logoutStandalone(homeserverOrigin: endpoint.origin, matrixAccessToken: leftover,
-                                                    loopback: loopback, protocolClass: protocolClass)
+            // Detached: a cancelled caller cannot cut the logout short.
+            await Task.detached { [origin = endpoint.origin, loopback, protocolClass] in
+                await MatrixRoomClient.logoutStandalone(homeserverOrigin: origin, matrixAccessToken: leftover,
+                                                        loopback: loopback, protocolClass: protocolClass)
+            }.value
         }
         if let failure { throw failure }
+        if fence.isInvalidated || Task.isCancelled { throw .signedOut }
         return .unavailable
     }
 
@@ -290,7 +375,7 @@ final class ExchangeHTTPTransport: NSObject, URLSessionDataDelegate, @unchecked 
         let request = Self.request(url, bearer: bearer, body: requestBody)
         let urlSession = URLSession(configuration: Self.configuration(protocolClass: protocolClass), delegate: self,
                                     delegateQueue: nil)
-        let token = fence?.registerCancellation { [weak self] in self?.finish(.failure(.other)) }
+        let token = fence?.registerCancellation { [weak self] in self?.abandon() }
         defer { fence?.unregisterCancellation(token) }
         return await withTaskCancellationHandler {
             await withCheckedContinuation { continuation in
@@ -304,8 +389,16 @@ final class ExchangeHTTPTransport: NSObject, URLSessionDataDelegate, @unchecked 
                 if cancelled { finish(.failure(.other), force: true) } else { task.resume() }
             }
         } onCancel: {
-            self.finish(.failure(.other))
+            self.abandon()
         }
+    }
+
+    /// The caller gave up (signed out, channel closed, task cancelled). A `200` whose headers already arrived
+    /// carries issued credentials: it is read to its end (bounded by the size limit and the timeout) so the
+    /// caller can log them out. Anything else ends now.
+    private func abandon() {
+        let issuing = lock.withLock { status == 200 && !done }
+        if !issuing { finish(.failure(.other)) }
     }
 
     private func finish(_ answer: Answer, force: Bool = false) {
@@ -321,21 +414,27 @@ final class ExchangeHTTPTransport: NSObject, URLSessionDataDelegate, @unchecked 
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive response: URLResponse,
                     completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void) {
-        let refusal: Answer? = lock.withLock {
+        // The status decides first. Only a `200` body is read; any other answer is complete with its headers,
+        // so an oversized error body can never turn a `403` or `429` into "unavailable".
+        let early: Answer? = lock.withLock {
             guard let http = response as? HTTPURLResponse,
                   http.url?.absoluteString == expectedURL?.absoluteString else { return .redirected }
             if (300...399).contains(http.statusCode) { return .redirected }
-            guard http.expectedContentLength <= Int64(MatrixSessionExchangeClient.responseByteLimit) else { return .tooLarge }
-            status = http.statusCode
-            retryAfter = (http.value(forHTTPHeaderField: "Retry-After")).flatMap { value in
+            let seconds = (http.value(forHTTPHeaderField: "Retry-After")).flatMap { value -> Int? in
                 guard !value.isEmpty, value.count <= 9, value.utf8.allSatisfy({ (0x30...0x39).contains($0) }),
                       let seconds = Int(value), seconds >= 1 else { return nil }
                 return seconds
             }
+            guard http.statusCode == 200 else {
+                return .response(status: http.statusCode, retryAfter: seconds, body: Data())
+            }
+            guard http.expectedContentLength <= Int64(MatrixSessionExchangeClient.responseByteLimit) else { return .tooLarge }
+            status = http.statusCode
+            retryAfter = seconds
             return nil
         }
-        completionHandler(refusal == nil ? .allow : .cancel)
-        if let refusal { finish(refusal) }
+        completionHandler(early == nil ? .allow : .cancel)
+        if let early { finish(early) }
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {

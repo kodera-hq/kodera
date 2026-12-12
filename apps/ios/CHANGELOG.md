@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Prepare messages to open without a second sign-in page in workspaces that offer it. This stays switched off in this version, so nothing changes yet. Once it is on, opening a channel connects to messages directly. If that is not possible, the app never opens a sign-in page by itself: it says "Messages are not available yet", "You no longer have access to this workspace" or "Try again in a moment" (French and English), and an ended workspace access never signs you out of Kodera.
+- Prepare messages to open without a second sign-in page in workspaces that offer it. This stays switched off in this version, so nothing changes yet. Once it is on, the app connects to the workspace's messages as soon as the workspace opens, before you open a channel. A channel that cannot load says "You no longer have access to this workspace", "Messages are not available yet" or "Try again in a moment" (French and English). Where a sign-in page can stand in, the app shows "Open messages" and opens that page only when you tap it, never by itself. Losing access to one workspace's messages leaves your other workspaces signed in and never signs you out of Kodera.
 
 - Switching workspaces now keeps you signed in to messaging in each one. After an update, opening your previous workspace moves its saved messaging sign-in into secure storage tied to this device.
 
