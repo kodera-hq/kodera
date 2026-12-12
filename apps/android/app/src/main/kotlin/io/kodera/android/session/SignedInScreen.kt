@@ -133,6 +133,10 @@ fun SignedInScreen(
     canActivateProximity: Boolean = true,
     readAttemptId: Long = 0L,
     onOpenProximityChannel: (() -> Unit)? = null,
+    signOutFinishing: Boolean = false,
+    onSignOutRetry: () -> Unit = {},
+    onSignOutWorkspace: ((String) -> Unit)? = null,
+    workspaceSignOutNotice: Int? = null,
 ) {
     val context = LocalContext.current
     val animatorScale = remember(context) {
@@ -153,115 +157,135 @@ fun SignedInScreen(
         restore = { WorkspaceNavigationState(WorkspaceTab.valueOf(it[0]), WorkspaceTab.valueOf(it[1]),
             it.getOrNull(2)?.toBoolean() == true && DeveloperDiagnostics.available) },
     )) { mutableStateOf(WorkspaceNavigationState()) }
-    val presentation = shellPresentation(member, workspace)
-    if (presentation == null) {
-        BlockingStateScreen(member, workspace, onRetry,
-            if (member == MemberState.NoOrganisationYet) onCheckAgain else onWorkspaceRetry, onSignOut, readAttemptId)
-        return
-    }
-    val actionsEnabled = member is MemberState.Loaded && (workspace as? WorkspaceViewState.Loaded)?.snapshot?.let {
-        it.state == WorkspaceState.INITIALISED && it.setup.state == WorkspaceSetupState.READY
-    } == true
-    val conversationTarget = if (activeConversation != null && onCloseChannel != null) activeConversation else null
-    val navigateBack: () -> Unit = {
-        navigation = navigation.back(conversationTarget != null)
-        if (conversationTarget != null) onCloseChannel?.invoke()
-    }
-    BackHandler(enabled = navigation.canGoBack(conversationTarget != null)) {
-        navigateBack()
-    }
-    AnimatedContent(
-        targetState = conversationTarget,
-        transitionSpec = {
-            if (KoderaMotion.shouldAnimate(animatorScale)) {
-                fadeIn(animationSpec = KoderaMotion.gentleSpring()) togetherWith
-                    fadeOut(animationSpec = KoderaMotion.snappySpring())
-            } else {
-                EnterTransition.None togetherWith ExitTransition.None
+    Column(Modifier.fillMaxSize()) {
+        if (signOutFinishing) SignOutFinishingBanner(onSignOutRetry)
+        Box(Modifier.weight(1f).fillMaxWidth()) {
+            val presentation = shellPresentation(member, workspace)
+            if (presentation == null) {
+                BlockingStateScreen(member, workspace, onRetry,
+                    if (member == MemberState.NoOrganisationYet) onCheckAgain else onWorkspaceRetry, onSignOut, readAttemptId)
+                return@Box
             }
-        },
-        contentKey = { it?.scope?.key },
-        label = "signedInSurfaceTransition",
-    ) { targetConversation ->
-        if (targetConversation != null && onCloseChannel != null) {
-            ChannelConversationScreen(
-                controller = targetConversation,
-                onBack = navigateBack,
-            )
-            return@AnimatedContent
-        }
-        val palette = LocalKoderaPalette.current
-        Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
-            if (navigation.diagnosticsOpen && DeveloperDiagnostics.available) {
-                DeveloperDiagnostics.Screen(
-                    workspace = workspace,
-                    voiceCallSession = voiceCallSession,
-                    docsSession = docsSession,
-                    soundPreferencesSession = soundPreferencesSession,
-                    pollSession = pollSession,
-                    workspacePreferencesSession = workspacePreferencesSession,
-                    telecomCoordinator = telecomCoordinator,
-                    passkeyCoordinator = passkeyCoordinator,
-                    onBack = navigateBack,
-                )
-                return@Surface
+            val actionsEnabled = member is MemberState.Loaded && (workspace as? WorkspaceViewState.Loaded)?.snapshot?.let {
+                it.state == WorkspaceState.INITIALISED && it.setup.state == WorkspaceSetupState.READY
+            } == true
+            val conversationTarget = if (activeConversation != null && onCloseChannel != null) activeConversation else null
+            val navigateBack: () -> Unit = {
+                navigation = navigation.back(conversationTarget != null)
+                if (conversationTarget != null) onCloseChannel?.invoke()
             }
-            Column(modifier = Modifier.fillMaxSize()) {
-                Box(
-                    modifier = Modifier.weight(1f).fillMaxWidth()
-                        .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
-                        .imePadding(),
-                    contentAlignment = Alignment.TopCenter,
-                ) {
-                    when (navigation.selectedTab) {
-                        WorkspaceTab.CHANNELS -> ShellColumn {
-                            WorkspaceHeader(member = presentation.member, workspace = workspace, onRefresh = onWorkspaceRetry)
-                            if (voluntaryProximityController != null) {
-                                ProximityQuickCard(
-                                    controller = voluntaryProximityController,
-                                    onOpen = { navigation = navigation.select(WorkspaceTab.PROXIMITY) },
-                                )
+            BackHandler(enabled = navigation.canGoBack(conversationTarget != null)) {
+                navigateBack()
+            }
+            AnimatedContent(
+                targetState = conversationTarget,
+                transitionSpec = {
+                    if (KoderaMotion.shouldAnimate(animatorScale)) {
+                        fadeIn(animationSpec = KoderaMotion.gentleSpring()) togetherWith
+                            fadeOut(animationSpec = KoderaMotion.snappySpring())
+                    } else {
+                        EnterTransition.None togetherWith ExitTransition.None
+                    }
+                },
+                contentKey = { it?.scope?.key },
+                label = "signedInSurfaceTransition",
+            ) { targetConversation ->
+                if (targetConversation != null && onCloseChannel != null) {
+                    ChannelConversationScreen(
+                        controller = targetConversation,
+                        onBack = navigateBack,
+                    )
+                    return@AnimatedContent
+                }
+                val palette = LocalKoderaPalette.current
+                Surface(modifier = Modifier.fillMaxSize(), color = palette.page, contentColor = palette.ink) {
+                    if (navigation.diagnosticsOpen && DeveloperDiagnostics.available) {
+                        DeveloperDiagnostics.Screen(
+                            workspace = workspace,
+                            voiceCallSession = voiceCallSession,
+                            docsSession = docsSession,
+                            soundPreferencesSession = soundPreferencesSession,
+                            pollSession = pollSession,
+                            workspacePreferencesSession = workspacePreferencesSession,
+                            telecomCoordinator = telecomCoordinator,
+                            passkeyCoordinator = passkeyCoordinator,
+                            onBack = navigateBack,
+                        )
+                        return@Surface
+                    }
+                    Column(modifier = Modifier.fillMaxSize()) {
+                        Box(
+                            modifier = Modifier.weight(1f).fillMaxWidth()
+                                .windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top + WindowInsetsSides.Horizontal))
+                                .imePadding(),
+                            contentAlignment = Alignment.TopCenter,
+                        ) {
+                            when (navigation.selectedTab) {
+                                WorkspaceTab.CHANNELS -> ShellColumn {
+                                    WorkspaceHeader(member = presentation.member, workspace = workspace, onRefresh = onWorkspaceRetry)
+                                    if (voluntaryProximityController != null) {
+                                        ProximityQuickCard(
+                                            controller = voluntaryProximityController,
+                                            onOpen = { navigation = navigation.select(WorkspaceTab.PROXIMITY) },
+                                        )
+                                    }
+                                    WorkspaceSection(
+                                        state = workspace,
+                                        onRetry = onWorkspaceRetry,
+                                        onOpenChannel = onOpenChannel.takeIf { actionsEnabled },
+                                        presentation = presentation.workspace,
+                                    )
+                                }
+                                WorkspaceTab.PROXIMITY -> ShellColumn {
+                                    if (presentation.workspace.snapshot.id != null &&
+                                        voluntaryProximityController != null && (voluntaryProximityController.organisationId == null ||
+                                            voluntaryProximityController.organisationId == presentation.workspace.snapshot.id)) {
+                                        ProximityVoluntaryCheckInScreen(
+                                            controller = voluntaryProximityController,
+                                            onOpenProximityChannel = onOpenProximityChannel.takeIf { actionsEnabled },
+                                            onPrepareConsent = onProximityConsent,
+                                            preparing = proximityPreparing,
+                                            statusMessage = proximityMessage,
+                                            statusNoteIsShared = true,
+                                            onActivate = onActivateProximity,
+                                            onLeave = onLeaveProximity,
+                                            canPrepare = if (actionsEnabled) canActivateProximity else
+                                                presentation.workspace.snapshot.setup.state == WorkspaceSetupState.READY,
+                                            actionsEnabled = actionsEnabled,
+                                            clearsProvisioningOnDisappear = false,
+                                        )
+                                    } else {
+                                        Text(stringResource(R.string.proximity_voluntary_workspace_pending), style = NativeTypography.body,
+                                            color = palette.ink2)
+                                    }
+                                }
+                                WorkspaceTab.PROFILE -> ShellColumn {
+                                    if (onSignOutWorkspace != null) OutlinedButton(onClick = {
+                                        onSignOutWorkspace(presentation.workspace.snapshot.organisationId)
+                                    }) { Text(stringResource(R.string.workspace_sign_out)) }
+                                    workspaceSignOutNotice?.let { text ->
+                                        Text(stringResource(text), style = NativeTypography.body, color = palette.ink2)
+                                    }
+                                    ProfileContent(presentation.member, onRetry, onCheckAgain, onSignOut) {
+                                        navigation = navigation.openDiagnostics()
+                                    }
+                                }
                             }
-                            WorkspaceSection(
-                                state = workspace,
-                                onRetry = onWorkspaceRetry,
-                                onOpenChannel = onOpenChannel.takeIf { actionsEnabled },
-                                presentation = presentation.workspace,
-                            )
                         }
-                        WorkspaceTab.PROXIMITY -> ShellColumn {
-                            if (presentation.workspace.snapshot.id != null &&
-                                voluntaryProximityController != null && (voluntaryProximityController.organisationId == null ||
-                                    voluntaryProximityController.organisationId == presentation.workspace.snapshot.id)) {
-                                ProximityVoluntaryCheckInScreen(
-                                    controller = voluntaryProximityController,
-                                    onOpenProximityChannel = onOpenProximityChannel.takeIf { actionsEnabled },
-                                    onPrepareConsent = onProximityConsent,
-                                    preparing = proximityPreparing,
-                                    statusMessage = proximityMessage,
-                                    statusNoteIsShared = true,
-                                    onActivate = onActivateProximity,
-                                    onLeave = onLeaveProximity,
-                                    canPrepare = if (actionsEnabled) canActivateProximity else
-                                        presentation.workspace.snapshot.setup.state == WorkspaceSetupState.READY,
-                                    actionsEnabled = actionsEnabled,
-                                    clearsProvisioningOnDisappear = false,
-                                )
-                            } else {
-                                Text(stringResource(R.string.proximity_voluntary_workspace_pending), style = NativeTypography.body,
-                                    color = palette.ink2)
-                            }
-                        }
-                        WorkspaceTab.PROFILE -> ShellColumn {
-                            ProfileContent(presentation.member, onRetry, onCheckAgain, onSignOut) {
-                                navigation = navigation.openDiagnostics()
-                            }
-                        }
+                        WorkspaceNavigationBar(selected = navigation.selectedTab, onSelect = { navigation = navigation.select(it) })
                     }
                 }
-                WorkspaceNavigationBar(selected = navigation.selectedTab, onSelect = { navigation = navigation.select(it) })
             }
         }
+    }
+}
+
+@Composable
+internal fun SignOutFinishingBanner(onRetry: () -> Unit) {
+    Column(Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(WindowInsetsSides.Top))
+        .padding(KoderaTokens.Space.s4)) {
+        Text(stringResource(R.string.sign_out_finishing), modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        OutlinedButton(onClick = onRetry) { Text(stringResource(R.string.conversation_retry_send)) }
     }
 }
 

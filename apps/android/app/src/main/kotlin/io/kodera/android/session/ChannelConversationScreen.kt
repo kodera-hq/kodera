@@ -900,10 +900,11 @@ class ChannelConversationController internal constructor(
         /** Reactions are permitted only on unredacted messages acknowledged by the homeserver. */
         /** The exchange's answers the member is told about in their own words. */
         internal val EXCHANGE_NOTICES = setOf(MatrixClientError.ACCESS_ENDED, MatrixClientError.MESSAGES_UNAVAILABLE,
-            MatrixClientError.OPEN_MESSAGES_REQUIRED, MatrixClientError.TRY_LATER)
+            MatrixClientError.OPEN_MESSAGES_REQUIRED, MatrixClientError.TRY_LATER, MatrixClientError.SIGN_OUT_FINISHING)
 
         @StringRes
         internal fun noticeRes(notice: MatrixClientError?): Int? = when (notice) {
+            MatrixClientError.SIGN_OUT_FINISHING -> R.string.sign_out_finishing
             MatrixClientError.ACCESS_ENDED -> R.string.messages_access_ended
             MatrixClientError.MESSAGES_UNAVAILABLE -> R.string.messages_not_available
             MatrixClientError.TRY_LATER -> R.string.messages_try_again_later

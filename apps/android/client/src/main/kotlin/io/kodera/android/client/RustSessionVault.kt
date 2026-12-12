@@ -78,6 +78,8 @@ class RustSessionVault(
     private val random: SecureRandom = SecureRandom(),
     /** Flushes a file or a directory to the storage device. Tests inject a failure. */
     private val sync: (File) -> Unit = ::fsync,
+    /** Recovery after an interrupted sign-out must also seal every still-readable session before wiping. */
+    private val sealBeforeWipe: ((String, String, List<Pair<VaultAccount, MatrixSessionRecord>>) -> Unit)? = null,
 ) {
     /** Retirements decided but not yet run, oldest first. Guarded by itself, and never held for I/O. */
     private val pending = ArrayList<VaultRetirement>()
@@ -110,16 +112,25 @@ class RustSessionVault(
      * @throws VaultV2Failure when the payload is not a session of the binding's account.
      * @throws TokenStoreException when the entry cannot be read or written.
      */
-    fun sealIfActive(plaintext: ByteArray, binding: SessionVaultBinding, isActive: () -> Boolean): Boolean = synchronized(GATE) {
+    fun sealIfActive(plaintext: ByteArray, binding: SessionVaultBinding, isActive: () -> Boolean): Boolean =
+        seal(plaintext, binding, isActive, false)
+
+    fun sealExchangedIfActive(plaintext: ByteArray, binding: SessionVaultBinding, isActive: () -> Boolean): Boolean =
+        seal(plaintext, binding, isActive, true)
+
+    private fun seal(plaintext: ByteArray, binding: SessionVaultBinding, isActive: () -> Boolean, exchanged: Boolean): Boolean = synchronized(GATE) {
         if (!isActive()) return false
         var record = MatrixSessionRecord.fromKdv1PersistedSessionJson(plaintext, binding.account, now())
         drain(binding)
         if (!isActive()) return false
         val (entry, key) = prepare(binding)
         val prior = readable(entry, binding.account, key)
+        if (exchanged && prior?.deviceId?.startsWith("KDR") == true && prior.deviceId != record.deviceId) {
+            throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
+        }
         if (prior != null && prior.deviceId == record.deviceId) {
             record = MatrixSessionRecord(record.role, record.homeserverOrigin, record.deviceId, record.accessToken,
-                record.refreshToken, prior.pusherIds, prior.issuedAtMs)
+                record.refreshToken, prior.pusherIds, if (exchanged) now() else prior.issuedAtMs)
         }
         codec { entry.sealSession(binding.account, key, record) }
         write(entryFile(accountName(binding.issuer)), entry.toCanonicalBytes())
@@ -154,11 +165,40 @@ class RustSessionVault(
      *
      * @throws TokenStoreException when the entry cannot be read or written.
      */
-    fun removeSessionIfActive(binding: SessionVaultBinding, isActive: () -> Boolean): Boolean = synchronized(GATE) {
+    fun removeSessionIfActive(
+        binding: SessionVaultBinding,
+        sealSignOut: ((String, MatrixSessionRecord) -> Unit)? = null,
+        isActive: () -> Boolean,
+    ): Boolean = synchronized(GATE) {
         if (!isActive()) return false
         drain(binding)
         if (!isActive()) return false
-        val (entry, _) = prepare(binding)
+        val (entry, key) = prepare(binding)
+        fun seal(installation: String, record: MatrixSessionRecord) {
+            if (sealSignOut != null) sealSignOut(installation, record)
+            else sealBeforeWipe?.invoke(binding.issuer, installation, listOf(binding.account to record))
+        }
+        readable(entry, binding.account, key)?.let { seal(entry.installationId.orEmpty(), it) }
+        val legacy = read(legacyFile)
+        val legacyKey = legacy?.let { keystore { legacyKeys.existing() } }
+        if (legacy != null && legacyKey != null) {
+            val plaintext = try {
+                Kdv2SessionVaultCodec.openV1Checked(legacy, binding.organisationId, binding.deviceId, legacyKey)
+            } catch (_: VaultV2Failure) {
+                null
+            } catch (_: VaultKeyOperationException) {
+                throw TokenStoreException("session vault key unavailable")
+            }
+            val record = plaintext?.let {
+                try { MatrixSessionRecord.fromKdv1PersistedSessionJson(it, binding.account, now()) }
+                catch (_: VaultV2Failure) { null }
+                finally { it.fill(0) }
+            }
+            if (record != null) {
+                seal("", record)
+                retireLegacy()
+            }
+        }
         if (entry.removeSession(binding.account)) write(entryFile(accountName(binding.issuer)), entry.toCanonicalBytes())
         true
     }
@@ -180,9 +220,10 @@ class RustSessionVault(
         issuer: String?,
         legacyOrganisationIds: Collection<String> = emptyList(),
         logoutAccount: VaultAccount? = null,
+        sealSignOut: ((String, List<Pair<VaultAccount, MatrixSessionRecord>>) -> Unit)? = null,
         beforeWipe: () -> Unit = {},
     ): VaultRetirement = VaultRetirement(issuer, legacyOrganisationIds.toList(), logoutAccount?.takeIf { issuer != null },
-        beforeWipe).also { retirement -> synchronized(pending) { pending += retirement } }
+        beforeWipe, sealSignOut).also { retirement -> synchronized(pending) { pending += retirement } }
 
     /** Whether [retirement] has yet to run successfully. */
     fun isPending(retirement: VaultRetirement): Boolean = synchronized(pending) { retirement in pending }
@@ -212,9 +253,10 @@ class RustSessionVault(
         issuer: String? = null,
         legacyOrganisationIds: Collection<String> = emptyList(),
         legacyDeviceId: String? = null,
+        legacyIssuer: String? = issuer,
         beforeWipe: () -> Unit = {},
     ): Unit = synchronized(GATE) {
-        run(VaultRetirement(issuer, legacyOrganisationIds.toList(), null, beforeWipe), legacyDeviceId)
+        run(VaultRetirement(issuer, legacyOrganisationIds.toList(), null, beforeWipe), legacyDeviceId, legacyIssuer)
     }
 
     /**
@@ -266,10 +308,63 @@ class RustSessionVault(
     }
 
     /** Callers hold [GATE]. */
-    private fun run(retirement: VaultRetirement, legacyDeviceId: String?) {
+    private fun run(retirement: VaultRetirement, legacyDeviceId: String?, legacyIssuer: String? = retirement.issuer) {
         retirement.beforeWipe()
+        val issuer = retirement.issuer
+        if (!retirement.signOutSealed && issuer != null && retirement.sealSignOut != null) {
+            val name = accountName(issuer)
+            val entry = read(entryFile(name))?.let { parseEntry(it, issuer) }
+            val records = if (entry == null) emptyList() else {
+                val key = keystore { issuerKeys(name).existing() }
+                if (key == null) emptyList() else entry.accounts.mapNotNull { account -> readable(entry, account, key)?.let { account to it } }
+            }
+            val allRecords = records.toMutableList()
+            if (legacyDeviceId != null) {
+                val legacy = read(legacyFile)
+                val key = legacy?.let { keystore { legacyKeys.existing() } }
+                if (legacy != null && key != null) for (org in retirement.legacyOrganisationIds) {
+                    val plaintext = try { Kdv2SessionVaultCodec.openV1Checked(legacy, org, legacyDeviceId, key) }
+                    catch (_: VaultV2Failure) { continue }
+                    catch (_: VaultKeyOperationException) { throw TokenStoreException("sign-out key unavailable") }
+                    try {
+                        val session = PersistedMatrixSession.decodeVaultBytes(plaintext)
+                        val account = VaultAccount(session.serverName, session.userId)
+                        allRecords.add(account to MatrixSessionRecord.fromKdv1PersistedSessionJson(plaintext, account, now()))
+                    } finally { plaintext.fill(0) }
+                    break
+                }
+            }
+            retirement.sealSignOut.invoke(entry?.installationId.orEmpty(), allRecords)
+            retirement.signOutSealed = true
+        }
         var wiped = true
         val names = if (retirement.issuer != null) listOf(accountName(retirement.issuer)) else entryNames()
+        if (retirement.sealSignOut == null && sealBeforeWipe != null) {
+            for (name in names) {
+                val bytes = read(entryFile(name)) ?: continue
+                val entry = codec { IssuerVaultEntry.fromCanonicalJson(bytes) }
+                val key = keystore { issuerKeys(name).existing() } ?: continue
+                val records = entry.accounts.mapNotNull { account -> readable(entry, account, key)?.let { account to it } }
+                sealBeforeWipe.invoke(entry.issuer, entry.installationId.orEmpty(), records)
+            }
+        }
+        // Marker recovery also snapshots the separately bound legacy item before destruction.
+        if (retirement.sealSignOut == null && sealBeforeWipe != null && legacyDeviceId != null) {
+            val legacy = read(legacyFile)
+            val key = legacy?.let { keystore { legacyKeys.existing() } }
+            if (legacy != null && key != null) for (org in retirement.legacyOrganisationIds) {
+                val plaintext = try { Kdv2SessionVaultCodec.openV1Checked(legacy, org, legacyDeviceId, key) }
+                catch (_: VaultV2Failure) { continue }
+                catch (_: VaultKeyOperationException) { throw TokenStoreException("sign-out key unavailable") }
+                try {
+                    val session = PersistedMatrixSession.decodeVaultBytes(plaintext)
+                    val account = VaultAccount(session.serverName, session.userId)
+                    sealBeforeWipe.invoke(legacyIssuer ?: session.homeserverOrigin, "", listOf(account to
+                        MatrixSessionRecord.fromKdv1PersistedSessionJson(plaintext, account, now())))
+                } finally { plaintext.fill(0) }
+                break
+            }
+        }
         for (name in names) wiped = retireEntry(name) and wiped
         wiped = retireLegacyItem(retirement, legacyDeviceId) and wiped
         if (!wiped) throw TokenStoreException("session vault not wiped")
@@ -666,12 +761,14 @@ class RustSessionVault(
  * an open or seal kept for the sign-out's Matrix logout, until that sign-out takes or forgets it.
  */
 class VaultRetirement internal constructor(
-    internal val issuer: String?,
-    internal val legacyOrganisationIds: List<String>,
+    val issuer: String?,
+    val legacyOrganisationIds: List<String>,
     internal val logoutAccount: VaultAccount?,
     internal val beforeWipe: () -> Unit,
+    internal val sealSignOut: ((String, List<Pair<VaultAccount, MatrixSessionRecord>>) -> Unit)? = null,
 ) {
     @Volatile internal var done: Boolean = false
+    internal var signOutSealed = false
 
     /**
      * The ending session, kept in memory only by an open or seal that ran this retirement before its

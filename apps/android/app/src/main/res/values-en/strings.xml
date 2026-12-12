@@ -428,4 +428,7 @@
     <string name="shell_blocked_not_ready_body">This can take a few minutes. Check again in a moment.</string>
     <string name="shell_blocked_failed_title">Your workspace isn’t ready</string>
     <string name="shell_blocked_failed_body">Its setup stopped. The Kodera team needs to step in: write to support@kodera.io.</string>
+    <string name="sign_out_finishing">Sign-out is finishing. Retry to continue.</string>
+    <string name="workspace_sign_out">Sign out of this workspace</string>
+    <string name="workspace_sign_out_shared">Another workspace shares this sign-in. To sign out of all workspaces, choose Sign out.</string>
 </resources>

@@ -28,6 +28,8 @@ internal object SessionStorage {
     const val VAULT_DEVICE_ID_FILE = "vault-device-id.txt"
     const val PUSH_DEVICE_ID_FILE = "push-device-id.txt"
     const val VAULT_UNWIPED_MARKER_FILE = "vault-unwiped.flag"
+    const val SIGN_OUT_DIRECTORY = "sign-out-intents"
+    private const val SIGN_OUT_KEY_ALIAS = "io.kodera.app.sign_out_intents"
     private const val KEY_ALIAS = "io.kodera.app.session"
     private const val RUST_VAULT_KEY_ALIAS = "io.kodera.app.rust_vault"
     /** One Keystore key per issuer entry: this prefix and the entry's file name. */
@@ -40,6 +42,7 @@ internal object SessionStorage {
      */
     val BACKUP_EXCLUDED_STORES: List<String> = listOf(
         SESSION_DIRECTORY,
+        "$SESSION_DIRECTORY/$SIGN_OUT_DIRECTORY",
         "$SESSION_DIRECTORY/$SESSION_FILE",
         "$SESSION_DIRECTORY/$RUST_VAULT_FILE",
         "$SESSION_DIRECTORY/$VAULT_V2_DIRECTORY",
@@ -69,16 +72,28 @@ internal object SessionStorage {
     /** Persistent refusal marker written if session vault destruction fails; blocks session restore until wiped. */
     fun unwipedMarkerFile(sessionDir: File): File = File(sessionDir, VAULT_UNWIPED_MARKER_FILE)
 
+    fun signOutDirectory(filesDir: File): File = File(sessionDirectory(filesDir), SIGN_OUT_DIRECTORY)
+    fun signOutKeys(): SessionKeys = KeystoreSessionKeys(SIGN_OUT_KEY_ALIAS)
+    fun signOutIntents(context: Context, client: io.kodera.android.client.MatrixSessionExchangeClient) =
+        io.kodera.android.client.SignOutIntentStore(signOutDirectory(context.filesDir), signOutKeys(), client,
+            loopback = io.kodera.android.DevelopmentBuild.loopback)
+
     fun store(context: Context): TokenStore = EncryptedFileTokenStore(sessionFile(context.filesDir), KeystoreSessionKeys(KEY_ALIAS))
 
-    fun rustVault(context: Context): RustSessionVault = rustVault(context.filesDir)
+    fun rustVault(context: Context, intents: io.kodera.android.client.SignOutIntentStore? = null): RustSessionVault =
+        rustVault(context.filesDir, intents)
 
     /** The `KDV2` vault under [filesDir]: every key it uses is a non-exportable Android Keystore key. */
-    fun rustVault(filesDir: File): RustSessionVault = RustSessionVault(
+    fun rustVault(filesDir: File, intents: io.kodera.android.client.SignOutIntentStore? = null): RustSessionVault = RustSessionVault(
         directory = vaultV2Directory(filesDir),
         issuerKeys = ::vaultV2Keys,
         legacyFile = rustVaultFile(filesDir),
         legacyKeys = legacyVaultKeys(),
+        sealBeforeWipe = intents?.let { store -> { issuer, _, records ->
+            for ((account, record) in records) store.seal(io.kodera.android.client.SignOutIntent(
+                issuer, account.userId.removePrefix("@").removeSuffix(":${account.serverName}"),
+                record.homeserverOrigin, account.serverName, accessToken = record.accessToken))
+        } },
     )
 
     /** The Keystore key of the issuer entry named [name]. */

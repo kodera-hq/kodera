@@ -19,6 +19,42 @@ import org.robolectric.annotation.GraphicsMode
 @Config(sdk = [36], qualifiers = "w393dp-h852dp-notnight-xxhdpi")
 @GraphicsMode(GraphicsMode.Mode.NATIVE)
 class SignedInScreenBackTests : DebugComposeTest() {
+    @Test fun finishingSignOutStaysVisibleAcrossLoadingTabsAndWorkspaceSignOut() {
+        var member by mutableStateOf<MemberState>(MemberState.Loading)
+        var workspace by mutableStateOf<WorkspaceViewState>(WorkspaceViewState.Hidden)
+        var retries = 0
+        var signedOutWorkspace: String? = null
+        compose.setContent { KoderaTheme {
+            SignedInScreen(member, workspace, {}, {}, {}, {}, signOutFinishing = true,
+                onSignOutRetry = { retries++ }, onSignOutWorkspace = { signedOutWorkspace = it })
+        } }
+        val resources = org.robolectric.RuntimeEnvironment.getApplication().resources
+        fun text(id: Int) = resources.getString(id)
+        compose.onNodeWithText(text(io.kodera.android.R.string.sign_out_finishing)).assertIsDisplayed()
+        compose.onNodeWithText(text(io.kodera.android.R.string.conversation_retry_send)).performClick()
+        assertEquals(1, retries)
+        compose.runOnIdle { member = blockingMember; workspace = blockingWorkspace() }
+        for (tab in listOf(io.kodera.android.R.string.workspace_tab_profile, io.kodera.android.R.string.workspace_tab_proximity)) {
+            compose.onNodeWithText(text(tab)).performClick()
+            compose.onNodeWithText(text(io.kodera.android.R.string.sign_out_finishing)).assertIsDisplayed()
+        }
+        compose.onNodeWithText(text(io.kodera.android.R.string.workspace_tab_profile)).performClick()
+        compose.onNodeWithText(text(io.kodera.android.R.string.workspace_sign_out)).performScrollTo().performClick()
+        assertEquals((blockingWorkspace().snapshot).organisationId, signedOutWorkspace)
+    }
+
+    @Test fun signedOutEntryShowsFinishingAndRetryBeforeSignIn() {
+        var retries = 0
+        compose.setContent { KoderaTheme {
+            io.kodera.android.entry.OrganisationEntryScreen(io.kodera.android.entry.OrganisationEntryState(),
+                {}, {}, {}, {}, {}, signOutFinishing = true, onSignOutRetry = { retries++ })
+        } }
+        val resources = org.robolectric.RuntimeEnvironment.getApplication().resources
+        compose.onNodeWithText(resources.getString(io.kodera.android.R.string.sign_out_finishing)).assertIsDisplayed()
+        compose.onNodeWithText(resources.getString(io.kodera.android.R.string.conversation_retry_send)).performClick()
+        assertEquals(1, retries)
+    }
+
     @Test fun blockingTimerFollowsVirtualClockAndResetsForEveryAttempt() {
         var attempt by mutableLongStateOf(1L)
         var member by mutableStateOf<MemberState>(MemberState.Loading)
