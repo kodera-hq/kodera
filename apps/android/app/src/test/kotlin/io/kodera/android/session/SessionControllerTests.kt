@@ -37,6 +37,7 @@ import io.kodera.android.domain.ChannelRoomState
 import io.kodera.android.client.FreshToken
 import io.kodera.android.client.InMemoryTokenStore
 import io.kodera.android.client.KoderaSignInService
+import io.kodera.android.client.MatrixClientError
 import io.kodera.android.client.MeFailure
 import io.kodera.android.client.MeOutcome
 import io.kodera.android.client.MatrixRoomClient
@@ -2191,10 +2192,9 @@ class SessionControllerTests {
 
         /**
          * Relaunches the controller over the same files. By default the service and vault objects are
-         * reused. Returns once the launch has settled; the session it restored, if any, has
-         * loaded its member and workspace.
+         * reused. Waits for launch and, when entering the foreground, the restored member and workspace.
          */
-        fun restart(freshService: Boolean = false, freshVault: Boolean = false) {
+        fun restart(freshService: Boolean = false, freshVault: Boolean = false, foreground: Boolean = true) {
             drainWorkers()
             controller.close()
             if (freshService) service = KoderaSignInService(configuration, coreStore, browser)
@@ -2202,8 +2202,8 @@ class SessionControllerTests {
             controller = build()
             controller.start()
             runMainUntil("vaulted cold start") { controller.phase !is SessionPhase.Restoring }
-            controller.onForeground()
-            if (controller.phase is SessionPhase.SignedIn) settle() else drainWorkers()
+            if (foreground) controller.onForeground()
+            if (foreground && controller.phase is SessionPhase.SignedIn) settle() else drainWorkers()
         }
 
         fun replaceColdStartController(): SessionController {
@@ -2531,13 +2531,59 @@ class SessionControllerTests {
         }
     }
 
+    @Test fun foregroundRestoresThePreservedSessionAfterRetryingAnotherIssuersRetirement() {
+        VaultedController(memberOf(workspaceA)).use { f ->
+            f.signIn("grant-a")
+            val a = f.binding(workspaceA)
+            val b = f.binding(workspaceOfIssuerB, bindingIssuer = issuerB)
+            assertTrue(f.vault.sealIfActive(f.persisted(a, "syt_a"), a) { true })
+            assertTrue(f.vault.sealIfActive(f.persisted(b, "syt_b"), b) { true })
+            val aGrant = checkNotNull(f.coreStore.load())
+            val aEntry = f.entryFile.readBytes()
+            val aKey = checkNotNull(f.issuerKey())
+            val bEntry = f.entryFileOf(issuerB)
+            val bKey = checkNotNull(f.issuerKey(issuerB))
+            val bTombstone = java.io.File(f.entries, io.kodera.android.client.RustSessionVault.accountName(issuerB) +
+                io.kodera.android.client.RustSessionVault.KEY_TOMBSTONE_SUFFIX)
+            assertTrue(bEntry.isFile)
+            f.unwipedMarker.writeText("v2\n$issuerB\n${workspaceOfIssuerB.id}")
+            f.browser.restoredSubject = vaultSubject
+            f.keys.refuseDestroy = true
+
+            f.restart(freshService = true, freshVault = true, foreground = false)
+            assertEquals(SessionPhase.SignedOut, f.controller.phase)
+            assertEquals(R.string.session_not_wiped, f.controller.notice)
+            assertTrue(f.controller.signOutFinishing)
+            assertTrue(f.unwipedMarker.isFile)
+            assertTrue(bTombstone.isFile)
+            assertSame(bKey, f.issuerKey(issuerB))
+            assertArrayEquals(aGrant, f.coreStore.load())
+
+            f.keys.refuseDestroy = false
+            f.controller.onForeground()
+            f.drainWorkers()
+            assertEquals(SessionPhase.SignedIn(io.kodera.android.client.Session(issuer, "acme-sa")), f.controller.phase)
+            assertNull(f.controller.notice)
+            assertFalse(f.controller.signOutFinishing)
+            assertFalse(f.unwipedMarker.exists())
+            assertFalse(bEntry.exists())
+            assertFalse(bTombstone.exists())
+            assertNull(f.issuerKey(issuerB))
+            assertArrayEquals(aGrant, f.coreStore.load())
+            assertSame(aKey, f.issuerKey())
+            assertArrayEquals(aEntry, f.entryFile.readBytes())
+            assertEquals("syt_a", f.vault.open(a)?.session?.accessToken)
+        }
+    }
+
     @Test fun aReplacementSurvivesRestartWhileAnotherIssuersRetirementIsPending() {
         val revokingA = CountDownLatch(1)
         val revokingB = CountDownLatch(1)
         val release = CountDownLatch(1)
         val world = ExchangeWorld()
+        val retiringWorkspace = workspaceOfIssuerB.copy(id = "01935800-0000-7000-8000-000000000044")
         world.controller(
-            memberOf(workspaceA), memberOf(workspaceOfIssuerB), memberOf(workspaceA), memberOf(workspaceB),
+            memberOf(workspaceA), memberOf(retiringWorkspace), memberOf(workspaceA), memberOf(workspaceB),
             tenants = { id ->
                 if (id == workspaceB.id) io.kodera.android.client.TenantResolution.Tenant(
                     io.kodera.android.client.ResolvedTenant("atelier", exchangeUrl))
@@ -2552,7 +2598,7 @@ class SessionControllerTests {
             },
         ).use { f ->
             val a = f.binding(workspaceA)
-            val b = f.binding(workspaceOfIssuerB, bindingIssuer = issuerB)
+            val b = f.binding(retiringWorkspace, bindingIssuer = issuerB)
             val bEntry = f.entryFileOf(issuerB)
             val oldBEntry: ByteArray
             try {
@@ -2577,7 +2623,8 @@ class SessionControllerTests {
             f.drainWorkers()
             val scopes = f.unwipedMarker.readLines()
             assertEquals("v3", scopes.first())
-            assertEquals(setOf("$issuer\t${workspaceA.id}", "$issuerB\t${workspaceOfIssuerB.id}"), scopes.drop(1).toSet())
+            assertEquals(setOf("$issuer\t${workspaceA.id}", "$issuerB\t${retiringWorkspace.id}"), scopes.drop(1).toSet())
+            assertTrue(world.exchangeRequests.isEmpty())
             val bKey = checkNotNull(f.issuerKey(issuerB))
             val bTombstone = java.io.File(f.entries, io.kodera.android.client.RustSessionVault.accountName(issuerB) +
                 io.kodera.android.client.RustSessionVault.KEY_TOMBSTONE_SUFFIX)
@@ -2608,7 +2655,7 @@ class SessionControllerTests {
             assertTrue(bTombstone.isFile)
             // Model a stop after recording B's tombstone and before unlinking B's entry.
             bEntry.writeBytes(oldBEntry)
-            assertEquals(listOf("v2", issuerB, workspaceOfIssuerB.id), f.unwipedMarker.readLines())
+            assertEquals(listOf("v2", issuerB, retiringWorkspace.id), f.unwipedMarker.readLines())
             f.pushIdFile.writeText("push-device-replacement-a")
             val replacementGrant = checkNotNull(f.coreStore.load())
             val revocations = f.browser.revocations.get()

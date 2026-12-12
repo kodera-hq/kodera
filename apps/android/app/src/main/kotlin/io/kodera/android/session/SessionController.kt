@@ -426,7 +426,12 @@ class SessionController internal constructor(
                 else if (signedOut && notice == R.string.session_not_wiped) notice = null
                 val wasFinishing = signOutFinishing
                 publishSignOutFinishing(complete)
-                if (complete && phase is SessionPhase.SignedIn && (wasFinishing ||
+                if (signedOut && recovery?.localComplete == true && recovery.preserveActiveSession &&
+                    phase == SessionPhase.SignedOut && service != null) {
+                    started = true
+                    phase = SessionPhase.Restoring
+                    workers.execute { restoreSession(service, recovery) }
+                } else if (complete && phase is SessionPhase.SignedIn && (wasFinishing ||
                     (workspaceMessages as? WorkspaceMessagesState.Failed)?.reason?.let { it != MatrixClientError.ACCESS_ENDED } == true)) retryWorkspace()
             }
         }
@@ -703,22 +708,28 @@ class SessionController internal constructor(
                 }
                 MarkerState.ABSENT -> null
             }
-            val session = try { owner.restoreAccepted() } catch (_: Exception) {
-                main.execute { if (!closed) {
-                    started = false
-                    phase = SessionPhase.SignedOut
-                    notice = R.string.session_not_wiped
-                    finishBackgroundMaintenance()
-                } }
-                return@execute
-            }
-            val complete = recovery?.complete ?: replaySignOuts(session, grantDefinitelyAbsent = true, fence = fence)
+            restoreSession(owner, recovery, fence)
+        }
+    }
+
+    /** Continues startup or a successful retry on a worker while the main thread is restoring. */
+    private fun restoreSession(owner: SignInService, recovery: SignOutRecovery?, fence: SessionFence = SessionFence()) {
+        val session = try { owner.restoreAccepted() } catch (_: Exception) {
             main.execute {
                 if (closed || phase != SessionPhase.Restoring) return@execute
-                signOutFinishing = !complete
-                if (session == null) { phase = SessionPhase.SignedOut; finishBackgroundMaintenance() }
-                else if (!enter(session, refreshFirst = true) && !closed && phase == SessionPhase.Restoring) leaveEndedSession()
+                started = false
+                phase = SessionPhase.SignedOut
+                notice = R.string.session_not_wiped
+                finishBackgroundMaintenance()
             }
+            return
+        }
+        val complete = recovery?.complete ?: replaySignOuts(session, grantDefinitelyAbsent = true, fence = fence)
+        main.execute {
+            if (closed || phase != SessionPhase.Restoring) return@execute
+            publishSignOutFinishing(complete)
+            if (session == null) { phase = SessionPhase.SignedOut; finishBackgroundMaintenance() }
+            else if (!enter(session, refreshFirst = true) && !closed && phase == SessionPhase.Restoring) leaveEndedSession()
         }
     }
 
