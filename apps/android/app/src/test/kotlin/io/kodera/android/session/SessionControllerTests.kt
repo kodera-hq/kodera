@@ -2535,8 +2535,14 @@ class SessionControllerTests {
         val revokingA = CountDownLatch(1)
         val revokingB = CountDownLatch(1)
         val release = CountDownLatch(1)
-        VaultedController(
+        val world = ExchangeWorld()
+        world.controller(
             memberOf(workspaceA), memberOf(workspaceOfIssuerB), memberOf(workspaceA), memberOf(workspaceB),
+            tenants = { id ->
+                if (id == workspaceB.id) io.kodera.android.client.TenantResolution.Tenant(
+                    io.kodera.android.client.ResolvedTenant("atelier", exchangeUrl))
+                else io.kodera.android.client.TenantResolution.Unavailable
+            },
             revokePush = { _, id ->
                 when (id) {
                     "push-device-a" -> revokingA.countDown()
@@ -2547,6 +2553,8 @@ class SessionControllerTests {
         ).use { f ->
             val a = f.binding(workspaceA)
             val b = f.binding(workspaceOfIssuerB, bindingIssuer = issuerB)
+            val bEntry = f.entryFileOf(issuerB)
+            val oldBEntry: ByteArray
             try {
                 f.signIn("grant-a")
                 assertTrue(f.vault.sealIfActive(f.persisted(a, "syt_old_a"), a) { true })
@@ -2556,6 +2564,7 @@ class SessionControllerTests {
 
                 f.signInWhileHeld("grant-b", issuerB)
                 assertTrue(f.vault.sealIfActive(f.persisted(b, "syt_old_b"), b) { true })
+                oldBEntry = bEntry.readBytes()
                 f.pushIdFile.writeText("push-device-b")
                 f.controller.signOut()
                 assertTrue(revokingB.await(5, TimeUnit.SECONDS))
@@ -2575,25 +2584,50 @@ class SessionControllerTests {
             assertTrue(bTombstone.isFile)
 
             f.keys.refuseDestroy = false
-            f.controller.reloadMember(); f.settle()
-            assertEquals(MemberState.Loaded("Synthetic Member", "Beta"), f.controller.member)
-            assertNull("the replacement's open retired the old session", f.vault.open(a)?.session)
-            assertTrue(f.vault.sealIfActive(f.persisted(a, "syt_replacement_a"), a) { true })
+            val pendingMarker = java.io.File(f.unwipedMarker.parentFile, f.unwipedMarker.name + ".pending")
+            val replacement = f.binding(workspaceB.copy(slug = "atelier"))
+            assertTrue(pendingMarker.mkdir())
+            try {
+                f.controller.reloadMember(); f.settle()
+                assertEquals(MemberState.Loaded("Synthetic Member", "Beta"), f.controller.member)
+                assertNull("the replacement's open retired the old session", f.vault.open(a)?.session)
+                assertEquals(WorkspaceMessagesState.Failed(MatrixClientError.SIGNED_OUT), f.controller.workspaceMessages)
+                assertEquals(1, world.exchangeRequests.size)
+                assertEquals(listOf("Bearer syt_exchanged_1"), world.logouts.filter { it.contains("syt_exchanged") })
+                assertNull("the refused replacement was never sealed", f.vault.open(replacement)?.session)
+                assertEquals(scopes, f.unwipedMarker.readLines())
+            } finally {
+                assertTrue(pendingMarker.delete())
+            }
+            f.controller.retryWorkspace(); f.settle()
+            assertEquals(WorkspaceMessagesState.Synced, f.controller.workspaceMessages)
+            assertEquals("syt_exchanged_2", f.vault.open(replacement)?.session?.accessToken)
             val replacementKey = checkNotNull(f.issuerKey())
             val replacementEntry = f.entryFile.readBytes()
             assertSame(bKey, f.issuerKey(issuerB))
             assertTrue(bTombstone.isFile)
-            val remainingScopes = f.unwipedMarker.readLines()
+            // Model a stop after recording B's tombstone and before unlinking B's entry.
+            bEntry.writeBytes(oldBEntry)
+            assertEquals(listOf("v2", issuerB, workspaceOfIssuerB.id), f.unwipedMarker.readLines())
+            f.pushIdFile.writeText("push-device-replacement-a")
+            val replacementGrant = checkNotNull(f.coreStore.load())
+            val revocations = f.browser.revocations.get()
+            f.browser.restoredSubject = vaultSubject
+            f.browser.refreshAnswer = { _, _ -> throw BackendException(BackendFailure.UNAVAILABLE) }
 
             f.restart(freshService = true, freshVault = true)
+            assertEquals(SessionPhase.SignedIn(io.kodera.android.client.Session(issuer, "acme-sa")), f.controller.phase)
+            assertArrayEquals(replacementGrant, f.coreStore.load())
+            assertEquals(revocations, f.browser.revocations.get())
+            assertEquals("push-device-replacement-a", f.pushIdFile.readText())
+            assertNull(f.controller.notice)
             assertFalse(f.unwipedMarker.exists())
             assertNull(f.issuerKey(issuerB))
-            assertFalse(f.entryFileOf(issuerB).exists())
+            assertFalse(bEntry.exists())
             assertFalse(bTombstone.exists())
             assertSame(replacementKey, f.issuerKey())
             assertArrayEquals(replacementEntry, f.entryFile.readBytes())
-            assertEquals("syt_replacement_a", f.vault.open(a)?.session?.accessToken)
-            assertEquals(listOf("v2", issuerB, workspaceOfIssuerB.id), remainingScopes)
+            assertEquals("syt_exchanged_2", f.vault.open(replacement)?.session?.accessToken)
         }
     }
 

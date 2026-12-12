@@ -3059,7 +3059,9 @@ class MatrixChannelConversationTransport private constructor(
             return established
         } finally {
             // A later poll must read Core again before sending another identity token.
-            if (established == null) synchronized(stateLock) { exchangeBinding = null }
+            if (established == null) synchronized(stateLock) {
+                if (exchangeBinding?.exchange != null) exchangeBinding = null
+            }
         }
     }
 

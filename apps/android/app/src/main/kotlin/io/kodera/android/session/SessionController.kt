@@ -375,12 +375,14 @@ class SessionController internal constructor(
     }
 
     private fun replaySignOuts(owner: AcceptedOwner? = generation, grantDefinitelyAbsent: Boolean = false,
-        fence: SessionFence = SessionFence(), issuerFilter: String? = null, waitForRetry: Boolean = true): Boolean = try {
+        fence: SessionFence = SessionFence(), issuerFilter: String? = null, waitForRetry: Boolean = true,
+        excludedIssuer: String? = null): Boolean = try {
         val store = signOutIntents
         val owners = (pendingSignOutOwners.filterValues { it }.keys + listOfNotNull(owner)).distinct().filter { !it.isRetired }
         val grants = owners.mapNotNull(::signOutGrant).associateBy { it.issuer to it.subject }
         val unidentifiedIssuers = owners.filter { it.authenticatedSubject() == null }.map { it.session.issuer }.toSet()
         for (binding in store?.pending(issuerFilter).orEmpty().map { it.issuer to it.subject }.distinct()) {
+            if (binding.first == excludedIssuer) continue
             val grant = grants[binding]
             store?.replay(binding.first, grant, waitForRetry = waitForRetry,
                 grantDefinitelyAbsent = grantDefinitelyAbsent && grant == null && binding.first !in unidentifiedIssuers, subject = binding.second, fence = fence)
@@ -672,7 +674,7 @@ class SessionController internal constructor(
             return
         }
         workers.execute {
-            when (effectiveMarkerState()) {
+            val recovery = when (effectiveMarkerState()) {
                 MarkerState.UNAVAILABLE -> {
                     main.execute {
                         if (closed || phase != SessionPhase.Restoring) return@execute
@@ -685,18 +687,21 @@ class SessionController internal constructor(
                     return@execute
                 }
                 MarkerState.PRESENT -> {
-                    val recovery = recoverInterruptedSignOut(fence) ?: SignOutRecovery(true, true)
-                    main.execute {
-                        if (closed || phase != SessionPhase.Restoring) return@execute
-                        if (!recovery.localComplete) started = false
-                        publishSignOutFinishing(recovery.complete)
-                        phase = SessionPhase.SignedOut
-                        notice = if (recovery.localComplete) null else R.string.session_not_wiped
-                        finishBackgroundMaintenance()
+                    val recovered = recoverInterruptedSignOut(fence)
+                    if (recovered != null && (!recovered.localComplete || !recovered.preserveActiveSession)) {
+                        main.execute {
+                            if (closed || phase != SessionPhase.Restoring) return@execute
+                            if (!recovered.localComplete) started = false
+                            publishSignOutFinishing(recovered.complete)
+                            phase = SessionPhase.SignedOut
+                            notice = if (recovered.localComplete) null else R.string.session_not_wiped
+                            finishBackgroundMaintenance()
+                        }
+                        return@execute
                     }
-                    return@execute
+                    recovered
                 }
-                MarkerState.ABSENT -> Unit
+                MarkerState.ABSENT -> null
             }
             val session = try { owner.restoreAccepted() } catch (_: Exception) {
                 main.execute { if (!closed) {
@@ -707,7 +712,7 @@ class SessionController internal constructor(
                 } }
                 return@execute
             }
-            val complete = replaySignOuts(session, grantDefinitelyAbsent = true, fence = fence)
+            val complete = recovery?.complete ?: replaySignOuts(session, grantDefinitelyAbsent = true, fence = fence)
             main.execute {
                 if (closed || phase != SessionPhase.Restoring) return@execute
                 signOutFinishing = !complete
@@ -2132,10 +2137,8 @@ class SessionController internal constructor(
             },
             saveVault = { _, _, bytes ->
                 if (vault == null || binding == null) isActive()
-                else try {
+                else sealAfterRetirements(vault, binding) {
                     sealIntoVault(vault, bytes, binding, isActive, vaultReadFailed)
-                } finally {
-                    settleDrainedRetirements(vault)
                 }
             },
             onSessionEstablished = { established ->
@@ -2251,8 +2254,7 @@ class SessionController internal constructor(
                         } finally { settleDrainedRetirements(vault) }
                     },
                     saveVault = { bytes ->
-                        try { sealIntoVault(vault, bytes, binding, isActive, vaultReadFailed) }
-                        finally { settleDrainedRetirements(vault) }
+                        sealAfterRetirements(vault, binding) { sealIntoVault(vault, bytes, binding, isActive, vaultReadFailed) }
                     },
                     renewalDue = { held ->
                         vault.open(binding, isActive)?.session?.let { record ->
@@ -2261,7 +2263,9 @@ class SessionController internal constructor(
                         } == true
                     },
                     saveExchangedVault = { bytes ->
-                        vault.sealExchangedIfActive(bytes, binding, isActive).also { saved ->
+                        sealAfterRetirements(vault, binding) {
+                            vault.sealExchangedIfActive(bytes, binding, isActive)
+                        }.also { saved ->
                             if (saved) signOutIntents?.admissions(issuer)?.filter { it.subject == subject && it.serverName == serverName }
                                 ?.forEach { signOutIntents.forgetAdmission(it) }
                         }
@@ -2733,18 +2737,34 @@ class SessionController internal constructor(
     }
 
     /**
-     * Called after an open or seal releases the vault. Remove completed scopes before a restart can
+     * Called after an operation releases the vault. Remove completed scopes before a restart can
      * wipe a replacement session. Never called with the vault's lock held.
      */
-    private fun settleDrainedRetirements(vault: RustSessionVault) {
+    private fun settleDrainedRetirements(vault: RustSessionVault): Boolean =
+        synchronized(vaultStateLock) { settleDrainedRetirementsLocked(vault) }
+
+    /** The marker check and seal share the lock with recovery and marker writes. */
+    private fun sealAfterRetirements(vault: RustSessionVault, binding: SessionVaultBinding, seal: () -> Boolean): Boolean =
         synchronized(vaultStateLock) {
-            if (pendingMarkerRetirements.isEmpty() && !markerCleanupPending) return
-            settleDrainedRetirementsLocked(vault)
+            if (!settleDrainedRetirementsLocked(vault)) return@synchronized false
+            val dir = sessionStateDir
+            if (dir != null) {
+                val scopes = try {
+                    if (java.nio.file.Files.notExists(SessionStorage.unwipedMarkerFile(dir).toPath())) emptyMap()
+                    else readRecoveryMarkerLocked()
+                } catch (_: TokenStoreException) {
+                    return@synchronized false
+                } catch (_: SecurityException) {
+                    return@synchronized false
+                }
+                if (scopes.containsKey(null) || scopes.containsKey(binding.issuer)) return@synchronized false
+            }
+            seal()
         }
-    }
 
     /** Callers hold [vaultStateLock]. */
-    private fun settleDrainedRetirementsLocked(vault: RustSessionVault?): Boolean {
+    private fun settleDrainedRetirementsLocked(vault: RustSessionVault?, afterWipe: Boolean = false): Boolean {
+        if (!afterWipe && pendingMarkerRetirements.isEmpty() && !markerCleanupPending) return true
         val drained = pendingMarkerRetirements.filter { vault?.isPending(it) == false }
         pendingMarkerRetirements.removeAll(drained)
         if (pendingMarkerRetirements.isEmpty() && !globalWipeFailed && !grantRemovalPending) {
@@ -3018,7 +3038,7 @@ class SessionController internal constructor(
                 pendingMarkerRetirements.clear()
                 markerCleanupPending = false
             }
-            settleDrainedRetirementsLocked(vault)
+            settleDrainedRetirementsLocked(vault, afterWipe = true)
         } else {
             markerCleanupPending = false
             if (retirement != null && identifiersCleared) pendingMarkerRetirements += retirement
@@ -3054,7 +3074,11 @@ class SessionController internal constructor(
         }
     }
 
-    private class SignOutRecovery(val localComplete: Boolean, val complete: Boolean = false)
+    private class SignOutRecovery(
+        val localComplete: Boolean,
+        val complete: Boolean = false,
+        val preserveActiveSession: Boolean = false,
+    )
 
     private fun recoverInterruptedSignOut(fence: SessionFence = SessionFence()): SignOutRecovery? {
         when (effectiveMarkerState()) {
@@ -3063,20 +3087,33 @@ class SessionController internal constructor(
             MarkerState.PRESENT -> Unit
         }
         val recoveryService = service ?: return SignOutRecovery(false)
-        grantRemovalPending = true
+        val detached = pendingSignOutOwners.keys.firstOrNull { !it.isRetired }
         val accepted = try {
-            pendingSignOutOwners.keys.firstOrNull { !it.isRetired } ?: recoveryService.restoreAcceptedForSignOut()
+            detached ?: recoveryService.restoreAcceptedForSignOut()
         } catch (_: TokenStoreException) {
             return SignOutRecovery(false)
         }
-        if (accepted != null) pendingSignOutOwners[accepted] = false
-        // A captured retirement already carries the issuer and local identifier cleanup.
-        val retry = retryVaultSignOut
-        if (retry != null) {
-            if (!retry()) return SignOutRecovery(false)
-            retryVaultSignOut = null
-        } else if (!wipeVaultBlocking(clearPushDeviceId = true)) {
-            return SignOutRecovery(false)
+        val preserveActiveSession = synchronized(vaultStateLock) {
+            val scopes = try { readRecoveryMarkerLocked() } catch (_: TokenStoreException) { return SignOutRecovery(false) }
+            val grantRetired = detached != null || scopes.containsKey(null) || scopes.isEmpty() ||
+                (accepted != null && scopes.containsKey(accepted.session.issuer))
+            val preserve = accepted != null && !grantRetired
+            grantRemovalPending = !preserve
+            if (accepted != null && grantRetired) pendingSignOutOwners[accepted] = false
+            // A captured retirement already carries the issuer and local identifier cleanup.
+            val retry = retryVaultSignOut
+            if (retry != null && !preserve) {
+                if (!retry()) return SignOutRecovery(false)
+                retryVaultSignOut = null
+            } else if (!wipeVaultBlocking(clearPushDeviceId = !preserve)) {
+                return SignOutRecovery(false)
+            }
+            preserve
+        }
+        if (preserveActiveSession) {
+            val complete = replaySignOuts(null, grantDefinitelyAbsent = true, fence = fence, waitForRetry = false,
+                excludedIssuer = checkNotNull(accepted).session.issuer)
+            return SignOutRecovery(true, complete, preserveActiveSession = true)
         }
         // Keep a readable grant available across another restart until device revocations finish.
         if (accepted != null && !replaySignOuts(accepted, grantDefinitelyAbsent = true, fence = fence,

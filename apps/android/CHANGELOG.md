@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Keep your sign-in and saved message access when the app restarts to finish signing out of a different account. Wait for sign-out to finish saving its progress before keeping new message access. Use Retry to check whether messages have become available.
+
 - Keep saved message access when the app restarts while another sign-out is still finishing. Pick up connection changes when messages reopen after an interruption.
 
 - Finish an interrupted sign-out without affecting another sign-in. If the service changes where messages connect, open them using the current connection details.

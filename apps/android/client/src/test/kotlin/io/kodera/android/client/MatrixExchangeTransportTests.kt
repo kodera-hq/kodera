@@ -499,7 +499,7 @@ class MatrixExchangeTransportTests {
         }
     }
 
-    /** After a failure with no URL, the next poll can use a URL Core has since advertised. */
+    /** A tenant read with no URL is read again on the member's Retry, so a URL Core advertised since is used. */
     @Test fun retryRereadsATenantThatHadNoUrl() {
         Fixture(mutableListOf(MatrixExchangeOutcome.Issued(session("syt-1"))), advertised = false).use { f ->
             var reads = 0
@@ -516,10 +516,10 @@ class MatrixExchangeTransportTests {
                 exchange = MatrixExchangeMode(resolve = { reads++; f.binding }, fallbackAvailable = { false }),
             )
             assertEquals(MatrixClientError.MESSAGES_UNAVAILABLE, f.failure { transport.syncWorkspace() })
-            assertEquals(1, reads)
-            assertTrue(f.reasons.isEmpty())
             f.advertised = true
-            assertEquals("s-syt-1", transport.syncWorkspace())
+            assertEquals("a poll keeps what it read", MatrixClientError.MESSAGES_UNAVAILABLE, f.failure { transport.syncWorkspace() })
+            assertEquals(1, reads)
+            assertEquals("s-syt-1", transport.asMemberAction { transport.syncWorkspace() })
             assertEquals(2, reads)
             assertEquals(listOf(MatrixExchangeReason.NO_SESSION), f.reasons.toList())
             transport.close()
