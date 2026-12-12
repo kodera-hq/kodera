@@ -99,9 +99,37 @@ final class ChannelConversationModel: ObservableObject {
     @Published private(set) var loadFailed = false
     /// The channel loaded, then a live update failed. Messages stay; updates retry with a growing pause.
     @Published private(set) var connectionLost = false
+    /// Why the last load or update failed, for the exchange's own notices. Cleared by the next success.
+    @Published private(set) var lastFailure: MatrixClientFailure?
+    /// The exchange's notices (`AppSessionModel.messagesNoticeKey`), given only while the exchange is on:
+    /// switched off, every failure keeps today's copy.
+    private let exchangeNoticeKey: ((MatrixClientFailure) -> String?)?
+    /// This homeserver ended the member's access (exchange `403`): terminal for the channel. Nothing runs by
+    /// itself any more (no poll, no return-to-app load); only the member's own Try again asks again. The Core
+    /// session, its realm grant and other homeservers are untouched (SRV-ADR-0027, `403`).
+    @Published private(set) var accessEnded = false
 
     /// What the timeline shows in place of, or above, the messages.
     enum TimelinePlaceholder: Equatable { case loading, failed, empty }
+
+    /// What a failed first load says, and the one action it offers.
+    struct LoadNotice: Equatable {
+        /// `nil` when the action says it all ("Open messages").
+        let textKey: String?
+        let actionKey: String
+
+        static let generic = LoadNotice(textKey: "conversation.load_failed", actionKey: "conversation.load_retry")
+    }
+
+    /// With the exchange on: "You no longer have access to this workspace", "Messages are not available yet"
+    /// or "Try again in a moment" with Try again, or "Open messages" where the sign-in sheet may stand in.
+    /// Switched off: today's "Couldn't load messages" with Try again.
+    var loadNotice: LoadNotice {
+        guard let exchangeNoticeKey, let lastFailure else { return .generic }
+        if lastFailure == .interactionRequired { return LoadNotice(textKey: nil, actionKey: "messages.open") }
+        guard let key = exchangeNoticeKey(lastFailure) else { return .generic }
+        return LoadNotice(textKey: key, actionKey: "conversation.load_retry")
+    }
 
     var timelinePlaceholder: TimelinePlaceholder? {
         if roomId == nil { return loadFailed ? .failed : .loading }
@@ -113,9 +141,28 @@ final class ChannelConversationModel: ObservableObject {
     /// the timeline instead, and a failed send through its own message row.
     var channelStatusKey: String? {
         guard roomId != nil else { return nil }
+        // Lost access is terminal: it is said before the channel's confidentiality, whatever that is.
+        if connectionLost, accessEnded, let key = exchangeNoticeKey?(.accessEnded) { return key }
         if isConfidential != false { return "conversation.status_secure_transport_required" }
-        if connectionLost { return "conversation.status_connection_lost" }
+        if connectionLost {
+            return lastFailure.flatMap { exchangeNoticeKey?($0) } ?? "conversation.status_connection_lost"
+        }
         return plaintextAllowed ? nil : "conversation.status_secure_transport_required"
+    }
+
+    /// The action under a loaded channel's status line: "Open messages" where the sign-in sheet may stand in
+    /// for an unavailable exchange (the exchange on, the platform's fallback available), else nothing (the
+    /// header's refresh button stays the way to try again).
+    var channelStatusActionKey: String? {
+        guard roomId != nil, connectionLost, exchangeNoticeKey != nil, lastFailure == .interactionRequired else { return nil }
+        return "messages.open"
+    }
+
+    /// What VoiceOver announces when a loaded channel's update fails: the notice the status line now shows,
+    /// or the action it offers when that action is the way on. `nil` while nothing failed.
+    var connectionAnnouncementKey: String? {
+        guard roomId != nil, connectionLost else { return nil }
+        return channelStatusActionKey ?? channelStatusKey
     }
 
     var isSyncLoopRunning: Bool { syncLoopTask != nil }
@@ -140,8 +187,10 @@ final class ChannelConversationModel: ObservableObject {
         announce: @escaping @MainActor (String) -> Void = ChannelConversationModel.postAnnouncement,
         onAuthenticatedSync: @escaping (String, MatrixSyncBatch) -> Void = { _, _ in },
         onTransportFailure: @escaping (MatrixClientFailure) -> Void = { _ in },
-        onSecurityBoundaryChanged: @escaping () -> Void = {}
+        onSecurityBoundaryChanged: @escaping () -> Void = {},
+        exchangeNoticeKey: ((MatrixClientFailure) -> String?)? = nil
     ) {
+        self.exchangeNoticeKey = exchangeNoticeKey
         self.onAuthenticatedSync = onAuthenticatedSync
         self.onTransportFailure = onTransportFailure
         self.onSecurityBoundaryChanged = onSecurityBoundaryChanged
@@ -290,8 +339,11 @@ final class ChannelConversationModel: ObservableObject {
         if active { startSyncLoop() } else { stopSyncLoop() }
     }
 
-    func startSyncLoop() {
-        guard isForeground, !fence.isInvalidated else { return }
+    /// `memberTapped`: started by the member's own Try again, "Open messages" or refresh. Only that loop's
+    /// first load may let the sign-in sheet stand in for an unavailable exchange, and only it may ask a
+    /// homeserver that ended the member's access again.
+    func startSyncLoop(memberTapped: Bool = false) {
+        guard isForeground, !fence.isInvalidated, memberTapped || !accessEnded else { return }
         // A stop that was waiting for the first load to finish is withdrawn: that loop carries on.
         syncLoopStopRequested = false
         guard syncLoopTask == nil else { return }
@@ -299,7 +351,7 @@ final class ChannelConversationModel: ObservableObject {
         let generation = syncLoopGeneration
         let id = UUID()
         let task = Task { [weak self] in
-            await self?.runSyncLoop(generation: generation)
+            await self?.runSyncLoop(generation: generation, memberTapped: memberTapped)
             self?.runningTasks.removeValue(forKey: id)
             guard let self, self.syncLoopGeneration == generation else { return }
             self.syncLoopTask = nil
@@ -308,19 +360,20 @@ final class ChannelConversationModel: ObservableObject {
         runningTasks[id] = task
     }
 
-    private func runSyncLoop(generation: Int) async {
-        // A loop cancelled before it started must not load anything: its replacement does.
+    private func runSyncLoop(generation: Int, memberTapped: Bool) async {
+        // A loop cancelled before it started must not load anything: its replacement does. The member's tap goes
+        // with this loop's first load and is spent by it, whatever that load comes to.
         guard !Task.isCancelled, syncLoopGeneration == generation, !fence.isInvalidated, isForeground else { return }
         if roomId == nil {
             firstLoadGeneration = generation
-            let loaded = await bootstrap()
+            let loaded = await bootstrap(allowsInteractiveFallback: memberTapped)
             if firstLoadGeneration == generation { firstLoadGeneration = nil }
             // A channel that could not be loaded waits for "Try again" or the next return to the app:
             // retrying on its own would reopen the sign-in sheet again and again.
             guard loaded else { return }
         } else {
             // Opening the channel, coming back to the app or "Try again": the sign-in sheet may open here.
-            await refreshSync(allowsSignInPrompt: true)
+            await refreshSync(allowsSignInPrompt: true, allowsInteractiveFallback: memberTapped)
         }
         guard transport != nil else { return }
         while !isPollingStopped(generation) {
@@ -331,8 +384,10 @@ final class ChannelConversationModel: ObservableObject {
         }
     }
 
+    /// Polling also stops for good once the homeserver ended the member's access: it never retries by itself.
     private func isPollingStopped(_ generation: Int) -> Bool {
         Task.isCancelled || fence.isInvalidated || syncLoopStopRequested || syncLoopGeneration != generation
+            || accessEnded
     }
 
     /// 4 s, then 8, 16, 32 and at most 60 s while updates keep failing.
@@ -353,8 +408,8 @@ final class ChannelConversationModel: ObservableObject {
         syncLoopTask = nil
     }
 
-    /// "Try again" and the header refresh: the member asks, so the sign-in sheet may open. Never starts a second
-    /// load while one is in flight or about to start.
+    /// "Try again", "Open messages" and the header refresh: the member asks, so the sign-in sheet may open.
+    /// Never starts a second load while one is in flight or about to start.
     func reload() {
         guard !fence.isInvalidated, isForeground, !isSyncing else { return }
         // A first load that is about to start reports by itself.
@@ -364,12 +419,13 @@ final class ChannelConversationModel: ObservableObject {
         syncLoopTask = nil
         consecutiveRefreshFailures = 0
         if roomId == nil { loadFailed = false }
-        startSyncLoop()
+        startSyncLoop(memberTapped: true)
     }
 
     /// Loads the channel. Returns whether it loaded; a load already in flight is not repeated.
+    /// `allowsInteractiveFallback` is this load's alone: the member's tap that started it.
     @discardableResult
-    func bootstrap() async -> Bool {
+    func bootstrap(allowsInteractiveFallback: Bool = false) async -> Bool {
         guard !fence.isInvalidated, isForeground, !isSyncing else { return false }
         guard let transport else {
             loadFailed = true
@@ -381,7 +437,8 @@ final class ChannelConversationModel: ObservableObject {
         do {
             let bootstrapped = try await transport.bootstrapRoom(
                 organisationId: scope.organisationId,
-                channelId: scope.channelId
+                channelId: scope.channelId,
+                allowsInteractiveFallback: allowsInteractiveFallback
             )
             guard !fence.isInvalidated, !Task.isCancelled else { return false }
             if reducer.ownUserId != transport.ownUserId {
@@ -411,11 +468,15 @@ final class ChannelConversationModel: ObservableObject {
                 }
             }
             connectionLost = false
+            lastFailure = nil
+            accessEnded = false
             consecutiveRefreshFailures = 0
             return true
         } catch {
             guard !fence.isInvalidated, !Task.isCancelled else { return false }
             onTransportFailure(error)
+            lastFailure = error
+            if error == .accessEnded { accessEnded = true }
             loadFailed = true
             return false
         }
@@ -424,7 +485,7 @@ final class ChannelConversationModel: ObservableObject {
     /// One live update of a loaded channel. Returns whether it succeeded; an update or load already in flight
     /// is not repeated, and a channel that never loaded is left to its loop.
     @discardableResult
-    func refreshSync(allowsSignInPrompt: Bool = false) async -> Bool {
+    func refreshSync(allowsSignInPrompt: Bool = false, allowsInteractiveFallback: Bool = false) async -> Bool {
         guard !fence.isInvalidated, isForeground, !isSyncing,
               let transport, let currentRoomId = roomId else { return false }
         isSyncing = true
@@ -433,7 +494,8 @@ final class ChannelConversationModel: ObservableObject {
             let batch = try await transport.syncRoom(
                 roomId: currentRoomId,
                 since: requiresFullSync ? nil : sinceToken,
-                allowsSignInPrompt: allowsSignInPrompt
+                allowsSignInPrompt: allowsSignInPrompt,
+                allowsInteractiveFallback: allowsSignInPrompt && allowsInteractiveFallback
             )
             guard !fence.isInvalidated, !Task.isCancelled else { return false }
             onAuthenticatedSync(currentRoomId, batch)
@@ -451,8 +513,10 @@ final class ChannelConversationModel: ObservableObject {
                             limit: MatrixRoomClient.syncTimelineLimit,
                             allowsSignInPrompt: allowsSignInPrompt
                         )
-                    } catch let failure where failure == .unauthorized {
-                        // The session could not be renewed: the update failed, as a refused sync does.
+                    } catch let failure where failure == .unauthorized || failure == .accessEnded
+                                || failure == .interactionRequired {
+                        // The session could not be renewed, this homeserver ended the member's access, or only
+                        // the member's tap can renew it: the update failed, as a refused sync does, and says why.
                         throw failure
                     } catch {
                         guard !fence.isInvalidated, !Task.isCancelled else { return false }
@@ -472,11 +536,19 @@ final class ChannelConversationModel: ObservableObject {
                 }
             }
             connectionLost = false
+            lastFailure = nil
+            accessEnded = false
             consecutiveRefreshFailures = 0
             return true
         } catch {
             guard !fence.isInvalidated, !Task.isCancelled else { return false }
             onTransportFailure(error)
+            // A poll cannot open the sheet and reports `.unauthorized`: "Open messages" stays offered until an
+            // update succeeds or fails for another reason.
+            if !(error == .unauthorized && !allowsSignInPrompt && lastFailure == .interactionRequired) {
+                lastFailure = error
+            }
+            if error == .accessEnded { accessEnded = true }
             plaintextAllowed = false
             requiresFullSync = true
             connectionLost = true
@@ -710,6 +782,8 @@ final class ChannelConversationModel: ObservableObject {
         sinceToken = nil
         loadFailed = false
         connectionLost = false
+        lastFailure = nil
+        accessEnded = false
         consecutiveRefreshFailures = 0
     }
 
@@ -946,10 +1020,10 @@ struct ChannelConversationView: View {
         .onChange(of: model.timelinePlaceholder) { placeholder in
             announceTimelineState(placeholder)
         }
-        .onChange(of: model.connectionLost) { lost in
-            guard lost else { return }
-            UIAccessibility.post(notification: .announcement,
-                                 argument: NSLocalizedString("conversation.status_connection_lost", comment: ""))
+        // The exact notice the status line shows (or its "Open messages"), never a fixed connection-loss text.
+        .onChange(of: model.connectionAnnouncementKey) { key in
+            guard let key else { return }
+            UIAccessibility.post(notification: .announcement, argument: NSLocalizedString(key, comment: ""))
         }
         .onChange(of: selectedPhotos) { newItems in
             guard !newItems.isEmpty else { return }
@@ -988,6 +1062,20 @@ struct ChannelConversationView: View {
                             .font(NativeTypography.caption)
                             .foregroundStyle(palette.ink3)
                             .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if let actionKey = model.channelStatusActionKey {
+                        // "Open messages" on a loaded channel: the member's own tap, as on a failed first load.
+                        Button {
+                            model.reload()
+                        } label: {
+                            Text(LocalizedStringKey(actionKey))
+                                .font(NativeTypography.emphasis)
+                                .foregroundStyle(palette.accentInk)
+                                .frame(minHeight: KoderaTokens.Space.s12)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.bordered)
+                        .disabled(model.isSyncing)
                     }
                 }
 
@@ -1099,28 +1187,21 @@ struct ChannelConversationView: View {
                 .accessibilityLabel(Text("conversation.status_connecting"))
                 .accessibilityFocused($focusedTimelineState, equals: .loading)
         case .failed:
+            let notice = model.loadNotice
             VStack(spacing: KoderaTokens.Space.s3) {
-                Text("conversation.load_failed")
-                    .font(NativeTypography.body)
-                    .foregroundStyle(palette.ink2)
-                    .multilineTextAlignment(.center)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .accessibilityFocused($focusedTimelineState, equals: .failed)
-                Button {
-                    retryRequested = true
-                    model.reload()
-                } label: {
-                    // accentInk, not the action tint: action on surface is under 4.5:1 in the dark palettes.
-                    Text("conversation.load_retry")
-                        .font(NativeTypography.emphasis)
-                        .foregroundStyle(palette.accentInk)
+                if let textKey = notice.textKey {
+                    Text(LocalizedStringKey(textKey))
+                        .font(NativeTypography.body)
+                        .foregroundStyle(palette.ink2)
                         .multilineTextAlignment(.center)
-                        .frame(minWidth: KoderaTokens.Space.s12, minHeight: KoderaTokens.Space.s12)
-                        .padding(.horizontal, KoderaTokens.Space.s4)
-                        .contentShape(Rectangle())
+                        .fixedSize(horizontal: false, vertical: true)
+                        .accessibilityFocused($focusedTimelineState, equals: .failed)
+                    loadActionButton(notice)
+                } else {
+                    // "Open messages" alone: VoiceOver lands on the action itself.
+                    loadActionButton(notice)
+                        .accessibilityFocused($focusedTimelineState, equals: .failed)
                 }
-                .buttonStyle(.bordered)
-                .disabled(model.isSyncing)
             }
             .padding(.vertical, KoderaTokens.Space.s8)
             .frame(maxWidth: .infinity, alignment: .center)
@@ -1136,13 +1217,34 @@ struct ChannelConversationView: View {
         }
     }
 
+    /// Try again, or "Open messages": either is the member's own tap, the only way the sign-in sheet may stand
+    /// in for an unavailable exchange.
+    private func loadActionButton(_ notice: ChannelConversationModel.LoadNotice) -> some View {
+        Button {
+            retryRequested = true
+            model.reload()
+        } label: {
+            // accentInk, not the action tint: action on surface is under 4.5:1 in the dark palettes.
+            Text(LocalizedStringKey(notice.actionKey))
+                .font(NativeTypography.emphasis)
+                .foregroundStyle(palette.accentInk)
+                .multilineTextAlignment(.center)
+                .frame(minWidth: KoderaTokens.Space.s12, minHeight: KoderaTokens.Space.s12)
+                .padding(.horizontal, KoderaTokens.Space.s4)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.bordered)
+        .disabled(model.isSyncing)
+    }
+
     private func announceTimelineState(_ placeholder: ChannelConversationModel.TimelinePlaceholder?) {
         let update = Self.timelineAccessibilityUpdate(for: placeholder, afterRetry: retryRequested)
         retryRequested = update.retryStillPending
         if let focus = update.focus { focusedTimelineState = focus }
         if update.announcesFailure {
+            let notice = model.loadNotice
             UIAccessibility.post(notification: .announcement,
-                                 argument: NSLocalizedString("conversation.load_failed", comment: ""))
+                                 argument: NSLocalizedString(notice.textKey ?? notice.actionKey, comment: ""))
         }
     }
 

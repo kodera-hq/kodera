@@ -283,6 +283,20 @@ public actor KoderaSignInService: SignInService {
     }
 
     public func accessToken(forceRefresh: Bool) async throws(AccessTokenFailure) -> AccessToken {
+        let (fresh, session) = try await refreshed(forceRefresh: forceRefresh)
+        return AccessToken(value: fresh.accessToken, session: session)
+    }
+
+    /// The ID token of a forced refresh, for one Matrix session exchange. Each call refreshes again, and the
+    /// token is taken once (IO1): it is never handed to a second call. `.unavailable` when the provider
+    /// returned no new ID token.
+    public func exchangeIDToken() async throws(AccessTokenFailure) -> String {
+        let (fresh, _) = try await refreshed(forceRefresh: true)
+        guard let idToken = fresh.takeIDToken() else { throw .unavailable }
+        return idToken
+    }
+
+    private func refreshed(forceRefresh: Bool) async throws(AccessTokenFailure) -> (FreshToken, UInt64) {
         await acquire()
         defer { release() }
         guard let grant else { throw .signedOut }
@@ -307,7 +321,7 @@ public actor KoderaSignInService: SignInService {
             self.grant = fresh.grant
         }
         // A rotation does not bump the generation: the token is this session's, whatever grant it came from.
-        return AccessToken(value: fresh.accessToken, session: started)
+        return (fresh, started)
     }
 
     /// Core refused a freshly refreshed token: the session that served it ends on this device only. The

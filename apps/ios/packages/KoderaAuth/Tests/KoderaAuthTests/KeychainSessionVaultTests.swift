@@ -162,6 +162,96 @@ final class KeychainSessionVaultTests: XCTestCase {
         }
     }
 
+    func testAStrictOpenThrowsForAnUnreadableRowAndLeavesItsBytesAlone() throws {
+        let scope = try binding()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
+        XCTAssertTrue(try vault.sealIfActive(payload(scope), binding: scope) { true })
+        XCTAssertEqual(try vault.open(scope, allowUnreadableSession: false).session?.accessToken, "fixture-access")
+        let name = KeychainSessionVault.accountName(scope.issuer), store = vault.item(name)
+        let key = try XCTUnwrap(vault.item("key-" + name).load())
+        var entry = try IssuerVaultEntry.decode(XCTUnwrap(store.load()))
+        var tampered = try XCTUnwrap(entry.sessions[scope.account])
+        tampered[tampered.count - 1] ^= 1
+        // Authenticated, but not a session record.
+        let invalidJSON = try Kdv2SessionVaultCodec.seal(Data("invalid".utf8), issuer: scope.issuer, account: scope.account, key: key)
+        for unreadable in [tampered, invalidJSON] {
+            try entry.insert(unreadable, for: scope.account)
+            try store.save(entry.encoded())
+            let stored = try XCTUnwrap(store.load())
+            XCTAssertThrowsError(try vault.open(scope, allowUnreadableSession: false))
+            XCTAssertEqual(try store.load(), stored, "a strict read never touches the row")
+            // The default keeps reading it as an empty slot.
+            XCTAssertNil(try vault.open(scope).session)
+            XCTAssertEqual(try store.load(), stored)
+        }
+    }
+
+    func testAStrictOpenOfAnEntryWithoutInstallationIdMintsNothingBeforeItThrows() throws {
+        let scope = try binding()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
+        let name = KeychainSessionVault.accountName(scope.issuer), store = vault.item(name), keyItem = vault.item("key-" + name)
+        let key = Data(repeating: 7, count: 32)
+        try keyItem.save(key)
+        let invalidJSON = try Kdv2SessionVaultCodec.seal(Data("invalid".utf8), issuer: scope.issuer, account: scope.account, key: key)
+        var tampered = try Kdv2SessionVaultCodec.seal(MatrixSessionRecord(role: .app, homeserverOrigin: "https://a.example.test",
+            deviceId: "DEV", accessToken: "old", refreshToken: nil, issuedAtMs: 1, pusherIds: []).encoded(),
+            issuer: scope.issuer, account: scope.account, key: key)
+        tampered[tampered.count - 1] ^= 1
+        for unreadable in [invalidJSON, tampered] {
+            var entry = try IssuerVaultEntry(issuer: scope.issuer, installationId: nil)
+            try entry.insert(unreadable, for: scope.account)
+            try store.save(entry.encoded())
+            let stored = try XCTUnwrap(store.load())
+            XCTAssertNil(try IssuerVaultEntry.decode(stored).installationId)
+            XCTAssertThrowsError(try vault.open(scope, allowUnreadableSession: false))
+            XCTAssertEqual(try store.load(), stored, "a strict open that throws mints no installation ID")
+            XCTAssertEqual(try keyItem.load(), key)
+        }
+    }
+
+    func testAStrictOpenRefusesARowTheAppRefusesBeforeMintingAnInstallationId() throws {
+        let scope = try binding()
+        let legacyKey = InMemoryTokenStore(), legacySealed = InMemoryTokenStore()
+        try legacyKey.save(Data(repeating: 3, count: 32))
+        try legacySealed.save(Data("legacy-ciphertext".utf8))
+        let vault = KeychainSessionVault(keyStore: legacyKey, sealedStore: legacySealed)
+        let name = KeychainSessionVault.accountName(scope.issuer), store = vault.item(name), keyItem = vault.item("key-" + name)
+        let key = Data(repeating: 7, count: 32)
+        try keyItem.save(key)
+        // An upgraded entry with no installation ID, whose row is canonical KDV2 JSON with a device ID the app
+        // refuses.
+        let row = try Kdv2SessionVaultCodec.seal(MatrixSessionRecord(role: .app, homeserverOrigin: "https://a.example.test",
+            deviceId: "D!", accessToken: "mat_a", refreshToken: nil, issuedAtMs: 1, pusherIds: []).encoded(),
+            issuer: scope.issuer, account: scope.account, key: key)
+        var entry = try IssuerVaultEntry(issuer: scope.issuer, installationId: nil)
+        try entry.insert(row, for: scope.account)
+        try store.save(entry.encoded())
+        let stored = try XCTUnwrap(store.load())
+        // The vault alone reads it.
+        let appCheck: (MatrixSessionRecord) -> Bool = { record in
+            (try? PersistedMatrixSession(homeserverOrigin: record.homeserverOrigin, serverName: scope.account.serverName,
+                userId: scope.account.userId, deviceId: record.deviceId, accessToken: record.accessToken,
+                refreshToken: record.refreshToken)) != nil
+        }
+        XCTAssertFalse(appCheck(try MatrixSessionRecord.decode(Kdv2SessionVaultCodec.open(row, issuer: scope.issuer,
+                                                                                         account: scope.account, key: key))))
+        XCTAssertThrowsError(try vault.open(scope, allowUnreadableSession: false, validateRecord: appCheck))
+        XCTAssertEqual(try store.load(), stored, "no installation ID minted")
+        XCTAssertNil(try IssuerVaultEntry.decode(XCTUnwrap(store.load())).installationId)
+        XCTAssertEqual(try keyItem.load(), key)
+        XCTAssertEqual(try legacySealed.load(), Data("legacy-ciphertext".utf8), "no legacy item retired")
+        XCTAssertEqual(try legacyKey.load(), Data(repeating: 3, count: 32))
+        // A row the app accepts passes the same open, which then mints the installation ID.
+        let valid = try Kdv2SessionVaultCodec.seal(MatrixSessionRecord(role: .app, homeserverOrigin: "https://a.example.test",
+            deviceId: "KDRVALIDDEVICE", accessToken: "mat_a", refreshToken: nil, issuedAtMs: 1, pusherIds: []).encoded(),
+            issuer: scope.issuer, account: scope.account, key: key)
+        try entry.insert(valid, for: scope.account)
+        try store.save(entry.encoded())
+        let opened = try vault.open(scope, allowUnreadableSession: false, validateRecord: appCheck)
+        XCTAssertEqual(opened.session?.deviceId, "KDRVALIDDEVICE")
+        XCTAssertNotNil(try IssuerVaultEntry.decode(XCTUnwrap(store.load())).installationId)
+    }
+
     func testSwitchPreservesOtherWorkspacesAndIssuersAndRetiresOnlyTheTarget() throws {
         let a = try binding(), b = try binding(a.issuer, "b.example.test"), c = try binding("https://other.example.test")
         let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
@@ -193,6 +283,75 @@ final class KeychainSessionVaultTests: XCTestCase {
         XCTAssertThrowsError(try vault.open(scope, isActive: { !fence.isInvalidated }))
         XCTAssertFalse(try vault.sealIfActive(raw, binding: scope) { !fence.isInvalidated })
         XCTAssertNil(try vault.item(KeychainSessionVault.accountName(scope.issuer)).load())
+    }
+}
+
+extension KeychainSessionVaultTests {
+    /// The seal's own Keychain read can block; a caller that gave up meanwhile writes nothing.
+    func testASealWhoseCallerGaveUpDuringItsOwnKeychainReadWritesNothing() throws {
+        let scope = try binding()
+        let items = ReadHookItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: {})
+        _ = try vault.open(scope)
+        let writes = items.writes
+        let active = LockedFlag(true)
+        // The issuer entry's read, inside the seal: the caller is cancelled while it blocks.
+        items.onNextLoad = { active.value = false }
+        XCTAssertFalse(try vault.sealIfActive(payload(scope), binding: scope) { active.value })
+        XCTAssertEqual(items.writes, writes)
+        XCTAssertNil(try vault.open(scope).session)
+        // A caller still active is written as before.
+        XCTAssertTrue(try vault.sealIfActive(payload(scope), binding: scope) { true })
+        XCTAssertEqual(try vault.open(scope).session?.accessToken, "fixture-access")
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Bool
+    init(_ value: Bool) { current = value }
+    var value: Bool {
+        get { lock.withLock { current } }
+        set { lock.withLock { current = newValue } }
+    }
+}
+
+/// In-memory vault items counting writes; one load can run a hook (standing in for a blocked Keychain read).
+private final class ReadHookItems: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stores: [String: InMemoryTokenStore] = [:]
+    private var _writes = 0
+    private var hook: (@Sendable () -> Void)?
+    var writes: Int { lock.withLock { _writes } }
+    var onNextLoad: (@Sendable () -> Void)? {
+        get { lock.withLock { hook } }
+        set { lock.withLock { hook = newValue } }
+    }
+
+    func item(_ name: String) -> any TokenStore {
+        let inner: InMemoryTokenStore = lock.withLock {
+            if let store = stores[name] { return store }
+            let store = InMemoryTokenStore()
+            stores[name] = store
+            return store
+        }
+        return HookItem(inner: inner, owner: self)
+    }
+
+    fileprivate func willLoad() {
+        let run = lock.withLock { () -> (@Sendable () -> Void)? in defer { hook = nil }; return hook }
+        run?()
+    }
+    fileprivate func didSave() { lock.withLock { _writes += 1 } }
+
+    private final class HookItem: TokenStore, @unchecked Sendable {
+        let inner: InMemoryTokenStore
+        let owner: ReadHookItems
+        init(inner: InMemoryTokenStore, owner: ReadHookItems) { self.inner = inner; self.owner = owner }
+        func load() throws(TokenStoreFailure) -> Data? { owner.willLoad(); return try inner.load() }
+        func save(_ data: Data) throws(TokenStoreFailure) { try inner.save(data); owner.didSave() }
+        func wipe() throws(TokenStoreFailure) { try inner.wipe() }
     }
 }
 
