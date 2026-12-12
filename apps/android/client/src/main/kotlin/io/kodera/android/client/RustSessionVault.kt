@@ -126,6 +126,21 @@ class RustSessionVault(
         true
     }
 
+    /**
+     * Removes the binding's one Matrix session, with the pushers it recorded, while [isActive]; the issuer's
+     * other sessions, its `installation_id` and its key stay. Used when a homeserver ends the member's access.
+     *
+     * @throws TokenStoreException when the entry cannot be read or written.
+     */
+    fun removeSessionIfActive(binding: SessionVaultBinding, isActive: () -> Boolean): Boolean = synchronized(GATE) {
+        if (!isActive()) return false
+        drain(binding)
+        if (!isActive()) return false
+        val (entry, _) = prepare(binding)
+        if (entry.removeSession(binding.account)) write(entryFile(accountName(binding.issuer)), entry.toCanonicalBytes())
+        true
+    }
+
     fun wipe() = retireAndWipe()
 
     /**

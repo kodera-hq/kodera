@@ -26,7 +26,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import io.kodera.android.DevelopmentBuild
 import io.kodera.android.R
+import io.kodera.android.auth.AndroidMatrixSsoCallbackHandler
 import io.kodera.android.auth.AppAuthBackend
+import io.kodera.android.auth.MatrixSsoCallbackGuard
 import io.kodera.android.auth.AuthorizationPresenter
 import io.kodera.android.auth.BrowserAuthorization
 import io.kodera.android.auth.SessionStorage
@@ -49,6 +51,14 @@ import io.kodera.android.client.MatrixClientException
 import io.kodera.android.client.MatrixHttpStub
 import io.kodera.android.client.MatrixRoomClient
 import io.kodera.android.client.MatrixSsoAuthorizer
+import io.kodera.android.client.CoreTenantClient
+import io.kodera.android.client.MatrixExchangeBinding
+import io.kodera.android.client.MatrixExchangeMode
+import io.kodera.android.client.MatrixExchangeReason
+import io.kodera.android.client.MatrixSessionExchangeClient
+import io.kodera.android.client.MatrixSessionExchangeEndpoint
+import io.kodera.android.client.MatrixSessionExchangeSwitch
+import io.kodera.android.client.TenantResolution
 import io.kodera.android.client.MeFailure
 import io.kodera.android.client.MeOutcome
 import io.kodera.android.client.MemberOrganisation
@@ -94,6 +104,40 @@ import java.io.File
 import java.security.SecureRandom
 import java.util.concurrent.Executor
 import java.util.concurrent.Executors
+
+/**
+ * How the controller reaches the Matrix session exchange (SRV-ADR-0027). Production follows the build's
+ * [MatrixSessionExchangeSwitch]; tests inject both states. While [isEnabled] is false nothing of the exchange
+ * runs: no tenant read, no forced ID-token refresh, no exchange request, and the Matrix sign-in is as before.
+ */
+internal class MatrixSessionExchangeWiring(
+    val isEnabled: Boolean,
+    val client: MatrixSessionExchangeClient?,
+    /** Whether this device can receive the interactive fallback's callback. */
+    val fallbackAvailable: () -> Boolean,
+) {
+    init { require(!isEnabled || client != null) }
+
+    companion object {
+        val disabled = MatrixSessionExchangeWiring(false, null) { false }
+
+        fun production(context: Context): MatrixSessionExchangeWiring {
+            if (!MatrixSessionExchangeSwitch.isCompiledOn) return disabled
+            val guard = MatrixSsoCallbackGuard(AndroidMatrixSsoCallbackHandler(context))
+            return MatrixSessionExchangeWiring(true, MatrixSessionExchangeClient()) {
+                guard.admits(DevelopmentBuild.matrixSsoCallbackUri, DevelopmentBuild.loopback)
+            }
+        }
+    }
+}
+
+/** The workspace's own Matrix start-up, before any channel opens (exchange mode only). */
+internal sealed interface WorkspaceMessagesState {
+    data object Idle : WorkspaceMessagesState
+    data object Syncing : WorkspaceMessagesState
+    data object Synced : WorkspaceMessagesState
+    data class Failed(val reason: MatrixClientError?) : WorkspaceMessagesState
+}
 
 sealed interface SessionPhase {
     data object Restoring : SessionPhase
@@ -203,6 +247,9 @@ class SessionController internal constructor(
     private val nearbyProximity: (CoreProximityClient, String) -> List<ProximityBrokerPeer> = CoreProximityClient::nearby,
     private val resolveProximity: (CoreProximityClient, String, List<ObservedProximityToken>) -> List<ProximityBrokerPeer> = CoreProximityClient::resolve,
     private val departProximity: (CoreProximityClient, String) -> Unit = CoreProximityClient::departPresence,
+    private val matrixSessionExchange: MatrixSessionExchangeWiring = MatrixSessionExchangeWiring.disabled,
+    /** Blocks, on a worker. Core's tenant read; read only while the exchange is enabled. */
+    private val fetchTenant: (CoreTenantClient, String) -> TenantResolution = CoreTenantClient::resolve,
 ) : AutoCloseable {
     // Exact service-issued receipt returned by the accepted sign-in or restore.
     @Volatile private var generation: AcceptedOwner? = null
@@ -236,6 +283,13 @@ class SessionController internal constructor(
     var nativeCalls: NativeTelecomRuntime? = null
         private set
     private var activeMatrixTransport: MatrixChannelConversationTransport? = null
+    /** Exchange mode: the workspace's own transport, started when the workspace loads. */
+    private var workspaceMatrixTransport: MatrixChannelConversationTransport? = null
+    private var workspaceMatrixScope: Pair<String, SessionFence>? = null
+    internal var workspaceMessages by mutableStateOf<WorkspaceMessagesState>(WorkspaceMessagesState.Idle)
+        private set
+    /** One lock per issuer and Matrix account, shared by every transport: one exchange at a time per device. */
+    private val exchangeLocks = java.util.concurrent.ConcurrentHashMap<String, Any>()
     @Volatile private var activeMatrixSession: PersistedMatrixSession? = null
     private val _isForeground = MutableStateFlow(false)
     val isForeground: StateFlow<Boolean> = _isForeground.asStateFlow()
@@ -1424,6 +1478,8 @@ class SessionController internal constructor(
             voluntaryProximityController?.updateStatusNote("")
             loadedWorkspaceKey = nextKey
         }
+        if (outcome is WorkspaceOutcome.Loaded && matrixSessionExchange.isEnabled &&
+            workspace is WorkspaceViewState.Loaded) startWorkspaceMessages(outcome.workspace)
         if (outcome is WorkspaceOutcome.Loaded) {
             activeConversation?.let { conversation ->
                 val channels = outcome.workspace.uncategorisedChannels + outcome.workspace.categories.flatMap { it.channels }
@@ -1466,7 +1522,7 @@ class SessionController internal constructor(
                 conversationFence,
             )
         } else {
-            buildProductionConversationTransport(scope, conversationFence)
+            buildMatrixTransport(scope.organisationId, conversationFence)?.also { activeMatrixTransport = it }
         }
         val ownId = transport?.ownUserId
             ?: ownerSubject?.let { sub ->
@@ -1561,15 +1617,50 @@ class SessionController internal constructor(
         return true
     }
 
-    private fun buildProductionConversationTransport(
-        scope: ChannelConversationScope,
+    /**
+     * Exchange mode: once the workspace has loaded, its session is established silently and one
+     * workspace-wide sync runs, before any channel opens. Never a prompt or a browser. Once per workspace
+     * and session fence.
+     */
+    private fun startWorkspaceMessages(snapshot: WorkspaceSnapshot) {
+        if (conversationTransportFactory != null || snapshot.state != WorkspaceState.INITIALISED ||
+            snapshot.setup.state != WorkspaceSetupState.READY) return
+        val running = workspaceMatrixScope
+        if (running != null && running.first == snapshot.organisationId && !running.second.isInvalidated) return
+        val fence = SessionFence()
+        activeSessionFence.registerCancellation { fence.invalidate() }
+        val transport = buildMatrixTransport(snapshot.organisationId, fence) ?: return
+        stopWorkspaceMessages()
+        workspaceMatrixTransport = transport
+        workspaceMatrixScope = snapshot.organisationId to fence
+        workspaceMessages = WorkspaceMessagesState.Syncing
+        workers.execute {
+            val result = runCatching { transport.syncWorkspace() }
+            main.execute {
+                if (workspaceMatrixTransport !== transport || fence.isInvalidated) return@execute
+                workspaceMessages = result.fold({ WorkspaceMessagesState.Synced },
+                    { WorkspaceMessagesState.Failed((it as? MatrixClientException)?.reason) })
+            }
+        }
+    }
+
+    private fun stopWorkspaceMessages() {
+        val previous = workspaceMatrixTransport ?: return
+        workspaceMatrixTransport = null
+        workspaceMatrixScope = null
+        workspaceMessages = WorkspaceMessagesState.Idle
+        workers.execute { runCatching { previous.close() } }
+    }
+
+    private fun buildMatrixTransport(
+        organisationId: String,
         conversationFence: SessionFence,
-    ): ChannelConversationTransport? {
+    ): MatrixChannelConversationTransport? {
         val clients = core ?: return null
         val requester = clients.requester
         val owner = generation ?: return null
         val coreOrigin = deployment.coreApiOrigin ?: return null
-        val org = activeMemberOrganisation?.takeIf { it.id == scope.organisationId } ?: return null
+        val org = activeMemberOrganisation?.takeIf { it.id == organisationId } ?: return null
         val matrixDomain = MatrixRoomClient.deriveMatrixDomain(coreOrigin, DevelopmentBuild.loopback) ?: return null
         val vault = rustSessionVault
         val binding = vaultBinding(org, owner)
@@ -1593,7 +1684,7 @@ class SessionController internal constructor(
         val transport = MatrixChannelConversationTransport(
             roomClient = roomClient,
             fetchWorkspace = { orgId -> this.fetchWorkspace(clients.workspace, orgId) },
-            organisationId = scope.organisationId,
+            organisationId = organisationId,
             organisationSlug = org.slug,
             matrixDomain = matrixDomain,
             vaultDeviceId = vaultDeviceId,
@@ -1630,9 +1721,92 @@ class SessionController internal constructor(
                     activeMatrixSession = established
                 }
             },
+            exchange = if (matrixSessionExchange.isEnabled) {
+                exchangeMode(org, owner, requester, conversationFence, matrixDomain, isActive)
+            } else null,
         )
-        activeMatrixTransport = transport
         return transport
+    }
+
+    /**
+     * Exchange mode for one transport. The homeserver, the vault slot and the expected Matrix user all come
+     * from the organisation's newest tenant that is not deleted (its slug can differ from the organisation's).
+     * Core's advertised URL is checked before anything is sent; without a usable one nothing is sent.
+     */
+    private fun exchangeMode(
+        org: MemberOrganisation,
+        owner: AcceptedOwner,
+        requester: CoreRequester,
+        fence: SessionFence,
+        matrixDomain: String,
+        isActive: () -> Boolean,
+    ): MatrixExchangeMode? {
+        val client = matrixSessionExchange.client ?: return null
+        val vault = rustSessionVault ?: return null
+        return MatrixExchangeMode(
+            resolve = resolve@{
+                val tenant = (fetchTenant(CoreTenantClient(requester), org.id) as? TenantResolution.Tenant)?.tenant
+                    ?: return@resolve null
+                val subject = owner.authenticatedSubject() ?: return@resolve null
+                val serverName = tenant.serverName(matrixDomain)
+                val account = try { VaultAccount(serverName, "@$subject:$serverName") } catch (_: VaultV2Failure) { return@resolve null }
+                val deviceId = try { loadOrCreateVaultDeviceId() } catch (_: TokenStoreException) { return@resolve null }
+                val binding = SessionVaultBinding(owner.session.issuer, account, org.id, deviceId)
+                val endpoint = MatrixSessionExchangeEndpoint.validate(tenant.exchangeUrl, serverName)
+                val vaultReadFailed = java.util.concurrent.atomic.AtomicBoolean(false)
+                MatrixExchangeBinding(
+                    serverSlug = tenant.slug,
+                    exchange = endpoint?.let { checked ->
+                        { _: MatrixExchangeReason ->
+                            val installationId = installationId(vault, binding, isActive)
+                            client.exchange(checked, serverName, account.userId, installationId,
+                                idToken = { freshIdToken(owner) }, fence = fence)
+                        }
+                    },
+                    loadVault = {
+                        if (!isActive()) null
+                        else try {
+                            vault.open(binding, isActive)?.session?.let { persistedSession(it, account) }
+                                ?.takeIf { isActive() }?.encodeVaultBytes()
+                        } catch (_: TokenStoreException) { null } catch (_: MatrixClientException) { null }
+                        finally { settleDrainedRetirements(vault) }
+                    },
+                    saveVault = { bytes ->
+                        try { sealIntoVault(vault, bytes, binding, isActive, vaultReadFailed) }
+                        finally { settleDrainedRetirements(vault) }
+                    },
+                    endAccess = { endHomeserverAccess(vault, binding, isActive) },
+                    logout = client::logout,
+                    lock = exchangeLocks.getOrPut("${binding.issuer}\n${account.userId}") { Any() },
+                )
+            },
+            fallbackAvailable = matrixSessionExchange.fallbackAvailable,
+        )
+    }
+
+    /** The issuer's `installation_id`, read from its vault entry (made there on first use). */
+    private fun installationId(vault: RustSessionVault, binding: SessionVaultBinding, isActive: () -> Boolean): String {
+        val slot = try { vault.open(binding, isActive) } catch (_: TokenStoreException) {
+            throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+        } finally { settleDrainedRetirements(vault) }
+        return slot?.installationId ?: throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+    }
+
+    /** One forced refresh, and its ID token taken once; null when the realm cannot give one now. */
+    private fun freshIdToken(owner: AcceptedOwner): String? =
+        try { owner.refreshWithIdToken().takeIdToken() } catch (_: AccessTokenException) { null }
+
+    /**
+     * `403 access-ended`: only this homeserver's session and the pushers it recorded go, in the vault and in
+     * memory. Other homeservers' sessions, the `installation_id` and the realm grant stay.
+     */
+    private fun endHomeserverAccess(vault: RustSessionVault, binding: SessionVaultBinding, isActive: () -> Boolean) {
+        try { vault.removeSessionIfActive(binding, isActive) } catch (_: TokenStoreException) { }
+        finally { settleDrainedRetirements(vault) }
+        val ended = binding.account
+        if (activeMatrixSession?.let { it.serverName == ended.serverName && it.userId == ended.userId } == true) {
+            activeMatrixSession = null
+        }
     }
 
     private fun coreClients(owner: AcceptedOwner): CoreClients? {
@@ -1658,6 +1832,7 @@ class SessionController internal constructor(
             // Switching workspace keeps every vault entry: each workspace's session stays sealed in its slot.
             rotateSessionFence()
             closeChannel()
+            stopWorkspaceMessages()
             activeMatrixSession = null
         }
         if (organisationId != null && previousVaultOrg != organisationId) {
@@ -1685,6 +1860,7 @@ class SessionController internal constructor(
         voluntaryProximityController?.updateStatusNote("")
         loadedWorkspaceKey = null
         closeChannel()
+        stopWorkspaceMessages()
         configureSessionCoordinators(null)
         core?.requester?.close()
         core = null
@@ -2086,6 +2262,7 @@ class SessionController internal constructor(
                 voluntaryProximityController = radio,
                 rustSessionVault = SessionStorage.rustVault(context),
                 sessionStateDir = SessionStorage.sessionDirectory(context.filesDir),
+                matrixSessionExchange = MatrixSessionExchangeWiring.production(context),
             )
         }
     }

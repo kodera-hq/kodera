@@ -2108,7 +2108,12 @@ class SessionControllerTests {
         private val onRegisterPush: (String) -> Unit = {},
         private val revokePush: (io.kodera.android.client.PushWakeupCoordinator, String) -> Unit = { _, _ -> },
         private val matrixHttpStub: io.kodera.android.client.MatrixHttpStub? = null,
+        private val exchange: MatrixSessionExchangeWiring = MatrixSessionExchangeWiring.disabled,
+        private val tenants: (String) -> io.kodera.android.client.TenantResolution = { io.kodera.android.client.TenantResolution.Unavailable },
+        private val ssoAuthorizer: io.kodera.android.client.MatrixSsoAuthorizer? = null,
     ) : AutoCloseable {
+        /** Core tenant reads the controller made. */
+        val tenantReads = AtomicInteger()
         val directory: java.io.File = java.nio.file.Files.createTempDirectory("vaulted-controller").toFile()
         val keys = ControllerVaultKeys()
         val entries = java.io.File(directory, "vault-v2")
@@ -2135,7 +2140,8 @@ class SessionControllerTests {
             fetchWorkspace = { _, id -> loaded("General", id) },
             rustSessionVault = vault, sessionStateDir = directory,
             registerPush = { _, deviceId, _, _, _ -> registeredPush += deviceId; onRegisterPush(deviceId) },
-            revokePush = revokePush, matrixHttpStub = matrixHttpStub)
+            revokePush = revokePush, matrixHttpStub = matrixHttpStub, matrixSsoAuthorizer = ssoAuthorizer,
+            matrixSessionExchange = exchange, fetchTenant = { _, id -> tenantReads.incrementAndGet(); tenants(id) })
 
         init {
             controller.start()
@@ -2979,4 +2985,230 @@ class SessionControllerTests {
         }
     }
 
+
+    // ---- Matrix session exchange (SRV-ADR-0027), compiled off in production ----
+
+    private val tenantServer = "atelier.kodera.test"
+    private val exchangedDevice = "KDR" + "C".repeat(26)
+    private val exchangeUrl = url(ConnectionPolicy.HTTPS, "$tenantServer/_kodera/matrix/session")
+    private val exchangeChannel = WorkspaceChannel("0192f3a4-5b6c-7d8e-9f01-23456789abcf", ChannelKind.TEXT, "General", null, "",
+        WorkspaceChannelLifecycle.ACTIVE, ChannelRoomState.READY)
+
+    /** The exchange service and the tenant's homeserver, scripted; every request is recorded. */
+    private inner class ExchangeWorld(var exchangeStatus: Int = 200, var fallbackAvailable: Boolean = false, var enabled: Boolean = true) {
+        val exchangeRequests = java.util.concurrent.CopyOnWriteArrayList<io.kodera.android.client.MatrixHttpInspection>()
+        val matrixRequests = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val logouts = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val ssoOpens = AtomicInteger()
+        val forcedRefreshes = AtomicInteger()
+        var refusedTokens = setOf<String>()
+        private var issued = 0
+        val client = io.kodera.android.client.MatrixSessionExchangeClient(io.kodera.android.client.MatrixHttpStub { request ->
+            if (request.url.endsWith("/_matrix/client/v3/logout")) {
+                logouts += request.authorizationHeader.orEmpty()
+                return@MatrixHttpStub io.kodera.android.client.MatrixHttpReply(200, "{}".toByteArray())
+            }
+            exchangeRequests += request
+            if (exchangeStatus != 200) io.kodera.android.client.MatrixHttpReply(exchangeStatus, "{}".toByteArray(),
+                mapOf("Content-Type" to "application/problem+json", "Retry-After" to "1"))
+            else io.kodera.android.client.MatrixHttpReply(200, ("""{"user_id":"@$vaultSubject:$tenantServer","device_id":"$exchangedDevice",""" +
+                """"access_token":"syt_exchanged_${++issued}","refresh_token":"syr_exchanged","expires_in_ms":300000}""").toByteArray())
+        }, { 0L }, { _, _ -> }, { 0.0 })
+        val wiring get() = MatrixSessionExchangeWiring(enabled, client) { fallbackAvailable }
+        val matrix = io.kodera.android.client.MatrixHttpStub { request ->
+            val uri = java.net.URI(request.url)
+            val bearer = request.authorizationHeader?.removePrefix("Bearer ")
+            matrixRequests += "${uri.host}${uri.path} ${bearer.orEmpty()}"
+            val room = "!room:$tenantServer"
+            when {
+                uri.path.endsWith("/logout") -> { logouts += request.authorizationHeader.orEmpty(); io.kodera.android.client.MatrixHttpReply(200, "{}".toByteArray()) }
+                bearer != null && bearer in refusedTokens -> io.kodera.android.client.MatrixHttpReply(401, """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray())
+                uri.path == "/_matrix/client/v3/refresh" -> io.kodera.android.client.MatrixHttpReply(401, """{"errcode":"M_UNKNOWN_TOKEN"}""".toByteArray())
+                uri.path.startsWith("/_matrix/client/v3/directory/room/") || uri.path.endsWith("/join") ->
+                    io.kodera.android.client.MatrixHttpReply(200, """{"room_id":"$room"}""".toByteArray())
+                uri.path == "/_matrix/client/v3/sync" -> io.kodera.android.client.MatrixHttpReply(200,
+                    """{"next_batch":"s1","rooms":{"join":{"$room":{"state":{"events":[]},"timeline":{"events":[]}}}}}""".toByteArray())
+                else -> io.kodera.android.client.MatrixHttpReply(404)
+            }
+        }
+        val sso = io.kodera.android.client.MatrixSsoAuthorizer {
+            ssoOpens.incrementAndGet()
+            throw io.kodera.android.client.MatrixClientException(io.kodera.android.client.MatrixClientError.SSO_CALLBACK_UNAVAILABLE)
+        }
+
+        fun controller(vararg members: MeOutcome, slug: String = "atelier", url: String? = exchangeUrl) = VaultedController(*members,
+            matrixHttpStub = matrix, exchange = wiring, ssoAuthorizer = sso,
+            tenants = { io.kodera.android.client.TenantResolution.Tenant(io.kodera.android.client.ResolvedTenant(slug, url)) },
+        ).also { f ->
+            var n = 0
+            f.browser.refreshAnswer = { grant, force ->
+                if (force) forcedRefreshes.incrementAndGet()
+                n++
+                io.kodera.android.client.FreshToken("access-$n", StoredGrant(grant.issuer, "state-$n", grant.subject), "idt-$n")
+            }
+        }
+    }
+
+    private fun VaultedController.tenantBinding(server: String = tenantServer) = io.kodera.android.client.SessionVaultBinding(issuer,
+        io.kodera.android.domain.VaultAccount(server, "@$vaultSubject:$server"), organisationA, "01935800-0000-7000-8000-000000000042")
+
+    private fun VaultedController.openExchangeChannel(): ChannelConversationController {
+        controller.openChannel(exchangeChannel, organisationA)
+        val conversation = checkNotNull(controller.activeConversation)
+        conversation.bootstrap()
+        drainWorkers()
+        return conversation
+    }
+
+    /**
+     * Switched off (as this build ships), nothing of the exchange runs even where Core advertises a valid URL:
+     * no tenant read, no forced ID-token refresh, no exchange request, and the channel signs in to Matrix as before.
+     */
+    @Test fun withTheSwitchOffNothingOfTheExchangeRunsEvenWhereCoreAdvertisesAUrl() {
+        assertFalse(io.kodera.android.client.MatrixSessionExchangeSwitch.isCompiledOn)
+        val world = ExchangeWorld(enabled = false)
+        world.controller(memberOf(workspaceA)).use { f ->
+            f.signIn("grant-off")
+            assertEquals(WorkspaceMessagesState.Idle, f.controller.workspaceMessages)
+            val conversation = f.openExchangeChannel()
+            assertEquals(0, f.tenantReads.get())
+            assertEquals(0, world.forcedRefreshes.get())
+            assertTrue(world.exchangeRequests.isEmpty())
+            assertEquals("today's Matrix sign-in opens on its own", 1, world.ssoOpens.get())
+            assertNull(conversation.messagesNotice)
+            assertEquals(R.string.conversation_signin_return_failed, conversation.timelineErrorRes)
+        }
+    }
+
+    /**
+     * Switched on, the workspace's session is exchanged and synced as soon as the workspace loads, before any
+     * channel opens, on the tenant's homeserver (its slug differs from the organisation's), with no browser.
+     */
+    @Test fun firstLaunchReachesASyncedWorkspaceOnTheTenantsHomeserverWithNoBrowser() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA)).use { f ->
+            f.signIn("grant-on")
+            f.drainWorkers()
+            assertEquals(WorkspaceMessagesState.Synced, f.controller.workspaceMessages)
+            assertNull("no channel is open", f.controller.activeConversation)
+            assertEquals(1, f.tenantReads.get())
+            val exchange = world.exchangeRequests.single()
+            assertEquals(exchangeUrl, exchange.url)
+            assertEquals("Bearer idt-1", exchange.authorizationHeader)
+            val installation = checkNotNull(f.vault.open(f.tenantBinding())).installationId
+            assertEquals("""{"installation_id":"$installation","role":"app"}""", exchange.bodyUtf8)
+            assertEquals(listOf("$tenantServer/_matrix/client/v3/sync syt_exchanged_1"), world.matrixRequests.toList())
+            assertEquals(0, world.ssoOpens.get())
+            assertEquals("syt_exchanged_1", f.vault.open(f.tenantBinding())?.session?.accessToken)
+            assertNull("nothing is stored under the organisation's slug", f.vault.open(f.binding(workspaceA))?.session)
+
+            // The channel uses the stored session: no second exchange, no browser.
+            val conversation = f.openExchangeChannel()
+            assertTrue(conversation.isBootstrapped)
+            assertEquals(1, world.exchangeRequests.size)
+            assertEquals(0, world.ssoOpens.get())
+        }
+    }
+
+    /**
+     * `403`: only the tenant homeserver's session goes, in the vault and in memory. Another homeserver's session,
+     * the `installation_id` and the realm grant stay; polls and a reopened channel never send the refused session.
+     */
+    @Test fun accessEndedForgetsOnlyThatHomeserverAndKeepsTheRealmGrant() {
+        val world = ExchangeWorld(exchangeStatus = 403)
+        world.controller(memberOf(workspaceA)).use { f ->
+            val tenant = f.tenantBinding()
+            val other = f.tenantBinding("other-hs.kodera.test")
+            assertTrue(f.vault.sealIfActive(f.persisted(tenant, "syt_refused"), tenant) { true })
+            assertTrue(f.vault.sealIfActive(f.persisted(other, "syt_other"), other) { true })
+            val installation = checkNotNull(f.vault.open(tenant)).installationId
+            world.refusedTokens = setOf("syt_refused")
+
+            f.signIn("grant-403")
+            f.drainWorkers()
+            assertEquals(WorkspaceMessagesState.Failed(io.kodera.android.client.MatrixClientError.ACCESS_ENDED), f.controller.workspaceMessages)
+            assertNull(f.vault.open(tenant)?.session)
+            assertEquals("syt_other", f.vault.open(other)?.session?.accessToken)
+            assertEquals(installation, f.vault.open(tenant)?.installationId)
+            assertTrue(f.controller.phase is SessionPhase.SignedIn)
+            assertTrue(f.service.isSignedIn)
+            assertEquals(0, f.browser.revocations.get())
+
+            world.matrixRequests.clear()
+            val conversation = f.openExchangeChannel()
+            assertEquals(io.kodera.android.client.MatrixClientError.ACCESS_ENDED, conversation.messagesNotice)
+            assertEquals(R.string.messages_access_ended, conversation.timelineErrorRes)
+            assertNull(conversation.messagesActionRes)
+            val exchanges = world.exchangeRequests.size
+            conversation.refreshAutomatically(); conversation.onForegroundChanged(false); conversation.onForegroundChanged(true)
+            f.drainWorkers()
+            assertEquals("a poll sends no new token", exchanges, world.exchangeRequests.size)
+            assertTrue(world.matrixRequests.none { "syt_refused" in it })
+            assertEquals(0, world.ssoOpens.get())
+        }
+    }
+
+    /**
+     * Where Core advertises a URL, the Matrix callback path never opens on its own: not at start-up, not when
+     * the channel opens, not on a poll or a return to the foreground. Only "Open messages" opens it, and only
+     * where the device can receive it; elsewhere the member sees "not available yet" with Try again.
+     */
+    @Test fun theCallbackPathOpensOnlyBehindOpenMessagesWhereItWorks() {
+        val world = ExchangeWorld(exchangeStatus = 404, fallbackAvailable = true)
+        world.controller(memberOf(workspaceA)).use { f ->
+            f.signIn("grant-fallback")
+            f.drainWorkers()
+            assertEquals(WorkspaceMessagesState.Failed(io.kodera.android.client.MatrixClientError.OPEN_MESSAGES_REQUIRED),
+                f.controller.workspaceMessages)
+            val conversation = f.openExchangeChannel()
+            assertEquals(io.kodera.android.client.MatrixClientError.OPEN_MESSAGES_REQUIRED, conversation.messagesNotice)
+            assertEquals(R.string.messages_open, conversation.messagesActionRes)
+            conversation.refreshAutomatically()
+            conversation.onForegroundChanged(false); conversation.onForegroundChanged(true)
+            f.drainWorkers()
+            assertEquals(0, world.ssoOpens.get())
+            val exchanges = world.exchangeRequests.size
+
+            conversation.retryByMember(); f.drainWorkers()
+            assertEquals(1, world.ssoOpens.get())
+            assertEquals("the member's tap opens the fallback without another token", exchanges, world.exchangeRequests.size)
+        }
+        val unsupported = ExchangeWorld(exchangeStatus = 405, fallbackAvailable = false)
+        unsupported.controller(memberOf(workspaceA)).use { f ->
+            f.signIn("grant-unsupported")
+            val conversation = f.openExchangeChannel()
+            assertEquals(io.kodera.android.client.MatrixClientError.MESSAGES_UNAVAILABLE, conversation.messagesNotice)
+            assertEquals(R.string.messages_not_available, conversation.timelineErrorRes)
+            assertEquals(R.string.conversation_retry_send, conversation.messagesActionRes)
+            conversation.retryByMember(); f.drainWorkers()
+            assertEquals(0, unsupported.ssoOpens.get())
+        }
+        // No usable URL: still both gates, and nothing is sent anywhere.
+        val unadvertised = ExchangeWorld(fallbackAvailable = true)
+        unadvertised.controller(memberOf(workspaceA), url = url(ConnectionPolicy.HTTPS, "$tenantServer:443/_kodera/matrix/session")).use { f ->
+            f.signIn("grant-unadvertised")
+            val conversation = f.openExchangeChannel()
+            assertEquals(io.kodera.android.client.MatrixClientError.OPEN_MESSAGES_REQUIRED, conversation.messagesNotice)
+            assertTrue(unadvertised.exchangeRequests.isEmpty())
+            assertEquals(0, unadvertised.forcedRefreshes.get())
+            assertEquals(0, unadvertised.ssoOpens.get())
+        }
+    }
+
+    /** A refused Matrix refresh leads to a silent re-exchange with a fresh ID token, and no prompt. */
+    @Test fun aRefusedMatrixRefreshIsReExchangedSilently() {
+        val world = ExchangeWorld()
+        world.controller(memberOf(workspaceA)).use { f ->
+            val tenant = f.tenantBinding()
+            assertTrue(f.vault.sealIfActive(f.persisted(tenant, "syt_stale"), tenant) { true })
+            world.refusedTokens = setOf("syt_stale")
+            f.signIn("grant-stale")
+            f.drainWorkers()
+            assertEquals(WorkspaceMessagesState.Synced, f.controller.workspaceMessages)
+            assertEquals("Bearer idt-1", world.exchangeRequests.single().authorizationHeader)
+            assertEquals("syt_exchanged_1", f.vault.open(tenant)?.session?.accessToken)
+            assertEquals(0, world.ssoOpens.get())
+            assertTrue(f.controller.phase is SessionPhase.SignedIn)
+        }
+    }
 }

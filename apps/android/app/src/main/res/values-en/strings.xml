@@ -366,6 +366,10 @@
     <string name="conversation_delivery_sending">Sending…</string>
     <string name="conversation_delivery_failed">Not sent. Tap to retry.</string>
     <string name="conversation_sync_refresh">Refresh</string>
+    <string name="messages_open">Open messages</string>
+    <string name="messages_not_available">Messages are not available yet.</string>
+    <string name="messages_access_ended">You no longer have access to this workspace.</string>
+    <string name="messages_try_again_later">Try again in a moment.</string>
     <string name="conversation_status_secure_transport_required">Sending is disabled until a public channel is verified. Confidential and encrypted channels require secure messaging support.</string>
     <string name="native_call_channel">Calls</string>
     <string name="native_call_answer">Answer</string>
