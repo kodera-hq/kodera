@@ -943,6 +943,8 @@ public actor MatrixRoomClient {
         if !self.syncing { self.syncing = true; return }
         await withCheckedContinuation { self.syncWaiters.append($0) }
     }
+    /// Tests only: how many operations wait for the sync slot.
+    var syncWaiterCount: Int { syncWaiters.count }
     private func releaseSync() {
         if self.syncWaiters.isEmpty { self.syncing = false }
         else { self.syncWaiters.removeFirst().resume() }
@@ -1440,7 +1442,8 @@ public actor MatrixRoomClient {
         deviceId: String,
         expectedSubject: String,
         ssoAuthorizer: MatrixSsoAuthorizer,
-        callbackBaseURI: String = MatrixRoomClient.defaultSsoCallbackURI
+        callbackBaseURI: String = MatrixRoomClient.defaultSsoCallbackURI,
+        beforeLogin: (@Sendable () throws(MatrixClientFailure) -> Void)? = nil
     ) async throws(MatrixClientFailure) -> PersistedMatrixSession {
         try fence.checkActive()
         guard (try? MatrixServerName(serverName)) != nil,
@@ -1455,6 +1458,8 @@ public actor MatrixRoomClient {
         )
         let grant = try await ssoAuthorizer(redirectRequest)
         try fence.checkActive()
+        // The sheet may have stayed open a long time: whatever ended meanwhile stops the login before it is sent.
+        try beforeLogin?()
         guard !grant.loginToken.isEmpty,
               grant.loginToken.utf8.count <= 4096,
               grant.loginToken.utf8.allSatisfy({ $0 >= 0x21 && $0 <= 0x7E }) else {
@@ -2466,9 +2471,15 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
 
     /// Drops the in-memory session only when it is the given account's (its homeserver and Matrix user): a late
     /// `403` for one organisation never touches another organisation's session. Returns whether it was dropped.
+    /// With `generationAtMost`, a session cached under a newer account generation (a recovery committed after
+    /// that `403`) is kept: a late cleanup never drops the session that replaced the ended one.
     @discardableResult
-    public func forgetCachedSession(matchingServerName serverName: String, userId: String) -> Bool {
+    public func forgetCachedSession(matchingServerName serverName: String, userId: String,
+                                    generationAtMost: UInt64? = nil) -> Bool {
         guard let cachedSession, cachedSession.serverName == serverName, cachedSession.userId == userId else {
+            return false
+        }
+        if let generationAtMost, let cachedSessionGeneration, cachedSessionGeneration > generationAtMost {
             return false
         }
         dropCachedSession()
@@ -2562,7 +2573,8 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                 committed = recover(admission, session.deviceId)
             })
         } catch {
-            if exchangeIssued { await dispose(session) }
+            // The vault lock is released by now: a sibling's recovery of the same device may own it.
+            if exchangeIssued { await discard(session, admission: admission) }
             throw error
         }
         guard saved else {
@@ -2630,6 +2642,27 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         guard admissionHolds(admission) else {
             dropCachedSession()
             throw .accessEnded
+        }
+    }
+
+    /// The interactive fallback's sign-in, gated by `admission` right before discovery's answer is used and again
+    /// once the sheet returns: a sibling's `403` landing meanwhile sends no `/login`.
+    private func ssoLogin(homeserverOrigin: String, expectedSubject: String, vaultDeviceId: String,
+                          ssoAuthorizer: MatrixSsoAuthorizer,
+                          admission: MatrixAccountAdmission?) async throws(MatrixClientFailure) -> PersistedMatrixSession {
+        try ensureAdmissionHolds(admission)
+        let current = admissionCurrent
+        let beforeLogin: (@Sendable () throws(MatrixClientFailure) -> Void)? = { () throws(MatrixClientFailure) in
+            guard let admission, let current else { return }
+            guard current(admission) else { throw .accessEnded }
+        }
+        do {
+            return try await roomClient.authenticateWithSso(
+                homeserverOrigin: homeserverOrigin, serverName: matrixServerName, deviceId: vaultDeviceId,
+                expectedSubject: expectedSubject, ssoAuthorizer: ssoAuthorizer, beforeLogin: beforeLogin)
+        } catch {
+            if error == .accessEnded { dropCachedSession() }
+            throw error
         }
     }
 
@@ -2714,13 +2747,10 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                     organisationSlug: organisationSlug,
                     matrixDomain: matrixDomain
                 )
-                authenticated = try await roomClient.authenticateWithSso(
-                    homeserverOrigin: discovered,
-                    serverName: matrixServerName,
-                    deviceId: vaultDeviceId,
-                    expectedSubject: expectedSubject,
-                    ssoAuthorizer: ssoAuthorizer
-                )
+                try ensureAdmissionHolds(admission)
+                authenticated = try await ssoLogin(homeserverOrigin: discovered, expectedSubject: expectedSubject,
+                                                   vaultDeviceId: vaultDeviceId, ssoAuthorizer: ssoAuthorizer,
+                                                   admission: admission)
             }
             let held = try await store(authenticated, issued: true, admission: admission,
                                        organisationId: organisationId, vaultDeviceId: vaultDeviceId,
@@ -2788,6 +2818,8 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             }
             return session
         case .notOffered, .unavailable:
+            // A sibling's `403` recorded while the exchange ran: no sheet, no `/login`.
+            try ensureAdmissionHolds(admission)
             // Where the fallback works, a poll says so too: "Open messages" shows at once, the sheet never opens.
             if interactiveFallbackAvailable, !allowsSignInPrompt { throw .interactionRequired }
             guard allowsSignInPrompt else { throw .unauthorized }
@@ -2858,13 +2890,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                     recovered = exchanged
                 } else {
                     guard allowsSignInPrompt else { throw .unauthorized }
-                    recovered = try await roomClient.authenticateWithSso(
-                        homeserverOrigin: homeserverOrigin,
-                        serverName: matrixServerName,
-                        deviceId: vaultDeviceId,
-                        expectedSubject: expectedSubject,
-                        ssoAuthorizer: ssoAuthorizer
-                    )
+                    recovered = try await ssoLogin(homeserverOrigin: homeserverOrigin, expectedSubject: expectedSubject,
+                        vaultDeviceId: vaultDeviceId, ssoAuthorizer: ssoAuthorizer,
+                        admission: admission)
                 }
             } else if let current, let refreshToken = current.refreshToken {
                 do {
@@ -2889,13 +2917,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                         recovered = exchanged
                     } else {
                         guard allowsSignInPrompt else { throw .unauthorized }
-                        recovered = try await roomClient.authenticateWithSso(
-                            homeserverOrigin: current.homeserverOrigin,
-                            serverName: matrixServerName,
-                            deviceId: vaultDeviceId,
-                            expectedSubject: expectedSubject,
-                            ssoAuthorizer: ssoAuthorizer
-                        )
+                        recovered = try await ssoLogin(homeserverOrigin: current.homeserverOrigin, expectedSubject: expectedSubject,
+                            vaultDeviceId: vaultDeviceId, ssoAuthorizer: ssoAuthorizer,
+                            admission: admission)
                     }
                 }
             } else if let exchanged = try await exchangedSession(.refreshRefused, expectedSubject: expectedSubject,
@@ -2905,13 +2929,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                 recovered = exchanged
             } else {
                 guard allowsSignInPrompt else { throw .unauthorized }
-                recovered = try await roomClient.authenticateWithSso(
-                    homeserverOrigin: homeserverOrigin,
-                    serverName: matrixServerName,
-                    deviceId: vaultDeviceId,
-                    expectedSubject: expectedSubject,
-                    ssoAuthorizer: ssoAuthorizer
-                )
+                recovered = try await ssoLogin(homeserverOrigin: homeserverOrigin, expectedSubject: expectedSubject,
+                    vaultDeviceId: vaultDeviceId, ssoAuthorizer: ssoAuthorizer,
+                    admission: admission)
             }
             let held = try await store(recovered, issued: issued, admission: admission,
                                        organisationId: organisationId, vaultDeviceId: vaultDeviceId,

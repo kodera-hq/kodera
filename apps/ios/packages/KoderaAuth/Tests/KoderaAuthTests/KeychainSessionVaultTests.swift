@@ -186,6 +186,29 @@ final class KeychainSessionVaultTests: XCTestCase {
         }
     }
 
+    func testAStrictOpenOfAnEntryWithoutInstallationIdMintsNothingBeforeItThrows() throws {
+        let scope = try binding()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())
+        let name = KeychainSessionVault.accountName(scope.issuer), store = vault.item(name), keyItem = vault.item("key-" + name)
+        let key = Data(repeating: 7, count: 32)
+        try keyItem.save(key)
+        let invalidJSON = try Kdv2SessionVaultCodec.seal(Data("invalid".utf8), issuer: scope.issuer, account: scope.account, key: key)
+        var tampered = try Kdv2SessionVaultCodec.seal(MatrixSessionRecord(role: .app, homeserverOrigin: "https://a.example.test",
+            deviceId: "DEV", accessToken: "old", refreshToken: nil, issuedAtMs: 1, pusherIds: []).encoded(),
+            issuer: scope.issuer, account: scope.account, key: key)
+        tampered[tampered.count - 1] ^= 1
+        for unreadable in [invalidJSON, tampered] {
+            var entry = try IssuerVaultEntry(issuer: scope.issuer, installationId: nil)
+            try entry.insert(unreadable, for: scope.account)
+            try store.save(entry.encoded())
+            let stored = try XCTUnwrap(store.load())
+            XCTAssertNil(try IssuerVaultEntry.decode(stored).installationId)
+            XCTAssertThrowsError(try vault.open(scope, allowUnreadableSession: false))
+            XCTAssertEqual(try store.load(), stored, "a strict open that throws mints no installation ID")
+            XCTAssertEqual(try keyItem.load(), key)
+        }
+    }
+
     func testSwitchPreservesOtherWorkspacesAndIssuersAndRetiresOnlyTheTarget() throws {
         let a = try binding(), b = try binding(a.issuer, "b.example.test"), c = try binding("https://other.example.test")
         let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore())

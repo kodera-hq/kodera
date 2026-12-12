@@ -83,7 +83,10 @@ public struct KeychainSessionVault: Sendable {
 
     /// Publish the complete entry before deleting the legacy ciphertext. If deletion is
     /// interrupted, authenticate both copies on retry and keep the committed KDV2 bytes.
-    private func prepare(_ binding: SessionVaultBinding) throws -> (IssuerVaultEntry, Data) {
+    /// `allowUnreadableSession: false` checks the bound row before anything is written: a strict open that throws
+    /// leaves the stored bytes as they were (no installation ID minted, no legacy item retired).
+    private func prepare(_ binding: SessionVaultBinding,
+                         allowUnreadableSession: Bool = true) throws -> (IssuerVaultEntry, Data) {
         let name = Self.accountName(binding.issuer)
         let store = item(name)
         let stored = try store.load()
@@ -96,7 +99,11 @@ public struct KeychainSessionVault: Sendable {
         }
         let legacy = try sealedStore.load()
         let legacyKey = try legacy.flatMap { _ in try keyStore.load() }
+        // With a stored entry the key is only read, never created.
         let key = try key(for: name, create: stored == nil)
+        if !allowUnreadableSession, let sealed = entry.sessions[binding.account] {
+            _ = try Self.record(sealed, binding, key)
+        }
         var migrated: Data?
         var retire = false
         if let legacy, let legacyKey {
@@ -143,7 +150,7 @@ public struct KeychainSessionVault: Sendable {
                      allowUnreadableSession: Bool = true) throws -> (installationId: String, session: MatrixSessionRecord?) {
         try Self.gate.withLock {
             guard isActive() else { throw CancellationError() }
-            let (entry, key) = try prepare(binding)
+            let (entry, key) = try prepare(binding, allowUnreadableSession: allowUnreadableSession)
             guard let id = entry.installationId else { throw KoderaMobileFfiError.invalidInput }
             guard let sealed = entry.sessions[binding.account] else { return (id, nil) }
             if !allowUnreadableSession { return (id, try Self.record(sealed, binding, key)) }

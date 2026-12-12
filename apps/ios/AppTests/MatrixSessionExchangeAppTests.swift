@@ -1512,6 +1512,168 @@ extension MatrixSessionExchangeAppTests {
         XCTAssertEqual(items.snapshot(), before, "the stored bytes are kept as they were")
     }
 
+    // MARK: Round 3i
+
+    private func leftoverSession(in vault: KeychainSessionVault) throws -> SessionVaultBinding {
+        let atelier = try binding("atelier.kodera.test")
+        let leftover = try PersistedMatrixSession(homeserverOrigin: "https://atelier.kodera.test",
+            serverName: "atelier.kodera.test", userId: atelier.account.userId, deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVW66",
+            accessToken: "mat_old", refreshToken: "mar_old").encodeVaultData()
+        XCTAssertTrue(try vault.sealIfActive(leftover, binding: atelier) { true })
+        return atelier
+    }
+
+    func testAReinstallWhoseLaunchOIDCWipeFailedWipesBothBeforeTheNextSignInEnters() async throws {
+        let items = HeldVaultItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe)
+        let atelier = try leftoverSession(in: vault)
+        // The previous installation's OIDC copy is still there, and the locked Keychain refuses its deletion.
+        let oidc = WipeRefusingTokenStore()
+        try oidc.inner.save(Data("leftover-grant".utf8))
+        oidc.refusesWipe = true
+        let harness = try await signedIn(Self.on(), vault: vault, launchOnly: true, marksFirstLaunch: false,
+                                         oidcStore: oidc)
+        try await until("the launch settles") { harness.model.phase != .restoring }
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: harness.defaultsName))
+        XCTAssertEqual(harness.model.noticeKey, "signin.storage")
+        XCTAssertTrue(defaults.bool(forKey: Self.reinstallWipePendingKey), "owed before the launch wipe could fail")
+        XCTAssertFalse(defaults.bool(forKey: Self.vaultInstalledKey))
+        XCTAssertFalse(defaults.bool(forKey: FirstLaunch.markerKey))
+        XCTAssertEqual(items.wipes, 0)
+        XCTAssertEqual(oidc.wipes, 0)
+
+        // The Keychain recovered: the sign-in wipes the OIDC copy and the whole vault before it enters.
+        oidc.refusesWipe = false
+        harness.model.signIn(issuer: issuer)
+        try await until("the workspace loads") { if case .loaded = harness.model.workspace { true } else { false } }
+        try await settled(harness)
+        XCTAssertEqual(items.wipes, 1)
+        XCTAssertEqual(oidc.wipes, 1, "the old installation's grant is deleted before the sign-in")
+        XCTAssertNotEqual(try oidc.inner.load(), Data("leftover-grant".utf8), "the old grant is gone")
+        XCTAssertFalse(defaults.bool(forKey: Self.reinstallWipePendingKey))
+        XCTAssertTrue(defaults.bool(forKey: Self.vaultInstalledKey))
+        XCTAssertTrue(defaults.bool(forKey: FirstLaunch.markerKey))
+        XCTAssertFalse(harness.scenario.bearers.contains("Bearer mat_old"), "the old installation's session is never used")
+        XCTAssertEqual(try vault.open(atelier).session?.accessToken, "mat_exchanged")
+    }
+
+    func testAReinstallEndedAfterItsMarkerWasWrittenStillWipesTheVaultOnTheNextLaunch() async throws {
+        let items = HeldVaultItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe)
+        let atelier = try leftoverSession(in: vault)
+        let oidc = WipeRefusingTokenStore()
+        // The process ends as the first launch's vault wipe starts: what the defaults held then is all the next
+        // launch sees, and the leftover vault is untouched.
+        let keys = [FirstLaunch.markerKey, Self.reinstallWipePendingKey, Self.vaultInstalledKey]
+        let atDeath = DefaultsSnapshot()
+        let secondName = "matrix-exchange-app-\(UUID().uuidString)"
+        items.atNextWipe {
+            let defaults = UserDefaults(suiteName: secondName)
+            atDeath.capture(keys.map { ($0, defaults?.bool(forKey: $0) ?? false) })
+        }
+        items.failWipes(1)
+        let dying = try await signedIn(Self.on(), vault: vault, defaultsName: secondName, launchOnly: true,
+                                       marksFirstLaunch: false, oidcStore: oidc)
+        try await until("the dying launch reaches its vault wipe") { atDeath.values != nil }
+        await dying.model.stopObservingSessionEnds()
+        let captured = try XCTUnwrap(atDeath.values)
+        XCTAssertEqual(captured[FirstLaunch.markerKey], true, "the OIDC wipe already set the marker")
+        XCTAssertEqual(captured[Self.reinstallWipePendingKey], true, "the vault wipe was owed before it started")
+        XCTAssertEqual(captured[Self.vaultInstalledKey], false)
+
+        // Relaunch on exactly those defaults.
+        let relaunchName = "matrix-exchange-app-\(UUID().uuidString)"
+        let relaunchDefaults = try XCTUnwrap(UserDefaults(suiteName: relaunchName))
+        for (key, value) in captured where value { relaunchDefaults.set(true, forKey: key) }
+        let relaunched = try await signedIn(Self.on(), vault: vault, defaultsName: relaunchName, launchOnly: true,
+                                            marksFirstLaunch: false, oidcStore: oidc)
+        try await until("the relaunch settles") { relaunched.model.phase != .restoring }
+        XCTAssertEqual(items.wipes, 1, "the leftover vault is wiped although the marker says launched")
+        XCTAssertNil(try vault.open(atelier).session)
+        XCTAssertFalse(relaunchDefaults.bool(forKey: Self.reinstallWipePendingKey))
+        XCTAssertTrue(relaunchDefaults.bool(forKey: Self.vaultInstalledKey))
+        relaunched.model.signIn(issuer: issuer)
+        try await until("the workspace loads") { if case .loaded = relaunched.model.workspace { true } else { false } }
+        try await settled(relaunched)
+        XCTAssertFalse(relaunched.scenario.bearers.contains("Bearer mat_old"), "the prior install's session is never adopted")
+        XCTAssertEqual(try vault.open(atelier).session?.accessToken, "mat_exchanged")
+    }
+
+    func testAnUnkeptRowWhoseRemovalARepairedRecordRefusedIsHeldBackUntilItIsRemoved() async throws {
+        let items = FlakyVaultItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe)
+        let store = ScriptedEndedStore()
+        let (atelier, key) = try atelierKey()
+        let other = MatrixAccessEndedAccounts.accountKey(issuer: "https://auth.kodera.test/realms/b",
+                                                         serverName: atelier.account.serverName, userId: atelier.account.userId)
+        let harness = try await signedIn(Self.on(), vault: vault, endedStore: store) { $0.holdExchange() }
+        let accounts = harness.model.endedMatrixAccounts
+        // A's exchanged row is written; right after, another account's marker write fails, so the row is unkept.
+        // While the removal reads that row, sibling C's own write repairs the record: the account is clear again
+        // at the same generation, and the removal is refused under the vault lock.
+        try await until("the exchange is sent") { harness.scenario.exchangeBodies.count == 1 }
+        items.atNextEntrySave {
+            store.failsSaves = true
+            XCTAssertFalse(accounts.end(other) { _ in false })
+            XCTAssertFalse(accounts.isPersisted)
+            items.atNextEntryLoad {
+                store.failsSaves = false
+                accounts.record(other, removed: true)
+                XCTAssertTrue(accounts.isPersisted, "C repaired the record")
+            }
+        }
+        harness.scenario.releaseExchange()
+        try await settled(harness)
+        XCTAssertEqual(harness.model.workspaceMessages, .failed(.accessEnded))
+        XCTAssertEqual(accounts.state(key), .removalPending, "a refused removal is held back, never forgotten")
+        XCTAssertTrue(accounts.isPersisted)
+        XCTAssertTrue(try store.load().contains(key), "and kept across a relaunch")
+        XCTAssertEqual(try vault.open(atelier).session?.accessToken, "mat_exchanged", "the row is still stored")
+
+        // The next untapped start is refused, and retries the removal first.
+        let conversation = try openFirstChannel(harness)
+        do { let observed = await conversation.bootstrap(); XCTAssertFalse(observed) }
+        XCTAssertEqual(conversation.lastFailure, .accessEnded)
+        XCTAssertEqual(accounts.state(key), .ended)
+        XCTAssertNil(try vault.open(atelier).session, "the leftover row is removed")
+        XCTAssertTrue(harness.scenario.syncBearers.isEmpty, "no `/sync`")
+        XCTAssertFalse(harness.scenario.bearers.dropFirst().contains("Bearer mat_exchanged"))
+        harness.model.closeChannel()
+    }
+
+    func testALate403CleanupAfterATappedRecoveryOfTheSameAccountKeepsItForTheSignOut() async throws {
+        let store = ScriptedEndedStore()
+        let (atelier, key) = try atelierKey()
+        // An earlier run's `403` whose removal is still owed.
+        try store.save([key])
+        let harness = try await signedIn(Self.on(), endedStore: store)
+        try await settled(harness)
+        XCTAssertEqual(harness.model.workspaceMessages, .failed(.accessEnded))
+        let accounts = harness.model.endedMatrixAccounts
+        XCTAssertEqual(accounts.state(key), .ended)
+        let endedGeneration = accounts.generation(key)
+
+        // The member's tap recovers the same homeserver account before that `403`'s cleanup has run.
+        let conversation = try openFirstChannel(harness)
+        do { let observed = await conversation.bootstrap(allowsInteractiveFallback: true); XCTAssertTrue(observed) }
+        XCTAssertNil(accounts.state(key))
+        XCTAssertGreaterThan(accounts.generation(key), endedGeneration)
+        XCTAssertEqual(try harness.vault.open(atelier).session?.accessToken, "mat_exchanged")
+        for _ in 0..<5 { await Task.yield() }
+
+        // The delayed cleanup runs now, scoped to the `403`'s generation.
+        await harness.model.matrixAccessEnded(fence: SessionFence(), account: atelier.account, accountKey: key,
+                                              endedGeneration: endedGeneration)
+        harness.model.signOut()
+        try await until("signed out") { if case .signedOut = harness.model.phase { true } else { false } }
+        try await until("the recovered session is logged out") {
+            harness.scenario.logoutBearers.contains("Bearer mat_exchanged")
+        }
+    }
+
     func testAnotherOrganisationsLate403CleanupKeepsThisOrganisationsSessionForItsSignOut() async throws {
         let harness = try await signedIn(Self.on(), .init(secondOrganisationId: secondOrgId, secondTenantSlug: "annexe"),
                                          organisationId: orgId)
@@ -1530,7 +1692,10 @@ extension MatrixSessionExchangeAppTests {
 
         // A's `403` cleanup, delayed until now, completes under the same sign-in.
         let atelier = try VaultAccount(serverName: "atelier.kodera.test", userId: "@\(subject):atelier.kodera.test")
-        await harness.model.matrixAccessEnded(fence: SessionFence(), account: atelier)
+        let atelierKey = MatrixAccessEndedAccounts.accountKey(issuer: issuer, serverName: atelier.serverName,
+                                                              userId: atelier.userId)
+        await harness.model.matrixAccessEnded(fence: SessionFence(), account: atelier, accountKey: atelierKey,
+                                              endedGeneration: harness.model.endedMatrixAccounts.generation(atelierKey))
 
         // B's session is still cached by its channel's transport: the sign-out, which asks that transport,
         // logs it out (nothing re-reads the vault in between).
@@ -1669,7 +1834,12 @@ private final class HeldVaultItems: @unchecked Sendable {
     struct WipeRefused: Error {}
     /// The next `count` whole-vault wipes throw (a locked Keychain) and remove nothing.
     func failWipes(_ count: Int) { lock.withLock { wipeFailures = count } }
+    private var onNextWipe: (() -> Void)?
+    /// Runs `action` as the next whole-vault wipe starts.
+    func atNextWipe(_ action: @escaping () -> Void) { lock.withLock { onNextWipe = action } }
     func wipe() throws {
+        let action: (() -> Void)? = lock.withLock { defer { onNextWipe = nil }; return onNextWipe }
+        action?()
         try lock.withLock {
             if wipeFailures > 0 { wipeFailures -= 1; throw WipeRefused() }
             wipeCount += 1; stores.removeAll()
@@ -1775,6 +1945,14 @@ private final class FlakyVaultItems: @unchecked Sendable {
     }
 
     private var afterEntrySave: (() -> Void)?
+    private var atEntryLoad: (() -> Void)?
+    /// Runs `hook` once, as the next issuer-entry read returns (inside the vault lock).
+    func atNextEntryLoad(_ hook: @escaping () -> Void) { lock.withLock { atEntryLoad = hook } }
+    fileprivate func entryLoaded(_ name: String) {
+        guard !name.hasPrefix("key-") else { return }
+        let hook: (() -> Void)? = lock.withLock { defer { atEntryLoad = nil }; return atEntryLoad }
+        hook?()
+    }
     /// Runs `hook` once, right after the next issuer-entry write (inside the vault lock).
     func atNextEntrySave(_ hook: @escaping () -> Void) { lock.withLock { afterEntrySave = hook } }
     fileprivate func entrySaved(_ name: String) {
@@ -1788,7 +1966,8 @@ private final class FlakyVaultItems: @unchecked Sendable {
             if let store = stores[name] { return store }
             let store = FlakyVaultItem(failing: { [unowned self] in self.failSaves },
                                        failingWipes: { [unowned self] in self.failWipes },
-                                       saved: { [unowned self] in self.entrySaved(name) })
+                                       saved: { [unowned self] in self.entrySaved(name) },
+                                       loaded: { [unowned self] in self.entryLoaded(name) })
             stores[name] = store
             return store
         }
@@ -1802,13 +1981,19 @@ private final class FlakyVaultItem: TokenStore, @unchecked Sendable {
     private let failing: @Sendable () -> Bool
     private let failingWipes: @Sendable () -> Bool
     private let saved: @Sendable () -> Void
+    private let loaded: @Sendable () -> Void
     init(failing: @escaping @Sendable () -> Bool, failingWipes: @escaping @Sendable () -> Bool,
-         saved: @escaping @Sendable () -> Void = {}) {
+         saved: @escaping @Sendable () -> Void = {}, loaded: @escaping @Sendable () -> Void = {}) {
         self.failing = failing
         self.failingWipes = failingWipes
         self.saved = saved
+        self.loaded = loaded
     }
-    func load() throws(TokenStoreFailure) -> Data? { try inner.load() }
+    func load() throws(TokenStoreFailure) -> Data? {
+        let data = try inner.load()
+        loaded()
+        return data
+    }
     func save(_ data: Data) throws(TokenStoreFailure) {
         guard !failing() else { throw .keychain(errSecInteractionNotAllowed) }
         try inner.save(data)
@@ -1887,9 +2072,13 @@ private final class WipeRefusingTokenStore: TokenStore, @unchecked Sendable {
     }
     func load() throws(TokenStoreFailure) -> Data? { try inner.load() }
     func save(_ data: Data) throws(TokenStoreFailure) { try inner.save(data) }
+    private var wipeCount = 0
+    /// Deletions that went through.
+    var wipes: Int { lock.withLock { wipeCount } }
     func wipe() throws(TokenStoreFailure) {
         if refusesWipe { throw .keychain(errSecInteractionNotAllowed) }
         try inner.wipe()
+        lock.withLock { wipeCount += 1 }
     }
 }
 
@@ -2172,4 +2361,11 @@ private final class ExchangeAppProtocol: URLProtocol, @unchecked Sendable {
             load.client?.urlProtocolDidFinishLoading(load)
         }
     }
+}
+
+private final class DefaultsSnapshot: @unchecked Sendable {
+    private let lock = NSLock()
+    private var captured: [String: Bool]?
+    var values: [String: Bool]? { lock.withLock { captured } }
+    func capture(_ pairs: [(String, Bool)]) { lock.withLock { captured = Dictionary(uniqueKeysWithValues: pairs) } }
 }
