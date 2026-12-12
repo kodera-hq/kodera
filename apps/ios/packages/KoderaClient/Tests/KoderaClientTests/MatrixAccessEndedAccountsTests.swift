@@ -460,6 +460,50 @@ final class MatrixAccessEndedAccountsTests: XCTestCase {
         XCTAssertEqual(accounts.state(key(issuerB)), .removalPending)
         XCTAssertNil(accounts.state(key(issuerA)))
     }
+
+    // MARK: Round 3f
+
+    func testNothingRecoversAndOnlyTheWritesOwnRowIsRemovableWhileTheRecordIsUnconfirmed() {
+        let store = FlakyEndedStore()
+        let accounts = MatrixAccessEndedAccounts(store: store)
+        let ended = key(issuerA), clear = key(issuerA, "annexe.kodera.test"), other = key(issuerB)
+        accounts.record(ended, removed: true)
+        let tapped = MatrixAccountAdmission(generation: accounts.generation(ended), memberTapped: true, wasEnded: true)
+        let untapped = MatrixAccountAdmission(generation: accounts.generation(clear), memberTapped: false)
+        // Another account's marker write fails: the record is unconfirmed.
+        store.saveFailures = 1
+        accounts.record(other, removed: false)
+        XCTAssertFalse(accounts.isPersisted)
+
+        XCTAssertNil(accounts.recovered(ended, admission: tapped), "a relaunch could lose a `403` recorded meanwhile")
+        XCTAssertEqual(accounts.state(ended), .ended)
+        // The ended row is removable at its ended generation; the clear account's at its admission's generation.
+        XCTAssertEqual(accounts.unkeptWriteGeneration(ended, admission: tapped), tapped.generation)
+        XCTAssertTrue(accounts.canRemoveUnkeptWrite(ended, generation: tapped.generation))
+        XCTAssertEqual(accounts.unkeptWriteGeneration(clear, admission: untapped), untapped.generation)
+        XCTAssertTrue(accounts.canRemoveUnkeptWrite(clear, generation: untapped.generation))
+        // Never a pending removal's row, and never at another generation.
+        XCTAssertNil(accounts.unkeptWriteGeneration(other, admission: nil))
+        XCTAssertFalse(accounts.canRemoveUnkeptWrite(other, generation: accounts.generation(other)))
+        XCTAssertFalse(accounts.canRemoveUnkeptWrite(clear, generation: untapped.generation &+ 1))
+        XCTAssertNil(accounts.unkeptWriteGeneration(clear, admission: MatrixAccountAdmission(
+            generation: untapped.generation &+ 1, memberTapped: false)))
+
+        // Once confirmed again, a clear account's row is its own: nothing to remove; the recovery goes ahead.
+        XCTAssertNotNil(accounts.admission(other, memberTapped: true) { _ in true })
+        XCTAssertTrue(accounts.isPersisted)
+        XCTAssertNil(accounts.unkeptWriteGeneration(clear, admission: untapped))
+        XCTAssertFalse(accounts.canRemoveUnkeptWrite(clear, generation: untapped.generation))
+        let recovered = accounts.recovered(ended, admission: tapped)
+        XCTAssertNotNil(recovered)
+        XCTAssertNil(accounts.state(ended))
+        // A sibling admitted at the ended generation lost to that recovery; the recovered session did not.
+        XCTAssertTrue(accounts.wasSupersededByRecovery(ended, admission: tapped))
+        XCTAssertFalse(accounts.wasSupersededByRecovery(ended, admission: recovered!))
+        // A `403` after the recovery is not a recovery: the loser is logged out.
+        accounts.record(ended, removed: true)
+        XCTAssertFalse(accounts.wasSupersededByRecovery(ended, admission: tapped))
+    }
 }
 
 /// A record whose next reads or writes fail, as many times as asked.

@@ -902,7 +902,8 @@ final class AppSessionModel: ObservableObject {
         if let customFactory = conversationTransportFactory {
             transport = customFactory(scope, core?.requester)
         } else {
-            transport = makeProductionConversationTransport(scope: scope, fence: conversationFence)
+            transport = makeProductionConversationTransport(scope: scope, fence: conversationFence,
+                                                            realmFence: activeSessionFence)
         }
         activeConversation = ChannelConversationModel(
             scope: scope,
@@ -996,6 +997,13 @@ final class AppSessionModel: ObservableObject {
         // Before any session is entered (a relaunch whose retried wipe failed), the issuer saved for that retry
         // is the one wiped: never the whole vault, which would take every other issuer's sessions with it.
         let targetIssuer = vaultIssuer ?? defaults.string(forKey: Self.wipeIssuerKey)
+        // No issuer named and nothing left unwiped (a relaunch's `.ended` already wiped the saved issuer and
+        // cleared it): there is nothing of this app's to wipe, and a whole-vault wipe would take every other
+        // issuer's sessions, keys and installation IDs with it.
+        if targetIssuer == nil, !vaultUnwiped, !defaults.bool(forKey: Self.vaultUnwipedDefaultsKey) {
+            retiringFence?.invalidate()
+            return true
+        }
         do {
             try sessionVault.retireAndWipe(issuer: targetIssuer) {
                 retiringFence?.invalidate()
@@ -1104,7 +1112,7 @@ final class AppSessionModel: ObservableObject {
             }
             self.resolvedTenantSlug = (organisationId, tenant.slug)
             guard let transport = self.makeMatrixTransport(organisationId: organisationId, fence: fence,
-                                                           homeserver: .tenant({ () async throws(MatrixClientFailure) -> String in
+                                                           realmFence: parent, homeserver: .tenant({ () async throws(MatrixClientFailure) -> String in
                                                                tenant.slug
                                                            })) else {
                 self.workspaceStartFailed(id: id, .serviceUnavailable, release: release)
@@ -1213,17 +1221,20 @@ final class AppSessionModel: ObservableObject {
         }
     }
 
-    /// Removes a row stored after `binding`'s account ended, at that ended state only: under the vault lock it
-    /// removes nothing once the account recovered (a sibling's own session), moved to a newer `403`, or the
-    /// fence retired. A pending removal is left to that removal.
-    private nonisolated static func removeStoredSessionOfEndedAccount(
-        _ vault: KeychainSessionVault, binding: SessionVaultBinding, fence: SessionFence,
-        endedAccounts: MatrixAccessEndedAccounts
+    /// Removes a row a store wrote under `admission` and then found unkept: while `binding`'s account is
+    /// ended, or still clear at that admission's generation with the persisted record unconfirmed (another
+    /// account's marker write failed), at that generation only. Under the vault lock it removes nothing once
+    /// the account recovered (a sibling's own session), moved to a newer `403`, or the fence retired. A pending
+    /// removal is left to that removal.
+    private nonisolated static func removeStoredSessionOfUnkeptWrite(
+        _ vault: KeychainSessionVault, binding: SessionVaultBinding, admission: MatrixAccountAdmission?,
+        fence: SessionFence, endedAccounts: MatrixAccessEndedAccounts
     ) -> Bool {
         let key = accountKey(binding)
-        guard !fence.isInvalidated, let generation = endedAccounts.endedGeneration(key) else { return false }
+        guard !fence.isInvalidated,
+              let generation = endedAccounts.unkeptWriteGeneration(key, admission: admission) else { return false }
         return (try? vault.removeSession(binding, isActive: {
-            !fence.isInvalidated && endedAccounts.isEnded(key, generation: generation)
+            !fence.isInvalidated && endedAccounts.canRemoveUnkeptWrite(key, generation: generation)
         })) ?? false
     }
 
@@ -1244,9 +1255,12 @@ final class AppSessionModel: ObservableObject {
             userId: binding.account.userId, deviceId: record.deviceId, accessToken: record.accessToken, refreshToken: record.refreshToken)
     }
 
+    /// `fence` is the channel's (it retires when the channel closes or switches); `realmFence` is the signed-in
+    /// session's, which account-wide outcomes (a `403`'s removal and record) are tied to.
     private func makeProductionConversationTransport(
         scope: ChannelConversationScope,
-        fence: SessionFence
+        fence: SessionFence,
+        realmFence: SessionFence
     ) -> (any ChannelConversationTransport)? {
         guard let org = channels.loadedOrganisation, org.id == scope.organisationId else { return nil }
         let homeserver: HomeserverSource
@@ -1260,7 +1274,7 @@ final class AppSessionModel: ObservableObject {
             homeserver = .organisation
         }
         guard let transport = makeMatrixTransport(organisationId: scope.organisationId, fence: fence,
-                                                  homeserver: homeserver) else { return nil }
+                                                  realmFence: realmFence, homeserver: homeserver) else { return nil }
         activeMatrixTransport = transport
         return transport
     }
@@ -1281,9 +1295,14 @@ final class AppSessionModel: ObservableObject {
         func set(_ value: SessionVaultBinding) { lock.withLock { stored = value } }
     }
 
+    /// `fence` scopes this transport's own work (a channel, or the workspace start) and retires with it;
+    /// `realmFence` is the signed-in session's. An account's `403` (its record, the removal of its stored
+    /// session, the in-memory copies dropped) is the account's, not the channel's: it holds while the member
+    /// stays signed in, even when the channel that heard it closed meanwhile.
     private func makeMatrixTransport(
         organisationId: String,
         fence: SessionFence,
+        realmFence: SessionFence,
         homeserver: HomeserverSource
     ) -> MatrixChannelConversationTransport? {
         guard let clients = core,
@@ -1366,6 +1385,13 @@ final class AppSessionModel: ObservableObject {
                 protocolClass: matrixProtocolClass
             )
         }
+        // A failed vault read is not an empty slot: no exchange may write over a session that could not be read.
+        if let made = exchanger {
+            exchanger = { request throws(MatrixClientFailure) -> MatrixExchangeResult in
+                guard !vaultReadFailed.withLock({ $0 }) else { throw .serviceUnavailable }
+                return try await made(request)
+            }
+        }
         // Switched off (no exchanger), the store keeps today's checks.
         let exchangeWired: Bool
         if case .some = exchanger { exchangeWired = true } else { exchangeWired = false }
@@ -1427,7 +1453,7 @@ final class AppSessionModel: ObservableObject {
             homeserverSlug: resolveSlug,
             forgetVault: { _, _ in
                 guard let binding = box.binding else { return false }
-                return Self.endAccess(vault, binding: binding, fence: fence, endedAccounts: endedAccounts)
+                return Self.endAccess(vault, binding: binding, fence: realmFence, endedAccounts: endedAccounts)
             },
             admitAccount: { memberTapped in
                 // Not resolved yet: no account to hold back, and nothing stored is read before resolution.
@@ -1435,7 +1461,7 @@ final class AppSessionModel: ObservableObject {
                     return MatrixAccountAdmission(generation: 0, memberTapped: memberTapped)
                 }
                 return endedAccounts.admission(Self.accountKey(binding), memberTapped: memberTapped) { generation in
-                    Self.removeEndedSession(vault, binding: binding, fence: fence, endedAccounts: endedAccounts,
+                    Self.removeEndedSession(vault, binding: binding, fence: realmFence, endedAccounts: endedAccounts,
                                             generation: generation)
                 }
             },
@@ -1444,7 +1470,7 @@ final class AppSessionModel: ObservableObject {
                 return endedAccounts.isCurrent(Self.accountKey(binding), admission)
             },
             onAccessEnded: { [weak self] in
-                Task { @MainActor in await self?.matrixAccessEnded(fence: fence) }
+                Task { @MainActor in await self?.matrixAccessEnded(fence: realmFence) }
             },
             onAccountRecovered: { admission in
                 // Only a stored new session, from the member's own tap, ends the ended state, and only when no
@@ -1452,10 +1478,14 @@ final class AppSessionModel: ObservableObject {
                 guard let binding = box.binding else { return nil }
                 return endedAccounts.recovered(Self.accountKey(binding), admission: admission)
             },
-            forgetEndedVault: { _, _ in
+            forgetEndedVault: { _, _, admission in
                 guard let binding = box.binding else { return false }
-                return Self.removeStoredSessionOfEndedAccount(vault, binding: binding, fence: fence,
-                                                              endedAccounts: endedAccounts)
+                return Self.removeStoredSessionOfUnkeptWrite(vault, binding: binding, admission: admission,
+                                                             fence: realmFence, endedAccounts: endedAccounts)
+            },
+            recoverySuperseded: { admission in
+                guard let binding = box.binding else { return false }
+                return endedAccounts.wasSupersededByRecovery(Self.accountKey(binding), admission: admission)
             },
             sessionFence: fence
         )

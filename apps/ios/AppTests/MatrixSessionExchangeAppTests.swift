@@ -1051,6 +1051,128 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
         XCTAssertEqual(items.loads, 0, "the Keychain slot was never opened")
         XCTAssertEqual(items.saves, 0)
     }
+
+    // MARK: Round 3f
+
+    private func otherIssuersSession(in vault: KeychainSessionVault) throws -> (SessionVaultBinding, String) {
+        let otherBinding = SessionVaultBinding(issuer: "https://auth.kodera.test/realms/other",
+            account: try VaultAccount(serverName: "atelier.kodera.test", userId: "@\(subject):atelier.kodera.test"),
+            organisationId: orgId, deviceId: "fixture-device")
+        let otherSession = try PersistedMatrixSession(homeserverOrigin: "https://atelier.kodera.test",
+            serverName: "atelier.kodera.test", userId: "@\(subject):atelier.kodera.test",
+            deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVW99", accessToken: "mat_other", refreshToken: "mar_other").encodeVaultData()
+        XCTAssertTrue(try vault.sealIfActive(otherSession, binding: otherBinding) { true })
+        return (otherBinding, try vault.open(otherBinding).installationId)
+    }
+
+    func testARelaunchWipeThatRecoversOnEndedNeverWidensTheFollowingWipeToTheWholeVault() async throws {
+        let items = HeldVaultItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe)
+        let (otherBinding, otherInstallation) = try otherIssuersSession(in: vault)
+        let store = ScriptedEndedStore()
+        let wipeIssuerKey = "io.kodera.app.session.vault_wipe_issuer"
+        let vaultUnwipedKey = "io.kodera.app.session.vault_unwiped"
+
+        // The member signs out while the marker record takes no write: the issuer's vault is wiped, the wipe is
+        // kept to retry.
+        let harness = try await signedIn(Self.on(), vault: vault, endedStore: store)
+        try await settled(harness)
+        store.failsSaves = true
+        harness.model.signOut()
+        try await until("signed out") { if case .signedOut = harness.model.phase { true } else { false } }
+        await harness.model.stopObservingSessionEnds()
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: harness.defaultsName))
+        XCTAssertEqual(defaults.string(forKey: wipeIssuerKey), issuer)
+
+        // Relaunch: the retried wipe fails once more (its marker write), then the record takes writes again. The
+        // `.ended` that follows wipes the saved issuer and clears it; the `.requireWipe` right after names no
+        // issuer and has nothing left to wipe.
+        store.failsSaves = false
+        store.failNextSaves(1)
+        let relaunched = try await signedIn(Self.on(), vault: vault, endedStore: store,
+                                            defaultsName: harness.defaultsName, launchOnly: true)
+        try await until("the relaunch settles") { relaunched.model.phase != .restoring }
+        await relaunched.model.stopObservingSessionEnds()
+
+        XCTAssertEqual(items.wipes, 0, "the whole vault is never wiped")
+        XCTAssertNil(defaults.string(forKey: wipeIssuerKey))
+        XCTAssertFalse(defaults.bool(forKey: vaultUnwipedKey))
+        let kept = try vault.open(otherBinding)
+        XCTAssertEqual(kept.session?.accessToken, "mat_other", "the other issuer's session and key survive")
+        XCTAssertEqual(kept.installationId, otherInstallation)
+    }
+
+    func testAnAccessEndedHeardAsTheChannelClosesStillEndsTheAccountWhileTheMemberStaysSignedIn() async throws {
+        let store = ScriptedEndedStore()
+        let harness = try await signedIn(Self.on(), .init(exchangeStatuses: [200, 403]), endedStore: store)
+        try await until("the workspace syncs") { harness.model.workspaceMessages == .synced }
+        let atelier = try binding("atelier.kodera.test")
+        XCTAssertEqual(try harness.vault.open(atelier).session?.accessToken, "mat_exchanged")
+        let accounts = harness.model.endedMatrixAccounts
+        let key = MatrixAccessEndedAccounts.accountKey(issuer: issuer, serverName: atelier.account.serverName,
+                                                       userId: atelier.account.userId)
+
+        // The homeserver refuses the session and its refresh; the re-exchange answers `403`. The member closes
+        // the channel just as that `403` is recorded, before its removal runs.
+        harness.scenario.revokeExchangedSession()
+        let conversation = try openFirstChannel(harness)
+        let channelFence = conversation.fence
+        store.atNextSave { channelFence.invalidate() }
+        do { let observed = await conversation.bootstrap(); XCTAssertFalse(observed) }
+        harness.model.closeChannel()
+
+        guard case .signedIn = harness.model.phase else { return XCTFail("the Core session ended") }
+        XCTAssertTrue(channelFence.isInvalidated)
+        XCTAssertEqual(accounts.state(key), .ended, "the account's `403` is the realm session's, not the channel's")
+        XCTAssertNil(try harness.vault.open(atelier).session, "the refused session is removed")
+        XCTAssertEqual(try store.load(), [], "nothing left pending")
+
+        // A reopened channel never restores or exchanges for that account without the member's tap.
+        let syncs = harness.scenario.syncBearers.count
+        let exchanges = harness.scenario.exchangeBodies.count
+        let reopened = try openFirstChannel(harness)
+        do { let observed = await reopened.bootstrap(); XCTAssertFalse(observed) }
+        XCTAssertEqual(reopened.lastFailure, .accessEnded)
+        XCTAssertEqual(harness.scenario.syncBearers.count, syncs, "no `/sync`")
+        XCTAssertEqual(harness.scenario.exchangeBodies.count, exchanges)
+        XCTAssertEqual(harness.ssoPrompts.value, 0)
+        harness.model.closeChannel()
+    }
+
+    func testAKeychainReadThatFailsOnceIsNeverTakenForAnEmptySlotByTheExchange() async throws {
+        let items = HeldVaultItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe)
+        // A valid session is already stored for this account.
+        let atelier = try binding("atelier.kodera.test")
+        let stored = try PersistedMatrixSession(homeserverOrigin: "https://atelier.kodera.test",
+            serverName: "atelier.kodera.test", userId: atelier.account.userId, deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVW77",
+            accessToken: "mat_stored", refreshToken: "mar_stored").encodeVaultData()
+        XCTAssertTrue(try vault.sealIfActive(stored, binding: atelier) { true })
+        // No workspace start exchange: Core cannot say which tenant until the channel opens.
+        let harness = try await signedIn(Self.on(), .init(tenantsStatus: 503), vault: vault)
+        try await settled(harness)
+        harness.scenario.setTenantsStatus(200)
+        let conversation = try openFirstChannel(harness)
+
+        // The channel resolves its homeserver and opens the slot; the session read right after fails once, and
+        // the Keychain is readable again by the time the exchange would ask for the installation ID.
+        items.failEntryLoad(skipping: 1)
+        let readsBefore = items.issuerEntryReads
+        do { let observed = await conversation.bootstrap(); XCTAssertFalse(observed) }
+
+        XCTAssertEqual(items.failedLoads, 1)
+        // The homeserver's resolution read the slot, the session read failed, and nothing read it again: the
+        // exchange never asked for the installation ID.
+        XCTAssertEqual(items.issuerEntryReads - readsBefore, 2)
+        XCTAssertEqual(conversation.lastFailure, .serviceUnavailable)
+        XCTAssertTrue(harness.scenario.exchangeBodies.isEmpty, "no exchange `POST`")
+        XCTAssertFalse(harness.scenario.paths.contains("/_matrix/client/v3/sync"))
+        XCTAssertEqual(try vault.open(atelier).session?.accessToken, "mat_stored", "the stored session is kept")
+        XCTAssertEqual(harness.ssoPrompts.value, 0)
+        harness.model.closeChannel()
+    }
 }
 
 /// A loaded room whose next sync meets an exchange `403`.
@@ -1093,6 +1215,30 @@ private final class HeldVaultItems: @unchecked Sendable {
 
     private var reads = 0
     private var onNextSeal: (() -> Void)?
+    private var wipeCount = 0
+    private var failSkips: Int?
+    private var failures = 0
+    private var entryReads = 0
+
+    /// Whole-vault wipes (`retireAndWipe(issuer: nil)`).
+    var wipes: Int { lock.withLock { wipeCount } }
+    /// Issuer-entry reads (each vault open or seal reads its issuer's entry once).
+    var issuerEntryReads: Int { lock.withLock { entryReads } }
+    /// Issuer-entry reads made to fail.
+    var failedLoads: Int { lock.withLock { failures } }
+    /// The issuer-entry read after the next `skipping` ones fails once (a locked Keychain).
+    func failEntryLoad(skipping: Int) { lock.withLock { failSkips = skipping } }
+    fileprivate func loadFails(_ name: String) -> Bool {
+        lock.withLock {
+            guard !name.hasPrefix("key-") else { return false }
+            entryReads += 1
+            guard let skips = failSkips else { return false }
+            guard skips == 0 else { failSkips = skips - 1; return false }
+            failSkips = nil
+            failures += 1
+            return true
+        }
+    }
 
     var saves: Int { lock.withLock { writes } }
     var loads: Int { lock.withLock { reads } }
@@ -1119,10 +1265,10 @@ private final class HeldVaultItems: @unchecked Sendable {
             stores[name] = store
             return store
         }
-        return HeldVaultItem(inner: inner, owner: self)
+        return HeldVaultItem(name: name, inner: inner, owner: self)
     }
 
-    func wipe() { lock.withLock { stores.removeAll() } }
+    func wipe() { lock.withLock { wipeCount += 1; stores.removeAll() } }
 
     fileprivate func willLoad() {
         let hold: Bool = lock.withLock {
@@ -1140,11 +1286,15 @@ private final class HeldVaultItems: @unchecked Sendable {
 }
 
 private final class HeldVaultItem: TokenStore, @unchecked Sendable {
+    private let name: String
     private let inner: InMemoryTokenStore
     private let owner: HeldVaultItems
-    init(inner: InMemoryTokenStore, owner: HeldVaultItems) { self.inner = inner; self.owner = owner }
+    init(name: String, inner: InMemoryTokenStore, owner: HeldVaultItems) {
+        self.name = name; self.inner = inner; self.owner = owner
+    }
     func load() throws(TokenStoreFailure) -> Data? {
         owner.willLoad()
+        if owner.loadFails(name) { throw .keychain(errSecInteractionNotAllowed) }
         return try inner.load()
     }
     func save(_ data: Data) throws(TokenStoreFailure) {
@@ -1235,6 +1385,37 @@ private final class FlakyVaultItem: TokenStore, @unchecked Sendable {
     func wipe() throws(TokenStoreFailure) {
         guard !failingWipes() else { throw .keychain(errSecInteractionNotAllowed) }
         try inner.wipe()
+    }
+}
+
+/// A pending-removal record kept in memory, whose writes can be made to fail and can run a hook first.
+private final class ScriptedEndedStore: MatrixAccessEndedStore, @unchecked Sendable {
+    struct Unavailable: Error {}
+    private let lock = NSLock()
+    private var keys: Set<String> = []
+    private var failing = false
+    private var failuresLeft = 0
+    private var onNextSave: (@Sendable () -> Void)?
+    /// Every write fails while this is set.
+    var failsSaves: Bool {
+        get { lock.withLock { failing } }
+        set { lock.withLock { failing = newValue } }
+    }
+    /// The next `count` writes fail.
+    func failNextSaves(_ count: Int) { lock.withLock { failuresLeft = count } }
+    /// Runs `hook` as the next write starts.
+    func atNextSave(_ hook: @escaping @Sendable () -> Void) { lock.withLock { onNextSave = hook } }
+    func load() throws -> Set<String> { lock.withLock { keys } }
+    func save(_ keys: Set<String>) throws {
+        let (hook, fails): ((@Sendable () -> Void)?, Bool) = lock.withLock {
+            defer { onNextSave = nil }
+            var fails = failing
+            if failuresLeft > 0 { failuresLeft -= 1; fails = true }
+            return (onNextSave, fails)
+        }
+        hook?()
+        if fails { throw Unavailable() }
+        lock.withLock { self.keys = keys }
     }
 }
 

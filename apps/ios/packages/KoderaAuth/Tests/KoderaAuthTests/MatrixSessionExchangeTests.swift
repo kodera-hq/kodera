@@ -822,7 +822,8 @@ extension MatrixSessionExchangeTests {
                 forgetVault: { _, _ in accounts.end(key) { _ in false } },
                 admitAccount: { tapped in accounts.admission(key, memberTapped: tapped) { _ in true } },
                 admissionCurrent: { accounts.isCurrent(key, $0) },
-                onAccountRecovered: { accounts.recovered(key, admission: $0) })
+                onAccountRecovered: { accounts.recovered(key, admission: $0) },
+                recoverySuperseded: { accounts.wasSupersededByRecovery(key, admission: $0) })
         }
         let first = try racer("mat_first"), second = try racer("mat_second")
         func tappedSync(_ transport: MatrixChannelConversationTransport) -> Task<MatrixClientFailure?, Never> {
@@ -846,8 +847,9 @@ extension MatrixSessionExchangeTests {
         XCTAssertEqual(items.writes, 1, "the loser wrote nothing")
         XCTAssertEqual(try vault.open(atelier).session?.accessToken, winner, "the winner's credentials stay")
         XCTAssertNil(accounts.state(key), "recovered once")
+        // Both sessions live on the same device: a logout of the loser would end the winner's device too.
         let logouts = ExchangeFixture.requests.filter { $0.url?.path == "/_matrix/client/v3/logout" }
-        XCTAssertEqual(logouts.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer \(loser)"])
+        XCTAssertEqual(logouts.count, 0, "\(loser) is dropped, never logged out")
         let syncs = ExchangeFixture.requests.filter { $0.url?.path == "/_matrix/client/v3/sync" }
         XCTAssertEqual(syncs.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer \(winner)"])
     }
