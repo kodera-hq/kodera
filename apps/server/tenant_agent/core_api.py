@@ -114,7 +114,7 @@ class CoreApi:
         *,
         timeout: float | None = None,
         not_found: type[Exception] | None = None,
-        gone: bool = False,
+        gone: bool = True,
     ) -> Any:
         return self._call(method, path, body, timeout=timeout, not_found=not_found, gone=gone)[1]
 
@@ -141,7 +141,6 @@ class CoreApi:
             "POST",
             f"/agent/v1/commands/{command_id}/ack",
             {"accepted_at": now(), "agent_version": AGENT_VERSION, "boot_id": self._boot_id},
-            gone=True,
         )
         return answer
 
@@ -157,7 +156,7 @@ class CoreApi:
             body["error_detail"] = outcome["detail"]
         if outcome.get("artefacts") is not None:
             body["artefacts"] = outcome["artefacts"]
-        self._request("POST", f"/agent/v1/commands/{command_id}/result", body, gone=True)
+        self._request("POST", f"/agent/v1/commands/{command_id}/result", body)
 
     def report_exchange_status(
         self, *, socket_serving: bool, sweep_failing: bool, last_sweep_at: str
