@@ -17,6 +17,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
+from .core_api import utc_instant_valid
 from .synapse import livekit_room
 
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -94,6 +95,15 @@ def _write_durable(
 _FSYNC_UNSUPPORTED = frozenset(
     {errno.EINVAL, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EBADF, errno.EROFS}
 )
+
+
+def _fsync_file(path: Path) -> None:
+    """Flush a file already in place: what a rename whose directory flush failed left behind."""
+    fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def _fsync_directory(path: Path) -> None:
@@ -216,6 +226,15 @@ class MemberSet:
     erased: frozenset[str] = frozenset()  # inactive subjects of erased people (ADR-0018)
 
 
+@dataclass(frozen=True)
+class KeptMemberSet:
+    """What `State.keep` did: the set now in force, and whether the candidate advanced the
+    stored revision and was written (`applied_new`), or a higher one was kept instead."""
+
+    in_force: MemberSet
+    applied_new: bool
+
+
 class State:
     def __init__(self, directory: Path) -> None:
         self._dir = directory
@@ -226,6 +245,13 @@ class State:
         # Serialize account transitions with deletion of that account's SSO devices.
         self._resweep_locks = tuple(threading.Lock() for _ in range(64))
         self._sweep_unavailable = False
+        # Mirrors the durable member sync hold, so a failed write still closes admission in this
+        # process (`member_sync_hold` reports the higher of the two).
+        self._member_sync_hold_memory: int | None = None
+        # A hold whose revision could not be read: only a set newly applied releases it.
+        self._member_sync_hold_unknown = False
+        # A durable hold already unlinked whose exchange-dir flush failed: retry flush before release.
+        self._member_sync_hold_unlink_unflushed: int | None = None
         self._room_locks_guard = threading.Lock()
         self._room_locks: dict[str, threading.RLock] = {}
         self._room_dispute_epochs: dict[str, int] = {}
@@ -292,7 +318,23 @@ class State:
         return value
 
     def record(self, command_id: str, result: dict[str, Any]) -> None:
-        _write(self._ledger(command_id), result)
+        """Durable (flushed file, atomic rename, flushed directory): a member sync hold is
+        released only after the result it relies on would survive a power loss."""
+        _write_durable(self._ledger(command_id), result)
+
+    def confirm_durable(self, command_id: str) -> None:
+        """Before a replayed result releases a hold: flush that result and the set in force,
+        each with its directory. A rename whose directory flush failed (`EIO`) is visible yet
+        may not survive a power loss; any failure raises and the hold stays."""
+        with self._member_gate, self._lock:
+            path = self._ledger(command_id)
+            _fsync_file(path)
+            _fsync_directory(path.parent)
+            members = self._dir / "member_set.json"
+            if members.exists():
+                _fsync_file(members)
+            # `member_set.json`'s rename, and the `ledger/` entry itself.
+            _fsync_directory(self._dir)
 
     def prune(self, older_than_s: float = 30 * 24 * 3600) -> int:
         """Forget ledger entries past any redelivery: Core's commands expire within 30 days."""
@@ -319,13 +361,16 @@ class State:
             frozenset(value.get("erased", [])),
         )
 
-    def keep(self, candidate: MemberSet) -> MemberSet:
-        """Store `candidate` unless a higher revision is stored; return the set now in force."""
+    def keep(self, candidate: MemberSet) -> KeptMemberSet:
+        """Store `candidate` unless a higher revision is stored; return the set now in force
+        and whether `candidate` advanced the stored revision (`applied_new`). An older set
+        delivered after a newer one keeps the newer one and applies nothing."""
         with self._member_gate, self._lock:
             current = self.member_set()
             if current is not None and current.revision > candidate.revision:
-                return current
-            _write(
+                return KeptMemberSet(current, applied_new=False)
+            # Durable before any member sync hold it satisfies is released.
+            _write_durable(
                 self._dir / "member_set.json",
                 {
                     "revision": candidate.revision,
@@ -335,7 +380,9 @@ class State:
                     "erased": sorted(candidate.erased),
                 },
             )
-            return candidate
+            return KeptMemberSet(
+                candidate, applied_new=current is None or candidate.revision > current.revision
+            )
 
     # -- the channel set (ADR-0018) ----------------------------------------------------------
 
@@ -2181,40 +2228,214 @@ class State:
             doc = self.sweep_work()
             return bool(doc["blocked"] or doc["recovery"] or doc["targets"])
 
+    # Records written only once the exchange has been active on this VM. Any of them without a
+    # device ledger is a ledger lost (a partial restore): the sweeper would recover it.
+    _EXCHANGE_HISTORY = (
+        "last_pull.json",
+        "sweep.json",
+        "sweep_hold.json",
+        "jti.json",
+        "watermarks.json",
+        "sign_out_inflight.json",
+        "resweeps.json",
+        "resweeps_completed.json",
+        "member_sync_hold.json",
+        "visibility_barrier.json",
+    )
+
+    def exchange_cleanup_outstanding(self) -> bool:
+        """Whether any exchange cleanup awaits a sweep: a hold, scan or deletion work, a device
+        still in the ledger, a pending re-sweep, or a device ledger missing after the exchange
+        has been active (`_EXCHANGE_HISTORY`). A tenant with no exchange history has nothing to
+        recover. A ledger present but unreadable is outstanding; any other unreadable record
+        raises (the caller reports failing)."""
+        with self._lock:
+            if self.sweep_blocked():
+                return True
+            if self._exchange("devices.json").exists():
+                doc = self._ledger_doc()
+                if doc is None or doc["devices"]:
+                    return True
+            elif any(self._exchange(name).exists() for name in self._EXCHANGE_HISTORY):
+                return True
+            return bool(self.pending_resweeps())
+
     def last_pull(self) -> float | None:
         """When the agent last pulled from Core successfully; `None` before any is recorded."""
         with self._lock:
             stored = self._read_exchange("last_pull.json")
             return None if stored is None else float(stored["at"])
 
+    def _stored_member_sync_hold(self) -> int | None:
+        stored = self._read_exchange("member_sync_hold.json")
+        if stored is None and not self._exchange("member_sync_hold.json").exists():
+            return None
+        if not isinstance(stored, dict):
+            raise ValueError("unreadable member sync hold")
+        revision = stored.get("required_revision")
+        if type(revision) is not int or revision < 1:
+            raise ValueError("invalid member sync hold revision")
+        return revision
+
     def member_sync_hold(self) -> int | None:
+        """The member-set revision that must be applied before admission reopens: the higher
+        of the durable hold and this process's in-memory one. An unreadable record raises."""
         with self._lock:
-            stored = self._read_exchange("member_sync_hold.json")
-            if stored is None and not self._exchange("member_sync_hold.json").exists():
-                return None
-            if not isinstance(stored, dict):
-                raise ValueError("unreadable member sync hold")
-            revision = stored.get("required_revision")
-            if type(revision) is not int or revision < 1:
-                raise ValueError("invalid member sync hold revision")
-            return revision
+            stored = self._stored_member_sync_hold()
+            held = [
+                r
+                for r in (
+                    stored,
+                    self._member_sync_hold_memory,
+                    self._member_sync_hold_unlink_unflushed,
+                )
+                if r is not None
+            ]
+            if self._member_sync_hold_unknown:
+                held.append(1)  # held, whatever the revision turns out to be
+            return max(held) if held else None
+
+    def hold_member_sync_in_memory(self, required_revision: int | None) -> None:
+        """Hold this process only: what a failed durable write still guarantees. `None` is a
+        revision that could not be read, released only by a set newly applied."""
+        with self._lock:
+            if required_revision is None:
+                self._member_sync_hold_unknown = True
+                return
+            revision = max(1, int(required_revision))
+            self._member_sync_hold_memory = max(self._member_sync_hold_memory or 0, revision)
 
     def hold_member_sync(self, required_revision: int) -> None:
+        """Held in memory first, so a write that fails still closes admission here."""
         with self._lock:
             revision = max(1, int(required_revision))
+            self.hold_member_sync_in_memory(revision)
             # An unreadable hold may contain a higher revision; never overwrite it.
-            existing = self.member_sync_hold()
+            existing = self._stored_member_sync_hold()
             self._write_exchange(
                 "member_sync_hold.json", {"required_revision": max(existing or 0, revision)}
             )
+            self._member_sync_hold_unlink_unflushed = None
 
-    def clear_member_sync_hold(self) -> None:
+    def clear_member_sync_hold(self, applied_revision: int, *, newly_applied: bool = True) -> None:
+        """Release what a member set at `applied_revision` satisfies, and nothing more: a hold
+        on a higher revision stays, in memory and on disk. Called only once that set and its
+        command's result are durable. A hold of unknown revision is released only by a set
+        `newly_applied` (never by a replayed result). An unreadable hold raises and stays."""
         with self._lock:
+            # Durable first: a read, unlink or flush that fails leaves the in-memory hold set,
+            # and an unflushed unlink stays pending until the directory flush succeeds.
+            stored = self._stored_member_sync_hold()
             path = self._exchange("member_sync_hold.json")
+            unflushed = self._member_sync_hold_unlink_unflushed
+            need_flush = unflushed is not None and unflushed <= applied_revision
+            if stored is not None and stored <= applied_revision:
+                self._member_sync_hold_unlink_unflushed = max(unflushed or 0, stored)
+                path.unlink(missing_ok=True)
+                need_flush = True
+            if need_flush:
+                _fsync_directory(path.parent)
+                if (
+                    self._member_sync_hold_unlink_unflushed is not None
+                    and self._member_sync_hold_unlink_unflushed <= applied_revision
+                ):
+                    self._member_sync_hold_unlink_unflushed = None
+            if newly_applied:
+                self._member_sync_hold_unknown = False
+            memory = self._member_sync_hold_memory
+            if memory is not None and memory <= applied_revision:
+                self._member_sync_hold_memory = None
+
+    def forget_pull(self) -> None:
+        """Before a listener starts, admission must wait for a pull made by this process: a
+        pull recorded before a restart says nothing about commands that arrived since."""
+        with self._lock:
+            path = self._exchange("last_pull.json")
             path.unlink(missing_ok=True)
-            _fsync_directory(path.parent)
+            if path.parent.is_dir():
+                _fsync_directory(path.parent)
 
     def record_pull(self, *, now: float | None = None) -> None:
         now = time.time() if now is None else now
         with self._lock:
             self._write_exchange("last_pull.json", {"at": now})
+
+    # -- what must outlive the process: Core's visibility window, the status report ----------
+    # Each record is written by `_write_durable` (owner-only, flushed, atomic rename). Times are
+    # wall-clock seconds, the only clock two processes share.
+
+    def visibility_barrier(self) -> float | None:
+        """Until when an empty command page proves nothing: Core may still hide a command it
+        delivered to an earlier pull (`VISIBILITY_TIMEOUT_S`). Unreadable raises."""
+        with self._lock:
+            stored = self._read_exchange("visibility_barrier.json", reject_duplicates=True)
+            if stored is None and not self._exchange("visibility_barrier.json").exists():
+                return None
+            if (
+                not isinstance(stored, dict)
+                or set(stored) != {"until"}
+                or not _finite_number(stored["until"])
+            ):
+                raise ValueError("unreadable visibility barrier")
+            return float(stored["until"])
+
+    def keep_visibility_barrier(self, until: float) -> None:
+        with self._lock:
+            self._write_exchange("visibility_barrier.json", {"until": float(until)})
+
+    def sweep_failure_latch(self) -> str | None:
+        """The `last_sweep_at` of a failing sweep Core has not yet acknowledged with `204`.
+        Unreadable raises: the caller reports failing."""
+        with self._lock:
+            stored = self._read_exchange("sweep_failure_latch.json", reject_duplicates=True)
+            if stored is None and not self._exchange("sweep_failure_latch.json").exists():
+                return None
+            if (
+                not isinstance(stored, dict)
+                or set(stored) != {"last_sweep_at"}
+                # The outgoing contract, calendar included: a latch Core would refuse is
+                # unreadable, and the caller reports failing with a valid instant instead.
+                or not utc_instant_valid(stored["last_sweep_at"])
+            ):
+                raise ValueError("unreadable sweep failure latch")
+            return str(stored["last_sweep_at"])
+
+    def latch_sweep_failure(self, last_sweep_at: str) -> None:
+        with self._lock:
+            self._write_exchange("sweep_failure_latch.json", {"last_sweep_at": last_sweep_at})
+
+    def clear_sweep_failure_latch(self, last_sweep_at: str) -> None:
+        """Only the failure that was reported: a newer one latched since stays."""
+        with self._lock:
+            try:
+                current = self.sweep_failure_latch()
+            except ValueError:
+                current = None  # unreadable: the report just sent was `sweep_failing=True`
+            else:
+                if current is not None and current != last_sweep_at:
+                    return
+            path = self._exchange("sweep_failure_latch.json")
+            if path.exists():
+                path.unlink()
+                _fsync_directory(path.parent)
+
+    def status_report(self) -> dict[str, Any] | None:
+        """The report's retry schedule: `{"not_before", "unsupported", "failing"}`."""
+        with self._lock:
+            stored = self._read_exchange("status_report.json", reject_duplicates=True)
+            if stored is None and not self._exchange("status_report.json").exists():
+                return None
+            if (
+                not isinstance(stored, dict)
+                or set(stored) != {"not_before", "unsupported", "failing"}
+                or not (stored["not_before"] is None or _finite_number(stored["not_before"]))
+                or type(stored["unsupported"]) is not int
+                or not 0 <= stored["unsupported"] <= 10**6
+                or type(stored["failing"]) is not bool
+            ):
+                raise ValueError("unreadable status report schedule")
+            return stored
+
+    def keep_status_report(self, doc: dict[str, Any]) -> None:
+        with self._lock:
+            self._write_exchange("status_report.json", doc)

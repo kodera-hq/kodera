@@ -1,4 +1,4 @@
-"""ADR-0027 A2a: admission, bounded transport and the dark release floor."""
+"""ADR-0027 A2a: admission, bounded transport and the release floor's entry point."""
 
 import errno
 import io
@@ -228,7 +228,7 @@ def test_unsuccessful_pulls_expire_within_ten_minutes(rig, monkeypatch, cause):
         "credential-revoked": urllib.error.HTTPError("https://core.test", 401, "refused", {}, None),
         "egress-blocked": TimeoutError("blocked"),
     }
-    monkeypatch.setattr("urllib.request.urlopen", Mock(side_effect=errors[cause]))
+    monkeypatch.setattr(api, "_opener", SimpleNamespace(open=Mock(side_effect=errors[cause])))
     agent = Agent(api, SimpleNamespace(kinds=()), rig.state, rig.config)
     for age in (1, 300, 600, 601):
         monkeypatch.setattr("tenant_agent.exchange.wall_time", lambda age=age: NOW + age)
@@ -474,7 +474,9 @@ def test_socket_refuses_symlink_directories_and_existing_files(rig):
     assert target.read_text() == "keep" and path.is_symlink()
 
 
-def test_main_starts_no_socket_with_all_settings_present(rig, monkeypatch):
+def test_main_without_a_synapse_admin_starts_no_socket_even_with_all_settings(rig, monkeypatch):
+    # A4's release floor (`run` binds iff all three settings are set) is covered in
+    # test_tenant_agent_exchange_status.py; with no Synapse admin there is nothing to serve.
     monkeypatch.setattr(entry.Config, "from_env", lambda _: rig.config)
     monkeypatch.setattr(entry.Handlers, "reapply", lambda _: None)
     monkeypatch.setattr(entry.Agent, "poll_once", lambda *args, **kwargs: 0)
@@ -482,7 +484,7 @@ def test_main_starts_no_socket_with_all_settings_present(rig, monkeypatch):
         entry, "make_server", lambda *args: SimpleNamespace(serve_forever=lambda: None)
     )
     monkeypatch.setattr(entry.time, "sleep", Mock(side_effect=KeyboardInterrupt))
-    start = Mock(side_effect=AssertionError("dark socket started"))
+    start = Mock(side_effect=AssertionError("socket started without a Synapse admin"))
     monkeypatch.setattr(SocketSupervisor, "reconcile", start)
     with pytest.raises(KeyboardInterrupt):
         entry.main(["tenant_agent", "run"])
@@ -540,7 +542,7 @@ def test_blocked_lookup_does_not_hold_member_update_or_roster_sweep(rig, monkeyp
             update = pool.submit(
                 rig.state.keep, MemberSet(2, frozenset(), frozenset({SUB}), frozenset())
             )
-            assert update.result(timeout=1).revision == 2
+            assert update.result(timeout=1).in_force.revision == 2
             report = pool.submit(guard.enforce).result(timeout=1)
             assert report.removed == [("call", SUB)]
             livekit.remove.assert_called_once_with("call", SUB)
@@ -994,9 +996,8 @@ def test_unapplied_member_sync_blocks_freshness_until_valid_sync(rig, monkeypatc
         monkeypatch.setattr("tenant_agent.exchange.wall_time", lambda age=age: NOW + age)
         assert agent.poll_once() == 0
         assert rig.state.last_pull() == NOW
-        assert rig.admit(exp=NOW + 900)["status"] == (
-            "unavailable" if age > PULL_MAX_AGE_S else "ready"
-        )
+        # The unapplied set is held durably: admission closes at once, not when the pull ages.
+        assert rig.admit(exp=NOW + 900)["status"] == "unavailable"
     assert "commands remain unapplied" in caplog.text
     monkeypatch.setattr(rig.state, "keep", keep)
     api.commands.return_value = [member_command(3)]
@@ -1136,7 +1137,8 @@ def test_corrupt_member_set_does_not_stop_recording_or_downstream_channels(
     channels.apply.assert_called_once()
     assert rig.state.channel_set()["revision"] == 1
     assert api.result.call_count == 2
-    assert read_members.call_count == (2 if enabled else 1)
+    # Enabled, the page's member revisions are also retained before it runs (A4).
+    assert read_members.call_count == (3 if enabled else 1)
     api.commands.return_value = []
     assert agent.poll_once() == 0
     pull.assert_not_called()
@@ -1240,7 +1242,13 @@ def test_exchange_state_errors_preserve_results_and_later_commands(
     for command in (member, channel):
         assert rig.state.result(command["command_id"])["status"] == "succeeded"
     assert api.result.call_count == 2
-    assert agent._unapplied_member_sync
+    # The failure leaves this process held, and admission sees it (or the read still fails).
+    if operation == "member_sync_hold":
+        assert rig.state._member_sync_hold_memory is None
+    else:
+        assert rig.state._member_sync_hold_memory is not None or (
+            rig.state._member_sync_hold_unknown
+        )
     api.commands.return_value = []
     rig.state.record_pull(now=NOW - 601)
     assert agent.poll_once() == 0
@@ -1278,8 +1286,10 @@ def test_member_sync_hold_is_monotonic_durable_and_independent_of_pull(rig):
     assert json.loads(path.read_text()) == {"required_revision": 3}
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert state.last_pull() == NOW
-    state.clear_member_sync_hold()
-    state.clear_member_sync_hold()
+    state.clear_member_sync_hold(2)
+    assert state.member_sync_hold() == 3  # a higher hold survives an older applied set
+    state.clear_member_sync_hold(3)
+    state.clear_member_sync_hold(3)
     assert state.member_sync_hold() is None
     assert state.last_pull() == NOW
 

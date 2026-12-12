@@ -6,7 +6,7 @@ Applying a set twice changes nothing, so a set is applied whole every time: when
 
 import logging
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from .channels import CHANNEL_KIND, Channels, _valid_matrix_room_id, parse as parse_channels
@@ -28,6 +28,9 @@ class Outcome:
     error_code: str | None = None
     detail: str | None = None
     artefacts: dict[str, Any] | None = None
+    # Local only, never reported: whether this command's member set advanced the stored
+    # revision (`State.keep`). Only such a set releases a hold of unknown revision.
+    applied_new: bool = field(default=False, compare=False)
 
     def as_dict(self) -> dict[str, Any]:
         return {
@@ -132,8 +135,9 @@ class Handlers:
         if candidate is None:
             return _failed("invalid_payload", "the member set is missing, malformed or too large")
         try:
-            in_force = self._state.keep(candidate)
-            return self.apply(in_force, received=True)
+            kept = self._state.keep(candidate)
+            outcome = self.apply(kept.in_force, received=True)
+            return replace(outcome, applied_new=kept.applied_new)
         except Exception:  # noqa: BLE001 - reported as internal_error, never a crash
             log.exception("applying revision %s failed", candidate.revision)
             return _failed("internal_error", "the agent failed unexpectedly; see the agent log")

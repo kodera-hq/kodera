@@ -1,4 +1,4 @@
-"""Bounded Unix RPC transport. A4 will wire the supervisor into the process lifecycle."""
+"""Bounded Unix RPC transport. `python -m tenant_agent run` owns the supervisor (A4)."""
 
 import contextlib
 import fcntl
@@ -180,13 +180,37 @@ class SocketSupervisor:
         self._config: Config | None = None
         self._directory_fd: int | None = None
         self._inode: int | None = None
+        self._leaf: tuple[int, int] | None = None  # the bound leaf's `(st_dev, st_ino)`
         self._lock_fd: int | None = None
         # One sign-out worker cap for every listener this supervisor runs: a stalled worker
         # outlives `stop()`, so a reconfiguration must not grant a fresh allowance.
         self._sign_out_workers = threading.BoundedSemaphore(SIGN_OUT_MAX_WORKERS)
 
+    @property
+    def serving(self) -> bool:
+        """Whether a listener is bound and reachable right now: `False` when unconfigured,
+        stopped, failed to bind, when its accept thread has died, or when the socket leaf on
+        disk is gone or is no longer the one it bound (clients connect by path)."""
+        server, thread, config, identity = self._server, self._thread, self._config, self._leaf
+        if (
+            server is None
+            or thread is None
+            or not thread.is_alive()
+            or not server.exchange.enabled
+            or config is None
+            or config.exchange_socket is None
+            or identity is None
+        ):
+            return False
+        try:
+            info = os.lstat(config.exchange_socket)
+        except OSError:
+            return False
+        return stat.S_ISSOCK(info.st_mode) and (info.st_dev, info.st_ino) == identity
+
     def reconcile(self, config: Config) -> None:
-        """Called by the future lifecycle owner when FL2 settings change; never starts itself."""
+        """Called by the `run` loop's lifecycle owner; it never starts itself. Serves only with
+        all three FL2 settings, and stops the listener when any of them is withdrawn."""
         fields = (
             "exchange_socket",
             "exchange_signing_key",
@@ -244,7 +268,8 @@ class SocketSupervisor:
             )
             server = _Server(path, exchange, uid, self.credentials, self.frame_timeout)
             server.server_bind()
-            inode = os.stat(path.name, dir_fd=directory, follow_symlinks=False).st_ino
+            bound = os.stat(path.name, dir_fd=directory, follow_symlinks=False)
+            inode, leaf = bound.st_ino, (bound.st_dev, bound.st_ino)
             os.chmod(path.name, 0o660, dir_fd=directory)
             server.server_activate()
             thread = threading.Thread(
@@ -266,7 +291,7 @@ class SocketSupervisor:
                 os.close(directory)
             raise
         self._directory_fd, self._server, self._config = directory, server, config
-        self._thread, self._lock_fd, self._inode = thread, lock_fd, inode
+        self._thread, self._lock_fd, self._inode, self._leaf = thread, lock_fd, inode, leaf
 
     def stop(self) -> None:
         server = self._server
@@ -297,4 +322,5 @@ class SocketSupervisor:
             if self._lock_fd is not None:
                 os.close(self._lock_fd)
             self._server = self._thread = self._config = self._directory_fd = self._inode = None
+            self._leaf = None
             self._lock_fd = None

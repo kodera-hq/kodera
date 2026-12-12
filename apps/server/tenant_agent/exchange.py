@@ -111,6 +111,8 @@ class Exchange:
                     or self.state.sweep_blocked()
                     or last_pull is None
                     or not 0 <= now - last_pull <= PULL_MAX_AGE_S
+                    # A member set Core sent is retained but not yet applied (A4).
+                    or self.state.member_sync_hold() is not None
                 ):
                     return {"status": "unavailable"}
                 if exp > now + WATERMARK_RETENTION_S:
@@ -148,6 +150,8 @@ class Exchange:
                     or self.state.sweep_blocked()
                     or last_pull is None
                     or not 0 <= now - last_pull <= PULL_MAX_AGE_S
+                    # A member set Core sent is retained but not yet applied (A4).
+                    or self.state.member_sync_hold() is not None
                 ):
                     return {"status": "unavailable"}
                 watermark = self.state.watermark(device_id, now=now)
@@ -414,7 +418,7 @@ class ExchangeSweeps:
     confirmation, ordering a waiting admission after the last remote deletion. HTTP has one
     deadline, as in sign-out, and never starts another call after that deadline.
 
-    This class opens no socket. A4 must wire failure reporting before starting a supervisor.
+    This class opens no socket. Its outcome reaches Core in the same pass (A4, IC-13).
     """
 
     def __init__(
