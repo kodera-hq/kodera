@@ -970,7 +970,11 @@ mod native_auth {
                     });
                 }
                 started_tx.send(()).unwrap();
-                release_rx.lock().unwrap().recv().unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("release gate timed out");
                 Ok(response(
                     200,
                     json!({"access_token":"interactive-access","id_token":jwt(json!({"iss":"https://auth.kodera.io/realms/community","sub":"member","aud":"kodera-desktop","azp":"kodera-desktop","exp":4102444800u64,"nonce":*nonce.lock().unwrap()})),"refresh_token":"interactive-refresh","expires_in":300}),
@@ -1040,6 +1044,118 @@ mod native_auth {
                 "interactive-access"
             );
             assert_eq!(stored(&store).as_deref(), Some("interactive-refresh"));
+        }
+    }
+
+    #[test]
+    fn scoped_clear_cancels_only_same_origin_interactive_sign_in() {
+        let origin_a = "https://auth.kodera.io";
+        let origin_b = "https://alternate.example.org";
+        for (same_slot, before_callback) in
+            [(true, false), (false, false), (true, true), (false, true)]
+        {
+            let (started_tx, started_rx) = std::sync::mpsc::channel();
+            let (release_tx, release_rx) = std::sync::mpsc::channel();
+            let release_rx = Arc::new(Mutex::new(release_rx));
+            let browser_release = release_rx.clone();
+            let browser_started = started_tx.clone();
+            let nonce = Arc::new(Mutex::new(String::new()));
+            let browser_nonce = nonce.clone();
+            let sign_in_origin = if same_slot { origin_a } else { origin_b };
+            let browser = Browser(Arc::new(move |url| {
+                let q = query(url.split_once('?').unwrap().1);
+                *browser_nonce.lock().unwrap() = q["nonce"].clone();
+                if before_callback {
+                    browser_started.send(()).unwrap();
+                    browser_release
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("release gate timed out");
+                }
+                callback(
+                    format!(
+                        "{}?code=single-use&state={}&iss={}",
+                        q["redirect_uri"],
+                        q["state"],
+                        format!("{sign_in_origin}/realms/community")
+                            .replace(':', "%3A")
+                            .replace('/', "%2F")
+                    ),
+                    None,
+                );
+                Ok(())
+            }));
+            let http = Http(Arc::new(move |url, body| {
+                assert_eq!(query(body)["grant_type"], "authorization_code");
+                if !before_callback {
+                    started_tx.send(()).unwrap();
+                    release_rx
+                        .lock()
+                        .unwrap()
+                        .recv_timeout(std::time::Duration::from_secs(5))
+                        .expect("release gate timed out");
+                }
+                let issuer = url.strip_suffix("/protocol/openid-connect/token").unwrap();
+                Ok(response(
+                    200,
+                    json!({"access_token":"interactive-access","id_token":jwt(json!({"iss":issuer,"sub":"member","aud":"kodera-desktop","exp":4102444800u64,"nonce":*nonce.lock().unwrap()})),"refresh_token":"interactive-refresh","expires_in":300}),
+                ))
+            }));
+            let (mut bridge, store) = setup(http, browser);
+            bridge
+                .native_oidc
+                .allowlist
+                .add_issuer_origin(origin_b)
+                .unwrap();
+            seed_at(&store, origin_a);
+            seed_at(&store, origin_b);
+            let mut input = args("desktop_oidc_exchange_loopback");
+            input["issuer_origin"] = json!(sign_in_origin);
+            let mut task = None;
+            bridge
+                .handle_ipc_request_with_native_dispatch(
+                    &format!("{INTERNAL_ASSET_ORIGIN}/index.html"),
+                    &envelope("desktop_oidc_exchange_loopback", input),
+                    |prepared| {
+                        task = Some(prepared);
+                        WebViewIpcOutcome {
+                            eval_scripts: vec![],
+                            window_action: None,
+                        }
+                    },
+                )
+                .unwrap();
+            let worker = std::thread::spawn(move || task.unwrap().run());
+            started_rx
+                .recv_timeout(std::time::Duration::from_secs(2))
+                .unwrap();
+            let cleared = invoke(
+                &mut bridge,
+                "desktop_oidc_clear_session",
+                json!({"realm":"community","issuer_origin":origin_a}),
+            );
+            assert_eq!(payload(&cleared, true), json!({"ok":true}));
+            assert!(stored_at(&store, origin_a).is_none());
+            release_tx.send(()).unwrap();
+            let signed_in = worker.join().unwrap();
+            if same_slot {
+                assert_eq!(payload(&signed_in, false)["error"], "oidc_cancelled");
+            } else {
+                assert_eq!(
+                    payload(&signed_in, true)["access_token"],
+                    "interactive-access"
+                );
+            }
+            assert!(stored_at(&store, origin_a).is_none());
+            assert_eq!(
+                stored_at(&store, origin_b).as_deref(),
+                Some(if same_slot {
+                    "refresh-before-native"
+                } else {
+                    "interactive-refresh"
+                })
+            );
         }
     }
 
@@ -1154,7 +1270,11 @@ mod native_auth {
             let http = Http(Arc::new(move |url, body| {
                 assert_eq!(query(body)["refresh_token"], "refresh-before-native");
                 started_tx.send(()).unwrap();
-                release_rx.lock().unwrap().recv().unwrap();
+                release_rx
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .expect("release gate timed out");
                 let issuer = url.strip_suffix("/protocol/openid-connect/token").unwrap();
                 Ok(response(
                     200,
@@ -1532,7 +1652,11 @@ mod native_auth {
         let release_rx = Mutex::new(release_rx);
         let http = Http(Arc::new(move |_, _| {
             started_tx.send(()).unwrap();
-            release_rx.lock().unwrap().recv().unwrap();
+            release_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .expect("release gate timed out");
             Ok(response(
                 200,
                 json!({"access_token":jwt(json!({"iss":"https://auth.kodera.io/realms/community","sub":"member"})), "refresh_token":"late-native-refresh", "expires_in":300}),
