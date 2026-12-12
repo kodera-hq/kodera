@@ -2995,7 +2995,10 @@ class SessionControllerTests {
         WorkspaceChannelLifecycle.ACTIVE, ChannelRoomState.READY)
 
     /** The exchange service and the tenant's homeserver, scripted; every request is recorded. */
-    private inner class ExchangeWorld(var exchangeStatus: Int = 200, var fallbackAvailable: Boolean = false, var enabled: Boolean = true) {
+    private inner class ExchangeWorld(var exchangeStatus: Int = 200, var fallbackAvailable: Boolean = false, var enabled: Boolean = true,
+        store: io.kodera.android.client.MatrixSessionExchangeDeadlines = io.kodera.android.client.MatrixSessionExchangeDeadlines.InMemory()) {
+        /** The `Retry-After` every answer other than `200` carries. */
+        @Volatile var retryAfter = "1"
         val exchangeRequests = java.util.concurrent.CopyOnWriteArrayList<io.kodera.android.client.MatrixHttpInspection>()
         val matrixRequests = java.util.concurrent.CopyOnWriteArrayList<String>()
         val logouts = java.util.concurrent.CopyOnWriteArrayList<String>()
@@ -3011,7 +3014,7 @@ class SessionControllerTests {
         /** Runs once a room `/sync` has been answered (its answer already decided). */
         @Volatile var onRoomSync: () -> Unit = {}
         private var issued = 0
-        private val clock = java.util.concurrent.atomic.AtomicLong(1_000_000L)
+        val clock = java.util.concurrent.atomic.AtomicLong(1_000_000L)
         val client = io.kodera.android.client.MatrixSessionExchangeClient(io.kodera.android.client.MatrixHttpStub { request ->
             if (request.url.endsWith("/_matrix/client/v3/logout")) {
                 logouts += request.authorizationHeader.orEmpty()
@@ -3021,10 +3024,10 @@ class SessionControllerTests {
             beforeAnswer(exchangeRequests.size)
             val status = statusScript.poll() ?: exchangeStatus
             if (status != 200) io.kodera.android.client.MatrixHttpReply(status, "{}".toByteArray(),
-                mapOf("Content-Type" to "application/problem+json", "Retry-After" to "1"))
+                mapOf("Content-Type" to "application/problem+json", "Retry-After" to retryAfter))
             else io.kodera.android.client.MatrixHttpReply(200, ("""{"user_id":"@$vaultSubject:$tenantServer","device_id":"$exchangedDevice",""" +
                 """"access_token":"syt_exchanged_${++issued}","refresh_token":"syr_exchanged","expires_in_ms":300000}""").toByteArray())
-        }, { clock.get() }, { millis, _ -> clock.addAndGet(millis) }, { 0.0 })
+        }, { clock.get() }, { millis, _ -> clock.addAndGet(millis) }, { 0.0 }, store)
         val wiring get() = MatrixSessionExchangeWiring(enabled, client) { fallbackAvailable }
         val matrix = io.kodera.android.client.MatrixHttpStub { request ->
             val uri = java.net.URI(request.url)
@@ -3401,6 +3404,80 @@ class SessionControllerTests {
             assertEquals(0, world.ssoOpens.get())
             assertTrue(world.exchangeRequests.isEmpty())
             assertEquals("syt_kept", f.vault.open(tenant)?.session?.accessToken)
+        }
+    }
+
+    // ---- Round 3 ----
+
+    /**
+     * `403` with the vault unwritable, then a cold start. The new controller never restores or sends the ended
+     * session (even where Core stops advertising the URL), finishes the removal, and a same-owner rebuild keeps
+     * the account ended with no request.
+     */
+    @Test fun anEndedAccessHoldsAcrossAColdStartAndASameOwnerRebuild() {
+        val exchangeState = java.nio.file.Files.createTempDirectory("exchange-state").toFile()
+        val world = ExchangeWorld(exchangeStatus = 403, fallbackAvailable = true,
+            store = io.kodera.android.client.FileMatrixSessionExchangeDeadlines(exchangeState))
+        val advertisedUrl = java.util.concurrent.atomic.AtomicReference<String?>(exchangeUrl)
+        world.controller(memberOf(workspaceA), tenants = {
+            io.kodera.android.client.TenantResolution.Tenant(io.kodera.android.client.ResolvedTenant("atelier", advertisedUrl.get()))
+        }).use { f ->
+            val tenant = f.tenantBinding()
+            assertTrue(f.vault.sealIfActive(f.persisted(tenant, "syt_refused"), tenant) { true })
+            world.refusedTokens = setOf("syt_refused")
+            world.beforeAnswer = { check(f.entries.setWritable(false)) }
+            try {
+                f.signIn("grant-restart")
+                f.drainWorkers()
+                assertEquals(WorkspaceMessagesState.Failed(accessEnded), f.controller.workspaceMessages)
+            } finally { f.entries.setWritable(true) }
+            world.beforeAnswer = {}
+            assertEquals("the removal failed: the row is still there", "syt_refused", f.vault.open(tenant)?.session?.accessToken)
+
+            advertisedUrl.set(null)
+            world.matrixRequests.clear()
+            f.restart()
+            f.drainWorkers()
+            assertEquals(WorkspaceMessagesState.Failed(accessEnded), f.controller.workspaceMessages)
+            val conversation = f.openExchangeChannel()
+            conversation.retryByMember(); f.drainWorkers()
+            assertEquals(accessEnded, conversation.messagesNotice)
+            assertTrue("the ended session is never sent", world.matrixRequests.isEmpty())
+            assertEquals(1, world.exchangeRequests.size)
+            assertEquals(0, world.ssoOpens.get())
+            assertNull("the earlier process's removal is finished", f.vault.open(tenant)?.session)
+
+            advertisedUrl.set(exchangeUrl)
+            f.controller.closeChannel()
+            f.controller.enter(checkNotNull(f.service.captureAcceptedOwner()), refreshFirst = false)
+            f.settle()
+            assertEquals(WorkspaceMessagesState.Failed(accessEnded), f.controller.workspaceMessages)
+            assertEquals(1, world.exchangeRequests.size)
+            assertTrue(world.matrixRequests.isEmpty())
+        }
+    }
+
+    /** Start-up met a long `429`: returning to the foreground after it is due runs the silent start-up again. */
+    @Test fun aTransientStartUpFailureRunsAgainOnTheNextForegroundEntry() {
+        val world = ExchangeWorld()
+        world.statusScript += 429
+        world.retryAfter = "600"
+        world.controller(memberOf(workspaceA)).use { f ->
+            f.signIn("grant-later")
+            f.drainWorkers()
+            assertEquals(WorkspaceMessagesState.Failed(io.kodera.android.client.MatrixClientError.TRY_LATER), f.controller.workspaceMessages)
+            assertEquals(1, world.exchangeRequests.size)
+
+            // Back before the deadline: the start-up runs again, but nothing is sent before it is due.
+            f.controller.onBackground(); f.controller.onForeground(); f.settle()
+            assertEquals(WorkspaceMessagesState.Failed(io.kodera.android.client.MatrixClientError.TRY_LATER), f.controller.workspaceMessages)
+            assertEquals(1, world.exchangeRequests.size)
+
+            world.clock.addAndGet(600_000L)
+            f.controller.onBackground(); f.controller.onForeground(); f.settle()
+            assertEquals(WorkspaceMessagesState.Synced, f.controller.workspaceMessages)
+            assertEquals(2, world.exchangeRequests.size)
+            assertEquals(0, world.ssoOpens.get())
         }
     }
 }

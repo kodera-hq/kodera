@@ -24,6 +24,9 @@ class MatrixExchangeTransportTests {
         var fallbackAvailable: Boolean = false,
         var advertised: Boolean = true,
         var tenantReadable: Boolean = true,
+        /** With a store, each account's end and the remembered tenant are kept there, as the app keeps them. */
+        val store: MatrixSessionExchangeDeadlines? = null,
+        val accounts: MatrixExchangeAccounts = MatrixExchangeAccounts(),
     ) : AutoCloseable {
         val requests = CopyOnWriteArrayList<String>()
         val reasons = CopyOnWriteArrayList<MatrixExchangeReason>()
@@ -50,8 +53,24 @@ class MatrixExchangeTransportTests {
         var ssoGrant: String? = null
         var ssoSession: PersistedMatrixSession = session("syt-sso")
         var pause: (Long) -> Unit = { pauses += it }
-        val accounts = MatrixExchangeAccounts()
         val fence = SessionFence()
+        val scope = store?.beginSession("https://id.kodera.test/realms/kodera", subject)
+        /** Removals an account ran from its kept record (an earlier process's pending one). */
+        @Volatile var recordRemovals = 0
+        /** Runs when the homeserver's discovery is asked, before it is answered. */
+        var onDiscover: () -> Unit = {}
+        val mode get() = MatrixExchangeMode(resolve = { if (tenantReadable) binding else null },
+            fallbackAvailable = { fallbackAvailable },
+            accountFor = { server -> accounts.account(server) {
+                if (store == null || scope == null) MatrixExchangeAccount()
+                else MatrixExchangeAccount(MatrixExchangeAccountRecord(
+                    read = { store.readAccount(scope, server) },
+                    write = { state -> store.writeAccount(scope, server, state) },
+                    remove = { recordRemovals++; remove() },
+                ))
+            } },
+            rememberTenant = { slug -> accounts.rememberTenant(orgId, slug); if (store != null && scope != null) store.writeTenant(scope, orgId, slug) },
+            rememberedTenant = { accounts.tenant(orgId) ?: scope?.let { store?.readTenant(it, orgId) } })
         private val requester = CoreRequester("https://core.test", LoopbackPolicy.REFUSE, FakeTokens())
         private val stub = MatrixHttpStub { request ->
             val uri = java.net.URI(request.url)
@@ -67,7 +86,7 @@ class MatrixExchangeTransportTests {
                 "/_matrix/client/v3/login" -> MatrixHttpReply(200, ("""{"user_id":"${ssoSession.userId}","device_id":"$device",""" +
                     """"access_token":"${ssoSession.accessToken}","refresh_token":"syr-sso"}""").toByteArray())
                 "/_matrix/client/v3/logout" -> { logouts += bearer.orEmpty(); MatrixHttpReply(200) }
-                "/.well-known/matrix/client" -> MatrixHttpReply(404)
+                "/.well-known/matrix/client" -> { onDiscover(); MatrixHttpReply(404) }
                 else -> MatrixHttpReply(404)
             }
         }
@@ -104,8 +123,7 @@ class MatrixExchangeTransportTests {
                 },
                 loadVault = { _, _ -> legacyStored?.encodeVaultBytes() },
                 saveVault = { _, _, bytes -> legacySaved += bytes; true },
-                exchange = MatrixExchangeMode(resolve = { if (tenantReadable) binding else null },
-                    fallbackAvailable = { fallbackAvailable }, accountFor = { accounts.account(it) }),
+                exchange = mode,
             ).also { built += it }
         }
 
@@ -472,6 +490,143 @@ class MatrixExchangeTransportTests {
             assertEquals(2, reads)
             assertEquals(listOf(MatrixExchangeReason.NO_SESSION), f.reasons.toList())
             transport.close()
+        }
+    }
+
+    // ---- Round 3 ----
+
+    /**
+     * `403` with the vault unwritable, then the process ends. The next process (new accounts, a new store over
+     * the same files) never restores or sends the ended session, even where Core no longer advertises a URL,
+     * and finishes the removal once storage recovers.
+     */
+    @Test fun anEndedAccessAndItsPendingRemovalSurviveARestart() {
+        val directory = java.nio.file.Files.createTempDirectory("exchange-accounts").toFile()
+        var vaultRow: PersistedMatrixSession? = session("syt-old")
+        Fixture(mutableListOf(MatrixExchangeOutcome.AccessEnded), store = FileMatrixSessionExchangeDeadlines(directory)).use { f ->
+            f.load = { vaultRow?.encodeVaultBytes() }
+            f.remove = { false }
+            f.refusedTokens = setOf("syt-old")
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.syncWorkspace() })
+            assertEquals(MatrixExchangeAccountState(accessEnded = true, removalPending = true),
+                f.store!!.readAccount(f.scope!!, tenantServer))
+        }
+        for (advertised in listOf(true, false)) {
+            Fixture(advertised = advertised, fallbackAvailable = true, store = FileMatrixSessionExchangeDeadlines(directory)).use { f ->
+                f.load = { vaultRow?.encodeVaultBytes() }
+                f.remove = { false }
+                f.ssoGrant = "login-1"
+                assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.asMemberAction { f.transport.syncWorkspace() } })
+                assertTrue("the ended session is never sent", f.requests.isEmpty())
+                assertTrue(f.reasons.isEmpty())
+                assertTrue(f.ssoRequests.isEmpty())
+                assertTrue("the earlier process's removal is retried", f.recordRemovals >= 1)
+            }
+        }
+        // Storage recovers: the removal completes, and only then is the pending mark cleared.
+        Fixture(store = FileMatrixSessionExchangeDeadlines(directory)).use { f ->
+            f.load = { vaultRow?.encodeVaultBytes() }
+            f.remove = { vaultRow = null; true }
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.syncWorkspace() })
+            assertNull(vaultRow)
+            assertEquals(MatrixExchangeAccountState(accessEnded = true, removalPending = false), f.store!!.readAccount(f.scope!!, tenantServer))
+            assertTrue(f.requests.isEmpty())
+        }
+    }
+
+    /** The ended tenant is remembered: a later failed tenant read never falls back to the organisation slug's homeserver. */
+    @Test fun aFailedTenantReadAfterAnEndedAccessStaysEnded() {
+        val directory = java.nio.file.Files.createTempDirectory("exchange-tenants").toFile()
+        Fixture(mutableListOf(MatrixExchangeOutcome.AccessEnded), fallbackAvailable = true, store = FileMatrixSessionExchangeDeadlines(directory)).use { f ->
+            f.legacyStored = session("syt-acme", server = "acme-sa.kodera.test")
+            f.ssoGrant = "login-1"
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.syncWorkspace() })
+            f.tenantReadable = false
+            val reopened = f.newTransport()
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { reopened.asMemberAction { reopened.syncWorkspace() } })
+            assertTrue(f.requests.none { "acme-sa" in it })
+            assertTrue(f.ssoRequests.isEmpty())
+        }
+        // Next process: the tenant read fails from the start, and the kept tenant still decides.
+        Fixture(tenantReadable = false, fallbackAvailable = true, store = FileMatrixSessionExchangeDeadlines(directory)).use { f ->
+            f.legacyStored = session("syt-acme", server = "acme-sa.kodera.test")
+            f.ssoGrant = "login-1"
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.asMemberAction { f.transport.syncWorkspace() } })
+            assertTrue(f.requests.isEmpty())
+            assertTrue(f.ssoRequests.isEmpty())
+        }
+    }
+
+    /** An ended homeserver named after the organisation's slug never blocks the tenant's own, healthy homeserver. */
+    @Test fun theOrganisationSlugsEndedHomeserverNeverBlocksADifferentTenant() {
+        Fixture(mutableListOf(MatrixExchangeOutcome.Issued(session("syt-1")))).use { f ->
+            f.accounts.account("acme-sa.kodera.test").endAccess { true }
+            assertEquals("s-syt-1", f.transport.syncWorkspace())
+            assertEquals(listOf(MatrixExchangeReason.NO_SESSION), f.reasons.toList())
+        }
+    }
+
+    /** Access ends (in a sibling) while discovery runs: the browser never opens. */
+    @Test fun anAccessThatEndsDuringDiscoveryOpensNoBrowser() {
+        Fixture(advertised = false, fallbackAvailable = true).use { f ->
+            f.ssoGrant = "login-1"
+            f.onDiscover = { f.accounts.account(tenantServer).endAccess { true } }
+            assertEquals(MatrixClientError.ACCESS_ENDED, f.failure { f.transport.asMemberAction { f.transport.syncWorkspace() } })
+            assertTrue(f.ssoRequests.isEmpty())
+            assertTrue(f.legacySaved.isEmpty() && f.saved.isEmpty())
+        }
+    }
+
+    /** A sibling had Matrix refuse the session both hold: the warm transport never sends it, and takes the sibling's new one. */
+    @Test fun aWarmSiblingNeverResendsASessionAnotherTransportHadRefused() {
+        Fixture(mutableListOf(MatrixExchangeOutcome.Issued(session("syt-new")))).use { f ->
+            f.stored = session("syt-old")
+            val channel = f.newTransport()
+            f.transport.syncWorkspace(); channel.syncWorkspace()
+            f.refusedTokens = setOf("syt-old")
+            assertEquals("s-syt-new", channel.syncWorkspace())
+            f.requests.clear()
+            assertEquals("s-syt-new", f.transport.syncWorkspace())
+            assertEquals(listOf("$tenantServer/_matrix/client/v3/sync Bearer syt-new"), f.requests.toList())
+            assertEquals("one re-exchange in all", 1, f.reasons.size)
+        }
+    }
+
+    /** `/refresh` succeeded but the rotated session could not be saved: no sibling spends the old refresh token again. */
+    @Test fun aSpentRefreshTokenIsNeverResubmittedWhenItsSaveFails() {
+        Fixture(mutableListOf(MatrixExchangeOutcome.Issued(session("syt-new")))).use { f ->
+            f.stored = session("syt-old", refresh = "syr-old")
+            val channel = f.newTransport()
+            f.transport.syncWorkspace(); channel.syncWorkspace()
+            f.refusedTokens = setOf("syt-old")
+            f.refreshReply = rotated
+            val saveOk = f.save
+            f.save = { throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE) }
+            assertEquals(MatrixClientError.SERVICE_UNAVAILABLE, f.failure { channel.syncWorkspace() })
+            assertEquals("the unsaved rotation is logged out", listOf("syt-rot"), f.logouts.toList())
+            f.save = saveOk
+            f.requests.clear()
+            assertEquals("s-syt-new", f.transport.syncWorkspace())
+            assertEquals("the single-use refresh token went out once", listOf("""{"refresh_token":"syr-old"}"""), f.refreshBodies.toList())
+            assertTrue(f.requests.none { "syt-old" in it })
+            assertEquals(listOf(MatrixExchangeReason.REFRESH_REFUSED), f.reasons.toList())
+        }
+    }
+
+    @Test fun anUnreadableExchangeStateIsAnOutageWithNoFallback() {
+        Fixture(mutableListOf(MatrixExchangeOutcome.StorageUnavailable), fallbackAvailable = true).use { f ->
+            f.ssoGrant = "login-1"
+            assertEquals(MatrixClientError.SERVICE_UNAVAILABLE, f.failure { f.transport.asMemberAction { f.transport.syncWorkspace() } })
+            assertTrue(f.ssoRequests.isEmpty())
+        }
+        // The account's kept state cannot be read: nothing is restored or sent.
+        Fixture(store = object : MatrixSessionExchangeDeadlines by MatrixSessionExchangeDeadlines.InMemory() {
+            override fun load(scope: MatrixExchangeScope, record: String): String? = throw MatrixExchangeStorageException("unreadable")
+        }).use { f ->
+            f.stored = session("syt-kept")
+            assertEquals(MatrixClientError.SERVICE_UNAVAILABLE, f.failure { f.transport.syncWorkspace() })
+            assertTrue(f.requests.isEmpty())
+            assertTrue(f.reasons.isEmpty())
         }
     }
 }

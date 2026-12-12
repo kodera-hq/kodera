@@ -53,7 +53,15 @@ import io.kodera.android.client.MatrixRoomClient
 import io.kodera.android.client.MatrixSsoAuthorizer
 import io.kodera.android.client.CoreTenantClient
 import io.kodera.android.client.FileMatrixSessionExchangeDeadlines
+import io.kodera.android.client.MatrixExchangeAccount
+import io.kodera.android.client.MatrixExchangeAccountRecord
 import io.kodera.android.client.MatrixExchangeAccounts
+import io.kodera.android.client.MatrixExchangeScope
+import io.kodera.android.client.MatrixExchangeStorageException
+import io.kodera.android.client.readAccount
+import io.kodera.android.client.readTenant
+import io.kodera.android.client.writeAccount
+import io.kodera.android.client.writeTenant
 import io.kodera.android.client.MatrixExchangeBinding
 import io.kodera.android.client.MatrixExchangeMode
 import io.kodera.android.client.MatrixExchangeReason
@@ -141,6 +149,18 @@ internal sealed interface WorkspaceMessagesState {
     data object Syncing : WorkspaceMessagesState
     data object Synced : WorkspaceMessagesState
     data class Failed(val reason: MatrixClientError?) : WorkspaceMessagesState
+
+    /**
+     * Running, done, or failed in a way only the member's action changes: the workspace start-up is not run
+     * again. A transient failure (try later, network, service, rate limit, unknown) runs again on the next load.
+     */
+    val isSettled: Boolean get() = this is Syncing || this is Synced ||
+        (this is Failed && reason in TERMINAL_FAILURES)
+
+    companion object {
+        private val TERMINAL_FAILURES = setOf(MatrixClientError.ACCESS_ENDED, MatrixClientError.OPEN_MESSAGES_REQUIRED,
+            MatrixClientError.MESSAGES_UNAVAILABLE, MatrixClientError.IDENTITY_UNAVAILABLE)
+    }
 }
 
 sealed interface SessionPhase {
@@ -297,6 +317,11 @@ class SessionController internal constructor(
      * exchange or Matrix refresh at a time per device) and its terminal access-ended.
      */
     private val exchangeAccounts = MatrixExchangeAccounts()
+    /**
+     * The realm session the exchange store records under, per accepted owner. Retired synchronously when the
+     * session ends, so a late answer of the ended session (a `403`, a deadline) records nothing.
+     */
+    private var exchangeScope: Pair<AcceptedOwner, MatrixExchangeScope>? = null
     @Volatile private var activeMatrixSession: PersistedMatrixSession? = null
     private val _isForeground = MutableStateFlow(false)
     val isForeground: StateFlow<Boolean> = _isForeground.asStateFlow()
@@ -703,7 +728,7 @@ class SessionController internal constructor(
         // Decided before sign-in is possible again: a replacement's first open or seal of this issuer runs
         // it first, so the clean-up below can never wipe what a newer session stores.
         val retirement = beginVaultRetirement(issuerAtSignOut, legacyOrganisations, retiringFence, logoutAccount)
-        forgetExchangeState(issuerAtSignOut)
+        retireExchangeState(issuerAtSignOut)
         invalidateRead(retainPresentation = false)
         endCore()
         phase = SessionPhase.SignedOut
@@ -775,7 +800,7 @@ class SessionController internal constructor(
             activeMemberOrganisation = null
             activeVaultOrganisationId = null
             val retirement = beginVaultRetirement(endedIssuer, legacyOrganisations, retiringFence)
-            forgetExchangeState(endedIssuer)
+            retireExchangeState(endedIssuer)
             invalidateRead(retainPresentation = false)
             endCore()
             if (phase is SessionPhase.SignedIn) member = MemberState.CoreUnavailable
@@ -817,7 +842,7 @@ class SessionController internal constructor(
         preferredOrganisationSlug = null
         activeVaultOrganisationId = null
         val retirement = beginVaultRetirement(endedIssuer, legacyOrganisations, retiringFence)
-        forgetExchangeState(endedIssuer)
+        retireExchangeState(endedIssuer)
         invalidateRead(retainPresentation = false)
         endCore()
         phase = SessionPhase.SignedOut
@@ -845,6 +870,7 @@ class SessionController internal constructor(
         // too, so a path that enters without one of them can never leave a requester or pool open behind it.
         if (closed || accepted.isRetired) return false
         invalidateRead(retainPresentation = false)
+        val previousOwner = generation
         synchronized(vaultStateLock) {
             // A session starts: a late clean-up of an earlier one leaves the shared local identifiers alone.
             sessionLifecycleEpoch.incrementAndGet()
@@ -857,7 +883,8 @@ class SessionController internal constructor(
             }
             generation = accepted
         }
-        endCore()
+        // A rebuild for the same owner keeps the accounts' shared state (an ended access, a refused token).
+        endCore(clearExchangeAccounts = previousOwner !== accepted)
         core = coreClients(accepted)
         phase = SessionPhase.SignedIn(accepted.session)
         // Whatever the last attempt left (an interrupted step included) no longer applies.
@@ -1636,7 +1663,8 @@ class SessionController internal constructor(
         if (conversationTransportFactory != null || snapshot.state != WorkspaceState.INITIALISED ||
             snapshot.setup.state != WorkspaceSetupState.READY) return
         val running = workspaceMatrixScope
-        if (running != null && running.first == snapshot.organisationId && !running.second.isInvalidated) return
+        if (running != null && running.first == snapshot.organisationId && !running.second.isInvalidated &&
+            workspaceMessages.isSettled) return
         val fence = SessionFence()
         activeSessionFence.registerCancellation { fence.invalidate() }
         val transport = buildMatrixTransport(snapshot.organisationId, fence) ?: return
@@ -1757,6 +1785,10 @@ class SessionController internal constructor(
         val issuer = owner.session.issuer
         // The session, not the conversation: an access that ends after its channel closed is still purged.
         val sessionActive = { !owner.isRetired && generation === owner }
+        val store = client.store
+        val scope = exchangeScopeFor(owner)
+        val subject = scope?.subject
+        val tenantKey = "$issuer\n$subject\n${org.id.lowercase()}"
         return MatrixExchangeMode(
             resolve = resolve@{
                 val tenant = (fetchTenant(CoreTenantClient(requester), org.id) as? TenantResolution.Tenant)?.tenant
@@ -1773,7 +1805,8 @@ class SessionController internal constructor(
                         { _: MatrixExchangeReason ->
                             val installationId = installationId(vault, binding, isActive)
                             client.exchange(checked, serverName, account.userId, installationId,
-                                idToken = { freshIdToken(owner) }, fence = fence, issuer = issuer, waitOutside = true)
+                                idToken = { freshIdToken(owner) }, fence = fence, scope = scope ?: throw MatrixClientException(MatrixClientError.SIGNED_OUT),
+                                waitOutside = true, sessionActive = sessionActive)
                         }
                     },
                     loadVault = {
@@ -1802,19 +1835,62 @@ class SessionController internal constructor(
             },
             fallbackAvailable = matrixSessionExchange.fallbackAvailable,
             accountFor = { serverName ->
-                exchangeAccounts.account("$issuer\n@${owner.authenticatedSubject().orEmpty()}:$serverName")
+                exchangeAccounts.account("$issuer\n@${subject.orEmpty()}:$serverName") {
+                    if (scope == null) MatrixExchangeAccount()
+                    else MatrixExchangeAccount(MatrixExchangeAccountRecord(
+                        read = { store.readAccount(scope, serverName) },
+                        write = { state -> sessionActive() && store.writeAccount(scope, serverName, state) },
+                        // An earlier process's pending removal: the slot is named without a tenant read.
+                        remove = { removeEndedSession(vault, issuer, scope.subject, serverName, org.id, sessionActive) },
+                    ))
+                }
+            },
+            rememberTenant = { slug ->
+                exchangeAccounts.rememberTenant(tenantKey, slug)
+                if (scope != null && sessionActive()) store.writeTenant(scope, org.id, slug)
+            },
+            rememberedTenant = {
+                exchangeAccounts.tenant(tenantKey) ?: scope?.let {
+                    try { store.readTenant(it, org.id) } catch (_: MatrixExchangeStorageException) {
+                        throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+                    }
+                }
             },
         )
     }
 
+    /** The exchange store's realm session of [owner]: one per accepted owner, begun on its first use. */
+    private fun exchangeScopeFor(owner: AcceptedOwner): MatrixExchangeScope? {
+        val store = matrixSessionExchange.client?.store ?: return null
+        val subject = owner.authenticatedSubject() ?: return null
+        synchronized(vaultStateLock) {
+            exchangeScope?.takeIf { it.first === owner && it.second.subject == subject }?.let { return it.second }
+            if (owner.isRetired || generation !== owner) return null
+            return store.beginSession(owner.session.issuer, subject).also { exchangeScope = owner to it }
+        }
+    }
+
+    /** Removes [serverName]'s session of [subject] from the vault, while the realm session holds. */
+    private fun removeEndedSession(vault: RustSessionVault, issuer: String, subject: String, serverName: String,
+        organisationId: String, sessionActive: () -> Boolean): Boolean {
+        val account = try { VaultAccount(serverName, "@$subject:$serverName") } catch (_: VaultV2Failure) { return false }
+        val deviceId = try { loadOrCreateVaultDeviceId() } catch (_: TokenStoreException) { return false }
+        return endHomeserverAccess(vault, SessionVaultBinding(issuer, account, organisationId, deviceId), sessionActive)
+    }
+
     /**
-     * The realm session of [issuer] ended: its exchange endpoints' deadlines, retry counts and access-ended
-     * go with it, so the next sign-in starts afresh. The process's shared account states go in [endCore].
+     * The realm session of [issuer] ended: its exchange state (endpoint deadlines and retry counts, account
+     * ends, remembered tenants) goes with it, so the next sign-in starts afresh. Retired here, synchronously:
+     * an answer of the ended session still in flight records nothing from now on, and the clean-up on the
+     * worker removes only what the ended sessions recorded, never what a later sign-in records. The process's
+     * shared account states go in [endCore].
      */
-    private fun forgetExchangeState(issuer: String?) {
-        val client = matrixSessionExchange.client ?: return
+    private fun retireExchangeState(issuer: String?) {
+        synchronized(vaultStateLock) { exchangeScope = null }
+        val store = matrixSessionExchange.client?.store ?: return
         if (issuer == null) return
-        workers.execute { runCatching { client.forget(issuer) } }
+        val retirement = store.beginRetirement(issuer)
+        workers.execute { runCatching { retirement.forget() } }
     }
 
     /** The issuer's `installation_id`, read from its vault entry (made there on first use). */
@@ -1888,14 +1964,14 @@ class SessionController internal constructor(
     }
 
     /** Closes the ended session's requester, once: a request still in flight finishes and is fenced. */
-    private fun endCore() {
+    private fun endCore(clearExchangeAccounts: Boolean = true) {
         leaveProximitySession()
         proximityPermissionsPrompted = false
         voluntaryProximityController?.updateStatusNote("")
         loadedWorkspaceKey = null
         closeChannel()
         stopWorkspaceMessages()
-        exchangeAccounts.clear()
+        if (clearExchangeAccounts) exchangeAccounts.clear()
         configureSessionCoordinators(null)
         core?.requester?.close()
         core = null

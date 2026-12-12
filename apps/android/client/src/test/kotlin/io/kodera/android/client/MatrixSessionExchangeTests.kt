@@ -53,6 +53,8 @@ class MatrixSessionExchangeTests {
             set(value) { clock.now = value }
         var tokensIssued = 0
         var fence = SessionFence()
+        var scope = store.beginSession(ISSUER, "sub-1")
+        var sessionActive: () -> Boolean = { true }
         /** Runs in place of each wait; the default advances the clock by the whole wait. */
         var onSleep: (Long, SessionFence) -> Unit = { millis, _ -> now += millis }
         val client = MatrixSessionExchangeClient(Interceptor { chain ->
@@ -68,7 +70,8 @@ class MatrixSessionExchangeTests {
         }, { now }, { millis, fence -> waits += millis; onSleep(millis, fence) }, { jitter }, store)
 
         fun exchange(waitOutside: Boolean = false, idToken: () -> String? = { "idt-${++tokensIssued}" }): MatrixExchangeOutcome =
-            client.exchange(endpoint, server, user, installation, idToken, fence, issuer = ISSUER, waitOutside = waitOutside)
+            client.exchange(endpoint, server, user, installation, idToken, fence, scope = scope, waitOutside = waitOutside,
+                sessionActive = sessionActive)
     }
 
     private fun reply(request: Request, code: Int, body: String = "", headers: Map<String, String> = emptyMap(),
@@ -314,7 +317,8 @@ class MatrixSessionExchangeTests {
     private class LoopbackServer(private val answers: List<String>) : AutoCloseable {
         private val socket = java.net.ServerSocket(0, 8, java.net.InetAddress.getLoopbackAddress())
         val requests = java.util.concurrent.atomic.AtomicInteger()
-        val url = "http://127.0.0.1:${socket.localPort}/_kodera/matrix/session"
+        val origin = "http://127.0.0.1:${socket.localPort}"
+        val url = "$origin/_kodera/matrix/session"
         private val thread = Thread {
             try {
                 while (!socket.isClosed) socket.accept().use { connection ->
@@ -363,9 +367,9 @@ class MatrixSessionExchangeTests {
                 }
             assertEquals("the ID token went out once", 1, server.requests.get())
         }
-        // The hazard is real for a replayable body on the same client.
+        // The hazard is real for a replayable body on OkHttp's defaults.
         LoopbackServer(listOf(unavailableNow, ok)).use { server ->
-            policy.newCall(Request.Builder().url(server.url).post("{}".toByteArray().toRequestBody("application/json".toMediaType())).build())
+            okhttp3.OkHttpClient().newCall(Request.Builder().url(server.url).post("{}".toByteArray().toRequestBody("application/json".toMediaType())).build())
                 .execute().use { response ->
                     assertEquals(200, response.code)
                     assertNotNull(response.priorResponse)
@@ -398,7 +402,8 @@ class MatrixSessionExchangeTests {
         assertEquals(0, second.tokensIssued)
         clock.now += 1_000L
         assertTrue(second.exchange() is MatrixExchangeOutcome.Issued)
-        assertNull("an issued session clears the endpoint's state", FileMatrixSessionExchangeDeadlines(directory).read(ISSUER, endpoint.url))
+        val reopened = FileMatrixSessionExchangeDeadlines(directory)
+        assertNull("an issued session clears the endpoint's state", reopened.read(reopened.beginSession(ISSUER, "sub-1"), endpoint.url))
         // Every name is a digest: no issuer or host on disk.
         assertTrue(directory.walk().none { "kodera" in it.name })
     }
@@ -490,16 +495,31 @@ class MatrixSessionExchangeTests {
 
     // ---- Network failures and 502–504 ----
 
-    @Test fun alternatingNetworkFailuresAndServerErrorsEndWithinTheirCommonBound() {
-        // Neither kind resets the other: four failures in all end the sequence, named by the last one.
-        val h = Harness { n, request -> if (n % 2 == 0) throw IOException("down") else reply(request, 503, "{}") }
-        val outcome = h.exchange()
-        assertTrue("$outcome", outcome is MatrixExchangeOutcome.Transport)
+    /** A scripted run: `"io"` fails on the network, a number is answered with that status. */
+    private fun run(vararg answers: String): (Int, Request) -> Response = { n, request ->
+        val answer = answers[n - 1]
+        if (answer == "io") throw IOException("down") else reply(request, answer.toInt(), "{}", emptyMap(), "application/problem+json")
+    }
+
+    @Test fun alternatingNetworkFailuresAndServerErrorsEndWithinTheirCommonBoundAsANetworkFailure() {
+        // Four failures in all end the sequence; with a network failure among them, never as the fallback.
+        for (script in listOf(arrayOf("503", "io", "503", "io", "200"), arrayOf("io", "503", "io", "503", "200"),
+                arrayOf("io", "io", "io", "503", "200"), arrayOf("503", "503", "503", "io", "200"))) {
+            val h = Harness(script = run(*script))
+            val outcome = h.exchange()
+            assertEquals(script.joinToString(), MatrixExchangeOutcome.Transport(TransportFailure.OTHER), outcome)
+            assertEquals(4, h.sent.size)
+            assertEquals(listOf(15_000L, 30_000L, 60_000L), h.waits)
+        }
+    }
+
+    @Test fun onlyFourConsecutiveServerAnswersLeadToTheFallback() {
+        val h = Harness(script = run("503", "503", "503", "503", "200"))
+        assertEquals(MatrixExchangeOutcome.Unavailable, h.exchange())
         assertEquals(4, h.sent.size)
-        assertEquals(listOf(15_000L, 30_000L, 60_000L), h.waits)
-        val other = Harness { n, request -> if (n % 2 == 1) throw IOException("down") else reply(request, 503, "{}") }
-        assertEquals(MatrixExchangeOutcome.Unavailable, other.exchange())
-        assertEquals(4, other.sent.size)
+        // A network failure resets the consecutive count, so the server answers after it start afresh.
+        val reset = Harness(script = run("503", "io", "503", "503"))
+        assertTrue(reset.exchange() is MatrixExchangeOutcome.Transport)
     }
 
     @Test fun aMixOfRetriedAnswersStopsAtTheAttemptBound() {
@@ -521,14 +541,22 @@ class MatrixSessionExchangeTests {
         assertNull(MatrixExchangeHold.decode("v1;garbage"))
     }
 
-    @Test fun signingOutForgetsOnlyThatIssuersEndpoints() {
+    @Test fun signingOutForgetsOnlyThatIssuersState() {
         val directory = java.nio.file.Files.createTempDirectory("exchange-forget").toFile()
         val store = FileMatrixSessionExchangeDeadlines(directory)
-        store.write(ISSUER, endpoint.url, MatrixExchangeHold(accessEnded = true))
-        store.write("https://other.test/realms/x", endpoint.url, MatrixExchangeHold(serverErrors = 1))
-        store.forget(ISSUER)
-        assertNull(FileMatrixSessionExchangeDeadlines(directory).read(ISSUER, endpoint.url))
-        assertEquals(1, FileMatrixSessionExchangeDeadlines(directory).read("https://other.test/realms/x", endpoint.url)?.serverErrors)
+        val mine = store.beginSession(ISSUER, "sub-1")
+        val other = store.beginSession("https://other.test/realms/x", "sub-1")
+        store.write(mine, endpoint.url, MatrixExchangeHold(accessEnded = true))
+        store.writeAccount(mine, server, MatrixExchangeAccountState(accessEnded = true, removalPending = true))
+        store.writeTenant(mine, "org-1", "atelier")
+        store.write(other, endpoint.url, MatrixExchangeHold(serverErrors = 1))
+        store.beginRetirement(ISSUER).forget()
+        val reopened = FileMatrixSessionExchangeDeadlines(directory)
+        val again = reopened.beginSession(ISSUER, "sub-1")
+        assertNull(reopened.read(again, endpoint.url))
+        assertEquals(MatrixExchangeAccountState(), reopened.readAccount(again, server))
+        assertNull(reopened.readTenant(again, "org-1"))
+        assertEquals(1, reopened.read(reopened.beginSession("https://other.test/realms/x", "sub-1"), endpoint.url)?.serverErrors)
     }
 
     @Test fun accessEndedIsKeptAndNothingIsSentAgain() {
@@ -536,5 +564,185 @@ class MatrixSessionExchangeTests {
         assertEquals(MatrixExchangeOutcome.AccessEnded, h.exchange())
         assertEquals(MatrixExchangeOutcome.AccessEnded, h.exchange())
         assertEquals(1, h.sent.size)
+    }
+
+    // ---- Round 3 ----
+
+    /** Another caller records an end, or a wait, while this one fetches its ID token: the token is never sent. */
+    @Test fun whatAnotherCallerRecordedWhileTheIdTokenWasFetchedStillHolds() {
+        val ended = Harness(script = statuses(200))
+        assertEquals(MatrixExchangeOutcome.AccessEnded, ended.exchange(idToken = {
+            ended.store.write(ended.scope, endpoint.url, MatrixExchangeHold(accessEnded = true)); "idt-1"
+        }))
+        assertTrue(ended.sent.isEmpty())
+
+        val held = Harness(script = statuses(200))
+        val outcome = held.exchange(idToken = {
+            held.store.write(held.scope, endpoint.url, MatrixExchangeHold(notBeforeMillis = held.now + 600_000L, recordedAtMillis = held.now))
+            "idt-${++held.tokensIssued}"
+        })
+        assertEquals(MatrixExchangeOutcome.Deferred(held.now + 600_000L), outcome)
+        assertTrue("the fetched token is dropped, not sent", held.sent.isEmpty())
+
+        // A short wait recorded meanwhile is waited out, then a fresh token goes out with the latest counts.
+        val short = Harness(script = statuses(200))
+        var first = true
+        assertTrue(short.exchange(idToken = {
+            if (first) {
+                first = false
+                short.store.write(short.scope, endpoint.url, MatrixExchangeHold(notBeforeMillis = short.now + 20_000L,
+                    recordedAtMillis = short.now, rateLimited = 2, attempts = 2))
+            }
+            "idt-${++short.tokensIssued}"
+        }) is MatrixExchangeOutcome.Issued)
+        assertEquals(listOf(20_000L), short.waits)
+        assertEquals(listOf("Bearer idt-2"), short.sent.map { it.authorization })
+    }
+
+    /** The attempt bound ends on a `429`: its `Retry-After` still holds the next attempt. */
+    @Test fun aRateLimitThatSpendsTheAttemptBoundStillKeepsItsDeadline() {
+        val codes = intArrayOf(503, 503, 503, 429, 503, 503, 503, 429, 503, 503, 503, 429, 200)
+        val h = Harness(script = statuses(*codes, retryAfter = "30"))
+        assertEquals(MatrixExchangeOutcome.RateLimited, h.exchange())
+        assertEquals(MatrixSessionExchangeClient.MAX_ATTEMPTS, h.sent.size)
+        val at = h.now
+        assertEquals(MatrixExchangeOutcome.Wait(30_000L), h.exchange(waitOutside = true))
+        assertEquals(MatrixSessionExchangeClient.MAX_ATTEMPTS, h.sent.size)
+        assertTrue(h.exchange() is MatrixExchangeOutcome.Issued)
+        assertEquals(at + 30_000L, h.sent.last().atMillis)
+    }
+
+    /** A clock set back mid-wait restarts the wait once: 30 s in all, not 30 s on every wake. */
+    @Test fun aClockSetBackRebasesTheWaitOnce() {
+        val h = Harness(script = statuses(429, 200, retryAfter = "30"))
+        var first = true
+        h.onSleep = { millis, _ -> if (first) { first = false; h.now = 900_000L } else h.now += millis }
+        assertTrue(h.exchange() is MatrixExchangeOutcome.Issued)
+        assertEquals(listOf(30_000L, 30_000L), h.waits)
+        assertEquals(930_000L, h.sent.last().atMillis)
+        assertNull(h.store.read(h.scope, endpoint.url))
+    }
+
+    @Test fun anUnreadableOrMalformedStateSendsNothing() {
+        val directory = java.nio.file.Files.createTempDirectory("exchange-corrupt").toFile()
+        val store = FileMatrixSessionExchangeDeadlines(directory)
+        store.write(store.beginSession(ISSUER, "sub-1"), endpoint.url, MatrixExchangeHold(serverErrors = 1))
+        directory.listFiles()!!.single().writeText("v2;garbage")
+        val h = Harness(store = FileMatrixSessionExchangeDeadlines(directory), script = statuses(200))
+        assertEquals(MatrixExchangeOutcome.StorageUnavailable, h.exchange())
+        assertTrue(h.sent.isEmpty())
+        assertEquals("no ID token is even fetched", 0, h.tokensIssued)
+        val reader = FileMatrixSessionExchangeDeadlines(directory)
+        assertThrows(MatrixExchangeStorageException::class.java) { reader.read(reader.beginSession(ISSUER, "sub-1"), endpoint.url) }
+        // A malformed account or tenant record fails closed too.
+        directory.listFiles()!!.single().delete()
+        val scope = reader.beginSession(ISSUER, "sub-1")
+        reader.writeAccount(scope, server, MatrixExchangeAccountState(accessEnded = true))
+        directory.listFiles()!!.single().writeText("a1;2;0")
+        assertThrows(MatrixExchangeStorageException::class.java) { FileMatrixSessionExchangeDeadlines(directory).let { it.readAccount(it.beginSession(ISSUER, "sub-1"), server) } }
+    }
+
+    /** A store that cannot be written: the caller learns it, the process still honours it, and a `403` stays terminal. */
+    @Test fun anUnwritableStoreFailsClosedButAccessEndedStillHolds() {
+        val blocked = java.nio.file.Files.createTempFile("exchange-blocked", "").toFile()
+        val store = FileMatrixSessionExchangeDeadlines(java.io.File(blocked, "holds"))
+        val scope = store.beginSession(ISSUER, "sub-1")
+        assertThrows(MatrixExchangeStorageException::class.java) { store.write(scope, endpoint.url, MatrixExchangeHold(serverErrors = 1)) }
+        assertEquals("kept for the process", 1, store.read(scope, endpoint.url)?.serverErrors)
+
+        val retried = Harness(store = FileMatrixSessionExchangeDeadlines(java.io.File(blocked, "a")), script = statuses(503, 200))
+        assertEquals(MatrixExchangeOutcome.StorageUnavailable, retried.exchange())
+        assertEquals("the retry is never sent without its recorded wait", 1, retried.sent.size)
+
+        val ended = Harness(store = FileMatrixSessionExchangeDeadlines(java.io.File(blocked, "b")), script = statuses(403, 200))
+        assertEquals(MatrixExchangeOutcome.AccessEnded, ended.exchange())
+        assertEquals(MatrixExchangeOutcome.AccessEnded, ended.exchange())
+        assertEquals(1, ended.sent.size)
+    }
+
+    /** Two members of one issuer never share a record, and a retired session's late answers record nothing. */
+    @Test fun recordsAreKeptPerMemberAndRetiredSessionsWriteNothing() {
+        val store = MatrixSessionExchangeDeadlines.InMemory()
+        val first = store.beginSession(ISSUER, "sub-1")
+        val second = store.beginSession(ISSUER, "sub-2")
+        store.write(first, endpoint.url, MatrixExchangeHold(accessEnded = true))
+        assertNull(store.read(second, endpoint.url))
+
+        // Signed out while a 403 is in flight: the ended session records nothing, and the next sign-in starts clean.
+        lateinit var h: Harness
+        val retirement = arrayOfNulls<MatrixExchangeRetirement>(1)
+        h = Harness(store = store, script = { _, request -> retirement[0] = store.beginRetirement(ISSUER); reply(request, 403, "{}") })
+        h.scope = store.beginSession(ISSUER, "sub-3")
+        assertEquals(MatrixClientError.SIGNED_OUT, assertThrows(MatrixClientException::class.java) { h.exchange() }.reason)
+        val next = store.beginSession(ISSUER, "sub-1")
+        assertNull("old records read as absent once retired", store.read(next, endpoint.url))
+        store.write(next, endpoint.url, MatrixExchangeHold(serverErrors = 2))
+        assertFalse("the retired session's writes are refused", store.write(h.scope, endpoint.url, null))
+        // The ended session's queued clean-up runs after the new sign-in recorded its own state: it stays.
+        retirement[0]!!.forget()
+        assertEquals(2, store.read(next, endpoint.url)?.serverErrors)
+
+        // The realm session ended (not just the channel): a late 403 records nothing either.
+        val inactive = Harness(script = statuses(403))
+        inactive.sessionActive = { false }
+        assertEquals(MatrixClientError.SIGNED_OUT, assertThrows(MatrixClientException::class.java) { inactive.exchange() }.reason)
+        assertNull(inactive.store.read(inactive.scope, endpoint.url))
+        // A closed channel (its fence) is not the realm session: the 403 is still recorded.
+        lateinit var closed: Harness
+        closed = Harness { _, request -> closed.fence.invalidate(); reply(request, 403, "{}") }
+        assertEquals(MatrixExchangeOutcome.AccessEnded, closed.exchange())
+        assertEquals(true, closed.store.read(closed.scope, endpoint.url)?.accessEnded)
+    }
+
+    @Test fun accountAndTenantRecordsSurviveANewProcess() {
+        val directory = java.nio.file.Files.createTempDirectory("exchange-account").toFile()
+        val store = FileMatrixSessionExchangeDeadlines(directory)
+        val scope = store.beginSession(ISSUER, "sub-1")
+        store.writeAccount(scope, server, MatrixExchangeAccountState(accessEnded = true, removalPending = true))
+        store.writeTenant(scope, "ORG-1", "atelier")
+        val reopened = FileMatrixSessionExchangeDeadlines(directory)
+        val again = reopened.beginSession(ISSUER, "sub-1")
+        assertEquals(MatrixExchangeAccountState(accessEnded = true, removalPending = true), reopened.readAccount(again, server.uppercase()))
+        assertEquals("atelier", reopened.readTenant(again, "org-1"))
+        assertEquals(MatrixExchangeAccountState(), reopened.readAccount(reopened.beginSession(ISSUER, "sub-2"), server))
+        assertTrue(directory.walk().none { "kodera" in it.name || "atelier" in it.name })
+    }
+
+    /**
+     * A real `503` with a `Retry-After` past `Int.MAX_VALUE`: OkHttp's own follow-up logic never parses it (it
+     * would throw), and the exchange keeps the whole wait as the endpoint's deadline.
+     */
+    @Test fun aRealServiceUnavailableWithAHugeRetryAfterIsKeptAsTheDeadline() {
+        val huge = "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 9999999999\r\nContent-Length: 0\r\n\r\n"
+        LoopbackServer(listOf(huge, ok)).use { loopback ->
+            val clock = Clock()
+            val sent = java.util.concurrent.atomic.AtomicInteger()
+            // Only the address changes: the request leaves through the client's real OkHttp chain.
+            val client = MatrixSessionExchangeClient(Interceptor { chain ->
+                val original = chain.request()
+                sent.incrementAndGet()
+                chain.proceed(original.newBuilder().url(loopback.url).build()).newBuilder().request(original).build()
+            }, { clock.now }, { _, _ -> error("no wait is slept") }, { 0.0 })
+            val outcome = client.exchange(endpoint, server, user, installation, { "idt-1" }, SessionFence())
+            assertEquals(MatrixExchangeOutcome.Deferred(clock.now + 9_999_999_999_000L), outcome)
+            assertEquals(1, loopback.requests.get())
+            assertEquals(1, sent.get())
+        }
+        // The stub seam reads the same header the same way.
+        val stubbed = Harness(script = statuses(503, retryAfter = "9999999999"))
+        assertEquals(MatrixExchangeOutcome.Deferred(stubbed.now + 9_999_999_999_000L), stubbed.exchange())
+    }
+
+    /** Matrix's `/refresh` body is one-shot: a `503` with `Retry-After: 0` never sends the single-use token twice. */
+    @Test fun aRealRefreshIsNeverReplayedOnA503WithRetryAfterZero() {
+        LoopbackServer(listOf(unavailableNow, ok)).use { loopback ->
+            CoreRequester("https://core.test", io.kodera.android.domain.LoopbackPolicy.ADMIT_FOR_DEVELOPMENT, FakeTokens()).use { requester ->
+                MatrixRoomClient(requester, io.kodera.android.domain.LoopbackPolicy.ADMIT_FOR_DEVELOPMENT).use { room ->
+                    val failure = assertThrows(MatrixClientException::class.java) { room.refreshSession(loopback.origin, "syr-once") }
+                    assertEquals(MatrixClientError.SERVICE_UNAVAILABLE, failure.reason)
+                }
+            }
+            assertEquals("the refresh token went out once", 1, loopback.requests.get())
+        }
     }
 }

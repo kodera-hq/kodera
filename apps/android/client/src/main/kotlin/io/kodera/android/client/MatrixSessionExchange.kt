@@ -79,7 +79,7 @@ sealed interface MatrixExchangeOutcome {
     class Issued(val session: PersistedMatrixSession) : MatrixExchangeOutcome {
         override fun toString(): String = "Issued(<redacted>)"
     }
-    /** A `3xx`, `404`, `405`, a second `409`, the `502`/`503`/`504` and network retries spent, or an answer outside the contract. */
+    /** A `3xx`, `404`, `405`, a second `409`, four consecutive `502`/`503`/`504`, or an answer outside the contract. */
     data object Unavailable : MatrixExchangeOutcome
     /** `400`, `413`, `415` or `431`: the service answered and refused the request itself. Never a fallback. */
     data object RequestRejected : MatrixExchangeOutcome
@@ -96,14 +96,21 @@ sealed interface MatrixExchangeOutcome {
      * Wait [millis], outside any lock, then call again; the retry counts carry over.
      */
     data class Wait(val millis: Long) : MatrixExchangeOutcome
-    /** The network failed through the back-off. Not a fallback. */
+    /** The network failed through the back-off, alone or mixed with `502`–`504`. Not a fallback. */
     data class Transport(val reason: TransportFailure) : MatrixExchangeOutcome
+    /** The endpoint's recorded state could not be read or written: no ID token was sent, and no fallback opens. */
+    data object StorageUnavailable : MatrixExchangeOutcome
 }
+
+/** The exchange's recorded state could not be read (or is malformed) or could not be written. */
+class MatrixExchangeStorageException(message: String, cause: Throwable? = null) : IOException(message, cause)
 
 /**
  * One endpoint's exchange state that outlives a call, a client and the process: the `Retry-After` deadline,
- * the consecutive counts that bound the retries, and a terminal `access-ended`. Times are wall-clock
- * milliseconds; [recordedAtMillis] keeps a clock set back from stretching a deadline past its own length.
+ * the counts that bound the retries, and a terminal `access-ended`. Times are wall-clock milliseconds;
+ * [recordedAtMillis] keeps a clock set back from stretching a deadline past its own length.
+ * [serverErrors] counts consecutive `502`–`504` only; [failures] counts the run of network failures and
+ * `502`–`504` together.
  */
 data class MatrixExchangeHold(
     val notBeforeMillis: Long = 0L,
@@ -115,6 +122,7 @@ data class MatrixExchangeHold(
     val unauthorized: Int = 0,
     val attempts: Int = 0,
     val accessEnded: Boolean = false,
+    val failures: Int = 0,
 ) {
     /** The whole wait as it was recorded. */
     val lengthMillis: Long get() = (notBeforeMillis - recordedAtMillis).coerceAtLeast(0L)
@@ -128,99 +136,225 @@ data class MatrixExchangeHold(
     }
 
     internal fun encode(): String = listOf(FORMAT, notBeforeMillis, recordedAtMillis, serverErrors, transportErrors,
-        conflicts, rateLimited, unauthorized, attempts, if (accessEnded) 1 else 0).joinToString(";")
+        conflicts, rateLimited, unauthorized, attempts, if (accessEnded) 1 else 0, failures).joinToString(";")
 
     internal companion object {
-        private const val FORMAT = "v1"
+        private const val FORMAT = "v2"
 
         fun decode(text: String): MatrixExchangeHold? {
             val parts = text.trim().split(';')
-            if (parts.size != 10 || parts[0] != FORMAT) return null
+            if (parts.size != 11 || parts[0] != FORMAT) return null
             val longs = parts.drop(1).map { it.toLongOrNull() ?: return null }
             if (longs.drop(2).any { it !in 0..Int.MAX_VALUE.toLong() } || longs[8] !in 0..1) return null
             return MatrixExchangeHold(longs[0], longs[1], longs[2].toInt(), longs[3].toInt(), longs[4].toInt(),
-                longs[5].toInt(), longs[6].toInt(), longs[7].toInt(), longs[8] == 1L)
+                longs[5].toInt(), longs[6].toInt(), longs[7].toInt(), longs[8] == 1L, longs[9].toInt())
         }
     }
 }
 
 /**
- * Where each `(issuer, endpoint)` keeps its [MatrixExchangeHold]. Shared by every exchange client of the
- * process; the app's is file-backed, so a deadline survives the process being recreated.
+ * One homeserver account's terminal state, kept per realm account (issuer, subject, server name): its access
+ * ended, and the removal of its stored session has not been confirmed yet.
+ */
+data class MatrixExchangeAccountState(val accessEnded: Boolean = false, val removalPending: Boolean = false) {
+    val isEnded: Boolean get() = accessEnded || removalPending
+
+    internal fun encode(): String = "a1;${if (accessEnded) 1 else 0};${if (removalPending) 1 else 0}"
+
+    internal companion object {
+        fun decode(text: String): MatrixExchangeAccountState? {
+            val parts = text.trim().split(';')
+            if (parts.size != 3 || parts[0] != "a1" || parts[1] !in setOf("0", "1") || parts[2] !in setOf("0", "1")) return null
+            return MatrixExchangeAccountState(parts[1] == "1", parts[2] == "1")
+        }
+    }
+}
+
+/**
+ * One realm session of a member, as the exchange store orders it: writes made under a session that has
+ * retired are refused, and a retirement's clean-up never removes what a later session wrote.
+ */
+class MatrixExchangeScope internal constructor(val issuer: String, val subject: String, internal val epoch: Long) {
+    override fun toString(): String = "MatrixExchangeScope(epoch=$epoch)"
+}
+
+/** The clean-up of retired realm sessions; it removes only what they (or earlier processes) recorded. */
+fun interface MatrixExchangeRetirement {
+    fun forget()
+}
+
+/**
+ * Where each realm account keeps its exchange state: per endpoint its [MatrixExchangeHold], per homeserver
+ * its [MatrixExchangeAccountState], and per organisation the tenant slug last resolved for it. Records are
+ * keyed by issuer and subject, so two members of one issuer never share one. Shared by every exchange
+ * client of the process; the app's is file-backed, so the state survives the process being recreated.
+ *
+ * Reads throw [MatrixExchangeStorageException] when a record cannot be read or is malformed. Writes throw it
+ * when the record could not be made durable; the store still honours the value for the rest of the process.
  */
 interface MatrixSessionExchangeDeadlines {
-    fun read(issuer: String, endpointUrl: String): MatrixExchangeHold?
-    /** Null forgets the endpoint's state. */
-    fun write(issuer: String, endpointUrl: String, hold: MatrixExchangeHold?)
-    /** Forgets every endpoint of [issuer], when its realm session ends. */
-    fun forget(issuer: String)
+    /** A new realm session of [subject] at [issuer]; its writes are refused once a retirement covers it. */
+    fun beginSession(issuer: String, subject: String): MatrixExchangeScope
+
+    /**
+     * Synchronously retires every session of [issuer] begun so far: from now on their writes are refused and
+     * what they recorded reads as absent. The returned clean-up removes those records, never a later one's.
+     */
+    fun beginRetirement(issuer: String): MatrixExchangeRetirement
+
+    /** The raw record, or null when none is kept. */
+    fun load(scope: MatrixExchangeScope, record: String): String?
+
+    /** Records (null: removes) [value]; false, with nothing written, once [scope] is retired. */
+    fun store(scope: MatrixExchangeScope, record: String, value: String?): Boolean
 
     /** Kept for the process only. */
-    class InMemory : MatrixSessionExchangeDeadlines {
-        private val holds = HashMap<String, MatrixExchangeHold>()
-        override fun read(issuer: String, endpointUrl: String): MatrixExchangeHold? =
-            synchronized(holds) { holds["$issuer\n$endpointUrl"] }
-        override fun write(issuer: String, endpointUrl: String, hold: MatrixExchangeHold?) {
-            synchronized(holds) { if (hold == null) holds.remove("$issuer\n$endpointUrl") else holds["$issuer\n$endpointUrl"] = hold }
+    class InMemory : EpochedMatrixExchangeStore() {
+        private val records = HashMap<String, String>()
+        override fun readRaw(name: String): String? = records[name]
+        override fun writeRaw(name: String, value: String?) { if (value == null) records.remove(name) else records[name] = value }
+        override fun names(prefix: String): Collection<String> = records.keys.filter { it.startsWith(prefix) }
+    }
+}
+
+fun MatrixSessionExchangeDeadlines.read(scope: MatrixExchangeScope, endpointUrl: String): MatrixExchangeHold? =
+    load(scope, "endpoint\n$endpointUrl")?.let { MatrixExchangeHold.decode(it) ?: throw MatrixExchangeStorageException("malformed hold") }
+
+fun MatrixSessionExchangeDeadlines.write(scope: MatrixExchangeScope, endpointUrl: String, hold: MatrixExchangeHold?): Boolean =
+    store(scope, "endpoint\n$endpointUrl", hold?.encode())
+
+fun MatrixSessionExchangeDeadlines.readAccount(scope: MatrixExchangeScope, serverName: String): MatrixExchangeAccountState =
+    load(scope, "account\n${serverName.lowercase()}")?.let {
+        MatrixExchangeAccountState.decode(it) ?: throw MatrixExchangeStorageException("malformed account")
+    } ?: MatrixExchangeAccountState()
+
+fun MatrixSessionExchangeDeadlines.writeAccount(scope: MatrixExchangeScope, serverName: String, state: MatrixExchangeAccountState): Boolean =
+    store(scope, "account\n${serverName.lowercase()}", state.takeIf { it.isEnded }?.encode())
+
+fun MatrixSessionExchangeDeadlines.readTenant(scope: MatrixExchangeScope, organisationId: String): String? =
+    load(scope, "tenant\n${organisationId.lowercase()}")?.let { raw ->
+        raw.removePrefix("t1;").takeIf { raw.startsWith("t1;") && TENANT_SLUG.matches(it) }
+            ?: throw MatrixExchangeStorageException("malformed tenant")
+    }
+
+fun MatrixSessionExchangeDeadlines.writeTenant(scope: MatrixExchangeScope, organisationId: String, slug: String): Boolean {
+    require(TENANT_SLUG.matches(slug))
+    return store(scope, "tenant\n${organisationId.lowercase()}", "t1;$slug")
+}
+
+private val TENANT_SLUG = Regex("[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?")
+
+/**
+ * The session ordering both stores share. Every record name starts with its issuer's digest; a record
+ * written by this process remembers the epoch of the session that wrote it, and one read from an earlier
+ * process counts as epoch 0.
+ */
+abstract class EpochedMatrixExchangeStore : MatrixSessionExchangeDeadlines {
+    private var epochs = 0L
+    private val retiredUpTo = HashMap<String, Long>()
+    private val writtenAt = HashMap<String, Long>()
+
+    /** The record [name]'s value, or null when there is none. Throws [MatrixExchangeStorageException]. */
+    protected abstract fun readRaw(name: String): String?
+    /** Throws [MatrixExchangeStorageException] once the value is kept for the process but not made durable. */
+    protected abstract fun writeRaw(name: String, value: String?)
+    protected abstract fun names(prefix: String): Collection<String>
+
+    override fun beginSession(issuer: String, subject: String): MatrixExchangeScope =
+        synchronized(this) { MatrixExchangeScope(issuer, subject, ++epochs) }
+
+    override fun beginRetirement(issuer: String): MatrixExchangeRetirement {
+        val upTo = synchronized(this) {
+            val key = digest(issuer)
+            epochs.also { retiredUpTo[key] = maxOf(retiredUpTo[key] ?: 0L, it) }
         }
-        override fun forget(issuer: String) {
-            synchronized(holds) { holds.keys.removeAll { it.startsWith("$issuer\n") } }
+        return MatrixExchangeRetirement { forget(issuer, upTo) }
+    }
+
+    override fun load(scope: MatrixExchangeScope, record: String): String? = synchronized(this) {
+        val name = name(scope, record)
+        if (isRetired(name, digest(scope.issuer))) null else readRaw(name)
+    }
+
+    override fun store(scope: MatrixExchangeScope, record: String, value: String?): Boolean = synchronized(this) {
+        if (scope.epoch <= (retiredUpTo[digest(scope.issuer)] ?: 0L)) return false
+        val name = name(scope, record)
+        writtenAt[name] = scope.epoch
+        writeRaw(name, value)
+        true
+    }
+
+    private fun forget(issuer: String, upTo: Long) = synchronized(this) {
+        for (name in names(digest(issuer) + "-").toList()) {
+            if ((writtenAt[name] ?: 0L) > upTo) continue
+            writtenAt.remove(name)
+            // Best effort: a record that stays on disk still reads as absent in this process.
+            try { writeRaw(name, null) } catch (_: MatrixExchangeStorageException) { }
         }
+    }
+
+    private fun isRetired(name: String, issuerKey: String): Boolean {
+        val retired = retiredUpTo[issuerKey] ?: return false
+        return (writtenAt[name] ?: 0L) <= retired
+    }
+
+    private fun name(scope: MatrixExchangeScope, record: String): String =
+        digest(scope.issuer) + "-" + digest(scope.subject) + "-" + digest(record)
+
+    protected companion object {
+        fun digest(value: String): String = MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray(Charsets.UTF_8)).take(16).joinToString("") { "%02x".format(it) }
     }
 }
 
 /**
- * One small file per `(issuer, endpoint)` in [directory], named by digests (no identifier is written in a
- * file name), replaced atomically. A write that fails is kept in memory instead, so the process still
- * honours it; an unreadable file counts as absent.
+ * One small file per record in [directory], named by digests (no identifier is written in a file name),
+ * replaced atomically and synced. A record that cannot be read, or is malformed, fails closed. A write that
+ * fails is kept in memory, so the process still honours it, and the failure is reported to the caller.
  */
-class FileMatrixSessionExchangeDeadlines(private val directory: File) : MatrixSessionExchangeDeadlines {
-    private val unsaved = HashMap<String, MatrixExchangeHold?>()
+class FileMatrixSessionExchangeDeadlines(private val directory: File) : EpochedMatrixExchangeStore() {
+    private val unsaved = HashMap<String, String?>()
 
-    override fun read(issuer: String, endpointUrl: String): MatrixExchangeHold? = synchronized(this) {
-        val name = fileName(issuer, endpointUrl)
+    override fun readRaw(name: String): String? {
         if (unsaved.containsKey(name)) return unsaved[name]
         val file = File(directory, name)
-        try { if (file.isFile) MatrixExchangeHold.decode(file.readText(Charsets.UTF_8)) else null } catch (_: IOException) { null }
+        if (!file.exists()) return null
+        return try { file.readText(Charsets.UTF_8) } catch (error: IOException) {
+            throw MatrixExchangeStorageException("unreadable", error)
+        }
     }
 
-    override fun write(issuer: String, endpointUrl: String, hold: MatrixExchangeHold?) = synchronized(this) {
-        val name = fileName(issuer, endpointUrl)
+    override fun writeRaw(name: String, value: String?) {
         val file = File(directory, name)
         try {
-            if (hold == null) {
+            if (value == null) {
                 if (file.exists() && !file.delete()) throw IOException("not deleted")
             } else {
                 if (!directory.isDirectory && !directory.mkdirs()) throw IOException("no directory")
                 val temporary = File(directory, "$name.tmp")
                 FileOutputStream(temporary).use { out ->
-                    out.write(hold.encode().toByteArray(Charsets.UTF_8))
+                    out.write(value.toByteArray(Charsets.UTF_8))
                     out.fd.sync()
                 }
                 if (!temporary.renameTo(file)) throw IOException("not replaced")
             }
             unsaved.remove(name)
-        } catch (_: IOException) {
-            unsaved[name] = hold
+        } catch (error: IOException) {
+            unsaved[name] = value
+            throw MatrixExchangeStorageException("not saved", error)
+        } catch (error: SecurityException) {
+            unsaved[name] = value
+            throw MatrixExchangeStorageException("not saved", error)
         }
-        Unit
     }
 
-    override fun forget(issuer: String) = synchronized(this) {
-        val prefix = digest(issuer) + "-"
-        unsaved.keys.removeAll { it.startsWith(prefix) }
-        directory.listFiles()?.filter { it.name.startsWith(prefix) }?.forEach { it.delete() }
-        Unit
-    }
-
-    private fun fileName(issuer: String, endpointUrl: String): String = digest(issuer) + "-" + digest(endpointUrl)
-
-    private fun digest(value: String): String = MessageDigest.getInstance("SHA-256")
-        .digest(value.toByteArray(Charsets.UTF_8)).take(16).joinToString("") { "%02x".format(it) }
+    override fun names(prefix: String): Collection<String> =
+        ((directory.listFiles()?.map { it.name }?.filter { !it.endsWith(".tmp") } ?: emptyList()) + unsaved.keys)
+            .filter { it.startsWith(prefix) }.toSet()
 }
 
 /**
- * The client side of `POST /_kodera/matrix/session` (SRV-ADR-0027). Each `(issuer, endpoint)`'s
+ * The client side of `POST /_kodera/matrix/session` (SRV-ADR-0027). Each `(issuer, subject, endpoint)`'s
  * `Retry-After` deadline and retry counts live in [deadlines], so a wait is honoured across attempts,
  * polls, taps, clients and (with the app's file-backed store) process restarts.
  *
@@ -252,21 +386,30 @@ class MatrixSessionExchangeClient internal constructor(
     /** The OkHttp policy, for tests. */
     internal val policy: OkHttpClient get() = http
 
+    /** The scope of a caller that names none (tests, a one-off client): one per client. */
+    private val defaultScope by lazy { deadlines.beginSession("", "") }
+
     /**
      * Exchanges a fresh ID token for an `app` session of [expectedUserId] on [endpoint]'s homeserver.
      *
      * Before every request, this call's or another's, the endpoint's recorded deadline is read: one recorded
      * for longer than [FOREGROUND_WAIT_CAP_MILLIS] returns [MatrixExchangeOutcome.Deferred] with nothing sent
-     * until it is due. Every
-     * wait is recorded before it starts, so a wait cut short (the fence, the process) still holds the next
-     * attempt. Unless [waitOutside], shorter waits are slept here, ended at once by [fence]; with it, they
-     * return [MatrixExchangeOutcome.Wait] so the caller waits without holding its locks. [fence] never cuts a
-     * request in flight.
+     * until it is due. It is read again after the ID token is fetched, since another caller may have recorded
+     * a wait or an end meanwhile. Every wait is recorded before it starts, so a wait cut short (the fence, the
+     * process) still holds the next attempt. Unless [waitOutside], shorter waits are slept here, ended at once
+     * by [fence]; with it, they return [MatrixExchangeOutcome.Wait] so the caller waits without holding its
+     * locks. [fence] never cuts a request in flight.
+     *
+     * [scope] is the member's realm session and [sessionActive] whether it still holds: once it ended, no
+     * answer (a late `403` included) records anything. A recorded state that cannot be read or written gives
+     * [MatrixExchangeOutcome.StorageUnavailable] with nothing sent, except a `403`, which is always
+     * [MatrixExchangeOutcome.AccessEnded].
      *
      * A `200` that arrives after [fence] was invalidated, or that fails the contract, is logged out at once
      * with its own token before this returns or throws.
      *
-     * @throws MatrixClientException [MatrixClientError.SIGNED_OUT] when [fence] was invalidated.
+     * @throws MatrixClientException [MatrixClientError.SIGNED_OUT] when [fence] was invalidated or the realm
+     *   session ended.
      */
     fun exchange(
         endpoint: MatrixSessionExchangeEndpoint,
@@ -275,90 +418,121 @@ class MatrixSessionExchangeClient internal constructor(
         installationId: String,
         idToken: () -> String?,
         fence: SessionFence,
-        issuer: String = "",
+        scope: MatrixExchangeScope? = null,
         waitOutside: Boolean = false,
+        sessionActive: () -> Boolean = { true },
     ): MatrixExchangeOutcome {
         fence.checkActive()
         if (!INSTALLATION_ID.matches(installationId)) return MatrixExchangeOutcome.Unavailable
+        val realm = scope ?: defaultScope
         val url = endpoint.url
         val body = JsonObject().apply {
             addProperty("installation_id", installationId)
             addProperty("role", "app")
         }.toString().toByteArray(Charsets.UTF_8)
+        var lastReason = TransportFailure.OTHER
 
-        fun clear() = deadlines.write(issuer, url, null)
+        fun put(hold: MatrixExchangeHold?) {
+            if (!sessionActive() || !deadlines.write(realm, url, hold)) throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+        }
+        fun clear() = put(null)
         /** Records [next] with a deadline [waitMillis] away, unless the attempts are spent. */
         fun retry(next: MatrixExchangeHold, waitMillis: Long, spent: MatrixExchangeOutcome): MatrixExchangeOutcome? {
             if (next.attempts >= MAX_ATTEMPTS) { clear(); return spent }
             val now = clockMillis()
-            deadlines.write(issuer, url, if (waitMillis <= 0) next else next.copy(
-                notBeforeMillis = deadline(now, waitMillis), recordedAtMillis = now))
+            put(if (waitMillis <= 0) next else next.copy(notBeforeMillis = deadline(now, waitMillis), recordedAtMillis = now))
             return null
         }
-
-        while (true) {
-            fence.checkActive()
-            val hold = deadlines.read(issuer, url) ?: MatrixExchangeHold()
+        /** What [hold] asks before a request: null to send now, [SLEPT] to read it again, or an outcome. */
+        fun pending(hold: MatrixExchangeHold): MatrixExchangeOutcome? {
             if (hold.accessEnded) return MatrixExchangeOutcome.AccessEnded
-            val remaining = hold.remainingMillis(clockMillis())
-            if (remaining > 0) {
-                // A long wait stays a deadline until it is due, however little of it is left: never slept.
-                if (hold.lengthMillis > FOREGROUND_WAIT_CAP_MILLIS) return MatrixExchangeOutcome.Deferred(hold.notBeforeMillis)
-                if (waitOutside) return MatrixExchangeOutcome.Wait(remaining)
-                sleep(remaining, fence)
-                continue
+            val now = clockMillis()
+            var current = hold
+            if (now < hold.recordedAtMillis && hold.notBeforeMillis > hold.recordedAtMillis) {
+                // The clock was set back: the wait restarts once from now, so a later wake never waits it again.
+                current = hold.copy(recordedAtMillis = now, notBeforeMillis = deadline(now, hold.lengthMillis))
+                put(current)
             }
-            val token = idToken()?.takeIf { it.length in 1..8192 && it.all { c -> c.code in 0x21..0x7E } }
-                ?: return MatrixExchangeOutcome.IdentityUnavailable
-            fence.checkActive()
-            val counted = hold.copy(notBeforeMillis = 0L, recordedAtMillis = 0L, attempts = hold.attempts + 1)
-            val outcome: MatrixExchangeOutcome? = when (val answer = send(endpoint, token, body, fence)) {
-                is Answer.Session -> { clear(); return issued(answer.body, endpoint, serverName, expectedUserId, fence) }
-                is Answer.Failed -> {
-                    // Counted apart from 502–504, neither resetting the other; together they are bounded.
-                    val next = counted.copy(transportErrors = counted.transportErrors + 1)
-                    val failures = next.transportErrors + next.serverErrors
-                    if (failures > MAX_SERVER_RETRIES) { clear(); MatrixExchangeOutcome.Transport(answer.reason) }
-                    else retry(next, withJitter(backoffMillis(failures, null)), MatrixExchangeOutcome.Transport(answer.reason))
+            val remaining = current.remainingMillis(now)
+            if (remaining <= 0) return null
+            // A long wait stays a deadline until it is due, however little of it is left: never slept.
+            if (current.lengthMillis > FOREGROUND_WAIT_CAP_MILLIS) return MatrixExchangeOutcome.Deferred(current.notBeforeMillis)
+            if (waitOutside) return MatrixExchangeOutcome.Wait(remaining)
+            sleep(remaining, fence)
+            return SLEPT
+        }
+
+        try {
+            while (true) {
+                fence.checkActive()
+                pending(deadlines.read(realm, url) ?: MatrixExchangeHold())?.let { if (it === SLEPT) continue else return it }
+                val token = idToken()?.takeIf { it.length in 1..8192 && it.all { c -> c.code in 0x21..0x7E } }
+                    ?: return MatrixExchangeOutcome.IdentityUnavailable
+                fence.checkActive()
+                // Fetching the ID token takes time: another caller's wait or end recorded meanwhile still holds.
+                val latest = deadlines.read(realm, url) ?: MatrixExchangeHold()
+                pending(latest)?.let { if (it === SLEPT) continue else return it }
+                val counted = latest.copy(notBeforeMillis = 0L, recordedAtMillis = 0L, attempts = latest.attempts + 1)
+                val outcome: MatrixExchangeOutcome? = when (val answer = send(endpoint, token, body, fence)) {
+                    is Answer.Session -> {
+                        // The session is issued: a state that cannot be cleared on disk is still cleared for the process.
+                        try { clear() } catch (_: MatrixExchangeStorageException) { }
+                        return issued(answer.body, endpoint, serverName, expectedUserId, fence)
+                    }
+                    is Answer.Failed -> {
+                        lastReason = answer.reason
+                        val next = counted.copy(transportErrors = counted.transportErrors + 1, serverErrors = 0,
+                            failures = counted.failures + 1)
+                        if (next.failures > MAX_SERVER_RETRIES || next.transportErrors > MAX_SERVER_RETRIES) {
+                            clear(); MatrixExchangeOutcome.Transport(answer.reason)
+                        } else retry(next, withJitter(backoffMillis(next.failures, null)), MatrixExchangeOutcome.Transport(answer.reason))
+                    }
+                    is Answer.Status -> when (answer.code) {
+                        401 -> {
+                            val next = counted.copy(unauthorized = counted.unauthorized + 1, serverErrors = 0, transportErrors = 0, failures = 0)
+                            if (next.unauthorized > 1) { clear(); MatrixExchangeOutcome.IdentityUnavailable }
+                            else retry(next, 0L, MatrixExchangeOutcome.IdentityUnavailable)
+                        }
+                        403 -> {
+                            // Terminal whatever the storage says: kept for the process even when the disk refuses it.
+                            try { put(MatrixExchangeHold(accessEnded = true)) } catch (_: MatrixExchangeStorageException) { }
+                            MatrixExchangeOutcome.AccessEnded
+                        }
+                        409 -> {
+                            val next = counted.copy(conflicts = counted.conflicts + 1, serverErrors = 0, transportErrors = 0, failures = 0)
+                            if (next.conflicts > 1) { clear(); MatrixExchangeOutcome.Unavailable }
+                            else retry(next, seconds(answer.retryAfterSeconds ?: CONFLICT_DEFAULT_SECONDS), MatrixExchangeOutcome.Unavailable)
+                        }
+                        429 -> {
+                            val next = counted.copy(rateLimited = counted.rateLimited + 1, serverErrors = 0, transportErrors = 0, failures = 0)
+                            val wait = seconds(answer.retryAfterSeconds ?: SERVER_DEFAULT_SECONDS)
+                            if (next.rateLimited > MAX_RATE_LIMIT_RETRIES || next.attempts >= MAX_ATTEMPTS) {
+                                // The budget is spent, but the service's wait still holds the next attempt.
+                                val now = clockMillis()
+                                put(MatrixExchangeHold(notBeforeMillis = deadline(now, wait), recordedAtMillis = now))
+                                MatrixExchangeOutcome.RateLimited
+                            } else retry(next, wait, MatrixExchangeOutcome.RateLimited)
+                        }
+                        502, 503, 504 -> {
+                            val next = counted.copy(serverErrors = counted.serverErrors + 1, failures = counted.failures + 1)
+                            // Only four consecutive server answers lead on to the fallback; a run with a network
+                            // failure in it ends as a network failure.
+                            val mixed = MatrixExchangeOutcome.Transport(lastReason)
+                            if (next.serverErrors > MAX_SERVER_RETRIES) { clear(); MatrixExchangeOutcome.Unavailable }
+                            else if (next.failures > MAX_SERVER_RETRIES) { clear(); mixed }
+                            else retry(next, withJitter(backoffMillis(next.failures, answer.retryAfterSeconds)),
+                                if (next.transportErrors == 0) MatrixExchangeOutcome.Unavailable else mixed)
+                        }
+                        // The contract's request errors: the service is there and refused this request.
+                        400, 413, 415, 431 -> { clear(); MatrixExchangeOutcome.RequestRejected }
+                        // 3xx (never followed), 404, 405, and every other answer outside the contract.
+                        else -> { clear(); MatrixExchangeOutcome.Unavailable }
+                    }
                 }
-                is Answer.Status -> when (answer.code) {
-                    401 -> {
-                        val next = counted.copy(unauthorized = counted.unauthorized + 1, serverErrors = 0, transportErrors = 0)
-                        if (next.unauthorized > 1) { clear(); MatrixExchangeOutcome.IdentityUnavailable }
-                        else retry(next, 0L, MatrixExchangeOutcome.IdentityUnavailable)
-                    }
-                    403 -> {
-                        deadlines.write(issuer, url, MatrixExchangeHold(accessEnded = true))
-                        MatrixExchangeOutcome.AccessEnded
-                    }
-                    409 -> {
-                        val next = counted.copy(conflicts = counted.conflicts + 1, serverErrors = 0, transportErrors = 0)
-                        if (next.conflicts > 1) { clear(); MatrixExchangeOutcome.Unavailable }
-                        else retry(next, seconds(answer.retryAfterSeconds ?: CONFLICT_DEFAULT_SECONDS), MatrixExchangeOutcome.Unavailable)
-                    }
-                    429 -> {
-                        val next = counted.copy(rateLimited = counted.rateLimited + 1, serverErrors = 0, transportErrors = 0)
-                        val wait = seconds(answer.retryAfterSeconds ?: SERVER_DEFAULT_SECONDS)
-                        if (next.rateLimited > MAX_RATE_LIMIT_RETRIES) {
-                            // The budget is spent, but the service's wait still holds the next attempt.
-                            val now = clockMillis()
-                            deadlines.write(issuer, url, MatrixExchangeHold(notBeforeMillis = deadline(now, wait), recordedAtMillis = now))
-                            MatrixExchangeOutcome.RateLimited
-                        } else retry(next, wait, MatrixExchangeOutcome.RateLimited)
-                    }
-                    502, 503, 504 -> {
-                        val next = counted.copy(serverErrors = counted.serverErrors + 1)
-                        val failures = next.transportErrors + next.serverErrors
-                        if (failures > MAX_SERVER_RETRIES) { clear(); MatrixExchangeOutcome.Unavailable }
-                        else retry(next, withJitter(backoffMillis(failures, answer.retryAfterSeconds)), MatrixExchangeOutcome.Unavailable)
-                    }
-                    // The contract's request errors: the service is there and refused this request.
-                    400, 413, 415, 431 -> { clear(); MatrixExchangeOutcome.RequestRejected }
-                    // 3xx (never followed), 404, 405, and every other answer outside the contract.
-                    else -> { clear(); MatrixExchangeOutcome.Unavailable }
-                }
+                if (outcome != null) return outcome
             }
-            if (outcome != null) return outcome
+        } catch (_: MatrixExchangeStorageException) {
+            return MatrixExchangeOutcome.StorageUnavailable
         }
     }
 
@@ -368,8 +542,8 @@ class MatrixSessionExchangeClient internal constructor(
         fence.checkActive()
     }
 
-    /** Forgets every endpoint state of [issuer], when its realm session ends. */
-    fun forget(issuer: String) = deadlines.forget(issuer)
+    /** The store this client records in, for the account and tenant records of the same realm sessions. */
+    val store: MatrixSessionExchangeDeadlines get() = deadlines
 
     /** Best effort `/logout` of a session the exchange issued, with its own token, on the exchange's client. */
     fun logout(session: PersistedMatrixSession) = logout(session.homeserverOrigin, session.accessToken)
@@ -450,6 +624,10 @@ class MatrixSessionExchangeClient internal constructor(
     }
 
     internal companion object {
+        /** [MatrixSessionExchangeClient.exchange]'s marker for "slept: read the deadline again". */
+        private val SLEPT: MatrixExchangeOutcome = MatrixExchangeOutcome.Wait(-1L)
+        /** Where the network interceptor keeps a `503`'s `Retry-After`, out of reach of OkHttp's own parser. */
+        internal const val RAW_RETRY_AFTER = "X-Kodera-Raw-Retry-After"
         /** A wait longer than this is not slept in the foreground: the endpoint's deadline is kept instead. */
         const val FOREGROUND_WAIT_CAP_MILLIS = 360_000L
         const val BODY_LIMIT = 64 * 1024
@@ -499,14 +677,14 @@ class MatrixSessionExchangeClient internal constructor(
          * anything else counts as absent.
          */
         internal fun retryAfterSeconds(response: Response, nowMillis: Long): Long? {
-            val raw = response.header("Retry-After")?.trim() ?: return null
+            val raw = (response.header(RAW_RETRY_AFTER) ?: response.header("Retry-After"))?.trim() ?: return null
             if (raw.isNotEmpty() && raw.all { it in '0'..'9' }) {
                 val value = raw.trimStart('0')
                 if (value.isEmpty()) return null
                 return if (value.length > 18) MAX_RETRY_AFTER_SECONDS
                     else value.toLong().coerceAtMost(MAX_RETRY_AFTER_SECONDS)
             }
-            val date = response.headers.getDate("Retry-After") ?: return null
+            val date = response.headers.getDate(RAW_RETRY_AFTER) ?: response.headers.getDate("Retry-After") ?: return null
             val ahead = date.time - nowMillis
             return if (ahead <= 0) null else ((ahead + 999) / 1000).coerceIn(1L, MAX_RETRY_AFTER_SECONDS)
         }
@@ -535,6 +713,14 @@ class MatrixSessionExchangeClient internal constructor(
             .writeTimeout(15, TimeUnit.SECONDS)
             .callTimeout(20, TimeUnit.SECONDS)
             .apply { if (testInterceptor != null) addInterceptor(testInterceptor) }
+            // OkHttp's follow-up logic reads a `503`'s `Retry-After` as an `Int` and throws past it: the header
+            // is moved aside before it gets there, and read from there by [retryAfterSeconds].
+            .addNetworkInterceptor { chain ->
+                val response = chain.proceed(chain.request())
+                val raw = response.header("Retry-After")
+                if (response.code != 503 || raw == null) response
+                else response.newBuilder().removeHeader("Retry-After").header(RAW_RETRY_AFTER, raw).build()
+            }
             .build()
 
         /** Waits [millis], woken early by [fence]'s invalidation. */

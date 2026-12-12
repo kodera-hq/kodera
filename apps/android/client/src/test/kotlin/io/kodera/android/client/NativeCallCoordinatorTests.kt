@@ -472,6 +472,27 @@ class NativeCallCoordinatorTests {
             assertEquals(1, media.disconnects.get()); assertEquals(listOf(NativeRingPhase.REVOKED), presenter.reasons)
         }
     }
+    /** The workspace's homeserver ended the member's access mid-call: media and companion polling stop at once. */
+    @Test fun anEndedAccessEndsTheActiveCallAndStopsCompanionPolling() {
+        for (viaPoll in listOf(false, true)) {
+            val media = MediaFixture(); val presenter = PresenterFixture()
+            val chat = ChatFixture()
+            val coordinator = NativeCallCoordinator(ORG, "local", resolver(), media, chat, { 100 })
+            coordinator.bind(presenter); coordinator.receive(wake()); coordinator.answer(CALL); coordinator.audioSession(true)
+            assertTrue(media.microphone)
+            if (viaPoll) {
+                chat.syncFailure = MatrixClientError.ACCESS_ENDED
+                coordinator.pollCompanionTimeline()
+            } else coordinator.consumeTransportFailure(MatrixClientException(MatrixClientError.ACCESS_ENDED))
+            assertNull(coordinator.currentCall()); assertNull(coordinator.ownership(CALL))
+            assertFalse(media.microphone)
+            assertEquals(1, media.disconnects.get())
+            assertEquals(listOf(NativeRingPhase.REVOKED), presenter.reasons)
+            val polls = chat.syncRequests.size
+            repeat(3) { coordinator.pollCompanionTimeline() }
+            assertEquals("no companion poll runs after the end", polls, chat.syncRequests.size)
+        }
+    }
     @Test fun aMissingSignInReturnEndsTheCallAndStopsCompanionPolling() {
         for (connected in listOf(false, true)) {
             val media = MediaFixture(); val presenter = PresenterFixture()
