@@ -421,6 +421,10 @@ impl IssuerExchangeStore {
     pub fn with_backend(backend: LocalExchangeBackend) -> Self {
         Self { backend }
     }
+    pub(crate) fn is_missing_linux_secret_tool(&self) -> bool {
+        self.backend.is_missing_linux_secret_tool()
+    }
+
     fn read(
         &self,
         issuer: &str,

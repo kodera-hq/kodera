@@ -1561,6 +1561,22 @@ impl LocalExchangeBackend {
             identity,
         }
     }
+    pub(super) fn is_missing_linux_secret_tool(&self) -> bool {
+        self.platform == OsKeychainPlatform::LinuxSecretTool
+            && self
+                .runner
+                .run_piped(
+                    &resolve_linux_secret_tool_program(),
+                    &[
+                        "lookup".into(),
+                        "service".into(),
+                        "io.kodera.desktop.probe".into(),
+                    ],
+                    None,
+                )
+                .is_ok_and(|out| out.missing_program)
+    }
+
     pub(super) fn machine_fingerprint(&self) -> Result<String, KeychainError> {
         let value = self
             .identity

@@ -1020,7 +1020,7 @@ impl NativeOidcServices {
                     .lock()
                     .map_err(|_| "oidc_keychain".to_string())?;
                 let issuer = format!("{}/realms/{}", args.issuer_origin, args.realm);
-                if self.oidc_retirement_pending(&issuer)? {
+                if self.oidc_retirement_pending(&issuer, &store)? {
                     return Err("oidc_cancelled".into());
                 }
                 // Read the grant and its revision together, excluding sign-in writes.
@@ -1240,7 +1240,7 @@ impl NativeOidcServices {
             .keychain
             .lock()
             .map_err(|_| "oidc_keychain".to_string())?;
-        if !refreshing && self.oidc_retirement_pending(&issuer)? {
+        if !refreshing && self.oidc_retirement_pending(&issuer, &store)? {
             return Err("oidc_cancelled".into());
         }
         let current = || {

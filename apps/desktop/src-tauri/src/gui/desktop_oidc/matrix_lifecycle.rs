@@ -231,13 +231,19 @@ impl NativeOidcServices {
         let _operation = slot.matrix_operation.lock().map_err(|_| "oidc_keychain")?;
         let matrix = &self.matrix_lifecycle;
         let sealed = matrix.store.seal_sign_out(&issuer);
-        if matches!(sealed, Err(KeychainError::BackendUnavailable)) {
-            return self.detach_oidc_grant(&issuer, origin, realm, &slot, true);
+        let unavailable = matches!(sealed, Err(KeychainError::BackendUnavailable));
+        if unavailable {
+            if let Ok(mut keychain) = self.keychain.lock() {
+                if self.allows_ephemeral_oidc(&issuer, &keychain) {
+                    return self.detach_oidc_grant(&issuer, &slot, true, &mut keychain);
+                }
+            }
         }
         let mut failed = matrix.failed_seals.lock().map_err(|_| "matrix_storage")?;
         if sealed.is_err() {
             failed.insert(issuer.clone());
-            if !matches!(matrix.store.blocked(&issuer), Ok(true))
+            if unavailable
+                || !matches!(matrix.store.blocked(&issuer), Ok(true))
                 || !matches!(matrix.store.oidc_retire_pending(&issuer), Ok(true))
             {
                 return Err("matrix_storage".into());
@@ -246,7 +252,10 @@ impl NativeOidcServices {
         failed.remove(&issuer);
         drop(failed);
 
-        self.detach_oidc_grant(&issuer, origin, realm, &slot, true)?;
+        {
+            let mut keychain = self.keychain.lock().map_err(|_| "oidc_keychain")?;
+            self.detach_oidc_grant(&issuer, &slot, true, &mut keychain)?;
+        }
         matrix
             .store
             .finish_oidc_retirement(&issuer)
@@ -254,17 +263,28 @@ impl NativeOidcServices {
         sealed.map(|_| ()).map_err(|_| "matrix_storage".into())
     }
 
+    fn allows_ephemeral_oidc(&self, issuer: &str, keychain: &KeychainCredentialStore) -> bool {
+        self.matrix_lifecycle.store.is_missing_linux_secret_tool()
+            && issuer
+                .split_once("/realms/")
+                .is_some_and(|(origin, realm)| {
+                    let (org, user) = credential_slot(origin, realm);
+                    keychain
+                        .load_credential_status(KeychainSecretKind::OidcRefresh, &org, &user)
+                        .is_ok_and(|status| !status.native_keychain)
+                })
+    }
+
     fn detach_oidc_grant(
         &self,
         issuer: &str,
-        origin: &str,
-        realm: &str,
         slot: &RefreshSlot,
         bump_clear_epoch: bool,
+        keychain: &mut KeychainCredentialStore,
     ) -> NativeResult<()> {
+        let (origin, realm) = issuer.split_once("/realms/").ok_or("matrix_invalid_args")?;
         let (org, user) = credential_slot(origin, realm);
-        let mut store = self.keychain.lock().map_err(|_| "oidc_keychain")?;
-        if let Some((_, grant)) = store
+        if let Some((_, grant)) = keychain
             .load_credential_secret(KeychainSecretKind::OidcRefresh, &org, &user)
             .map_err(|_| "oidc_keychain")?
         {
@@ -287,7 +307,7 @@ impl NativeOidcServices {
         if bump_clear_epoch {
             slot.clear_epoch.fetch_add(1, Ordering::SeqCst);
         }
-        store
+        keychain
             .delete_credential(KeychainSecretKind::OidcRefresh, &org, &user)
             .map(|_| ())
             .map_err(|_| "oidc_keychain".into())
@@ -299,9 +319,11 @@ impl NativeOidcServices {
             .oidc_retire_pending(issuer)
             .map_err(|_| "matrix_storage")?
         {
-            let (origin, realm) = issuer.split_once("/realms/").ok_or("matrix_invalid_args")?;
-            self.detach_oidc_grant(issuer, origin, realm, slot, false)
-                .map_err(|_| "oidc_keychain")?;
+            {
+                let mut keychain = self.keychain.lock().map_err(|_| "oidc_keychain")?;
+                self.detach_oidc_grant(issuer, slot, false, &mut keychain)
+                    .map_err(|_| "oidc_keychain")?;
+            }
             store
                 .finish_oidc_retirement(issuer)
                 .map_err(|_| "matrix_storage")?;
@@ -309,7 +331,11 @@ impl NativeOidcServices {
         Ok(())
     }
 
-    pub(super) fn oidc_retirement_pending(&self, issuer: &str) -> NativeResult<bool> {
+    pub(super) fn oidc_retirement_pending(
+        &self,
+        issuer: &str,
+        keychain: &KeychainCredentialStore,
+    ) -> NativeResult<bool> {
         let matrix = &self.matrix_lifecycle;
         if matrix
             .failed_seals
@@ -321,14 +347,22 @@ impl NativeOidcServices {
         }
         match matrix.store.oidc_retire_pending(issuer) {
             Ok(pending) => Ok(pending),
-            Err(KeychainError::BackendUnavailable) => Ok(false),
+            Err(KeychainError::BackendUnavailable)
+                if self.allows_ephemeral_oidc(issuer, keychain) =>
+            {
+                Ok(false)
+            }
             Err(_) => Err("matrix_storage".into()),
         }
     }
 
     pub(super) fn recover_before_realm_auth(&self, origin: &str, realm: &str) -> NativeResult<()> {
         let issuer = format!("{origin}/realms/{realm}");
-        if self.oidc_retirement_pending(&issuer)? {
+        let pending = {
+            let keychain = self.keychain.lock().map_err(|_| "oidc_keychain")?;
+            self.oidc_retirement_pending(&issuer, &keychain)?
+        };
+        if pending {
             let slot = self.refresh_slot(origin, realm)?;
             let _operation = slot.matrix_operation.lock().map_err(|_| "matrix_storage")?;
             self.recover_oidc_retirement(&issuer, &slot)?;
@@ -519,10 +553,22 @@ impl NativeOidcServices {
             .lock()
             .map_err(|_| "matrix_storage")?
             .contains(issuer);
-        if failed || store.blocked(issuer).map_err(|_| "matrix_storage")? {
+        let blocked = if failed {
+            true
+        } else {
+            match store.blocked(issuer) {
+                Ok(blocked) => blocked,
+                Err(KeychainError::BackendUnavailable) if store.is_missing_linux_secret_tool() => {
+                    self.revoke_detached(issuer, slot)?;
+                    return Ok(false);
+                }
+                Err(_) => return Err("matrix_storage"),
+            }
+        };
+        if blocked {
             if failed && !store.seal_sign_out(issuer).map_err(|_| "matrix_storage")? {
-                let (origin, realm) = issuer.split_once("/realms/").ok_or("matrix_invalid_args")?;
-                self.detach_oidc_grant(issuer, origin, realm, slot, false)
+                let mut keychain = self.keychain.lock().map_err(|_| "oidc_keychain")?;
+                self.detach_oidc_grant(issuer, slot, false, &mut keychain)
                     .map_err(|_| "oidc_keychain")?;
             }
             self.recover_oidc_retirement(issuer, slot)?;
@@ -706,14 +752,19 @@ impl NativeOidcServices {
 
     fn pending_issuers(&self, include_active: bool) -> MatrixResult<BTreeSet<String>> {
         let matrix = &self.matrix_lifecycle;
-        let mut issuers: BTreeSet<_> = matrix
-            .store
-            .issuers()
-            .map_err(|_| "matrix_storage")?
-            .into_iter()
-            .filter(|(_, pending)| include_active || *pending)
-            .map(|(issuer, _)| issuer)
-            .collect();
+        let mut issuers: BTreeSet<_> = match matrix.store.issuers() {
+            Ok(issuers) => issuers
+                .into_iter()
+                .filter(|(_, pending)| include_active || *pending)
+                .map(|(issuer, _)| issuer)
+                .collect(),
+            Err(KeychainError::BackendUnavailable)
+                if matrix.store.is_missing_linux_secret_tool() =>
+            {
+                BTreeSet::new()
+            }
+            Err(_) => return Err("matrix_storage"),
+        };
         issuers.extend(
             matrix
                 .clearing
@@ -832,8 +883,13 @@ impl NativeOidcServices {
             }
         }
         let store = &self.matrix_lifecycle.store;
-        let Some(entry) = store.load(issuer).map_err(|_| "matrix_storage")? else {
-            return Ok(());
+        let entry = match store.load(issuer) {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return Ok(()),
+            Err(KeychainError::BackendUnavailable) if store.is_missing_linux_secret_tool() => {
+                return Ok(());
+            }
+            Err(_) => return Err("matrix_storage"),
         };
         let epoch = self.epoch.load(Ordering::SeqCst);
         for session in entry.sessions() {
@@ -885,6 +941,10 @@ impl NativeOidcServices {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keychain::{
+        test_exchange_store_with_fingerprint_switch, test_linux_oidc_keychain,
+        ExchangeMatrixSession,
+    };
     use std::sync::mpsc;
     use std::{io::Write, net::TcpStream};
 
@@ -897,6 +957,24 @@ mod tests {
             "e30.{}.c2ln",
             base64url(json!({"sid":sid,"version":version}).to_string().as_bytes())
         )
+    }
+
+    #[derive(Default)]
+    struct LogoutFixture(AtomicU64);
+    impl NativeOidcHttpClient for LogoutFixture {
+        fn post_form(&self, url: &str, body: &str) -> NativeResult<NativeOidcHttpResponse> {
+            assert_eq!(url, format!("{ISSUER}/protocol/openid-connect/logout"));
+            let expected = form(&[
+                ("client_id", "kodera-desktop"),
+                ("refresh_token", &fixture_grant("retiring", "first")),
+            ]);
+            assert_eq!(body, expected.as_str());
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Ok(NativeOidcHttpResponse {
+                status: 204,
+                body: Zeroizing::default(),
+            })
+        }
     }
 
     fn admission() -> IntentBinding {
@@ -975,8 +1053,12 @@ mod tests {
         }
     }
 
-    fn interactive_services(store: IssuerExchangeStore) -> NativeOidcServices {
+    fn interactive_services(
+        store: IssuerExchangeStore,
+        keychain: Arc<Mutex<KeychainCredentialStore>>,
+    ) -> NativeOidcServices {
         let mut services = NativeOidcServices {
+            keychain,
             matrix_lifecycle: Arc::new(MatrixLifecycle {
                 store,
                 ..Default::default()
@@ -1007,14 +1089,15 @@ mod tests {
     }
 
     #[test]
-    fn oidc_sign_in_refresh_and_clear_work_without_the_exchange_backend() {
+    fn oidc_sign_in_refresh_and_clear_work_without_linux_secret_tool() {
         let store =
             crate::keychain::test_exchange_store_with_error(KeychainError::BackendUnavailable);
         assert_eq!(
             store.oidc_retire_pending(ISSUER),
             Err(KeychainError::BackendUnavailable)
         );
-        let services = interactive_services(store);
+        let (keychain, _scratch) = test_linux_oidc_keychain(true);
+        let services = interactive_services(store, keychain);
         assert_eq!(
             services.recover_before_realm_auth(ORIGIN, "example"),
             Ok(())
@@ -1027,6 +1110,14 @@ mod tests {
             example_auth(&services, "desktop_oidc_refresh_session").unwrap()["ok"],
             true
         );
+        let (org, user) = credential_slot(ORIGIN, "example");
+        let status = services
+            .keychain
+            .lock()
+            .unwrap()
+            .load_credential_status(KeychainSecretKind::OidcRefresh, &org, &user)
+            .unwrap();
+        assert!(status.present && !status.native_keychain);
 
         services.retire_matrix_issuer(ORIGIN, "example").unwrap();
         assert!(read_refresh_slot(&services, &credential_slot(ORIGIN, "example")).is_none());
@@ -1041,13 +1132,14 @@ mod tests {
         failed.insert(ISSUER.into());
         drop(failed);
         assert_eq!(
-            services.oidc_retirement_pending(ISSUER),
+            services.oidc_retirement_pending(ISSUER, &services.keychain.lock().unwrap()),
             Err("oidc_cancelled".into())
         );
 
-        let broken = interactive_services(crate::keychain::test_exchange_store_with_error(
-            KeychainError::BackendFailure,
-        ));
+        let broken = interactive_services(
+            crate::keychain::test_exchange_store_with_error(KeychainError::BackendFailure),
+            Arc::default(),
+        );
         assert_eq!(
             broken.recover_before_realm_auth(ORIGIN, "example"),
             Err("matrix_storage".into())
@@ -1056,7 +1148,7 @@ mod tests {
 
     #[test]
     fn the_first_interactive_sign_in_can_recover_an_interrupted_retirement() {
-        let services = interactive_services(crate::keychain::test_exchange_store());
+        let services = interactive_services(crate::keychain::test_exchange_store(), Arc::default());
         let coordinates = credential_slot(ORIGIN, "example");
         let stale = fixture_grant("retiring", "first");
         seed_refresh_slot(&services, &coordinates, &stale);
@@ -1081,6 +1173,204 @@ mod tests {
             Some(fixture_grant("new", "signed-in").as_str())
         );
         assert!(!store.oidc_retire_pending(ISSUER).unwrap());
+    }
+
+    #[test]
+    fn sign_out_preserves_the_native_grant_when_the_fingerprint_is_unavailable() {
+        let (reopen, fail_fingerprint) = test_exchange_store_with_fingerprint_switch();
+        let store = reopen();
+        let entry = store.ensure_issuer(ISSUER).unwrap();
+        let session = ExchangeMatrixSession::new(
+            "chat.example.org",
+            "https://chat.example.org",
+            "@alice:chat.example.org",
+            "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            entry.installation_id(),
+            "access_fixture_0123456789",
+            "refresh_fixture_0123456789",
+        )
+        .unwrap();
+        store.store_session(ISSUER, session).unwrap();
+        let (keychain, _scratch) = test_linux_oidc_keychain(false);
+        let services = NativeOidcServices {
+            keychain,
+            matrix_lifecycle: Arc::new(MatrixLifecycle {
+                store,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let coordinates = credential_slot(ORIGIN, "example");
+        let grant = fixture_grant("retiring", "first");
+        seed_refresh_slot(&services, &coordinates, &grant);
+
+        fail_fingerprint(true);
+        assert_eq!(
+            services.retire_matrix_issuer(ORIGIN, "example"),
+            Err("matrix_storage".into())
+        );
+        assert!(services
+            .matrix_lifecycle
+            .failed_seals
+            .lock()
+            .unwrap()
+            .contains(ISSUER));
+        assert!(services
+            .matrix_lifecycle
+            .detached
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            read_refresh_slot(&services, &coordinates).as_deref(),
+            Some(grant.as_str())
+        );
+        fail_fingerprint(false);
+        assert_eq!(reopen().load(ISSUER).unwrap().unwrap().sessions().len(), 1);
+    }
+
+    #[test]
+    fn missing_linux_secret_tool_does_not_bypass_retirement_with_a_native_grant() {
+        let (keychain, _scratch) = test_linux_oidc_keychain(false);
+        let services = NativeOidcServices {
+            keychain,
+            matrix_lifecycle: Arc::new(MatrixLifecycle {
+                store: crate::keychain::test_exchange_store_with_error(
+                    KeychainError::BackendUnavailable,
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let coordinates = credential_slot(ORIGIN, "example");
+        let grant = fixture_grant("retiring", "first");
+        seed_refresh_slot(&services, &coordinates, &grant);
+
+        assert_eq!(
+            services.recover_before_realm_auth(ORIGIN, "example"),
+            Err("matrix_storage".into())
+        );
+        assert_eq!(
+            services.retire_matrix_issuer(ORIGIN, "example"),
+            Err("matrix_storage".into())
+        );
+        assert!(services
+            .matrix_lifecycle
+            .failed_seals
+            .lock()
+            .unwrap()
+            .contains(ISSUER));
+        assert_eq!(
+            read_refresh_slot(&services, &coordinates).as_deref(),
+            Some(grant.as_str())
+        );
+    }
+
+    #[test]
+    fn restart_with_an_unavailable_fingerprint_cannot_send_a_retired_grant() {
+        struct NoHttp;
+        impl NativeOidcHttpClient for NoHttp {
+            fn post_form(&self, _: &str, _: &str) -> NativeResult<NativeOidcHttpResponse> {
+                panic!("retirement state must be readable before sending the refresh grant");
+            }
+        }
+
+        let (reopen, fail_fingerprint) = test_exchange_store_with_fingerprint_switch();
+        let (keychain, _scratch) = test_linux_oidc_keychain(false);
+        let coordinates = credential_slot(ORIGIN, "example");
+        let grant = fixture_grant("retiring", "first");
+        {
+            let original = NativeOidcServices {
+                keychain: keychain.clone(),
+                matrix_lifecycle: Arc::new(MatrixLifecycle {
+                    store: reopen(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            seed_refresh_slot(&original, &coordinates, &grant);
+            let store = &original.matrix_lifecycle.store;
+            store.ensure_issuer(ISSUER).unwrap();
+            store.seal_sign_out(ISSUER).unwrap();
+            assert!(store.oidc_retire_pending(ISSUER).unwrap());
+        }
+
+        fail_fingerprint(true);
+        let restarted = NativeOidcServices {
+            keychain,
+            http: Arc::new(NoHttp),
+            matrix_lifecycle: Arc::new(MatrixLifecycle {
+                store: reopen(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            read_refresh_slot(&restarted, &coordinates).as_deref(),
+            Some(grant.as_str())
+        );
+        assert_eq!(
+            example_auth(&restarted, "desktop_oidc_refresh_session").unwrap_err(),
+            "matrix_storage"
+        );
+        assert_eq!(
+            restarted
+                .refresh(&grant_args(ORIGIN, "example"), 0)
+                .unwrap_err(),
+            "matrix_storage"
+        );
+        fail_fingerprint(false);
+        assert!(reopen().oidc_retire_pending(ISSUER).unwrap());
+    }
+
+    #[test]
+    fn maintenance_revokes_a_detached_oidc_grant_without_linux_secret_tool() {
+        let (keychain, _scratch) = test_linux_oidc_keychain(true);
+        let http = Arc::new(LogoutFixture::default());
+        let services = NativeOidcServices {
+            http: http.clone(),
+            keychain,
+            matrix_lifecycle: Arc::new(MatrixLifecycle {
+                store: crate::keychain::test_exchange_store_with_error(
+                    KeychainError::BackendUnavailable,
+                ),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let coordinates = credential_slot(ORIGIN, "example");
+        seed_refresh_slot(&services, &coordinates, &fixture_grant("retiring", "first"));
+        let body = json!({"issuer_origin":ORIGIN,"realm":"example"}).to_string();
+        services
+            .execute(
+                "desktop_oidc_clear_session",
+                &body,
+                &DeepLinkAdmissionPolicy::default(),
+                0,
+                None,
+            )
+            .unwrap();
+        assert!(read_refresh_slot(&services, &coordinates).is_none());
+        assert!(services
+            .matrix_lifecycle
+            .detached
+            .lock()
+            .unwrap()
+            .contains_key(ISSUER));
+        assert!(services.pending_issuers(false).unwrap().is_empty());
+        assert_eq!(
+            services.pending_issuers(true).unwrap(),
+            BTreeSet::from([ISSUER.into()])
+        );
+        services.maintain_matrix_issuer(ISSUER).unwrap();
+        assert_eq!(http.0.load(Ordering::SeqCst), 1);
+        assert!(services
+            .matrix_lifecycle
+            .detached
+            .lock()
+            .unwrap()
+            .is_empty());
+        assert!(services.pending_issuers(true).unwrap().is_empty());
     }
 
     #[test]
@@ -1128,21 +1418,6 @@ mod tests {
 
     #[test]
     fn startup_replay_seals_a_legacy_interrupted_sign_out_and_detaches_the_grant() {
-        struct LogoutFixture(AtomicBool);
-        impl NativeOidcHttpClient for LogoutFixture {
-            fn post_form(&self, url: &str, body: &str) -> NativeResult<NativeOidcHttpResponse> {
-                assert_eq!(url, format!("{ISSUER}/protocol/openid-connect/logout"));
-                assert!(body.contains(&format!(
-                    "refresh_token={}",
-                    fixture_grant("retiring", "first")
-                )));
-                self.0.store(true, Ordering::SeqCst);
-                Ok(NativeOidcHttpResponse {
-                    status: 204,
-                    body: Zeroizing::default(),
-                })
-            }
-        }
         let reopen = crate::keychain::test_exchange_legacy_retirement(ISSUER, &admission());
         let original = reopen().load(ISSUER).unwrap().unwrap();
         assert!(original.intents().is_empty());
@@ -1156,7 +1431,7 @@ mod tests {
         let keychain = original_process.keychain.clone();
         drop(original_process);
 
-        let http = Arc::new(LogoutFixture(AtomicBool::new(false)));
+        let http = Arc::new(LogoutFixture::default());
         let restarted = NativeOidcServices {
             http: http.clone(),
             keychain,
@@ -1212,7 +1487,7 @@ mod tests {
                 )
             })
             .unwrap());
-        assert!(http.0.load(Ordering::SeqCst));
+        assert_eq!(http.0.load(Ordering::SeqCst), 1);
         assert!(restarted
             .matrix_lifecycle
             .detached

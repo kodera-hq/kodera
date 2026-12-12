@@ -183,8 +183,12 @@ impl OsKeychainProcessRunner for RecordedOsKeychainRunner {
                     })
                 }
                 Some("lookup") => {
-                    let key = (args[2].clone(), args[4].clone());
-                    if let Some(sec) = vault.get(&key) {
+                    let secret = if args == ["lookup", "service", "io.kodera.desktop.probe"] {
+                        None
+                    } else {
+                        vault.get(&(args[2].clone(), args[4].clone()))
+                    };
+                    if let Some(sec) = secret {
                         Ok(OsKeychainExecOutput {
                             status_code: Some(0),
                             stdout: Zeroizing::new(sec.as_bytes().to_vec()),
@@ -1039,7 +1043,9 @@ impl OsKeychainProcessRunner for LocalExchangeRunner {
         let mut status = 0;
         let mut stderr_has_bytes = false;
         let mut values = self.values.lock().unwrap();
-        if args
+        if args == ["lookup", "service", "io.kodera.desktop.probe"] {
+            status = 1;
+        } else if args
             .last()
             .is_some_and(|s| s == os_backend::WINDOWS_LOCAL_DPAPI)
         {
@@ -1198,6 +1204,107 @@ pub(crate) fn test_exchange_store_fixture() -> (impl Fn() -> IssuerExchangeStore
         move |fail| runner.fail_write.store(fail, Ordering::SeqCst),
     )
 }
+
+pub(crate) fn test_exchange_store_with_fingerprint_switch(
+) -> (impl Fn() -> IssuerExchangeStore, impl Fn(bool)) {
+    #[derive(Default)]
+    struct SwitchableIdentity(AtomicBool);
+    impl MachineIdentityProvider for SwitchableIdentity {
+        fn admit_fixed_volume(&self) -> Result<(), KeychainError> {
+            Ok(())
+        }
+
+        fn machine_fingerprint(&self) -> Result<String, KeychainError> {
+            if self.0.load(Ordering::SeqCst) {
+                return Err(KeychainError::BackendUnavailable);
+            }
+            TestMachine("M1").machine_fingerprint()
+        }
+    }
+
+    let runner = Arc::new(LocalExchangeRunner::default());
+    let identity = Arc::new(SwitchableIdentity::default());
+    let reopened_identity = identity.clone();
+    (
+        move || {
+            IssuerExchangeStore::with_backend(LocalExchangeBackend::with_machine_identity(
+                OsKeychainPlatform::LinuxSecretTool,
+                None,
+                runner.clone(),
+                reopened_identity.clone(),
+            ))
+        },
+        move |fail| identity.0.store(fail, Ordering::SeqCst),
+    )
+}
+
+pub(crate) fn test_linux_oidc_keychain(
+    missing_program: bool,
+) -> (Arc<Mutex<KeychainCredentialStore>>, impl Drop) {
+    struct Scratch(PathBuf);
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let platform = OsKeychainPlatform::LinuxSecretTool;
+    let runner = RecordedOsKeychainRunner::for_platform(platform);
+    runner.missing.store(missing_program, Ordering::SeqCst);
+    let scratch = Scratch(fresh_keychain_test_dir("oidc-retirement"));
+    let backend = OsNativeKeychainBackend::with_custom_runner(
+        platform,
+        Some(scratch.0.join("index.json")),
+        runner,
+        Arc::new(kodera_rs::system_unix_secs),
+        true,
+    );
+    (
+        Arc::new(Mutex::new(KeychainCredentialStore::with_backend(Arc::new(
+            backend,
+        )))),
+        scratch,
+    )
+}
+
+#[test]
+fn missing_secret_tool_requires_a_linux_program_missing_result() {
+    let platform = OsKeychainPlatform::LinuxSecretTool;
+    let runner = RecordedOsKeychainRunner::for_platform(platform);
+    let store =
+        IssuerExchangeStore::with_backend(local_exchange_backend(platform, None, runner.clone()));
+    assert!(!store.is_missing_linux_secret_tool());
+    assert_eq!(
+        runner.invocations.lock().unwrap().as_slice(),
+        &[(
+            os_backend::resolve_linux_secret_tool_program(),
+            vec![
+                "lookup".into(),
+                "service".into(),
+                "io.kodera.desktop.probe".into()
+            ],
+            String::new(),
+        )]
+    );
+    runner.fail_all.store(true, Ordering::SeqCst);
+    assert!(!store.is_missing_linux_secret_tool());
+    runner.timeout_all.store(true, Ordering::SeqCst);
+    assert!(!store.is_missing_linux_secret_tool());
+    runner.timeout_all.store(false, Ordering::SeqCst);
+    runner.missing.store(true, Ordering::SeqCst);
+    assert!(store.is_missing_linux_secret_tool());
+    runner.invocations.lock().unwrap().clear();
+    for platform in [
+        OsKeychainPlatform::MacOsSecurity,
+        OsKeychainPlatform::WindowsPasswordVault,
+    ] {
+        assert!(
+            !local_exchange_backend(platform, None, runner.clone()).is_missing_linux_secret_tool()
+        );
+    }
+    assert!(runner.invocations.lock().unwrap().is_empty());
+}
+
 pub(crate) fn test_exchange_store_with_error(error: KeychainError) -> IssuerExchangeStore {
     struct FailingRunner(KeychainError);
     impl OsKeychainProcessRunner for FailingRunner {
