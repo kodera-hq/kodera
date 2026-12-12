@@ -180,6 +180,7 @@ export interface DesktopMatrixExchangeTarget {
   matrixSessionExchangeUrl: string
 }
 export type DesktopMatrixExchangeProblem =
+  | 'matrix_realm_sign_in_required'
   | 'matrix_unauthenticated'
   | 'matrix_access_ended'
   | 'matrix_rate_limited'
@@ -236,6 +237,7 @@ export async function desktopMatrixExchangeSession(
     return undefined
   if (keys === 'outcome,problem' && value['outcome'] === 'refused') {
     const problems: readonly string[] = [
+      'matrix_realm_sign_in_required',
       'matrix_unauthenticated',
       'matrix_access_ended',
       'matrix_rate_limited',

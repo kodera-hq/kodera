@@ -378,22 +378,6 @@ impl IssuerExchangeStore {
         }
         Ok(())
     }
-    /// Membership ending retires only this server's sessions in the selected issuer entry.
-    pub fn delete_server_sessions(&self, issuer: &str, server: &str) -> Result<(), KeychainError> {
-        let issuer = canonical_exchange_issuer(issuer)?;
-        validate_docs_host(server).map_err(|_| KeychainError::InvalidHomeserverDomain)?;
-        let _guard = EXCHANGE_IO
-            .lock()
-            .map_err(|_| KeychainError::BackendFailure)?;
-        let fingerprint = self.backend.machine_fingerprint()?;
-        if let Some(mut entry) = self.read(&issuer, &fingerprint)? {
-            entry
-                .sessions
-                .retain(|session| session.server_name != server);
-            self.write(&issuer, &fingerprint, &entry)?;
-        }
-        Ok(())
-    }
     pub fn delete_issuer(&self, issuer: &str) -> Result<(), KeychainError> {
         let issuer = canonical_exchange_issuer(issuer)?;
         let _guard = EXCHANGE_IO

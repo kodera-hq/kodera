@@ -73,6 +73,21 @@ describe("the store's one refresh, shared with the room-access call", () => {
     expect(store.accessToken()).toBe('new')
   })
 
+  it('forwards a hard refusal to the session without trying the old refresh chain', async () => {
+    const { store, refresh, base, answer } = setup()
+    base.mockResolvedValueOnce(
+      new Response(JSON.stringify({ errcode: 'M_UNKNOWN_TOKEN' }), { status: 401 })
+    )
+    const whoami = matrixClientForTests(store).whoami()
+    await vi.waitFor(() =>
+      expect(refresh).toHaveBeenCalledWith('refresh-1', { hardUnknownToken: true })
+    )
+    answer({ accessToken: 'new' })
+    await expect(whoami).resolves.toMatchObject({ user_id: '@me:acme-sa.kodera.test' })
+    expect(base.mock.calls.filter(([url]) => String(url).endsWith('/refresh'))).toHaveLength(0)
+    store.stop()
+  })
+
   it('buys nothing for a token already replaced: the one bought since is the answer', async () => {
     const { store, refresh, answer } = setup()
     const first = store.renewAccessToken('old')

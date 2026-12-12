@@ -34,6 +34,7 @@ import {
   desktopMatrixSsoLoopback,
   desktopMatrixExchangeSession,
   isDesktopBundledOrigin,
+  matrixExchangeOrigin,
 } from './desktopOidc'
 import type { DesktopMatrixExchangeTarget } from './desktopOidc'
 
@@ -79,6 +80,38 @@ export class MatrixSignInFailed extends Error {
   }
 }
 
+export interface MatrixRefreshOptions {
+  hardUnknownToken?: boolean
+}
+const exchangeTargets = new Map<string, DesktopMatrixExchangeTarget | undefined>()
+/** Updated from the latest Core tenant record, including withdrawal. */
+export function updateDesktopMatrixExchangeTarget(
+  serverName: string,
+  target: DesktopMatrixExchangeTarget | undefined
+): void {
+  exchangeTargets.set(
+    serverName,
+    target !== undefined &&
+      target.serverName === serverName &&
+      matrixExchangeOrigin(target.matrixSessionExchangeUrl, serverName) !== undefined
+      ? target
+      : undefined
+  )
+}
+const recoveredRealmRefusals = new WeakSet<Error>()
+export async function recoverMatrixRealmSignIn(error: unknown): Promise<void> {
+  if (
+    !(error instanceof DesktopMatrixExchangeRefused) ||
+    error.problem !== 'matrix_realm_sign_in_required' ||
+    recoveredRealmRefusals.has(error)
+  )
+    return
+  recoveredRealmRefusals.add(error)
+  const { authAdapter } = await import('./oidc')
+  const realm = authAdapter.getSnapshot().user?.realm
+  if (realm !== undefined) await authAdapter.signIn(realm)
+}
+
 /** A Synapse access token, and how to buy the next one. The shape Espace's store takes. */
 export interface MatrixSession {
   baseUrl: string
@@ -86,7 +119,10 @@ export interface MatrixSession {
   deviceId: string
   accessToken: string
   refreshToken: string
-  refresh: (refreshToken: string) => Promise<{ accessToken: string; refreshToken?: string }>
+  refresh: (
+    refreshToken: string,
+    options?: MatrixRefreshOptions
+  ) => Promise<{ accessToken: string; refreshToken?: string }>
 }
 
 let activeSession: MatrixSession | undefined
@@ -286,22 +322,30 @@ export async function signInToMatrixDesktop(
   baseUrl: string,
   returnTo: string,
   expectedSub: string,
-  exchangeTarget?: DesktopMatrixExchangeTarget
+  exchangeTarget?: DesktopMatrixExchangeTarget,
+  resolveInteractiveOrigin?: () => Promise<string>
 ): Promise<{ session: MatrixSession; returnTo: string }> {
   if (expectedSub.length === 0) throw new MatrixSignInFailed('other-person')
-  const origin = homeserverOrigin(baseUrl)
+  let origin = homeserverOrigin(baseUrl)
   const generation = sessionGeneration
   if (isDesktopBundledOrigin() && exchangeTarget !== undefined) {
+    updateDesktopMatrixExchangeTarget(exchangeTarget.serverName, exchangeTarget)
     const hostSession = async (refresh = false) => {
+      const target = exchangeTargets.get(exchangeTarget.serverName)
+      if (target === undefined || target.issuer !== exchangeTarget.issuer)
+        throw new MatrixSignInFailed('refused')
+      const stamp = registrationStamp
       try {
-        return await desktopMatrixExchangeSession(exchangeTarget, expectedSub, refresh)
+        return await desktopMatrixExchangeSession(target, expectedSub, refresh)
       } catch (error) {
         if (
           error instanceof DesktopMatrixExchangeRefused &&
           error.problem === 'matrix_access_ended' &&
-          activeSession?.userId.endsWith(`:${exchangeTarget.serverName}`)
+          registrationStamp === stamp &&
+          activeSession?.userId === `@${expectedSub}:${target.serverName}`
         )
           clearMatrixSession()
+        await recoverMatrixRealmSignIn(error)
         throw error
       }
     }
@@ -312,9 +356,9 @@ export async function signInToMatrixDesktop(
         ...bootstrap,
         // An opaque local marker satisfies the store interface; the host owns rotation.
         refreshToken: 'desktop-host-owned',
-        refresh: async () => {
+        refresh: async (_token, options) => {
           const stamp = registrationStamp
-          const renewed = await hostSession(true)
+          const renewed = await hostSession(options?.hardUnknownToken !== true)
           if (renewed === undefined) throw new MatrixSignInFailed('refused')
           if (activeSession === session && registrationStamp === stamp)
             session.accessToken = renewed.accessToken
@@ -325,6 +369,8 @@ export async function signInToMatrixDesktop(
       return { session, returnTo }
     }
   }
+  if (resolveInteractiveOrigin !== undefined)
+    origin = homeserverOrigin(await resolveInteractiveOrigin())
   const state = randomState()
   const pending: Pending = { state, baseUrl: origin, returnTo }
   const storage = window.sessionStorage

@@ -7,7 +7,7 @@
 // SDK then sees the original 401 and signs out. A refresh that could not reach the homeserver
 // fails the request as a network error would, and the SDK retries it later.
 
-import { RefreshRefused } from '@/auth/matrix'
+import { RefreshRefused, type MatrixRefreshOptions } from '@/auth/matrix'
 
 export { RefreshRefused }
 
@@ -29,7 +29,7 @@ export interface TokenSource {
    * Buys and installs a new access token, and returns it. Rejects with `RefreshRefused` when the
    * homeserver refuses, with anything else when it could not be asked.
    */
-  refresh: () => Promise<string>
+  refresh: (options?: MatrixRefreshOptions) => Promise<string>
 }
 
 function bearer(headers: Headers): string | null {
@@ -37,20 +37,24 @@ function bearer(headers: Headers): string | null {
   return value?.startsWith('Bearer ') === true ? value.slice('Bearer '.length) : null
 }
 
-async function expiredToken(response: Response): Promise<boolean> {
-  if (response.status !== 401) return false
+async function expiredToken(response: Response): Promise<MatrixRefreshOptions | undefined> {
+  if (response.status !== 401) return undefined
   try {
-    const body = (await response.clone().json()) as { errcode?: unknown }
+    const body = (await response.clone().json()) as { errcode?: unknown; soft_logout?: unknown }
     return body.errcode === 'M_UNKNOWN_TOKEN'
+      ? { hardUnknownToken: body.soft_logout !== true }
+      : undefined
   } catch {
-    return false
+    return undefined
   }
 }
 
 export function refreshingFetch(base: typeof fetch, tokens: TokenSource): typeof fetch {
   let inFlight: Promise<string> | null = null
-  const renew = () => {
-    inFlight ??= tokens.refresh().finally(() => {
+  const renew = (options: MatrixRefreshOptions) => {
+    inFlight ??= (
+      options.hardUnknownToken === true ? tokens.refresh(options) : tokens.refresh()
+    ).finally(() => {
       inFlight = null
     })
     return inFlight
@@ -66,11 +70,12 @@ export function refreshingFetch(base: typeof fetch, tokens: TokenSource): typeof
     const again = input instanceof Request ? input.clone() : input
     const response = await base(input, init)
     // Only a request that carried a token, refused because the token is no longer known.
-    if (sent === null || !(await expiredToken(response))) return response
+    const options = await expiredToken(response)
+    if (sent === null || options === undefined) return response
     let next: string
     try {
       // Another request may already have bought the next token: use it rather than buy another.
-      next = sent === tokens.current() ? await renew() : tokens.current()
+      next = sent === tokens.current() ? await renew(options) : tokens.current()
     } catch (error) {
       if (error instanceof RefreshRefused) return response
       throw error

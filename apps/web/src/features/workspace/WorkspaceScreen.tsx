@@ -53,6 +53,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from 'react'
 import type { WorkspacePageRecord } from '../docs/WorkspaceCollaborativeDocs'
@@ -69,7 +70,7 @@ import { cleanText } from '../../ui/safeText'
 import { useTranslation } from 'react-i18next'
 import { orgRoute } from '../../app/org-route'
 import { useNarrowViewport } from '../../app/useNarrowViewport'
-import type { MatrixSession } from '../../auth/matrix'
+import { getMatrixSession, subscribeMatrixSession, type MatrixSession } from '../../auth/matrix'
 import type { MessageKey } from '../../i18n'
 import { Button } from '../../ui/Button/Button'
 import { Drawer } from '../../ui/Drawer/Drawer'
@@ -87,6 +88,7 @@ import {
   OpenEspaceProblem,
   useAutoOpenEspace,
   useOpenEspace,
+  updateEspaceExchangeTarget,
 } from './OpenEspace'
 import { useWorkspaceQuery, useWorkspaceTenantQuery } from './queries'
 import { useChannelNavigation } from './useChannelNavigation'
@@ -928,6 +930,7 @@ function liveEntry(serverSlug: string | undefined, preparing: boolean) {
 }
 
 export function WorkspaceScreen() {
+  useSyncExternalStore(subscribeMatrixSession, getMatrixSession, getMatrixSession)
   const shareTheme = useActiveThemeShare()
   const [onboardingOpen, setOnboardingOpen] = useState(false)
   const [connectorsOpen, setConnectorsOpen] = useState(false)
@@ -1017,6 +1020,11 @@ export function WorkspaceScreen() {
           sharedRealm: membership.shared_realm,
           organisationRealm: membership.organisation.realm,
         })
+  useLayoutEffect(() => {
+    if (serverSlug === undefined) return
+    updateEspaceExchangeTarget(serverSlug, tenant?.matrix_session_exchange_url)
+    return () => updateEspaceExchangeTarget(serverSlug, undefined)
+  }, [serverSlug, tenant?.matrix_session_exchange_url])
   const live = liveEntry(serverSlug, preparing)
   const hasLiveWorkspace =
     view?.kind === 'workspace' &&

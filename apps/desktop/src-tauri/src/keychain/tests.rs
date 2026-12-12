@@ -2263,39 +2263,74 @@ fn windows_delete_requires_fixed_volume_before_removing_files_or_temporaries() {
 }
 
 #[test]
-fn ended_messaging_access_clears_only_the_named_server_in_one_issuer() {
+fn ended_messaging_access_clears_only_the_refused_subject_on_the_same_server() {
+    use crate::matrix_exchange::{exchange_with_gate, Request, Response, Runtime};
+    struct Refused;
+    impl Runtime for Refused {
+        fn check_cooldown(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn hold(&self, _: u64, _: &'static str) -> Result<(), &'static str> {
+            panic!("no cooldown")
+        }
+        fn current(&self) -> bool {
+            true
+        }
+        fn fresh_id(&self, sub: &str) -> Result<Zeroizing<String>, &'static str> {
+            assert_eq!(sub, "bob");
+            Ok(Zeroizing::new("id_fixture".into()))
+        }
+        fn wait(&self, _: u64, _: bool) -> Result<(), &'static str> {
+            panic!("no wait")
+        }
+        fn post(&self, _: &str, _: Option<&str>, _: &str) -> Result<Response, &'static str> {
+            Ok(Response {
+                status: 403,
+                retry_after: None,
+                body: Zeroizing::new(vec![]),
+                oversized: false,
+            })
+        }
+    }
     let store = local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, Arc::default());
     let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
-    store
-        .store_session(
-            EXCHANGE_ISSUER,
-            exchange_session(entry.installation_id(), "@alice:chat.example.org"),
-        )
-        .unwrap();
-    store
-        .store_session(
-            EXCHANGE_ISSUER,
-            ExchangeMatrixSession::new(
-                "other.example.org",
-                "@alice:other.example.org",
-                "KDRAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                entry.installation_id(),
-                "other_access_fixture_0123456789",
-                "other_refresh_fixture_0123456789",
+    for user in ["@alice:chat.example.org", "@bob:chat.example.org"] {
+        store
+            .store_session(
+                EXCHANGE_ISSUER,
+                exchange_session(entry.installation_id(), user),
             )
-            .unwrap(),
-        )
-        .unwrap();
-    store
-        .delete_server_sessions(EXCHANGE_ISSUER, "chat.example.org")
-        .unwrap();
+            .unwrap();
+    }
+    let before = store.load(EXCHANGE_ISSUER).unwrap().unwrap();
+    let request = Request {
+        url: Some("https://chat.example.org/_kodera/matrix/session"),
+        issuer: EXCHANGE_ISSUER,
+        server: "chat.example.org",
+        subject: "bob",
+    };
+    assert!(matches!(
+        exchange_with_gate(true, &request, &Refused, &store),
+        Err("matrix_access_ended")
+    ));
     let loaded = store.load(EXCHANGE_ISSUER).unwrap().unwrap();
     assert!(loaded
-        .session("chat.example.org", "@alice:chat.example.org")
+        .session("chat.example.org", "@bob:chat.example.org")
         .is_none());
-    assert!(loaded
-        .session("other.example.org", "@alice:other.example.org")
-        .is_some());
+    let alice = loaded
+        .session("chat.example.org", "@alice:chat.example.org")
+        .unwrap();
+    let original = before
+        .session("chat.example.org", "@alice:chat.example.org")
+        .unwrap();
+    assert_eq!(
+        alice.access_token().expose_for_keychain_write(),
+        original.access_token().expose_for_keychain_write()
+    );
+    assert_eq!(
+        alice.refresh_token().expose_for_keychain_write(),
+        original.refresh_token().expose_for_keychain_write()
+    );
     assert_eq!(loaded.installation_id(), entry.installation_id());
 }
 
@@ -2310,6 +2345,12 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
         ids: Cell<u8>,
     }
     impl Runtime for Replies {
+        fn check_cooldown(&self) -> Result<(), &'static str> {
+            Ok(())
+        }
+        fn hold(&self, _: u64, _: &'static str) -> Result<(), &'static str> {
+            panic!("no cooldown")
+        }
         fn current(&self) -> bool {
             true
         }
@@ -2347,9 +2388,9 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
     }
     let store = local_exchange_store(OsKeychainPlatform::LinuxSecretTool, None, Arc::default());
     let entry = store.ensure_issuer(EXCHANGE_ISSUER).unwrap();
-    let runtime = Replies { installation: Zeroizing::new(entry.installation_id().to_owned()), ids: Cell::new(0), statuses: RefCell::new(vec![200, 200]),
+    let mut runtime = Replies { installation: Zeroizing::new(entry.installation_id().to_owned()), ids: Cell::new(0), statuses: RefCell::new(vec![200, 200]),
         bodies: RefCell::new(vec![r#"{"user_id":"@alice:chat.example.org","device_id":"KDRAAAAAAAAAAAAAAAAAAAAAAAAAA","access_token":"access_fixture_0123456789","refresh_token":"refresh_fixture_0123456789","expires_in_ms":300000}"#.into(),
-        r#"{"access_token":"rotated_access_fixture_0123456789","refresh_token":"rotated_refresh_fixture_0123456789","expires_in_ms":300000}"#.into()]) };
+        r#"{"access_token":"rotated_\u0061ccess_fixture_0123456789","refresh_token":"rotated_refresh_fixture_0123456789","expires_in_ms":300000}"#.into()]) };
     let request = Request {
         url: Some("https://chat.example.org/_kodera/matrix/session"),
         issuer: EXCHANGE_ISSUER,
@@ -2357,11 +2398,11 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
         subject: "alice",
     };
     assert!(matches!(
-        matrix_exchange::exchange(true, &request, &runtime, &store),
+        matrix_exchange::exchange_with_gate(true, &request, &runtime, &store),
         Ok(Outcome::Ready(_))
     ));
     assert!(matches!(
-        matrix_exchange::refresh(&request, &runtime, &store),
+        matrix_exchange::refresh_with_gate(true, &request, &runtime, &store),
         Ok(Outcome::Ready(_))
     ));
     assert_eq!(runtime.ids.get(), 1);
@@ -2382,9 +2423,31 @@ fn host_exchange_and_refresh_persist_the_chain_in_the_issuer_store() {
         runtime.statuses.borrow_mut().extend([status, 200]);
         runtime.bodies.borrow_mut().extend(["{}".into(), r#"{"user_id":"@alice:chat.example.org","device_id":"KDRAAAAAAAAAAAAAAAAAAAAAAAAAA","access_token":"access_fixture_0123456789","refresh_token":"refresh_fixture_0123456789","expires_in_ms":300000}"#.into()]);
         assert!(matches!(
-            matrix_exchange::refresh(&request, &runtime, &store),
+            matrix_exchange::refresh_with_gate(true, &request, &runtime, &store),
             Ok(Outcome::Ready(_))
         ));
     }
     assert_eq!(runtime.ids.get(), 3);
+    for missing_issuer in [false, true] {
+        if missing_issuer {
+            store.delete_issuer(EXCHANGE_ISSUER).unwrap();
+            // No old installation should be required by the fixture when a new one is created.
+            runtime.installation.clear();
+        } else {
+            store
+                .delete_session(
+                    EXCHANGE_ISSUER,
+                    "chat.example.org",
+                    "@alice:chat.example.org",
+                )
+                .unwrap();
+        }
+        runtime.statuses.borrow_mut().push(200);
+        runtime.bodies.borrow_mut().push(r#"{"user_id":"@alice:chat.example.org","device_id":"KDRAAAAAAAAAAAAAAAAAAAAAAAAAA","access_token":"access_fixture_0123456789","refresh_token":"refresh_fixture_0123456789","expires_in_ms":300000}"#.into());
+        assert!(matches!(
+            matrix_exchange::refresh_with_gate(true, &request, &runtime, &store),
+            Ok(Outcome::Ready(_))
+        ));
+    }
+    assert_eq!(runtime.ids.get(), 5);
 }

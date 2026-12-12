@@ -11,8 +11,18 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { beginMatrixSignIn, getMatrixSession, signInToMatrixDesktop } from '../../auth/matrix'
-import { DesktopMatrixExchangeRefused, isDesktopBundledOrigin } from '../../auth/desktopOidc'
+import {
+  beginMatrixSignIn,
+  getMatrixSession,
+  signInToMatrixDesktop,
+  updateDesktopMatrixExchangeTarget,
+  recoverMatrixRealmSignIn,
+} from '../../auth/matrix'
+import {
+  DesktopMatrixExchangeRefused,
+  isDesktopBundledOrigin,
+  matrixExchangeOrigin,
+} from '../../auth/desktopOidc'
 import { authAdapter } from '../../auth/oidc'
 import type { MatrixSession } from '../../auth/matrix'
 import { espaceDevHomeserver, espaceDevServerName, matrixDomain } from '../../config'
@@ -60,6 +70,17 @@ export function espaceSessionFor(serverSlug: string): MatrixSession | undefined 
   const options = serverNameOptions()
   if (session === undefined || options === undefined) return undefined
   return sessionBelongsTo(session, serverSlug, options) ? session : undefined
+}
+
+export function updateEspaceExchangeTarget(serverSlug: string, url?: string | null): void {
+  const options = serverNameOptions()
+  if (options === undefined || serverSlug.length === 0) return
+  const issuer = authAdapter.getSnapshot().user?.identity?.issuer
+  const serverName = serverNameFor(serverSlug, options)
+  updateDesktopMatrixExchangeTarget(
+    serverName,
+    url && issuer ? { issuer, serverName, matrixSessionExchangeUrl: url } : undefined
+  )
 }
 
 const AUTO_OPEN_KEY = 'kodera.espace.auto-open.v1'
@@ -136,6 +157,10 @@ export function useOpenEspace(serverSlug: string, matrixSessionExchangeUrl?: str
   const [state, setState] = useState<'idle' | 'opening' | MessageKey>('idle')
   // Set in the click itself: two clicks before React draws « opening » start one sign-in.
   const opening = useRef(false)
+  useEffect(
+    () => updateEspaceExchangeTarget(serverSlug, matrixSessionExchangeUrl),
+    [serverSlug, matrixSessionExchangeUrl]
+  )
 
   useEffect(() => {
     // Back from Synapse through the back/forward cache: the page is the one left « opening »,
@@ -159,24 +184,34 @@ export function useOpenEspace(serverSlug: string, matrixSessionExchangeUrl?: str
       opening.current = true
       setState('opening')
       try {
-        const { baseUrl } = await resolveHomeserver(serverSlug, options)
         if (isDesktopBundledOrigin()) {
           const expectedSub = authAdapter.getSnapshot().user?.identity?.subject
           if (expectedSub === undefined) throw new Error('Missing sign-in identity.')
           const issuer = authAdapter.getSnapshot().user?.identity?.issuer
-          if (matrixSessionExchangeUrl && issuer) {
-            await signInToMatrixDesktop(baseUrl, returnTo ?? currentPath(), expectedSub, {
-              issuer,
-              serverName: serverNameFor(serverSlug, options),
-              matrixSessionExchangeUrl,
-            })
+          const exchangeOrigin = matrixSessionExchangeUrl
+            ? matrixExchangeOrigin(matrixSessionExchangeUrl, serverNameFor(serverSlug, options))
+            : undefined
+          if (matrixSessionExchangeUrl && issuer && exchangeOrigin) {
+            await signInToMatrixDesktop(
+              exchangeOrigin,
+              returnTo ?? currentPath(),
+              expectedSub,
+              {
+                issuer,
+                serverName: serverNameFor(serverSlug, options),
+                matrixSessionExchangeUrl,
+              },
+              async () => (await resolveHomeserver(serverSlug, options)).baseUrl
+            )
           } else {
+            const { baseUrl } = await resolveHomeserver(serverSlug, options)
             await signInToMatrixDesktop(baseUrl, returnTo ?? currentPath(), expectedSub)
           }
           opening.current = false
           setState('idle')
           return
         }
+        const { baseUrl } = await resolveHomeserver(serverSlug, options)
         // A full-page navigation: the page stays « opening » until it is gone.
         beginMatrixSignIn(
           baseUrl,
@@ -184,6 +219,7 @@ export function useOpenEspace(serverSlug: string, matrixSessionExchangeUrl?: str
           replace ? { navigate: (url) => window.location.replace(url) } : {}
         )
       } catch (error) {
+        await recoverMatrixRealmSignIn(error)
         opening.current = false
         setState(
           error instanceof DesktopMatrixExchangeRefused && error.problem === 'matrix_access_ended'

@@ -1,6 +1,11 @@
 //! Host-owned messaging sessions. The release gate precedes all credential and storage work.
 use crate::keychain::{canonical_exchange_issuer, ExchangeMatrixSession, IssuerExchangeStore};
 use serde::Deserialize;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 use zeroize::Zeroizing;
 
 pub const MATRIX_SESSION_EXCHANGE_COMPILED_ON: bool = false;
@@ -27,6 +32,8 @@ pub(crate) trait Runtime {
     fn post(&self, url: &str, bearer: Option<&str>, body: &str) -> Result<Response>;
     fn wait(&self, seconds: u64, jitter: bool) -> Result<()>;
     fn current(&self) -> bool;
+    fn check_cooldown(&self) -> Result<()>;
+    fn hold(&self, seconds: u64, problem: &'static str) -> Result<()>;
 }
 
 pub(crate) trait Store {
@@ -44,8 +51,8 @@ impl Store for IssuerExchangeStore {
         self.store_session(issuer, session)
             .map_err(|_| "matrix_storage")
     }
-    fn delete(&self, issuer: &str, server: &str, _user: &str) -> Result<()> {
-        self.delete_server_sessions(issuer, server)
+    fn delete(&self, issuer: &str, server: &str, user: &str) -> Result<()> {
+        self.delete_session(issuer, server, user)
             .map_err(|_| "matrix_storage")
     }
 }
@@ -64,12 +71,93 @@ pub(crate) struct Bootstrap {
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Session<'a> {
-    user_id: &'a str,
-    device_id: &'a str,
-    access_token: &'a str,
-    refresh_token: &'a str,
+struct Session {
+    user_id: OwnedString,
+    device_id: OwnedString,
+    access_token: OwnedString,
+    refresh_token: OwnedString,
     expires_in_ms: u64,
+}
+#[derive(Deserialize)]
+#[serde(transparent)]
+struct OwnedString(#[serde(deserialize_with = "decode_string")] Zeroizing<String>);
+fn decode_string<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Zeroizing<String>, D::Error> {
+    String::deserialize(d).map(Zeroizing::new)
+}
+impl std::ops::Deref for OwnedString {
+    type Target = str;
+    fn deref(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+pub(crate) type SessionKey = (String, String, String);
+type Cooldown = (Instant, (u64, u64), &'static str);
+/// Locks are scoped to one account; cooldowns survive calls but never a retired epoch.
+#[derive(Default)]
+pub(crate) struct SessionCoordinator {
+    locks: Mutex<BTreeMap<SessionKey, Arc<Mutex<()>>>>,
+    cooldowns: Mutex<BTreeMap<SessionKey, Cooldown>>,
+    pub(crate) generation: std::sync::atomic::AtomicU64,
+}
+impl SessionCoordinator {
+    pub(crate) fn invalidate(&self) {
+        self.generation
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        if let Ok(mut holds) = self.cooldowns.lock() {
+            holds.clear();
+        }
+    }
+    pub(crate) fn slot(&self, key: &SessionKey) -> Result<Arc<Mutex<()>>> {
+        let mut locks = self.locks.lock().map_err(|_| "matrix_storage")?;
+        locks.retain(|_, slot| Arc::strong_count(slot) > 1);
+        Ok(locks.entry(key.clone()).or_default().clone())
+    }
+    pub(crate) fn check(&self, key: &SessionKey, epoch: (u64, u64), now: Instant) -> Result<()> {
+        let mut holds = self.cooldowns.lock().map_err(|_| "matrix_storage")?;
+        holds.retain(|_, (until, _, _)| *until > now);
+        match holds.get(key) {
+            Some((_, stamp, problem)) if *stamp == epoch => Err(*problem),
+            _ => {
+                holds.remove(key);
+                Ok(())
+            }
+        }
+    }
+    pub(crate) fn hold(
+        &self,
+        key: &SessionKey,
+        epoch: (u64, u64),
+        now: Instant,
+        seconds: u64,
+        problem: &'static str,
+    ) -> Result<()> {
+        // Bound representable deadlines, never the server's ordinary day-long cooldown.
+        let until = now
+            .checked_add(Duration::from_secs(seconds.min(315_360_000)))
+            .ok_or("matrix_retry_later")?;
+        let mut holds = self.cooldowns.lock().map_err(|_| "matrix_storage")?;
+        holds.retain(|_, (until, _, _)| *until > now);
+        holds.insert(key.clone(), (until, epoch, problem));
+        Ok(())
+    }
+}
+fn retry_wait(
+    runtime: &impl Runtime,
+    seconds: u64,
+    jitter: bool,
+    spent: &mut u64,
+    problem: &'static str,
+) -> Result<()> {
+    runtime.hold(seconds, problem)?;
+    let bound = seconds.saturating_mul(if jitter { 1200 } else { 1000 });
+    if spent.saturating_add(bound) > 75_000 {
+        return Err(problem);
+    }
+    *spent += bound;
+    runtime.wait(seconds, jitter)
 }
 fn secret_valid(raw: &str) -> bool {
     !raw.is_empty() && raw.len() <= 8192 && raw.bytes().all(|b| (0x21..=0x7e).contains(&b))
@@ -81,42 +169,24 @@ fn device_valid(raw: &str) -> bool {
             .iter()
             .all(|b| b.is_ascii_uppercase() || (b'2'..=b'7').contains(b))
 }
-// Read only top-level string fields, retaining an issued credential even when the tail is
-// truncated. Decode ASCII escapes directly into a zeroizing buffer, without parser scratch.
+// Read top-level strings from the bounded input, retaining access even if the tail is truncated.
 fn issued_access(body: &[u8]) -> Option<Zeroizing<String>> {
     fn string(body: &[u8], at: &mut usize) -> Option<Zeroizing<String>> {
-        let mut out = Zeroizing::new(String::with_capacity(body.len() * 3));
+        let start = *at;
         *at += 1;
         while let Some(&byte) = body.get(*at) {
             *at += 1;
             match byte {
-                b'"' => return Some(out),
-                b'\\' => {
-                    let escaped = *body.get(*at)?;
-                    *at += 1;
-                    let decoded = match escaped {
-                        b'"' | b'\\' | b'/' => escaped,
-                        b'b' => 8,
-                        b'f' => 12,
-                        b'n' => 10,
-                        b'r' => 13,
-                        b't' => 9,
-                        b'u' => {
-                            let digits = std::str::from_utf8(body.get(*at..*at + 4)?).ok()?;
-                            *at += 4;
-                            let scalar = u32::from_str_radix(digits, 16).ok()?;
-                            if scalar > 127 {
-                                out.push('\u{fffd}');
-                                continue;
-                            }
-                            scalar as u8
-                        }
-                        _ => return None,
-                    };
-                    out.push(char::from(decoded));
+                b'"' => {
+                    return serde_json::from_slice::<String>(&body[start..*at])
+                        .ok()
+                        .map(Zeroizing::new)
                 }
-                128..=255 => out.push('\u{fffd}'),
-                _ => out.push(char::from(byte)),
+                b'\\' => {
+                    body.get(*at)?;
+                    *at += 1;
+                }
+                _ => {}
             }
         }
         None
@@ -183,6 +253,13 @@ pub(crate) struct Request<'a> {
 }
 
 pub(crate) fn exchange(
+    request: &Request<'_>,
+    runtime: &impl Runtime,
+    store: &impl Store,
+) -> Result<Outcome> {
+    exchange_with_gate(MATRIX_SESSION_EXCHANGE_COMPILED_ON, request, runtime, store)
+}
+pub(crate) fn exchange_with_gate(
     enabled: bool,
     request: &Request<'_>,
     runtime: &impl Runtime,
@@ -199,7 +276,9 @@ pub(crate) fn exchange(
     };
     let issuer = canonical_exchange_issuer(request.issuer).map_err(|_| "matrix_invalid_args")?;
     let user = format!("@{}:{}", request.subject, request.server);
+    runtime.check_cooldown()?;
     let installation = store.installation(&issuer)?;
+    let mut spent = 0;
     let body = Zeroizing::new(format!(
         "{{\"installation_id\":\"{}\",\"role\":\"app\",\"initial_device_display_name\":\"Kodera Desktop\"}}", installation.as_str()));
     let (mut unavailable, mut not_ready, mut unauthorized, mut limited) = (0, 0, 0, 0);
@@ -215,11 +294,18 @@ pub(crate) fn exchange(
         let response = runtime.post(request.url.unwrap(), Some(&id), &body);
         drop(id);
         let response = response?;
+        if let Some(seconds) = response.retry_after.filter(|seconds| *seconds > 75) {
+            runtime.hold(
+                seconds,
+                if response.status == 429 {
+                    "matrix_rate_limited"
+                } else {
+                    "matrix_retry_later"
+                },
+            )?;
+        }
         if !matches!(response.status, 502..=504) {
             unavailable = 0;
-        }
-        if response.status != 409 {
-            not_ready = 0;
         }
         if response.status != 401 {
             unauthorized = 0;
@@ -231,21 +317,17 @@ pub(crate) fn exchange(
             200 => {
                 let access = issued_access(&response.body);
                 let validated = (|| {
-                    if response.oversized
-                        || response.body.len() > MAX_RESPONSE
-                        || response.body.contains(&b'\\')
-                    {
+                    if response.oversized || response.body.len() > MAX_RESPONSE {
                         return Err("matrix_protocol");
                     }
-                    // Canonical service strings need no escapes; refuse others after capturing access for cleanup.
-                    let session: Session<'_> =
+                    let session: Session =
                         serde_json::from_slice(&response.body).map_err(|_| "matrix_protocol")?;
-                    if session.user_id != user {
+                    if *session.user_id != user {
                         return Err("matrix_other_person");
                     }
-                    if !device_valid(session.device_id)
-                        || !secret_valid(session.access_token)
-                        || !secret_valid(session.refresh_token)
+                    if !device_valid(&session.device_id)
+                        || !secret_valid(&session.access_token)
+                        || !secret_valid(&session.refresh_token)
                         || session.expires_in_ms == 0
                     {
                         return Err("matrix_protocol");
@@ -255,19 +337,19 @@ pub(crate) fn exchange(
                     }
                     let stored = ExchangeMatrixSession::new(
                         request.server,
-                        session.user_id,
-                        session.device_id,
+                        &session.user_id,
+                        &session.device_id,
                         &installation,
-                        session.access_token,
-                        session.refresh_token,
+                        &session.access_token,
+                        &session.refresh_token,
                     )
                     .map_err(|_| "matrix_protocol")?;
                     store.persist(&issuer, stored)?;
                     Ok(Outcome::Ready(Bootstrap {
                         base_url: origin.clone(),
                         user_id: user.clone(),
-                        device_id: session.device_id.into(),
-                        access_token: Zeroizing::new(session.access_token.into()),
+                        device_id: session.device_id.to_string(),
+                        access_token: session.access_token.0,
                     }))
                 })();
                 if validated.is_err() {
@@ -281,27 +363,38 @@ pub(crate) fn exchange(
                 if not_ready == 2 {
                     return Ok(Outcome::Unavailable);
                 }
-                runtime.wait(response.retry_after.unwrap_or(30).max(1), false)?;
+                retry_wait(
+                    runtime,
+                    response.retry_after.unwrap_or(30).max(1),
+                    false,
+                    &mut spent,
+                    "matrix_retry_later",
+                )?;
             }
             502..=504 => {
                 unavailable += 1;
                 if unavailable == 4 {
                     return Ok(Outcome::Unavailable);
                 }
-                runtime.wait(
+                retry_wait(
+                    runtime,
                     response
                         .retry_after
                         .unwrap_or(15)
                         .max(15 << (unavailable - 1)),
                     true,
+                    &mut spent,
+                    "matrix_retry_later",
                 )?;
             }
             429 => {
+                let delay = response.retry_after.unwrap_or(30).max(1);
+                runtime.hold(delay, "matrix_rate_limited")?;
                 limited += 1;
                 if limited == 4 {
                     return Err("matrix_rate_limited");
                 }
-                runtime.wait(response.retry_after.unwrap_or(30).max(1), false)?;
+                retry_wait(runtime, delay, false, &mut spent, "matrix_rate_limited")?;
             }
             401 => {
                 unauthorized += 1;
@@ -310,6 +403,9 @@ pub(crate) fn exchange(
                 }
             }
             403 => {
+                if !runtime.current() {
+                    return Err("matrix_cancelled");
+                }
                 store.delete(&issuer, request.server, &user)?;
                 return Err("matrix_access_ended");
             }
@@ -325,6 +421,18 @@ pub(crate) fn refresh(
     runtime: &impl Runtime,
     store: &IssuerExchangeStore,
 ) -> Result<Outcome> {
+    refresh_with_gate(MATRIX_SESSION_EXCHANGE_COMPILED_ON, request, runtime, store)
+}
+pub(crate) fn refresh_with_gate(
+    enabled: bool,
+    request: &Request<'_>,
+    runtime: &impl Runtime,
+    store: &IssuerExchangeStore,
+) -> Result<Outcome> {
+    if !enabled {
+        return Ok(Outcome::Disabled);
+    }
+    runtime.check_cooldown()?;
     let origin = request
         .url
         .and_then(|url| exchange_origin(url, request.server))
@@ -333,13 +441,12 @@ pub(crate) fn refresh(
         return Err("matrix_cancelled");
     }
     let user = format!("@{}:{}", request.subject, request.server);
-    let entry = store
-        .load(request.issuer)
-        .map_err(|_| "matrix_storage")?
-        .ok_or("matrix_refused")?;
-    let session = entry
-        .session(request.server, &user)
-        .ok_or("matrix_refused")?;
+    let Some(entry) = store.load(request.issuer).map_err(|_| "matrix_storage")? else {
+        return exchange_with_gate(enabled, request, runtime, store);
+    };
+    let Some(session) = entry.session(request.server, &user) else {
+        return exchange_with_gate(enabled, request, runtime, store);
+    };
     let mut body = Zeroizing::new(vec![0; 16384]);
     let length = {
         let mut writer = std::io::Cursor::new(body.as_mut_slice());
@@ -360,31 +467,40 @@ pub(crate) fn refresh(
         std::str::from_utf8(&body).map_err(|_| "matrix_protocol")?,
     )?;
     if matches!(response.status, 401 | 403) {
-        return exchange(true, request, runtime, store);
+        return exchange_with_gate(enabled, request, runtime, store);
     }
     if response.status == 429 {
+        runtime.hold(
+            response.retry_after.unwrap_or(30).max(1),
+            "matrix_rate_limited",
+        )?;
         return Err("matrix_rate_limited");
     }
     if response.status != 200 {
+        if let Some(seconds) = response.retry_after {
+            runtime.hold(seconds, "matrix_retry_later")?;
+        }
         return Err("matrix_retry_later");
     }
     let access = issued_access(&response.body);
     let result = (|| {
         #[derive(Deserialize)]
-        struct Refreshed<'a> {
-            access_token: &'a str,
-            refresh_token: Option<&'a str>,
+        #[serde(deny_unknown_fields)]
+        struct Refreshed {
+            access_token: OwnedString,
+            refresh_token: Option<OwnedString>,
             expires_in_ms: u64,
         }
-        if response.oversized || response.body.contains(&b'\\') {
+        if response.oversized || response.body.len() > MAX_RESPONSE {
             return Err("matrix_protocol");
         }
-        let next: Refreshed<'_> =
+        let next: Refreshed =
             serde_json::from_slice(&response.body).map_err(|_| "matrix_protocol")?;
         let refresh = next
             .refresh_token
+            .as_deref()
             .unwrap_or(session.refresh_token().expose_for_keychain_write());
-        if !secret_valid(next.access_token) || !secret_valid(refresh) || next.expires_in_ms == 0 {
+        if !secret_valid(&next.access_token) || !secret_valid(refresh) || next.expires_in_ms == 0 {
             return Err("matrix_protocol");
         }
         if !runtime.current() {
@@ -395,7 +511,7 @@ pub(crate) fn refresh(
             &user,
             session.device_id(),
             entry.installation_id(),
-            next.access_token,
+            &next.access_token,
             refresh,
         )
         .map_err(|_| "matrix_protocol")?;
@@ -404,7 +520,7 @@ pub(crate) fn refresh(
             base_url: origin.clone(),
             user_id: user,
             device_id: session.device_id().into(),
-            access_token: Zeroizing::new(next.access_token.into()),
+            access_token: next.access_token.0,
         }))
     })();
     if result.is_err() {
@@ -529,10 +645,15 @@ pub(crate) mod http {
                 .ok_or("matrix_unreachable")?
                 .take((CAP + 1) as u64);
             let mut length = 0;
+            let mut read_failed = false;
             while length < raw.len() {
-                let read = reader
-                    .read(&mut raw[length..])
-                    .map_err(|_| "matrix_unreachable")?;
+                let read = match reader.read(&mut raw[length..]) {
+                    Ok(read) => read,
+                    Err(_) => {
+                        read_failed = true;
+                        break;
+                    }
+                };
                 if read == 0 {
                     break;
                 }
@@ -543,48 +664,82 @@ pub(crate) mod http {
                 let _ = child.kill();
             }
             let status = child.wait().map_err(|_| "matrix_unreachable")?;
-            if !status.success() && length <= CAP {
-                return Err("matrix_unreachable");
-            }
-            let mut start = 0;
-            loop {
-                let end = raw[start..]
-                    .windows(4)
-                    .position(|w| w == b"\r\n\r\n")
-                    .map(|v| start + v)
-                    .ok_or("matrix_protocol")?;
-                if end > 16 * 1024 {
-                    return Err("matrix_protocol");
-                }
-                let headers =
-                    std::str::from_utf8(&raw[start..end]).map_err(|_| "matrix_protocol")?;
-                let code = headers
-                    .lines()
-                    .next()
-                    .and_then(|line| line.split_whitespace().nth(1))
-                    .and_then(|v| v.parse::<u16>().ok())
-                    .ok_or("matrix_protocol")?;
-                start = end + 4;
-                if (100..200).contains(&code) {
-                    continue;
-                }
-                let retry_after = headers
-                    .lines()
-                    .filter_map(|line| line.split_once(':'))
-                    .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
-                    .and_then(|(_, v)| v.trim().parse().ok());
-                let body = Zeroizing::new(raw[start..].to_vec());
-                return Ok(Response {
-                    status: code,
-                    retry_after,
-                    oversized: length > CAP || body.len() > MAX_RESPONSE,
-                    body,
-                });
-            }
+            finish_transfer(
+                &raw,
+                status.success() && !read_failed,
+                length > CAP,
+                |access| {
+                    let origin = url
+                        .strip_suffix(PATH)
+                        .or_else(|| url.strip_suffix("/_matrix/client/v3/refresh"));
+                    if let Some(origin) = origin {
+                        let _ = post(
+                            &format!("{origin}/_matrix/client/v3/logout"),
+                            Some(access),
+                            "{}",
+                        );
+                    }
+                },
+            )
         })();
         let _ = child.kill();
         let _ = child.wait();
         result
+    }
+    pub(super) fn finish_transfer(
+        raw: &[u8],
+        success: bool,
+        overflow: bool,
+        cleanup: impl FnOnce(&str),
+    ) -> Result<Response> {
+        let response = parse_response(raw, overflow);
+        if !success && !overflow {
+            if let Ok(response) = &response {
+                if response.status == 200 {
+                    if let Some(access) = issued_access(&response.body) {
+                        cleanup(&access);
+                    }
+                }
+            }
+            return Err("matrix_unreachable");
+        }
+        response
+    }
+    fn parse_response(raw: &[u8], overflow: bool) -> Result<Response> {
+        let mut start = 0;
+        loop {
+            let end = raw[start..]
+                .windows(4)
+                .position(|w| w == b"\r\n\r\n")
+                .map(|v| start + v)
+                .ok_or("matrix_protocol")?;
+            if end > 16 * 1024 {
+                return Err("matrix_protocol");
+            }
+            let headers = std::str::from_utf8(&raw[start..end]).map_err(|_| "matrix_protocol")?;
+            let code = headers
+                .lines()
+                .next()
+                .and_then(|line| line.split_whitespace().nth(1))
+                .and_then(|v| v.parse::<u16>().ok())
+                .ok_or("matrix_protocol")?;
+            start = end + 4;
+            if (100..200).contains(&code) {
+                continue;
+            }
+            let retry_after = headers
+                .lines()
+                .filter_map(|line| line.split_once(':'))
+                .find(|(k, _)| k.eq_ignore_ascii_case("retry-after"))
+                .and_then(|(_, v)| v.trim().parse().ok());
+            let body = Zeroizing::new(raw[start..].to_vec());
+            return Ok(Response {
+                status: code,
+                retry_after,
+                oversized: overflow || body.len() > MAX_RESPONSE,
+                body,
+            });
+        }
     }
 }
 
@@ -632,6 +787,9 @@ mod tests {
         persisted: RefCell<Vec<ExchangeMatrixSession>>,
         deleted: RefCell<Vec<(String, String, String)>>,
         installations: Cell<usize>,
+        coordinator: SessionCoordinator,
+        clock: Cell<u64>,
+        start: RefCell<Option<Instant>>,
     }
     impl Fake {
         fn statuses(codes: &[u16]) -> Self {
@@ -640,8 +798,15 @@ mod tests {
                 ..Self::default()
             }
         }
+        fn now(&self) -> Instant {
+            *self.start.borrow_mut().get_or_insert_with(Instant::now)
+                + Duration::from_secs(self.clock.get())
+        }
+        fn key(&self) -> SessionKey {
+            (ISSUER.into(), SERVER.into(), SUBJECT.into())
+        }
         fn run(&self) -> Result<Outcome> {
-            exchange(true, &request(), self, self)
+            exchange_with_gate(true, &request(), self, self)
         }
         fn no_side_effects(&self) {
             assert_eq!(self.issued.get(), 0);
@@ -651,6 +816,13 @@ mod tests {
         }
     }
     impl Runtime for Fake {
+        fn check_cooldown(&self) -> Result<()> {
+            self.coordinator.check(&self.key(), (0, 0), self.now())
+        }
+        fn hold(&self, seconds: u64, problem: &'static str) -> Result<()> {
+            self.coordinator
+                .hold(&self.key(), (0, 0), self.now(), seconds, problem)
+        }
         fn fresh_id(&self, sub: &str) -> Result<Zeroizing<String>> {
             assert_eq!(sub, SUBJECT);
             let n = self.issued.get() + 1;
@@ -673,6 +845,7 @@ mod tests {
         }
         fn wait(&self, seconds: u64, jitter: bool) -> Result<()> {
             self.waits.borrow_mut().push((seconds, jitter));
+            self.clock.set(self.clock.get() + seconds);
             Ok(())
         }
         fn current(&self) -> bool {
@@ -702,7 +875,7 @@ mod tests {
         let fake = Fake::default();
         const { assert!(!MATRIX_SESSION_EXCHANGE_COMPILED_ON) };
         assert!(matches!(
-            exchange(
+            exchange_with_gate(
                 MATRIX_SESSION_EXCHANGE_COMPILED_ON,
                 &request(),
                 &fake,
@@ -726,7 +899,7 @@ mod tests {
         ] {
             let request = Request { url, ..request() };
             assert!(matches!(
-                exchange(true, &request, &fake, &fake),
+                exchange_with_gate(true, &request, &fake, &fake),
                 Ok(Outcome::Unavailable)
             ));
         }
@@ -735,6 +908,20 @@ mod tests {
         assert!(
             exchange_origin("https://chat.example.org/_kodera/matrix/session", SERVER).is_some()
         );
+    }
+    #[test]
+    fn direct_production_entry_points_are_dark() {
+        let fake = Fake::default();
+        let store = IssuerExchangeStore::new();
+        assert!(matches!(
+            exchange(&request(), &fake, &fake),
+            Ok(Outcome::Disabled)
+        ));
+        assert!(matches!(
+            refresh(&request(), &fake, &store),
+            Ok(Outcome::Disabled)
+        ));
+        fake.no_side_effects();
     }
     #[test]
     fn fresh_credential_per_attempt_app_role_and_issuer_installation_are_persisted() {
@@ -797,31 +984,202 @@ mod tests {
         assert_eq!(*fake.waits.borrow(), [(30, false)]);
     }
     #[test]
-    fn unavailable_backoff_honors_longer_header_and_resets_consecutive_counts() {
+    fn unavailable_backoff_is_bounded_and_account_not_ready_budget_is_cumulative() {
         for status in [502, 503, 504] {
             let fake = Fake::statuses(&[status, status, status, status]);
-            assert!(matches!(fake.run(), Ok(Outcome::Unavailable)));
-            assert_eq!(*fake.waits.borrow(), [(15, true), (30, true), (60, true)]);
-            assert_eq!(fake.issued.get(), 4);
+            assert!(matches!(fake.run(), Err("matrix_retry_later")));
+            assert_eq!(*fake.waits.borrow(), [(15, true), (30, true)]);
+            assert_eq!(fake.issued.get(), 3);
+            assert!(matches!(fake.run(), Err("matrix_retry_later")));
+            assert_eq!(fake.issued.get(), 3);
         }
-        let fake = Fake::statuses(&[503, 409, 503, 503, 200]);
-        fake.responses.borrow_mut()[0].retry_after = Some(120);
+        let fake = Fake::statuses(&[503, 409, 503, 200]);
         fake.responses.borrow_mut()[1].retry_after = Some(9);
         assert!(matches!(fake.run(), Ok(Outcome::Ready(_))));
-        assert_eq!(
-            *fake.waits.borrow(),
-            [(120, true), (9, false), (15, true), (30, true)]
-        );
-        let fake = Fake::statuses(&[429, 200]);
-        fake.responses.borrow_mut()[0].retry_after = Some(81);
-        assert!(matches!(fake.run(), Ok(Outcome::Ready(_))));
-        assert_eq!(*fake.waits.borrow(), [(81, false)]);
+        assert_eq!(*fake.waits.borrow(), [(15, true), (9, false), (15, true)]);
         let fake = Fake::statuses(&[409, 503, 409, 200]);
         fake.responses.borrow_mut()[0].retry_after = Some(0);
+        assert!(matches!(fake.run(), Ok(Outcome::Unavailable)));
+        assert_eq!(fake.posts.borrow().len(), 3);
+        assert_eq!(*fake.waits.borrow(), [(1, false), (15, true)]);
+    }
+    #[test]
+    fn long_headers_and_fourth_rate_limit_survive_the_next_call_until_deadline() {
+        for (status, error) in [
+            (409, "matrix_retry_later"),
+            (503, "matrix_retry_later"),
+            (429, "matrix_rate_limited"),
+        ] {
+            let fake = Fake::statuses(&[status, 200]);
+            fake.responses.borrow_mut()[0].retry_after = Some(86400);
+            assert!(matches!(fake.run(), Err(e) if e == error));
+            assert!(fake.waits.borrow().is_empty());
+            assert!(matches!(fake.run(), Err(e) if e == error));
+            assert_eq!(fake.posts.borrow().len(), 1);
+            fake.clock.set(86400);
+            assert!(matches!(fake.run(), Ok(Outcome::Ready(_))));
+            assert_eq!(fake.posts.borrow().len(), 2);
+        }
+        let fake = Fake::statuses(&[429, 429, 429, 429, 200]);
+        for reply in fake.responses.borrow_mut().iter_mut().take(3) {
+            reply.retry_after = Some(1);
+        }
+        fake.responses.borrow_mut()[3].retry_after = Some(42);
+        assert!(matches!(fake.run(), Err("matrix_rate_limited")));
+        assert_eq!(fake.posts.borrow().len(), 4);
+        assert!(matches!(fake.run(), Err("matrix_rate_limited")));
+        assert_eq!(fake.posts.borrow().len(), 4);
+        fake.clock.set(fake.clock.get() + 42);
         assert!(matches!(fake.run(), Ok(Outcome::Ready(_))));
-        assert_eq!(*fake.waits.borrow(), [(1, false), (15, true), (30, false)]);
-        let fake = Fake::statuses(&[409, 503, 409, 503, 409, 503, 409, 503, 409, 503, 409, 503]);
-        assert!(matches!(fake.run(), Err("matrix_retry_later")));
+    }
+    #[test]
+    fn cooldowns_expire_on_epoch_change_and_sign_out() {
+        let state = SessionCoordinator::default();
+        let key = (ISSUER.into(), SERVER.into(), SUBJECT.into());
+        let now = Instant::now();
+        state
+            .hold(&key, (0, 0), now, 86400, "matrix_rate_limited")
+            .unwrap();
+        assert_eq!(state.check(&key, (0, 0), now), Err("matrix_rate_limited"));
+        assert!(state.check(&key, (1, 0), now).is_ok());
+        state
+            .hold(&key, (1, 0), now, 86400, "matrix_retry_later")
+            .unwrap();
+        state.invalidate();
+        assert!(state.check(&key, (1, 0), now).is_ok());
+    }
+    #[test]
+    fn valid_json_escapes_are_decoded_before_validation() {
+        let fake = Fake::statuses(&[200]);
+        fake.responses.borrow_mut()[0].body = Zeroizing::new(
+            success()
+                .replace(ACCESS, "messaging_\\u0061ccess_fixture\\/suffix")
+                .replace(
+                    "messaging_refresh_fixture",
+                    "messaging_\\u0072efresh_fixture",
+                )
+                .replace("KDRA", "KDR\\u0041")
+                .into_bytes(),
+        );
+        let Ok(Outcome::Ready(session)) = fake.run() else {
+            panic!("valid escaped session refused");
+        };
+        assert_eq!(
+            session.access_token.as_str(),
+            "messaging_access_fixture/suffix"
+        );
+        assert_eq!(fake.posts.borrow().len(), 1);
+        assert_eq!(
+            fake.persisted.borrow()[0]
+                .refresh_token()
+                .expose_for_keychain_write(),
+            "messaging_refresh_fixture"
+        );
+    }
+    #[test]
+    fn partial_success_transport_failure_revokes_captured_access() {
+        let raw = Zeroizing::new(b"HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n{\"access_token\":\"messaging_\\u0061ccess_fixture\",\"refresh_token\":".to_vec());
+        let fake = Fake::default();
+        assert!(matches!(
+            http::finish_transfer(&raw, false, false, |access| {
+                revoke(&fake, "https://api.chat.example.org", Some(access));
+            }),
+            Err("matrix_unreachable")
+        ));
+        let posts = fake.posts.borrow();
+        assert_eq!(posts.len(), 1);
+        assert_eq!(
+            posts[0].0,
+            "https://api.chat.example.org/_matrix/client/v3/logout"
+        );
+        assert_eq!(posts[0].1.as_str(), ACCESS);
+        for raw in [
+            b"HTTP/1.1 503 Unavailable\r\n\r\n{}".as_slice(),
+            b"invalid headers",
+        ] {
+            assert!(matches!(
+                http::finish_transfer(raw, false, false, |_| panic!("no issued credential")),
+                Err("matrix_unreachable")
+            ));
+        }
+    }
+    #[test]
+    fn a_waiting_workspace_does_not_block_another_exchange() {
+        use std::sync::mpsc;
+        struct Waiting {
+            fake: Fake,
+            entered: mpsc::Sender<()>,
+            resume: mpsc::Receiver<()>,
+        }
+        impl Runtime for Waiting {
+            fn check_cooldown(&self) -> Result<()> {
+                self.fake.check_cooldown()
+            }
+            fn hold(&self, seconds: u64, problem: &'static str) -> Result<()> {
+                self.fake.hold(seconds, problem)
+            }
+            fn current(&self) -> bool {
+                true
+            }
+            fn fresh_id(&self, sub: &str) -> Result<Zeroizing<String>> {
+                self.fake.fresh_id(sub)
+            }
+            fn post(&self, url: &str, bearer: Option<&str>, body: &str) -> Result<Response> {
+                self.fake.post(url, bearer, body)
+            }
+            fn wait(&self, seconds: u64, jitter: bool) -> Result<()> {
+                self.entered.send(()).unwrap();
+                self.resume.recv_timeout(Duration::from_secs(3)).unwrap();
+                self.fake.wait(seconds, jitter)
+            }
+        }
+        let sessions = Arc::new(SessionCoordinator::default());
+        let a = (ISSUER.into(), SERVER.into(), SUBJECT.into());
+        let b = (ISSUER.into(), "other.example.org".into(), SUBJECT.into());
+        let (entered, observed) = mpsc::channel();
+        let (resume, resumed) = mpsc::channel();
+        let shared = sessions.clone();
+        let worker = std::thread::spawn(move || {
+            let chain = shared.slot(&a).unwrap();
+            let _guard = chain.lock().unwrap();
+            let fake = Fake::statuses(&[429, 200]);
+            fake.responses.borrow_mut()[0].retry_after = Some(1);
+            let runtime = Waiting {
+                fake,
+                entered,
+                resume: resumed,
+            };
+            assert!(matches!(
+                exchange_with_gate(true, &request(), &runtime, &runtime.fake),
+                Ok(Outcome::Ready(_))
+            ));
+        });
+        observed.recv_timeout(Duration::from_secs(3)).unwrap();
+        let chain = sessions.slot(&b).unwrap();
+        let guard = chain
+            .try_lock()
+            .expect("another workspace owns an independent lock");
+        let fake = Fake::statuses(&[200]);
+        fake.responses.borrow_mut()[0].body =
+            Zeroizing::new(success().replace(SERVER, "other.example.org").into_bytes());
+        let other = Request {
+            url: Some("https://other.example.org/_kodera/matrix/session"),
+            server: "other.example.org",
+            ..request()
+        };
+        assert!(matches!(
+            exchange_with_gate(true, &other, &fake, &fake),
+            Ok(Outcome::Ready(_))
+        ));
+        assert_eq!(fake.issued.get(), 1);
+        assert!(fake.waits.borrow().is_empty());
+        drop(guard);
+        drop(chain);
+        resume.send(()).unwrap();
+        worker.join().unwrap();
+        let remaining = sessions.slot(&b).unwrap();
+        assert_eq!(Arc::strong_count(&remaining), 2);
+        assert_eq!(sessions.locks.lock().unwrap().len(), 1);
     }
     #[test]
     fn invalid_or_oversized_success_revokes_issued_access_before_refusal() {
@@ -836,7 +1194,6 @@ mod tests {
             success().replace("300000", "-1"),
             success().replace("messaging_refresh_fixture", ""),
             success().trim_end_matches('}').to_owned(),
-            success().replace(ACCESS, "messaging_\\u0061ccess_fixture"),
             success().replace("300000", "\"truncated"),
         ] {
             let fake = Fake::statuses(&[200]);
