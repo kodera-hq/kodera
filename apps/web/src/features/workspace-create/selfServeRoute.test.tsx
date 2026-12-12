@@ -50,6 +50,7 @@ beforeEach(async () => {
   Object.defineProperty(window, 'koderaDesktop', { configurable: true, value: { invoke } })
   nativeSession = session
   invoke.mockImplementation(async (command: string, args?: Record<string, unknown>) => {
+    if (command === 'desktop_matrix_sign_out_status') return { pending: false }
     if (command !== 'desktop_core_api_request') return nativeSession
     // Simulate the native HTTP boundary against the API fixtures, bypassing WebView fetch.
     const request = new Request(args!['url'] as string, {
@@ -332,7 +333,10 @@ it.each([
     expect(await authAdapter.restoreSession()).toBe(false)
     expect(sessionStorage.getItem('kodera.web.auth.returnTo')).toBe(destination)
     expect(dispatched).toHaveLength(1)
-    expect(invoke).toHaveBeenCalledWith('desktop_oidc_clear_session', { realm: 'community' })
+    expect(invoke).toHaveBeenCalledWith('desktop_oidc_clear_session', {
+      realm: 'community',
+      issuer_origin: 'https://auth.example.test',
+    })
 
     nativeSession = { ...session, access_token: freshToken }
     if (community) {

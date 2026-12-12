@@ -13,8 +13,9 @@ import type * as RouterModule from '@tanstack/react-router'
 import type * as DesktopModule from '../../auth/desktopOidc'
 import i18n from '../../i18n'
 
-const { desktop, invoke, navigate, search, discover } = vi.hoisted(() => ({
+const { desktop, exchangeLoopback, invoke, navigate, search, discover } = vi.hoisted(() => ({
   desktop: vi.fn(() => true),
+  exchangeLoopback: vi.fn(),
   invoke: vi.fn(),
   navigate: vi.fn(),
   search: { org: undefined as string | undefined, mode: undefined as 'tenant' | undefined },
@@ -74,7 +75,17 @@ beforeEach(async () => {
     configurable: true,
     value: { identifier: 'io.kodera.desktop', invoke },
   })
-  invoke.mockResolvedValue(session)
+  exchangeLoopback.mockReset()
+  exchangeLoopback.mockResolvedValue(session)
+  invoke.mockImplementation((command: string, args?: unknown) => {
+    if (command === 'desktop_matrix_sign_out_status') {
+      return Promise.resolve({ pending: false })
+    }
+    if (command === 'desktop_oidc_exchange_loopback') {
+      return exchangeLoopback(args)
+    }
+    return Promise.resolve(undefined)
+  })
   consumeDesktopWorkspaceCreation('community')
   sessionStorage.clear()
   await i18n.changeLanguage('fr')
@@ -108,7 +119,7 @@ describe('Desktop workspace creation from initial sign-in', () => {
 
   it('registers through native PKCE once and consumes the intent after authentication', async () => {
     let resolve!: (value: typeof session) => void
-    invoke.mockReturnValueOnce(
+    exchangeLoopback.mockReturnValueOnce(
       new Promise((done) => {
         resolve = done
       })
@@ -122,7 +133,7 @@ describe('Desktop workspace creation from initial sign-in', () => {
     expect(action).toHaveFocus()
     expect(action).toHaveAttribute('aria-busy', 'true')
     fireEvent.click(action)
-    expect(invoke).toHaveBeenCalledTimes(1)
+    expect(exchangeLoopback).toHaveBeenCalledTimes(1)
     expect(invoke).toHaveBeenCalledWith('desktop_oidc_exchange_loopback', {
       issuer_origin: 'https://auth.example.test',
       realm: 'community',
@@ -142,7 +153,7 @@ describe('Desktop workspace creation from initial sign-in', () => {
   })
 
   it('clears a refused intent, announces failure, and permits retry', async () => {
-    invoke.mockRejectedValueOnce(new Error('oidc_refused:registration_disabled'))
+    exchangeLoopback.mockRejectedValueOnce(new Error('oidc_refused:registration_disabled'))
     renderLogin()
     await userEvent.click(screen.getByRole('button', { name: 'Créer un espace' }))
     expect(await screen.findByRole('alert')).toHaveTextContent(
@@ -158,14 +169,14 @@ describe('Desktop workspace creation from initial sign-in', () => {
 
   it('discards an expired intent before a late native result', async () => {
     let resolve!: (value: typeof session) => void
-    invoke.mockReturnValueOnce(
+    exchangeLoopback.mockReturnValueOnce(
       new Promise((done) => {
         resolve = done
       })
     )
     renderLogin()
     fireEvent.click(screen.getByRole('button', { name: 'Créer un espace' }))
-    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(exchangeLoopback).toHaveBeenCalledTimes(1))
     vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 10 * 60_000)
     await act(async () => resolve(session))
     expect(navigate).toHaveBeenCalledWith({ to: '/', replace: true })
@@ -173,7 +184,7 @@ describe('Desktop workspace creation from initial sign-in', () => {
 
   it('does not carry a failed creation into ordinary sign-in', async () => {
     rememberReturnTo('/community/workspace')
-    invoke.mockRejectedValueOnce(new Error('oidc_loopback'))
+    exchangeLoopback.mockRejectedValueOnce(new Error('oidc_loopback'))
     renderLogin()
     await userEvent.click(screen.getByRole('button', { name: 'Créer un espace' }))
     await screen.findByRole('alert')
@@ -183,14 +194,14 @@ describe('Desktop workspace creation from initial sign-in', () => {
 
   it('does not apply the intent to a replacement authentication transaction', async () => {
     let resolve!: (value: typeof session) => void
-    invoke.mockReturnValueOnce(
+    exchangeLoopback.mockReturnValueOnce(
       new Promise((done) => {
         resolve = done
       })
     )
     renderLogin()
     fireEvent.click(screen.getByRole('button', { name: 'Créer un espace' }))
-    await waitFor(() => expect(invoke).toHaveBeenCalledTimes(1))
+    await waitFor(() => expect(exchangeLoopback).toHaveBeenCalledTimes(1))
     await act(async () => authAdapter.signIn('community'))
     expect(navigate).toHaveBeenCalledWith({ to: '/', replace: true })
     await act(async () => resolve(session))
@@ -254,7 +265,7 @@ describe('Desktop workspace creation from initial sign-in', () => {
   it('blocks the real Dedicated link until pending Community creation completes', async () => {
     search.org = 'community'
     let resolve!: (value: typeof session) => void
-    invoke.mockReturnValueOnce(
+    exchangeLoopback.mockReturnValueOnce(
       new Promise((done) => {
         resolve = done
       })
