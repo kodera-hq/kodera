@@ -513,9 +513,10 @@ final class ChannelConversationModel: ObservableObject {
                             limit: MatrixRoomClient.syncTimelineLimit,
                             allowsSignInPrompt: allowsSignInPrompt
                         )
-                    } catch let failure where failure == .unauthorized || failure == .accessEnded {
-                        // The session could not be renewed, or this homeserver ended the member's access: the
-                        // update failed, as a refused sync does, and says why.
+                    } catch let failure where failure == .unauthorized || failure == .accessEnded
+                                || failure == .interactionRequired {
+                        // The session could not be renewed, this homeserver ended the member's access, or only
+                        // the member's tap can renew it: the update failed, as a refused sync does, and says why.
                         throw failure
                     } catch {
                         guard !fence.isInvalidated, !Task.isCancelled else { return false }

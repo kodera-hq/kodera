@@ -289,7 +289,7 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
                            workspace: (@Sendable (Int) -> WorkspaceOutcome?)? = nil, fence: SessionFence? = nil,
                            wired: Bool = true,
                            subject: (@Sendable () async throws(MatrixClientFailure) -> String)? = nil,
-                           exchanger: @escaping @Sendable (MatrixExchangeRequest) throws(MatrixClientFailure) -> MatrixExchangeResult)
+                           exchanger: @escaping @Sendable (MatrixExchangeRequest) async throws(MatrixClientFailure) -> MatrixExchangeResult)
         throws -> MatrixChannelConversationTransport {
         let client = MatrixRoomClient(coreRequester: try makeRequester(), loopback: .refuse, protocolClass: URLProtocolFixture.self)
         let snapshot = WorkspaceSnapshot(organisationId: Self.orgId, state: .initialised,
@@ -304,7 +304,7 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         if wired {
             sessionExchanger = { request throws(MatrixClientFailure) in
                 calls.request(request)
-                return try exchanger(request)
+                return try await exchanger(request)
             }
         }
         return MatrixChannelConversationTransport(
@@ -330,14 +330,11 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
             sessionExchanger: sessionExchanger,
             interactiveFallbackAvailable: fallback,
             homeserverSlug: resolver,
-            forgetVault: { _, _ in
-                let removed = calls.remove()
-                calls.ended.record(Self.userId, removed: removed)
-                return removed
-            },
-            admitAccount: { tapped in calls.ended.admits(Self.userId, memberTapped: tapped) { calls.remove() } },
+            forgetVault: { _, _ in calls.ended.end(Self.userId) { calls.remove() } },
+            admitAccount: { tapped in calls.ended.admission(Self.userId, memberTapped: tapped) { calls.remove() } },
+            admissionCurrent: { calls.ended.isCurrent(Self.userId, $0) },
             onAccessEnded: { calls.accessEndedHeard() },
-            onAccountRecovered: { calls.ended.recovered(Self.userId) },
+            onAccountRecovered: { calls.ended.recovered(Self.userId, admission: $0) },
             sessionFence: fence)
     }
 
@@ -781,16 +778,106 @@ final class MatrixSessionExchangeClientSideTests: XCTestCase {
         XCTAssertEqual(calls.prompts, 0)
         XCTAssertEqual(calls.reasons, [.noSession, .refreshRefused])
     }
+
+    func testAnUntappedExchangeAnsweredAfterASiblingsAccessEndedIsLoggedOutAndNeverStored() async throws {
+        let calls = Calls()
+        let late = try session(access: "mat_late")
+        let gate = SubjectGate()
+        // The workspace start's exchange is admitted (nothing ended yet), then waits for its answer.
+        let first = try transport(calls) { _ in await gate.wait(); return .session(late) }
+        let held = Task { () -> MatrixClientFailure? in
+            do throws(MatrixClientFailure) { _ = try await first.syncWorkspace(); return nil } catch { return error }
+        }
+        while !(await gate.entered) { await Task.yield() }
+
+        // Meanwhile a sibling transport hears the `403`: its stored session is removed and the account ended.
+        let sibling = try transport(calls) { _ throws(MatrixClientFailure) in throw .accessEnded }
+        do { _ = try await sibling.syncWorkspace(); XCTFail() } catch { XCTAssertEqual(error, .accessEnded) }
+        XCTAssertEqual(calls.ended.state(Self.userId), .ended)
+
+        // The delayed `200`: logged out at once, never stored, the account stays ended, and nothing syncs.
+        URLProtocolFixture.install(.body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]))
+        await gate.open()
+        let failure = await held.value
+        XCTAssertEqual(failure, .accessEnded)
+        XCTAssertNil(calls.saved)
+        XCTAssertEqual(calls.ended.state(Self.userId), .ended)
+        XCTAssertEqual(URLProtocolFixture.requests.map { $0.url?.path }, ["/_matrix/client/v3/logout"])
+        XCTAssertEqual(URLProtocolFixture.requests.first?.value(forHTTPHeaderField: "Authorization"), "Bearer mat_late")
+        XCTAssertFalse(URLProtocolFixture.requests.contains { $0.url?.path == "/_matrix/client/v3/sync" })
+        // Refused before the write: only the sibling's removal and notice happened.
+        XCTAssertEqual(calls.forgotten, 1)
+        XCTAssertEqual(calls.accessEnded, 1)
+
+        // Every later untapped try is still held back.
+        do { _ = try await first.syncWorkspace(); XCTFail() } catch { XCTAssertEqual(error, .accessEnded) }
+        XCTAssertEqual(calls.requests.count, 2)
+    }
+
+    func testATappedRetryWhoseSessionWasRemovedWhileItWaitedGoesStraightToAFreshExchange() async throws {
+        let calls = Calls()
+        let stale = try session(access: "mat_stale")
+        let renewed = try session(access: "mat_new")
+        let answers = AnswerScript()
+        let gate = SubjectGate(holding: false)
+        let transport = try transport(calls, subject: { () async throws(MatrixClientFailure) -> String in
+            await gate.wait(); return Self.subject
+        }) { _ throws(MatrixClientFailure) in try answers.next() }
+        answers.push(.success(.session(stale)))
+        URLProtocolFixture.install(sequence: roomAnswers)
+        _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId)
+
+        // The member taps Try again; the room lookup is refused (`401`) and the retry waits for the subject.
+        answers.push(.success(.session(renewed)))
+        await gate.hold()
+        let refused = URLProtocolFixture.Response.body(status: 401, headers: Self.jsonHeaders,
+                                                       chunks: [Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8)])
+        URLProtocolFixture.install(sequence: [refused, refused, refused] + roomAnswers)
+        let tapped = Task { () -> MatrixClientFailure? in
+            do throws(MatrixClientFailure) {
+                _ = try await transport.bootstrapRoom(organisationId: Self.orgId, channelId: Self.channelId,
+                                                      allowsInteractiveFallback: true)
+                return nil
+            } catch { return error }
+        }
+        while !(await gate.entered) { await Task.yield() }
+
+        // Meanwhile a sibling hears the `403` and the Keychain refuses the removal; then the Keychain recovers.
+        let sibling = try self.transport(calls) { _ throws(MatrixClientFailure) in throw .accessEnded }
+        calls.removeFails = true
+        do { _ = try await sibling.syncRoom(roomId: "!room:atelier.kodera.test", since: "s1", allowsSignInPrompt: false); XCTFail() }
+        catch { XCTAssertEqual(error, .accessEnded) }
+        XCTAssertEqual(calls.ended.state(Self.userId), .removalPending)
+        calls.removeFails = false
+        let beforeResume = URLProtocolFixture.requests.count
+
+        // The tapped retry removes the stale row, never spends its refresh token, and exchanges afresh.
+        await gate.open()
+        let failure = await tapped.value
+        XCTAssertNil(failure)
+        let resumed = URLProtocolFixture.requests.dropFirst(beforeResume)
+        XCTAssertFalse(resumed.contains { $0.url?.path == "/_matrix/client/v3/refresh" })
+        XCTAssertFalse(resumed.contains { $0.value(forHTTPHeaderField: "Authorization") == "Bearer mat_stale" })
+        XCTAssertEqual(URLProtocolFixture.requests.filter { $0.url?.path == "/_matrix/client/v3/refresh" }.count, 1,
+                       "only the sibling's own refresh")
+        XCTAssertEqual(calls.reasons, [.noSession, .refreshRefused, .noSession])
+        XCTAssertEqual(calls.forgotten, 1)
+        XCTAssertEqual(try PersistedMatrixSession.decodeVaultData(XCTUnwrap(calls.saved)), renewed)
+        XCTAssertNil(calls.ended.state(Self.userId))
+        XCTAssertEqual(calls.prompts, 0)
+    }
 }
 
-/// Holds the member's subject until the test opens it.
+/// Holds the member's subject until the test opens it (from the start, or once `hold()` was called).
 private actor SubjectGate {
     private(set) var entered = false
-    private var opened = false
+    private var opened: Bool
     private var waiters: [CheckedContinuation<Void, Never>] = []
+    init(holding: Bool = true) { opened = !holding }
+    func hold() { opened = false; entered = false }
     func wait() async {
-        entered = true
         if opened { return }
+        entered = true
         await withCheckedContinuation { waiters.append($0) }
     }
     func open() {

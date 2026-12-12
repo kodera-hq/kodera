@@ -784,7 +784,7 @@ final class AppSessionModel: ObservableObject {
         var matrixSessionToLogout = activeMatrixSession
         // An account whose access ended is not restored even to log it out: its homeserver already refused it.
         if matrixSessionToLogout == nil,
-           let binding = vaultBinding(), matrixAccessEndedAccounts.state(Self.accountKey(binding)) == nil,
+           let binding = vaultBinding(), matrixAccessEndedAccounts.isClear(Self.accountKey(binding)),
            let restored = try? Self.persistedSession(sessionVault.open(binding).session, binding: binding) {
             matrixSessionToLogout = restored
         }
@@ -965,6 +965,7 @@ final class AppSessionModel: ObservableObject {
     private func retryVaultWipe() throws {
         let issuer = defaults.string(forKey: Self.wipeIssuerKey) ?? vaultIssuer
         try sessionVault.retireAndWipe(issuer: issuer) {}
+        matrixAccessEndedAccounts.vaultWiped(issuer: issuer)
         defaults.removeObject(forKey: Self.wipeIssuerKey)
     }
 
@@ -980,7 +981,7 @@ final class AppSessionModel: ObservableObject {
             defaults.removeObject(forKey: Self.wipeIssuerKey)
             vaultUnwiped = false
             defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
-            matrixAccessEndedAccounts.vaultWiped()
+            matrixAccessEndedAccounts.vaultWiped(issuer: vaultIssuer)
             return true
         } catch {
             defaults.set(vaultIssuer, forKey: Self.wipeIssuerKey)
@@ -1142,7 +1143,8 @@ final class AppSessionModel: ObservableObject {
 
     /// The account key of `MatrixAccessEndedAccounts`: issuer, server name and user ID.
     private nonisolated static func accountKey(_ binding: SessionVaultBinding) -> String {
-        "\(binding.issuer)\n\(binding.account.serverName)\n\(binding.account.userId)"
+        MatrixAccessEndedAccounts.accountKey(issuer: binding.issuer, serverName: binding.account.serverName,
+                                             userId: binding.account.userId)
     }
 
     /// Removes the stored session of an account whose access ended. `false` when the Keychain refused the
@@ -1350,24 +1352,32 @@ final class AppSessionModel: ObservableObject {
             homeserverSlug: resolveSlug,
             forgetVault: { _, _ in
                 guard let binding = box.binding else { return false }
-                let removed = Self.removeEndedSession(vault, binding: binding, fence: fence)
-                endedAccounts.record(Self.accountKey(binding), removed: removed)
-                return removed
+                // Held back (and persisted) before the removal, so a concurrent store cannot outlive it.
+                return endedAccounts.end(Self.accountKey(binding)) {
+                    Self.removeEndedSession(vault, binding: binding, fence: fence)
+                }
             },
             admitAccount: { memberTapped in
                 // Not resolved yet: no account to hold back, and nothing stored is read before resolution.
-                guard let binding = box.binding else { return true }
-                return endedAccounts.admits(Self.accountKey(binding), memberTapped: memberTapped) {
+                guard let binding = box.binding else {
+                    return MatrixAccountAdmission(generation: 0, memberTapped: memberTapped)
+                }
+                return endedAccounts.admission(Self.accountKey(binding), memberTapped: memberTapped) {
                     Self.removeEndedSession(vault, binding: binding, fence: fence)
                 }
+            },
+            admissionCurrent: { admission in
+                guard let binding = box.binding else { return true }
+                return endedAccounts.isCurrent(Self.accountKey(binding), admission)
             },
             onAccessEnded: { [weak self] in
                 Task { @MainActor in await self?.matrixAccessEnded(fence: fence) }
             },
-            onAccountRecovered: {
-                // Only a stored new session, from the member's own tap, ends the ended state.
+            onAccountRecovered: { admission in
+                // Only a stored new session, from the member's own tap, ends the ended state, and only when no
+                // `403` was recorded since that tap was admitted.
                 guard let binding = box.binding else { return }
-                endedAccounts.recovered(Self.accountKey(binding))
+                endedAccounts.recovered(Self.accountKey(binding), admission: admission)
             },
             sessionFence: fence
         )

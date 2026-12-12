@@ -196,6 +196,75 @@ final class KeychainSessionVaultTests: XCTestCase {
     }
 }
 
+extension KeychainSessionVaultTests {
+    /// The seal's own Keychain read can block; a caller that gave up meanwhile writes nothing.
+    func testASealWhoseCallerGaveUpDuringItsOwnKeychainReadWritesNothing() throws {
+        let scope = try binding()
+        let items = ReadHookItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: {})
+        _ = try vault.open(scope)
+        let writes = items.writes
+        let active = LockedFlag(true)
+        // The issuer entry's read, inside the seal: the caller is cancelled while it blocks.
+        items.onNextLoad = { active.value = false }
+        XCTAssertFalse(try vault.sealIfActive(payload(scope), binding: scope) { active.value })
+        XCTAssertEqual(items.writes, writes)
+        XCTAssertNil(try vault.open(scope).session)
+        // A caller still active is written as before.
+        XCTAssertTrue(try vault.sealIfActive(payload(scope), binding: scope) { true })
+        XCTAssertEqual(try vault.open(scope).session?.accessToken, "fixture-access")
+    }
+}
+
+private final class LockedFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var current: Bool
+    init(_ value: Bool) { current = value }
+    var value: Bool {
+        get { lock.withLock { current } }
+        set { lock.withLock { current = newValue } }
+    }
+}
+
+/// In-memory vault items counting writes; one load can run a hook (standing in for a blocked Keychain read).
+private final class ReadHookItems: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stores: [String: InMemoryTokenStore] = [:]
+    private var _writes = 0
+    private var hook: (@Sendable () -> Void)?
+    var writes: Int { lock.withLock { _writes } }
+    var onNextLoad: (@Sendable () -> Void)? {
+        get { lock.withLock { hook } }
+        set { lock.withLock { hook = newValue } }
+    }
+
+    func item(_ name: String) -> any TokenStore {
+        let inner: InMemoryTokenStore = lock.withLock {
+            if let store = stores[name] { return store }
+            let store = InMemoryTokenStore()
+            stores[name] = store
+            return store
+        }
+        return HookItem(inner: inner, owner: self)
+    }
+
+    fileprivate func willLoad() {
+        let run = lock.withLock { () -> (@Sendable () -> Void)? in defer { hook = nil }; return hook }
+        run?()
+    }
+    fileprivate func didSave() { lock.withLock { _writes += 1 } }
+
+    private final class HookItem: TokenStore, @unchecked Sendable {
+        let inner: InMemoryTokenStore
+        let owner: ReadHookItems
+        init(inner: InMemoryTokenStore, owner: ReadHookItems) { self.inner = inner; self.owner = owner }
+        func load() throws(TokenStoreFailure) -> Data? { owner.willLoad(); return try inner.load() }
+        func save(_ data: Data) throws(TokenStoreFailure) { try inner.save(data); owner.didSave() }
+        func wipe() throws(TokenStoreFailure) { try inner.wipe() }
+    }
+}
+
 /// Independent loads read the persisted legacy bytes, including after another workspace saves.
 private struct FileFixtureStore: TokenStore {
     let url: URL

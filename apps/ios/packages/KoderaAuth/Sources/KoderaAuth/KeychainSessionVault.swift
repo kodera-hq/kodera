@@ -23,6 +23,8 @@ public struct KeychainSessionVault: Sendable {
     let item: @Sendable (String) -> any TokenStore
     private let retireLegacy: @Sendable () throws -> Void
     private let wipeItems: @Sendable () throws -> Void
+    /// Hosted tests only: told as a seal starts, before it waits for the lock.
+    private let willSeal: (@Sendable () -> Void)?
     // Also orders independently constructed vaults using the same Keychain service.
     private static let gate = NSLock()
 
@@ -31,6 +33,7 @@ public struct KeychainSessionVault: Sendable {
         sealedStore = KeychainTokenStore(service: Self.legacyService, account: "kdv1-sealed")
         item = { KeychainTokenStore(service: Self.service, account: $0) }
         wipeItems = { try KeychainTokenStore.wipeService(Self.service) }
+        willSeal = nil
         // Both KDV1 items have this dedicated service. Delete the pair in one Keychain operation.
         retireLegacy = { try KeychainTokenStore.wipeService(Self.legacyService) }
     }
@@ -42,17 +45,21 @@ public struct KeychainSessionVault: Sendable {
     }
 
     /// Previews and hosted tests whose items the caller provides (a hosted test makes one Keychain write fail).
+    /// `willSeal` is told as each seal starts, before it waits for the lock.
     public init(keyStore: any TokenStore, sealedStore: any TokenStore,
-                items: @escaping @Sendable (String) -> any TokenStore, wipe: @escaping @Sendable () throws -> Void) {
-        self.init(keyStore: keyStore, sealedStore: sealedStore, item: items, wipeItems: wipe)
+                items: @escaping @Sendable (String) -> any TokenStore, wipe: @escaping @Sendable () throws -> Void,
+                willSeal: (@Sendable () -> Void)? = nil) {
+        self.init(keyStore: keyStore, sealedStore: sealedStore, item: items, wipeItems: wipe, willSeal: willSeal)
     }
 
     init(keyStore: any TokenStore, sealedStore: any TokenStore,
-         item: @escaping @Sendable (String) -> any TokenStore, wipeItems: @escaping @Sendable () throws -> Void) {
+         item: @escaping @Sendable (String) -> any TokenStore, wipeItems: @escaping @Sendable () throws -> Void,
+         willSeal: (@Sendable () -> Void)? = nil) {
         self.keyStore = keyStore
         self.sealedStore = sealedStore
         self.item = item
         self.wipeItems = wipeItems
+        self.willSeal = willSeal
         // Independently injected stores have no atomic multi-item delete. Retire the
         // ciphertext and keep the old test key until wipe.
         self.retireLegacy = { try sealedStore.wipe() }
@@ -141,7 +148,8 @@ public struct KeychainSessionVault: Sendable {
 
     /// The fence check and the complete read-modify-write share the sign-out lock.
     public func sealIfActive(_ data: Data, binding: SessionVaultBinding, isActive: () -> Bool) throws -> Bool {
-        try Self.gate.withLock {
+        willSeal?()
+        return try Self.gate.withLock {
             guard isActive() else { return false }
             var record = try MatrixSessionRecord.fromPersistedSession(data, account: binding.account, issuedAtMs: Self.nowMs)
             var (entry, key) = try prepare(binding)
@@ -153,6 +161,9 @@ public struct KeychainSessionVault: Sendable {
             }
             let sealed = try Kdv2SessionVaultCodec.seal(record.encoded(), issuer: binding.issuer, account: binding.account, key: key)
             try entry.insert(sealed, for: binding.account)
+            // Again right before the write: the Keychain reads above can block, and the caller may have given
+            // up (or the session ended) meanwhile.
+            guard isActive() else { return false }
             try item(Self.accountName(binding.issuer)).save(entry.encoded())
             return true
         }

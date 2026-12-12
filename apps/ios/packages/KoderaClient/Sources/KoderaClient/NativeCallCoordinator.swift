@@ -251,9 +251,10 @@ public final class NativeCallCoordinator {
     public func consumeTransportFailure(_ failure: MatrixClientFailure) {
         switch failure {
         // `.accessEnded`: the homeserver ended this member's access (exchange `403`); the call and its
-        // microphone end at once, like any other loss of authority.
-        case .notFound, .forbidden, .unauthorized, .accessEnded, .plaintextForbidden, .protocolViolation,
-             .signedOut, .signedOutNotWiped, .identityUnavailable: revoke()
+        // microphone end at once, like any other loss of authority. `.interactionRequired`: the session is gone
+        // and only the member's tap can bring it back, so the call cannot go on meanwhile.
+        case .notFound, .forbidden, .unauthorized, .accessEnded, .interactionRequired, .plaintextForbidden,
+             .protocolViolation, .signedOut, .signedOutNotWiped, .identityUnavailable: revoke()
         default:
             self.companionSince = nil
             self.companionCursorRevision &+= 1

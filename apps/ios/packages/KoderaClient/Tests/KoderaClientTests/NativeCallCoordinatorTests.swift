@@ -458,6 +458,22 @@ private actor CallChatFixture: ChannelConversationTransport {
         XCTAssertEqual(presenter.reasons, [.revoked])
     }
 
+    func testAPollThatNeedsTheMembersTapEndsTheConnectedCallAndMutesTheMicrophone() async throws {
+        let media = CallMediaFixture(); let chat = CallChatFixture(); let presenter = CallPresenterFixture()
+        let coordinator = try NativeCallCoordinator(organisationId: callOrg, localPartyId: "local",
+            resolver: ImmediateCallResolver(), media: media, conversation: chat, now: { 100 })
+        coordinator.bind(presenter); try await coordinator.receive(callWake())
+        try await coordinator.answer(callId: callId); await coordinator.audioSession(active: true)
+        XCTAssertTrue(media.microphoneEnabled)
+        // Where the sign-in sheet may stand in, a timer poll finds the session gone: only a tap can renew it.
+        await chat.failSync(.interactionRequired); await coordinator.pollCompanionTimeline(); await coordinator.pollCompanionTimeline()
+        XCTAssertNil(coordinator.call); XCTAssertTrue(coordinator.ring.records.isEmpty)
+        XCTAssertFalse(media.microphoneEnabled)
+        XCTAssertEqual(media.disconnects, 1)
+        XCTAssertEqual(presenter.reasons, [.revoked])
+        let requests = await chat.requests(); XCTAssertEqual(requests, ["!room:example.org|one"])
+    }
+
     func testLimitedCallTimelineResetsCursorAndRecoversOmittedAnswerOrAuthority() async throws {
         for recovery in ["answer", "authority", "continue"] {
             let media = CallMediaFixture(); let chat = CallChatFixture(); let presenter = CallPresenterFixture()

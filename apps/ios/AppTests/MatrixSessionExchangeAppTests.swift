@@ -646,14 +646,14 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
         XCTAssertTrue(relaunched.scenario.matrixHosts.isEmpty)
         XCTAssertTrue(relaunched.scenario.exchangeBodies.isEmpty)
         // The removal succeeded: nothing is pending any more, so nothing is kept on disk.
-        XCTAssertTrue(FileMatrixAccessEndedStore(directory: directory).load().isEmpty)
+        XCTAssertTrue(try FileMatrixAccessEndedStore(directory: directory).load().isEmpty)
         XCTAssertEqual(relaunched.ssoPrompts.value, 0)
     }
 
     func testACallerCancelledWhileWaitingForTheVaultLockStoresNothingAndLogsTheSessionOut() async throws {
         let items = HeldVaultItems()
         let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
-                                         items: items.item, wipe: items.wipe)
+                                         items: items.item, wipe: items.wipe, willSeal: { items.sealStarted() })
         // No workspace start exchange: Core cannot say which tenant until the channel opens.
         let harness = try await signedIn(Self.on(), .init(tenantsStatus: 503), vault: vault)
         try await settled(harness)
@@ -670,7 +670,8 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
         DispatchQueue.global().async { _ = try? vault.open(atelier) }
         try await until("the lock is held") { items.isHolding }
         harness.scenario.releaseExchange()
-        try await Task.sleep(nanoseconds: 300_000_000)
+        try await until("the store waits for the vault lock") { items.seals == 1 }
+        XCTAssertTrue(items.isHolding)
         // The channel goes away while the store still waits; then the lock is released.
         loading.cancel()
         items.releaseHeldLoad()
@@ -682,6 +683,108 @@ final class MatrixSessionExchangeAppTests: XCTestCase {
             harness.scenario.paths.filter { $0 == "/_matrix/client/v3/logout" }.count == 1
         }
         XCTAssertEqual(harness.ssoPrompts.value, 0)
+    }
+
+    // MARK: Round 3c
+
+    func testACallerCancelledDuringTheSealsOwnKeychainReadStoresNothingAndLogsTheSessionOut() async throws {
+        let items = HeldVaultItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe, willSeal: { items.sealStarted() })
+        let harness = try await signedIn(Self.on(), .init(tenantsStatus: 503), vault: vault)
+        try await settled(harness)
+        harness.scenario.setTenantsStatus(200)
+        let conversation = try openFirstChannel(harness)
+        harness.scenario.holdExchange()
+        let loading = Task { await conversation.bootstrap() }
+        try await until("the exchange is submitted") { harness.scenario.exchangeBodies.count == 1 }
+        let writes = items.saves
+
+        // The `200` arrives; the seal takes the vault lock, and its own read of the issuer entry blocks.
+        items.holdNextLoad()
+        harness.scenario.releaseExchange()
+        try await until("the seal's own read is held") { items.isHolding }
+        XCTAssertEqual(items.seals, 1)
+        // The channel goes away while the read blocks; then the read completes.
+        loading.cancel()
+        items.releaseHeldLoad()
+        do { let observed = await loading.value; XCTAssertFalse(observed) }
+
+        XCTAssertEqual(items.saves, writes, "nothing was written")
+        XCTAssertNil(try vault.open(binding("atelier.kodera.test")).session)
+        try await until("the issued session is logged out") {
+            harness.scenario.paths.filter { $0 == "/_matrix/client/v3/logout" }.count == 1
+        }
+        XCTAssertEqual(harness.ssoPrompts.value, 0)
+    }
+
+    func testABackfillThatNeedsTheMembersTapFailsTheUpdateAndOffersOpenMessages() async throws {
+        let harness = try await signedIn(Self.on(fallback: true), .init(exchangeStatuses: [200, 404]))
+        try await until("the workspace syncs") { harness.model.workspaceMessages == .synced }
+        let conversation = try openFirstChannel(harness)
+        do { let observed = await conversation.bootstrap(); XCTAssertTrue(observed) }
+        // A timer poll: the sync answers `200` limited; its backfill is refused (`401`), so is the refresh, and
+        // the exchange answers `404`.
+        harness.scenario.refuseBackfill()
+        do { let observed = await conversation.refreshSync(allowsSignInPrompt: false); XCTAssertFalse(observed) }
+        XCTAssertTrue(harness.scenario.paths.contains { $0.hasSuffix("/messages") })
+        XCTAssertEqual(harness.scenario.exchangeBodies.count, 2)
+        XCTAssertEqual(conversation.lastFailure, .interactionRequired)
+        XCTAssertEqual(conversation.channelStatusActionKey, "messages.open")
+        XCTAssertEqual(harness.ssoPrompts.value, 0)
+        harness.model.closeChannel()
+    }
+
+    private func pendingMarkers() -> (own: String, other: String) {
+        let annexe = "annexe.kodera.test"
+        return (MatrixAccessEndedAccounts.accountKey(issuer: issuer, serverName: annexe, userId: "@\(subject):\(annexe)"),
+                MatrixAccessEndedAccounts.accountKey(issuer: "https://auth.kodera.test/realms/other",
+                                                     serverName: "atelier.kodera.test",
+                                                     userId: "@\(subject):atelier.kodera.test"))
+    }
+
+    func testSignOutClearsOnlyItsOwnIssuersPendingRemovalsAcrossARelaunch() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ended-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let (own, other) = pendingMarkers()
+        try FileMatrixAccessEndedStore(directory: directory).save([own, other])
+        let harness = try await signedIn(Self.on(), endedStore: FileMatrixAccessEndedStore(directory: directory))
+        try await settled(harness)
+
+        harness.model.signOut()
+        try await until("signed out") { if case .signedOut = harness.model.phase { true } else { false } }
+        XCTAssertEqual(try FileMatrixAccessEndedStore(directory: directory).load(), [other])
+        // Relaunch: the other issuer's account is still held back before anything is read.
+        let relaunched = MatrixAccessEndedAccounts(store: FileMatrixAccessEndedStore(directory: directory))
+        XCTAssertEqual(relaunched.state(other), .removalPending)
+        XCTAssertNil(relaunched.state(own))
+    }
+
+    func testARetriedVaultWipeClearsTheRetriedIssuersPendingRemovalsOnly() async throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("ended-\(UUID().uuidString)")
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        let (own, other) = pendingMarkers()
+        try FileMatrixAccessEndedStore(directory: directory).save([own, other])
+        let items = FlakyVaultItems()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                                         items: items.item, wipe: items.wipe)
+        let harness = try await signedIn(Self.on(), vault: vault,
+                                         endedStore: FileMatrixAccessEndedStore(directory: directory))
+        try await settled(harness)
+
+        // The sign-out's vault wipe fails: nothing is cleared, the issuer's sessions may still be stored.
+        items.failWipes = true
+        harness.model.signOut()
+        try await until("signed out") { if case .signedOut = harness.model.phase { true } else { false } }
+        XCTAssertEqual(try FileMatrixAccessEndedStore(directory: directory).load(), [own, other])
+
+        // The next sign-in retries the wipe first: it succeeds, and only that issuer's markers go.
+        items.failWipes = false
+        harness.model.signIn(issuer: issuer)
+        XCTAssertEqual(try FileMatrixAccessEndedStore(directory: directory).load(), [other])
+        let relaunched = MatrixAccessEndedAccounts(store: FileMatrixAccessEndedStore(directory: directory))
+        XCTAssertEqual(relaunched.state(other), .removalPending)
+        XCTAssertNil(relaunched.state(own))
     }
 
     func testATimerPollOfALoadedChannelShowsOpenMessagesWhereTheFallbackWorks() async throws {
@@ -779,9 +882,13 @@ private final class HeldVaultItems: @unchecked Sendable {
     private var writes = 0
     private var armed = false
     private var holding = false
+    private var sealsStarted = 0
     private let released = DispatchSemaphore(value: 0)
 
     var saves: Int { lock.withLock { writes } }
+    /// Seals started (each told before it waits for the vault lock).
+    var seals: Int { lock.withLock { sealsStarted } }
+    func sealStarted() { lock.withLock { sealsStarted += 1 } }
     var isHolding: Bool { lock.withLock { holding } }
     func holdNextLoad() { lock.withLock { armed = true } }
     func releaseHeldLoad() { released.signal() }
@@ -869,15 +976,21 @@ private final class FlakyVaultItems: @unchecked Sendable {
     private let lock = NSLock()
     private var stores: [String: FlakyVaultItem] = [:]
     private var failing = false
+    private var failingWipes = false
     var failSaves: Bool {
         get { lock.withLock { failing } }
         set { lock.withLock { failing = newValue } }
+    }
+    var failWipes: Bool {
+        get { lock.withLock { failingWipes } }
+        set { lock.withLock { failingWipes = newValue } }
     }
 
     func item(_ name: String) -> any TokenStore {
         lock.withLock {
             if let store = stores[name] { return store }
-            let store = FlakyVaultItem(failing: { [unowned self] in self.failSaves })
+            let store = FlakyVaultItem(failing: { [unowned self] in self.failSaves },
+                                       failingWipes: { [unowned self] in self.failWipes })
             stores[name] = store
             return store
         }
@@ -889,13 +1002,20 @@ private final class FlakyVaultItems: @unchecked Sendable {
 private final class FlakyVaultItem: TokenStore, @unchecked Sendable {
     private let inner = InMemoryTokenStore()
     private let failing: @Sendable () -> Bool
-    init(failing: @escaping @Sendable () -> Bool) { self.failing = failing }
+    private let failingWipes: @Sendable () -> Bool
+    init(failing: @escaping @Sendable () -> Bool, failingWipes: @escaping @Sendable () -> Bool) {
+        self.failing = failing
+        self.failingWipes = failingWipes
+    }
     func load() throws(TokenStoreFailure) -> Data? { try inner.load() }
     func save(_ data: Data) throws(TokenStoreFailure) {
         guard !failing() else { throw .keychain(errSecInteractionNotAllowed) }
         try inner.save(data)
     }
-    func wipe() throws(TokenStoreFailure) { try inner.wipe() }
+    func wipe() throws(TokenStoreFailure) {
+        guard !failingWipes() else { throw .keychain(errSecInteractionNotAllowed) }
+        try inner.wipe()
+    }
 }
 
 // MARK: Fakes
@@ -955,6 +1075,7 @@ private final class ExchangeAppScenario: @unchecked Sendable {
     private var _exchangeHosts: [String] = []
     private var _syncBearers: [String] = []
     private var _revoked = false
+    private var _refuseBackfill = false
     private var _tenantsStatus: Int?
     private var _failWorkspaceRead = false
     private var held = false
@@ -979,6 +1100,9 @@ private final class ExchangeAppScenario: @unchecked Sendable {
     var syncBearers: [String] { lock.withLock { _syncBearers } }
     var revoked: Bool { lock.withLock { _revoked } }
     func revokeExchangedSession() { lock.withLock { _revoked = true } }
+    /// The next sync is limited, and its backfill (`/messages`) finds the session refused.
+    func refuseBackfill() { lock.withLock { _refuseBackfill = true } }
+    var refusesBackfill: Bool { lock.withLock { _refuseBackfill } }
     /// Core's tenants answer from now on (initially `options.tenantsStatus`).
     var tenantsStatus: Int { lock.withLock { _tenantsStatus ?? options.tenantsStatus } }
     func setTenantsStatus(_ status: Int) { lock.withLock { _tenantsStatus = status } }
@@ -1094,7 +1218,12 @@ private final class ExchangeAppProtocol: URLProtocol, @unchecked Sendable {
         case ("GET", "/_matrix/client/v3/sync"):
             scenario.recordSync(bearer ?? "")
             if scenario.revoked && bearer == "Bearer mat_exchanged" { status = 401; body = refused; break }
-            body = #"{"next_batch":"s\#(scenario.syncBearers.count)","rooms":{"join":{"\#(room)":{"state":{"events":[]},"timeline":{"events":[]}}}}}"#
+            let timeline = scenario.refusesBackfill ? #""events":[],"limited":true,"prev_batch":"p1""# : #""events":[]"#
+            body = #"{"next_batch":"s\#(scenario.syncBearers.count)","rooms":{"join":{"\#(room)":{"state":{"events":[]},"timeline":{\#(timeline)}}}}}"#
+        case ("GET", _) where path.hasSuffix("/messages") && scenario.refusesBackfill:
+            scenario.revokeExchangedSession()
+            status = 401
+            body = refused
         case ("POST", "/_matrix/client/v3/logout"):
             body = "{}"
         default:
