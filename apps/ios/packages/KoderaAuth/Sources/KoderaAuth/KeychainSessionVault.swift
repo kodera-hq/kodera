@@ -325,7 +325,7 @@ public struct KeychainSessionVault: Sendable {
     /// The caller resumes its HTTP task inside this transaction. Retirement can either fence the send,
     /// or see its durable admission when it runs. The gate is released immediately after task resumption.
     func submitExchange(_ id: UUID, binding: SessionVaultBinding, endpoint: MatrixSessionExchangeEndpoint,
-                        installationId: String, fence: SessionFence, resume: () -> Void) throws {
+                        installationId: String, fence: SessionFence, resume: () throws(MatrixClientFailure) -> Void) throws {
         try Self.gate.withLock {
             try fence.checkActive()
             guard !Task.isCancelled,
@@ -342,14 +342,26 @@ public struct KeychainSessionVault: Sendable {
                   !Self.replays.values.values.contains(binding.issuer) else {
                 throw MatrixClientFailure.serviceUnavailable
             }
-            if !journal.admissions.contains(where: { $0.id == id }) {
+            try fence.checkActive()
+            guard !Task.isCancelled else { throw MatrixClientFailure.signedOut }
+            let inserted = !journal.admissions.contains(where: { $0.id == id })
+            if inserted {
                 journal.admissions.append(ExchangeAdmission(id: id, target: target,
                     organisationId: binding.organisationId, installationId: installationId))
                 remember(binding, in: &journal)
                 try retirement.save(journal)
             }
-            try fence.checkActive()
-            resume()
+            do {
+                try fence.checkActive()
+                guard !Task.isCancelled else { throw MatrixClientFailure.signedOut }
+                try resume()
+            } catch {
+                if inserted {
+                    journal.admissions.removeAll { $0.id == id }
+                    try retirement.save(journal)
+                }
+                throw error
+            }
         }
     }
 
@@ -452,6 +464,7 @@ public struct KeychainSessionVault: Sendable {
                           let target = Self.signOutTarget(binding.issuer, binding.account, session.homeserverOrigin) else { continue }
                     journal.keep(MatrixSignOutIntent(id: UUID(), target: target, organisationId: binding.organisationId,
                                                      installationId: nil, accessToken: session.accessToken))
+                    remember(binding, in: &journal)
                     matchedLegacy = true
                     break
                 }
@@ -471,10 +484,6 @@ public struct KeychainSessionVault: Sendable {
                     installationId: admission.installationId,
                     accessToken: KeychainSessionVault.exchangeReceipts.token(for: admission.id) ?? admission.issuedToken))
             }
-            journal.workspaces.removeAll {
-                guard issuer == nil || $0.issuer == issuer else { return false }
-                return workspace == nil || $0.organisationId == workspace?.organisationId
-            }
             try retirement.save(journal)
             if let workspace {
                 for (name, entry) in removals where entry.issuer == workspace.issuer {
@@ -489,7 +498,11 @@ public struct KeychainSessionVault: Sendable {
             }
             if matchedLegacy { try retireLegacy() }
             if workspace == nil, matchedLegacy || legacyCiphertext == nil { try keyStore.wipe() }
-            let count = journal.workspaceWipes.count + journal.closedWorkspaces.count
+            let count = journal.workspaces.count + journal.workspaceWipes.count + journal.closedWorkspaces.count
+            journal.workspaces.removeAll {
+                guard issuer == nil || $0.issuer == issuer else { return false }
+                return workspace == nil || $0.organisationId == workspace?.organisationId
+            }
             if let workspaceItem {
                 journal.workspaceWipes.removeAll { $0 == workspaceItem }
                 if !journal.closedWorkspaces.contains(workspaceItem) { journal.closedWorkspaces.append(workspaceItem) }
@@ -497,7 +510,9 @@ public struct KeychainSessionVault: Sendable {
             } else {
                 journal.workspaceWipes.removeAll { issuer == nil || $0.issuer == issuer }
                 journal.closedWorkspaces.removeAll { issuer == nil || $0.issuer == issuer }
-                if count != journal.workspaceWipes.count + journal.closedWorkspaces.count { try retirement.save(journal) }
+                if count != journal.workspaces.count + journal.workspaceWipes.count + journal.closedWorkspaces.count {
+                    try retirement.save(journal)
+                }
             }
         }
     }

@@ -154,29 +154,12 @@ public struct MatrixSessionExchangeWiring: Sendable {
         guard isEnabled else { return nil }
         let wiring = self
         return { request throws(MatrixClientFailure) -> MatrixExchangeResult in
-            try fence.checkActive()
-            guard case let .advertised(endpoint) = await lookup(request.serverName),
-                  endpoint.serverName == request.serverName.lowercased() else { return .notOffered }
-            try fence.checkActive()
-            let scope = binding?()
-            if let vault, let scope {
-                do {
-                    if try vault.pendingSignOuts().contains(where: { $0.target.issuer == scope.issuer }) {
-                        throw MatrixClientFailure.serviceUnavailable
-                    }
-                } catch { throw .serviceUnavailable }
-            }
-            let id: String
-            // A storage failure is the device's, not the identity's: "Messages are not available", never "try again".
-            do { id = try installationId() } catch let failure as MatrixClientFailure { throw failure } catch {
-                throw .serviceUnavailable
-            }
-            let client = MatrixSessionExchangeClient(endpoint: endpoint, installationId: id, idTokens: idTokens,
+            let client = MatrixSessionExchangeClient(lookup: lookup, installationId: installationId, idTokens: idTokens,
                 fence: fence, loopback: loopback, protocolClass: protocolClass, sleep: wiring.sleep, unit: wiring.unit,
                 now: wiring.now, deadlines: wiring.deadlines)
-            return try await client.exchange(expectedUserId: request.expectedUserId,
+            return try await client.exchange(serverName: request.serverName, expectedUserId: request.expectedUserId,
                                              shouldLogoutCancelled: request.shouldLogoutCancelled,
-                                             beforeSubmit: request.beforeSubmit, vault: vault, binding: scope)
+                                             beforeSubmit: request.beforeSubmit, vault: vault, binding: binding)
         }
     }
 }
@@ -202,8 +185,8 @@ public struct MatrixSessionExchangeClient: Sendable {
     static let responseByteLimit = 65_536
     static let timeout: TimeInterval = 15
 
-    let endpoint: MatrixSessionExchangeEndpoint
-    let installationId: String
+    let lookup: @Sendable (String) async -> TenantExchangeLookup
+    let installationId: @Sendable () throws -> String
     let idTokens: any ExchangeIDTokenSource
     let fence: SessionFence
     let loopback: LoopbackPolicy
@@ -227,22 +210,47 @@ public struct MatrixSessionExchangeClient: Sendable {
     /// logout), and for a malformed `200`'s readable token, with its device when readable (`nil` otherwise),
     /// before that token is logged out. `beforeSubmit` runs before every ID token is asked for and before every `POST`, retries included:
     /// it throws to end the attempt with nothing more sent.
-    public func exchange(expectedUserId: String,
+    func exchange(serverName: String, expectedUserId: String,
                          shouldLogoutCancelled: @Sendable (_ deviceId: String?, _ accessToken: String) -> Bool = { _, _ in true },
                          beforeSubmit: (@Sendable () throws(MatrixClientFailure) -> Void)? = nil,
-                         vault: KeychainSessionVault? = nil, binding: SessionVaultBinding? = nil)
+                         vault: KeychainSessionVault? = nil, binding: (@Sendable () -> SessionVaultBinding?)? = nil)
         async throws(MatrixClientFailure) -> MatrixExchangeResult {
-        guard Self.validInstallationId(installationId),
-              (try? MatrixUserId(expectedUserId)) != nil,
-              expectedUserId.hasSuffix(":" + endpoint.serverName) else { throw .invalidInput }
-        let key = endpoint.url.absoluteString
         let attempt = UUID()
         var counts = Counts()
         var unknown = false
-        // Only the app role: iOS asks for no notifications session until the extension ships (B2, ruling 2).
-        let body = Data(#"{"installation_id":"\#(installationId)","role":"\#(Self.role)"}"#.utf8)
+        var first: (endpoint: MatrixSessionExchangeEndpoint, installation: String, binding: SessionVaultBinding?)?
         while true {
             try fence.checkActive()
+            let authority = await lookup(serverName)
+            try fence.checkActive()
+            guard !Task.isCancelled else { throw .signedOut }
+            guard case let .advertised(endpoint) = authority, endpoint.serverName == serverName.lowercased() else {
+                if first != nil { throw .serviceUnavailable }
+                return .notOffered
+            }
+            let installation: String
+            let scope: SessionVaultBinding?
+            if let first {
+                // A new authority needs a new attempt. An uncertain admission stays bound to its original origin.
+                guard first.endpoint == endpoint else { throw .serviceUnavailable }
+                (installation, scope) = (first.installation, first.binding)
+            } else {
+                scope = binding?()
+                do {
+                    if let vault, let scope,
+                       try vault.pendingSignOuts().contains(where: { $0.target.issuer == scope.issuer }) {
+                        throw MatrixClientFailure.serviceUnavailable
+                    }
+                    installation = try installationId()
+                } catch let failure as MatrixClientFailure { throw failure } catch { throw .serviceUnavailable }
+                guard Self.validInstallationId(installation),
+                      (try? MatrixUserId(expectedUserId)) != nil,
+                      expectedUserId.hasSuffix(":" + endpoint.serverName) else { throw .invalidInput }
+                first = (endpoint, installation, scope)
+            }
+            let key = endpoint.url.absoluteString
+            // Only the app role (B2, ruling 2).
+            let body = Data(#"{"installation_id":"\#(installation)","role":"\#(Self.role)"}"#.utf8)
             // Before every submission, this attempt's first and each retry: a wait the endpoint asked for and
             // that is not over (this attempt's own excepted) means nothing is sent and no ID token is asked for.
             try admit(key, attempt: attempt, counts: &counts)
@@ -253,21 +261,20 @@ public struct MatrixSessionExchangeClient: Sendable {
             try fence.checkActive()
             // Again once the ID token arrived: another attempt may have kept a wait while this one was refreshing.
             try admit(key, attempt: attempt, counts: &counts)
-            try beforeSubmit?()
-            let submit: ExchangeHTTPTransport.Submit? = if let vault, let binding {
-                { (resume: () -> Void) throws(MatrixClientFailure) in
-                    do {
-                        try beforeSubmit?()
-                        try vault.submitExchange(attempt, binding: binding, endpoint: endpoint,
-                                                 installationId: installationId, fence: fence, resume: resume)
-                    } catch let failure as MatrixClientFailure { throw failure } catch { throw .serviceUnavailable }
-                }
-            } else { nil }
+            let submit: ExchangeHTTPTransport.Submit = { (resume: () throws(MatrixClientFailure) -> Void) throws(MatrixClientFailure) in
+                try fence.checkActive()
+                try beforeSubmit?()
+                guard let vault, let scope else { try resume(); return }
+                do {
+                    try vault.submitExchange(attempt, binding: scope, endpoint: endpoint,
+                                             installationId: installation, fence: fence, resume: resume)
+                } catch let failure as MatrixClientFailure { throw failure } catch { throw .serviceUnavailable }
+            }
             let answer = await ExchangeHTTPTransport(protocolClass: protocolClass, fence: fence)
                 .post(endpoint.url, bearer: idToken, body: body, submit: submit)
-            if let vault, binding != nil {
+            if let vault, scope != nil {
                 if case let .response(status, _, payload) = answer {
-                    let nonIssuing = [400, 401, 403, 404, 405, 409, 413, 415, 431].contains(status)
+                    let nonIssuing = [400, 401, 403, 404, 405, 409, 410, 413, 415, 422, 431].contains(status)
                     if status == 200, case let .session(issued) = endpoint.decodeSession(payload, expectedUserId: expectedUserId) {
                         vault.recordIssuedExchange(attempt, token: issued.accessToken)
                     } else if nonIssuing && !unknown {
@@ -283,7 +290,7 @@ public struct MatrixSessionExchangeClient: Sendable {
             // A completed `200` comes before the fence: if the attempt was abandoned meanwhile, the session it
             // carries is logged out here, never dropped.
             if case let .response(200, _, payload) = answer {
-                return try await session(from: payload, expectedUserId: expectedUserId,
+                return try await session(from: payload, endpoint: endpoint, expectedUserId: expectedUserId,
                                          shouldLogoutCancelled: shouldLogoutCancelled)
             }
             // A completed `403` too: the homeserver ended the member's access whether or not the attempt is still
@@ -405,7 +412,7 @@ public struct MatrixSessionExchangeClient: Sendable {
     /// logged out under the same reservation (its device, or every device of the account when unreadable), and
     /// is skipped when a sibling's session on that device owns the account; it is a `.protocolViolation` in
     /// every case, abandoned or not.
-    private func session(from payload: Data, expectedUserId: String,
+    private func session(from payload: Data, endpoint: MatrixSessionExchangeEndpoint, expectedUserId: String,
                          shouldLogoutCancelled: (_ deviceId: String?, _ accessToken: String) -> Bool) async throws(MatrixClientFailure)
         -> MatrixExchangeResult {
         let leftover: String?
@@ -444,7 +451,7 @@ public struct MatrixSessionExchangeClient: Sendable {
 /// One exchange request on its own ephemeral session: no redirect followed, no proxy, no cookies, cache
 /// or credential storage. A `3xx` is never followed: the bearer reaches only the advertised origin.
 final class ExchangeHTTPTransport: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    typealias Submit = @Sendable (() -> Void) throws(MatrixClientFailure) -> Void
+    typealias Submit = @Sendable (() throws(MatrixClientFailure) -> Void) throws(MatrixClientFailure) -> Void
 
     enum Answer: Sendable, Equatable {
         case refused(MatrixClientFailure)
@@ -516,7 +523,16 @@ final class ExchangeHTTPTransport: NSObject, URLSessionDataDelegate, @unchecked 
                 }
                 if cancelled { finish(.failure(.other), force: true) }
                 else if let submit {
-                    do throws(MatrixClientFailure) { try submit { task.resume() } }
+                    do throws(MatrixClientFailure) {
+                        try submit { () throws(MatrixClientFailure) in
+                            let started = self.lock.withLock {
+                                guard !self.done, !Task.isCancelled, self.fence?.isInvalidated != true else { return false }
+                                task.resume()
+                                return true
+                            }
+                            if !started { throw .signedOut }
+                        }
+                    }
                     catch { finish(.refused(error)) }
                 } else { task.resume() }
             }

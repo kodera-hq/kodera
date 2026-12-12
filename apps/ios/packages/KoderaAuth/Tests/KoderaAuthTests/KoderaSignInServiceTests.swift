@@ -1001,6 +1001,38 @@ extension KoderaSignInServiceTests {
         let events = await backend.events
         XCTAssertEqual(events, ["authorize", "refresh", "revoke-successor", "authorize"])
     }
+
+    func testCancellingQueuedBackgroundRenewalDoesNotWaitForOrStartARefresh() async throws {
+        let entered = expectation(description: "the first realm refresh is in flight")
+        let backend = RetirementRotationBackend(issuer: Self.issuer, entered: entered)
+        let service = KoderaSignInService(configuration: try configuration(), store: InMemoryTokenStore(), backend: backend)
+        _ = try await service.signIn(issuer: Self.issuer)
+        let first = Task { try await service.exchangeIDToken() }
+        await fulfillment(of: [entered], timeout: 2)
+
+        let cancelled = expectation(description: "queued renewal returns while the first refresh is held")
+        let renewal = Task {
+            defer { cancelled.fulfill() }
+            do { _ = try await service.exchangeIDToken(); return true }
+            catch { return false }
+        }
+        let deadline = ContinuousClock.now + .seconds(2)
+        while await service.queuedForRefresh == 0, ContinuousClock.now < deadline {
+            await Task.yield()
+        }
+        let queued = await service.queuedForRefresh
+        XCTAssertEqual(queued, 1)
+        renewal.cancel()
+        await fulfillment(of: [cancelled], timeout: 2)
+        let remaining = await service.queuedForRefresh
+        XCTAssertEqual(remaining, 0)
+        await backend.finishRefresh()
+        _ = try await first.value
+        let renewed = await renewal.value
+        let events = await backend.events
+        XCTAssertFalse(renewed)
+        XCTAssertEqual(events, ["authorize", "refresh"])
+    }
 }
 
 private actor RetirementRotationBackend: AuthorizationBackend {
@@ -1020,10 +1052,13 @@ private actor RetirementRotationBackend: AuthorizationBackend {
     }
 
     func freshAccessToken(grant: StoredGrant, forceRefresh: Bool) async throws(BackendFailure) -> FreshToken {
+        let first = !events.contains("refresh")
         events.append("refresh")
-        await withCheckedContinuation {
-            gate = $0
-            entered.fulfill()
+        if first {
+            await withCheckedContinuation {
+                gate = $0
+                entered.fulfill()
+            }
         }
         let successor = StoredGrant(issuer: issuer, archive: Data("successor".utf8), subject: "alice")
         return FreshToken(accessToken: "fixture-access", grant: successor, idToken: "fixture-id")

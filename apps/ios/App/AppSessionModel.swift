@@ -40,6 +40,7 @@ final class AppSessionModel: ObservableObject {
     private var signOutReplayFence: SessionFence?
     private var signingOut = false
     private var retiringRealm = false
+    private var realmOnlySignOutID: UUID?
     private var detachedGrant: DetachedRealmGrant?
     private var retirementRequesterBasis: CoreRequester?
     private static let explicitRetirementKey = "io.kodera.app.session.explicit_retirement"
@@ -506,7 +507,7 @@ final class AppSessionModel: ObservableObject {
 
     func signIn(issuer: String, organisationId: String? = nil, organisationSlug: String? = nil, prompt: AuthPrompt? = nil) {
         guard let service, !signingOut, phase == .signedOut else { return }
-        if let retiringIssuer = defaults.string(forKey: Self.explicitRetirementKey),
+        if realmOnlySignOutID == nil, let retiringIssuer = defaults.string(forKey: Self.explicitRetirementKey),
            let concrete = service as? KoderaSignInService {
             let previous = signOutTask
             signOutReplayFence?.invalidate()
@@ -1112,21 +1113,30 @@ final class AppSessionModel: ObservableObject {
             }
         } else {
             // A realm-only sign-out keeps the service's ordinary generation and revocation ordering.
-            if concrete != nil { defaults.removeObject(forKey: Self.explicitRetirementKey) }
+            // A cold launch still owes the realm wipe while this task owns the recovery marker.
+            let id = UUID()
+            if concrete != nil { realmOnlySignOutID = id }
             updateSignOutFinishing()
             let requester = needsRetirementOwner
                 ? configuration.coreApiOrigin.flatMap { try? requesterFactory($0, AppConfiguration.loopback, service) } : nil
             let context = channels.beginSignOut()
-            signingOut = false
             signOutTask = Task {
                 await departure?.value
                 await replayRetirement(issuer: session.issuer, requester: requester, fence: fence, detached: nil,
                                        liveService: service)
                 await revokePushWakeup(pushDeviceId, requester: requester)
                 requester?.invalidate()
+                signingOut = false
                 let serviceNotWiped: Bool
                 do throws(SessionNotWiped) { try await service.signOut(); serviceNotWiped = false }
                 catch { serviceNotWiped = true }
+                if realmOnlySignOutID == id {
+                    realmOnlySignOutID = nil
+                    if !serviceNotWiped && vaultWiped {
+                        defaults.removeObject(forKey: Self.explicitRetirementKey)
+                    }
+                }
+                updateSignOutFinishing()
                 if let context { channels.completeSignOut(context, notWiped: serviceNotWiped || !vaultWiped) }
             }
         }
@@ -1237,7 +1247,8 @@ final class AppSessionModel: ObservableObject {
     }
 
     func retrySignOut() {
-        guard signOutReplayTask == nil, !signingOut, !retiringRealm, phase != .signingIn else { return }
+        guard signOutReplayTask == nil, !signingOut, !retiringRealm, realmOnlySignOutID == nil,
+              phase != .signingIn else { return }
         let fence = SessionFence()
         signOutReplayFence = fence
         let parent = signInFence
@@ -1286,10 +1297,38 @@ final class AppSessionModel: ObservableObject {
     func signOutWorkspace() {
         guard !signingOut, let organisation = channels.loadedOrganisation,
               let profile = channels.loadedMemberProfile else { return }
-        let others = profile.organisations.filter { $0.id != organisation.id && !workspaceIsSignedOut($0.id) }
+        guard let issuer = vaultIssuer, let subject = vaultSubject else {
+            workspaceSignOutNotice = "session.workspace_sign_out_retry"
+            return
+        }
+        let others: [MemberOrganisation]
+        do {
+            others = try profile.organisations.filter {
+                guard $0.id != organisation.id else { return false }
+                return try !sessionVault.workspaceIsRetired(issuer: issuer, subject: subject, organisationId: $0.id)
+            }
+        } catch {
+            workspaceSignOutNotice = "session.workspace_sign_out_retry"
+            updateSignOutFinishing()
+            return
+        }
         guard !others.isEmpty else { signOut(); return }
-        guard let binding = vaultBinding(), let requester = core?.requester,
-              let parts = vaultBindingParts() else {
+        guard let requester = core?.requester, let parts = vaultBindingParts() else {
+            workspaceSignOutNotice = "session.workspace_sign_out_retry"
+            return
+        }
+        let known: [SessionVaultBinding]
+        do {
+            known = try sessionVault.knownWorkspaces(issuer: issuer).filter {
+                $0.deviceId == parts.deviceId && $0.account.userId == "@\(subject):\($0.account.serverName)"
+            }
+        } catch {
+            workspaceSignOutNotice = "session.workspace_sign_out_retry"
+            updateSignOutFinishing()
+            return
+        }
+        let selected = known.filter { $0.organisationId == organisation.id }
+        guard let binding = vaultBinding() ?? (selected.count == 1 ? selected.first : nil) else {
             workspaceSignOutNotice = "session.workspace_sign_out_retry"
             return
         }
@@ -1299,18 +1338,22 @@ final class AppSessionModel: ObservableObject {
             for other in others {
                 let result = await tenants.resolveTenant(organisationId: other.id)
                 guard !fence.isInvalidated else { return }
-                if case .unavailable = result {
-                    workspaceSignOutNotice = "session.workspace_sign_out_retry"
+                let servers: Set<String>
+                switch result {
+                case let .tenant(tenant):
+                    servers = [tenant.serverName(matrixDomain: parts.matrixDomain)]
+                case .unavailable:
+                    servers = Set(known.filter { $0.organisationId == other.id }.map(\.account.serverName))
+                case .none:
+                    let fallback = matrixSessionExchange.isEnabled ? nil : parts.binding(slug: other.slug)
+                    servers = Set([fallback?.account.serverName].compactMap { $0 })
+                }
+                if servers.contains(binding.account.serverName) {
+                    workspaceSignOutNotice = "session.workspace_sign_out_shared"
                     return
                 }
-                let shared: Bool
-                if case let .tenant(tenant) = result {
-                    shared = tenant.serverName(matrixDomain: parts.matrixDomain) == binding.account.serverName
-                } else {
-                    shared = !matrixSessionExchange.isEnabled && parts.binding(slug: other.slug)?.account == binding.account
-                }
-                if shared {
-                    workspaceSignOutNotice = "session.workspace_sign_out_shared"
+                if servers.isEmpty {
+                    workspaceSignOutNotice = "session.workspace_sign_out_retry"
                     return
                 }
             }
@@ -2209,6 +2252,12 @@ final class AppSessionModel: ObservableObject {
     }
 
     private func enter(_ session: Session, subject: String?) {
+        if defaults.string(forKey: Self.explicitRetirementKey) != nil {
+            // The realm service has committed the replacement grant after taking ownership of the old one.
+            realmOnlySignOutID = nil
+            defaults.removeObject(forKey: Self.explicitRetirementKey)
+            updateSignOutFinishing()
+        }
         // This install's vault is in use from now on: a cleared first-launch marker is never a reinstall.
         defaults.set(true, forKey: Self.vaultInstalledDefaultsKey)
         rotateSignInFence()

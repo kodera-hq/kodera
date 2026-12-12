@@ -3604,7 +3604,8 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             onSessionEstablished
         ):
             let epoch = authorityEpoch?()
-            let authorityChanged = lastAuthorityEpoch != nil && lastAuthorityEpoch != epoch
+            // A new transport cannot inherit a persisted credential's authority from a sibling.
+            let authorityChanged = lastAuthorityEpoch != epoch
             if authorityChanged {
                 dropCachedSession()
                 if case .some = homeserverSlug { homeserverResolved = false }
@@ -3800,15 +3801,18 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         existingOnly: Bool = false,
         _ operation: (_ origin: String, _ token: String, _ admission: MatrixAccountAdmission?) async throws -> T
     ) async throws(MatrixClientFailure) -> T {
+        let epoch = authorityEpoch?()
         let (origin, token, startAdmission, prepare) = try await resolveAuthenticatedContext(
             allowsSignInPrompt: allowsSignInPrompt, allowsInteractiveFallback: armed,
             prepareRestored: prepareRestored, renew: renew, existingOnly: existingOnly)
         // Again right before the bearer leaves: a `403`, or a marker write a relaunch could lose, may have
         // landed while the context was resolved.
+        guard epoch == authorityEpoch?() else { throw .serviceUnavailable }
         try ensureAdmissionHolds(startAdmission)
         do {
             if prepare, let restored = cachedSession, restored.accessToken == token {
                 try await prepareSession?(restored)
+                guard epoch == authorityEpoch?() else { throw MatrixClientFailure.serviceUnavailable }
                 if case let .ssoVault(_, _, _, _, _, _, onEstablished) = authStrategy {
                     onEstablished?(restored)
                 }
@@ -3842,6 +3846,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             let canRefresh: Bool
             if let current, let revalidateRecovery { canRefresh = try await revalidateRecovery(current) }
             else { canRefresh = true }
+            guard epoch == authorityEpoch?() else { throw .serviceUnavailable }
             try ensureAdmissionHolds(admission)
             let currentRemoved = current == nil || (startAdmission != nil
                 && (admission?.generation != startAdmission?.generation || admission?.wasEnded == true))
@@ -3886,7 +3891,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                     if let exchanged = try await exchangedSession(.refreshRefused, expectedSubject: expectedSubject,
                                                                   allowsSignInPrompt: allowsSignInPrompt, armed: armed,
                                                                   admission: admission, organisationId: organisationId,
-                                                                  vaultDeviceId: vaultDeviceId) {
+                                                                  vaultDeviceId: vaultDeviceId, replacing: current) {
                         recovered = exchanged
                     } else {
                         guard allowsSignInPrompt else { throw .unauthorized }

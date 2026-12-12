@@ -609,6 +609,56 @@ final class MatrixSessionExchangeTests: XCTestCase {
         XCTAssertEqual(exchangeRequests.count, 0)
     }
 
+    func testCoreWithdrawingTheEndpointDuringRetryAfterStopsBeforeTheNextIDToken() async throws {
+        let endpoint = try endpoint()
+        let withdrawn = EndedFlag(), sleeps = SleepLog(), tokens = FakeIDTokens()
+        let wiring = MatrixSessionExchangeWiring(isEnabled: true, interactiveFallbackAvailable: false,
+            sleep: { duration in sleeps.record(duration); withdrawn.set() })
+        guard let exchange = wiring.makeExchanger(
+            lookup: { _ in withdrawn.isSet ? .notAdvertised : .advertised(endpoint) },
+            installationId: { Self.installationId }, idTokens: tokens, fence: SessionFence(),
+            loopback: .refuse, protocolClass: ExchangeFixture.self) else { return XCTFail("exchange is enabled") }
+        ExchangeFixture.install([Self.json(429, retryAfter: 1), Self.json(200, Self.sessionJSON)])
+
+        let result = await run(exchange)
+        let issued = await tokens.issued
+        XCTAssertEqual(result, .failure(.serviceUnavailable))
+        XCTAssertEqual(sleeps.values, [.seconds(1)])
+        XCTAssertEqual(issued, 1)
+        XCTAssertEqual(exchangeRequests.map { $0.url }, [endpoint.url])
+    }
+
+    func testFirstGoneAndUnprocessableAnswersLeaveNoAdmissionToRetire() async throws {
+        let endpoint = try endpoint()
+        let binding = try SessionVaultBinding(issuer: "https://auth.kodera.test/realms/atelier",
+            account: VaultAccount(serverName: Self.server, userId: Self.userId),
+            organisationId: "00000000-0000-4000-8000-000000000001", deviceId: "fixture-device")
+        for status in [410, 422] {
+            let journal = SignOutIntentStore(key: InMemoryTokenStore(), sealed: InMemoryTokenStore())
+            let item = InMemoryTokenStore(), itemKey = InMemoryTokenStore()
+            let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+                item: { $0.hasPrefix("key-") ? itemKey : item }, wipeItems: {}, retirement: journal)
+            let installation = try vault.open(binding).installationId
+            let wiring = MatrixSessionExchangeWiring(isEnabled: true, interactiveFallbackAvailable: false)
+            guard let exchange = wiring.makeExchanger(lookup: { _ in .advertised(endpoint) },
+                installationId: { installation }, idTokens: FakeIDTokens(), fence: SessionFence(),
+                loopback: .refuse, protocolClass: ExchangeFixture.self, vault: vault, binding: { binding })
+            else { return XCTFail("exchange is enabled") }
+            ExchangeFixture.install([Self.json(status)])
+
+            let checks = OrderLog()
+            let request = MatrixExchangeRequest(reason: .noSession, serverName: Self.server, expectedUserId: Self.userId,
+                beforeSubmit: { checks.append("check") })
+            do { _ = try await exchange(request); XCTFail("HTTP \(status) must be refused") }
+            catch { XCTAssertEqual(error, .protocolViolation, "HTTP \(status)") }
+            XCTAssertEqual(checks.entries.count, 2, "one check before the ID token and one before submission")
+            XCTAssertEqual(exchangeRequests.count, 1, "HTTP \(status)")
+            XCTAssertTrue(try journal.read().admissions.isEmpty, "HTTP \(status)")
+            try vault.retireSessions(issuer: binding.issuer) {}
+            XCTAssertTrue(try vault.pendingSignOuts().isEmpty, "HTTP \(status)")
+        }
+    }
+
     func testA403ThatCompletedBeforeTheFenceClosedIsStillAccessEnded() async throws {
         guard #available(macOS 15.0, iOS 18.0, *) else { throw XCTSkip("task executors need macOS 15") }
         let fence = SessionFence()

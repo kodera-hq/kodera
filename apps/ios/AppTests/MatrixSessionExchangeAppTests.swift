@@ -2283,11 +2283,19 @@ final class WipeRefusingTokenStore: TokenStore, @unchecked Sendable {
     let inner = InMemoryTokenStore()
     private let lock = NSLock()
     private var refusing = false
+    private var refusingRead = false
     var refusesWipe: Bool {
         get { lock.withLock { refusing } }
         set { lock.withLock { refusing = newValue } }
     }
-    func load() throws(TokenStoreFailure) -> Data? { try inner.load() }
+    var refusesRead: Bool {
+        get { lock.withLock { refusingRead } }
+        set { lock.withLock { refusingRead = newValue } }
+    }
+    func load() throws(TokenStoreFailure) -> Data? {
+        if refusesRead { throw .keychain(errSecInteractionNotAllowed) }
+        return try inner.load()
+    }
     func save(_ data: Data) throws(TokenStoreFailure) { try inner.save(data) }
     private var wipeCount = 0
     /// Deletions that went through.
@@ -2340,6 +2348,7 @@ final class ExchangeAppScenario: @unchecked Sendable {
     private var _revoked = false
     private var _refuseBackfill = false
     private var _tenantsStatus: Int?
+    private var _tenantsOffline = false
     private var _retirementOffline = false
     private var _advertises = true
     private var _issueDistinctTokens = false
@@ -2409,6 +2418,10 @@ final class ExchangeAppScenario: @unchecked Sendable {
     /// Core's tenants answer from now on (initially `options.tenantsStatus`).
     var tenantsStatus: Int { lock.withLock { _tenantsStatus ?? options.tenantsStatus } }
     func setTenantsStatus(_ status: Int) { lock.withLock { _tenantsStatus = status } }
+    var tenantsOffline: Bool {
+        get { lock.withLock { _tenantsOffline } }
+        set { lock.withLock { _tenantsOffline = newValue } }
+    }
     /// The next workspace read answers `503`.
     func failNextWorkspaceRead() { lock.withLock { _failWorkspaceRead = true } }
     func takeWorkspaceFailure() -> Bool { lock.withLock { defer { _failWorkspaceRead = false }; return _failWorkspaceRead } }
@@ -2488,6 +2501,10 @@ final class ExchangeAppProtocol: URLProtocol, @unchecked Sendable {
         let host = url.host ?? ""
         let bearer = request.value(forHTTPHeaderField: "Authorization")
         scenario.record(path, host: host)
+        if path.hasSuffix("/tenants"), scenario.tenantsOffline {
+            client?.urlProtocol(self, didFailWithError: URLError(.notConnectedToInternet))
+            return
+        }
         if path.hasPrefix("/_matrix/") { scenario.recordMatrix(host: host, bearer: bearer) }
         let server = scenario.server
         // Each homeserver's own room; Core requests never use it.

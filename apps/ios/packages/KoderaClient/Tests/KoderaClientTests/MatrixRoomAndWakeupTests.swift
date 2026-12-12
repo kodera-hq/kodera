@@ -34,6 +34,49 @@ final class MatrixRoomAndWakeupTests: XCTestCase {
             }
     }
 
+    func testRefusedRefreshCannotReplaceAnExchangedSessionWithADifferentDevice() async throws {
+        let server = "atelier.kodera.io", subject = "alice"
+        let original = try PersistedMatrixSession(homeserverOrigin: "https://\(server)", serverName: server,
+            userId: "@\(subject):\(server)", deviceId: "KDRABCDEFGHIJKLMNOPQRSTUVWXYZ",
+            accessToken: "fixture-original", refreshToken: "fixture-refresh")
+        let replacement = try PersistedMatrixSession(homeserverOrigin: original.homeserverOrigin, serverName: server,
+            userId: original.userId, deviceId: "KDRZYXWVUTSRQPONMLKJIHGFEDCBA",
+            accessToken: "fixture-replacement", refreshToken: "fixture-replacement-refresh")
+        let bytes = VaultBytesBox(), exchanged = CounterBox(), ready = CounterBox()
+        let originalBytes = try original.encodeVaultData()
+        bytes.save(originalBytes)
+        let client = MatrixRoomClient(coreRequester: try makeRequester(), loopback: .refuse,
+                                      protocolClass: URLProtocolFixture.self)
+        let transport = MatrixChannelConversationTransport(
+            roomClient: client, organisationId: Self.orgId, organisationSlug: "atelier", matrixDomain: "kodera.io",
+            vaultDeviceId: Self.deviceId, initialExpectedSubject: subject, expectedSubjectProvider: { subject },
+            ssoAuthorizer: { _ throws(MatrixClientFailure) -> MatrixSsoTokenGrant in throw .identityUnavailable },
+            loadVault: { _, _ in bytes.load() },
+            saveVault: { _, _, data, _, _ in bytes.save(data); return true },
+            onSessionEstablished: { if $0.deviceId == replacement.deviceId { ready.increment() } },
+            sessionExchanger: { request in
+                if request.reason == .refreshRefused { exchanged.increment() }
+                return .session(replacement)
+            },
+            interactiveFallbackAvailable: false)
+        URLProtocolFixture.install(sequence: [
+            .body(status: 401, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
+            .body(status: 401, headers: Self.jsonHeaders, chunks: [Data(#"{"errcode":"M_UNKNOWN_TOKEN"}"#.utf8)]),
+            .body(status: 200, headers: Self.jsonHeaders, chunks: [Data("{}".utf8)]),
+        ])
+
+        do {
+            _ = try await transport.syncWorkspace()
+            XCTFail("the replacement cannot change devices")
+        } catch { XCTAssertEqual(error, .protocolViolation) }
+        XCTAssertEqual(exchanged.value, 1)
+        XCTAssertEqual(ready.value, 0)
+        XCTAssertEqual(bytes.load(), originalBytes)
+        XCTAssertEqual(URLProtocolFixture.requests.map { $0.url?.lastPathComponent }, ["sync", "refresh", "logout"])
+        XCTAssertEqual(URLProtocolFixture.requests.last?.value(forHTTPHeaderField: "Authorization"),
+                       "Bearer fixture-replacement")
+    }
+
     func testSharedRoomIdsResolveJoinAndSyncWithoutChangingWireValues() async throws {
         let requester = try makeRequester()
         let client = MatrixRoomClient(coreRequester: requester, loopback: .refuse, protocolClass: URLProtocolFixture.self)

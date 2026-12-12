@@ -381,6 +381,7 @@ private struct FileFixtureStore: TokenStore {
 private final class FaultStore: TokenStore, @unchecked Sendable {
     private var data: Data?
     var failRead = false, failWrite = false, failDelete = false
+    var onNextSave: (() -> Void)?
     init(_ data: Data? = nil) { self.data = data }
     func load() throws(TokenStoreFailure) -> Data? {
         guard !failRead else { throw .keychain(errSecInteractionNotAllowed) }
@@ -389,6 +390,9 @@ private final class FaultStore: TokenStore, @unchecked Sendable {
     func save(_ data: Data) throws(TokenStoreFailure) {
         guard !failWrite else { throw .keychain(errSecInteractionNotAllowed) }
         self.data = data
+        let hook = onNextSave
+        onNextSave = nil
+        hook?()
     }
     func wipe() throws(TokenStoreFailure) {
         guard !failDelete else { throw .keychain(errSecInteractionNotAllowed) }
@@ -397,6 +401,67 @@ private final class FaultStore: TokenStore, @unchecked Sendable {
 }
 
 extension KeychainSessionVaultTests {
+    func testFenceClosedDuringAdmissionSaveRollsBackBeforeResume() throws {
+        let scope = try binding()
+        let fence = SessionFence()
+        let journalBytes = FaultStore()
+        let journal = SignOutIntentStore(key: InMemoryTokenStore(), sealed: journalBytes)
+        let entry = InMemoryTokenStore(), key = InMemoryTokenStore()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+            item: { $0.hasPrefix("key-") ? key : entry }, wipeItems: {}, retirement: journal)
+        let installation = try vault.open(scope).installationId
+        let endpoint = try XCTUnwrap(MatrixSessionExchangeEndpoint.validate(
+            "https://\(scope.account.serverName)/_kodera/matrix/session", serverName: scope.account.serverName))
+        journalBytes.onNextSave = fence.invalidate
+
+        XCTAssertThrowsError(try vault.submitExchange(UUID(), binding: scope, endpoint: endpoint,
+                                                       installationId: installation, fence: fence) {
+            XCTFail("the cancelled exchange must never resume")
+        }) {
+            XCTAssertEqual($0 as? MatrixClientFailure, .signedOut)
+        }
+        XCTAssertTrue(try journal.read().admissions.isEmpty)
+        try vault.retireSessions(issuer: scope.issuer) {}
+        XCTAssertTrue(try vault.pendingSignOuts().isEmpty)
+    }
+
+    func testColdIssuerRetirementKeepsTheLegacyBindingUntilBothItemsAreWiped() throws {
+        let scope = try binding()
+        let oldKey = Data(repeating: 3, count: 32)
+        let old = try Kdv1SessionVaultCodec.seal(organisationId: scope.organisationId, deviceId: scope.deviceId,
+            keyData: oldKey, plaintext: payload(scope))
+        let legacy = FaultStore(old), legacyKey = FaultStore(oldKey)
+        let entry = FaultStore(), entryKey = FaultStore()
+        let journal = SignOutIntentStore(key: InMemoryTokenStore(), sealed: InMemoryTokenStore())
+        func launch() -> KeychainSessionVault {
+            KeychainSessionVault(keyStore: legacyKey, sealedStore: legacy,
+                item: { $0.hasPrefix("key-") ? entryKey : entry }, wipeItems: {}, retirement: journal)
+        }
+        let original = launch()
+        try original.rememberWorkspace(scope, fence: SessionFence())
+        entry.failDelete = true
+        XCTAssertThrowsError(try original.retireSessions(issuer: scope.issuer) {})
+        XCTAssertEqual(try original.pendingSignOuts().map(\.accessToken), ["fixture-access"])
+        XCTAssertEqual(try original.knownWorkspaces(issuer: scope.issuer).map(\.organisationId), [scope.organisationId])
+        XCTAssertEqual(try legacy.load(), old)
+        XCTAssertEqual(try legacyKey.load(), oldKey)
+
+        entry.failDelete = false
+        legacyKey.failDelete = true
+        let interruptedAgain = launch()
+        XCTAssertThrowsError(try interruptedAgain.retireSessions(issuer: scope.issuer) {})
+        XCTAssertNil(try legacy.load())
+        XCTAssertEqual(try interruptedAgain.knownWorkspaces(issuer: scope.issuer).map(\.organisationId), [scope.organisationId])
+
+        legacyKey.failDelete = false
+        let relaunched = launch()
+        try relaunched.retireSessions(issuer: scope.issuer) {}
+        XCTAssertNil(try legacy.load())
+        XCTAssertNil(try legacyKey.load())
+        XCTAssertTrue(try relaunched.knownWorkspaces(issuer: scope.issuer).isEmpty)
+        XCTAssertEqual(try relaunched.pendingSignOuts().map(\.accessToken), ["fixture-access"])
+    }
+
     func testRetirementSkipsACorruptRowAndKeepsANonmatchingLegacySlot() throws {
         let a = try binding()
         let b = try binding(a.issuer, "b.example.test", org: "00000000-0000-4000-8000-000000000002")

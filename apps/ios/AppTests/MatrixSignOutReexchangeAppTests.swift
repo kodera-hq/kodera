@@ -1,8 +1,8 @@
 import Foundation
 import XCTest
-import KoderaAuth
 import KoderaDomain
 @testable import Kodera
+@testable import KoderaAuth
 @testable import KoderaClient
 
 @MainActor
@@ -122,6 +122,34 @@ final class MatrixSignOutReexchangeAppTests: XCTestCase {
             organisationId: organisationId, deviceId: "ios-test-device")
     }
 
+    func testColdLaunchFinishesRealmOnlySignOutInterruptedAsTheSignedOutScreenAppears() async throws {
+        let wiring = wiring(clock: IO3Clock())
+        let active = try await MatrixExchangeAppFixture.open(self, wiring, .init(exchangeURL: .absent))
+        try await MatrixExchangeAppFixture.wait("the workspace has no messaging sign-in") {
+            active.model.workspaceMessages == .failed(.unauthorized)
+        }
+        let originalDefaults = try XCTUnwrap(UserDefaults(suiteName: active.defaultsName))
+        let coldName = "realm-retirement-\(UUID().uuidString)"
+        let coldDefaults = try XCTUnwrap(UserDefaults(suiteName: coldName))
+        let coldStore = WipeRefusingTokenStore()
+        active.model.signOut()
+        XCTAssertEqual(active.model.phase, .signedOut)
+        // Snapshot immediately, before the queued sign-out can call the realm service.
+        try coldStore.save(XCTUnwrap(active.grants.load()))
+        coldDefaults.setPersistentDomain(try XCTUnwrap(originalDefaults.persistentDomain(forName: active.defaultsName)),
+                                         forName: coldName)
+        await active.model.signOutTask?.value
+        XCTAssertFalse(active.model.signOutFinishing)
+
+        let relaunched = try await MatrixExchangeAppFixture.open(self, wiring, defaultsName: coldName,
+            launchOnly: true, marksFirstLaunch: false, oidcStore: coldStore)
+        let revocations = await relaunched.backend.revocations
+        XCTAssertEqual(relaunched.model.phase, .signedOut)
+        XCTAssertNil(try coldStore.load())
+        XCTAssertEqual(revocations, 1)
+        XCTAssertFalse(relaunched.model.signOutFinishing)
+    }
+
     func testOfflineSignOutFinishesLocallyAndRetryEndsTheDeviceAndPusher() async throws {
         let harness = try await MatrixExchangeAppFixture.open(self, wiring(clock: IO3Clock()), pusher: pusher()) {
             $0.retirementOffline = true
@@ -231,15 +259,100 @@ final class MatrixSignOutReexchangeAppTests: XCTestCase {
         let harness = try await MatrixExchangeAppFixture.open(self, wiring(clock: IO3Clock()))
         try await MatrixExchangeAppFixture.wait("ready without a pusher") { harness.model.workspaceMessages == .synced }
         XCTAssertFalse(harness.scenario.paths.contains("/_matrix/client/v3/pushers/set"))
-        let count = harness.scenario.syncBearers.count
-        harness.scenario.advertises = false
+        let bearers = harness.scenario.bearers
         harness.model.handleScenePhase(.background)
+        harness.scenario.advertises = false
         harness.model.handleScenePhase(.active)
         try await MatrixExchangeAppFixture.wait("current Core advertisement withheld") {
             harness.model.workspaceMessages == .failed(.serviceUnavailable)
         }
-        XCTAssertEqual(harness.scenario.syncBearers.count, count)
+        guard case let .loaded(snapshot) = harness.model.workspace else { return XCTFail("workspace shell stays") }
+        let channel = try XCTUnwrap(snapshot.categories.first?.channels.first)
+        harness.model.openChannel(channel, organisationId: snapshot.organisationId)
+        let conversation = try XCTUnwrap(harness.model.activeConversation)
+        conversation.startSyncLoop()
+        try await MatrixExchangeAppFixture.wait("new channel rejects stored sign-in") { conversation.loadFailed }
+        harness.model.closeChannel()
+        await conversation.waitUntilIdle()
+        XCTAssertEqual(harness.scenario.bearers, bearers)
         XCTAssertEqual(harness.scenario.exchangeBodies.count, 1)
+    }
+
+    private func openBothWorkspaces(vault: KeychainSessionVault? = nil) async throws -> MatrixExchangeAppFixture.Harness {
+        let first = MatrixExchangeAppFixture.orgId
+        let harness = try await MatrixExchangeAppFixture.open(self, wiring(clock: IO3Clock()),
+            .init(secondOrganisationId: secondOrg, secondTenantSlug: "annexe"), vault: vault, organisationId: first)
+        try await MatrixExchangeAppFixture.wait("first workspace ready") { harness.model.workspaceMessages == .synced }
+        harness.model.selectOrganisation(id: secondOrg)
+        try await MatrixExchangeAppFixture.wait("sibling workspace ready") {
+            harness.scenario.syncBearers.contains("Bearer mat_annexe")
+        }
+        harness.model.selectOrganisation(id: first)
+        try await MatrixExchangeAppFixture.wait("first workspace ready again") {
+            harness.model.presentationWorkspace?.organisationId == first && harness.model.workspaceMessages == .synced
+        }
+        return harness
+    }
+
+    func testUnreadableRetirementJournalDoesNotSignOutEitherWorkspaceOrTheRealm() async throws {
+        let journalBytes = WipeRefusingTokenStore()
+        let journal = SignOutIntentStore(key: InMemoryTokenStore(), sealed: journalBytes)
+        let realm = InMemoryTokenStore(), realmKey = InMemoryTokenStore()
+        let vault = KeychainSessionVault(keyStore: InMemoryTokenStore(), sealedStore: InMemoryTokenStore(),
+            item: { $0.hasPrefix("key-") ? realmKey : realm }, wipeItems: {}, retirement: journal)
+        let harness = try await openBothWorkspaces(vault: vault)
+        let phase = harness.model.phase
+        journalBytes.refusesRead = true
+        harness.model.signOutWorkspace()
+        XCTAssertEqual(harness.model.workspaceSignOutNotice, "session.workspace_sign_out_retry")
+        XCTAssertNil(harness.model.signOutTask)
+        XCTAssertEqual(harness.model.phase, phase)
+        journalBytes.refusesRead = false
+        XCTAssertNotNil(try harness.grants.load())
+        XCTAssertNotNil(try vault.existingSession(binding("atelier")))
+        XCTAssertNotNil(try vault.existingSession(binding("annexe", organisationId: secondOrg)))
+        let revocations = await harness.backend.revocations
+        XCTAssertEqual(revocations, 0)
+    }
+
+    func testOfflineWorkspaceRetirementUsesPersistedSiblingAuthorityAndReplaysOnReconnect() async throws {
+        let harness = try await openBothWorkspaces()
+        guard case let .loaded(snapshot) = harness.model.workspace else { return XCTFail("workspace shell stays") }
+        let channel = try XCTUnwrap(snapshot.categories.first?.channels.first)
+        harness.model.openChannel(channel, organisationId: snapshot.organisationId)
+        let closedConversation = try XCTUnwrap(harness.model.activeConversation)
+        harness.scenario.signOutStatus = 204
+        harness.scenario.tenantsOffline = true
+        harness.scenario.retirementOffline = true
+        harness.model.signOutWorkspace()
+        try await MatrixExchangeAppFixture.wait("offline workspace retirement closes its channel") {
+            harness.model.activeConversation == nil && harness.model.signOutFinishing
+        }
+        XCTAssertTrue(closedConversation.fence.isInvalidated)
+        await closedConversation.waitUntilIdle()
+        let selected = try binding("atelier"), sibling = try binding("annexe", organisationId: secondOrg)
+        XCTAssertTrue(try harness.vault.workspaceIsRetired(issuer: selected.issuer,
+            subject: MatrixExchangeAppFixture.subject, organisationId: selected.organisationId))
+        XCTAssertNil(try harness.vault.existingSession(selected))
+        XCTAssertEqual(try harness.vault.pendingSignOuts().map(\.organisationId), [selected.organisationId])
+        XCTAssertEqual(try harness.vault.existingSession(sibling)?.accessToken, "mat_annexe")
+        harness.model.openChannel(channel, organisationId: snapshot.organisationId)
+        XCTAssertNil(harness.model.activeConversation)
+        XCTAssertTrue(harness.scenario.signOutBearers.isEmpty)
+        if case .signedIn = harness.model.phase {} else { XCTFail("the realm still serves the sibling workspace") }
+
+        harness.scenario.tenantsOffline = false
+        harness.scenario.retirementOffline = false
+        try await MatrixExchangeAppFixture.wait("the pending sign-out finishes on reconnect") {
+            if !harness.model.signOutFinishing { return true }
+            harness.model.retrySignOut()
+            return false
+        }
+        try await MatrixExchangeAppFixture.wait("the sibling workspace is selected") {
+            harness.model.presentationWorkspace?.organisationId == secondOrg
+        }
+        XCTAssertEqual(harness.scenario.signOutBearers.count, 1)
+        XCTAssertEqual(try harness.vault.existingSession(sibling)?.accessToken, "mat_annexe")
     }
 
     func testWorkspaceRetirementPreservesTheSiblingAndAnUnopenedSlotIsSkipped() async throws {

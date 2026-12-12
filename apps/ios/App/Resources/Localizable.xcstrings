@@ -1094,13 +1094,13 @@
         "en": {
           "stringUnit": {
             "state": "translated",
-            "value": "This workspace shares its sign-in with another. Choose “Sign out of all workspaces” to leave both."
+            "value": "This workspace shares its sign-in with another. To sign out of all workspaces, choose “Sign out of all workspaces”."
           }
         },
         "fr": {
           "stringUnit": {
             "state": "translated",
-            "value": "Cet espace partage sa connexion avec un autre. Choisissez « Vous déconnecter de tous les espaces » pour quitter les deux."
+            "value": "Cet espace partage sa connexion avec un autre. Pour vous déconnecter de tous les espaces, choisissez « Vous déconnecter de tous les espaces »."
           }
         }
       }

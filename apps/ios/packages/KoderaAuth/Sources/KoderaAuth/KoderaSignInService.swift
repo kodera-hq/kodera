@@ -355,7 +355,7 @@ public actor KoderaSignInService: SignInService {
 
     fileprivate func refreshDetached(_ owner: UInt64, subject: String?, force: Bool)
         async throws(AccessTokenFailure) -> FreshToken {
-        await acquire()
+        guard await acquire(within: nil) else { throw .unavailable }
         defer { release() }
         guard let retired = retiringGrants[owner],
               subject == nil || backend.authenticatedSubject(for: retired.grant) == subject else { throw .signedOut }
@@ -375,7 +375,7 @@ public actor KoderaSignInService: SignInService {
     fileprivate func revokeDetached(_ owner: UInt64) async {
         // Wait for the refresh slot before taking the grant. In-flight live or detached refreshes can
         // finish rotating it, and revocation always receives that successor.
-        await acquire()
+        _ = await acquire(within: nil, cancellable: false)
         let retired = retiringGrants.removeValue(forKey: owner)
         let task = retired.map { revoke($0.grant, $0.admitted) }
         release()
@@ -383,7 +383,7 @@ public actor KoderaSignInService: SignInService {
     }
 
     private func refreshed(forceRefresh: Bool, owner: UInt64? = nil) async throws(AccessTokenFailure) -> (FreshToken, UInt64) {
-        await acquire()
+        guard await acquire(within: nil) else { throw .unavailable }
         defer { release() }
         guard let grant, owner == nil || owner == generation else { throw .signedOut }
         let started = generation
@@ -512,13 +512,10 @@ public actor KoderaSignInService: SignInService {
     /// For tests: sign-ins waiting for a revocation before they open the browser.
     private(set) var awaitingRevocation = 0
 
-    private func acquire() async {
-        _ = await acquire(within: nil)
-    }
-
     /// True once the caller holds the slot. With a limit, false when it elapsed first; the caller then
-    /// does not hold the slot and must not release it.
-    private func acquire(within limit: Duration?) async -> Bool {
+    /// does not hold the slot and must not release it. Detached revocation must still run after cancellation.
+    private func acquire(within limit: Duration?, cancellable: Bool = true) async -> Bool {
+        guard !cancellable || !Task.isCancelled else { return false }
         guard refreshing else {
             refreshing = true
             return true
@@ -531,7 +528,17 @@ public actor KoderaSignInService: SignInService {
                 await self?.expire(id)
             }
         }
-        return await withCheckedContinuation { waiters.append(Waiter(id: id, continuation: $0)) }
+        let held = await withTaskCancellationHandler {
+            await withCheckedContinuation { waiters.append(Waiter(id: id, continuation: $0)) }
+        } onCancel: {
+            if cancellable { Task { await self.expire(id) } }
+        }
+        // The previous holder may have handed off the slot before the cancellation reached this actor.
+        if held, cancellable, Task.isCancelled {
+            release()
+            return false
+        }
+        return held
     }
 
     private func expire(_ id: UInt64) {
