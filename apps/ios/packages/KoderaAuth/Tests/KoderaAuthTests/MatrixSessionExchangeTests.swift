@@ -488,6 +488,23 @@ final class MatrixSessionExchangeTests: XCTestCase {
         XCTAssertEqual(ExchangeFixture.requests.last?.value(forHTTPHeaderField: "Authorization"), "Bearer mat_1")
     }
 
+    func testA403ThatCompletedBeforeTheFenceClosedIsStillAccessEnded() async throws {
+        guard #available(macOS 15.0, iOS 18.0, *) else { throw XCTSkip("task executors need macOS 15") }
+        let fence = SessionFence()
+        let executor = FenceClosingExecutor()
+        // The `403` arrives whole; the channel closes on the very step that resumes the exchange with it.
+        ExchangeFixture.install([.prefaced({ executor.arm(fence) }, Self.json(403))])
+        guard let exchanger = try exchanger(FakeIDTokens(), fence: fence) else { return XCTFail() }
+        let request = Self.request
+        let observed: Result<MatrixExchangeResult, MatrixClientFailure> = await withTaskExecutorPreference(executor) {
+            do throws(MatrixClientFailure) { return .success(try await exchanger(request)) } catch { return .failure(error) }
+        }
+        XCTAssertTrue(fence.isInvalidated)
+        XCTAssertEqual(executor.closings, 1)
+        XCTAssertEqual(observed, .failure(.accessEnded), "the homeserver's answer, not a sign-out")
+        XCTAssertEqual(exchangeRequests.count, 1)
+    }
+
     func testAccessEndedRemovesOnlyThatHomeserversSessionAndKeepsTheRealmGrant() throws {
         let issuer = "https://auth.kodera.test/realms/atelier"
         func binding(_ server: String) throws -> SessionVaultBinding {
@@ -642,6 +659,28 @@ private actor IDTokenBackend: AuthorizationBackend {
 }
 
 /// The wiring's clock, in seconds; sleeps move it forward.
+/// Runs every job on the global queue; once armed, the next job first closes the armed fence.
+@available(macOS 15.0, iOS 18.0, *)
+private final class FenceClosingExecutor: TaskExecutor, @unchecked Sendable {
+    private let lock = NSLock()
+    private var armed: SessionFence?
+    private var closed = 0
+    var closings: Int { lock.withLock { closed } }
+    func arm(_ fence: SessionFence) { lock.withLock { armed = fence } }
+    func enqueue(_ job: consuming ExecutorJob) {
+        let unowned = UnownedJob(job)
+        let fence: SessionFence? = lock.withLock {
+            defer { armed = nil }
+            if armed != nil { closed += 1 }
+            return armed
+        }
+        DispatchQueue.global().async {
+            fence?.invalidate()
+            unowned.runSynchronously(on: self.asUnownedTaskExecutor())
+        }
+    }
+}
+
 private final class UncheckedLoad: @unchecked Sendable {
     let protocolLoad: URLProtocol
     init(_ load: URLProtocol) { protocolLoad = load }
@@ -692,6 +731,8 @@ final class ExchangeFixture: URLProtocol, @unchecked Sendable {
                    after: @Sendable () -> Void = {})
         /// `response`, once `released` is signalled (at most 5 s later).
         indirect case gated(DispatchSemaphore, Response)
+        /// Runs `first` as the request arrives, then answers `response`.
+        indirect case prefaced(@Sendable () -> Void, Response)
     }
     private static let lock = NSLock()
     private nonisolated(unsafe) static var responses: [Response] = []
@@ -765,6 +806,9 @@ final class ExchangeFixture: URLProtocol, @unchecked Sendable {
                 _ = released.wait(timeout: .now() + 5)
                 (load.protocolLoad as? ExchangeFixture)?.deliver(response, url: url)
             }
+        case let .prefaced(first, response):
+            first()
+            deliver(response, url: url)
         }
     }
 
@@ -822,8 +866,8 @@ extension MatrixSessionExchangeTests {
                 forgetVault: { _, _ in accounts.end(key) { _ in false } },
                 admitAccount: { tapped in accounts.admission(key, memberTapped: tapped) { _ in true } },
                 admissionCurrent: { accounts.isCurrent(key, $0) },
-                onAccountRecovered: { accounts.recovered(key, admission: $0) },
-                recoverySuperseded: { accounts.wasSupersededByRecovery(key, admission: $0) })
+                onAccountRecovered: { accounts.recovered(key, admission: $0, deviceId: $1) },
+                recoverySuperseded: { accounts.wasSupersededByRecovery(key, admission: $0, deviceId: $1) })
         }
         let first = try racer("mat_first"), second = try racer("mat_second")
         func tappedSync(_ transport: MatrixChannelConversationTransport) -> Task<MatrixClientFailure?, Never> {

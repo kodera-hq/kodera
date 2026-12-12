@@ -5,6 +5,7 @@ import XCTest
 /// The shared record of homeserver accounts whose access ended: generations, the persisted pending removals
 /// (failing closed whenever they cannot be read or written) and issuer-scoped sign-out.
 final class MatrixAccessEndedAccountsTests: XCTestCase {
+    private static let device = "KDRABCDEFGHIJKLMNOPQRSTUVWXYZ"
     private let issuerA = "https://auth.kodera.test/realms/a"
     private let issuerB = "https://auth.kodera.test/realms/ab"
 
@@ -34,22 +35,22 @@ final class MatrixAccessEndedAccountsTests: XCTestCase {
         accounts.end(account) { _ in true }
         XCTAssertEqual(accounts.state(account), .ended)
         XCTAssertFalse(accounts.isCurrent(account, untapped))
-        XCTAssertNil(accounts.recovered(account, admission: untapped))
+        XCTAssertNil(accounts.recovered(account, admission: untapped, deviceId: Self.device))
         XCTAssertEqual(accounts.state(account), .ended)
         XCTAssertNil(accounts.admission(account, memberTapped: false) { _ in true })
 
         // A tap is admitted; a second `403` while it is in flight keeps the account ended.
         let tapped = try XCTUnwrap(accounts.admission(account, memberTapped: true) { _ in true })
         accounts.record(account, removed: true)
-        XCTAssertNil(accounts.recovered(account, admission: tapped))
+        XCTAssertNil(accounts.recovered(account, admission: tapped, deviceId: Self.device))
         XCTAssertEqual(accounts.state(account), .ended)
 
         // Only a tap that still holds recovers it, and an untapped admission never does.
         let again = try XCTUnwrap(accounts.admission(account, memberTapped: true) { _ in true })
         XCTAssertTrue(accounts.isCurrent(account, again))
         XCTAssertNil(accounts.recovered(account, admission: MatrixAccountAdmission(generation: again.generation,
-                                                                                     memberTapped: false)))
-        XCTAssertNotNil(accounts.recovered(account, admission: again))
+                                                                                     memberTapped: false), deviceId: Self.device))
+        XCTAssertNotNil(accounts.recovered(account, admission: again, deviceId: Self.device))
         XCTAssertNil(accounts.state(account))
         XCTAssertFalse(accounts.isCurrent(account, again))
     }
@@ -59,7 +60,7 @@ final class MatrixAccessEndedAccountsTests: XCTestCase {
         let account = key(issuerA)
         let tapped = try XCTUnwrap(accounts.admission(account, memberTapped: true) { _ in true })
         accounts.end(account) { _ in false }
-        XCTAssertNil(accounts.recovered(account, admission: tapped))
+        XCTAssertNil(accounts.recovered(account, admission: tapped, deviceId: Self.device))
         XCTAssertEqual(accounts.state(account), .removalPending)
     }
 
@@ -280,7 +281,7 @@ final class MatrixAccessEndedAccountsTests: XCTestCase {
             retryGeneration = generation
             let tappedB = accounts.admission(account, memberTapped: true) { _ in true }
             XCTAssertNotNil(tappedB)
-            if let tappedB { XCTAssertNotNil(accounts.recovered(account, admission: tappedB)) }
+            if let tappedB { XCTAssertNotNil(accounts.recovered(account, admission: tappedB, deviceId: Self.device)) }
             XCTAssertFalse(accounts.end(account) { _ in false })
             return true
         }
@@ -301,7 +302,7 @@ final class MatrixAccessEndedAccountsTests: XCTestCase {
             XCTAssertTrue(accounts.isPendingRemoval(account, generation: generationA))
             let tappedB = accounts.admission(account, memberTapped: true) { _ in true }
             XCTAssertNotNil(tappedB)
-            if let tappedB { XCTAssertNotNil(accounts.recovered(account, admission: tappedB)) }
+            if let tappedB { XCTAssertNotNil(accounts.recovered(account, admission: tappedB, deviceId: Self.device)) }
             XCTAssertFalse(accounts.end(account) { generationB in
                 newerGeneration = generationB
                 return false
@@ -336,7 +337,7 @@ final class MatrixAccessEndedAccountsTests: XCTestCase {
             XCTAssertEqual(sibling?.wasEnded, true)
             XCTAssertNil(row)
             row = "new"
-            if let sibling { XCTAssertNotNil(accounts.recovered(account, admission: sibling)) }
+            if let sibling { XCTAssertNotNil(accounts.recovered(account, admission: sibling, deviceId: Self.device)) }
             return vaultRemove(generation)
         }
         XCTAssertNil(retry1)
@@ -475,7 +476,7 @@ final class MatrixAccessEndedAccountsTests: XCTestCase {
         accounts.record(other, removed: false)
         XCTAssertFalse(accounts.isPersisted)
 
-        XCTAssertNil(accounts.recovered(ended, admission: tapped), "a relaunch could lose a `403` recorded meanwhile")
+        XCTAssertNil(accounts.recovered(ended, admission: tapped, deviceId: Self.device), "a relaunch could lose a `403` recorded meanwhile")
         XCTAssertEqual(accounts.state(ended), .ended)
         // The ended row is removable at its ended generation; the clear account's at its admission's generation.
         XCTAssertEqual(accounts.unkeptWriteGeneration(ended, admission: tapped), tapped.generation)
@@ -494,15 +495,49 @@ final class MatrixAccessEndedAccountsTests: XCTestCase {
         XCTAssertTrue(accounts.isPersisted)
         XCTAssertNil(accounts.unkeptWriteGeneration(clear, admission: untapped))
         XCTAssertFalse(accounts.canRemoveUnkeptWrite(clear, generation: untapped.generation))
-        let recovered = accounts.recovered(ended, admission: tapped)
+        let recovered = accounts.recovered(ended, admission: tapped, deviceId: Self.device)
         XCTAssertNotNil(recovered)
         XCTAssertNil(accounts.state(ended))
         // A sibling admitted at the ended generation lost to that recovery; the recovered session did not.
-        XCTAssertTrue(accounts.wasSupersededByRecovery(ended, admission: tapped))
-        XCTAssertFalse(accounts.wasSupersededByRecovery(ended, admission: recovered!))
+        XCTAssertTrue(accounts.wasSupersededByRecovery(ended, admission: tapped, deviceId: Self.device))
+        // Only for the device that recovered: a losing session on another device is logged out.
+        XCTAssertFalse(accounts.wasSupersededByRecovery(ended, admission: tapped, deviceId: "DEVLOCAL"))
+        XCTAssertFalse(accounts.wasSupersededByRecovery(ended, admission: recovered!, deviceId: Self.device))
         // A `403` after the recovery is not a recovery: the loser is logged out.
         accounts.record(ended, removed: true)
-        XCTAssertFalse(accounts.wasSupersededByRecovery(ended, admission: tapped))
+        XCTAssertFalse(accounts.wasSupersededByRecovery(ended, admission: tapped, deviceId: Self.device))
+    }
+}
+
+extension MatrixAccessEndedAccountsTests {
+    func testAnUnkeptRowWhoseRemovalFailedIsHeldBackAsAPendingRemoval() {
+        let store = FlakyEndedStore()
+        let accounts = MatrixAccessEndedAccounts(store: store)
+        let ended = "ended", clear = "clear", other = "other"
+        accounts.record(ended, removed: true)
+        let endedAt = accounts.generation(ended)
+        // A stale generation, or a fence that retired, records nothing.
+        XCTAssertFalse(accounts.recordUnkeptRemovalFailed(ended, generation: endedAt &+ 1) { true })
+        XCTAssertFalse(accounts.recordUnkeptRemovalFailed(ended, generation: endedAt) { false })
+        XCTAssertEqual(accounts.state(ended), .ended)
+        // A clear account with a confirmed record has nothing unkept to hold back.
+        XCTAssertFalse(accounts.recordUnkeptRemovalFailed(clear, generation: 0) { true })
+        XCTAssertNil(accounts.state(clear))
+
+        XCTAssertTrue(accounts.recordUnkeptRemovalFailed(ended, generation: endedAt) { true })
+        XCTAssertEqual(accounts.state(ended), .removalPending)
+        XCTAssertEqual(store.keys, [ended], "persisted: a relaunch retries the removal")
+        XCTAssertGreaterThan(accounts.generation(ended), endedAt)
+        XCTAssertNil(accounts.admission(ended, memberTapped: false) { _ in false })
+
+        // Clear while the record is unconfirmed (another account's marker write failed): held back too.
+        store.saveFailures = 1
+        accounts.record(other, removed: false)
+        XCTAssertFalse(accounts.isPersisted)
+        XCTAssertTrue(accounts.recordUnkeptRemovalFailed(clear, generation: 0) { true })
+        XCTAssertEqual(accounts.state(clear), .removalPending)
+        XCTAssertTrue(accounts.isPersisted)
+        XCTAssertEqual(store.keys, [ended, clear, other])
     }
 }
 

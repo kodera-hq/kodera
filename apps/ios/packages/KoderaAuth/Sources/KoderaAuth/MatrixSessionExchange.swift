@@ -231,6 +231,9 @@ public struct MatrixSessionExchangeClient: Sendable {
             if case let .response(200, _, payload) = answer {
                 return try await session(from: payload, expectedUserId: expectedUserId)
             }
+            // A completed `403` too: the homeserver ended the member's access whether or not the attempt is still
+            // wanted, and the caller must remove the account's stored session rather than read a sign-out.
+            if case .response(403, _, _) = answer { throw .accessEnded }
             try fence.checkActive()
             switch answer {
             case .redirected, .tooLarge:

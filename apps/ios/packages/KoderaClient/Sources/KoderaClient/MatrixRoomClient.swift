@@ -338,6 +338,9 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// Per account, bumped by every recorded `403` and every recovery; never reset, so an old admission can
     /// never match again.
     private var generations: [String: UInt64] = [:]
+    /// Per account, the Matrix device ID of the session whose recovery last committed. A session that lost to
+    /// that recovery is spared its logout only when it was issued for that same device.
+    private var recoveredDeviceIds: [String: String] = [:]
     private let store: (any MatrixAccessEndedStore)?
     /// `store` could not be read: which removals are pending is unknown.
     private var loadFailed = false
@@ -420,6 +423,7 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
         let started: UInt64? = lock.withLock {
             guard shouldEnd() else { return nil }
             states[key] = .removalPending
+            recoveredDeviceIds.removeValue(forKey: key)
             bump(key)
             persistPending()
             return generations[key, default: 0]
@@ -571,12 +575,36 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
         }
     }
 
-    /// Whether a session issued under `admission` lost to a sibling's recovery: the account moved past that
-    /// admission and is clear again, with the record confirmed. The sibling's session, stored for the same
-    /// device, is the account's now; a logout of the losing session would end that device too.
-    public func wasSupersededByRecovery(_ key: String, admission: MatrixAccountAdmission) -> Bool {
+    /// Whether a session issued under `admission` for `deviceId` lost to a sibling's recovery of that same
+    /// device: the account moved past that admission and is clear again, with the record confirmed, and the
+    /// recovery that committed was for `deviceId`. The sibling's session is the account's now; a logout of the
+    /// losing session would end that device too. A losing session on another device is not superseded: it is
+    /// logged out, or Synapse would keep it.
+    public func wasSupersededByRecovery(_ key: String, admission: MatrixAccountAdmission, deviceId: String) -> Bool {
         lock.withLock {
             !loadFailed && !saveUnconfirmed && states[key] == nil && generations[key, default: 0] > admission.generation
+                && recoveredDeviceIds[key] == deviceId
+        }
+    }
+
+    /// A row stored under `generation` and then found unkept could not be removed (the Keychain refused): while
+    /// the account is still where that write left it (ended there, or clear with the persisted record
+    /// unconfirmed) and `shouldRecord` holds under the lock, its removal becomes pending, persisted, so no
+    /// later start restores the row before a retried removal succeeds. Returns whether it was recorded.
+    @discardableResult
+    public func recordUnkeptRemovalFailed(_ key: String, generation: UInt64, shouldRecord: () -> Bool) -> Bool {
+        lock.withLock {
+            guard shouldRecord(), generations[key, default: 0] == generation else { return false }
+            switch states[key] {
+            case .ended: break
+            case nil: guard loadFailed || saveUnconfirmed else { return false }
+            case .removalPending: return false
+            }
+            states[key] = .removalPending
+            recoveredDeviceIds.removeValue(forKey: key)
+            bump(key)
+            persistPending()
+            return true
         }
     }
 
@@ -585,12 +613,14 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
     /// persisted record cannot be read or its last write is unconfirmed (a relaunch could lose a `403`
     /// recorded meanwhile). Returns the admission the new session now holds under (the recovery moves the
     /// account to a new generation), or `nil` when it did not recover.
+    /// `deviceId` is the Matrix device of the stored session (`wasSupersededByRecovery`).
     @discardableResult
-    public func recovered(_ key: String, admission: MatrixAccountAdmission) -> MatrixAccountAdmission? {
+    public func recovered(_ key: String, admission: MatrixAccountAdmission, deviceId: String) -> MatrixAccountAdmission? {
         lock.withLock {
             guard !loadFailed, !saveUnconfirmed, admission.memberTapped,
                   generations[key, default: 0] == admission.generation, states[key] == .ended else { return nil }
             states[key] = nil
+            recoveredDeviceIds[key] = deviceId
             bump(key)
             return MatrixAccountAdmission(generation: generations[key, default: 0], memberTapped: true)
         }
@@ -612,6 +642,9 @@ public final class MatrixAccessEndedAccounts: @unchecked Sendable {
             for key in states.keys where issuer == nil || Self.issuer(of: key) == issuer {
                 states[key] = nil
                 bump(key)
+            }
+            for key in recoveredDeviceIds.keys where issuer == nil || Self.issuer(of: key) == issuer {
+                recoveredDeviceIds.removeValue(forKey: key)
             }
             return persistPending()
         }
@@ -2214,6 +2247,13 @@ public actor MatrixRoomClient {
 /// own lock, on entry and right before it writes, and stores nothing once it is `false`; it runs `onSaved`
 /// under that same lock right after the write, so whatever `onSaved` records (an ended account's recovery)
 /// is in place before any other seal or removal can run. Returns whether the session was stored.
+/// Reads the stored session of an organisation and vault device ID: `nil` only when none is stored. A vault
+/// that could not be read throws (`.serviceUnavailable`, or `.signedOut` once the caller's session ended), so
+/// only the operation that met the failure stops, and nothing is exchanged over a row that could not be read.
+public typealias MatrixSessionVaultLoad = @Sendable (
+    _ organisationId: String, _ vaultDeviceId: String
+) throws(MatrixClientFailure) -> Data?
+
 public typealias MatrixSessionVaultSave = @Sendable (
     _ organisationId: String, _ vaultDeviceId: String, _ data: Data, _ admissionHolds: () -> Bool,
     _ onSaved: () -> Void
@@ -2239,7 +2279,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             vaultDeviceId: String,
             expectedSubjectProvider: @Sendable () async throws(MatrixClientFailure) -> String,
             ssoAuthorizer: MatrixSsoAuthorizer,
-            loadVault: @Sendable (String, String) -> Data?,
+            loadVault: MatrixSessionVaultLoad,
             saveVault: MatrixSessionVaultSave,
             onSessionEstablished: (@Sendable (PersistedMatrixSession) -> Void)?
         )
@@ -2268,14 +2308,14 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     /// Told once a newly issued session for this account was stored, with the admission it was issued under:
     /// an ended account is admitted again only for a tapped admission that still holds. Returns the admission
     /// the session holds under after the recovery (a new generation), `nil` when nothing recovered.
-    private let onAccountRecovered: (@Sendable (MatrixAccountAdmission) -> MatrixAccountAdmission?)?
+    private let onAccountRecovered: (@Sendable (MatrixAccountAdmission, _ deviceId: String) -> MatrixAccountAdmission?)?
     /// Removes the row a store wrote and then found unkept, given the admission it was stored under: only
     /// while the account is ended, or still clear at that admission's generation with the persisted record
     /// unconfirmed. Never past a recovery or a newer `403`. Returns whether a row was removed.
     private let forgetEndedVault: (@Sendable (String, String, MatrixAccountAdmission?) -> Bool)?
-    /// Whether a session issued under an admission lost to a sibling's recovery, stored for the same device:
-    /// that losing session is dropped without a logout, which would end the sibling's device too.
-    private let recoverySuperseded: (@Sendable (MatrixAccountAdmission) -> Bool)?
+    /// Whether a session issued under an admission, for the given device, lost to a sibling's recovery of that
+    /// same device: that losing session is dropped without a logout, which would end the sibling's device too.
+    private let recoverySuperseded: (@Sendable (MatrixAccountAdmission, _ deviceId: String) -> Bool)?
     /// The session this transport belongs to: an issued session is never stored once it ended.
     private let sessionFence: SessionFence?
 
@@ -2332,7 +2372,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         initialExpectedSubject: String? = nil,
         expectedSubjectProvider: @escaping @Sendable () async throws(MatrixClientFailure) -> String,
         ssoAuthorizer: @escaping MatrixSsoAuthorizer,
-        loadVault: @escaping @Sendable (String, String) -> Data?,
+        loadVault: @escaping MatrixSessionVaultLoad,
         saveVault: @escaping MatrixSessionVaultSave,
         onSessionEstablished: (@Sendable (PersistedMatrixSession) -> Void)? = nil,
         fetchWorkspace: (@Sendable (String) async -> WorkspaceOutcome)? = nil,
@@ -2343,9 +2383,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         admitAccount: (@Sendable (_ memberTapped: Bool) -> MatrixAccountAdmission?)? = nil,
         admissionCurrent: (@Sendable (MatrixAccountAdmission) -> Bool)? = nil,
         onAccessEnded: (@Sendable () -> Void)? = nil,
-        onAccountRecovered: (@Sendable (MatrixAccountAdmission) -> MatrixAccountAdmission?)? = nil,
+        onAccountRecovered: (@Sendable (MatrixAccountAdmission, _ deviceId: String) -> MatrixAccountAdmission?)? = nil,
         forgetEndedVault: (@Sendable (String, String, MatrixAccountAdmission?) -> Bool)? = nil,
-        recoverySuperseded: (@Sendable (MatrixAccountAdmission) -> Bool)? = nil,
+        recoverySuperseded: (@Sendable (MatrixAccountAdmission, _ deviceId: String) -> Bool)? = nil,
         sessionFence: SessionFence? = nil
     ) {
         self.sessionExchanger = sessionExchanger
@@ -2412,7 +2452,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     /// The active workspace's first sync, before any room opens (SRV-ADR-0027 "At app start"). Restores or
     /// exchanges the session and never opens the sign-in sheet. Returns `next_batch`.
     public func syncWorkspace() async throws(MatrixClientFailure) -> String {
-        try await withAuthenticatedRetry(allowsSignInPrompt: false) { origin, token in
+        try await withAuthenticatedRetry(allowsSignInPrompt: false) { origin, token, _ in
             try await roomClient.syncAccount(homeserverOrigin: origin, matrixAccessToken: token)
         }
     }
@@ -2460,7 +2500,8 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         // The caller gave up (channel closed, app backgrounded) or the session ended after the session was
         // issued: it is not written, and it is logged out rather than left behind.
         if exchangeIssued, Task.isCancelled || sessionFence?.isInvalidated == true {
-            await dispose(session)
+            // Unless a sibling's recovery of the same device superseded it: that logout would end the sibling.
+            await discard(session, admission: admission)
             throw .signedOut
         }
         if !admissionHolds(admission) {
@@ -2479,7 +2520,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                 return gate(admission)
             }, {
                 guard let admission, let recover else { return }
-                committed = recover(admission)
+                committed = recover(admission, session.deviceId)
             })
         } catch {
             if exchangeIssued { await dispose(session) }
@@ -2510,7 +2551,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         }
         guard issued, let admission, let recover else { return admission }
         // A vault that does not run `onSaved`: the recovery is recorded now.
-        if let recovered = recover(admission) { return recovered }
+        if let recovered = recover(admission, session.deviceId) { return recovered }
         if admission.wasEnded {
             // The account was ended when this try was admitted and a `403` came in before it could recover:
             // that `403`'s removal takes the row, and this session is not used.
@@ -2522,11 +2563,13 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     }
 
     /// A session issued under `admission` that will not be kept: it is dropped and logged out, unless a
-    /// sibling's recovery superseded it (that sibling's session lives on the same device, and a logout would
-    /// end it too). After a sign-out the logout always runs: the sibling's session is being wiped as well.
+    /// sibling's recovery of the same device superseded it (a logout would end the sibling's session too).
+    /// Whether this transport's channel closed does not matter here: the sibling's session is the account's.
+    /// After a sign-out `recoverySuperseded` answers `false` and the logout runs: the sibling's session is being
+    /// wiped as well. A losing session on another device is always logged out.
     private func discard(_ session: PersistedMatrixSession, admission: MatrixAccountAdmission?) async {
         dropCachedSession()
-        if sessionFence?.isInvalidated != true, let admission, let recoverySuperseded, recoverySuperseded(admission) {
+        if let admission, let recoverySuperseded, recoverySuperseded(admission, session.deviceId) {
             return
         }
         await dispose(session)
@@ -2539,6 +2582,16 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         dropCachedSession()
         _ = forgetEndedVault?(organisationId, vaultDeviceId, admission)
         await discard(session, admission: admission)
+    }
+
+    /// Right before a bearer leaves, for every request of an operation that sends several: a sibling's `403`
+    /// (or a marker write a relaunch could lose) recorded since `admission` stops the rest, and the cached
+    /// session goes.
+    private func ensureAdmissionHolds(_ admission: MatrixAccountAdmission?) throws(MatrixClientFailure) {
+        guard admissionHolds(admission) else {
+            dropCachedSession()
+            throw .accessEnded
+        }
     }
 
     private func admissionHolds(_ admission: MatrixAccountAdmission?) -> Bool {
@@ -2596,7 +2649,8 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
             let expectedSubject = try await expectedSubjectProvider()
             // Again after the wait: another operation may have heard a `403` meanwhile.
             let admission = try checkAdmitted(armed)
-            if let rawVault = loadVault(organisationId, vaultDeviceId),
+            // A vault that could not be read throws here, for this operation only: never read as an empty slot.
+            if let rawVault = try loadVault(organisationId, vaultDeviceId),
                let restored = try? PersistedMatrixSession.decodeVaultData(rawVault),
                restored.serverName == matrixServerName,
                restored.userId == "@\(expectedSubject):\(matrixServerName)" {
@@ -2692,18 +2746,15 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     private func withAuthenticatedRetry<T: Sendable>(
         allowsSignInPrompt: Bool = true,
         allowsInteractiveFallback armed: Bool = false,
-        _ operation: (String, String) async throws -> T
+        _ operation: (_ origin: String, _ token: String, _ admission: MatrixAccountAdmission?) async throws -> T
     ) async throws(MatrixClientFailure) -> T {
         let (origin, token, startAdmission) = try await resolveAuthenticatedContext(
             allowsSignInPrompt: allowsSignInPrompt, allowsInteractiveFallback: armed)
         // Again right before the bearer leaves: a `403`, or a marker write a relaunch could lose, may have
         // landed while the context was resolved.
-        guard admissionHolds(startAdmission) else {
-            dropCachedSession()
-            throw .accessEnded
-        }
+        try ensureAdmissionHolds(startAdmission)
         do {
-            return try await operation(origin, token)
+            return try await operation(origin, token, startAdmission)
         } catch let failure as MatrixClientFailure {
             guard failure == .unauthorized,
                   case let .ssoVault(
@@ -2808,7 +2859,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                 throw .accessEnded
             }
             do {
-                return try await operation(recovered.homeserverOrigin, recovered.accessToken)
+                return try await operation(recovered.homeserverOrigin, recovered.accessToken, held)
             } catch let retryFailure as MatrixClientFailure {
                 throw retryFailure
             } catch {
@@ -2842,7 +2893,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         } else {
             confidential = try await roomClient.channelConfidentiality(organisationId: organisationId, channelId: channelId)
         }
-        return try await withAuthenticatedRetry(allowsInteractiveFallback: allowsInteractiveFallback) { origin, token in
+        return try await withAuthenticatedRetry(allowsInteractiveFallback: allowsInteractiveFallback) { origin, token, admission in
+            // Before each request: a sibling's `403` heard while an earlier one ran ends the bearer here.
+            try ensureAdmissionHolds(admission)
             let roomId = try await roomClient.resolveChannelRoomId(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
@@ -2850,7 +2903,9 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
                 serverName: matrixServerName
             )
             await roomClient.bindChannelSecurity(organisationId: organisationId, channelId: channelId, origin: origin, roomId: roomId.rawValue, isConfidential: confidential)
+            try ensureAdmissionHolds(admission)
             try await roomClient.joinRoom(homeserverOrigin: origin, matrixAccessToken: token, roomId: roomId.rawValue)
+            try ensureAdmissionHolds(admission)
             let batch = try await roomClient.sync(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
@@ -2873,7 +2928,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     public func syncRoom(roomId: String, since: String?, allowsSignInPrompt: Bool,
                          allowsInteractiveFallback: Bool) async throws(MatrixClientFailure) -> MatrixSyncBatch {
         try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt,
-                                         allowsInteractiveFallback: allowsInteractiveFallback) { origin, token in
+                                         allowsInteractiveFallback: allowsInteractiveFallback) { origin, token, _ in
             try await roomClient.sync(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
@@ -2884,7 +2939,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     }
 
     public func backfillRoomPage(roomId: String, fromToken: String, toToken: String?, limit: Int) async throws(MatrixClientFailure) -> MatrixTimelinePage {
-        try await self.withAuthenticatedRetry { origin, token in
+        try await self.withAuthenticatedRetry { origin, token, _ in
             try await self.roomClient.fetchRoomMessagePage(homeserverOrigin: origin, matrixAccessToken: token,
                 roomId: roomId, fromToken: fromToken, toToken: toToken, limit: limit)
         }
@@ -2904,7 +2959,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
         limit: Int,
         allowsSignInPrompt: Bool
     ) async throws(MatrixClientFailure) -> [MatrixRawTimelineEvent] {
-        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt) { origin, token in
+        try await withAuthenticatedRetry(allowsSignInPrompt: allowsSignInPrompt) { origin, token, _ in
             try await roomClient.fetchRoomMessages(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
@@ -2924,7 +2979,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     ) async throws(MatrixClientFailure) -> String {
         guard let origin = cachedHomeserverOrigin else { throw .plaintextForbidden }
         try await roomClient.requirePlaintextAllowed(origin: origin, roomId: roomId)
-        return try await withAuthenticatedRetry { origin, token in
+        return try await withAuthenticatedRetry { origin, token, _ in
             try await roomClient.sendTextMessage(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
@@ -2945,7 +3000,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     ) async throws(MatrixClientFailure) -> String {
         guard let origin = cachedHomeserverOrigin else { throw .plaintextForbidden }
         try await roomClient.requirePlaintextAllowed(origin: origin, roomId: roomId)
-        return try await withAuthenticatedRetry { origin, token in
+        return try await withAuthenticatedRetry { origin, token, _ in
             try await roomClient.editMessage(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
@@ -2964,7 +3019,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     ) async throws(MatrixClientFailure) -> String {
         guard let origin = cachedHomeserverOrigin else { throw .plaintextForbidden }
         try await roomClient.requirePlaintextAllowed(origin: origin, roomId: roomId)
-        return try await withAuthenticatedRetry { origin, token in
+        return try await withAuthenticatedRetry { origin, token, _ in
             try await roomClient.redactEvent(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,
@@ -2983,7 +3038,7 @@ public actor MatrixChannelConversationTransport: ChannelConversationTransport {
     ) async throws(MatrixClientFailure) -> String {
         guard let origin = cachedHomeserverOrigin else { throw .plaintextForbidden }
         try await roomClient.requirePlaintextAllowed(origin: origin, roomId: roomId)
-        return try await withAuthenticatedRetry { origin, token in
+        return try await withAuthenticatedRetry { origin, token, _ in
             try await roomClient.sendReaction(
                 homeserverOrigin: origin,
                 matrixAccessToken: token,

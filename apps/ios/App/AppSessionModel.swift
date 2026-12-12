@@ -59,6 +59,10 @@ final class AppSessionModel: ObservableObject {
     private static let vaultDeviceIdDefaultsKey = "io.kodera.app.session.vault_device_id"
     private static let pushDeviceIdDefaultsKey = "io.kodera.app.session.push_device_id"
     private static let vaultUnwipedDefaultsKey = "io.kodera.app.session.vault_unwiped"
+    /// This install's session vault was wiped (first launch) or has been written since: a cleared first-launch
+    /// marker (`FirstLaunch.requireWipe`, an OIDC copy that must go) is then never read as a reinstall, and the
+    /// whole vault, every issuer's sessions, keys and installation IDs included, is never wiped for it.
+    private static let vaultInstalledDefaultsKey = "io.kodera.app.session.vault_installed"
 
     private(set) var signInTask: Task<Void, Never>?
     /// The running sign-in's ticket, passed to the service as its attempt. Nil once the attempt completed
@@ -81,6 +85,10 @@ final class AppSessionModel: ObservableObject {
     private let sessionVault: KeychainSessionVault
     private var vaultUnwiped = false
     private var activeSessionFence: SessionFence
+    /// The signed-in session's own fence, for account-wide outcomes (a `403`'s record and removal, a recovery
+    /// deciding a logout): it retires only when the sign-in ends or is replaced, never on an organisation switch,
+    /// which rotates `activeSessionFence` while the account's cleanup must still finish.
+    private var signInFence = SessionFence()
     /// Failed sends of the signed-in session, in memory only. Bound to `activeSessionFence`: every rotation of the
     /// fence (sign-out, an ended or replaced session, another organisation) releases it and starts an empty one,
     /// before anything of the new session is shown.
@@ -284,6 +292,7 @@ final class AppSessionModel: ObservableObject {
             // Exhaustive synchronous mapping: ownership and monotonicity were decided by the coordinator.
             switch effect {
             case let .ended(explicit):
+                self.rotateSignInFence()
                 let retiringFence = self.rotateSessionFence()
                 self.activeVaultOrganisationId = nil
                 self.activeMatrixSession = nil
@@ -292,6 +301,7 @@ final class AppSessionModel: ObservableObject {
                 self.phase = .signedOut
                 self.noticeKey = wiped ? (explicit ? nil : "session.ended") : "session.not_wiped"
             case .requireWipe:
+                self.rotateSignInFence()
                 let retiringFence = self.rotateSessionFence()
                 self.activeVaultOrganisationId = nil
                 self.activeMatrixSession = nil
@@ -300,6 +310,7 @@ final class AppSessionModel: ObservableObject {
                 self.sessionNotWiped()
             case .clearNotice: noticeKey = nil
             case .authenticationStopped:
+                self.rotateSignInFence()
                 _ = self.rotateSessionFence()
                 self.closeChannel()
                 self.phase = .signedOut
@@ -391,6 +402,7 @@ final class AppSessionModel: ObservableObject {
                 try retryVaultWipe()
                 vaultUnwiped = false
                 defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
+                defaults.set(true, forKey: Self.vaultInstalledDefaultsKey)
             } catch {
                 vaultUnwiped = true
                 defaults.set(true, forKey: Self.vaultUnwipedDefaultsKey)
@@ -398,11 +410,14 @@ final class AppSessionModel: ObservableObject {
                 channels.completeAuthentication(context, failed: true, notWiped: true) {}
                 return
             }
-        } else if isNewInstall {
+        } else if isNewInstall && !defaults.bool(forKey: Self.vaultInstalledDefaultsKey) {
+            // A reinstall's leftover vault. A first-launch marker cleared only for the OIDC copy (an install
+            // whose vault was already wiped or written) never reaches here.
             defaults.removeObject(forKey: Self.vaultDeviceIdDefaultsKey)
             defaults.removeObject(forKey: Self.pushDeviceIdDefaultsKey)
             do {
                 try sessionVault.wipe()
+                defaults.set(true, forKey: Self.vaultInstalledDefaultsKey)
             } catch {
                 FirstLaunch.requireWipe(defaults: defaults)
                 channels.completeAuthentication(context, failed: true) {
@@ -434,15 +449,20 @@ final class AppSessionModel: ObservableObject {
         let hasUnwipedVault = vaultUnwiped || defaults.bool(forKey: Self.vaultUnwipedDefaultsKey)
         let hasTerminalNotWiped = channels.terminalStrength == .signedOutNotWiped || noticeKey == "session.not_wiped"
         if hasUnwipedVault || hasTerminalNotWiped {
-            do {
-                try retryVaultWipe()
-                vaultUnwiped = false
-                defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
-            } catch {
-                vaultUnwiped = true
-                defaults.set(true, forKey: Self.vaultUnwipedDefaultsKey)
-                channels.completeAuthentication(context, failed: true, notWiped: true) {}
-                return
+            // Only a vault left unwiped, or a named issuer, is wiped again. An OIDC copy that alone could not be
+            // deleted (its vault already wiped) never widens to the whole vault, which holds other issuers.
+            if hasUnwipedVault || defaults.string(forKey: Self.wipeIssuerKey) != nil || vaultIssuer != nil {
+                do {
+                    try retryVaultWipe()
+                    vaultUnwiped = false
+                    defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
+                    defaults.set(true, forKey: Self.vaultInstalledDefaultsKey)
+                } catch {
+                    vaultUnwiped = true
+                    defaults.set(true, forKey: Self.vaultUnwipedDefaultsKey)
+                    channels.completeAuthentication(context, failed: true, notWiped: true) {}
+                    return
+                }
             }
             if hasTerminalNotWiped {
                 do {
@@ -903,7 +923,7 @@ final class AppSessionModel: ObservableObject {
             transport = customFactory(scope, core?.requester)
         } else {
             transport = makeProductionConversationTransport(scope: scope, fence: conversationFence,
-                                                            realmFence: activeSessionFence)
+                                                            accountFence: signInFence)
         }
         activeConversation = ChannelConversationModel(
             scope: scope,
@@ -972,6 +992,14 @@ final class AppSessionModel: ObservableObject {
         return retiring
     }
 
+    /// The sign-in ended or was replaced: account-wide work tied to it (a `403`'s cleanup, a recovery's logout
+    /// decision) stops. Never rotated by an organisation switch.
+    private func rotateSignInFence() {
+        let retiring = signInFence
+        signInFence = SessionFence()
+        retiring.invalidate()
+    }
+
     /// Releases the failed sends of the session that is ending and starts an empty store for the next one.
     private func replaceFailedSends() {
         failedSends.releaseAll()
@@ -983,6 +1011,9 @@ final class AppSessionModel: ObservableObject {
 
     private func retryVaultWipe() throws {
         let issuer = defaults.string(forKey: Self.wipeIssuerKey) ?? vaultIssuer
+        // No issuer named and nothing left unwiped: nothing of this app's is in the vault to wipe, and the whole
+        // vault would take every other issuer's sessions, keys and installation IDs with it.
+        if issuer == nil, !vaultUnwiped, !defaults.bool(forKey: Self.vaultUnwipedDefaultsKey) { return }
         try sessionVault.retireAndWipe(issuer: issuer) {}
         // The issuer stays saved until its accounts are cleared from the record too: a relaunch retries.
         guard matrixAccessEndedAccounts.vaultWiped(issuer: issuer) else { throw EndedAccountsNotCleared() }
@@ -1019,6 +1050,7 @@ final class AppSessionModel: ObservableObject {
             defaults.removeObject(forKey: Self.wipeIssuerKey)
             vaultUnwiped = false
             defaults.removeObject(forKey: Self.vaultUnwipedDefaultsKey)
+            defaults.set(true, forKey: Self.vaultInstalledDefaultsKey)
             return true
         } catch {
             // A saved issuer is never written over with "the whole vault".
@@ -1097,6 +1129,7 @@ final class AppSessionModel: ObservableObject {
               let requester = core?.requester, service is any ExchangeIDTokenSource else { return }
         let fence = SessionFence()
         let parent = activeSessionFence
+        let accountFence = signInFence
         // Let go again if the start fails, so retries leave no handler behind on the session's fence.
         let registration = parent.registerCancellation { fence.invalidate() }
         let release = { parent.unregisterCancellation(registration) }
@@ -1112,7 +1145,7 @@ final class AppSessionModel: ObservableObject {
             }
             self.resolvedTenantSlug = (organisationId, tenant.slug)
             guard let transport = self.makeMatrixTransport(organisationId: organisationId, fence: fence,
-                                                           realmFence: parent, homeserver: .tenant({ () async throws(MatrixClientFailure) -> String in
+                                                           accountFence: accountFence, homeserver: .tenant({ () async throws(MatrixClientFailure) -> String in
                                                                tenant.slug
                                                            })) else {
                 self.workspaceStartFailed(id: id, .serviceUnavailable, release: release)
@@ -1233,9 +1266,16 @@ final class AppSessionModel: ObservableObject {
         let key = accountKey(binding)
         guard !fence.isInvalidated,
               let generation = endedAccounts.unkeptWriteGeneration(key, admission: admission) else { return false }
-        return (try? vault.removeSession(binding, isActive: {
-            !fence.isInvalidated && endedAccounts.canRemoveUnkeptWrite(key, generation: generation)
-        })) ?? false
+        do {
+            return try vault.removeSession(binding, isActive: {
+                !fence.isInvalidated && endedAccounts.canRemoveUnkeptWrite(key, generation: generation)
+            })
+        } catch {
+            // The Keychain refused: the unkept row is still there. Its removal becomes pending (and persisted), so
+            // no start restores it once the record recovers; the removal is retried before anything else.
+            _ = endedAccounts.recordUnkeptRemovalFailed(key, generation: generation, shouldRecord: { !fence.isInvalidated })
+            return false
+        }
     }
 
     /// A homeserver ended the member's access (exchange `403`): the transport that heard it dropped its session
@@ -1255,12 +1295,12 @@ final class AppSessionModel: ObservableObject {
             userId: binding.account.userId, deviceId: record.deviceId, accessToken: record.accessToken, refreshToken: record.refreshToken)
     }
 
-    /// `fence` is the channel's (it retires when the channel closes or switches); `realmFence` is the signed-in
-    /// session's, which account-wide outcomes (a `403`'s removal and record) are tied to.
+    /// `fence` is the channel's (it retires when the channel closes or switches); `accountFence` is the sign-in's
+    /// (`signInFence`), which account-wide outcomes (a `403`'s removal and record) are tied to.
     private func makeProductionConversationTransport(
         scope: ChannelConversationScope,
         fence: SessionFence,
-        realmFence: SessionFence
+        accountFence: SessionFence
     ) -> (any ChannelConversationTransport)? {
         guard let org = channels.loadedOrganisation, org.id == scope.organisationId else { return nil }
         let homeserver: HomeserverSource
@@ -1274,7 +1314,7 @@ final class AppSessionModel: ObservableObject {
             homeserver = .organisation
         }
         guard let transport = makeMatrixTransport(organisationId: scope.organisationId, fence: fence,
-                                                  realmFence: realmFence, homeserver: homeserver) else { return nil }
+                                                  accountFence: accountFence, homeserver: homeserver) else { return nil }
         activeMatrixTransport = transport
         return transport
     }
@@ -1296,13 +1336,14 @@ final class AppSessionModel: ObservableObject {
     }
 
     /// `fence` scopes this transport's own work (a channel, or the workspace start) and retires with it;
-    /// `realmFence` is the signed-in session's. An account's `403` (its record, the removal of its stored
-    /// session, the in-memory copies dropped) is the account's, not the channel's: it holds while the member
-    /// stays signed in, even when the channel that heard it closed meanwhile.
+    /// `accountFence` is the sign-in's (`signInFence`). An account's `403` (its record, the removal of its stored
+    /// session, the in-memory copies dropped) is the account's, not the channel's or the organisation's: it
+    /// holds while the member stays signed in, even when the channel that heard it closed, or the member
+    /// switched organisation, meanwhile.
     private func makeMatrixTransport(
         organisationId: String,
         fence: SessionFence,
-        realmFence: SessionFence,
+        accountFence: SessionFence,
         homeserver: HomeserverSource
     ) -> MatrixChannelConversationTransport? {
         guard let clients = core,
@@ -1349,9 +1390,6 @@ final class AppSessionModel: ObservableObject {
                 return resolved
             }
         }
-        // The transport's load callback cannot throw. Carry a failed read to the SSO callback
-        // so a locked Keychain cannot prompt for or overwrite credentials.
-        let vaultReadFailed = OSAllocatedUnfairLock(initialState: false)
         let ssoAuthorizer: MatrixSsoAuthorizer
         if let authorizerFactory = matrixSsoAuthorizerFactory {
             ssoAuthorizer = authorizerFactory(fence)
@@ -1385,13 +1423,6 @@ final class AppSessionModel: ObservableObject {
                 protocolClass: matrixProtocolClass
             )
         }
-        // A failed vault read is not an empty slot: no exchange may write over a session that could not be read.
-        if let made = exchanger {
-            exchanger = { request throws(MatrixClientFailure) -> MatrixExchangeResult in
-                guard !vaultReadFailed.withLock({ $0 }) else { throw .serviceUnavailable }
-                return try await made(request)
-            }
-        }
         // Switched off (no exchanger), the store keeps today's checks.
         let exchangeWired: Bool
         if case .some = exchanger { exchangeWired = true } else { exchangeWired = false }
@@ -1410,21 +1441,22 @@ final class AppSessionModel: ObservableObject {
                 try fence.checkActive()
                 return sub
             },
-            ssoAuthorizer: { request throws(MatrixClientFailure) in
-                guard !vaultReadFailed.withLock({ $0 }) else { throw .serviceUnavailable }
-                return try await ssoAuthorizer(request)
-            },
-            loadVault: { _, _ in
+            ssoAuthorizer: ssoAuthorizer,
+            // A failed read is not an empty slot: it throws for the operation that met it, and only that one, so
+            // no exchange or sign-in writes over a session that could not be read. `nil` means nothing is stored.
+            loadVault: { _, _ throws(MatrixClientFailure) -> Data? in
+                try fence.checkActive()
                 guard let binding = box.binding else { return nil }
+                let session: PersistedMatrixSession?
                 do {
                     let slot = try vault.open(binding, isActive: { !fence.isInvalidated })
-                    let data = try Self.persistedSession(slot.session, binding: binding)?.encodeVaultData()
-                    vaultReadFailed.withLock { $0 = false }
-                    return fence.isInvalidated ? nil : data
+                    session = try Self.persistedSession(slot.session, binding: binding)
                 } catch {
-                    vaultReadFailed.withLock { $0 = true }
-                    return nil
+                    throw fence.isInvalidated ? .signedOut : .serviceUnavailable
                 }
+                guard let session else { return nil }
+                try fence.checkActive()
+                do { return try session.encodeVaultData() } catch { throw .serviceUnavailable }
             },
             saveVault: { [exchangeWired] (_, _, plaintext: Data, admissionHolds: () -> Bool,
                                           onSaved: () -> Void) throws(MatrixClientFailure) -> Bool in
@@ -1453,7 +1485,7 @@ final class AppSessionModel: ObservableObject {
             homeserverSlug: resolveSlug,
             forgetVault: { _, _ in
                 guard let binding = box.binding else { return false }
-                return Self.endAccess(vault, binding: binding, fence: realmFence, endedAccounts: endedAccounts)
+                return Self.endAccess(vault, binding: binding, fence: accountFence, endedAccounts: endedAccounts)
             },
             admitAccount: { memberTapped in
                 // Not resolved yet: no account to hold back, and nothing stored is read before resolution.
@@ -1461,7 +1493,7 @@ final class AppSessionModel: ObservableObject {
                     return MatrixAccountAdmission(generation: 0, memberTapped: memberTapped)
                 }
                 return endedAccounts.admission(Self.accountKey(binding), memberTapped: memberTapped) { generation in
-                    Self.removeEndedSession(vault, binding: binding, fence: realmFence, endedAccounts: endedAccounts,
+                    Self.removeEndedSession(vault, binding: binding, fence: accountFence, endedAccounts: endedAccounts,
                                             generation: generation)
                 }
             },
@@ -1470,28 +1502,33 @@ final class AppSessionModel: ObservableObject {
                 return endedAccounts.isCurrent(Self.accountKey(binding), admission)
             },
             onAccessEnded: { [weak self] in
-                Task { @MainActor in await self?.matrixAccessEnded(fence: realmFence) }
+                Task { @MainActor in await self?.matrixAccessEnded(fence: accountFence) }
             },
-            onAccountRecovered: { admission in
+            onAccountRecovered: { admission, deviceId in
                 // Only a stored new session, from the member's own tap, ends the ended state, and only when no
                 // `403` was recorded since that tap was admitted.
                 guard let binding = box.binding else { return nil }
-                return endedAccounts.recovered(Self.accountKey(binding), admission: admission)
+                return endedAccounts.recovered(Self.accountKey(binding), admission: admission, deviceId: deviceId)
             },
             forgetEndedVault: { _, _, admission in
                 guard let binding = box.binding else { return false }
                 return Self.removeStoredSessionOfUnkeptWrite(vault, binding: binding, admission: admission,
-                                                             fence: realmFence, endedAccounts: endedAccounts)
+                                                             fence: accountFence, endedAccounts: endedAccounts)
             },
-            recoverySuperseded: { admission in
-                guard let binding = box.binding else { return false }
-                return endedAccounts.wasSupersededByRecovery(Self.accountKey(binding), admission: admission)
+            recoverySuperseded: { admission, deviceId in
+                // After a sign-out the sibling's session is wiped too: the losing session is always logged out.
+                guard !accountFence.isInvalidated, let binding = box.binding else { return false }
+                return endedAccounts.wasSupersededByRecovery(Self.accountKey(binding), admission: admission,
+                                                             deviceId: deviceId)
             },
             sessionFence: fence
         )
     }
 
     private func enter(_ session: Session, subject: String?) {
+        // This install's vault is in use from now on: a cleared first-launch marker is never a reinstall.
+        defaults.set(true, forKey: Self.vaultInstalledDefaultsKey)
+        rotateSignInFence()
         vaultIssuer = session.issuer
         vaultSubject = subject
         activeVaultOrganisationId = nil
