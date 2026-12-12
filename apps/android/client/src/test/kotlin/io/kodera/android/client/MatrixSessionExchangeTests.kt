@@ -528,7 +528,7 @@ class MatrixSessionExchangeTests {
             reply(request, if (n % 2 == 1) 503 else 429, "{}", mapOf("Retry-After" to "1"), "application/problem+json")
         }
         val outcome = h.exchange()
-        assertTrue("$outcome", outcome == MatrixExchangeOutcome.RateLimited || outcome == MatrixExchangeOutcome.Unavailable)
+        assertEquals(MatrixExchangeOutcome.RateLimited, outcome)
         assertTrue(h.sent.size <= MatrixSessionExchangeClient.MAX_ATTEMPTS)
     }
 
@@ -650,14 +650,25 @@ class MatrixSessionExchangeTests {
         assertThrows(MatrixExchangeStorageException::class.java) { store.write(scope, endpoint.url, MatrixExchangeHold(serverErrors = 1)) }
         assertEquals("kept for the process", 1, store.read(scope, endpoint.url)?.serverErrors)
 
-        val retried = Harness(store = FileMatrixSessionExchangeDeadlines(java.io.File(blocked, "a")), script = statuses(503, 200))
-        assertEquals(MatrixExchangeOutcome.StorageUnavailable, retried.exchange())
-        assertEquals("the retry is never sent without its recorded wait", 1, retried.sent.size)
+        // A path that can never hold the store (under a file) cannot even be read: nothing is sent at all.
+        val unreadable = Harness(store = FileMatrixSessionExchangeDeadlines(java.io.File(blocked, "a")), script = statuses(503, 200))
+        assertEquals(MatrixExchangeOutcome.StorageUnavailable, unreadable.exchange())
+        assertTrue(unreadable.sent.isEmpty())
 
-        val ended = Harness(store = FileMatrixSessionExchangeDeadlines(java.io.File(blocked, "b")), script = statuses(403, 200))
-        assertEquals(MatrixExchangeOutcome.AccessEnded, ended.exchange())
-        assertEquals(MatrixExchangeOutcome.AccessEnded, ended.exchange())
-        assertEquals(1, ended.sent.size)
+        // A directory that reads but refuses writes.
+        val readOnly = listOf(java.nio.file.Files.createTempDirectory("exchange-ro-a").toFile(),
+            java.nio.file.Files.createTempDirectory("exchange-ro-b").toFile())
+        try {
+            readOnly.forEach { check(it.setWritable(false, false)) }
+            val retried = Harness(store = FileMatrixSessionExchangeDeadlines(readOnly[0]), script = statuses(503, 200))
+            assertEquals(MatrixExchangeOutcome.StorageUnavailable, retried.exchange())
+            assertEquals("the retry is never sent without its recorded wait", 1, retried.sent.size)
+
+            val ended = Harness(store = FileMatrixSessionExchangeDeadlines(readOnly[1]), script = statuses(403, 200))
+            assertEquals(MatrixExchangeOutcome.AccessEnded, ended.exchange())
+            assertEquals(MatrixExchangeOutcome.AccessEnded, ended.exchange())
+            assertEquals(1, ended.sent.size)
+        } finally { readOnly.forEach { it.setWritable(true, false) } }
     }
 
     /** Two members of one issuer never share a record, and a retired session's late answers record nothing. */
@@ -749,5 +760,112 @@ class MatrixSessionExchangeTests {
             }
             assertEquals("the refresh token went out once", 1, loopback.requests.get())
         }
+    }
+
+    // ---- Round 4 ----
+
+    /** `403`: the account's end, with its removal pending, is written before the endpoint's hold, and survives a stop. */
+    @Test fun accessEndedWritesTheAccountsEndFirstAndItSurvivesAStopBeforeTheCallerEndsIt() {
+        val directory = java.nio.file.Files.createTempDirectory("exchange-403-first").toFile()
+        val files = FileMatrixSessionExchangeDeadlines(directory)
+        val order = CopyOnWriteArrayList<String>()
+        val store = object : MatrixSessionExchangeDeadlines by files {
+            override fun store(scope: MatrixExchangeScope, record: String, value: String?): Boolean {
+                order += record.substringBefore('\n')
+                return files.store(scope, record, value)
+            }
+        }
+        val h = Harness(store = store, script = statuses(403))
+        assertEquals(MatrixExchangeOutcome.AccessEnded, h.exchange())
+        assertEquals(listOf("account", "endpoint"), order.toList())
+        // The process stops here, before any account is ended: the next one reads the end from disk.
+        val reopened = FileMatrixSessionExchangeDeadlines(directory)
+        assertEquals(MatrixExchangeAccountState(accessEnded = true, removalPending = true),
+            reopened.readAccount(reopened.beginSession(ISSUER, "sub-1"), server))
+
+        // A realm session that ended meanwhile records neither.
+        val inactive = Harness(script = statuses(403))
+        inactive.sessionActive = { false }
+        assertEquals(MatrixClientError.SIGNED_OUT, assertThrows(MatrixClientException::class.java) { inactive.exchange() }.reason)
+        assertEquals(MatrixExchangeAccountState(), inactive.store.readAccount(inactive.scope, server))
+        assertNull(inactive.store.read(inactive.scope, endpoint.url))
+    }
+
+    /** A directory (or an ancestor) that cannot be searched is an outage, never an empty store. */
+    @Test fun anUnsearchableDirectoryFailsClosedInsteadOfReadingAsEmpty() {
+        val parent = java.nio.file.Files.createTempDirectory("exchange-perm").toFile()
+        val directory = java.io.File(parent, "state")
+        val store = FileMatrixSessionExchangeDeadlines(directory)
+        val scope = store.beginSession(ISSUER, "sub-1")
+        store.writeAccount(scope, server, MatrixExchangeAccountState(accessEnded = true, removalPending = true))
+        store.write(scope, endpoint.url, MatrixExchangeHold(notBeforeMillis = 1_600_000L, recordedAtMillis = 1_000_000L))
+        for (locked in listOf(directory, parent)) {
+            try {
+                check(locked.setReadable(false, false) && locked.setWritable(false, false) && locked.setExecutable(false, false))
+                val reopened = FileMatrixSessionExchangeDeadlines(directory)
+                val again = reopened.beginSession(ISSUER, "sub-1")
+                assertThrows(MatrixExchangeStorageException::class.java) { reopened.readAccount(again, server) }
+                assertThrows(MatrixExchangeStorageException::class.java) { reopened.read(again, endpoint.url) }
+                assertThrows(MatrixExchangeStorageException::class.java) { reopened.readTenant(again, "org-1") }
+                assertFalse("a clean-up that cannot list the records reports it",
+                    FileMatrixSessionExchangeDeadlines(directory).beginRetirement(ISSUER).forget())
+                val h = Harness(store = FileMatrixSessionExchangeDeadlines(directory), script = statuses(200))
+                assertEquals(MatrixExchangeOutcome.StorageUnavailable, h.exchange())
+                assertTrue("no ID token is sent", h.sent.isEmpty())
+            } finally {
+                locked.setReadable(true, false); locked.setWritable(true, false); locked.setExecutable(true, false)
+            }
+        }
+        // Readable again: the records are there, and a directory never created still reads as empty.
+        val reopened = FileMatrixSessionExchangeDeadlines(directory)
+        assertEquals(MatrixExchangeAccountState(accessEnded = true, removalPending = true),
+            reopened.readAccount(reopened.beginSession(ISSUER, "sub-1"), server))
+        val fresh = FileMatrixSessionExchangeDeadlines(java.io.File(parent, "never-created"))
+        assertNull(fresh.read(fresh.beginSession(ISSUER, "sub-1"), endpoint.url))
+    }
+
+    /** Twelve attempts with no four consecutive server answers among them: a transient end, never the fallback. */
+    @Test fun spendingEveryAttemptIsNeverTheFallbacksUnavailable() {
+        val codes = intArrayOf(503, 503, 503, 429, 503, 503, 503, 429, 503, 503, 429, 503)
+        val h = Harness(script = statuses(*codes, retryAfter = "1"))
+        val outcome = h.exchange()
+        assertEquals(12, h.sent.size)
+        assertEquals(MatrixExchangeOutcome.RateLimited, outcome)
+        // Four in a row still lead on to the fallback.
+        assertEquals(MatrixExchangeOutcome.Unavailable, Harness(script = statuses(503, 503, 503, 503)).exchange())
+    }
+
+    /** The store refused the late `200`'s write (its realm session retired): logged out, even with the default check. */
+    @Test fun aLateSessionOfARetiredRealmSessionIsLoggedOutWithTheDefaultCheck() {
+        lateinit var h: Harness
+        h = Harness { _, request -> h.store.beginRetirement(ISSUER); reply(request, 200, session()) }
+        val error = assertThrows(MatrixClientException::class.java) {
+            h.client.exchange(endpoint, server, user, installation, { "idt-1" }, h.fence, scope = h.scope)
+        }
+        assertEquals(MatrixClientError.SIGNED_OUT, error.reason)
+        assertEquals(listOf("Bearer syt_access"), h.logouts.toList())
+        // A live realm session keeps its session.
+        val live = Harness(script = statuses(200))
+        assertTrue(live.client.exchange(endpoint, server, user, installation, { "idt-1" }, live.fence, scope = live.scope)
+            is MatrixExchangeOutcome.Issued)
+        assertTrue(live.logouts.isEmpty())
+    }
+
+    /** A clean-up that cannot remove every retired record says so; once storage recovers, it finishes. */
+    @Test fun aRetirementThatCannotRemoveItsRecordsReportsIt() {
+        val directory = java.nio.file.Files.createTempDirectory("exchange-forget").toFile()
+        val store = FileMatrixSessionExchangeDeadlines(directory)
+        val scope = store.beginSession(ISSUER, "sub-1")
+        store.writeAccount(scope, server, MatrixExchangeAccountState(accessEnded = true, removalPending = true))
+        val retirement = store.beginRetirement(ISSUER)
+        try {
+            check(directory.setWritable(false, false))
+            assertFalse(retirement.forget())
+            assertEquals("still on disk for the next process", 1, directory.listFiles()!!.size)
+        } finally { directory.setWritable(true, false) }
+        assertTrue(FileMatrixSessionExchangeDeadlines(directory).beginRetirement(ISSUER).forget())
+        assertTrue(directory.listFiles()!!.isEmpty())
+        val reopened = FileMatrixSessionExchangeDeadlines(directory)
+        assertEquals(MatrixExchangeAccountState(), reopened.readAccount(reopened.beginSession(ISSUER, "sub-1"), server))
     }
 }

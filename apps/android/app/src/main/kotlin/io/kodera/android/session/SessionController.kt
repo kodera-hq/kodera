@@ -51,6 +51,10 @@ import io.kodera.android.client.MatrixClientException
 import io.kodera.android.client.MatrixHttpStub
 import io.kodera.android.client.MatrixRoomClient
 import io.kodera.android.client.MatrixSsoAuthorizer
+import io.kodera.android.client.MatrixSessionExchangeDeadlines
+import io.kodera.android.client.MatrixExchangeOutcome
+import io.kodera.android.client.MatrixSsoTokenGrant
+import io.kodera.android.client.MatrixSsoRedirectRequest
 import io.kodera.android.client.CoreTenantClient
 import io.kodera.android.client.FileMatrixSessionExchangeDeadlines
 import io.kodera.android.client.MatrixExchangeAccount
@@ -310,6 +314,8 @@ class SessionController internal constructor(
     /** Exchange mode: the workspace's own transport, started when the workspace loads. */
     private var workspaceMatrixTransport: MatrixChannelConversationTransport? = null
     private var workspaceMatrixScope: Pair<String, SessionFence>? = null
+    /** The workspace transport's link to the session fence it was started under, released when it stops. */
+    private var workspaceFenceRegistration: Pair<SessionFence, Long?>? = null
     internal var workspaceMessages by mutableStateOf<WorkspaceMessagesState>(WorkspaceMessagesState.Idle)
         private set
     /**
@@ -322,7 +328,16 @@ class SessionController internal constructor(
      * session ends, so a late answer of the ended session (a `403`, a deadline) records nothing.
      */
     private var exchangeScope: Pair<AcceptedOwner, MatrixExchangeScope>? = null
+    /**
+     * Issuers whose ended sessions still owe the removal of their exchange state from the store, with the serial
+     * of the latest retirement. Each is also flagged in the session directory, so a later launch finishes the
+     * removal before any exchange state of that issuer is read again. Guarded by [vaultStateLock].
+     */
+    private val owedExchangeCleanups = HashMap<String, Long>()
+    private var exchangeCleanupSerial = 0L
     @Volatile private var activeMatrixSession: PersistedMatrixSession? = null
+    /** Cancellations still registered on the live session fence: for leak checks. */
+    internal val sessionFenceCancellations: Int get() = activeSessionFence.pendingCancellations
     private val _isForeground = MutableStateFlow(false)
     val isForeground: StateFlow<Boolean> = _isForeground.asStateFlow()
     var readAttemptId by mutableLongStateOf(0L)
@@ -1666,11 +1681,16 @@ class SessionController internal constructor(
         if (running != null && running.first == snapshot.organisationId && !running.second.isInvalidated &&
             workspaceMessages.isSettled) return
         val fence = SessionFence()
-        activeSessionFence.registerCancellation { fence.invalidate() }
-        val transport = buildMatrixTransport(snapshot.organisationId, fence) ?: return
+        val sessionFence = activeSessionFence
+        val registration = sessionFence.registerCancellation { fence.invalidate() }
+        val transport = buildMatrixTransport(snapshot.organisationId, fence) ?: run {
+            sessionFence.unregisterCancellation(registration)
+            return
+        }
         stopWorkspaceMessages()
         workspaceMatrixTransport = transport
         workspaceMatrixScope = snapshot.organisationId to fence
+        workspaceFenceRegistration = sessionFence to registration
         workspaceMessages = WorkspaceMessagesState.Syncing
         workers.execute {
             val result = runCatching { transport.syncWorkspace() }
@@ -1683,6 +1703,8 @@ class SessionController internal constructor(
     }
 
     private fun stopWorkspaceMessages() {
+        workspaceFenceRegistration?.let { (sessionFence, registration) -> sessionFence.unregisterCancellation(registration) }
+        workspaceFenceRegistration = null
         val previous = workspaceMatrixTransport ?: return
         workspaceMatrixTransport = null
         workspaceMatrixScope = null
@@ -1711,9 +1733,12 @@ class SessionController internal constructor(
             httpStub = matrixHttpStub,
             ssoCallbackUri = DevelopmentBuild.matrixSsoCallbackUri,
         )
-        val ssoAuthorizer = matrixSsoAuthorizer ?: MatrixSsoAuthorizer { request ->
-            backend?.authorizeMatrixSso(request)
-                ?: throw MatrixClientException(MatrixClientError.IDENTITY_UNAVAILABLE)
+        val ssoAuthorizer = matrixSsoAuthorizer ?: object : MatrixSsoAuthorizer {
+            override fun authorize(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant = authorize(request) {}
+
+            override fun authorize(request: MatrixSsoRedirectRequest, beforePresent: () -> Unit): MatrixSsoTokenGrant =
+                backend?.authorizeMatrixSso(request, beforePresent)
+                    ?: throw MatrixClientException(MatrixClientError.IDENTITY_UNAVAILABLE)
         }
         // The transport's load callback cannot fail. A failed vault read is carried to the SSO step, so
         // storage that cannot be read never leads to a sign-in prompt or to overwriting the session.
@@ -1727,9 +1752,13 @@ class SessionController internal constructor(
             matrixDomain = matrixDomain,
             vaultDeviceId = vaultDeviceId,
             owner = owner,
-            ssoAuthorizer = { request ->
-                if (vaultReadFailed.get()) throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
-                ssoAuthorizer.authorize(request)
+            ssoAuthorizer = object : MatrixSsoAuthorizer {
+                override fun authorize(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant = authorize(request) {}
+
+                override fun authorize(request: MatrixSsoRedirectRequest, beforePresent: () -> Unit): MatrixSsoTokenGrant {
+                    if (vaultReadFailed.get()) throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+                    return ssoAuthorizer.authorize(request, beforePresent)
+                }
             },
             loadVault = { _, _ ->
                 if (vault == null || binding == null || !isActive()) null
@@ -1786,9 +1815,11 @@ class SessionController internal constructor(
         // The session, not the conversation: an access that ends after its channel closed is still purged.
         val sessionActive = { !owner.isRetired && generation === owner }
         val store = client.store
-        val scope = exchangeScopeFor(owner)
-        val subject = scope?.subject
+        val subject = owner.authenticatedSubject()
         val tenantKey = "$issuer\n$subject\n${org.id.lowercase()}"
+        // Taken on a worker, at first use: it throws [MatrixExchangeStorageException] while an ended session's
+        // exchange state is still owed its removal, so nothing of that session is read or written meanwhile.
+        val scope = { exchangeScopeFor(owner) }
         return MatrixExchangeMode(
             resolve = resolve@{
                 val tenant = (fetchTenant(CoreTenantClient(requester), org.id) as? TenantResolution.Tenant)?.tenant
@@ -1802,10 +1833,13 @@ class SessionController internal constructor(
                 MatrixExchangeBinding(
                     serverSlug = tenant.slug,
                     exchange = endpoint?.let { checked ->
-                        { _: MatrixExchangeReason ->
+                        exchange@{ _: MatrixExchangeReason ->
+                            val realm = try { scope() } catch (_: MatrixExchangeStorageException) {
+                                return@exchange MatrixExchangeOutcome.StorageUnavailable
+                            } ?: throw MatrixClientException(MatrixClientError.SIGNED_OUT)
                             val installationId = installationId(vault, binding, isActive)
                             client.exchange(checked, serverName, account.userId, installationId,
-                                idToken = { freshIdToken(owner) }, fence = fence, scope = scope ?: throw MatrixClientException(MatrixClientError.SIGNED_OUT),
+                                idToken = { freshIdToken(owner) }, fence = fence, scope = realm,
                                 waitOutside = true, sessionActive = sessionActive)
                         }
                     },
@@ -1836,26 +1870,21 @@ class SessionController internal constructor(
             fallbackAvailable = matrixSessionExchange.fallbackAvailable,
             accountFor = { serverName ->
                 exchangeAccounts.account("$issuer\n@${subject.orEmpty()}:$serverName") {
-                    if (scope == null) MatrixExchangeAccount()
+                    if (subject == null) MatrixExchangeAccount()
                     else MatrixExchangeAccount(MatrixExchangeAccountRecord(
-                        read = { store.readAccount(scope, serverName) },
-                        write = { state -> sessionActive() && store.writeAccount(scope, serverName, state) },
+                        read = { store.readAccount(scope() ?: throw MatrixClientException(MatrixClientError.SIGNED_OUT), serverName) },
+                        write = { state -> sessionActive() && scope()?.let { store.writeAccount(it, serverName, state) } == true },
                         // An earlier process's pending removal: the slot is named without a tenant read.
-                        remove = { removeEndedSession(vault, issuer, scope.subject, serverName, org.id, sessionActive) },
+                        remove = { removeEndedSession(vault, issuer, subject, serverName, org.id, sessionActive) },
                     ))
                 }
             },
             rememberTenant = { slug ->
                 exchangeAccounts.rememberTenant(tenantKey, slug)
-                if (scope != null && sessionActive()) store.writeTenant(scope, org.id, slug)
+                val realm = scope()
+                realm != null && sessionActive() && store.writeTenant(realm, org.id, slug)
             },
-            rememberedTenant = {
-                exchangeAccounts.tenant(tenantKey) ?: scope?.let {
-                    try { store.readTenant(it, org.id) } catch (_: MatrixExchangeStorageException) {
-                        throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
-                    }
-                }
-            },
+            rememberedTenant = { exchangeAccounts.tenant(tenantKey) ?: scope()?.let { store.readTenant(it, org.id) } },
         )
     }
 
@@ -1866,9 +1895,57 @@ class SessionController internal constructor(
         synchronized(vaultStateLock) {
             exchangeScope?.takeIf { it.first === owner && it.second.subject == subject }?.let { return it.second }
             if (owner.isRetired || generation !== owner) return null
+            settleOwedExchangeCleanupLocked(store, owner.session.issuer)
             return store.beginSession(owner.session.issuer, subject).also { exchangeScope = owner to it }
         }
     }
+
+    /**
+     * Callers hold [vaultStateLock]. Finishes the removal an ended session of [issuer] still owes (in this process
+     * or an earlier one) before any session of that issuer reads the store again.
+     * @throws MatrixExchangeStorageException while the removal, or the flag that records it, cannot finish.
+     */
+    private fun settleOwedExchangeCleanupLocked(store: MatrixSessionExchangeDeadlines, issuer: String) {
+        val flag = sessionStateDir?.let { exchangeCleanupFlag(it, issuer) }
+        val flagged = flag?.let { file ->
+            val path = file.toPath()
+            when {
+                java.nio.file.Files.exists(path) -> true
+                java.nio.file.Files.notExists(path) -> false
+                else -> throw MatrixExchangeStorageException("clean-up flag unreadable")
+            }
+        } ?: false
+        if (!flagged && issuer !in owedExchangeCleanups) return
+        if (!store.beginRetirement(issuer).forget()) throw MatrixExchangeStorageException("clean-up owed")
+        if (flag != null && !deleteFileStrict(flag)) throw MatrixExchangeStorageException("clean-up flag kept")
+        owedExchangeCleanups.remove(issuer)
+    }
+
+    /** Callers hold [vaultStateLock]. Records that [issuer]'s ended sessions owe their exchange state's removal. */
+    private fun oweExchangeCleanupLocked(issuer: String): Long {
+        val serial = ++exchangeCleanupSerial
+        owedExchangeCleanups[issuer] = serial
+        val dir = sessionStateDir ?: return serial
+        // Best effort on disk; the process keeps it regardless, and the clean-up below usually finishes first.
+        runCatching {
+            if (!dir.isDirectory) dir.mkdirs()
+            val flag = exchangeCleanupFlag(dir, issuer)
+            java.io.FileOutputStream(flag).use { out -> out.write(byteArrayOf('1'.code.toByte())); out.fd.sync() }
+        }
+        return serial
+    }
+
+    /** Callers hold [vaultStateLock]. The removal owed under [serial] finished; a later retirement still owes its own. */
+    private fun settleExchangeCleanupLocked(issuer: String, serial: Long) {
+        if (owedExchangeCleanups[issuer] != serial) return
+        val dir = sessionStateDir
+        if (dir == null || deleteFileStrict(exchangeCleanupFlag(dir, issuer))) owedExchangeCleanups.remove(issuer)
+    }
+
+    /** One flag per issuer, named by a digest of it (no identifier is written in a file name). */
+    private fun exchangeCleanupFlag(dir: File, issuer: String): File = File(dir, "exchange-cleanup-" +
+        java.security.MessageDigest.getInstance("SHA-256").digest(issuer.toByteArray(Charsets.UTF_8))
+            .take(16).joinToString("") { "%02x".format(it) } + ".flag")
 
     /** Removes [serverName]'s session of [subject] from the vault, while the realm session holds. */
     private fun removeEndedSession(vault: RustSessionVault, issuer: String, subject: String, serverName: String,
@@ -1882,15 +1959,23 @@ class SessionController internal constructor(
      * The realm session of [issuer] ended: its exchange state (endpoint deadlines and retry counts, account
      * ends, remembered tenants) goes with it, so the next sign-in starts afresh. Retired here, synchronously:
      * an answer of the ended session still in flight records nothing from now on, and the clean-up on the
-     * worker removes only what the ended sessions recorded, never what a later sign-in records. The process's
-     * shared account states go in [endCore].
+     * worker removes only what the ended sessions recorded, never what a later sign-in records. A removal that
+     * cannot finish stays owed, in memory and flagged on disk: the issuer's next session (in this process or a
+     * later one) finishes it before reading the store, and fails closed until it can. The process's shared
+     * account states go in [endCore].
      */
     private fun retireExchangeState(issuer: String?) {
         synchronized(vaultStateLock) { exchangeScope = null }
         val store = matrixSessionExchange.client?.store ?: return
         if (issuer == null) return
+        // Owed (and flagged on disk) before the retirement: a removal that fails, or never runs because the
+        // process stops, is finished before the issuer's next session reads the store.
+        val serial = synchronized(vaultStateLock) { oweExchangeCleanupLocked(issuer) }
         val retirement = store.beginRetirement(issuer)
-        workers.execute { runCatching { retirement.forget() } }
+        workers.execute {
+            val removed = try { retirement.forget() } catch (_: RuntimeException) { false }
+            if (removed) synchronized(vaultStateLock) { settleExchangeCleanupLocked(issuer, serial) }
+        }
     }
 
     /** The issuer's `installation_id`, read from its vault entry (made there on first use). */

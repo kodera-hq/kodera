@@ -90,6 +90,10 @@ class SessionFence {
     val isInvalidated: Boolean
         get() = synchronized(lock) { invalidated }
 
+    /** How many cancellations are registered and not yet unregistered or run: for leak checks. */
+    val pendingCancellations: Int
+        get() = synchronized(lock) { cancelHandlers.size }
+
     fun checkActive() {
         if (isInvalidated) {
             throw MatrixClientException(MatrixClientError.SIGNED_OUT)
@@ -153,6 +157,16 @@ data class MatrixSsoTokenGrant(
 /** Injectable Synapse SSO authorizer seam (backed in production by `AppAuthBackend` Custom Tabs callback handling). */
 fun interface MatrixSsoAuthorizer {
     fun authorize(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant
+
+    /**
+     * [authorize], with [beforePresent] run immediately before the browser is shown, on the thread that shows
+     * it; a throw from it stops the sign-in with nothing shown. It must not block. An authorizer that presents
+     * nothing itself runs it first.
+     */
+    fun authorize(request: MatrixSsoRedirectRequest, beforePresent: () -> Unit): MatrixSsoTokenGrant {
+        beforePresent()
+        return authorize(request)
+    }
 }
 
 /** Pure-JVM HTTP inspection seam allowing `:app` host tests to assert real OkHttp Matrix calls without importing OkHttp. */
@@ -414,10 +428,11 @@ class MatrixRoomClient private constructor(
     }
 
 
-    fun joinRoom(homeserverOrigin: String, matrixAccessToken: String, roomId: String) {
+    fun joinRoom(homeserverOrigin: String, matrixAccessToken: String, roomId: String, beforeDispatch: (() -> Unit)? = null) {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         if (runCatching { MatrixRoomId.parse(roomId) }.isFailure) throw MatrixClientException(MatrixClientError.INVALID_INPUT)
-        val root = matrixJsonRequest("$homeserverOrigin/_matrix/client/v3/rooms/${percentEncodeSegment(roomId)}/join", "POST", matrixAccessToken, "{}".toByteArray())
+        val root = matrixJsonRequest("$homeserverOrigin/_matrix/client/v3/rooms/${percentEncodeSegment(roomId)}/join", "POST", matrixAccessToken,
+            "{}".toByteArray(), beforeDispatch = beforeDispatch)
         if ((root["room_id"] as? JsonValue.StringValue)?.value != roomId) throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
     }
 
@@ -533,6 +548,7 @@ class MatrixRoomClient private constructor(
         channelId: String,
         serverName: String,
         extraFence: SessionFence? = null,
+        beforeDispatch: (() -> Unit)? = null,
     ): MatrixRoomId {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         if (!TrustPolicy.canonicalNonNilUUID(channelId)) {
@@ -555,6 +571,7 @@ class MatrixRoomClient private constructor(
             matrixAccessToken = matrixAccessToken,
             jsonBody = null,
             extraFence = extraFence,
+            beforeDispatch = beforeDispatch,
         )
         val rawRoomId = (root["room_id"] as? JsonValue.StringValue)?.value
             ?: throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
@@ -565,13 +582,17 @@ class MatrixRoomClient private constructor(
         }
     }
 
-    /** Runs a bounded Matrix `/sync` (`timeline.limit: 25`, security state limit 16, `<= 262,144` bytes). */
+    /**
+     * Runs a bounded Matrix `/sync` (`timeline.limit: 25`, security state limit 16, `<= 262,144` bytes).
+     * [beforeDispatch] runs inside the sync lock, immediately before the request is sent; a throw sends nothing.
+     */
     fun sync(
         homeserverOrigin: String,
         matrixAccessToken: String,
         since: String? = null,
         roomId: String,
         extraFence: SessionFence? = null,
+        beforeDispatch: (() -> Unit)? = null,
     ): MatrixSyncBatch = synchronized(syncLock) {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         if (since != null && (since.isEmpty() || since.length > 256 || !TrustPolicy.isVisibleASCII(since))) {
@@ -599,6 +620,7 @@ class MatrixRoomClient private constructor(
                 jsonBody = null,
                 extraFence = extraFence,
                 responseByteLimit = SYNC_RESPONSE_BYTE_LIMIT,
+                beforeDispatch = beforeDispatch,
             )
             val nextBatch = (root["next_batch"] as? JsonValue.StringValue)?.value
             if (nextBatch.isNullOrEmpty()) {
@@ -698,13 +720,15 @@ class MatrixRoomClient private constructor(
         fromToken: String,
         limit: Int = SYNC_TIMELINE_LIMIT,
         extraFence: SessionFence? = null,
+        beforeDispatch: (() -> Unit)? = null,
     ): List<MatrixRawTimelineEvent> {
-        return fetchRoomMessagePage(homeserverOrigin, matrixAccessToken, roomId, fromToken, null, limit, extraFence).events
+        return fetchRoomMessagePage(homeserverOrigin, matrixAccessToken, roomId, fromToken, null, limit, extraFence, beforeDispatch).events
     }
 
     fun fetchRoomMessagePage(
         homeserverOrigin: String, matrixAccessToken: String, roomId: String,
         fromToken: String, toToken: String?, limit: Int, extraFence: SessionFence? = null,
+        beforeDispatch: (() -> Unit)? = null,
     ): MatrixTimelinePage {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         fun validToken(value: String) = value.isNotEmpty() && value.length <= 256 && TrustPolicy.isVisibleASCII(value)
@@ -717,7 +741,7 @@ class MatrixRoomClient private constructor(
         val root = matrixJsonRequest(
             url = "$homeserverOrigin/_matrix/client/v3/rooms/$encodedRoom/messages?$query",
             method = "GET", matrixAccessToken = matrixAccessToken, jsonBody = null,
-            extraFence = extraFence, responseByteLimit = SYNC_RESPONSE_BYTE_LIMIT,
+            extraFence = extraFence, responseByteLimit = SYNC_RESPONSE_BYTE_LIMIT, beforeDispatch = beforeDispatch,
         )
         val chunk = (root["chunk"] as? JsonValue.ArrayValue)?.values
             ?: throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
@@ -894,10 +918,11 @@ class MatrixRoomClient private constructor(
      * One workspace-wide `/sync` with a minimal filter (no timeline, state, presence or account data), so
      * the session is proven on the homeserver before any channel opens. Returns `next_batch`.
      */
-    fun syncWorkspace(homeserverOrigin: String, matrixAccessToken: String): String = synchronized(syncLock) {
+    fun syncWorkspace(homeserverOrigin: String, matrixAccessToken: String, beforeDispatch: (() -> Unit)? = null): String = synchronized(syncLock) {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         val query = "filter=" + percentEncodeSegment(WORKSPACE_SYNC_FILTER) + "&timeout=0"
-        val root = matrixJsonRequest("$homeserverOrigin/_matrix/client/v3/sync?$query", "GET", matrixAccessToken, null)
+        val root = matrixJsonRequest("$homeserverOrigin/_matrix/client/v3/sync?$query", "GET", matrixAccessToken, null,
+            beforeDispatch = beforeDispatch)
         val next = (root["next_batch"] as? JsonValue.StringValue)?.value
         if (next.isNullOrEmpty() || next.length > 256 || !TrustPolicy.isVisibleASCII(next)) {
             throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
@@ -965,6 +990,7 @@ class MatrixRoomClient private constructor(
         body: String,
         replyToEventId: String? = null,
         attachments: List<AttachmentMetadataRef> = emptyList(),
+        beforeDispatch: (() -> Unit)? = null,
     ): String {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         if (runCatching { MatrixRoomId.parse(roomId) }.isFailure ||
@@ -1013,7 +1039,7 @@ class MatrixRoomClient private constructor(
                 add(AttachmentMetadataRef.MATRIX_FIELD_NAME, arr)
             }
         }
-        return putRoomEvent(homeserverOrigin, matrixAccessToken, roomId, "m.room.message", transactionId, payload)
+        return putRoomEvent(homeserverOrigin, matrixAccessToken, roomId, "m.room.message", transactionId, payload, beforeDispatch)
     }
 
     fun editMessage(
@@ -1023,6 +1049,7 @@ class MatrixRoomClient private constructor(
         transactionId: String,
         targetEventId: String,
         newBody: String,
+        beforeDispatch: (() -> Unit)? = null,
     ): String {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         if (runCatching { MatrixRoomId.parse(roomId) }.isFailure ||
@@ -1050,7 +1077,7 @@ class MatrixRoomClient private constructor(
                 },
             )
         }
-        return putRoomEvent(homeserverOrigin, matrixAccessToken, roomId, "m.room.message", transactionId, payload)
+        return putRoomEvent(homeserverOrigin, matrixAccessToken, roomId, "m.room.message", transactionId, payload, beforeDispatch)
     }
 
     fun redactEvent(
@@ -1060,6 +1087,7 @@ class MatrixRoomClient private constructor(
         transactionId: String,
         targetEventId: String,
         reason: String? = null,
+        beforeDispatch: (() -> Unit)? = null,
     ): String {
         requirePlaintextAllowed(homeserverOrigin, roomId)
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
@@ -1086,6 +1114,7 @@ class MatrixRoomClient private constructor(
             method = "PUT",
             matrixAccessToken = matrixAccessToken,
             jsonBody = bodyBytes,
+            beforeDispatch = beforeDispatch,
         )
         val eventId = (root["event_id"] as? JsonValue.StringValue)?.value
         if (eventId == null || !isValidMatrixEventId(eventId)) {
@@ -1101,6 +1130,7 @@ class MatrixRoomClient private constructor(
         transactionId: String,
         targetEventId: String,
         emojiKey: String,
+        beforeDispatch: (() -> Unit)? = null,
     ): String {
         validateHomeserverOriginAndToken(homeserverOrigin, matrixAccessToken)
         if (runCatching { MatrixRoomId.parse(roomId) }.isFailure ||
@@ -1120,7 +1150,7 @@ class MatrixRoomClient private constructor(
                 },
             )
         }
-        return putRoomEvent(homeserverOrigin, matrixAccessToken, roomId, "m.reaction", transactionId, payload)
+        return putRoomEvent(homeserverOrigin, matrixAccessToken, roomId, "m.reaction", transactionId, payload, beforeDispatch)
     }
 
     /** Executes the 3-step Core-scoped attachment upload (`POST .../uploads` -> credential-free `PUT` -> `POST .../complete`). */
@@ -1204,6 +1234,7 @@ class MatrixRoomClient private constructor(
         eventType: String,
         transactionId: String,
         payload: JsonObject,
+        beforeDispatch: (() -> Unit)?,
     ): String {
         requirePlaintextAllowed(homeserverOrigin, roomId)
         val bodyBytes = payload.toString().toByteArray(Charsets.UTF_8)
@@ -1217,6 +1248,7 @@ class MatrixRoomClient private constructor(
             method = "PUT",
             matrixAccessToken = matrixAccessToken,
             jsonBody = bodyBytes,
+            beforeDispatch = beforeDispatch,
         )
         val eventId = (root["event_id"] as? JsonValue.StringValue)?.value
         if (eventId == null || !isValidMatrixEventId(eventId)) {
@@ -1233,6 +1265,7 @@ class MatrixRoomClient private constructor(
         extraFence: SessionFence? = null,
         responseByteLimit: Int = JSON_BYTE_LIMIT,
         oneShot: Boolean = false,
+        beforeDispatch: (() -> Unit)? = null,
     ): Map<String, JsonValue> = matrixJsonRequestInternal(
         url = url,
         method = method,
@@ -1241,6 +1274,7 @@ class MatrixRoomClient private constructor(
         extraFence = extraFence,
         responseByteLimit = responseByteLimit,
         oneShot = oneShot,
+        beforeDispatch = beforeDispatch,
     )
 
     private fun matrixJsonRequestInternal(
@@ -1252,6 +1286,8 @@ class MatrixRoomClient private constructor(
         responseByteLimit: Int = JSON_BYTE_LIMIT,
         /** A body OkHttp may never replay (a `503` with `Retry-After: 0`, a `408`): for single-use credentials. */
         oneShot: Boolean = false,
+        /** The caller's last check, run immediately before the request is sent (inside any lock the caller holds). */
+        beforeDispatch: (() -> Unit)? = null,
     ): Map<String, JsonValue> {
         val builder = Request.Builder()
             .url(url)
@@ -1268,8 +1304,10 @@ class MatrixRoomClient private constructor(
             else -> throw MatrixClientException(MatrixClientError.INVALID_INPUT)
         }
 
+        val request = builder.build()
+        beforeDispatch?.invoke()
         return try {
-            executeFencedCall(builder.build(), extraFence) { response ->
+            executeFencedCall(request, extraFence) { response ->
                 if (response.code in 300..399) {
                     throw MatrixClientException(MatrixClientError.PROTOCOL_VIOLATION)
                 }
@@ -1882,6 +1920,15 @@ class MatrixExchangeAccount(private val record: MatrixExchangeAccountRecord? = n
         retryRemoval()
     }
 
+    /**
+     * The end as this process already knows it, without reading the record, taking a lock or retrying the
+     * removal: for a check that must not block (the main thread, just before the browser shows).
+     * @throws MatrixClientException [MatrixClientError.ACCESS_ENDED] once ended.
+     */
+    fun checkNotEndedNow() {
+        if (ended) throw MatrixClientException(MatrixClientError.ACCESS_ENDED)
+    }
+
     /** @throws MatrixClientException [MatrixClientError.ACCESS_ENDED] once ended, after retrying a pending removal. */
     fun checkNotEnded() {
         if (!isAccessEnded) return
@@ -1978,13 +2025,15 @@ class MatrixExchangeBinding(
  * The fallback opens only where [fallbackAvailable] (the device's handler for the Matrix callback) holds and
  * the member asked. [accountFor] gives the process's one [MatrixExchangeAccount] of a homeserver (by server
  * name) for this member: every transport of the session shares it. [rememberTenant] keeps each slug [resolve]
- * gave; [rememberedTenant] may throw [MatrixClientException] when the kept slug cannot be read.
+ * gave before the transport uses it: false once the realm session ended, and a [MatrixExchangeStorageException]
+ * when it could not be made durable (neither is used then). [rememberedTenant] may throw [MatrixClientException]
+ * or [MatrixExchangeStorageException] when the kept slug cannot be read.
  */
 class MatrixExchangeMode(
     val resolve: () -> MatrixExchangeBinding?,
     val fallbackAvailable: () -> Boolean,
     val accountFor: (String) -> MatrixExchangeAccount = MatrixExchangeAccounts().let { accounts -> { accounts.account(it) } },
-    val rememberTenant: (String) -> Unit = {},
+    val rememberTenant: (String) -> Boolean = { true },
     val rememberedTenant: () -> String? = { null },
 )
 
@@ -2214,13 +2263,29 @@ class MatrixChannelConversationTransport private constructor(
         return establishExchanged(strategy, mode, refused = inMem).session.let { it.homeserverOrigin to it.accessToken }
     }
 
+    /**
+     * Exchange mode: the last check before a request with [token] is sent, run inside the Matrix client's lock
+     * (a `/sync` queued behind another one runs it once it gets the lock). The request is not sent once the
+     * token's homeserver ended the member's access, or once the token was refused or replaced meanwhile.
+     */
+    private fun dispatchGuard(token: String): (() -> Unit)? {
+        val mode = (authStrategy as? AuthStrategy.SsoVault)?.exchange ?: return null
+        val server = synchronized(stateLock) { cachedSession?.takeIf { it.accessToken == token }?.serverName } ?: matrixServerName
+        return {
+            val account = mode.accountFor(server)
+            checkAccount(account)
+            val current = synchronized(stateLock) { cachedSession }
+            if (account.isRefused(token) || current?.accessToken != token) throw MatrixClientException(MatrixClientError.UNAUTHORIZED)
+        }
+    }
+
     private fun <T> withAuthenticatedRetry(
         syncFence: SessionFence? = null,
-        block: (String, String, SessionFence?) -> T,
+        block: (String, String, SessionFence?, (() -> Unit)?) -> T,
     ): T {
         val (origin, token) = resolveAuthenticatedContext()
         return try {
-            block(origin, token, syncFence)
+            block(origin, token, syncFence, dispatchGuard(token))
         } catch (err: MatrixClientException) {
             val strategy = authStrategy as? AuthStrategy.SsoVault ?: throw err
             val current = synchronized(stateLock) { cachedSession }
@@ -2228,10 +2293,15 @@ class MatrixChannelConversationTransport private constructor(
                 throw err
             }
             if (strategy.exchange != null) {
+                if (current.accessToken != token) {
+                    // Another transport already replaced the session this request held: it is used as it is,
+                    // with no refresh, and still checked at dispatch.
+                    return block(current.homeserverOrigin, current.accessToken, syncFence, dispatchGuard(current.accessToken))
+                }
                 val recovered = recoverExchanged(strategy, strategy.exchange, current)
                 // A silent recovery keeps the caller's fence; only the interactive sign-in outlives it.
                 return block(recovered.session.homeserverOrigin, recovered.session.accessToken,
-                    if (recovered.interactive) null else syncFence)
+                    if (recovered.interactive) null else syncFence, dispatchGuard(recovered.session.accessToken))
             }
             val expectedSub = strategy.expectedSubjectProvider()
             val refreshToken = current.refreshToken
@@ -2283,7 +2353,7 @@ class MatrixChannelConversationTransport private constructor(
                 currentOwnUserId = recovered.userId
             }
             strategy.onSessionEstablished?.invoke(recovered)
-            block(recovered.homeserverOrigin, recovered.accessToken, if (reauthenticatedViaSso) null else syncFence)
+            block(recovered.homeserverOrigin, recovered.accessToken, if (reauthenticatedViaSso) null else syncFence, null)
         }
     }
 
@@ -2301,7 +2371,7 @@ class MatrixChannelConversationTransport private constructor(
      */
     fun syncWorkspace(): String {
         if ((authStrategy as? AuthStrategy.SsoVault)?.exchange == null) throw MatrixClientException(MatrixClientError.INVALID_INPUT)
-        return withAuthenticatedRetry { origin, token, _ -> roomClient.syncWorkspace(origin, token) }
+        return withAuthenticatedRetry { origin, token, _, guard -> roomClient.syncWorkspace(origin, token, guard) }
     }
 
     /**
@@ -2313,8 +2383,12 @@ class MatrixChannelConversationTransport private constructor(
         val known = exchangeBinding
         if (known != null && (known.exchange != null || !isMemberAction())) return known
         return mode.resolve()?.also { binding ->
-            // Kept for a later failed read: an ended tenant is never replaced by the organisation slug's.
-            runCatching { mode.rememberTenant(binding.serverSlug) }
+            // Kept, durably, before it is used: a later failed read (in this process or the next) never offers
+            // the organisation slug's homeserver in place of this tenant. A slug that cannot be kept is not used.
+            val kept = try { mode.rememberTenant(binding.serverSlug) } catch (_: MatrixExchangeStorageException) {
+                throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
+            }
+            if (!kept) throw MatrixClientException(MatrixClientError.SIGNED_OUT)
             synchronized(stateLock) {
                 organisationSlug = binding.serverSlug
                 matrixServerName = "${binding.serverSlug}.$matrixDomain"
@@ -2342,13 +2416,21 @@ class MatrixChannelConversationTransport private constructor(
 
     /**
      * Core's tenant read failed: the tenant this organisation resolved to before (in this process or an
-     * earlier one) still decides. Its ended access ends here too, instead of offering the organisation slug's.
+     * earlier one) still decides. Its account, with its server name; null when none was kept.
      */
-    private fun checkRememberedTenant(mode: MatrixExchangeMode) {
+    private fun rememberedTenant(mode: MatrixExchangeMode): Pair<String, MatrixExchangeAccount>? {
         val slug = try { mode.rememberedTenant() } catch (_: MatrixExchangeStorageException) {
             throw MatrixClientException(MatrixClientError.SERVICE_UNAVAILABLE)
-        } ?: return
-        checkAccount(mode.accountFor("$slug.$matrixDomain"))
+        } ?: return null
+        val server = "$slug.$matrixDomain"
+        return server to mode.accountFor(server)
+    }
+
+    /** Runs [block] under the locks of [accounts] (by server name), always taken in server-name order. */
+    private fun <T> withAccountLocks(accounts: List<Pair<String, MatrixExchangeAccount>>, block: () -> T): T {
+        val ordered = accounts.sortedBy { it.first }.map { it.second }.distinct()
+        fun locked(index: Int): T = if (index == ordered.size) block() else ordered[index].lock.withLock { locked(index + 1) }
+        return locked(0)
     }
 
     /**
@@ -2460,32 +2542,50 @@ class MatrixChannelConversationTransport private constructor(
         binding: MatrixExchangeBinding?,
         refused: PersistedMatrixSession?,
     ): Established {
-        if (binding == null) checkRememberedTenant(mode)
-        checkAccess(mode)
-        val account = account(mode)
+        // Without the tenant read, the tenant this organisation resolved to before ends this path too, at every
+        // step: an end recorded for it meanwhile (a sibling's `403`) stops the sign-in on today's homeserver.
+        val remembered = if (binding == null) rememberedTenant(mode) else null
+        val serverName = matrixServerName
+        val account = mode.accountFor(serverName)
+        val guarded = listOfNotNull(remembered, serverName to account)
+        fun checkAll() { guarded.forEach { checkAccount(it.second) } }
+        checkAll()
         val load = binding?.loadVault ?: { strategy.loadVault(strategy.organisationId, strategy.vaultDeviceId) }
         if (binding != null) usable(load, expectedSub, account, refused)?.let { return Established(adopt(strategy, it), false) }
         if (!mode.fallbackAvailable()) throw MatrixClientException(MatrixClientError.MESSAGES_UNAVAILABLE)
         if (!isMemberAction()) throw MatrixClientException(MatrixClientError.OPEN_MESSAGES_REQUIRED)
-        if (binding == null) usable(load, expectedSub, account, refused)?.let { return Established(adopt(strategy, it), false) }
-        val discovered = roomClient.discoverHomeserverOrigin(organisationSlug, matrixDomain)
+        if (binding == null) usable(load, expectedSub, account, refused)?.let {
+            checkAll()
+            return Established(adopt(strategy, it), false)
+        }
         // Discovery takes time, and so does the browser: a sibling's `403` meanwhile stops both.
-        checkAccount(account)
+        checkAll()
+        val discovered = roomClient.discoverHomeserverOrigin(organisationSlug, matrixDomain)
+        checkAll()
         val authenticated = roomClient.authenticateWithSso(
             homeserverOrigin = discovered,
-            serverName = matrixServerName,
+            serverName = serverName,
             deviceId = strategy.vaultDeviceId,
             expectedSubject = expectedSub,
-            ssoAuthorizer = { request ->
-                checkAccount(account)
-                strategy.ssoAuthorizer.authorize(request)
+            ssoAuthorizer = object : MatrixSsoAuthorizer {
+                override fun authorize(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant = authorize(request) {}
+
+                override fun authorize(request: MatrixSsoRedirectRequest, beforePresent: () -> Unit): MatrixSsoTokenGrant {
+                    checkAll()
+                    // The browser is shown later, on the main thread: an end recorded while it was queued there
+                    // still stops it, with a check that never blocks that thread.
+                    return strategy.ssoAuthorizer.authorize(request) {
+                        guarded.forEach { it.second.checkNotEndedNow() }
+                        beforePresent()
+                    }
+                }
             },
         )
         val bytes = authenticated.encodeVaultBytes()
         val saved = try {
-            account.lock.withLock {
+            withAccountLocks(guarded) {
                 // The access may have ended while the browser was open: the new session is not kept then.
-                !account.isAccessEnded &&
+                guarded.none { it.second.isAccessEnded } &&
                     (binding?.saveVault?.invoke(bytes) ?: strategy.saveVault(strategy.organisationId, strategy.vaultDeviceId, bytes))
             }
         } catch (error: Exception) {
@@ -2494,7 +2594,7 @@ class MatrixChannelConversationTransport private constructor(
         }
         if (!saved) {
             runCatching { roomClient.logout(authenticated.homeserverOrigin, authenticated.accessToken) }
-            account.checkNotEnded()
+            checkAll()
             throw MatrixClientException(MatrixClientError.SIGNED_OUT)
         }
         return Established(adopt(strategy, authenticated), interactive = true)
@@ -2524,7 +2624,16 @@ class MatrixChannelConversationTransport private constructor(
             val refreshToken = current.refreshToken?.takeUnless { account.isRefused(current.accessToken) }
             val refreshed = if (refreshToken == null) null else try {
                 val (newAccess, newRefresh) = roomClient.refreshSession(current.homeserverOrigin, refreshToken)
-                current.copy(accessToken = newAccess, refreshToken = newRefresh ?: refreshToken)
+                // Matrix answered: the single-use refresh token is spent now, whatever becomes of the rotation.
+                account.markRefused(current.accessToken)
+                try {
+                    current.copy(accessToken = newAccess, refreshToken = newRefresh ?: refreshToken)
+                } catch (invalid: MatrixClientException) {
+                    // A rotation that cannot be kept is logged out with its own token, and the spent session goes.
+                    runCatching { roomClient.logout(current.homeserverOrigin, newAccess) }
+                    synchronized(stateLock) { if (cachedSession === current) cachedSession = null }
+                    throw invalid
+                }
             } catch (refreshErr: MatrixClientException) {
                 if (refreshErr.reason != MatrixClientError.UNAUTHORIZED && refreshErr.reason != MatrixClientError.FORBIDDEN) {
                     throw refreshErr
@@ -2572,11 +2681,11 @@ class MatrixChannelConversationTransport private constructor(
         // backgrounding during the SSO Custom Tab never invalidates the single-use `loginToken`.
         val confidential = if (fetchWorkspace != null) workspaceChannelConfidentiality(fetchWorkspace.invoke(organisationId), channelId)
             else roomClient.channelConfidentiality(organisationId, channelId)
-        return withAuthenticatedRetry(syncFence = null) { origin, token, _ ->
-            val roomId = roomClient.resolveChannelRoomId(origin, token, channelId, matrixServerName, extraFence = null)
+        return withAuthenticatedRetry(syncFence = null) { origin, token, _, guard ->
+            val roomId = roomClient.resolveChannelRoomId(origin, token, channelId, matrixServerName, extraFence = null, beforeDispatch = guard)
             roomClient.bindChannelSecurity(organisationId, channelId, origin, roomId.rawValue, confidential)
-            roomClient.joinRoom(origin, token, roomId.rawValue)
-            val batch = roomClient.sync(origin, token, since = null, roomId = roomId.rawValue, extraFence = null)
+            roomClient.joinRoom(origin, token, roomId.rawValue, guard)
+            val batch = roomClient.sync(origin, token, since = null, roomId = roomId.rawValue, extraFence = null, beforeDispatch = guard)
             BootstrappedMatrixRoom(roomId.rawValue, batch)
         }
     }
@@ -2588,13 +2697,13 @@ class MatrixChannelConversationTransport private constructor(
         roomId: String,
         since: String?,
         syncFence: SessionFence?,
-    ): MatrixSyncBatch = withAuthenticatedRetry(syncFence) { origin, token, activeSyncFence ->
-        roomClient.sync(origin, token, since, roomId = roomId, extraFence = activeSyncFence)
+    ): MatrixSyncBatch = withAuthenticatedRetry(syncFence) { origin, token, activeSyncFence, guard ->
+        roomClient.sync(origin, token, since, roomId = roomId, extraFence = activeSyncFence, beforeDispatch = guard)
     }
 
     override fun backfillRoomPage(roomId: String, fromToken: String, toToken: String?, limit: Int): MatrixTimelinePage =
-        withAuthenticatedRetry { origin, token, activeSyncFence ->
-            roomClient.fetchRoomMessagePage(origin, token, roomId, fromToken, toToken, limit, activeSyncFence)
+        withAuthenticatedRetry { origin, token, activeSyncFence, guard ->
+            roomClient.fetchRoomMessagePage(origin, token, roomId, fromToken, toToken, limit, activeSyncFence, guard)
         }
 
     override fun backfillRoomMessages(roomId: String, fromToken: String, limit: Int): List<MatrixRawTimelineEvent> =
@@ -2605,11 +2714,11 @@ class MatrixChannelConversationTransport private constructor(
         fromToken: String,
         limit: Int,
         syncFence: SessionFence?,
-    ): List<MatrixRawTimelineEvent> = withAuthenticatedRetry(syncFence) { origin, token, activeSyncFence ->
-        roomClient.fetchRoomMessages(origin, token, roomId, fromToken, limit, extraFence = activeSyncFence)
+    ): List<MatrixRawTimelineEvent> = withAuthenticatedRetry(syncFence) { origin, token, activeSyncFence, guard ->
+        roomClient.fetchRoomMessages(origin, token, roomId, fromToken, limit, extraFence = activeSyncFence, beforeDispatch = guard)
     }
 
-    private fun <T> withPlaintextRoom(roomId: String, block: (String, String, SessionFence?) -> T): T {
+    private fun <T> withPlaintextRoom(roomId: String, block: (String, String, SessionFence?, (() -> Unit)?) -> T): T {
         val origin = synchronized(stateLock) { cachedHomeserverOrigin } ?: throw MatrixClientException(MatrixClientError.PLAINTEXT_FORBIDDEN)
         roomClient.requirePlaintextAllowed(origin, roomId)
         return withAuthenticatedRetry(block = block)
@@ -2621,23 +2730,23 @@ class MatrixChannelConversationTransport private constructor(
         body: String,
         replyToEventId: String?,
         attachments: List<AttachmentMetadataRef>,
-    ): String = withPlaintextRoom(roomId) { origin, token, _ ->
-        roomClient.sendTextMessage(origin, token, roomId, transactionId, body, replyToEventId, attachments)
+    ): String = withPlaintextRoom(roomId) { origin, token, _, guard ->
+        roomClient.sendTextMessage(origin, token, roomId, transactionId, body, replyToEventId, attachments, guard)
     }
 
     override fun editMessage(roomId: String, transactionId: String, targetEventId: String, newBody: String): String =
-        withPlaintextRoom(roomId) { origin, token, _ ->
-            roomClient.editMessage(origin, token, roomId, transactionId, targetEventId, newBody)
+        withPlaintextRoom(roomId) { origin, token, _, guard ->
+            roomClient.editMessage(origin, token, roomId, transactionId, targetEventId, newBody, guard)
         }
 
     override fun redactEvent(roomId: String, transactionId: String, targetEventId: String): String =
-        withPlaintextRoom(roomId) { origin, token, _ ->
-            roomClient.redactEvent(origin, token, roomId, transactionId, targetEventId)
+        withPlaintextRoom(roomId) { origin, token, _, guard ->
+            roomClient.redactEvent(origin, token, roomId, transactionId, targetEventId, beforeDispatch = guard)
         }
 
     override fun sendReaction(roomId: String, transactionId: String, targetEventId: String, emojiKey: String): String =
-        withPlaintextRoom(roomId) { origin, token, _ ->
-            roomClient.sendReaction(origin, token, roomId, transactionId, targetEventId, emojiKey)
+        withPlaintextRoom(roomId) { origin, token, _, guard ->
+            roomClient.sendReaction(origin, token, roomId, transactionId, targetEventId, emojiKey, guard)
         }
 
     override fun uploadAttachment(

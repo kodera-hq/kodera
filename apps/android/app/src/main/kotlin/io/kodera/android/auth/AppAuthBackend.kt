@@ -237,17 +237,19 @@ internal class AppAuthBackend(
         return archive.subject ?: deserialize(archive.state)?.let(::subjectOf)
     }
 
-    override fun authorizeMatrixSso(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant {
+    override fun authorizeMatrixSso(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant = authorizeMatrixSso(request) {}
+
+    override fun authorizeMatrixSso(request: MatrixSsoRedirectRequest, beforePresent: () -> Unit): MatrixSsoTokenGrant {
         try {
             IssuerAdmission.validateOrigin(request.homeserverOrigin, loopback)
         } catch (_: DomainFailure) {
             throw MatrixClientException(MatrixClientError.INVALID_INPUT)
         }
         AppAuthChecks.checkMatrixSsoRequest(request, loopback)
-        return matrixCallbackGuard.beforeBrowser(request.callbackUri, loopback) { authorizeAdmittedMatrixSso(request) }
+        return matrixCallbackGuard.beforeBrowser(request.callbackUri, loopback) { authorizeAdmittedMatrixSso(request, beforePresent) }
     }
 
-    private fun authorizeAdmittedMatrixSso(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant {
+    private fun authorizeAdmittedMatrixSso(request: MatrixSsoRedirectRequest, beforePresent: () -> Unit): MatrixSsoTokenGrant {
         val claim = browser.claim() ?: throw MatrixClientException(MatrixClientError.IDENTITY_UNAVAILABLE)
         return try {
             val endpointUri = Uri.parse("${request.homeserverOrigin}/_matrix/client/v3/login/sso/redirect")
@@ -258,17 +260,26 @@ internal class AppAuthBackend(
                 .build()
             browser.presenting(claim)
             browser.ensureLive(claim)
-            val presented = onMain<Boolean> { call ->
+            // The launch waits its turn on the main thread: the caller's last check runs there, right before the
+            // browser shows, so an end recorded meanwhile (a sibling's `access-ended`) still shows nothing.
+            val presented = onMain<Pair<Boolean, MatrixClientException?>> { call ->
+                val stopped = try { beforePresent(); null } catch (error: MatrixClientException) { error }
+                    catch (_: RuntimeException) { MatrixClientException(MatrixClientError.ACCESS_ENDED) }
+                if (stopped != null) {
+                    call.answer(false to stopped)
+                    return@onMain
+                }
                 val target = synchronized(lock) { presenter }
                 call.answer(
                     try {
-                        target?.present(authorizationService().getEndSessionRequestIntent(ssoRequest)) == true
+                        (target?.present(authorizationService().getEndSessionRequestIntent(ssoRequest)) == true) to null
                     } catch (_: ActivityNotFoundException) {
-                        false
+                        false to null
                     }
                 )
             }
-            if (!presented) throw MatrixClientException(MatrixClientError.IDENTITY_UNAVAILABLE)
+            presented.second?.let { throw it }
+            if (!presented.first) throw MatrixClientException(MatrixClientError.IDENTITY_UNAVAILABLE)
             val data = browser.await(claim)
             val rawCallbackUri = data.data?.toString()
             // Immediately strip any single-use loginToken from the Activity result Intent.

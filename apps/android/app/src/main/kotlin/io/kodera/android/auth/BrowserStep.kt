@@ -20,7 +20,13 @@ internal interface BrowserAuthorization {
     /** Cancels the sign-in in flight, at whatever step it is. False when there is none. */
     fun cancelAuthorization(): Boolean
     /** Launches the Synapse OIDC SSO browser flow and returns the single-use `loginToken` grant. */
-    fun authorizeMatrixSso(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant {
+    fun authorizeMatrixSso(request: MatrixSsoRedirectRequest): MatrixSsoTokenGrant = authorizeMatrixSso(request) {}
+
+    /**
+     * [authorizeMatrixSso], with [beforePresent] run on the main thread immediately before the browser shows:
+     * a throw from it stops the sign-in with nothing shown. It must not block.
+     */
+    fun authorizeMatrixSso(request: MatrixSsoRedirectRequest, beforePresent: () -> Unit): MatrixSsoTokenGrant {
         throw MatrixClientException(MatrixClientError.IDENTITY_UNAVAILABLE)
     }
 }

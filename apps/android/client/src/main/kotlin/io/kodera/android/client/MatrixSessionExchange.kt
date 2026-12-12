@@ -14,6 +14,8 @@ import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
 import java.net.Proxy
@@ -87,7 +89,10 @@ sealed interface MatrixExchangeOutcome {
     data object IdentityUnavailable : MatrixExchangeOutcome
     /** `403 access-ended`: terminal for this homeserver. */
     data object AccessEnded : MatrixExchangeOutcome
-    /** `429` after its bounded retries; its `Retry-After` is still kept as the endpoint's deadline. */
+    /**
+     * `429` after its bounded retries (its `Retry-After` is still kept as the endpoint's deadline), or a run of
+     * retried answers that spent every attempt without four consecutive `502`–`504`. Never a fallback.
+     */
     data object RateLimited : MatrixExchangeOutcome
     /** A `Retry-After` longer than the foreground wait is pending for this endpoint: nothing was sent. */
     data class Deferred(val notBeforeMillis: Long) : MatrixExchangeOutcome
@@ -180,7 +185,11 @@ class MatrixExchangeScope internal constructor(val issuer: String, val subject: 
 
 /** The clean-up of retired realm sessions; it removes only what they (or earlier processes) recorded. */
 fun interface MatrixExchangeRetirement {
-    fun forget()
+    /**
+     * Removes the retired records. False when any of them could not be listed or removed: they still read as
+     * absent in this process, but another process would read them again, so the caller keeps the clean-up owed.
+     */
+    fun forget(): Boolean
 }
 
 /**
@@ -258,6 +267,7 @@ abstract class EpochedMatrixExchangeStore : MatrixSessionExchangeDeadlines {
     protected abstract fun readRaw(name: String): String?
     /** Throws [MatrixExchangeStorageException] once the value is kept for the process but not made durable. */
     protected abstract fun writeRaw(name: String, value: String?)
+    /** Throws [MatrixExchangeStorageException] when the records cannot be listed. */
     protected abstract fun names(prefix: String): Collection<String>
 
     override fun beginSession(issuer: String, subject: String): MatrixExchangeScope =
@@ -284,13 +294,15 @@ abstract class EpochedMatrixExchangeStore : MatrixSessionExchangeDeadlines {
         true
     }
 
-    private fun forget(issuer: String, upTo: Long) = synchronized(this) {
-        for (name in names(digest(issuer) + "-").toList()) {
+    private fun forget(issuer: String, upTo: Long): Boolean = synchronized(this) {
+        val retired = try { names(digest(issuer) + "-").toList() } catch (_: MatrixExchangeStorageException) { return false }
+        var complete = true
+        for (name in retired) {
             if ((writtenAt[name] ?: 0L) > upTo) continue
-            writtenAt.remove(name)
-            // Best effort: a record that stays on disk still reads as absent in this process.
-            try { writeRaw(name, null) } catch (_: MatrixExchangeStorageException) { }
+            // A record that stays on disk still reads as absent in this process; the failure is reported.
+            try { writeRaw(name, null); writtenAt.remove(name) } catch (_: MatrixExchangeStorageException) { complete = false }
         }
+        complete
     }
 
     private fun isRetired(name: String, issuerKey: String): Boolean {
@@ -317,12 +329,23 @@ class FileMatrixSessionExchangeDeadlines(private val directory: File) : EpochedM
 
     override fun readRaw(name: String): String? {
         if (unsaved.containsKey(name)) return unsaved[name]
-        val file = File(directory, name)
-        if (!file.exists()) return null
-        return try { file.readText(Charsets.UTF_8) } catch (error: IOException) {
+        return try {
+            String(Files.readAllBytes(File(directory, name).toPath()), Charsets.UTF_8)
+        } catch (_: NoSuchFileException) {
+            // Absent only where the directory itself answers; one that cannot be searched fails closed.
+            if (directoryAnswers()) null else throw MatrixExchangeStorageException("unreadable")
+        } catch (error: IOException) {
+            throw MatrixExchangeStorageException("unreadable", error)
+        } catch (error: SecurityException) {
             throw MatrixExchangeStorageException("unreadable", error)
         }
     }
+
+    /** The directory is confirmed absent (nothing was ever recorded), or is one this process can search and list. */
+    private fun directoryAnswers(): Boolean = try {
+        val path = directory.toPath()
+        Files.notExists(path) || (Files.isDirectory(path) && Files.isReadable(path) && Files.isExecutable(path))
+    } catch (_: SecurityException) { false }
 
     override fun writeRaw(name: String, value: String?) {
         val file = File(directory, name)
@@ -348,9 +371,16 @@ class FileMatrixSessionExchangeDeadlines(private val directory: File) : EpochedM
         }
     }
 
-    override fun names(prefix: String): Collection<String> =
-        ((directory.listFiles()?.map { it.name }?.filter { !it.endsWith(".tmp") } ?: emptyList()) + unsaved.keys)
+    override fun names(prefix: String): Collection<String> {
+        val listed = try { directory.listFiles() } catch (error: SecurityException) {
+            throw MatrixExchangeStorageException("unlisted", error)
+        }
+        if (listed == null && !directoryAnswersAbsent()) throw MatrixExchangeStorageException("unlisted")
+        return ((listed?.map { it.name }?.filter { !it.endsWith(".tmp") } ?: emptyList()) + unsaved.keys)
             .filter { it.startsWith(prefix) }.toSet()
+    }
+
+    private fun directoryAnswersAbsent(): Boolean = try { Files.notExists(directory.toPath()) } catch (_: SecurityException) { false }
 }
 
 /**
@@ -477,9 +507,10 @@ class MatrixSessionExchangeClient internal constructor(
                     is Answer.Session -> {
                         // The session is issued: whatever the store says, it reaches [issued], which logs it out
                         // when it cannot be kept. A state that cannot be cleared on disk is cleared for the process.
-                        try { deadlines.write(realm, url, null) } catch (_: MatrixExchangeStorageException) { }
+                        // The store refuses the clear once [realm] retired, whatever [sessionActive] says.
+                        val stillCurrent = try { deadlines.write(realm, url, null) } catch (_: MatrixExchangeStorageException) { true }
                         val outcome = issued(answer.body, endpoint, serverName, expectedUserId, fence)
-                        if (outcome is MatrixExchangeOutcome.Issued && !sessionActive()) {
+                        if (outcome is MatrixExchangeOutcome.Issued && (!stillCurrent || !sessionActive())) {
                             // The realm session ended while the request was in flight: no live token is left behind.
                             logout(outcome.session)
                             throw MatrixClientException(MatrixClientError.SIGNED_OUT)
@@ -502,6 +533,12 @@ class MatrixSessionExchangeClient internal constructor(
                         }
                         403 -> {
                             // Terminal whatever the storage says: kept for the process even when the disk refuses it.
+                            // The account's end is written first, with its removal pending: a process stopped
+                            // before the caller ends the account still never restores or sends its session, even
+                            // once Core stops advertising this URL. A retired realm session records neither.
+                            if (sessionActive()) try {
+                                deadlines.writeAccount(realm, serverName, MatrixExchangeAccountState(accessEnded = true, removalPending = true))
+                            } catch (_: MatrixExchangeStorageException) { }
                             try { put(MatrixExchangeHold(accessEnded = true)) } catch (_: MatrixExchangeStorageException) { }
                             MatrixExchangeOutcome.AccessEnded
                         }
@@ -527,8 +564,10 @@ class MatrixSessionExchangeClient internal constructor(
                             val mixed = MatrixExchangeOutcome.Transport(lastReason)
                             if (next.serverErrors > MAX_SERVER_RETRIES) { clear(); MatrixExchangeOutcome.Unavailable }
                             else if (next.failures > MAX_SERVER_RETRIES) { clear(); mixed }
+                            // Attempts spent before four consecutive server answers: a transient end, never the
+                            // fallback's [MatrixExchangeOutcome.Unavailable].
                             else retry(next, withJitter(backoffMillis(next.failures, answer.retryAfterSeconds)),
-                                if (next.transportErrors == 0) MatrixExchangeOutcome.Unavailable else mixed)
+                                if (next.transportErrors == 0) MatrixExchangeOutcome.RateLimited else mixed)
                         }
                         // The contract's request errors: the service is there and refused this request.
                         400, 413, 415, 431 -> { clear(); MatrixExchangeOutcome.RequestRejected }

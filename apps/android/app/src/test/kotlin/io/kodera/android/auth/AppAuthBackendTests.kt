@@ -175,4 +175,58 @@ class AppAuthBackendTests {
         assertNull(FreshToken("access", StoredGrant(url("https", "id.kodera.test/realms/acme"), "{}")).takeIdToken())
         assertNotNull(fresh.grant)
     }
+
+    /**
+     * The Matrix sign-in's browser launch waits its turn on the main thread; an end recorded meanwhile stops it
+     * there, right before it would show: nothing is presented, access ended surfaces, and the step is free again.
+     */
+    @Test fun anEndRecordedWhileTheLaunchWaitsOnTheMainThreadPresentsNothing() {
+        val backend = AppAuthBackend(org.robolectric.RuntimeEnvironment.getApplication(),
+            io.kodera.android.domain.LoopbackPolicy.REFUSE, callbackHandler = { true })
+        val presented = AtomicInteger()
+        backend.attach { presented.incrementAndGet(); false }
+        val request = io.kodera.android.client.MatrixRoomClient.buildSsoRedirectRequest(url("https", "atelier.kodera.test"),
+            loopback = io.kodera.android.domain.LoopbackPolicy.REFUSE)
+        val ended = java.util.concurrent.atomic.AtomicBoolean(false)
+        val checkedOnMain = java.util.concurrent.atomic.AtomicBoolean(false)
+        val checks = AtomicInteger()
+        val pool = Executors.newSingleThreadExecutor()
+        fun launch() = pool.submit<io.kodera.android.client.MatrixClientError?> {
+            try {
+                backend.authorizeMatrixSso(request) {
+                    checks.incrementAndGet()
+                    checkedOnMain.set(android.os.Looper.myLooper() == android.os.Looper.getMainLooper())
+                    if (ended.get()) throw io.kodera.android.client.MatrixClientException(io.kodera.android.client.MatrixClientError.ACCESS_ENDED)
+                }
+                null
+            } catch (error: io.kodera.android.client.MatrixClientException) { error.reason }
+        }
+        val main = org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+        fun finish(future: java.util.concurrent.Future<io.kodera.android.client.MatrixClientError?>): io.kodera.android.client.MatrixClientError? {
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (!future.isDone && System.nanoTime() < end) { main.idle(); Thread.sleep(5) }
+            return future.get(1, TimeUnit.SECONDS)
+        }
+        try {
+            val stopped = launch()
+            // Queued for the main thread; the end is recorded before it runs.
+            val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+            while (main.isIdle && System.nanoTime() < end) Thread.sleep(5)
+            ended.set(true)
+            assertEquals(io.kodera.android.client.MatrixClientError.ACCESS_ENDED, finish(stopped))
+            assertTrue(checkedOnMain.get())
+            assertEquals(0, presented.get())
+
+            // The step was released: the next launch claims it and runs its check on the main thread again (with no
+            // browser installed here, it then ends as unavailable).
+            ended.set(false)
+            checkedOnMain.set(false)
+            assertEquals(io.kodera.android.client.MatrixClientError.IDENTITY_UNAVAILABLE, finish(launch()))
+            assertEquals(2, checks.get())
+            assertTrue(checkedOnMain.get())
+        } finally {
+            pool.shutdownNow()
+            backend.close()
+        }
+    }
 }
