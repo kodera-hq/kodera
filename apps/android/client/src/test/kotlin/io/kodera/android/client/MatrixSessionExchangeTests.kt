@@ -687,6 +687,11 @@ class MatrixSessionExchangeTests {
         inactive.sessionActive = { false }
         assertEquals(MatrixClientError.SIGNED_OUT, assertThrows(MatrixClientException::class.java) { inactive.exchange() }.reason)
         assertNull(inactive.store.read(inactive.scope, endpoint.url))
+        // A session issued after the realm session ended is logged out, never left live.
+        val late = Harness(script = statuses(200))
+        late.sessionActive = { false }
+        assertEquals(MatrixClientError.SIGNED_OUT, assertThrows(MatrixClientException::class.java) { late.exchange() }.reason)
+        assertEquals(listOf("Bearer syt_access"), late.logouts.toList())
         // A closed channel (its fence) is not the realm session: the 403 is still recorded.
         lateinit var closed: Harness
         closed = Harness { _, request -> closed.fence.invalidate(); reply(request, 403, "{}") }

@@ -475,9 +475,16 @@ class MatrixSessionExchangeClient internal constructor(
                 val counted = latest.copy(notBeforeMillis = 0L, recordedAtMillis = 0L, attempts = latest.attempts + 1)
                 val outcome: MatrixExchangeOutcome? = when (val answer = send(endpoint, token, body, fence)) {
                     is Answer.Session -> {
-                        // The session is issued: a state that cannot be cleared on disk is still cleared for the process.
-                        try { clear() } catch (_: MatrixExchangeStorageException) { }
-                        return issued(answer.body, endpoint, serverName, expectedUserId, fence)
+                        // The session is issued: whatever the store says, it reaches [issued], which logs it out
+                        // when it cannot be kept. A state that cannot be cleared on disk is cleared for the process.
+                        try { deadlines.write(realm, url, null) } catch (_: MatrixExchangeStorageException) { }
+                        val outcome = issued(answer.body, endpoint, serverName, expectedUserId, fence)
+                        if (outcome is MatrixExchangeOutcome.Issued && !sessionActive()) {
+                            // The realm session ended while the request was in flight: no live token is left behind.
+                            logout(outcome.session)
+                            throw MatrixClientException(MatrixClientError.SIGNED_OUT)
+                        }
+                        return outcome
                     }
                     is Answer.Failed -> {
                         lastReason = answer.reason
