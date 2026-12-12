@@ -97,7 +97,7 @@ pub fn canonical_exchange_issuer(raw: &str) -> Result<String, KeychainError> {
     }
     Ok(format!("https://{host}/realms/{realm}"))
 }
-const BASE64URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-";
+const BASE64URL: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
 fn installation_valid(raw: &str) -> bool {
     let bytes = raw.len() * 6 / 8;
     if !(16..=32).contains(&bytes) || raw.len() != (bytes * 8).div_ceil(6) {
@@ -276,9 +276,12 @@ impl IssuerExchangeStore {
     pub fn with_backend(backend: LocalExchangeBackend) -> Self {
         Self { backend }
     }
-    fn read(&self, issuer: &str) -> Result<Option<IssuerExchangeEntry>, KeychainError> {
-        let fingerprint = self.backend.machine_fingerprint()?;
-        let Some(raw) = self.backend.read(issuer)? else {
+    fn read(
+        &self,
+        issuer: &str,
+        fingerprint: &str,
+    ) -> Result<Option<IssuerExchangeEntry>, KeychainError> {
+        let Some(raw) = self.backend.read(issuer, fingerprint)? else {
             return Ok(None);
         };
         if raw.len() > MAX_EXCHANGE_ENTRY_BYTES {
@@ -292,9 +295,14 @@ impl IssuerExchangeStore {
         entry.validate(issuer)?;
         Ok(Some(entry))
     }
-    fn write(&self, issuer: &str, entry: &IssuerExchangeEntry) -> Result<(), KeychainError> {
+    fn write(
+        &self,
+        issuer: &str,
+        fingerprint: &str,
+        entry: &IssuerExchangeEntry,
+    ) -> Result<(), KeychainError> {
         entry.validate(issuer)?;
-        if entry.machine_fingerprint != self.backend.machine_fingerprint()? {
+        if entry.machine_fingerprint != fingerprint {
             return Err(KeychainError::InvalidInstallation);
         }
         // A fixed-size writer refuses overflow without reallocating and abandoning secret bytes.
@@ -305,25 +313,27 @@ impl IssuerExchangeStore {
             writer.position() as usize
         };
         raw.truncate(length);
-        self.backend.write(issuer, &raw)
+        self.backend.write(issuer, fingerprint, &raw)
     }
     pub fn load(&self, issuer: &str) -> Result<Option<IssuerExchangeEntry>, KeychainError> {
         let issuer = canonical_exchange_issuer(issuer)?;
         let _guard = EXCHANGE_IO
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
-        self.read(&issuer)
+        let fingerprint = self.backend.machine_fingerprint()?;
+        self.read(&issuer, &fingerprint)
     }
     pub fn ensure_issuer(&self, issuer: &str) -> Result<IssuerExchangeEntry, KeychainError> {
         let issuer = canonical_exchange_issuer(issuer)?;
         let _guard = EXCHANGE_IO
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
-        if let Some(entry) = self.read(&issuer)? {
+        let fingerprint = self.backend.machine_fingerprint()?;
+        if let Some(entry) = self.read(&issuer, &fingerprint)? {
             return Ok(entry);
         }
-        let entry = IssuerExchangeEntry::new(&issuer, self.backend.machine_fingerprint()?)?;
-        self.write(&issuer, &entry)?;
+        let entry = IssuerExchangeEntry::new(&issuer, fingerprint.clone())?;
+        self.write(&issuer, &fingerprint, &entry)?;
         Ok(entry)
     }
     pub fn store_session(
@@ -335,15 +345,16 @@ impl IssuerExchangeStore {
         let _guard = EXCHANGE_IO
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
+        let fingerprint = self.backend.machine_fingerprint()?;
         let mut entry = self
-            .read(&issuer)?
+            .read(&issuer, &fingerprint)?
             .ok_or(KeychainError::InvalidInstallation)?;
         session.validate(entry.installation_id(), &issuer)?;
         entry
             .sessions
             .retain(|s| s.server_name != session.server_name || s.user_id != session.user_id);
         entry.sessions.push(session);
-        self.write(&issuer, &entry)
+        self.write(&issuer, &fingerprint, &entry)
     }
     pub fn delete_session(
         &self,
@@ -358,11 +369,12 @@ impl IssuerExchangeStore {
         let _guard = EXCHANGE_IO
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
-        if let Some(mut entry) = self.read(&issuer)? {
+        let fingerprint = self.backend.machine_fingerprint()?;
+        if let Some(mut entry) = self.read(&issuer, &fingerprint)? {
             entry
                 .sessions
                 .retain(|s| s.server_name != server || s.user_id != user);
-            self.write(&issuer, &entry)?;
+            self.write(&issuer, &fingerprint, &entry)?;
         }
         Ok(())
     }
@@ -371,15 +383,17 @@ impl IssuerExchangeStore {
         let _guard = EXCHANGE_IO
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
-        self.backend.delete(&issuer)
+        let fingerprint = self.backend.machine_fingerprint()?;
+        self.backend.delete(&issuer, &fingerprint)
     }
     pub fn rotate_issuer(&self, issuer: &str) -> Result<IssuerExchangeEntry, KeychainError> {
         let issuer = canonical_exchange_issuer(issuer)?;
         let _guard = EXCHANGE_IO
             .lock()
             .map_err(|_| KeychainError::BackendFailure)?;
-        let entry = IssuerExchangeEntry::new(&issuer, self.backend.machine_fingerprint()?)?;
-        self.write(&issuer, &entry)?;
+        let fingerprint = self.backend.machine_fingerprint()?;
+        let entry = IssuerExchangeEntry::new(&issuer, fingerprint.clone())?;
+        self.write(&issuer, &fingerprint, &entry)?;
         Ok(entry)
     }
     pub fn clear_ram_cache(&self) { /* No credentials retained between operations. */
@@ -435,6 +449,25 @@ mod validation_tests {
         ] {
             assert!(!installation_valid(raw));
         }
+    }
+    #[test]
+    fn installation_encoding_matches_base64url_known_answer() {
+        let encoded = installation_encode(&[0xff; 16]);
+        assert_eq!(encoded.as_str(), "_____________________w");
+        assert!(installation_valid(&encoded));
+        let mut decoded = Vec::new();
+        let mut bits = 0u32;
+        let mut count = 0;
+        for b in encoded.bytes() {
+            let value = BASE64URL.iter().position(|v| *v == b).unwrap() as u32;
+            bits = (bits << 6) | value;
+            count += 6;
+            if count >= 8 {
+                count -= 8;
+                decoded.push((bits >> count) as u8);
+            }
+        }
+        assert_eq!(decoded, [0xff; 16]);
     }
     #[test]
     fn serialization_errors_distinguish_capacity_from_other_failures() {

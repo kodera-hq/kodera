@@ -1343,6 +1343,10 @@ impl KeychainBackend for DebugVaultKeychainBackend {
 /// Supplies a digest of a machine-local identity; unavailable identities never fall back.
 pub trait MachineIdentityProvider: Send + Sync {
     fn machine_fingerprint(&self) -> Result<String, KeychainError>;
+    /// Independently admits destructive filesystem operations on a fixed local volume.
+    fn admit_fixed_volume(&self) -> Result<(), KeychainError> {
+        Err(KeychainError::BackendUnavailable)
+    }
 }
 struct HostMachineIdentityProvider {
     platform: OsKeychainPlatform,
@@ -1409,7 +1413,24 @@ impl MachineIdentityProvider for HostMachineIdentityProvider {
         };
         Ok(hex_digest(identity.trim().to_ascii_lowercase().as_bytes()))
     }
+    fn admit_fixed_volume(&self) -> Result<(), KeychainError> {
+        let root = self
+            .root
+            .as_ref()
+            .and_then(|p| p.to_str())
+            .ok_or(KeychainError::BackendUnavailable)?;
+        validate_windows_local_root(root)?;
+        let out = self.runner.run_piped(&resolve_windows_powershell_program(),
+            &["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+              "$ErrorActionPreference='Stop'; $p=[Console]::In.ReadToEnd(); $d=Get-CimInstance Win32_LogicalDisk -Filter (\"DeviceID='\"+$p.Substring(0,2)+\"'\"); if ($d.DriveType -ne 3) { exit 1 }".into()],
+            Some(root.as_bytes())).map_err(|_| KeychainError::BackendUnavailable)?;
+        if out.status_code != Some(0) || out.timed_out || out.missing_program {
+            return Err(KeychainError::BackendUnavailable);
+        }
+        Ok(())
+    }
 }
+
 fn valid_machine_id(raw: &str) -> bool {
     let shape = match raw.len() {
         32 => raw.bytes().all(|b| b.is_ascii_hexdigit()),
@@ -1479,6 +1500,14 @@ pub(crate) const WINDOWS_LOCAL_DPAPI: &str = concat!(
     "} else { throw 'invalid' } ",
     "} catch { $exitCode=1 } finally { foreach ($buffer in @($inputBuffer,$entropy,$bytes,$result,$encoded)) { if ($null -ne $buffer) { [Array]::Clear($buffer,0,$buffer.Length) } } }; exit $exitCode"
 );
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WindowsExchangeEnvelope {
+    v: u8,
+    machine: String,
+    dpapi: String,
+}
 
 /// Separate backend for issuer entries. No metadata index, RAM fallback or roaming vault.
 pub struct LocalExchangeBackend {
@@ -1626,10 +1655,15 @@ impl LocalExchangeBackend {
         reject_link_components(&path)?;
         Ok(path)
     }
-    fn dpapi(&self, seal: bool, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeychainError> {
+    fn dpapi(
+        &self,
+        seal: bool,
+        fingerprint: &str,
+        bytes: &[u8],
+    ) -> Result<Zeroizing<Vec<u8>>, KeychainError> {
         let mut input = Zeroizing::new(Vec::with_capacity(bytes.len() + 70));
         input.extend_from_slice(if seal { b"seal  " } else { b"unseal" });
-        input.extend_from_slice(self.machine_fingerprint()?.as_bytes());
+        input.extend_from_slice(fingerprint.as_bytes());
         input.extend_from_slice(bytes);
         let mut output = self
             .run(
@@ -1657,6 +1691,7 @@ impl LocalExchangeBackend {
     fn native(
         &self,
         issuer: &str,
+        fingerprint: &str,
         op: &str,
         bytes: Option<&[u8]>,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, KeychainError> {
@@ -1730,26 +1765,47 @@ impl LocalExchangeBackend {
                     "false".into(),
                     "account".into(),
                     account,
+                    "machine".into(),
+                    fingerprint.into(),
                 ]);
                 self.run(&resolve_linux_secret_tool_program(), &args, bytes)
             }
             OsKeychainPlatform::WindowsPasswordVault => Err(KeychainError::BackendFailure),
         }
     }
-    pub(super) fn read(&self, issuer: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeychainError> {
+    pub(super) fn read(
+        &self,
+        issuer: &str,
+        fingerprint: &str,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeychainError> {
         if self.platform == OsKeychainPlatform::WindowsPasswordVault {
             let path = self.windows_path(issuer)?;
             let Some(sealed) = read_bounded_regular_file(&path, 8192)? else {
                 return Ok(None);
             };
-            return match self.dpapi(false, sealed.as_bytes()) {
-                Ok(raw) => Ok(Some(raw)),
-                Err(KeychainError::BackendFailure) => Ok(None),
-                Err(error) => Err(error),
-            };
+            let envelope: WindowsExchangeEnvelope = serde_json::from_slice(sealed.as_bytes())
+                .map_err(|_| KeychainError::BackendFailure)?;
+            if envelope.v != 1
+                || envelope.machine.len() != 64
+                || !envelope
+                    .machine
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || !valid_dpapi_base64(envelope.dpapi.as_bytes())
+            {
+                return Err(KeychainError::BackendFailure);
+            }
+            if envelope.machine != fingerprint {
+                return Ok(None);
+            }
+            return self
+                .dpapi(false, fingerprint, envelope.dpapi.as_bytes())
+                .map(Some)
+                .map_err(|_| KeychainError::BackendFailure);
         }
         let mut raw = self.native(
             issuer,
+            fingerprint,
             if self.platform == OsKeychainPlatform::MacOsSecurity {
                 "find"
             } else {
@@ -1764,7 +1820,12 @@ impl LocalExchangeBackend {
         }
         Ok(raw)
     }
-    pub(super) fn write(&self, issuer: &str, bytes: &[u8]) -> Result<(), KeychainError> {
+    pub(super) fn write(
+        &self,
+        issuer: &str,
+        fingerprint: &str,
+        bytes: &[u8],
+    ) -> Result<(), KeychainError> {
         if bytes.len() > super::exchange::MAX_EXCHANGE_ENTRY_BYTES {
             return Err(KeychainError::SecretTooLarge);
         }
@@ -1773,11 +1834,20 @@ impl LocalExchangeBackend {
             fs::create_dir_all(path.parent().ok_or(KeychainError::BackendFailure)?)
                 .map_err(|_| KeychainError::BackendFailure)?;
             reject_link_components(&path)?;
-            let sealed = self.dpapi(true, bytes)?;
-            return write_atomic_0600(&path, &sealed);
+            let sealed = self.dpapi(true, fingerprint, bytes)?;
+            let envelope = WindowsExchangeEnvelope {
+                v: 1,
+                machine: fingerprint.into(),
+                dpapi: String::from_utf8(sealed.to_vec())
+                    .map_err(|_| KeychainError::BackendFailure)?,
+            };
+            let encoded =
+                serde_json::to_vec(&envelope).map_err(|_| KeychainError::BackendFailure)?;
+            return write_atomic_0600(&path, &encoded);
         }
         self.native(
             issuer,
+            fingerprint,
             if self.platform == OsKeychainPlatform::MacOsSecurity {
                 "add"
             } else {
@@ -1788,9 +1858,10 @@ impl LocalExchangeBackend {
         .ok_or(KeychainError::BackendFailure)
         .map(|_| ())
     }
-    pub(super) fn delete(&self, issuer: &str) -> Result<(), KeychainError> {
+    pub(super) fn delete(&self, issuer: &str, fingerprint: &str) -> Result<(), KeychainError> {
         if self.platform == OsKeychainPlatform::WindowsPasswordVault {
             let path = self.windows_path(issuer)?;
+            self.identity.admit_fixed_volume()?;
             match fs::remove_file(&path) {
                 Ok(()) => (),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
@@ -1822,6 +1893,7 @@ impl LocalExchangeBackend {
         }
         self.native(
             issuer,
+            fingerprint,
             if self.platform == OsKeychainPlatform::MacOsSecurity {
                 "delete"
             } else {

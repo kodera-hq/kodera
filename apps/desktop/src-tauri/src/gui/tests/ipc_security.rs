@@ -1025,7 +1025,7 @@ mod native_auth {
                     .native_oidc
                     .revision
                     .load(std::sync::atomic::Ordering::SeqCst),
-                revision + u64::from(!refused)
+                revision
             );
             assert_eq!(
                 bridge

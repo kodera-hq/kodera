@@ -363,6 +363,7 @@ impl DesktopWebViewBridge {
         self.native_oidc
             .revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.native_oidc.prune_idle_refresh_slots();
         self.core_requests.abort_all();
         self.host.clear_active_session();
         self.listeners.clear();
@@ -380,6 +381,7 @@ impl DesktopWebViewBridge {
         self.native_oidc
             .revision
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.native_oidc.prune_idle_refresh_slots();
         self.core_requests.abort_all();
         self.host.clear_active_session();
         self.authorized_stack_dirs.clear();
@@ -725,6 +727,7 @@ impl DesktopWebViewBridge {
                     self.native_oidc
                         .revision
                         .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    self.native_oidc.prune_idle_refresh_slots();
                 }
                 return Ok(dispatch(NativeIpcTask::Oidc(NativeOidcTask {
                     services: self.native_oidc.clone(),
