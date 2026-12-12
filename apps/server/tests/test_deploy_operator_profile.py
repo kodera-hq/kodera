@@ -103,6 +103,8 @@ COMMANDS = [
     # The pilot's operator override of a tenant's status (QUICK_WORKSPACE.md §5) and SRE summary.
     "tenant_status",
     "sre_status",
+    # The native session exchange switch and its audited stop override (SRV-ADR-0027).
+    "matrix_session_exchange",
     # The tenant agent's credential (ADR-0016), and the read-only lag report that comes with it.
     "enrol_tenant_agent",
     "revoke_tenant_agent",

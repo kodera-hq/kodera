@@ -712,6 +712,44 @@ def record_tenant_status_event(
     )
 
 
+# The operator's native session exchange command (`manage.py matrix_session_exchange`,
+# SRV-ADR-0027): one row per change, by the staff operator who ran it.
+MATRIX_EXCHANGE_ACTIONS = frozenset(
+    {
+        "tenant.matrix_exchange_enabled",
+        "tenant.matrix_exchange_host_updated",
+        "tenant.matrix_exchange_disabled",
+        "tenant.matrix_exchange_stop_overridden",
+    }
+)
+
+
+def record_matrix_exchange_event(
+    *,
+    action: str,
+    tenant_id: UUID,
+    organisation_id: UUID,
+    actor_id: UUID,
+    metadata: Mapping[str, object],
+) -> None:
+    """One `tenant.matrix_exchange_*` row of AUDIT_TAXONOMY.md §3 by a staff operator, written in
+    the caller's transaction. `metadata` carries the client API host, times and the operator's
+    reason, never a token, a subject or a member."""
+    if action not in MATRIX_EXCHANGE_ACTIONS:
+        raise ValueError(f"{action} is not a matrix exchange action")
+    AuditEvent.objects.create(
+        action=action,
+        actor_type="staff",
+        actor_id=actor_id,
+        actor_label=f"urn:kodera:identity:{actor_id}",
+        organisation_id=organisation_id,
+        target_urn=f"urn:kodera:tenant:{tenant_id}",
+        request_id=None,
+        retention_class="standard",
+        metadata=dict(metadata),
+    )
+
+
 ENGINE_CHANNEL_SET_ACTIONS = frozenset(
     {"engine_channel_set.issued", "engine_channel_set.applied", "engine_channel_set.failed"}
 )

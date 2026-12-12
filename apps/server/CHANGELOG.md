@@ -4,6 +4,19 @@ Status: Active
 
 ## Unreleased
 
+- Operators enable, disable and override the stop of a tenant's native session exchange with
+  `manage.py matrix_session_exchange enable|disable|override-stop --staff-identity <id> --tenant
+  <id>` under `--settings config.settings.job_queue` (SRV-ADR-0027). Each action needs a current
+  `staff_operator` grant for the staff identity and is audited; `enable` validates
+  `--client-api-host` against `KODERA_MATRIX_DOMAIN_SUFFIX`, now read by the operator and job-queue
+  profiles, and `override-stop` records a `--reason`. The operator module is omitted from the API
+  runtime image. **Upgrade step:** apply tenancy migration `0010_exchange_stop_override` before
+  serving this release, since exchange status reports select the override column and call its
+  clear function. It adds the three nullable stop-override columns, a `BEFORE INSERT` trigger
+  refusing a tenant created already overridden, and the `SECURITY DEFINER` function
+  `public.tenancy_clear_exchange_stop_override`, executable only by `kodera_api`, which
+  `configure_api_role` grants; voiding an override through it also resets the recorded stop interval.
+
 - Core API 0.74.0 adds read-only `Tenant.matrix_session_exchange` and
   `Tenant.matrix_session_exchange_url` to both tenant reads. The boolean immediately reflects
   the stored flag, allowing Fleet to bootstrap delivery. The URL stays null until the tenant

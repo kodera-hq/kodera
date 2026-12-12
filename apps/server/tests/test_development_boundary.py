@@ -727,6 +727,8 @@ OPERATOR_MODULES = (
     "apps/jobs/management/commands/sweep_jobs.py",
     "apps/tenancy/operator_status.py",
     "apps/tenancy/management/commands/tenant_status.py",
+    "apps/tenancy/operator_exchange.py",
+    "apps/tenancy/management/commands/matrix_session_exchange.py",
     "apps/tenancy/management/commands/sre_status.py",
     "apps/support/github_triage.py",
     "apps/support/management/commands/dispatch_bug_reports.py",

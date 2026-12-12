@@ -242,13 +242,29 @@ def record_exchange_status(
             "matrix_session_exchange_disabled_at",
             "matrix_session_exchange_stopped_at",
             "matrix_session_exchange_reported_at",
+            "matrix_session_exchange_stop_override_at",
         )
         .first()
     )
     if row is None:
         return False
 
-    enabled, disabled_at, stopped_at, latest = row
+    enabled, disabled_at, stopped_at, latest, override_at = row
+    # A serving receipt at or after the disable or the override proves the agent was still up, so
+    # an operator's stop override no longer stands. One from before both leaves it in place. The
+    # API role holds no UPDATE on the override, so a definer function with the same predicate
+    # clears it, and resets the stop interval in the same statement so no stop recorded before
+    # the override can confirm without its floor.
+    if (
+        socket_serving
+        and override_at is not None
+        and (override_at <= received_at or (disabled_at is not None and disabled_at <= received_at))
+    ):
+        with connection.cursor() as cursor:
+            cursor.execute(
+                "SELECT public.tenancy_clear_exchange_stop_override(%s, %s)",
+                [tenant_id, received_at],
+            )
     if latest is not None and received_at < latest:
         # A concurrent request committed first. Keep its newer observations. If this
         # serving receipt interrupted its stop interval, require a fresh non-serving
