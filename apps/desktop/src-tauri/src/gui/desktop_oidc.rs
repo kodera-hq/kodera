@@ -765,7 +765,77 @@ struct IdentityClaims {
     exp: Option<u64>,
 }
 
+/// Host-only, non-cloneable response handle. No serialization or IPC representation.
+#[allow(dead_code)] // Consumed by the next, separately gated host exchange slice.
+pub(super) struct OneShotIdToken(Option<Zeroizing<String>>);
+#[allow(dead_code)]
+impl OneShotIdToken {
+    pub(super) fn take(&mut self) -> Option<Zeroizing<String>> {
+        self.0.take()
+    }
+}
+impl std::fmt::Debug for OneShotIdToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+impl std::fmt::Display for OneShotIdToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
 impl NativeOidcServices {
+    /// Always performs a refresh-token grant. The raw ID token never enters the IPC value.
+    #[allow(dead_code)] // Dark host seam; no exchange caller is wired yet.
+    pub(super) fn force_refresh_for_exchange(
+        &self,
+        origin: &str,
+        realm: &str,
+        epoch: u64,
+    ) -> NativeResult<OneShotIdToken> {
+        if !valid_realm(realm)
+            || self.allowlist.validate_admitted_origin(origin).as_deref() != Ok(origin)
+        {
+            return Err("oidc_invalid_args".into());
+        }
+        let args = OidcArgs {
+            command: None,
+            issuer_origin: origin.into(),
+            realm: realm.into(),
+            client_id: "kodera-desktop".into(),
+            registration: false,
+            ui_locales: None,
+            prompt: None,
+            kc_action: None,
+        };
+        self.refresh(&args, self.revision.load(Ordering::SeqCst), epoch)
+            .map(|(_, id)| id)
+    }
+    fn refresh(
+        &self,
+        args: &OidcArgs,
+        revision: u64,
+        epoch: u64,
+    ) -> NativeResult<(Value, OneShotIdToken)> {
+        if self.epoch.load(Ordering::SeqCst) != epoch {
+            return Err("oidc_cancelled".into());
+        }
+        let (org, user) = credential_slot(&args.realm);
+        let stored = self
+            .keychain
+            .lock()
+            .map_err(|_| "oidc_keychain".to_string())?
+            .load_credential_secret(KeychainSecretKind::OidcRefresh, &org, &user)
+            .map_err(|_| "oidc_keychain".to_string())?
+            .ok_or_else(|| "oidc_refused:no_refresh_credential".to_string())?;
+        let body = form(&[
+            ("grant_type", "refresh_token"),
+            ("client_id", &args.client_id),
+            ("refresh_token", stored.1.expose_for_keychain_write()),
+        ]);
+        self.token(args, &body, None, true, revision, epoch)
+    }
     fn delete(&self, realm: &str, expected_revision: Option<u64>, epoch: u64) -> NativeResult<()> {
         let (org, user) = credential_slot(realm);
         let mut store = self
@@ -793,7 +863,7 @@ impl NativeOidcServices {
         refreshing: bool,
         revision: u64,
         epoch: u64,
-    ) -> NativeResult<Value> {
+    ) -> NativeResult<(Value, OneShotIdToken)> {
         let issuer = format!("{}/realms/{}", args.issuer_origin, args.realm);
         let response = self
             .http
@@ -834,6 +904,17 @@ impl NativeOidcServices {
             .filter(|n| *n > 0 && *n <= 31_536_000)
             .ok_or_else(|| "oidc_invalid_response".to_string())?;
         // Claims are checked on tokens obtained directly from the admitted issuer over TLS.
+        if token.id_token.as_ref().is_some_and(|id| {
+            id.split('.').count() != 3
+                || id.split('.').any(|part| {
+                    part.is_empty()
+                        || !part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+                })
+        }) {
+            return Err("oidc_invalid_identity".into());
+        }
         let jwt = match token.id_token.as_deref() {
             Some(id_token) => id_token.as_str(),
             None if nonce.is_none() => access.as_str(),
@@ -933,9 +1014,10 @@ impl NativeOidcServices {
             }
             return Err("oidc_cancelled".into());
         }
-        Ok(
+        Ok((
             json!({"ok":true,"access_token":access,"expires_in":expires,"realm":args.realm,"issuer":issuer,"subject":claims.sub,"amr":claims.amr.unwrap_or_default()}),
-        )
+            OneShotIdToken(if refreshing { token.id_token } else { None }),
+        ))
     }
     fn execute(
         &self,
@@ -994,20 +1076,9 @@ impl NativeOidcServices {
             return Err("oidc_untrusted_issuer".into());
         }
         if command == "desktop_oidc_refresh_session" {
-            let (org, user) = credential_slot(&args.realm);
-            let stored = self
-                .keychain
-                .lock()
-                .map_err(|_| "oidc_keychain".to_string())?
-                .load_credential_secret(KeychainSecretKind::OidcRefresh, &org, &user)
-                .map_err(|_| "oidc_keychain".to_string())?
-                .ok_or_else(|| "oidc_refused:no_refresh_credential".to_string())?;
-            let body = form(&[
-                ("grant_type", "refresh_token"),
-                ("client_id", &args.client_id),
-                ("refresh_token", stored.1.expose_for_keychain_write()),
-            ]);
-            return self.token(&args, &body, None, true, revision, epoch);
+            return self
+                .refresh(&args, revision, epoch)
+                .map(|(payload, _)| payload);
         }
         let listener =
             OidcLoopbackListener::bind_ephemeral().map_err(|_| "oidc_loopback".to_string())?;
@@ -1072,6 +1143,7 @@ impl NativeOidcServices {
             ),
         ]);
         self.token(&args, &body, Some(&nonce), false, revision, epoch)
+            .map(|(payload, _)| payload)
     }
 
     fn matrix(&self, args: MatrixArgs, policy: &DeepLinkAdmissionPolicy) -> NativeResult<Value> {
@@ -1258,4 +1330,104 @@ fn read_matrix_callback(
         encode(&token.ok_or_else(invalid)?),
         encode(&state)
     ))
+}
+
+#[cfg(test)]
+fn one_shot_test_services(id_token: Option<Value>) -> NativeOidcServices {
+    struct RefreshResponse(Zeroizing<Vec<u8>>);
+    impl NativeOidcHttpClient for RefreshResponse {
+        fn post_form(&self, url: &str, body: &str) -> NativeResult<NativeOidcHttpResponse> {
+            assert_eq!(
+                url,
+                "https://auth.kodera.io/realms/community/protocol/openid-connect/token"
+            );
+            assert!(body.contains("grant_type=refresh_token"));
+            assert!(body.contains("client_id=kodera-desktop"));
+            Ok(NativeOidcHttpResponse {
+                status: 200,
+                body: self.0.clone(),
+            })
+        }
+    }
+    let mut response =
+        json!({"access_token":one_shot_test_jwt().replace(".c2ln", ".YWNjZXNz"),"expires_in":300});
+    if let Some(id) = id_token {
+        response["id_token"] = id;
+    }
+    let services = NativeOidcServices {
+        http: Arc::new(RefreshResponse(Zeroizing::new(
+            response.to_string().into_bytes(),
+        ))),
+        ..NativeOidcServices::default()
+    };
+    let (org, user) = credential_slot("community");
+    services
+        .keychain
+        .lock()
+        .unwrap()
+        .store_credential(
+            KeychainSecretKind::OidcRefresh,
+            &org,
+            &user,
+            "desktop",
+            1,
+            None,
+            "refresh_fixture_0123456789",
+        )
+        .unwrap();
+    services
+}
+#[cfg(test)]
+fn one_shot_test_jwt() -> String {
+    format!("e30.{}.c2ln", base64url(json!({"iss":"https://auth.kodera.io/realms/community","sub":"member","aud":"kodera-desktop","azp":"kodera-desktop","exp":SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs()+300}).to_string().as_bytes()))
+}
+#[test]
+fn forced_refresh_id_token_is_exact_and_consumed_once() {
+    let id = one_shot_test_jwt();
+    let services = one_shot_test_services(Some(json!(id)));
+    let mut response = services
+        .force_refresh_for_exchange("https://auth.kodera.io", "community", 0)
+        .unwrap();
+    assert_eq!(format!("{response:?}"), "[REDACTED]");
+    let consumed = response.take().unwrap();
+    assert_eq!(consumed.as_str(), id);
+    drop(consumed);
+    assert!(response.take().is_none());
+}
+#[test]
+fn forced_refresh_missing_and_malformed_id_tokens_are_safe() {
+    let mut response = one_shot_test_services(None)
+        .force_refresh_for_exchange("https://auth.kodera.io", "community", 0)
+        .unwrap();
+    assert!(response.take().is_none());
+    for id in [
+        json!(""),
+        json!("private_fixture_not_a_jwt"),
+        json!("bad.!.signature"),
+        json!(42),
+        json!({"private":"fixture"}),
+    ] {
+        let error = one_shot_test_services(Some(id))
+            .force_refresh_for_exchange("https://auth.kodera.io", "community", 0)
+            .unwrap_err();
+        assert!(matches!(
+            error.as_str(),
+            "oidc_invalid_identity" | "oidc_invalid_response"
+        ));
+        assert!(!error.contains("private"));
+    }
+}
+#[test]
+fn refresh_ipc_payload_never_contains_raw_id_token() {
+    let id = one_shot_test_jwt();
+    let services = one_shot_test_services(Some(json!(id)));
+    let args: OidcArgs = serde_json::from_value(json!({"issuer_origin":"https://auth.kodera.io","realm":"community","client_id":"kodera-desktop"})).unwrap();
+    let (payload, mut once) = services.refresh(&args, 0, 0).unwrap();
+    assert!(payload.get("id_token").is_none());
+    assert!(!payload.to_string().contains(&id));
+    assert_eq!(once.take().unwrap().as_str(), id);
+    assert!(once.take().is_none());
+    assert!(services
+        .force_refresh_for_exchange("https://other.example.org", "community", 0)
+        .is_err());
 }

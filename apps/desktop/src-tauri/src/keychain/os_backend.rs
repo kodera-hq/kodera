@@ -119,6 +119,7 @@ pub trait OsKeychainProcessRunner: Send + Sync {
 #[derive(Debug, Clone, Copy)]
 pub struct StdOsKeychainProcessRunner {
     timeout: Duration,
+    max_stdout: usize,
 }
 
 impl Default for StdOsKeychainProcessRunner {
@@ -131,11 +132,15 @@ impl StdOsKeychainProcessRunner {
     pub const fn new() -> Self {
         Self {
             timeout: Duration::from_millis(DEFAULT_OS_KEYCHAIN_TIMEOUT_MS),
+            max_stdout: MAX_KEYCHAIN_SECRET_BYTES + 16,
         }
     }
 
     pub const fn with_timeout(timeout: Duration) -> Self {
-        Self { timeout }
+        Self {
+            timeout,
+            max_stdout: MAX_KEYCHAIN_SECRET_BYTES + 16,
+        }
     }
 }
 
@@ -194,16 +199,16 @@ impl OsKeychainProcessRunner for StdOsKeychainProcessRunner {
 
         let (stdout_tx, stdout_rx) =
             std::sync::mpsc::sync_channel::<Result<Zeroizing<Vec<u8>>, KeychainError>>(1);
+        let max_stdout_bytes = self.max_stdout;
         std::thread::spawn(move || {
-            const MAX_STDOUT_BYTES: usize = MAX_KEYCHAIN_SECRET_BYTES + 16;
             let res = (|| {
-                let mut buf = Zeroizing::new(Vec::with_capacity(MAX_STDOUT_BYTES + 1));
+                let mut buf = Zeroizing::new(Vec::with_capacity(max_stdout_bytes + 1));
                 if let Some(pipe) = child_stdout {
-                    pipe.take((MAX_STDOUT_BYTES + 1) as u64)
+                    pipe.take((max_stdout_bytes + 1) as u64)
                         .read_to_end(&mut buf)
                         .map_err(|_| KeychainError::BackendFailure)?;
                 }
-                if buf.len() > MAX_STDOUT_BYTES {
+                if buf.len() > max_stdout_bytes {
                     return Err(KeychainError::SecretTooLarge);
                 }
                 Ok(buf)
@@ -213,7 +218,7 @@ impl OsKeychainProcessRunner for StdOsKeychainProcessRunner {
 
         let (stderr_tx, stderr_rx) = std::sync::mpsc::sync_channel::<bool>(1);
         std::thread::spawn(move || {
-            let mut sink = Zeroizing::new(Vec::new());
+            let mut sink = Zeroizing::new(Vec::with_capacity(512));
             if let Some(pipe) = child_stderr {
                 let _ = pipe.take(512).read_to_end(&mut sink);
             }
@@ -493,7 +498,7 @@ fn write_atomic_0600(path: &Path, bytes: &[u8]) -> Result<(), KeychainError> {
         let _ = fs::remove_file(&tmp_path);
         KeychainError::BackendFailure
     })?;
-    if file.write_all(bytes).is_err() || file.flush().is_err() {
+    if file.write_all(bytes).is_err() || file.flush().is_err() || file.sync_all().is_err() {
         drop(file);
         let _ = fs::remove_file(&tmp_path);
         return Err(KeychainError::BackendFailure);
@@ -524,7 +529,7 @@ fn read_bounded_regular_file(
     if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
         return Err(KeychainError::BackendFailure);
     }
-    let mut raw_bytes = Zeroizing::new(Vec::with_capacity(meta.len() as usize));
+    let mut raw_bytes = Zeroizing::new(Vec::with_capacity(max_bytes + 1));
     let file = fs::File::open(path).map_err(|_| KeychainError::BackendFailure)?;
     file.take((max_bytes + 1) as u64)
         .read_to_end(&mut raw_bytes)
@@ -1333,4 +1338,324 @@ impl KeychainBackend for DebugVaultKeychainBackend {
         }
         Ok(count)
     }
+}
+
+// Credential Locker is deliberately absent from the exchange path. DPAPI's user scope plus
+// a LocalAppData-only destination keeps the installation and sessions out of roaming storage.
+pub(crate) const WINDOWS_LOCAL_DPAPI: &str = concat!(
+    "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.Security; ",
+    "$op=[Console]::In.ReadLine(); $text=[Console]::In.ReadToEnd(); ",
+    "$bytes=$null; $result=$null; try { ",
+    "if ($op -eq 'seal') { $bytes=[Text.Encoding]::UTF8.GetBytes($text); ",
+    "$result=[System.Security.Cryptography.ProtectedData]::Protect($bytes,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); ",
+    "[Console]::Out.Write([Convert]::ToBase64String($result)) ",
+    "} elseif ($op -eq 'unseal') { $bytes=[Convert]::FromBase64String($text); ",
+    "$result=[System.Security.Cryptography.ProtectedData]::Unprotect($bytes,$null,[System.Security.Cryptography.DataProtectionScope]::CurrentUser); ",
+    "$output=[Console]::OpenStandardOutput(); $output.Write($result,0,$result.Length) ",
+    "} else { exit 2 } ",
+    "} catch { exit 1 } finally { ",
+    "if ($bytes) { [Array]::Clear($bytes,0,$bytes.Length) }; ",
+    "if ($result) { [Array]::Clear($result,0,$result.Length) }; $text=$null }"
+);
+
+/// Separate backend for issuer entries. No metadata index, RAM fallback or roaming vault.
+pub struct LocalExchangeBackend {
+    platform: OsKeychainPlatform,
+    runner: Arc<dyn OsKeychainProcessRunner>,
+    // macOS: HOME; Windows: LOCALAPPDATA. Never the legacy APPDATA index directory.
+    root: Option<PathBuf>,
+}
+impl LocalExchangeBackend {
+    pub fn host() -> Self {
+        let platform = OsKeychainPlatform::host();
+        let root = std::env::var_os(if platform == OsKeychainPlatform::WindowsPasswordVault {
+            "LOCALAPPDATA"
+        } else {
+            "HOME"
+        })
+        .map(PathBuf::from);
+        Self::with_runner(
+            platform,
+            root,
+            Arc::new(StdOsKeychainProcessRunner {
+                timeout: Duration::from_millis(DEFAULT_OS_KEYCHAIN_TIMEOUT_MS),
+                max_stdout: 8192,
+            }),
+        )
+    }
+    pub fn with_runner(
+        platform: OsKeychainPlatform,
+        root: Option<PathBuf>,
+        runner: Arc<dyn OsKeychainProcessRunner>,
+    ) -> Self {
+        Self {
+            platform,
+            root,
+            runner,
+        }
+    }
+    fn account(issuer: &str) -> String {
+        kodera_rs::sha256(issuer.as_bytes())
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+    fn run(
+        &self,
+        program: &str,
+        args: &[String],
+        stdin: Option<&[u8]>,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeychainError> {
+        let out = self.runner.run_piped(program, args, stdin)?;
+        if out.timed_out {
+            return Err(KeychainError::BackendTimeout);
+        }
+        if out.missing_program {
+            return Err(KeychainError::BackendUnavailable);
+        }
+        match out.status_code {
+            Some(0) if !out.stderr_has_bytes => Ok(Some(out.stdout)),
+            Some(44) if self.platform == OsKeychainPlatform::MacOsSecurity => Ok(None),
+            Some(1)
+                if self.platform == OsKeychainPlatform::LinuxSecretTool
+                    && !out.stderr_has_bytes
+                    && out.stdout.is_empty() =>
+            {
+                Ok(None)
+            }
+            _ => Err(KeychainError::BackendFailure),
+        }
+    }
+    fn mac_keychain(&self) -> Result<PathBuf, KeychainError> {
+        let home = self
+            .root
+            .as_ref()
+            .filter(|p| p.is_absolute())
+            .ok_or(KeychainError::BackendUnavailable)?;
+        let path = home.join("Library/Keychains/login.keychain-db");
+        reject_link_components(&path)?;
+        Ok(path)
+    }
+    fn windows_path(&self, issuer: &str) -> Result<PathBuf, KeychainError> {
+        let root = self
+            .root
+            .as_ref()
+            .ok_or(KeychainError::BackendUnavailable)?;
+        // Fail closed on a redirected/misconfigured LocalAppData and any reparse point.
+        if !root.is_absolute()
+            || !root
+                .file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case("Local"))
+            || !root
+                .parent()
+                .and_then(Path::file_name)
+                .is_some_and(|s| s.eq_ignore_ascii_case("AppData"))
+            || root
+                .components()
+                .any(|c| c.as_os_str().eq_ignore_ascii_case("Roaming"))
+        {
+            return Err(KeychainError::BackendFailure);
+        }
+        #[cfg(windows)]
+        if root.components().any(|c| matches!(c, std::path::Component::Prefix(p) if !matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_)))) {
+            return Err(KeychainError::BackendFailure);
+        }
+        let path = root
+            .join("Kodera/exchange-local")
+            .join(format!("{}.dpapi", Self::account(issuer)));
+        reject_link_components(&path)?;
+        Ok(path)
+    }
+    fn dpapi(&self, seal: bool, bytes: &[u8]) -> Result<Zeroizing<Vec<u8>>, KeychainError> {
+        let mut input = Zeroizing::new(Vec::with_capacity(bytes.len() + 8));
+        input.extend_from_slice(if seal { b"seal\n" } else { b"unseal\n" });
+        input.extend_from_slice(bytes);
+        let output = self
+            .run(
+                &resolve_windows_powershell_program(),
+                &[
+                    "-NoProfile".into(),
+                    "-NonInteractive".into(),
+                    "-Command".into(),
+                    WINDOWS_LOCAL_DPAPI.into(),
+                ],
+                Some(&input),
+            )?
+            .ok_or(KeychainError::BackendFailure)?;
+        if output.is_empty() {
+            return Err(KeychainError::BackendFailure);
+        }
+        Ok(output)
+    }
+    fn native(
+        &self,
+        issuer: &str,
+        op: &str,
+        bytes: Option<&[u8]>,
+    ) -> Result<Option<Zeroizing<Vec<u8>>>, KeychainError> {
+        let account = Self::account(issuer);
+        match self.platform {
+            OsKeychainPlatform::MacOsSecurity => {
+                // The legacy, explicitly selected login keychain is file-based and cannot create
+                // synchronizable Data Protection/iCloud items. -G records that local-only policy.
+                let path = self.mac_keychain()?;
+                let path = path.to_str().ok_or(KeychainError::BackendFailure)?;
+                if path
+                    .bytes()
+                    .any(|b| b.is_ascii_control() || matches!(b, b'"' | b'\\'))
+                {
+                    return Err(KeychainError::BackendFailure);
+                }
+                if let Some(bytes) = bytes {
+                    let raw =
+                        core::str::from_utf8(bytes).map_err(|_| KeychainError::BackendFailure)?;
+                    let mut line = Zeroizing::new(String::with_capacity(
+                        2 * MAX_KEYCHAIN_SECRET_BYTES + path.len() + 512,
+                    ));
+                    use std::fmt::Write as _;
+                    let _ = write!(line, "add-generic-password -U -s io.kodera.desktop.exchange.local -a {account} -G local-nonsynchronizing -w \"" );
+                    for c in raw.chars() {
+                        if c == '\\' || c == '"' {
+                            line.push('\\');
+                        }
+                        line.push(c);
+                    }
+                    line.push_str("\" \"");
+                    line.push_str(path);
+                    line.push_str("\"\n");
+                    if line.len() > MAX_MACOS_SECURITY_INTERACTIVE_LINE_BYTES {
+                        return Err(KeychainError::SecretTooLarge);
+                    }
+                    let result =
+                        self.run("/usr/bin/security", &["-i".into()], Some(line.as_bytes()))?;
+                    // security -i may exit successfully after an interactive command fails.
+                    if result.as_ref().is_some_and(|v| !v.is_empty()) {
+                        return Err(KeychainError::BackendFailure);
+                    }
+                    result.ok_or(KeychainError::BackendFailure).map(Some)
+                } else {
+                    let mut args = vec![
+                        format!("{op}-generic-password"),
+                        "-s".into(),
+                        "io.kodera.desktop.exchange.local".into(),
+                        "-a".into(),
+                        account,
+                    ];
+                    if op == "find" {
+                        args.push("-w".into());
+                    }
+                    args.push(path.into());
+                    self.run("/usr/bin/security", &args, None)
+                }
+            }
+            OsKeychainPlatform::LinuxSecretTool => {
+                let mut args = vec![op.into()];
+                if bytes.is_some() {
+                    args.push("--label=Kodera local sessions".into());
+                }
+                args.extend([
+                    "xdg:schema".into(),
+                    "io.kodera.desktop.exchange.local".into(),
+                    "local".into(),
+                    "true".into(),
+                    "synchronizable".into(),
+                    "false".into(),
+                    "account".into(),
+                    account,
+                ]);
+                self.run(&resolve_linux_secret_tool_program(), &args, bytes)
+            }
+            OsKeychainPlatform::WindowsPasswordVault => Err(KeychainError::BackendFailure),
+        }
+    }
+    pub(super) fn read(&self, issuer: &str) -> Result<Option<Zeroizing<Vec<u8>>>, KeychainError> {
+        if self.platform == OsKeychainPlatform::WindowsPasswordVault {
+            let path = self.windows_path(issuer)?;
+            let Some(sealed) = read_bounded_regular_file(&path, 8192)? else {
+                return Ok(None);
+            };
+            return self.dpapi(false, sealed.as_bytes()).map(Some);
+        }
+        self.native(
+            issuer,
+            if self.platform == OsKeychainPlatform::MacOsSecurity {
+                "find"
+            } else {
+                "lookup"
+            },
+            None,
+        )
+    }
+    pub(super) fn write(&self, issuer: &str, bytes: &[u8]) -> Result<(), KeychainError> {
+        if bytes.len() > MAX_KEYCHAIN_SECRET_BYTES {
+            return Err(KeychainError::SecretTooLarge);
+        }
+        if self.platform == OsKeychainPlatform::WindowsPasswordVault {
+            let path = self.windows_path(issuer)?;
+            fs::create_dir_all(path.parent().ok_or(KeychainError::BackendFailure)?)
+                .map_err(|_| KeychainError::BackendFailure)?;
+            reject_link_components(&path)?;
+            let sealed = self.dpapi(true, bytes)?;
+            return write_atomic_0600(&path, &sealed);
+        }
+        self.native(
+            issuer,
+            if self.platform == OsKeychainPlatform::MacOsSecurity {
+                "add"
+            } else {
+                "store"
+            },
+            Some(bytes),
+        )?
+        .ok_or(KeychainError::BackendFailure)
+        .map(|_| ())
+    }
+    pub(super) fn delete(&self, issuer: &str) -> Result<(), KeychainError> {
+        if self.platform == OsKeychainPlatform::WindowsPasswordVault {
+            return match fs::remove_file(self.windows_path(issuer)?) {
+                Ok(()) => Ok(()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Err(_) => Err(KeychainError::BackendFailure),
+            };
+        }
+        self.native(
+            issuer,
+            if self.platform == OsKeychainPlatform::MacOsSecurity {
+                "delete"
+            } else {
+                "clear"
+            },
+            None,
+        )
+        .map(|_| ())
+    }
+}
+fn reject_link_components(path: &Path) -> Result<(), KeychainError> {
+    for component in path.components() {
+        if matches!(
+            component,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        ) {
+            return Err(KeychainError::BackendFailure);
+        }
+    }
+    for ancestor in path.ancestors() {
+        match fs::symlink_metadata(ancestor) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return Err(KeychainError::BackendFailure);
+                }
+                #[cfg(windows)]
+                {
+                    use std::os::windows::fs::MetadataExt;
+                    if meta.file_attributes() & 0x400 != 0 {
+                        return Err(KeychainError::BackendFailure);
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (),
+            Err(_) => return Err(KeychainError::BackendFailure),
+        }
+    }
+    Ok(())
 }

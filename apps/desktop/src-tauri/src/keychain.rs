@@ -19,7 +19,12 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 use zeroize::Zeroize;
 
+mod exchange;
 mod os_backend;
+pub use exchange::{
+    canonical_exchange_issuer, ExchangeMatrixSession, IssuerExchangeEntry, IssuerExchangeStore,
+};
+pub use os_backend::LocalExchangeBackend;
 #[cfg(test)]
 mod tests;
 
@@ -52,6 +57,8 @@ pub const MAX_KEYCHAIN_SLOTS_PER_ORG: usize = 32;
 /// OS keychain backend operations. Carries zero raw token or untrusted input excerpts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeychainError {
+    InvalidIssuer,
+    InvalidInstallation,
     InvalidOrganisation,
     InvalidSecretKind,
     InvalidServiceIdentifier,
@@ -73,6 +80,8 @@ pub enum KeychainError {
 impl fmt::Display for KeychainError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let code = match self {
+            Self::InvalidIssuer => "invalid_issuer",
+            Self::InvalidInstallation => "invalid_installation",
             Self::InvalidOrganisation => "invalid_organisation",
             Self::InvalidSecretKind => "invalid_secret_kind",
             Self::InvalidServiceIdentifier => "invalid_service_identifier",
